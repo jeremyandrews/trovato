@@ -164,6 +164,8 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some()
         || e.downcast_ref::<crate::content::kind::LiveOnly>().is_some()
+        || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()
+            .is_some()
     {
         return host_errors::ERR_ITEM_INVALID_FIELDS;
     }

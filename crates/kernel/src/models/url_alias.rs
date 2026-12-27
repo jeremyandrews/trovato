@@ -81,6 +81,15 @@ pub struct UpdateUrlAlias {
     pub stage_id: Option<Uuid>,
 }
 
+/// What [`UrlAlias::both_ways`] found.
+#[derive(Debug, Default)]
+pub(crate) struct BothWays {
+    /// Each source's canonical alias and that alias's language.
+    pub alias_of: std::collections::HashMap<String, (String, String)>,
+    /// What each alias stands for.
+    pub source_of: std::collections::HashMap<String, String>,
+}
+
 impl UrlAlias {
     /// Create a new URL alias.
     pub async fn create(pool: &PgPool, input: CreateUrlAlias) -> Result<Self> {
@@ -642,6 +651,55 @@ impl UrlAlias {
         .context("failed to resolve aliases to sources")?;
 
         Ok(rows.into_iter().collect())
+    }
+
+    /// Both ways through the aliases of `stage_id` in one statement, for a menu:
+    /// each of `sources` with its canonical alias, `language` first as
+    /// [`Self::canonical_aliases_for`] picks it, and that alias's language; and
+    /// what each of `aliases` stands for, `alias_language` first as
+    /// [`Self::sources_for_aliases`] picks it. No statement for neither.
+    pub(crate) async fn both_ways(
+        pool: &PgPool,
+        sources: &[String],
+        aliases: &[String],
+        stage_id: Uuid,
+        language: &str,
+        alias_language: &str,
+    ) -> Result<BothWays> {
+        let mut found = BothWays::default();
+        if sources.is_empty() && aliases.is_empty() {
+            return Ok(found);
+        }
+        let tenant = crate::tenant_scope::sql_filter("tenant_id");
+        let rows: Vec<(bool, String, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            r#"
+            (SELECT DISTINCT ON (source) TRUE, source, alias, language
+             FROM url_alias
+             WHERE source = ANY($1) AND stage_id = $3 {tenant}
+             ORDER BY source, (language = $4) DESC, created DESC, id DESC)
+            UNION ALL
+            (SELECT DISTINCT ON (alias) FALSE, alias, source, language
+             FROM url_alias
+             WHERE alias = ANY($2) AND stage_id = $3 {tenant}
+             ORDER BY alias, (language = $5) DESC, created DESC, id DESC)
+            "#,
+        )))
+        .bind(sources)
+        .bind(aliases)
+        .bind(stage_id)
+        .bind(language)
+        .bind(alias_language)
+        .fetch_all(pool)
+        .await
+        .context("failed to read the addresses of a menu")?;
+        for (by_source, key, value, row_language) in rows {
+            if by_source {
+                found.alias_of.insert(key, (value, row_language));
+            } else {
+                found.source_of.insert(key, value);
+            }
+        }
+        Ok(found)
     }
 
     /// Get the canonical URL for an item.

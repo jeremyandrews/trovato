@@ -311,7 +311,7 @@ async fn autocomplete_terms(
             let Ok(id) = id.parse::<Uuid>() else {
                 return Vec::new();
             };
-            let Ok(Some(item)) = state.items().load(id).await else {
+            let Ok(Some(item)) = state.items().load_shown(id).await else {
                 return Vec::new();
             };
             if item.item_type != item_type

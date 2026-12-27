@@ -282,7 +282,7 @@ enum Commands {
         #[arg(
             long,
             value_enum,
-            conflicts_with_all = ["items", "comments", "tags", "users", "media", "seed", "batch", "parallel"]
+            conflicts_with_all = ["items", "comments", "tags", "users", "media", "menu_links", "seed", "batch", "parallel"]
         )]
         demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
@@ -299,6 +299,10 @@ enum Commands {
         /// mostly images, each owning one file row; no file is stored.
         #[arg(long, default_value_t = 0)]
         media: u64,
+        /// Menu link items in the main menu, one in ten at its top. No page
+        /// draws them yet.
+        #[arg(long, default_value_t = 0)]
+        menu_links: u64,
         /// The seed every value is derived from.
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -1376,6 +1380,7 @@ async fn main() -> Result<()> {
             tags,
             users,
             media,
+            menu_links,
             seed,
             batch,
             parallel,
@@ -1390,6 +1395,7 @@ async fn main() -> Result<()> {
                 tags,
                 users,
                 media,
+                menu_links,
                 seed,
                 batch,
                 parallel,
@@ -5260,6 +5266,7 @@ mod generate_cli_tests {
             "--batch",
             "--parallel",
             "--media",
+            "--menu-links",
         ] {
             let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))
                 .err()

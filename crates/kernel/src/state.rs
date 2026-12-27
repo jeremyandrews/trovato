@@ -2114,6 +2114,17 @@ impl AppState {
             }),
         };
 
+        // A menu link to a path is seen by whoever may follow it, which the
+        // routes and gathers decide. Weak, as below.
+        {
+            let weak = Arc::downgrade(&state.inner);
+            state.items().set_path_gate(Arc::new(move |user, path| {
+                weak.upgrade().is_some_and(|inner| {
+                    crate::menu::navigation::viewer_may_follow(&AppState { inner }, user, path)
+                })
+            }));
+        }
+
         // A `category_term` gather lists an owned vocabulary to exactly the
         // viewers the category API shows it to, which may take the owner
         // plugin's answer. Weak, so the gather service does not keep the

@@ -75,51 +75,80 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
     site_roles := ← fromJson? (toJson f.site_roles) } : Except String ViewerFacts) = _
   simp [h0] <;> rfl
 
+set_option hygiene false in
+/-- One shape of an item's facts: what each of the four fields that are left out
+at their default reads as, in the order of `ItemFacts`. -/
+local macro "item_case " used:term:max host:term:max menu:term:max target:term:max : tactic =>
+  `(tactic| (
+    change (do return {
+      id := ← canonicalUuid id
+      item_type := ← fromJson? (toJson item_type)
+      author_id := ← canonicalUuid author_id
+      published := ← fromJson? (toJson published)
+      kind := ← fromJson? (toJson kind)
+      used_by_viewable := ← $used:term
+      host_viewable := ← $host:term
+      menu_permission := ← $menu:term
+      target_viewable := ← $target:term } : Except String ItemFacts) = _
+    simp_all <;> rfl))
+
+-- Each field that has a default is written only when it differs from it. One
+-- theorem for each pair of the media and the comment fact.
+private theorem ItemFacts_roundtrip_unused_unhosted (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false menu target))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false menu target) := by
+  rcases menu with _ | perm <;> cases target
+  · item_case (pure false) (pure false) (pure none) (pure false)
+  · item_case (pure false) (pure false) (pure none) (fromJson? (toJson true))
+  · item_case (pure false) (pure false) (fromJson? (toJson perm)) (pure false)
+  · item_case (pure false) (pure false) (fromJson? (toJson perm)) (fromJson? (toJson true))
+
+private theorem ItemFacts_roundtrip_unused_hosted (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true menu target))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true menu target) := by
+  rcases menu with _ | perm <;> cases target
+  · item_case (pure false) (fromJson? (toJson true)) (pure none) (pure false)
+  · item_case (pure false) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson perm)) (pure false)
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson perm)) (fromJson? (toJson true))
+
+private theorem ItemFacts_roundtrip_used_unhosted (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false menu target))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false menu target) := by
+  rcases menu with _ | perm <;> cases target
+  · item_case (fromJson? (toJson true)) (pure false) (pure none) (pure false)
+  · item_case (fromJson? (toJson true)) (pure false) (pure none) (fromJson? (toJson true))
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson perm)) (pure false)
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson perm)) (fromJson? (toJson true))
+
+private theorem ItemFacts_roundtrip_used_hosted (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true menu target))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true menu target) := by
+  rcases menu with _ | perm <;> cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (pure false)
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson perm)) (pure false)
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson perm)) (fromJson? (toJson true))
+
 @[simp] private theorem ItemFacts_roundtrip (f : ItemFacts)
     (h0 : canonicalUuid f.id = .ok f.id)
     (h1 : canonicalUuid f.author_id = .ok f.author_id)
     : fromJson? (toJson f) = .ok f := by
-  -- `used_by_viewable` and `host_viewable` are each written only when true, and
-  -- read as false when absent.
   cases f with
-  | mk id item_type author_id published kind used host =>
+  | mk id item_type author_id published kind used host menu target =>
   cases used <;> cases host
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := false
-      host_viewable := false } : Except String ItemFacts) = _
-    simp_all <;> rfl
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := false
-      host_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
-    simp_all <;> rfl
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := ← fromJson? (toJson true)
-      host_viewable := false } : Except String ItemFacts) = _
-    simp_all <;> rfl
-  · change (do return {
-      id := ← canonicalUuid id
-      item_type := ← fromJson? (toJson item_type)
-      author_id := ← canonicalUuid author_id
-      published := ← fromJson? (toJson published)
-      kind := ← fromJson? (toJson kind)
-      used_by_viewable := ← fromJson? (toJson true)
-      host_viewable := ← fromJson? (toJson true) } : Except String ItemFacts) = _
-    simp_all <;> rfl
+  · exact ItemFacts_roundtrip_unused_unhosted _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted _ _ _ _ _ _ _ h0 h1
 
 @[simp] private theorem stage_roundtrip (s : StageFacts) : fromJson? (toJson s) = .ok s := by
   cases s with

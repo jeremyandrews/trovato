@@ -59,6 +59,11 @@ def DELETE_OWN_COMMENTS : String := "delete own comments"
 def EDIT_ANY_COMMENT : String := "edit any comment"
 /-- `DELETE_ANY_COMMENT`. -/
 def DELETE_ANY_COMMENT : String := "delete any comment"
+/-- `MENU_LINK_CODE` (`crates/kernel/src/content/kind.rs`): the code of the menu
+link kind, decided by the menu link rule (`step_link`, BG15 part 18). -/
+def MENU_LINK_CODE : Int := 7
+/-- `LINK_WRITES` (`crates/kernel/src/access/menu_link.rs`). -/
+def LINK_WRITES : List String := ["create", "edit", "update", "delete"]
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
 def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
@@ -90,7 +95,11 @@ Rust); serde reads a missing one as content, and so does the decoder.
 `used_by_viewable`: an item the viewer may view uses this one, read by the
 media rule alone; serde reads a missing one as false, and so does the decoder.
 `host_viewable`: the viewer may view the item a comment is on, read by the
-comment rule alone, with the same default. -/
+comment rule alone, with the same default.
+`menu_permission`: the permission that changes the menus of the site a menu link
+is on, none for a link of a site the request is not on; `target_viewable`: the
+viewer may follow the link. Both are read by the menu link rule alone, and a
+missing one reads as none and false. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -99,6 +108,8 @@ structure ItemFacts where
   kind : Int := CONTENT_CODE
   used_by_viewable : Bool := false
   host_viewable : Bool := false
+  menu_permission : Option String := none
+  target_viewable : Bool := false
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -210,6 +221,9 @@ inductive AccessStep where
   | CommentPluginGrant
   | CommentPluginDeny
   | CommentDeny
+  | LinkAdminister
+  | LinkFollow
+  | LinkDeny
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessDecision`. -/
@@ -539,14 +553,35 @@ def step_comment (facts : AccessFacts) : AccessDecision :=
   else if facts.plugins.contains .Grant then allow .CommentPluginGrant
   else comment_op facts
 
+/-- `step_link` (`crates/kernel/src/access/menu_link.rs`): the menu link rule,
+which decides a menu link in place of the Kind step's deny (BG15 part 18). The
+stage step holds first, as for content. Then only a view and the writes of
+`LINK_WRITES` are known operations; a link that names no permission, one of a
+site the request is not on, is nobody's; the holder of the permission it names
+may do any of them; and a published link is seen by who may follow it. -/
+def step_link (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .LinkDeny
+  else if !(facts.operation == "view") && !LINK_WRITES.contains facts.operation then
+    deny .LinkDeny
+  else
+    match facts.item.menu_permission with
+    | none => deny .LinkDeny
+    | some permission =>
+      if has_permission facts.viewer permission then allow .LinkAdminister
+      else if facts.operation == "view" && facts.item.published && facts.item.target_viewable
+      then allow .LinkFollow
+      else deny .LinkDeny
+
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
 content is decided by its kind's rule alone: a media item by `step_media`, a
-comment by `step_comment`; no other kind has a rule yet, so each is denied, and
+comment by `step_comment`, a menu link by `step_link`; no other kind has a rule yet, so each is denied, and
 no later step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
   else if facts.item.kind = COMMENT_CODE then some (step_comment facts)
+  else if facts.item.kind = MENU_LINK_CODE then some (step_link facts)
   else some (deny .KindDeny)
 
 /-- `step_stage`: step 2. -/
