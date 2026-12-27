@@ -1,6 +1,6 @@
 # Translations as items
 
-Status: design and part plan (BG167). No code yet; each part in
+Status: design and part plan (BG167). T1 is done; each other part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (kinds, row effects, the
 Kind access step), [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md)
@@ -78,11 +78,13 @@ Reading the code for this document found six more facts the design answers:
 - **Deleting an item leaves its translations behind.** Nothing refers to the
   item, so nothing removes them. An erased account's items are deleted and
   their translated words stay in the database.
-- **Config import overwrites an item's words without keeping a version**,
-  unless the item's type is moderated. The current revision is left as it was,
-  so the history shows words that are not the ones on the page. A stage that
-  holds a change to that item sees no conflict, because conflicts compare
-  revision ids, and its publish overwrites what was imported.
+- **Config import overwrote an item's words without keeping a version**,
+  unless the item's type is moderated. The current revision was left as it was,
+  so the history showed words that were not the ones on the page. A stage that
+  held a change to that item saw no conflict, because conflicts compare
+  revision ids, and its publish overwrote what was imported. **Changed by T1**:
+  an import writes a version for every item it creates or changes, and a
+  migration gave one to every item whose words had none.
 - `trovato domain rewrite-links` does not rewrite links inside translations.
 - Search reads the original's words only.
 - A translation's title is `TEXT`; an item's title is at most 255 characters.
@@ -142,7 +144,7 @@ else.
 | `models/item.rs` (four statements) | create, save, draft of a moderated item, save in a stage | used as they are |
 | `content/media.rs` (two) | media upload and file replacement | never for a translation |
 | `content/comment_kind.rs`, `models/comment.rs` (two) | comments | never for a translation |
-| `config_storage/direct.rs` | config import, **moderated types only** | T1: every type. T3: a translation, by the item path |
+| `config_storage/direct.rs` | config import, every type since T1 | T3: a translation, by the item path |
 | `import/item.rs` (three) | `trovato import` | T10 adds a translation record |
 | `generate.rs` (three), `generate/demo.rs` | generated content | T3: demo translations get a version |
 | `services/domain_rewrite.rs` | `domain rewrite-links` | T3: includes translations |
@@ -499,13 +501,14 @@ switcher and every link work as they do now.
 
 ### Imported items
 
-`trovato import` writes a version for each item it writes. Config import does
+`trovato import` writes a version for each item it writes. Config import did
 so for moderated types only. This design needs every write of words to make a
 version, for two reasons: going back is only as good as the versions kept, and
-a stage detects a change on Live by the version's id. T1 makes config import
-write one for every item it changes. Words that an earlier import put on a page
-without a version would still be lost to the next save, so T1 also gives a
-version, once, to every item whose words are not its current version's.
+a stage detects a change on Live by the version's id. Since T1 config import
+writes one for every item it creates or changes. Words that an earlier import
+put on a page without a version would still have been lost to the next save, so
+T1 also gave a version, once, to every item whose words were not its current
+version's.
 
 ## Who may do what
 
@@ -784,14 +787,14 @@ it is missing.
 | Translations of those kinds | **must wait for T3** and their own move | The mechanism is the same; each needs only a Translate tab. It is T11 |
 | Stages for media (BG15z), tiles (BG15za), menu links (BG15zb), tags, comments and profiles (BG11u) | **fit as planned** | They stage the originals. T6 stages the translations of every kind at once, so none of these parts should build a translation path. BG11u and T6 may land in either order |
 | "Per language aliases on the stage overlay" | **must wait for T6**; it is T7 | The same work, on the translation's version, for every kind |
-| Imported items | **must change**: T1 | Config import writes a version for moderated types only |
+| Imported items | **changed by T1** | Config import wrote a version for moderated types only |
 | Undo for translations alone | **must not be built** on `item_translation` | It would be a history table that T3 throws away. Go back arrives with T4, right after the storage |
 
 ## Part plan
 
 Sizes are hours of agent work, by the measure of the plans this one builds on.
 
-1. **T1. Every import keeps a version.**
+1. **T1. Every import keeps a version.** Done (BG167a).
    Scope: config import writes a version for every item it creates or changes,
    and none for an item it does not change; a version, once, for every item
    whose words are not its current version's or that has none.
