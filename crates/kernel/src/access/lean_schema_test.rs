@@ -220,7 +220,7 @@ fn rust_schema() -> Schema {
                 RoleOwn, RoleOwnUnpublished, NoGrant, MediaAdminister, MediaAny, MediaOwn,
                 MediaUsedBy, MediaCreate, MediaDeny, CommentPublished, CommentOwn,
                 CommentAdminister, CommentAny, CommentCreate, CommentPluginGrant,
-                CommentPluginDeny, CommentDeny,
+                CommentPluginDeny, CommentDeny, LinkAdminister, LinkFollow, LinkDeny,
             )
             .iter()
             .map(name)

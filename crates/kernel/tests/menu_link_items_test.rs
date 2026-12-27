@@ -848,6 +848,81 @@ fn a_menu_link_is_its_own_sites_menu_editors_to_change() {
     });
 }
 
+/// The rule in SQL ([`trovato_kernel::access::sql::SiteRule::link_sql`]) admits
+/// no link the check refuses, whoever asks, and what it leaves to the check is a
+/// link to a path alone. For the people who may change the menus, and for a link
+/// to a post, the two are the same.
+#[test]
+fn the_link_rule_in_sql_agrees_with_the_check() {
+    run_test(async {
+        let site = site("bg15s-sql").await;
+        site.menu("side").await;
+        let mut links = Vec::new();
+        for status in [1, 0] {
+            let post = site.post("Post", status, json!({})).await.expect("a post");
+            for (enabled, link) in [
+                (true, to_item(post.id)),
+                (false, to_item(post.id)),
+                (true, json!({ "uri": "/path" })),
+            ] {
+                let to_path = link.get("uri").is_some();
+                let mut new = new_link("side", "Link", link);
+                new.enabled = enabled;
+                links.push((site.link(new).await.expect("a link"), to_path));
+            }
+        }
+        let ids: Vec<Uuid> = links.iter().map(|(link, _)| link.id).collect();
+        let nobody = Uuid::now_v7();
+        let mut seen = 0;
+        for (who, user) in [
+            ("a visitor", visitor()),
+            ("nobody", UserContext::anonymous()),
+            ("the owner", owner(&site)),
+            ("the author, an editor", editor(site.owner)),
+            ("another editor", editor(nobody)),
+            (
+                "the author of drafts",
+                holder(site.owner, &["view own unpublished content"]),
+            ),
+            (
+                "the network's menu editor",
+                holder(nobody, &["administer menus"]),
+            ),
+        ] {
+            for op in ["view", "edit", "update", "delete", "create", "publish"] {
+                let viewer = trovato_kernel::access::ViewerFacts::of(&user);
+                let admitted: Vec<Uuid> = site
+                    .own
+                    .within(async {
+                        let rule =
+                            trovato_kernel::access::sql::site_rule_sql(&viewer, op, &[], "$2");
+                        let sql = rule.link_sql().map_or("FALSE", |(sql, _)| sql);
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                            "SELECT id FROM item WHERE id = ANY($1) AND {sql} \
+                             AND $2::uuid IS NOT DISTINCT FROM $2"
+                        )))
+                        .bind(&ids)
+                        .bind(user.id)
+                        .fetch_all(&host_app().db)
+                        .await
+                        .expect("run the rule")
+                    })
+                    .await;
+                for (link, to_path) in &links {
+                    let checked = site.may(link, op, &user).await;
+                    let admitted = admitted.contains(&link.id);
+                    assert!(checked || !admitted, "{who}, {op}: SQL admits too much");
+                    if !to_path || user.can("administer site menus") {
+                        assert_eq!(admitted, checked, "{who}, {op}");
+                    }
+                    seen += usize::from(admitted);
+                }
+            }
+        }
+        assert!(seen > 0, "the rule admits something");
+    });
+}
+
 /// The permission a menu link asks for is the one that opens the menu screens
 /// where the request is: the network's on a single site, the site's own on a
 /// hosted site.
@@ -1046,6 +1121,67 @@ fn a_menu_link_is_part_of_no_stage() {
                 .await
                 .expect("count the stage's revisions");
         assert_eq!(revisions, 0);
+    });
+}
+
+/// A menu is the site's, not the person's who edited it. Their links take no
+/// retention window from their account, and stay in the menu when it is erased,
+/// with everything else of theirs gone.
+#[test]
+fn a_menu_keeps_its_links_when_their_author_is_erased() {
+    run_test(async {
+        let site = site("bg15s-gone").await;
+        let app = host_app();
+        site.menu("side").await;
+        let editor = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, tenant_id, data_retention_days) \
+             VALUES ($1, $2, 'x', $3, 1, $4, 1)",
+        )
+        .bind(editor)
+        .bind(format!("bg15s{}", suffix()))
+        .bind(format!("bg15s{}@example.invalid", suffix()))
+        .bind(site.own.tenant)
+        .execute(&app.db)
+        .await
+        .expect("make an account");
+        let link = site
+            .link_as(
+                new_link("side", "Kept", json!({ "uri": "/kept" })),
+                &holder(editor, &["administer site menus"]),
+            )
+            .await
+            .expect("a link");
+        assert_eq!(link.author_id, editor);
+        let window: Option<i32> =
+            sqlx::query_scalar("SELECT retention_days FROM item WHERE id = $1")
+                .bind(link.id)
+                .fetch_one(&app.db)
+                .await
+                .expect("read the window");
+        assert_eq!(window, None);
+
+        assert!(
+            site.own
+                .within(Box::pin(trovato_kernel::models::User::delete(
+                    &app.db, editor
+                )))
+                .await
+                .expect("erase the account")
+        );
+        assert_eq!(
+            drawn(&site.tree("side", "en", &visitor()).await),
+            [("Kept", "/kept")]
+        );
+        let theirs: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM item WHERE author_id = $1) \
+             + (SELECT count(*) FROM item_revision WHERE author_id = $1)",
+        )
+        .bind(editor)
+        .fetch_one(&app.db)
+        .await
+        .expect("count what names the account");
+        assert_eq!(theirs, 0);
     });
 }
 

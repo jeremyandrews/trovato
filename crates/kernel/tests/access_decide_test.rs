@@ -2,8 +2,9 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 49 cases (two added by B411, five
-//! by the Kind step, fifteen by the media rule),
+//! `tests/fixtures/access_cases.json` holds 80 cases (two added by B411, five
+//! by the Kind step, fifteen by the media rule, twenty by the comment rule,
+//! eleven by the menu link rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -43,7 +44,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 69, "the fixture holds 69 cases");
+    assert_eq!(cases.len(), 80, "the fixture holds 80 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -103,6 +104,9 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::CommentPluginGrant,
         AccessStep::CommentPluginDeny,
         AccessStep::CommentDeny,
+        AccessStep::LinkAdminister,
+        AccessStep::LinkFollow,
+        AccessStep::LinkDeny,
     ] {
         assert!(
             reached.contains(&format!("{step:?}")),
@@ -260,10 +264,10 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content, media and comment is denied at the Kind step,
-/// whatever the viewer holds, unless the administrator asks; content is
-/// decided as before. Media (kind 5) and comments (kind 1) have their own
-/// rules, below.
+/// Every kind but content, media, comment and menu link is denied at the Kind
+/// step, whatever the viewer holds, unless the administrator asks; content is
+/// decided as before. Media (kind 5), comments (kind 1) and menu links (kind 7)
+/// have their own rules, below.
 #[test]
 fn the_kind_step_closes_every_kind_but_content_media_and_comment() {
     let (_, cases) = cases();
@@ -394,6 +398,77 @@ fn a_comment_is_decided_by_the_comment_rule_alone() {
                 "{} as a comment, host_viewable {host_viewable}, published {published}",
                 case.name
             );
+        }
+    }
+}
+
+/// A menu link (kind 7) is decided by the menu link rule alone. Every case's
+/// facts are read as a link, by a viewer without the permission it names: the
+/// administrator is allowed, and anybody else may only view it, when it is
+/// enabled and they may follow it. With the permission they may view and change
+/// it. No content grant, group, authorship or plugin answer reaches it, the
+/// stage step holds for it as for content, and a link that names no permission
+/// is nobody's.
+#[test]
+fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
+    let (_, cases) = cases();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 7) {
+        for (published, target_viewable, permission) in [
+            (true, true, Some("change these menus")),
+            (true, false, Some("change these menus")),
+            (false, true, Some("change these menus")),
+            (true, true, None),
+        ] {
+            let mut facts = case.facts.clone();
+            facts.item.kind = 7;
+            facts.item.published = published;
+            facts.item.target_viewable = target_viewable;
+            facts.item.menu_permission = permission.map(str::to_string);
+            let stage_closed = facts.stage == StageFacts::Missing
+                || (matches!(
+                    facts.stage,
+                    StageFacts::Found {
+                        visibility: StageVisibilityFact::Internal,
+                        ..
+                    }
+                ) && !facts.viewer.authenticated);
+            let known =
+                ["view", "create", "edit", "update", "delete"].contains(&facts.operation.as_str());
+            let step = |facts: &AccessFacts| {
+                if facts.viewer.admin {
+                    AccessStep::Bypass
+                } else if stage_closed || !known || permission.is_none() {
+                    AccessStep::LinkDeny
+                } else if facts
+                    .viewer
+                    .permissions
+                    .iter()
+                    .any(|p| Some(p.as_str()) == permission)
+                {
+                    AccessStep::LinkAdminister
+                } else if facts.operation == "view" && published && target_viewable {
+                    AccessStep::LinkFollow
+                } else {
+                    AccessStep::LinkDeny
+                }
+            };
+            for holds in [false, true] {
+                if holds {
+                    facts
+                        .viewer
+                        .permissions
+                        .push("change these menus".to_string());
+                }
+                let step = step(&facts);
+                let allowed = step != AccessStep::LinkDeny;
+                assert_eq!(
+                    decide_item_access(&facts),
+                    AccessDecision { allowed, step },
+                    "{} as a menu link, published {published}, target {target_viewable}, \
+                     permission {permission:?}, held {holds}",
+                    case.name
+                );
+            }
         }
     }
 }

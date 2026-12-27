@@ -41,7 +41,7 @@ use trovato_kernel::access::{
     Standing, ViewerFacts, decide_item_access,
 };
 use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
-use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE};
+use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE};
 use trovato_kernel::group::{RoleScope, normalize_operation};
 use trovato_kernel::models::role::well_known;
 use trovato_kernel::permission_model::{
@@ -268,6 +268,12 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         )
 }
 
+/// The permissions a menu link names: a single site's and a hosted site's.
+const MENU_PERMISSIONS: [&str; 2] = ["administer menus", "administer site menus"];
+
+/// The operations the menu link rule knows, the view most of all.
+const LINK_OPERATIONS: [&str; 6] = ["view", "view", "create", "edit", "update", "delete"];
+
 fn item() -> impl Strategy<Value = ItemFacts> {
     (
         uuid(),
@@ -275,14 +281,16 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         uuid(),
         prop::bool::weighted(0.5),
         // Content most draws; media (decided by the media rule) and a comment
-        // (by the comment rule) one in eight each, which `facts()` gives an
+        // (by the comment rule) one in ten each and a menu link (by the menu
+        // link rule) one in twelve, which `facts()` gives an
         // operation and a permission of their rule in four draws of ten;
         // otherwise a registered kind or any other code, which the Kind step
         // denies alike.
         prop_oneof![
-            30 => Just(0_i16),
+            32 => Just(0_i16),
             5 => Just(5_i16),
             5 => Just(1_i16),
+            4 => Just(7_i16),
             1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
@@ -291,9 +299,27 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         // The item it is on is one the viewer may view: read by the comment
         // rule alone.
         prop::bool::weighted(0.7),
+        // The permission a menu link names, none for one of another site, and
+        // whether the viewer may follow it: read by the menu link rule alone.
+        (
+            prop::option::weighted(
+                0.9,
+                prop::sample::select(MENU_PERMISSIONS.to_vec()).prop_map(str::to_string),
+            ),
+            prop::bool::weighted(0.7),
+        ),
     )
         .prop_map(
-            |(id, t, author_id, published, kind, used_by_viewable, host_viewable)| ItemFacts {
+            |(
+                id,
+                t,
+                author_id,
+                published,
+                kind,
+                used_by_viewable,
+                host_viewable,
+                (menu_permission, target_viewable),
+            )| ItemFacts {
                 id,
                 item_type: t.to_string(),
                 author_id,
@@ -301,6 +327,8 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 kind,
                 used_by_viewable,
                 host_viewable,
+                menu_permission,
+                target_viewable,
             },
         )
 }
@@ -522,7 +550,7 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                 if own {
                     item.author_id = viewer.id;
                 }
-                // In four draws of ten, a media item or a comment comes with
+                // In four draws of ten, a media item, a comment or a menu link comes with
                 // an operation and a permission of its rule that decides it,
                 // and the viewer's own content item with a permission that
                 // grants the operation on their own items: `view own
@@ -539,6 +567,11 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                     let (fit_op, permission) = *pick.get(&COMMENT_FITS);
                     op = fit_op;
                     viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == MENU_LINK_CODE {
+                    op = LINK_OPERATIONS[pick.index(LINK_OPERATIONS.len())];
+                    viewer
+                        .permissions
+                        .push(MENU_PERMISSIONS[pick.index(2)].to_string());
                 } else if fitting && item.kind == CONTENT_CODE && own {
                     let permission = if op == "view" && !item.published {
                         "view own unpublished content".to_string()
@@ -824,6 +857,9 @@ steps!(
     CommentPluginGrant,
     CommentPluginDeny,
     CommentDeny,
+    LinkAdminister,
+    LinkFollow,
+    LinkDeny,
 );
 
 // ---------------------------------------------------------------------------
