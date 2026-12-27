@@ -99,6 +99,19 @@
         {% if stage_preview.review_href %}<a class="stage-preview__review" href="{{ stage_preview.review_href }}">{{ t(s="Review and publish") }}</a>{% endif %}
     </div>
     {% endif %}
+    {#- The edit bar of an item page (B657), from routes::item_tasks: only for
+        a signed in viewer who may edit or translate the item. Here for the
+        reason the banner is, and after it: the stage warning stays first.
+        View, Edit, Translate and Revisions, then plugins' own tasks. -#}
+    {%- if item_tasks is defined and item_tasks %}
+    <nav class="item-tasks" aria-label="{{ t(s='Page tasks') }}">
+        <ul class="item-tasks__list">
+            {%- for task in item_tasks %}
+            <li><a href="{{ task.href }}"{% if task.current %} aria-current="page"{% endif %}>{{ t(s=task.title) }}</a></li>
+            {%- endfor %}
+        </ul>
+    </nav>
+    {%- endif %}
     {% block body %}
     <a href="#main-content" class="skip-link">{{ t(s="Skip to main content") }}</a>
 

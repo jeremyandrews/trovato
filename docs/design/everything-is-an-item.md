@@ -280,6 +280,7 @@ or were wrong are marked **changed**.
 | Category tag | item of a type of kind `tag` | content with a name, description and now fields |
 | Form submission | item of a type of kind `form` | content a visitor writes, private by default |
 | User profile | item of a type of kind `profile` | content a person writes about themself |
+| Translation of an item | item of kind `translation`, attached to the item it translates: [translations-as-items.md](translations-as-items.md) | words a person writes, with their own history, drafts and review |
 | Category (the container) | config, the `category` row | a definition |
 | Form (the definition) | config: an item type of kind `form` | a definition |
 | Stage | config: stays a row of the `stages` category | a definition every item row points at |
@@ -1293,6 +1294,12 @@ allows.
 - **BG4l (per site item types)** is needed before a site administrator can
   create a form, comment type, tag type or profile type of the site's own.
 - **The upsert host call** builds on `item_unique` with no schema change.
+- **Translations** become items of a kind of their own (`translation`, code 8),
+  attached by `host_id` as a comment is. The design and its parts are in
+  [translations-as-items.md](translations-as-items.md). No part of this plan
+  adds a table or a history for the translations of its kind, and a listing
+  that means "not a comment" uses that design's standalone predicate, because
+  `kind <> 1` would list translations.
 - **Importers** map comments, terms, users' extra fields and form submissions
   onto items; the migrator's "unmapped" reports for fields on comments, terms
   and users become mappings once the moves land.

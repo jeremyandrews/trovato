@@ -53,7 +53,11 @@ async fn role_with(app: &TestApp, permission: &str) -> Role {
         .await
         .expect("create role");
     common::track_test_role(&app.db, role.id);
-    Role::add_permission(&app.db, role.id, permission)
+    // Written as an older release did: `create content` is refused today.
+    sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
+        .bind(role.id)
+        .bind(permission)
+        .execute(&app.db)
         .await
         .unwrap_or_else(|e| panic!("grant `{permission}`: {e}"));
     role

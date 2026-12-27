@@ -250,7 +250,7 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | --- | --- | --- |
 | `item_list` | read | `access content` |
 | `item_get` | read | `access content` |
-| `item_create` | write | `access content`, then `create content` or `create {type} content` in the handler |
+| `item_create` | write | `access content`, then `create {type} content` in the handler |
 | `item_update` | write | `access content` (object level check in the service) |
 | `item_delete` | destructive | `access content` (object level check in the service) |
 | `item_publish` | write | `publish content` (and the object level check in the service) |
@@ -283,7 +283,7 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `role_list` | read | `administer users`; on a site's own host `administer site members`, that site's own roles only |
 | `role_create` | write | as `role_list` (the every permission setting: an administrator of the network, never on a site) |
 | `role_update` | write | as `role_list` (on a site, a role whose permissions the caller all holds, never `system`) |
-| `role_permissions_set` | write | as `role_list` (only permissions the caller holds; on a site, never `system`, nothing network only, and not what `owner` always keeps) |
+| `role_permissions_set` | write | as `role_list` (only permissions the caller holds; on a site, never `system`, nothing network only, and never `owner`, which holds everything) |
 | `role_delete` | destructive | as `role_list` (a role whose permissions the caller all holds, and none the site keeps) |
 | `user_unlock` | write | `administer users`; on a site's own host `administer site members`, over that site's accounts (an account whose permissions the caller all holds) |
 | `user_password_reset_send` | write | `administer site members`, on a site's own host only (the same accounts) |

@@ -52,7 +52,7 @@ Now add a URL alias so visitors can access it at `/about`:
 - Edit the page and enter `/about` in the **URL Alias** field
 - Save
 
-Visit `http://localhost:3000/about` to see the page rendered with the site header, navigation, and footer.
+Visit `http://localhost:3000/about` to see the page rendered with the site header, navigation, and footer. To change the page you are looking at, click **Edit** in the bar above it: whoever may edit or translate a page sees that bar, and visitors do not.
 
 ## 4. Write Blog Posts
 

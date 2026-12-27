@@ -430,7 +430,7 @@ fn apply_field_decisions(fields: &mut serde_json::Value, decisions: &HashMap<Str
 /// The permission that decides whether a user may set an item's published
 /// state.
 ///
-/// Site-wide rather than per type, matching `create content`, `edit own
+/// Site-wide rather than per type, matching `edit own
 /// content` and `edit any content`. Publishing is one authority over what the
 /// site shows the world; a per-type split would need a permission for every
 /// type a plugin declares, with nothing in the kernel to enumerate them
@@ -1048,26 +1048,19 @@ impl ItemService {
     /// tools and the item host API ask before calling [`Self::create`]: for a
     /// media type, the media rule's create
     /// ([`crate::access::media::may_create_media`]), which no content grant
-    /// reaches; for any other type, `create {item_type} content`, or
-    /// `also_content` (`create content`, which the tools have always taken)
-    /// when the caller passes it. One statement.
+    /// reaches; for any other type, `create {item_type} content` and nothing
+    /// else (B656). One statement.
     ///
     /// # Errors
     ///
     /// The type's kind could not be read.
-    pub async fn may_create_type(
-        &self,
-        item_type: &str,
-        user: &UserContext,
-        also_content: bool,
-    ) -> Result<bool> {
+    pub async fn may_create_type(&self, item_type: &str, user: &UserContext) -> Result<bool> {
         if self.is_media_type(item_type).await? {
             return Ok(crate::access::media::may_create_media(
                 &crate::access::ViewerFacts::of(user),
             ));
         }
-        Ok((also_content && user.can("create content"))
-            || user.can(&format!("create {item_type} content")))
+        Ok(user.can(&format!("create {item_type} content")))
     }
 
     /// Whether `item_type` is a network type of kind media (a site's own
@@ -2610,7 +2603,7 @@ impl ItemService {
             return true;
         }
         item.kind == crate::content::kind::CONTENT_CODE
-            && user.has_permission(TRANSLATE_CONTENT)
+            && user.can(TRANSLATE_CONTENT)
             && self.check_access(item, "view", user).await.unwrap_or(false)
     }
 

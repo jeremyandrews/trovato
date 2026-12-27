@@ -42,7 +42,7 @@ const ALL_SCOPES: &str = "content:read content:write full";
 const EDITOR: &[&str] = &[
     "access content",
     "search content",
-    "create content",
+    "create page content",
     "edit any content",
     "delete any content",
 ];

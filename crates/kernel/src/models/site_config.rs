@@ -295,7 +295,11 @@ impl SiteConfig {
         value: serde_json::Value,
         tenant_id: uuid::Uuid,
     ) -> Result<()> {
+        let unused_keys = (key == "ai_providers").then(|| value.clone());
         Self::set_in(pool, key, value, tenant_id).await?;
+        if let Some(providers) = unused_keys {
+            crate::models::AiProviderKey::keep_only_used(pool, tenant_id, &providers).await?;
+        }
         bump_for_key(key);
         purge_for_key(key);
 
@@ -414,6 +418,11 @@ impl SiteConfig {
     /// settings that can disagree.
     pub async fn delete(pool: &PgPool, key: &str) -> Result<bool> {
         let deleted = Self::delete_in(pool, key).await?;
+        if key == "ai_providers" {
+            let site = crate::models::tenant::DEFAULT_TENANT_ID;
+            crate::models::AiProviderKey::keep_only_used(pool, site, &serde_json::Value::Null)
+                .await?;
+        }
         bump_for_key(key);
         purge_for_key(key);
 

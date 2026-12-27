@@ -6,5 +6,5 @@ name: fixture_writer
 created: "2026-01-01T00:00:00Z"
 permissions:
 - access content
-- create content
+- create page content
 - edit own content

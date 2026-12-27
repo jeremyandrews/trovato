@@ -20,11 +20,10 @@
 
 {% if read_only %}
 <p>{{ t(s="This role is read only: it is what the site's background work may do, and the network's operator sets it.") }}</p>
+{% elif is_owner %}
+<p>{{ t(s="An owner holds every permission of this site, so there is nothing to change here: that way someone can always manage the site. To let somebody do less, give them another role.") }}</p>
 {% else %}
 <p>{{ t(s="Tick what everyone with this role may do, then save. A permission you do not hold yourself is shown as it is, but you cannot give it or take it away.") }}</p>
-{% if is_owner %}
-<p>{{ t(s="Take care with this role: a permission taken from every role you hold is one you can no longer give back. Only the network's operator can.") }}</p>
-{% endif %}
 {% endif %}
 
 {#- Each name and checkbox joins the form `form` through its `form` attribute,
@@ -50,7 +49,7 @@
                         {% if not box.locked %}
                         <input type="hidden" form="{{ form_id }}" name="permname_{{ i }}" value="{{ box.name }}">
                         {% endif %}
-                        <input type="checkbox"{% if box.locked %} disabled{% if not read_only %} aria-describedby="why-{{ i }}"{% endif %}{% else %} form="{{ form_id }}" name="perm_{{ i }}_{{ role.id }}" value="1"{% endif %}{% if box.held %} checked{% endif %} id="perm-{{ i }}">
+                        <input type="checkbox"{% if box.locked %} disabled{% if box.locked == "not_held" %} aria-describedby="why-{{ i }}"{% endif %}{% else %} form="{{ form_id }}" name="perm_{{ i }}_{{ role.id }}" value="1"{% endif %}{% if box.held %} checked{% endif %} id="perm-{{ i }}">
                         <label class="visually-hidden" for="perm-{{ i }}">{{ box.name }}</label>
                     </td>
                     <th scope="row" class="permissions-table__name">
@@ -60,8 +59,6 @@
                         {% endif %}
                         {% if box.locked == "not_held" %}
                         <span class="permissions-table__description" id="why-{{ i }}">{{ t(s="You do not hold this permission.") }}</span>
-                        {% elif box.locked == "always_kept" %}
-                        <span class="permissions-table__description" id="why-{{ i }}">{{ t(s="The owner role always keeps this, so that someone can always manage the site.") }}</span>
                         {% endif %}
                     </th>
                     <td class="permissions-table__provider">{{ t(s=box.provider) }}</td>

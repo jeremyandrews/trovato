@@ -1040,6 +1040,10 @@ impl DirectConfigStorage {
         .execute(&self.pool)
         .await
         .context("failed to save variable")?;
+        if key == "ai_providers" {
+            let site = crate::models::tenant::DEFAULT_TENANT_ID;
+            crate::models::AiProviderKey::keep_only_used(&self.pool, site, value).await?;
+        }
         // Every server drops its in-memory site config (the front page path)
         // and, for a theme key, rebuilds its theme map.
         crate::models::site_config::bump_for_key(key);
@@ -1058,6 +1062,15 @@ impl DirectConfigStorage {
             .execute(&self.pool)
             .await
             .context("failed to delete variable")?;
+        if key == "ai_providers" {
+            let site = crate::tenant_scope::write_tenant();
+            crate::models::AiProviderKey::keep_only_used(
+                &self.pool,
+                site,
+                &serde_json::Value::Null,
+            )
+            .await?;
+        }
         crate::models::site_config::bump_for_key(key);
 
         Ok(result.rows_affected() > 0)

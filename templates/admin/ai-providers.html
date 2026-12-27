@@ -27,8 +27,12 @@
                 <td>{{ t(s=provider.protocol) }}</td>
                 <td><code>{{ provider.base_url }}</code></td>
                 <td>
-                    {% if provider.key_ref_state == "not_configured" %}
-                    <span class="badge badge--warning">{{ t(s="(no env var configured)") }}</span>
+                    {% if provider.key_ref_state == "stored" %}
+                    <span class="badge badge--success">{% if provider.key_last_four %}{{ t(s="Set, ending in {last_four}", last_four=provider.key_last_four) }}{% else %}{{ t(s="Set") }}{% endif %}</span>
+                    {% elif provider.key_ref_state == "stored_unusable" %}
+                    <span class="badge badge--warning">{{ t(s="Enter the key again") }}</span>
+                    {% elif provider.key_ref_state == "not_configured" %}
+                    <span class="badge badge--warning">{{ t(s="No key") }}</span>
                     {% elif provider.key_ref_state == "set" %}
                     <span class="badge badge--success">{{ t(s="{env} (set)", env=provider.api_key_env) }}</span>
                     {% else %}

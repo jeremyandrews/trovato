@@ -16,7 +16,8 @@ uses is set up on the kernel's AI screens, all under **Extend**:
 
 - **AI providers** (`/admin/system/ai-providers`): the services the site may
   call, their models, and which one does chat. AI Assist and field rules both
-  use the chat provider. Keys are named by environment variable, never stored.
+  use the chat provider. A key is stored encrypted
+  or named by environment variable, never both.
 - **AI budgets** (`/admin/system/ai-budgets`): how much AI each role and person
   may use.
 - **AI on and off** (`/admin/system/ai`): turn all AI, or one feature, off. While

@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 131 tables: 91 site, 21 both, 19 operator (write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12, as `comment` became a view, BG11 part 9; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 133 tables: 92 site, 22 both, 19 operator (ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -155,6 +155,7 @@ so 29 are open.
 | `admin_preference` | site | `user_id` | via user | - | a person's admin screen preferences |
 | `ai_conversation` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `ai_proposal` | site | `conversation_id` | via conversation | - | follows its conversation |
+| `ai_provider_key` | both | `tenant_id` | `tenant_id`, resealed | V31 | sealed under `ENCRYPTION_KEY`, bound to the site and the provider's address (B607) |
 | `ai_usage_log` | site | none | via user | V29 | AI spend; budgets read it |
 | `api_tokens` | site | `user_id` | via user | - | moves with its account |
 | `audit_log` | site | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
@@ -324,7 +325,7 @@ move has to plan for:
 | `TEMPLATES_DIR`, `THEMES_DIR`, `STATIC_DIR` | operator | one set for every site; a site's own look cannot live here | V24 |
 | `UPLOADS_DIR`, `FILES_URL`, `FILE_STORAGE`, `S3_*` | operator | where a site's prefix lives; a move copies the prefix between stores | - |
 | `SERVE_UNMANAGED_FILES` | operator | serves unregistered paths on the network host only in `host` mode (S16) | - |
-| `ENCRYPTION_KEY` | operator | seals TOTP secrets (`secret_box.rs`, `models/user_totp.rs`); another install cannot open them | V31 |
+| `ENCRYPTION_KEY` | operator | seals TOTP secrets (`secret_box.rs`, `models/user_totp.rs`) and AI provider keys (`models/ai_provider_key.rs`); another install cannot open them | V31 |
 | `JWT_SECRET` | operator | signs OAuth tokens; a moved site's OAuth clients issue new tokens | - |
 | `SMTP_*`, `SLOT_MAIL_TRANSPORT*`, `MESSAGE_SENDER` | operator | transport; the site's name is the sender name since BG52a | - |
 | `TENANT_RESOLUTION_METHOD`, `NETWORK_HOST`, `BASE_DOMAIN`, `DOMAIN_CHECK_SECRET` | operator | routing; a site's domains are rows (`tenant_domain`) and move | - |
@@ -593,7 +594,9 @@ within each group by what breaks a move.
   by `secret_box.rs` `SecretBox` under `ENCRYPTION_KEY`, and each
   `user_recovery_codes` hash is an HMAC under a key derived from it
   (`services/totp.rs` `hash_recovery_code`); another install can open
-  neither. A sealed secret can be resealed on export, but a recovery code
+  neither. The same holds for `ai_provider_key.sealed` (B607), which a move
+  carries only resealed under the operator's transfer key. A sealed secret
+  can be resealed on export, but a recovery code
   hash cannot be recomputed without the code. Part S27 keys each account's
   recovery code hashes with a random per account key, stored sealed, so the
   key moves like the TOTP secret; part S29 reseals both on export.
@@ -2001,17 +2004,31 @@ with roles and assignments optionally scoped to a site:
   network role holding the storage name a site role needs
   (`anonymous user@<site id>`) stops the insert with an error rather than
   leaving the site without the role.
-- **Seeded roles.** `trovato site create` seeds `owner` (everything on the
-  site's content, its categories, comments, redirects and groups, `bypass
+- **Seeded roles.** `trovato site create` seeds `owner` with `is_admin`, so
+  its holders administer the site (B656; the paragraph after this one). It
+  also lists permissions, for the checks that read what a role lists
+  (everything on the site's content, its categories, comments, redirects and groups, `bypass
   group access`, `administer site members`, `administer site settings` for
   the site's own settings (BG146), `administer site tiles` for its own tiles
   (BG151), `administer site menus` for its own menus (BG79), and `administer site group
   types` for the site's own group types (BG65); not `administer group
   types`, which stays network only because a network group type reaches every
-  site), `author` (create
-  content, edit and delete and publish their own, comments) and `moderator`
-  (moderate comments), and assigns `owner` to the owner. A site adds its own
-  roles, or permissions to one, through `services::site_roles::add_role`.
+  site). `author` (`create {type} content` for each network content type there
+  is at that moment, edit and delete and publish their own, comments) and `moderator`
+  (moderate comments) are seeded beside it, and `owner` is assigned to the
+  owner. A site adds its own roles, or permissions to one, through
+  `services::site_roles::add_role`.
+- **A site's administrator (B656).** `PermissionService` marks a user as
+  `site_admin` when the administrator role they hold is the site's own. There
+  `UserContext::can` answers yes to everything but
+  `models::role::NETWORK_ONLY_PERMISSIONS`, on that site's host alone.
+  `is_admin()` is true for them, so a check that means "administrator of the
+  network" asks `is_network_admin()` (or `PermissionService::is_administrator`),
+  and one that means "of this site" must read rows of that site only. A check
+  asks `can`, not `has_permission`, which reads the stored list and misses an
+  administrator. Only the `owner` role has the setting: no screen, tool or
+  command of a site gives it to another, and nothing is given to or taken from
+  `owner` (`site_roles::refuse_owner_grants`).
 - **Network only permissions.** No site role ever reaches the network's
   shared definitions (item types, gathers and text formats, plugins, access
   rules, stages), the network's accounts, an unfiltered text format, or
