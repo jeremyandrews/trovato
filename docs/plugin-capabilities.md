@@ -204,7 +204,7 @@ count per group do not: `plugins/test_site_queries` does all of them with no
   It names the loaded (enabled) holders; the listing marks every holder on
   disk, enabled or not.
 
-![The admin plugin listing: a note above the table counts the plugins holding raw_sql, and each holder carries a raw SQL mark](images/plugin-listing-raw-sql.png)
+![The admin plugin listing: a note above the table counts the plugins holding raw_sql, each holder carries a raw SQL mark, and each plugin lists the tables it declares](images/plugin-listing-raw-sql.png)
 
 The design, and why `raw_sql` stays one flag rather than a read and a write
 grant, is [plugin-query-surface.md](design/plugin-query-surface.md) (D-60).
