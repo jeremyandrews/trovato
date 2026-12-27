@@ -7,6 +7,60 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Site owners administer their site, and creating content is per type
+
+**Who this affects:** every install with a role that holds `create content`, and
+every network with hosted sites. No downtime, and the previous version can be
+put back.
+
+**What changed:**
+
+- `create content` no longer exists as a role's permission. Who may create an
+  item is decided for each content type, by `create {type} content` (for example
+  `create page content`), in the forms, the API, the MCP tools and plugins. The
+  permission of the same name that a group gives its members is another thing
+  and stays.
+- The `owner` role of every hosted site carries the every permission setting.
+- Deleting a content type takes its permissions from the roles that held them.
+
+**What each role gains and loses when this version migrates:**
+
+| Role | Gains | Loses |
+|---|---|---|
+| `owner` of a hosted site, whatever its label | everything on that site, now and for whatever is added later; nothing that is the network's | nothing |
+| any role of the network that holds `create content`, `system` among them | `create {type} content` for each of the network's content types | `create content` |
+| any role of a site that holds `create content`, `author` among them | the same, and for each of that site's own content types | `create content` |
+| an `anonymous` role that holds `create content` | nothing: a visitor who is not signed in could never create with it | `create content` |
+| every other role | nothing | nothing |
+
+Nobody loses access: a role could create an item of each of those types through
+the tools before. The item forms and the API already asked for the type's own
+permission, so a role that held `create content` alone can now create on them
+too. Look at who that is before you upgrade:
+
+```sql
+SELECT r.machine_name, r.tenant_id FROM roles r
+JOIN role_permissions p ON p.role_id = r.id WHERE p.permission = 'create content';
+```
+
+**What to do afterwards:**
+
+- Take away what a role should not create: untick `create {type} content` for
+  that role on the Permissions page.
+- A content type added from now on is created by administrators alone, on a
+  hosted site its owners, until somebody ticks its permission for another role.
+- In a configuration directory, replace `- create content` in every `role.*.yml`
+  with one line for each type the role may create. `trovato config import`
+  refuses a file that still names it, and says so.
+- A plugin of your own that asks for `create content`, in a route it declares or
+  with `current-user-has-permission`, must ask for `create {type} content`.
+  Until it does, only administrators pass that check.
+- A hosted site created by the previous version while the new one is rolling out
+  may still have `create content` on its roles and an owner without the setting.
+  Run the two statements of the migrations `site_owners_administer_their_site`
+  and `create_content_per_type` again if you created one then; they change
+  nothing on a site that has what it needs.
+
 ## AI provider keys can be stored encrypted
 
 **Who this affects:** nobody who does nothing. Providers that name an

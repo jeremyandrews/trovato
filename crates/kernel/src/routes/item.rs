@@ -1430,7 +1430,7 @@ async fn add_item_form(
     // `create {type} content`, or for a media type the media rule's create.
     if !state
         .items()
-        .may_create_type(&item_type, &user, false)
+        .may_create_type(&item_type, &user)
         .await
         .map_err(|e| AppError::internal_ctx(e, "add item form"))?
     {
@@ -1721,7 +1721,7 @@ async fn create_item(
     // media rule's create.
     if !state
         .items()
-        .may_create_type(&item_type, &user, false)
+        .may_create_type(&item_type, &user)
         .await
         .map_err(|e| AppError::internal_ctx(e, "create item"))?
     {

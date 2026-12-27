@@ -76,7 +76,7 @@ async fn editor(app: &TestApp, prefix: &str) -> Uuid {
         prefix,
         &[
             "access content",
-            "create content",
+            "create page content",
             "edit any content",
             "delete any content",
         ],
@@ -350,7 +350,7 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
             .await
             .unwrap();
         common::track_test_role(&app.db, role.id);
-        Role::add_permission(&app.db, role.id, "create content")
+        Role::add_permission(&app.db, role.id, "create page content")
             .await
             .unwrap();
         Role::assign_to_user(&app.db, user, role.id).await.unwrap();
@@ -380,7 +380,7 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
         // call must not depend on that.
         let record = app.state.users().find_by_id(user).await.unwrap().unwrap();
         let warm = app.state.permissions().user_access(&record).await.unwrap();
-        assert!(warm.permissions.contains("create content"));
+        assert!(warm.permissions.contains("create page content"));
         Role::remove_from_user(&app.db, user, role.id)
             .await
             .unwrap();
@@ -390,7 +390,7 @@ fn a_role_removed_mid_session_takes_effect_on_the_next_mcp_call() {
         tokio::time::sleep(trovato_kernel::cache::generation::SETTLE).await;
         let stale = app.state.permissions().user_access(&record).await.unwrap();
         assert!(
-            stale.permissions.contains("create content"),
+            stale.permissions.contains("create page content"),
             "the cache is stale, as on a server that has not heard of the change"
         );
         assert!(!may_create().await, "the role is gone");
@@ -627,7 +627,7 @@ fn an_administrators_narrow_token_keeps_the_permissions_its_scope_grants() {
                 .unwrap()
         );
         let context = trovato_kernel::routes::helpers::user_context_for(&app.state, &record).await;
-        assert!(context.can("create content"));
+        assert!(context.can("create page content"));
         assert!(!context.can("administer site"));
     });
 }

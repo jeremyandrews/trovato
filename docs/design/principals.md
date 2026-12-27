@@ -64,7 +64,7 @@ decided like anyone else, from the `system` role's grants:
   `delete revisions`); what it does not allow stays.
 
 What the `system` role grants by default is what background work does today:
-`access content`, `search content`, `create content`, `view any content`,
+`access content`, `search content`, `create {type} content`, `view any content`,
 `create any content`, `edit any content`, `delete any content`,
 `bypass group access`, `publish content`, `administer content`,
 `view revisions`, `delete revisions`, `view latest version`,

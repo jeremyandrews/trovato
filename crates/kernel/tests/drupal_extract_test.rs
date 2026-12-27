@@ -233,7 +233,6 @@ async fn extract_writes_config_that_imports_and_reports_the_rest() {
         perms,
         vec![
             "access content",
-            "create content",
             "edit own content",
             "use basic_html",
             "use full_html"

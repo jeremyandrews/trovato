@@ -368,10 +368,12 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
     let pool = db.pool();
     let old_site = site(pool, "bg15f_before").await;
     // As the release before the move made a site: no role of it has a media
-    // permission, and one of its own types is named like a permission's end.
+    // permission, nor the author one for the type `media` of that schema, and
+    // one of its own types is named like a permission's end.
     sqlx::query(
         "DELETE FROM role_permissions p USING roles r WHERE r.id = p.role_id \
-           AND r.tenant_id = $1 AND (p.permission LIKE '% media' OR p.permission = 'access media overview')",
+           AND r.tenant_id = $1 AND (p.permission LIKE '% media' \
+                OR p.permission IN ('access media overview', 'create media content'))",
     )
     .bind(old_site)
     .execute(pool)
@@ -802,10 +804,11 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
         grants(pool, new_site, "owner").await,
         "an existing owner holds what a new one does"
     );
-    assert_eq!(
-        grants(pool, old_site, "author").await,
-        grants(pool, new_site, "author").await
-    );
+    // A new site's author starts with the content types there are then: the
+    // one added after the old site was made is not its author's.
+    let mut author = grants(pool, old_site, "author").await;
+    assert!(author.insert("create bg15f_page content".to_string()));
+    assert_eq!(author, grants(pool, new_site, "author").await);
 
     // The public grid is gone.
     let left: (i64, i64) = sqlx::query_as(
