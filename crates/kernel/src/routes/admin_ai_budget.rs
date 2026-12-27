@@ -448,15 +448,13 @@ async fn save_budget_config(
             // Provider IDs are UUIDs (36 chars), role names may contain underscores
             if let (Some(provider_id), Some(role_name)) = (rest.get(..36), rest.get(37..))
                 && !role_name.is_empty()
+                && !value.trim().is_empty()
+                && let Ok(limit) = value.trim().parse::<u64>()
             {
-                if !value.trim().is_empty()
-                    && let Ok(limit) = value.trim().parse::<u64>()
-                {
-                    defaults
-                        .entry(provider_id.to_string())
-                        .or_default()
-                        .insert(role_name.to_string(), limit);
-                }
+                defaults
+                    .entry(provider_id.to_string())
+                    .or_default()
+                    .insert(role_name.to_string(), limit);
             }
         }
     }
