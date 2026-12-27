@@ -30,8 +30,8 @@ const HOST: &str = "item-edit-bar.test";
 const TRANSLATION: &str = "trovato_content_translation";
 /// Registers a tab beside an item's own (`/admin/content/:id`) that needs
 /// [`TASK_PERMISSION`], and one that needs none.
-const TASK_PLUGIN: &str = "test_menu_entries";
-const TASK_PERMISSION: &str = "see test menu extra";
+const TASK_PLUGIN: &str = "test_item_tabs";
+const TASK_PERMISSION: &str = "see test item tab";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 

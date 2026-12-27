@@ -1,0 +1,17 @@
+[package]
+name = "test_item_tabs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "B657 test fixture: two tabs beside an item's own, one gated, one open"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
