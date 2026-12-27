@@ -40,9 +40,9 @@
 //! change of the plugin's site policy calls it on each site the change adds
 //! or removes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use anyhow::Context;
 use sea_query::{Alias, PostgresQueryBuilder, Table};
@@ -508,7 +508,7 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
     if applied.is_empty() && !status::tap_install_called(pool, plugin).await? {
         return Ok(Outcome::default());
     }
-    let discovered = PluginRuntime::discover_plugins(state.plugins_dirs()).await;
+    let discovered = PluginRuntime::discover_to_uninstall(state.plugins_dirs()).await;
     let found = discovered.get(plugin);
     let tables = owned_tables(plugin, found, &discovered, &applied).await?;
 
@@ -565,67 +565,13 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
     })
 }
 
-/// `sql` with its `--` and `/* */` comments taken out, string literals kept.
-fn without_comments(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            out.push(c);
-            if c == '\'' {
-                in_string = false;
-            }
-            continue;
-        }
-        match (c, chars.peek()) {
-            ('\'', _) => {
-                in_string = true;
-                out.push(c);
-            }
-            ('-', Some('-')) => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            ('/', Some('*')) => {
-                chars.next();
-                let mut last = ' ';
-                for next in chars.by_ref() {
-                    if last == '*' && next == '/' {
-                        break;
-                    }
-                    last = next;
-                }
-                out.push(' ');
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// The tables `sql` creates, by their folded (lower case) names.
 fn created_tables(sql: &str) -> Vec<String> {
-    super::db_policy::extract_created_tables(&without_comments(sql))
+    super::db_policy::extract_created_tables(&super::kernel_tables::without_comments(sql))
         .into_iter()
         .map(|table| table.to_lowercase())
         .collect()
 }
-
-/// The tables the kernel's own migrations create, and its migration ledger:
-/// never a plugin's to drop, whatever its migrations say.
-static KERNEL_TABLES: LazyLock<HashSet<String>> = LazyLock::new(|| {
-    let mut tables: HashSet<String> = crate::db::migrator()
-        .iter()
-        .flat_map(|m| created_tables(m.sql.as_str()))
-        .collect();
-    tables.insert("_sqlx_migrations".to_string());
-    tables
-});
 
 /// The tables `plugin`'s applied migrations created and it alone owns, in
 /// the order to drop them. Refused when they cannot be known.
@@ -671,7 +617,11 @@ async fn owned_tables(
             }
         }
     }
-    Ok(select_owned(created, &KERNEL_TABLES, &others))
+    Ok(select_owned(
+        created,
+        super::kernel_tables::kernel_tables(),
+        &others,
+    ))
 }
 
 /// Of `created` (in creation order), the tables neither the kernel nor
@@ -679,7 +629,7 @@ async fn owned_tables(
 /// reference an earlier one.
 fn select_owned(
     created: Vec<String>,
-    kernel: &HashSet<String>,
+    kernel: &BTreeSet<String>,
     others: &HashSet<String>,
 ) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -1049,7 +999,11 @@ mod tests {
         );
         let others: HashSet<String> = ["shared_one".to_string()].into();
         assert_eq!(
-            select_owned(created, &KERNEL_TABLES, &others),
+            select_owned(
+                created,
+                crate::plugin::kernel_tables::kernel_tables(),
+                &others
+            ),
             vec!["b_second", "a_first"]
         );
     }
@@ -1063,17 +1017,12 @@ mod tests {
             "plugin_status",
             "_sqlx_migrations",
         ] {
-            assert!(KERNEL_TABLES.contains(table), "{table}");
+            assert!(
+                crate::plugin::kernel_tables::is_kernel_table(table),
+                "{table}"
+            );
         }
         // A plugin's own table, even one the db policy protects.
-        assert!(!KERNEL_TABLES.contains("webhook"));
-    }
-
-    #[test]
-    fn a_comment_marker_inside_a_string_is_kept() {
-        assert_eq!(
-            without_comments("SELECT '--x', 1 -- gone\n/* gone */ 2"),
-            "SELECT '--x', 1 \n  2"
-        );
+        assert!(!crate::plugin::kernel_tables::is_kernel_table("webhook"));
     }
 }
