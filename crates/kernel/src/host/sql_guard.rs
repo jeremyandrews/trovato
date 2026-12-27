@@ -37,7 +37,7 @@
 //! two read a statement differently, a table can stand where this module never
 //! sees it, so every such place that is known is refused rather than judged:
 //! text the parser leaves over, a reserved word it takes for a name
-//! ([`RESERVED`]), and tokens the two split differently ([`check_tokens`]).
+//! (`RESERVED`), and tokens the two split differently (`check_tokens`).
 
 use std::ops::ControlFlow;
 

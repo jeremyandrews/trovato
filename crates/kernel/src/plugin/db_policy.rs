@@ -23,12 +23,12 @@
 //! the server keeps for itself (`pg_...`, `_sqlx...`, `information_schema`), is
 //! closed in structured calls and in raw SQL ([`DbPolicy::is_closed`]). Data the
 //! kernel holds is reached through the host interface made for it. The only way
-//! past that is one entry of [`EXCEPTIONS`]: one plugin, one table, to read or
+//! past that is one entry of `EXCEPTIONS`: one plugin, one table, to read or
 //! to write, with the reason beside it. Another plugin's table is not closed by
 //! this rule: a structured call needs it declared, raw SQL does not.
 //!
 //! A manifest that declares a closed table without an exception is refused at
-//! load ([`refuse_closed_declarations`]). A migration that says `CREATE TABLE
+//! load (`refuse_closed_declarations`). A migration that says `CREATE TABLE
 //! IF NOT EXISTS` with a kernel table's name still runs, because a table can
 //! move from a plugin to the kernel and the plugin's old migration must not
 //! break; it opens nothing.
@@ -159,7 +159,7 @@ pub fn extract_created_tables(sql: &str) -> Vec<String> {
 pub const TABLE_PROTECTED: &str = "table-protected";
 
 /// Tables no plugin may reach through any `db` host function, whatever its
-/// manifest or its migrations say, and that no entry of [`EXCEPTIONS`] opens to
+/// manifest or its migrations say, and that no entry of `EXCEPTIONS` opens to
 /// raw SQL.
 ///
 /// Every kernel table is closed to plugins ([`super::kernel_tables`]); these are
@@ -348,7 +348,7 @@ fn closed_by_default(table: &str) -> bool {
     is_protected_table(table) || is_reserved_name(table) || is_kernel_table(table)
 }
 
-/// What `plugin` may do with a closed `table`, when [`EXCEPTIONS`] lists it.
+/// What `plugin` may do with a closed `table`, when `EXCEPTIONS` lists it.
 fn exception(plugin: &str, table: &str) -> Option<TableAccess> {
     let bare = bare_name(table);
     EXCEPTIONS
@@ -434,7 +434,7 @@ pub struct DbPolicy {
     raw_sql: bool,
     /// The tables the plugin declares per site (`site_tables`, BG54a).
     site_tables: HashSet<String>,
-    /// The closed tables opened to this plugin ([`EXCEPTIONS`]), lower case.
+    /// The closed tables opened to this plugin (`EXCEPTIONS`), lower case.
     exceptions: HashMap<String, TableAccess>,
 }
 
@@ -465,7 +465,7 @@ impl DbPolicy {
         }
     }
 
-    /// This policy with `table` opened as an entry of [`EXCEPTIONS`] would, for
+    /// This policy with `table` opened as an entry of `EXCEPTIONS` would, for
     /// a unit test of something else over a kernel table.
     #[cfg(test)]
     pub(crate) fn opening(mut self, table: &str, access: TableAccess) -> Self {
@@ -544,7 +544,7 @@ impl DbPolicy {
 
     /// Whether using `table` as `access` is closed to this plugin: a kernel
     /// table, a name the server keeps for itself or a protected table, with no
-    /// entry of [`EXCEPTIONS`] that covers it. Raw SQL asks only this, and of a
+    /// entry of `EXCEPTIONS` that covers it. Raw SQL asks only this, and of a
     /// protected table it does not ask at all.
     pub fn is_closed(&self, table: &str, access: TableAccess) -> bool {
         closed_by_default(table)

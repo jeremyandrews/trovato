@@ -11,7 +11,7 @@
 //! table and view they create, rename and drop. `plugin_kernel_tables_test` compares
 //! the result with a freshly migrated database, so a migration that makes a
 //! table in a way this reading misses fails there, and is then named in
-//! [`UNREAD`].
+//! `UNREAD`.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
