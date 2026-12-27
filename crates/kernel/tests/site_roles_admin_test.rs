@@ -955,13 +955,13 @@ fn a_role_of_another_site_or_the_network_answers_like_no_role() {
         owner
             .submit(ADD, ROLE_FORM, ADD, "name=All&machine_name=all&is_admin=1")
             .await;
-        let admins: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE tenant_id = $1 AND is_admin")
+        let admins: Vec<String> =
+            sqlx::query_scalar("SELECT machine_name FROM roles WHERE tenant_id = $1 AND is_admin")
                 .bind(a.tenant)
-                .fetch_one(&app().db)
+                .fetch_all(&app().db)
                 .await
                 .unwrap();
-        assert_eq!(admins, 0);
+        assert_eq!(admins, ["owner"], "the site's owner role alone, as seeded");
         let shown = tenant_scope::scope(scope_of(a.tenant), async {
             let tool = tools::registry().get("role_create").unwrap();
             serde_json::to_string(&tool.descriptor()).unwrap()
@@ -971,29 +971,40 @@ fn a_role_of_another_site_or_the_network_answers_like_no_role() {
     });
 }
 
-/// An owner grants and revokes only what they hold and what a site role may
-/// hold, whatever they post, and renames or deletes only a role they cover.
+/// Someone who manages a site's people and is not an owner grants and revokes
+/// only what they hold and what a site role may hold, whatever they post, and
+/// renames or deletes only a role they cover.
 #[test]
 fn an_owner_hands_out_only_what_they_hold() {
     run_test(async {
         let a = seed_site("bg145g").await;
-        // A permission a site role may hold, and the owner role does not.
+        // They list what the owner role lists, without its setting.
+        site_roles::add_role(
+            &app().db,
+            &a.machine,
+            "deputy",
+            site_roles::OWNER_PERMISSIONS,
+        )
+        .await
+        .unwrap();
+        let deputy = person(&a, "deputy", &["deputy"]).await;
+        // A permission a site role may hold, and the deputy's does not.
         let lacked = "set item retention";
         site_roles::add_role(&app().db, &a.machine, "keeper", &[lacked, "access content"])
             .await
             .unwrap();
         let keeper = role_id(&a, "keeper").await;
-        let owner = Browser::sign_in(&a.host, "owner").await;
-        let agent = Agent::new(a.tenant, a.owner).await;
-        let desk = owner.add_role(&a, "Desk", "desk").await;
+        let deputy_browser = Browser::sign_in(&a.host, "deputy").await;
+        let agent = Agent::new(a.tenant, deputy.id).await;
+        let desk = deputy_browser.add_role(&a, "Desk", "desk").await;
 
         // Shown as it is, disabled, with the reason; what no site role may
         // hold is not offered at all.
-        let page = owner.page(&grid_of(keeper)).await;
+        let page = deputy_browser.page(&grid_of(keeper)).await;
         let shown = box_of(&page, lacked);
         assert!(shown.checked && shown.disabled, "{shown:?}");
         assert!(page.contains("You do not hold this permission"));
-        let shown = box_of(&owner.page(&grid_of(desk)).await, lacked);
+        let shown = box_of(&deputy_browser.page(&grid_of(desk)).await, lacked);
         assert!(!shown.checked && shown.disabled, "{shown:?}");
         for b in boxes(&page) {
             assert!(
@@ -1006,7 +1017,7 @@ fn an_owner_hands_out_only_what_they_hold() {
 
         // They may still change the boxes they do hold on it.
         saved(
-            &owner
+            &deputy_browser
                 .set(keeper, &["view revisions"], &["access content"])
                 .await,
         );
@@ -1019,7 +1030,8 @@ fn an_owner_hands_out_only_what_they_hold() {
             "use ai",
             "made up",
         ] {
-            let answer = forged_grid(&owner, desk, desk, &[permission], &[permission]).await;
+            let answer =
+                forged_grid(&deputy_browser, desk, desk, &[permission], &[permission]).await;
             assert!(
                 answer.status.is_client_error(),
                 "{permission}: {}",
@@ -1033,7 +1045,7 @@ fn an_owner_hands_out_only_what_they_hold() {
                 .await;
             assert!(held(desk).await.is_empty(), "{permission}");
         }
-        let answer = forged_grid(&owner, desk, keeper, &[lacked], &[]).await;
+        let answer = forged_grid(&deputy_browser, desk, keeper, &[lacked], &[]).await;
         assert_eq!(answer.status, StatusCode::FORBIDDEN);
         let error = agent
             .refused("role_permissions_set", set_input(keeper, &[lacked], &[]))
@@ -1041,13 +1053,13 @@ fn an_owner_hands_out_only_what_they_hold() {
         assert!(matches!(error, ToolError::Forbidden { .. }), "{error}");
         // A refused part refuses the whole.
         let both = ["access content", lacked];
-        forged_grid(&owner, desk, desk, &both, &both).await;
+        forged_grid(&deputy_browser, desk, desk, &both, &both).await;
         assert!(held(desk).await.is_empty());
 
         for what in ["edit", "delete"] {
             let path = format!("{ROLES}/{keeper}/{what}");
             assert_eq!(
-                owner.get(&path).await.status,
+                deputy_browser.get(&path).await.status,
                 StatusCode::FORBIDDEN,
                 "{what}"
             );
@@ -1056,10 +1068,10 @@ fn an_owner_hands_out_only_what_they_hold() {
             } else {
                 DELETE_FORM
             };
-            let html = owner.page(&format!("{ROLES}/{desk}/{what}")).await;
+            let html = deputy_browser.page(&format!("{ROLES}/{desk}/{what}")).await;
             let body = format!("{}&name=Mine", form_fields(&html, form));
             assert_eq!(
-                owner.post(&path, body).await.status,
+                deputy_browser.post(&path, body).await.status,
                 StatusCode::FORBIDDEN,
                 "{what}"
             );

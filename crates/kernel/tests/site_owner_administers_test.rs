@@ -119,6 +119,7 @@ async fn seed_site(label: &str) -> Site {
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM mail_outbox WHERE tenant_id = $1",
+            "DELETE FROM menu_link WHERE tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM site_item_type WHERE tenant_id = $1",
             "DELETE FROM site_text_format WHERE tenant_id = $1",
@@ -967,6 +968,119 @@ fn the_owner_role_holds_everything_and_is_not_edited() {
 // ---------------------------------------------------------------------------
 // What an owner cannot do
 // ---------------------------------------------------------------------------
+
+/// What the network keeps to itself that an administrator used to reach: a
+/// lock on another site's item, and a menu link to a page of the network's.
+#[test]
+fn an_owner_reaches_no_other_sites_lock_and_no_network_page() {
+    run_test(async {
+        let app = app();
+        app.ensure_plugin_enabled("trovato_content_locking").await;
+        common::ensure_plugin_tables(app, "trovato_content_locking");
+        let a = seed_site("b656k").await;
+        let b = seed_site("b656l").await;
+        let owner = Browser::sign_in(&a.host, "owner").await;
+        let csrf = attribute(
+            owner
+                .page("/admin")
+                .await
+                .split("name=\"csrf-token\"")
+                .nth(1)
+                .expect("a csrf meta tag"),
+            "content",
+        )
+        .unwrap();
+        for (site, status) in [(&b, StatusCode::NOT_FOUND), (&a, StatusCode::OK)] {
+            let item = tenant_scope::scope(scope_of(site.tenant), async {
+                trovato_kernel::models::Item::create(
+                    &app.db,
+                    trovato_kernel::models::CreateItem {
+                        item_type: "page".to_string(),
+                        title: "Locked".to_string(),
+                        author_id: site.owner,
+                        status: Some(0),
+                        promote: None,
+                        sticky: None,
+                        fields: None,
+                        stage_id: None,
+                        language: None,
+                        log: None,
+                    },
+                )
+                .await
+                .expect("an item")
+            })
+            .await;
+            let (db, id) = (app.db.clone(), item.id.to_string());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM editing_lock WHERE entity_id = $1")
+                    .bind(id)
+                    .execute(&db)
+                    .await;
+            });
+            let lock = || async {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM editing_lock WHERE entity_id = $1)",
+                )
+                .bind(item.id.to_string())
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+            };
+            app.state
+                .content_lock()
+                .expect("content locking is on")
+                .acquire("item", &item.id.to_string(), site.owner)
+                .await
+                .expect("a lock");
+            assert!(lock().await);
+            let answer = owner
+                .send(
+                    Request::post("/api/v1/lock/break")
+                        .header("content-type", "application/json")
+                        .header("x-csrf-token", &csrf),
+                    json!({ "entity_type": "item", "entity_id": item.id }).to_string(),
+                )
+                .await;
+            assert_eq!(answer.status, status, "{}", answer.body);
+            assert_eq!(lock().await, status == StatusCode::NOT_FOUND);
+        }
+
+        // A link to a page an owner may open, and one to a page of the network's.
+        for path in ["/admin/people", "/admin/plugins"] {
+            sqlx::query(
+                "INSERT INTO menu_link \
+                 (id, menu_name, path, title, stage_id, created, changed, tenant_id) \
+                 VALUES ($1, 'b656', $2, $2, $3, 0, 0, $4)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(path)
+            .bind(trovato_kernel::models::stage::LIVE_STAGE_ID)
+            .bind(a.tenant)
+            .execute(&app.db)
+            .await
+            .expect("a menu link");
+        }
+        let account = User::find_by_id(&app.db, a.owner).await.unwrap().unwrap();
+        let shown: Vec<String> = tenant_scope::scope(scope_of(a.tenant), async {
+            let viewer =
+                trovato_kernel::routes::helpers::user_context_for(&app.state, &account).await;
+            trovato_kernel::menu::navigation::config_menus(
+                &app.state,
+                trovato_kernel::models::stage::LIVE_STAGE_ID,
+                "en",
+            )
+            .await
+            .links_viewer_may_follow(&app.state, &viewer)
+            .into_iter()
+            .filter(|l| l.menu_name == "b656")
+            .map(|l| l.path)
+            .collect()
+        })
+        .await;
+        assert_eq!(shown, ["/admin/people"]);
+    });
+}
 
 /// A's owner is nobody on the network host and on B, and on A holds no
 /// permission that is the network's, by session or by any token.

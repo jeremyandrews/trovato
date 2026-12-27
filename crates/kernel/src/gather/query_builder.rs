@@ -2864,6 +2864,32 @@ mod tests {
         assert!(!sql.contains("is_public"), "admin sees all rows: {sql}");
     }
 
+    /// A site's own administrator sees all of the site's rows, and of a table
+    /// that is read for no one site only the published ones (B656).
+    #[test]
+    fn record_gather_shows_a_sites_administrator_only_their_sites_drafts() {
+        use crate::tap::UserContext;
+        let build = |tenant: Option<Uuid>| {
+            let def = QueryDefinition {
+                base_table: "conf_records".to_string(),
+                stage_aware: false,
+                record_type: Some("conference".to_string()),
+                ..Default::default()
+            };
+            let owner =
+                UserContext::administrator(uuid::Uuid::now_v7(), Vec::new()).with_site_admin(true);
+            let mut builder = GatherQueryBuilder::new(def, LIVE_STAGE_ID)
+                .with_viewer(Some(owner))
+                .with_record_published(Some("is_public".to_string()));
+            if let Some(tenant) = tenant {
+                builder = builder.with_tenant(tenant);
+            }
+            builder.build(1, 10)
+        };
+        assert!(build(None).contains("is_public"));
+        assert!(!build(Some(Uuid::now_v7())).contains("is_public"));
+    }
+
     #[test]
     fn record_gather_always_published_emits_no_predicate() {
         use crate::tap::UserContext;

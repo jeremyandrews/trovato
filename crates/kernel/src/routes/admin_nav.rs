@@ -226,10 +226,10 @@ impl Gate {
                     || crate::access::media::may_create_media(&crate::access::ViewerFacts::of(
                         viewer,
                     ))
-                    || viewer
-                        .permissions
-                        .iter()
-                        .any(|p| p.starts_with("create ") && p.ends_with(" content"))
+                    || viewer.permissions.iter().any(|p| {
+                        p.strip_prefix("create ")
+                            .is_some_and(|rest| rest.ends_with(" content"))
+                    })
             }
             Self::ManagesPeople => viewer.can(crate::services::people::permission_here()),
             Self::ManagesSettings => viewer.can(crate::services::site_settings::permission_here()),
@@ -2912,6 +2912,20 @@ mod tests {
             !hrefs(&sidebar(&holder, &[], "/admin", &[])).contains(&"/admin/plugins".to_string())
         );
     }
+
+    /// A gate that asks for the administrator means the network's: a site's
+    /// own administrator, its owner, is offered no such page (B656).
+    #[test]
+    fn a_sites_own_administrator_passes_no_administrator_gate() {
+        let owner = UserContext::administrator(Uuid::now_v7(), Vec::new()).with_site_admin(true);
+        let network = UserContext::administrator(Uuid::now_v7(), Vec::new());
+        assert!(!Gate::Administrator.admits(&owner));
+        assert!(Gate::Administrator.admits(&network));
+        assert!(Gate::CreatesContent.admits(&owner));
+        assert!(!Gate::CreatesContent.admits(&viewer(&["create content"])));
+        assert!(Gate::CreatesContent.admits(&viewer(&["create page content"])));
+    }
+
     /// Every plugin a link waits for is one the route gate knows, by the name
     /// `AppState::enabled_plugins` holds. `"comments"` and `"categories"` were
     /// not, and hid both screens from everyone.

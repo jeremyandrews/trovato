@@ -6815,14 +6815,13 @@ impl ItemService {
     /// The workflow half: a transition from `from` to `to` whose permission the
     /// user holds. The other half, that the user may edit the item (a plugin's
     /// Deny included), is the caller's, decided before this is asked. An
-    /// administrator may move any item to any stage that exists; the stages are
-    /// the network's, so a site's own administrator is held to the workflow as
-    /// everyone else is. A stage that does not exist is never a target.
+    /// administrator may move any item to any stage that exists. A stage that
+    /// does not exist is never a target.
     fn may_move(view: &StageView, from: Uuid, to: Uuid, user: &UserContext) -> bool {
         if view.stage(to).is_none() {
             return false;
         }
-        if user.is_network_admin() {
+        if user.is_admin() {
             return true;
         }
         view.workflow().allows(from, to, user)
@@ -6858,7 +6857,7 @@ impl ItemService {
     /// non-administrator nothing else), so the cost follows the transitions
     /// rather than every pair of stages.
     pub fn stages_movable_to(view: &StageView, user: &UserContext) -> Vec<Stage> {
-        let targets: HashSet<Uuid> = if user.is_network_admin() {
+        let targets: HashSet<Uuid> = if user.is_admin() {
             match view.stages() {
                 [first, second, ..] => view
                     .stages()

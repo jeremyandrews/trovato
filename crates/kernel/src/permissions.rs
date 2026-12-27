@@ -597,6 +597,23 @@ mod tests {
         assert!(ctx.can("access content"));
     }
 
+    /// Nothing of the network's comes with a site's administrator role: not
+    /// outside the site's scope, and not through a narrowed token (B656).
+    #[test]
+    fn a_site_administrator_holds_nothing_of_the_networks() {
+        let whole =
+            context_from_permissions(&user(Uuid::now_v7()), perms(&[]), true).with_site_admin(true);
+        let narrowed = whole
+            .clone()
+            .limited_to(Some(crate::auth_scope::Scope::ContentRead));
+        for permission in crate::models::role::NETWORK_ONLY_PERMISSIONS {
+            assert!(!whole.can(permission), "{permission}");
+            assert!(!narrowed.can(permission), "{permission}");
+        }
+        assert!(narrowed.can("access content"));
+        assert!(!narrowed.can("create page content"));
+    }
+
     #[test]
     fn administer_site_alone_does_not_make_an_administrator() {
         // BL-33: the string was the marker `is_admin()` read, so a role holding
