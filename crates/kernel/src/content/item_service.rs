@@ -3006,7 +3006,7 @@ impl ItemService {
                 return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
             }
             Some(crate::content::kind::TAG_CODE) => {
-                return Box::pin(self.update_tag_item(id, input, stage, user)).await;
+                return Box::pin(self.update_tag_item(id, input, stage, expected, user)).await;
             }
             _ => {}
         }

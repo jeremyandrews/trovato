@@ -1104,21 +1104,29 @@ impl Item {
 
         // It leaves the counts first, in this transaction.
         let freed = crate::aggregate::release(tx, &[id]).await?;
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM item WHERE id = $1{}",
+        // The tags it was a parent of (BG11 part 12), read in the statement's
+        // own snapshot, before the cascade takes their edges.
+        let (deleted, children): (bool, Vec<Uuid>) = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH gone AS (DELETE FROM item WHERE id = $1{} RETURNING id) \
+             SELECT EXISTS (SELECT 1 FROM gone), \
+                    ARRAY(SELECT tag_id FROM item_tag_parent WHERE parent_id = $1)",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await
         .context("failed to delete item")?;
-        if result.rows_affected() > 0 {
+        if deleted {
             // Its comments went with it, and their counts go too.
             crate::content::comment_kind::release_hosts(tx, &[id]).await?;
+            // Its children lose it as a parent, in their field too.
+            if !children.is_empty() {
+                crate::content::tag_kind::forget_parent(tx, &children).await?;
+            }
         }
         freed.recount(tx).await?;
 
-        Ok(result.rows_affected() > 0)
+        Ok(deleted)
     }
 
     /// The item's Live history, newest first: every revision made on Live

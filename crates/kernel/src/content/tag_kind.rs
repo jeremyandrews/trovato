@@ -24,7 +24,7 @@
 //! - no change makes a tag its own ancestor ([`CYCLE`]).
 //!
 //! A write that changes a tag's parents first locks its category's row
-//! (`FOR UPDATE`), and only then reads the tree, so two changes that would
+//! (`FOR NO KEY UPDATE`), and only then reads the tree, so two changes that would
 //! make a cycle together are made one after the other, and the second is
 //! refused. [`ItemService`]'s tag writes take that lock as their
 //! transaction's first statement, before the tag's own row, so two of them
@@ -175,10 +175,11 @@ pub struct TagItem {
 
 /// Where a page of a category's tags in order ends: the last tag's weight,
 /// label and id.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TagCursor {
-    /// The weight as the order reads it.
-    pub weight: i64,
+    /// The weight as the order reads it, which an import may have stored
+    /// with a fraction.
+    pub weight: f64,
     /// The label.
     pub label: String,
     /// The id.
@@ -268,7 +269,7 @@ pub fn in_order_sql(after: bool) -> String {
         String::new()
     };
     format!(
-        "SELECT {}, {WEIGHT_SQL}::bigint FROM item i \
+        "SELECT {}, {WEIGHT_SQL}::float8 FROM item i \
          WHERE i.category_id = $2 AND i.tenant_id = $1 AND i.kind = 2{past} \
          ORDER BY {WEIGHT_SQL}, i.title, i.id LIMIT $3",
         columns()
@@ -372,7 +373,7 @@ fn refusal(code: &'static str, message: &str) -> anyhow::Error {
     InvalidFieldValues(vec![FieldValueError::coded(PARENT, code, message)]).into()
 }
 
-/// Lock the category of the tag item `id` (`FOR UPDATE`) and read its
+/// Lock the category of the tag item `id` (`FOR NO KEY UPDATE`) and read its
 /// `hierarchy`, with the tag's category and site. `None` when the row has no
 /// category, or one its site does not see.
 async fn lock_category_of(
@@ -383,7 +384,7 @@ async fn lock_category_of(
         "SELECT c.id, i.tenant_id, c.hierarchy FROM item i \
          JOIN category c ON c.id = i.category_id \
               AND (c.tenant_id = i.tenant_id OR c.tenant_id = $2) \
-         WHERE i.id = $1 FOR UPDATE OF c",
+         WHERE i.id = $1 FOR NO KEY UPDATE OF c",
     )
     .bind(id)
     .bind(DEFAULT_TENANT_ID)
@@ -481,6 +482,31 @@ pub(crate) async fn row_effects(
     write_edges(conn, new.id, tenant, &wanted).await
 }
 
+/// The tags `children` lost a parent with its item, whose delete
+/// ([`Item::delete_in`], every delete's) took their edges: each one's `parent`
+/// field, the source the edges are an index of, becomes the parents its edges
+/// still name, whatever shape it held them in.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn forget_parent(conn: &mut PgConnection, children: &[Uuid]) -> Result<()> {
+    sqlx::query(
+        "UPDATE item c SET fields = CASE \
+             WHEN EXISTS (SELECT 1 FROM item_tag_parent e WHERE e.tag_id = c.id) \
+             THEN jsonb_set(c.fields, '{parent}', \
+                  (SELECT jsonb_agg(e.parent_id::text ORDER BY e.parent_id) \
+                   FROM item_tag_parent e WHERE e.tag_id = c.id)) \
+             ELSE c.fields - 'parent' END \
+         WHERE c.id = ANY($1) AND c.kind = 2",
+    )
+    .bind(children)
+    .execute(conn)
+    .await
+    .context("failed to drop a deleted tag from its children's parents")?;
+    Ok(())
+}
+
 /// Make tag `id`'s rows of `item_tag_parent` exactly `parents`.
 async fn write_edges(
     conn: &mut PgConnection,
@@ -503,9 +529,12 @@ async fn write_edges(
     Ok(())
 }
 
-/// Lock category `id` (`FOR UPDATE`), the first statement of a tag write.
+/// Lock category `id`, the first statement of a tag write. `FOR NO KEY
+/// UPDATE`, which two tag writes of one category cannot both hold, and which
+/// lets a row that names the category (a tag of `category_tag`) be written
+/// meanwhile.
 async fn lock_category(conn: &mut PgConnection, id: &str) -> Result<()> {
-    sqlx::query("SELECT 1 FROM category WHERE id = $1 FOR UPDATE")
+    sqlx::query("SELECT 1 FROM category WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .execute(conn)
         .await
@@ -705,8 +734,14 @@ impl ItemService {
 
     /// A slug for `label` that no tag of `category` on this site has: the
     /// label's own, else the first free of `label-1` to `label-100`; `None`
-    /// when the label slugifies to nothing or every one is taken.
-    async fn free_tag_slug(&self, category: &str, label: &str) -> Result<Option<String>> {
+    /// when the label slugifies to nothing or every one is taken. Read on
+    /// `conn` under the category's lock, so two tags made at once never pick
+    /// one slug.
+    async fn free_tag_slug(
+        conn: &mut PgConnection,
+        category: &str,
+        label: &str,
+    ) -> Result<Option<String>> {
         let mut base = crate::services::pathauto::slugify(label);
         if base.len() > SLUG_MAX {
             base.truncate(SLUG_MAX);
@@ -727,7 +762,7 @@ impl ItemService {
         .bind(crate::tenant_scope::write_tenant())
         .bind(category)
         .bind(&candidates)
-        .fetch_optional(&self.inner.pool)
+        .fetch_optional(conn)
         .await
         .context("failed to find a free slug")?;
         Ok(free)
@@ -754,10 +789,8 @@ impl ItemService {
         if !self.may_write_tags(&category, "create", user).await {
             return Err(TagRefused::Denied.into());
         }
-        let slug = match new.slug.filter(|s| !s.is_empty()) {
-            Some(slug) => Some(slug),
-            None => self.free_tag_slug(&category.id, &new.label).await?,
-        };
+        // A slug from the label is chosen under the category's lock, below.
+        let slug = new.slug.filter(|s| !s.is_empty());
         let mut fields = fields_of(
             new.description.as_deref(),
             slug.as_deref(),
@@ -780,6 +813,19 @@ impl ItemService {
         if kind.as_deref() != Some(TAG_KIND) {
             return Err(TagRefused::NoTagType.into());
         }
+        let id = Uuid::now_v7();
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a tag")?;
+        lock_category(&mut tx, &category.id).await?;
+        if slug.is_none()
+            && let Some(free) = Self::free_tag_slug(&mut tx, &category.id, &new.label).await?
+        {
+            fields[SLUG] = json!(free);
+        }
         let input = CreateItem {
             item_type: tag_type,
             title: new.label,
@@ -794,14 +840,6 @@ impl ItemService {
             language: None,
             log: None,
         };
-        let id = Uuid::now_v7();
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a tag")?;
-        lock_category(&mut tx, &category.id).await?;
         Item::create_in(
             &mut tx,
             id,
@@ -928,14 +966,27 @@ impl ItemService {
         ) {
             map.extend(values);
         }
-        self.write_tag_item(&item, label, fields).await?;
+        // Parents the change does not name are the ones stored when it
+        // writes, read under the category's lock: a parent deleted meanwhile
+        // is not written back.
+        let keep = change.parent_ids.is_none();
+        self.write_tag_item(&item, label, fields, item.current_revision_id, keep)
+            .await?;
         Ok(Some(()))
     }
 
     /// Write the tag item `item` with `title` and `fields`, judged as any
-    /// edit, under its category's lock and while it is at the revision it was
-    /// read at.
-    async fn write_tag_item(&self, item: &Item, title: String, mut fields: Value) -> Result<()> {
+    /// edit, under its category's lock and while it is at revision `expected`
+    /// (`RevisionChanged` otherwise). With `keep_parents`, the `parent` field
+    /// written is the tag's parents as stored once the lock is held.
+    async fn write_tag_item(
+        &self,
+        item: &Item,
+        title: String,
+        mut fields: Value,
+        expected: Option<Uuid>,
+        keep_parents: bool,
+    ) -> Result<()> {
         let (refs, _, _, _) = self
             .checked_file_references(
                 &item.item_type,
@@ -977,6 +1028,24 @@ impl ItemService {
             .await
             .context("failed to start a tag edit")?;
         lock_category(&mut tx, &category).await?;
+        let mut input = input;
+        if keep_parents {
+            let held: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT parent_id FROM item_tag_parent WHERE tag_id = $1 ORDER BY parent_id",
+            )
+            .bind(item.id)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to read a tag's parents")?;
+            if let Some(map) = input.fields.as_mut().and_then(Value::as_object_mut) {
+                if held.is_empty() {
+                    map.remove(PARENT);
+                } else {
+                    let ids: Vec<String> = held.iter().map(Uuid::to_string).collect();
+                    map.insert(PARENT.to_string(), json!(ids));
+                }
+            }
+        }
         let found = Item::update_in(
             &mut tx,
             item.id,
@@ -987,7 +1056,7 @@ impl ItemService {
             None,
             None,
             None,
-            item.current_revision_id,
+            expected,
         )
         .await
         .map_err(slug_refusal)?;
@@ -1003,14 +1072,17 @@ impl ItemService {
     }
 
     /// [`Self::update`] of a tag item: refused in a stage, else its title and
-    /// fields written as a tag edit.
+    /// fields written as a tag edit, at the revision `expected` when one is
+    /// given ([`Self::update_expecting`]).
     pub(super) async fn update_tag_item(
         &self,
         id: Uuid,
         input: UpdateItem,
         stage: Option<Uuid>,
+        expected: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
+        Self::refuse_if_too_deep()?;
         if stage.is_some_and(|s| s != LIVE_STAGE_ID)
             || input.stage_id.is_some_and(|s| s != LIVE_STAGE_ID)
         {
@@ -1023,8 +1095,18 @@ impl ItemService {
             return Err(TagRefused::Denied.into());
         }
         let title = input.title.unwrap_or_else(|| item.title.clone());
+        let keep = input.fields.is_none();
         let fields = input.fields.unwrap_or_else(|| item.fields.clone());
-        self.write_tag_item(&item, title, fields).await?;
+        // Only while the item is at the revision the caller expects, or at
+        // the one read here.
+        self.write_tag_item(
+            &item,
+            title,
+            fields,
+            expected.or(item.current_revision_id),
+            keep,
+        )
+        .await?;
         crate::gather::term_taps::item_updated(&self.inner.pool, id).await;
         self.load(id).await
     }
@@ -1076,21 +1158,6 @@ impl ItemService {
         let deleted = Item::delete_in(&mut tx, id).await?;
         if !deleted {
             return Ok(false);
-        }
-        // The children's edges went with the row. Their fields, the source the
-        // edges are an index of, lose the parent too.
-        if !children.is_empty() {
-            sqlx::query(
-                "UPDATE item SET fields = jsonb_set(fields, '{parent}', \
-                     COALESCE((SELECT jsonb_agg(p) FROM jsonb_array_elements(fields->'parent') p \
-                               WHERE p #>> '{}' <> $1::text), '[]'::jsonb)) \
-                 WHERE id = ANY($2) AND kind = 2 AND jsonb_typeof(fields->'parent') = 'array'",
-            )
-            .bind(id.to_string())
-            .bind(&children)
-            .execute(&mut *tx)
-            .await
-            .context("failed to drop the tag from its children's parents")?;
         }
         tx.commit().await.context("failed to commit a tag delete")?;
         crate::menu::invalidate_config_menus();
@@ -1146,7 +1213,7 @@ impl ItemService {
                 Vec<Uuid>,
                 i64,
                 i64,
-                i64,
+                f64,
             ),
         >(AssertSqlSafe(sql))
         .bind(crate::tenant_scope::write_tenant())
