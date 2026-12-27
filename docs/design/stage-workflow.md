@@ -693,6 +693,11 @@ there decides anything: the review page of section 12 does.
   `<body>`, outside every block, so a theme that overrides `page.html` or a
   block keeps it. On Live it costs nothing: no stage in the session, no
   statement.
+  An item page's edit bar (B657, [themes.md](themes.md#the-edit-bar-b657))
+  comes directly after it, so the stage warning stays first. The bar's Edit
+  link opens the version of the session's stage, and its Translate and
+  Revisions links open pages that read the Live item; each is offered only
+  when the version its page reads allows it.
 - **Status.** `StageService::item_stage_status(item_ids, viewer)` reads, in
   one statement, every pending revision (`stage_item_revision`), deletion
   record (`stage_deletion`) and new item of the logical items of a page of
