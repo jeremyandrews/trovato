@@ -10,9 +10,11 @@
 //! item, so only the people who may open the site's tile screens may see it:
 //!
 //! - **view, create, update** (`update`, `edit`) and **delete**: the site
-//!   administrator (step 1), a holder of `administer site tiles`, which opens
-//!   a hosted site's own tile screens on its own host, or of `administer
-//!   site`, which opens the network's and a single site's.
+//!   administrator (step 1), or a holder of the permission that opens the
+//!   tile screens where the request is: `administer site tiles` on a hosted
+//!   site's own host, `administer site` on the network's host and on a single
+//!   site. The rule reads either; the viewer's facts hold only the one that
+//!   counts here ([`opens_no_tile_screen_here`]).
 //! - Any other operation is denied.
 //! - First of all, as for content: an item whose stage cannot be found is
 //!   denied, and one on an Internal stage is denied to the anonymous visitor.
@@ -44,6 +46,18 @@ pub const MANAGE_TILES: [&str; 2] = [ADMINISTER_SITE_TILES, ADMINISTER_SITE];
 /// [`MANAGE_TILES`].
 pub fn manages_tiles(viewer: &ViewerFacts) -> bool {
     viewer.admin || MANAGE_TILES.iter().any(|p| has_permission(viewer, p))
+}
+
+/// Whether `permission` is the tile permission that opens no tile screen
+/// where the request is: `administer site tiles` on the network's host and
+/// on a single site, `administer site` on a hosted site's own host
+/// ([`crate::services::tile_edit::permission_here`]). The viewer's facts
+/// ([`super::ViewerFacts::of`]) leave it out, so the tile rule, which reads
+/// either, opens a tile item to exactly the people the tile screens open to
+/// here. Neither permission is read by any other rule.
+pub fn opens_no_tile_screen_here(permission: &str) -> bool {
+    MANAGE_TILES.contains(&permission)
+        && permission != crate::services::tile_edit::permission_here()
 }
 
 /// The tile step: what the tile rule decides `facts.operation` on a tile item

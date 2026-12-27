@@ -1092,7 +1092,12 @@ impl ViewerFacts {
             authenticated: user.authenticated,
             admin: user.is_admin(),
             background: user.is_background(),
-            permissions: user.permissions.clone(),
+            permissions: user
+                .permissions
+                .iter()
+                .filter(|p| !super::tile::opens_no_tile_screen_here(p))
+                .cloned()
+                .collect(),
             site_roles: user.roles().to_vec(),
         }
     }
