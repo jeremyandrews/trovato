@@ -60,9 +60,9 @@ sql = "select id, item_type, title, author_id, changed, state, workflow, ahead f
 count = 3
 sql = "select value from site_config where key = $? and tenant_id = $?"
 
-["admin_dashboard.admin.cold".statements."select:site_config:d511eadb"]
+["admin_dashboard.admin.cold".statements."select:site_config:e30e1e79"]
 count = 1
-sql = "select key, value from site_config where tenant_id = $? and key in (?)"
+sql = "select tenant_id, key, value from site_config where (tenant_id in ($?) and key in (?)) or (tenant_id = $? and $? <> $? and key = ?)"
 
 ["admin_dashboard.admin.cold".statements."select:system_log:809b84cf"]
 count = 1

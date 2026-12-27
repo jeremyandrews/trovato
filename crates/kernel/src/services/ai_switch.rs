@@ -1,4 +1,11 @@
-//! Operator and site restrictions shared by AI callers.
+//! Operator, network and site restrictions shared by AI callers.
+//!
+//! Three settings decide, in this order: the server's `TROVATO_AI`, the
+//! network's switch, and, for a hosted site, the site's own. A site can turn
+//! off for itself what the network allows, and cannot turn on what the network
+//! turned off. A standalone site and the network host have the first two only.
+//! Which site is asked about is the current scope's
+//! ([`crate::tenant_scope::write_tenant`]), and every cache here is keyed by it.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -115,13 +122,125 @@ pub struct OffNotice {
     pub reason: String,
 }
 
-/// The site setting as stored, or `None` when it does not parse: a value a
-/// switch would refuse everything for.
-pub(crate) fn parse_site(value: Option<&serde_json::Value>) -> Option<SwitchConfig> {
-    match value {
-        None => Some(SwitchConfig::default()),
-        Some(value) => serde_json::from_value(value.clone()).ok(),
+/// The stored settings that decide for one site.
+#[derive(Debug, Clone)]
+pub(crate) struct SitePolicy {
+    /// The network's switch, which stands above a hosted site's own. `None` on
+    /// a standalone site and on the network host, whose own switch it is.
+    pub(crate) network: Option<SwitchConfig>,
+    /// The switch the current site's administrators change.
+    pub(crate) own: SwitchConfig,
+    /// Whether AI has anything to call here. A hosted site without an enabled
+    /// provider of its own has no AI, so its AI controls are not offered.
+    /// Elsewhere it is always `true`: a control is offered as it always was.
+    pub(crate) has_provider: bool,
+}
+
+impl SitePolicy {
+    /// The policy of a standalone site or the network, whose own switch is
+    /// `own`.
+    pub(crate) fn alone(own: SwitchConfig) -> Self {
+        Self {
+            network: None,
+            own,
+            has_provider: true,
+        }
     }
+
+    /// The policy of the current site from the rows read for it: the network's
+    /// switch, and, on a hosted site, the site's own switch and providers.
+    /// `None` when a switch does not parse, which refuses everything. A
+    /// provider row that does not parse is a site with no provider.
+    pub(crate) fn from_rows(
+        hosted: bool,
+        network: Option<&serde_json::Value>,
+        own: Option<&serde_json::Value>,
+        providers: Option<&serde_json::Value>,
+    ) -> Option<Self> {
+        let parse = |value: Option<&serde_json::Value>| match value {
+            None => Some(SwitchConfig::default()),
+            Some(value) => serde_json::from_value(value.clone()).ok(),
+        };
+        let network = parse(network)?;
+        if !hosted {
+            return Some(Self::alone(network));
+        }
+        Some(Self {
+            network: Some(network),
+            own: parse(own)?,
+            has_provider: providers.is_some_and(has_enabled_provider),
+        })
+    }
+
+    /// The policy from the settings a page has read for the current site
+    /// ([`SiteConfig::all_shown_here`]), `None` for settings that could not be
+    /// read: a failed read refuses every AI feature, where an absent row would
+    /// allow them all.
+    pub(crate) fn from_shown(
+        shown: Option<&std::collections::HashMap<String, serde_json::Value>>,
+    ) -> Option<Self> {
+        let shown = shown?;
+        let hosted = crate::tenant_scope::job_tenant().is_some();
+        let network = if hosted {
+            crate::models::site_config::NETWORK_AI_SWITCH_KEY
+        } else {
+            "ai_switch"
+        };
+        Self::from_rows(
+            hosted,
+            shown.get(network),
+            shown.get("ai_switch"),
+            shown.get("ai_providers"),
+        )
+    }
+
+    /// Whether the network's switch covers `feature`, or all AI for `None`:
+    /// nothing a hosted site's administrator does can change what it covers.
+    pub(crate) fn network_covers(&self, feature: Option<AiFeature>) -> bool {
+        self.network
+            .as_ref()
+            .is_some_and(|network| network.covers(feature))
+    }
+
+    /// Whether a control for `feature` has a provider behind it. Agents that
+    /// connect from outside bring their own model.
+    pub(crate) fn can_serve(&self, feature: AiFeature) -> bool {
+        self.has_provider || feature == AiFeature::ExternalAgents
+    }
+
+    /// Read the current site's rows, in one statement.
+    async fn read<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<Self> {
+        let default = crate::models::tenant::DEFAULT_TENANT_ID;
+        let site = crate::tenant_scope::write_tenant();
+        let rows: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT tenant_id, key, value FROM site_config \
+             WHERE (key = 'ai_switch' AND tenant_id IN ($1, $2)) \
+             OR (key = 'ai_providers' AND tenant_id = $2 AND $1 <> $2)",
+        )
+        .bind(default)
+        .bind(site)
+        .fetch_all(db)
+        .await
+        .context("failed to read the AI switch")?;
+        let row = |tenant: uuid::Uuid, key: &str| {
+            rows.iter()
+                .find(|(t, k, _)| *t == tenant && k == key)
+                .map(|(_, _, value)| value)
+        };
+        Self::from_rows(
+            site != default,
+            row(default, "ai_switch"),
+            row(site, "ai_switch"),
+            row(site, "ai_providers"),
+        )
+        .context("the stored AI switch is not one this server can read")
+    }
+}
+
+/// Whether a stored `ai_providers` value holds an enabled provider.
+fn has_enabled_provider(value: &serde_json::Value) -> bool {
+    serde_json::from_value::<Vec<super::ai_provider::AiProviderConfig>>(value.clone())
+        .is_ok_and(|providers| providers.iter().any(|p| p.enabled))
 }
 
 /// Which restriction refused a call.
@@ -130,6 +249,8 @@ pub(crate) fn parse_site(value: Option<&serde_json::Value>) -> Option<SwitchConf
 pub enum AiLevel {
     /// Startup environment.
     Operator,
+    /// The network's switch, for a hosted site.
+    Network,
     /// Site emergency setting.
     Emergency,
     /// Per feature site setting.
@@ -230,6 +351,11 @@ pub struct SwitchConfig {
 }
 
 impl SwitchConfig {
+    /// Whether this setting turns `feature` off, or all AI for `None`.
+    fn covers(&self, feature: Option<AiFeature>) -> bool {
+        self.emergency_off || feature.is_some_and(|f| self.features_off.contains(&f))
+    }
+
     /// The last change, standing in for a restriction with no record of its own.
     fn last_change(&self) -> ChangeMeta {
         ChangeMeta {
@@ -312,20 +438,23 @@ pub(crate) fn invalidate() {
     REVISION.send_modify(|current| *current = current.wrapping_add(1));
 }
 
-/// A value read from `site_config`, valid until its revision changes or it ages out.
-type Cached<T> = Mutex<Option<(u64, Instant, T)>>;
+/// Values read from `site_config`, one for each site by its tenant, each valid
+/// until its revision changes or it ages out. One site's is never another's.
+type Cached<T> = std::sync::LazyLock<Mutex<HashMap<uuid::Uuid, (u64, Instant, T)>>>;
 
 /// How long a cached read stands in for a change notification that never arrived.
 const REFRESH: Duration = Duration::from_secs(1);
 
-/// The site restrictions last read by any switch in this process. Every switch
-/// reads the same row, so sharing the read keeps one query per second per
-/// process however many services and streams are checking.
-static SITE: Cached<SwitchConfig> = Mutex::new(None);
+/// The restrictions last read by any switch in this process, by site. Every
+/// switch reads the same rows, so sharing the read keeps one query per second
+/// per site and process however many services and streams are checking.
+static SITE: Cached<SitePolicy> = std::sync::LazyLock::new(Default::default);
 
-/// Provider hosts last read, kept when a later read fails so generic HTTP can
-/// still tell a provider from any other destination while the database is away.
-static PROVIDER_HOSTS: Cached<std::sync::Arc<HashSet<String>>> = Mutex::new(None);
+/// Provider hosts last read, by site, kept when a later read fails so generic
+/// HTTP can still tell a provider from any other destination while the database
+/// is away.
+static PROVIDER_HOSTS: Cached<std::sync::Arc<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
 
 static SITE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -336,10 +465,10 @@ pub fn site_reads() -> u64 {
     SITE_READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn cached<T: Clone>(cache: &Cached<T>, version: u64) -> Option<T> {
+fn cached<T: Clone>(cache: &Cached<T>, site: uuid::Uuid, version: u64) -> Option<T> {
     cache
         .lock()
-        .as_ref()
+        .get(&site)
         .filter(|(revision, at, _)| *revision == version && at.elapsed() < REFRESH)
         .map(|(_, _, value)| value.clone())
 }
@@ -362,18 +491,29 @@ pub(crate) fn operator_setting() -> Result<&'static str> {
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// Hosts of the configured providers, for fencing generic plugin HTTP.
+/// Hosts of the current site's configured providers and of the network's, for
+/// fencing generic plugin HTTP: a plugin working for a site must not reach
+/// either around the switch.
 pub(crate) async fn provider_hosts(db: &PgPool) -> std::sync::Arc<HashSet<String>> {
     let version = *REVISION.borrow();
-    if let Some(hosts) = cached(&PROVIDER_HOSTS, version) {
+    let site = crate::tenant_scope::write_tenant();
+    if let Some(hosts) = cached(&PROVIDER_HOSTS, site, version) {
         return hosts;
     }
     let read = async {
-        let value = SiteConfig::get(db, "ai_providers").await?;
-        let providers: Vec<super::ai_provider::AiProviderConfig> = value
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
+        let values: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT value FROM site_config WHERE key = 'ai_providers' AND tenant_id IN ($1, $2)",
+        )
+        .bind(site)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_all(db)
+        .await?;
+        let mut providers: Vec<super::ai_provider::AiProviderConfig> = Vec::new();
+        for value in values {
+            providers.extend(serde_json::from_value::<
+                Vec<super::ai_provider::AiProviderConfig>,
+            >(value)?);
+        }
         anyhow::Ok(
             providers
                 .iter()
@@ -385,14 +525,16 @@ pub(crate) async fn provider_hosts(db: &PgPool) -> std::sync::Arc<HashSet<String
     match read.await {
         Ok(hosts) => {
             let hosts = std::sync::Arc::new(hosts);
-            *PROVIDER_HOSTS.lock() = Some((version, Instant::now(), hosts.clone()));
+            PROVIDER_HOSTS
+                .lock()
+                .insert(site, (version, Instant::now(), hosts.clone()));
             hosts
         }
         Err(e) => {
             tracing::warn!(error = %e, "could not read AI provider hosts; using the last known set");
             PROVIDER_HOSTS
                 .lock()
-                .as_ref()
+                .get(&site)
                 .map(|(_, _, hosts)| hosts.clone())
                 .unwrap_or_default()
         }
@@ -447,41 +589,40 @@ impl AiSwitch {
         Self::new(db, operator_setting()?)
     }
 
-    async fn site(&self) -> Result<SwitchConfig> {
+    /// The settings deciding for the current site.
+    pub(crate) async fn site(&self) -> Result<SitePolicy> {
         #[cfg(test)]
         if let Some(config) = &self.fixture {
-            return Ok(config.clone());
+            return Ok(SitePolicy::alone(config.clone()));
         }
+        let site = crate::tenant_scope::write_tenant();
         // Read the revision before the row: a change committed during the read
         // bumps it afterwards, so the next check reads again.
         let version = *REVISION.borrow();
-        if let Some(config) = cached(&SITE, version) {
-            return Ok(config);
+        if let Some(policy) = cached(&SITE, site, version) {
+            return Ok(policy);
         }
         SITE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let config: SwitchConfig = SiteConfig::get(&self.db, "ai_switch")
-            .await?
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        *SITE.lock() = Some((version, Instant::now(), config.clone()));
-        Ok(config)
+        let policy = SitePolicy::read(&self.db).await?;
+        let mut policies = SITE.lock();
+        policies.retain(|_, (_, at, _)| at.elapsed() < REFRESH);
+        policies.insert(site, (version, Instant::now(), policy.clone()));
+        Ok(policy)
     }
 
     fn operator_off(&self, feature: Option<AiFeature>) -> bool {
-        self.operator.emergency_off
-            || feature.is_some_and(|f| self.operator.features_off.contains(&f))
+        self.operator.covers(feature)
     }
 
-    fn refusal(
-        &self,
-        feature: Option<AiFeature>,
-        site: Option<&SwitchConfig>,
-    ) -> Option<AiDisabled> {
+    fn refusal(&self, feature: Option<AiFeature>, site: Option<&SitePolicy>) -> Option<AiDisabled> {
         let (level, meta) = if self.operator_off(feature) {
             (AiLevel::Operator, self.operator.last_change())
-        } else if let Some(site) = site {
-            if site.emergency_off {
+        } else if let Some(policy) = site {
+            let site = &policy.own;
+            if policy.network_covers(feature) {
+                // Who turned it off, when and why is the network's own record.
+                (AiLevel::Network, ChangeMeta::default())
+            } else if site.emergency_off {
                 (AiLevel::Emergency, site.emergency_meta())
             } else {
                 let f = feature.filter(|f| site.features_off.contains(f))?;
@@ -539,9 +680,9 @@ impl AiSwitch {
         self.operator_off(feature)
     }
 
-    /// The restrictions in force with `site` as the site setting (`None`
-    /// when it could not be read), most sweeping first.
-    pub(crate) fn notices(&self, site: Option<&SwitchConfig>) -> Vec<OffNotice> {
+    /// The restrictions in force with `site` as the stored settings (`None`
+    /// when they could not be read), most sweeping first.
+    pub(crate) fn notices(&self, site: Option<&SitePolicy>) -> Vec<OffNotice> {
         let operator = &self.operator;
         let as_notice = |level, features: Vec<AiFeature>, meta: ChangeMeta| OffNotice {
             level,
@@ -563,7 +704,7 @@ impl AiSwitch {
                 operator.features_off.iter().copied().collect(),
             ));
         }
-        let Some(site) = site else {
+        let Some(policy) = site else {
             notices.push(OffNotice {
                 level: AiLevel::Emergency,
                 features: Vec::new(),
@@ -573,6 +714,24 @@ impl AiSwitch {
             });
             return notices;
         };
+        // What the network turned off, said without its who and why.
+        let mut above = operator.features_off.clone();
+        if let Some(network) = &policy.network {
+            if network.emergency_off {
+                notices.push(as_notice(
+                    AiLevel::Network,
+                    Vec::new(),
+                    ChangeMeta::default(),
+                ));
+                return notices;
+            }
+            let off: Vec<AiFeature> = network.features_off.difference(&above).copied().collect();
+            if !off.is_empty() {
+                above.extend(&off);
+                notices.push(as_notice(AiLevel::Network, off, ChangeMeta::default()));
+            }
+        }
+        let site = &policy.own;
         if site.emergency_off {
             notices.push(as_notice(
                 AiLevel::Emergency,
@@ -582,7 +741,7 @@ impl AiSwitch {
         } else {
             // One notice per change: features turned off together share one.
             let mut groups: Vec<(ChangeMeta, Vec<AiFeature>)> = Vec::new();
-            for &feature in site.features_off.difference(&operator.features_off) {
+            for &feature in site.features_off.difference(&above) {
                 let meta = site.feature_meta(feature);
                 match groups.iter_mut().find(|(m, _)| *m == meta) {
                     Some((_, features)) => features.push(feature),
@@ -597,8 +756,8 @@ impl AiSwitch {
         notices
     }
 
-    /// [`Self::status`] for a site setting the caller has already read.
-    pub(crate) fn status_of(&self, site: Option<&SwitchConfig>) -> SwitchStatus {
+    /// [`Self::status`] for stored settings the caller has already read.
+    pub(crate) fn status_of(&self, site: Option<&SitePolicy>) -> SwitchStatus {
         let site = if self.operator.emergency_off {
             None
         } else {
@@ -646,7 +805,8 @@ impl AiSwitch {
             "emergency"
         };
         let change = serde_json::json!({"level":level,"feature":feature,"off":off});
-        self.write(actor, reason, change, move |config| {
+        let turns_on = (!off).then_some(feature);
+        self.write(actor, reason, change, turns_on, move |config| {
             if let Some(feature) = feature {
                 if off {
                     config.features_off.insert(feature);
@@ -672,6 +832,7 @@ impl AiSwitch {
             actor,
             &reason,
             serde_json::json!({"level":"site","source":"config import"}),
+            None,
             move |config| {
                 config.features_off = desired.features_off;
                 config.emergency_off = desired.emergency_off;
@@ -680,23 +841,27 @@ impl AiSwitch {
         .await
     }
 
+    /// Change the current site's own switch and record who did, in one
+    /// transaction. `turns_on` is what the change turns back on (`Some(None)`
+    /// for all AI), refused when the network turned it off.
     async fn write(
         &self,
         actor: &str,
         reason: &str,
         mut change: serde_json::Value,
+        turns_on: Option<Option<AiFeature>>,
         edit: impl FnOnce(&mut SwitchConfig),
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('trovato.ai_switch'))")
             .execute(&mut *tx)
             .await?;
-        let tenant = crate::models::tenant::DEFAULT_TENANT_ID;
-        let old = SiteConfig::get_own_for_tenant(&mut *tx, "ai_switch", tenant).await?;
-        let before: SwitchConfig = old
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
+        let tenant = crate::tenant_scope::write_tenant();
+        let policy = SitePolicy::read(&mut *tx).await?;
+        if turns_on.is_some_and(|feature| policy.network_covers(feature)) {
+            bail!("the network has turned this AI off");
+        }
+        let before = policy.own;
         let mut config = before.clone();
         edit(&mut config);
         let now = ChangeMeta {
@@ -722,6 +887,11 @@ impl AiSwitch {
             .collect::<Vec<_>>()
             .join(",");
         change["features_off"] = features.into();
+        // Names the hosted site it was for; the network's own say nothing, as
+        // every change recorded before sites had a switch does.
+        if let Some(site) = crate::tenant_scope::job_tenant() {
+            change["site"] = site.to_string().into();
+        }
         sqlx::query("INSERT INTO system_log (level,log_type,message,context,created) VALUES ('warn','ai_switch','AI switch changed',$1,$2)")
             .bind(change).bind(config.changed_at).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -811,19 +981,75 @@ mod tests {
         // The notices name each change by its own record, newest first.
         let switch = AiSwitch::new(unreachable_pool(), "on").expect("valid setting");
         next.emergency_off = false;
-        let notices = switch.notices(Some(&next));
+        let policy = SitePolicy::alone(next);
+        let notices = switch.notices(Some(&policy));
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert_eq!(notices[0].features, vec![AiFeature::Generation]);
         assert_eq!(notices[0].changed_by, "dave");
         assert_eq!(notices[1].features, vec![AiFeature::Search]);
         assert_eq!(notices[1].reason, "index rebuild");
         let refusal = switch
-            .refusal(Some(AiFeature::Search), Some(&next))
+            .refusal(Some(AiFeature::Search), Some(&policy))
             .expect("search is off");
         assert_eq!(
             (refusal.since, refusal.reason.as_str()),
             (200, "index rebuild")
         );
+    }
+
+    /// The network's switch stands above a site's own and is told without the
+    /// network's reasons; a site turns off for itself only; and an unreadable
+    /// row of either refuses everything.
+    #[tokio::test]
+    async fn the_networks_switch_stands_above_a_sites_own() {
+        let switch = AiSwitch::new(unreachable_pool(), "on").expect("valid setting");
+        let network = serde_json::json!({
+            "features_off": ["search"], "changed_by": "root", "changed_at": 9, "reason": "secret"
+        });
+        let own = serde_json::json!({
+            "features_off": ["search", "generation"], "changed_by": "owner", "reason": "budget"
+        });
+        let policy =
+            SitePolicy::from_rows(true, Some(&network), Some(&own), None).expect("both rows parse");
+        assert!(policy.network_covers(Some(AiFeature::Search)));
+        assert!(!policy.network_covers(Some(AiFeature::Generation)));
+        assert!(!policy.network_covers(None));
+        let level = |feature| {
+            switch
+                .refusal(Some(feature), Some(&policy))
+                .map(|refusal| (refusal.level, refusal.reason))
+        };
+        assert_eq!(
+            level(AiFeature::Search),
+            Some((AiLevel::Network, String::new()))
+        );
+        assert_eq!(
+            level(AiFeature::Generation),
+            Some((AiLevel::Feature, "budget".into()))
+        );
+        assert_eq!(level(AiFeature::Assistant), None);
+        let notices = switch.notices(Some(&policy));
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices[0].level, AiLevel::Network);
+        assert!(notices[0].reason.is_empty() && notices[0].changed_by.is_empty());
+        assert_eq!(notices[1].features, vec![AiFeature::Generation]);
+
+        let all_off = serde_json::json!({"emergency_off": true});
+        let policy = SitePolicy::from_rows(true, Some(&all_off), None, None).expect("parses");
+        assert_eq!(switch.status_of(Some(&policy)).state, "off");
+        assert_eq!(switch.notices(Some(&policy)).len(), 1);
+
+        let broken = serde_json::Value::Null;
+        assert!(SitePolicy::from_rows(true, Some(&broken), None, None).is_none());
+        assert!(SitePolicy::from_rows(true, None, Some(&broken), None).is_none());
+        assert!(SitePolicy::from_rows(false, Some(&broken), None, None).is_none());
+
+        // Only a hosted site with no enabled provider has nothing to call.
+        let alone = SitePolicy::from_rows(false, None, None, None).expect("parses");
+        assert!(alone.can_serve(AiFeature::Generation));
+        let hosted = SitePolicy::from_rows(true, None, None, None).expect("parses");
+        assert!(!hosted.can_serve(AiFeature::Generation));
+        assert!(hosted.can_serve(AiFeature::ExternalAgents));
     }
 
     #[tokio::test]

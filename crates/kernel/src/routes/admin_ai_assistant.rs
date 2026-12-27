@@ -534,6 +534,11 @@ async fn assistant_config_page(State(state): State<AppState>, session: Session) 
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
+    if let Some(page) =
+        super::admin_ai_provider::no_provider_page(&state, &user, "AI Assistant", PATH).await
+    {
+        return page;
+    }
 
     let config = match state.ai_assistant().load_config().await {
         Ok(config) => config,

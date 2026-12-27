@@ -33,7 +33,8 @@ const AI_PROVIDER_RATE_CATEGORY: &str = "ai_provider";
 ///
 /// Returns `true` if the request is allowed. The count lives in Redis under
 /// `rate:ai_provider:{provider_id}`, so every server shares one budget per
-/// provider. A limit of 0 means unlimited. With no limiter (a serviceless or
+/// provider; a hosted site's is counted under its own id too, since two sites
+/// may each have a provider of the same id. A limit of 0 means unlimited. With no limiter (a serviceless or
 /// test context) or no Redis, the request is allowed, as the limiter fails
 /// open everywhere else.
 async fn check_rate_limit(
@@ -47,10 +48,18 @@ async fn check_rate_limit(
     let Some(limiter) = limiter else {
         return true;
     };
+    let own;
+    let counted = match crate::tenant_scope::job_tenant() {
+        Some(site) => {
+            own = format!("{site}:{provider_id}");
+            &own
+        }
+        None => provider_id,
+    };
     limiter
         .check_limit(
             AI_PROVIDER_RATE_CATEGORY,
-            provider_id,
+            counted,
             rpm_limit,
             std::time::Duration::from_secs(60),
         )
@@ -91,12 +100,13 @@ fn permission_for_operation(op: &trovato_sdk::types::AiOperationType) -> &'stati
 ///   `ai_background` manifest capability. The human `use ai` permission plane is
 ///   deliberately *not* consulted — a background context carries no human
 ///   identity and holds no permissions. Denied → [`ERR_AI_BACKGROUND_DENIED`].
-/// - **Web / user** (every non-background context): the pre-P11c gate, unchanged
-///   — the caller must hold `use ai`, and for a typed operation the
-///   operation-specific permission too. Denied → [`ERR_AI_PERMISSION_DENIED`].
-///   This branch is keyed on `has_permission("use ai")`, **not** the
-///   `authenticated` flag, so an anonymous web caller (empty permission set) is
-///   denied here exactly as before.
+/// - **Web / user** (every non-background context): the caller must hold
+///   `use ai`, and for a typed operation the operation-specific permission too,
+///   decided as every page decides it (`UserContext::can`: an administrator of
+///   the site holds what the site may give, and a token no more than it was
+///   given). Denied → [`ERR_AI_PERMISSION_DENIED`]. This branch is keyed on the
+///   permission, **not** the `authenticated` flag, so an anonymous web caller
+///   holding nothing is denied here.
 ///
 /// Returns `Ok(())` when the call may proceed, otherwise the host error code the
 /// caller must return. Pure over its inputs so the D-40/D-41 invariants are unit
@@ -118,13 +128,13 @@ fn authorize_ai_request(
         return Err(host_errors::ERR_AI_BACKGROUND_DENIED);
     }
 
-    // Web / user plane — byte-for-byte the pre-P11c denial, keyed on the
-    // `use ai` permission check (not the `authenticated` flag).
-    if !user.holds_as_listed("use ai") {
+    // Web / user plane, keyed on the effective `use ai` permission (not the
+    // `authenticated` flag).
+    if !user.can("use ai") {
         return Err(host_errors::ERR_AI_PERMISSION_DENIED);
     }
     let op_perm = permission_for_operation(operation);
-    if op_perm != "use ai" && !user.holds_as_listed(op_perm) {
+    if op_perm != "use ai" && !user.can(op_perm) {
         return Err(host_errors::ERR_AI_PERMISSION_DENIED);
     }
     Ok(())
@@ -460,12 +470,12 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                                     plugin = %plugin_name,
                                     "AI request denied: background principal without 'ai_background' capability"
                                 );
-                            } else if !user.has_permission("use ai") && !user.authenticated {
+                            } else if !user.can("use ai") && !user.authenticated {
                                 warn!(
                                     plugin = %plugin_name,
                                     "AI request denied: anonymous user (authentication required)"
                                 );
-                            } else if !user.has_permission("use ai") {
+                            } else if !user.can("use ai") {
                                 warn!(
                                     plugin = %plugin_name,
                                     user_id = %user.id,

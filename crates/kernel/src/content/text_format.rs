@@ -149,9 +149,32 @@ impl TextFormat {
 }
 
 /// The permission that grants `format`; `None` for `plain_text`.
+///
+/// A format made before its name was reserved ([`is_reserved`]) has a
+/// permission of its own that nothing else is: holding `use ai` never lets
+/// anyone write a format named `ai`. No role holds it until it is granted.
 pub fn permission_for(format: &str) -> Option<String> {
-    (format != PLAIN_TEXT).then(|| format!("use {format}"))
+    if format == PLAIN_TEXT {
+        None
+    } else if is_reserved(format) {
+        Some(format!("use text format {format}"))
+    } else {
+        Some(format!("use {format}"))
+    }
 }
+
+/// Whether `use <format>` is the name of another permission of the kernel's
+/// (`use ai`, `use stages`), so no new format may take the name.
+pub fn is_reserved(format: &str) -> bool {
+    use crate::models::role::{KERNEL_PERMISSIONS, NETWORK_ONLY_PERMISSIONS};
+    let permission = format!("use {format}");
+    !BUILT_IN.contains(&format)
+        && (KERNEL_PERMISSIONS.contains(&permission.as_str())
+            || NETWORK_ONLY_PERMISSIONS.contains(&permission.as_str()))
+}
+
+/// What a person is told of a reserved name.
+pub const RESERVED_NAME: &str = "This machine name is taken by a permission. Choose another.";
 
 /// The formats as the kernel defined them in code before they were stored:
 /// what the migration seeds, and what the registry holds until it is loaded.
@@ -458,6 +481,14 @@ pub async fn find(pool: &PgPool, format: &str) -> Result<Option<TextFormat>> {
 pub async fn save(pool: &PgPool, format: &TextFormat) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let site = crate::tenant_scope::site_host_tenant();
+    // Asked of every new format, a form's and an import's alike. One that was
+    // there before the name was reserved may still be changed.
+    if is_reserved(&format.format) && !exists(pool, &format.format, site).await? {
+        anyhow::bail!(
+            "text format '{}' was not saved: {RESERVED_NAME}",
+            format.format
+        );
+    }
     let sql = match site {
         Some(_) => {
             "INSERT INTO site_text_format (format, name, weight, filter, allowed_tags, \
@@ -499,6 +530,23 @@ pub async fn save(pool: &PgPool, format: &TextFormat) -> Result<()> {
         .await
         .context("failed to save text format")?;
     Ok(())
+}
+
+/// Whether `site` (the network for `None`) has a stored format named `format`.
+async fn exists(pool: &PgPool, format: &str, site: Option<Uuid>) -> Result<bool> {
+    let query = match site {
+        Some(site) => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM site_text_format WHERE format = $1 AND tenant_id = $2)",
+        )
+        .bind(format)
+        .bind(site),
+        None => sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM text_format WHERE format = $1)")
+            .bind(format),
+    };
+    query
+        .fetch_one(pool)
+        .await
+        .context("failed to look for a text format")
 }
 
 /// Delete a format that is not built in; `false` when there was none to
@@ -597,13 +645,10 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
                     .to_string(),
             ));
         }
-        if existing.is_none()
-            && (is_network_format(&format.format)
-                || permission_for(&format.format).is_some_and(|permission| {
-                    crate::models::role::NETWORK_ONLY_PERMISSIONS.contains(&permission.as_str())
-                        || crate::models::role::KERNEL_PERMISSIONS.contains(&permission.as_str())
-                }))
-        {
+        if existing.is_none() && is_reserved(&format.format) {
+            problems.push(("format", RESERVED_NAME.to_string()));
+        }
+        if existing.is_none() && is_network_format(&format.format) {
             problems.push((
                 "format",
                 "A network format already has this machine name.".to_string(),
@@ -807,6 +852,22 @@ mod tests {
         r#"<a href="javascript:alert(1)">bad</a>"#,
         "<h2>Title</h2><iframe src=x></iframe><u>u</u>",
     ];
+
+    #[test]
+    fn no_text_formats_permission_is_another_permission_of_the_kernels() {
+        for name in ["ai", "stages"] {
+            assert!(is_reserved(name), "{name}");
+            assert_eq!(
+                permission_for(name),
+                Some(format!("use text format {name}")),
+                "one that has the name already grants nothing else"
+            );
+        }
+        for name in ["filtered_html", "full_html", "plain_text", "ai_notes"] {
+            assert!(!is_reserved(name), "{name}");
+        }
+        assert_eq!(permission_for("ai_notes").as_deref(), Some("use ai_notes"));
+    }
 
     #[test]
     fn the_built_in_definitions_render_as_the_code_pipelines_did() {

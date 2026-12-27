@@ -156,7 +156,7 @@ so 29 are open.
 | `ai_conversation` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `ai_proposal` | site | `conversation_id` | via conversation | - | follows its conversation |
 | `ai_provider_key` | both | `tenant_id` | `tenant_id`, resealed | V31 | sealed under `ENCRYPTION_KEY`, bound to the site and the provider's address (B607) |
-| `ai_usage_log` | site | none | via user | V29 | AI spend; budgets read it |
+| `ai_usage_log` | site | `tenant_id` | `tenant_id` | - | AI spend; each site's budgets read its own rows (B607) |
 | `api_tokens` | site | `user_id` | via user | - | moves with its account |
 | `audit_log` | site | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
 | `background_turn` | operator | none | - | - | which site the last background claim served, per resource (BG66b) |
@@ -463,8 +463,9 @@ within each group by what breaks a move.
 - **V5. The network's implicit roles still grant on sites.**
   `Role::site_anonymous_permissions` and `implicit_grant_holds_on_site`
   (`models/role.rs`) add the network `anonymous user` and `authenticated
-  user` roles' network only grants (`NETWORK_ONLY_PERMISSIONS`, `use ai`) on
-  every site, read live. Part S2.
+  user` roles' network only grants (`NETWORK_ONLY_PERMISSIONS`) on
+  every site, read live. Part S2. The three AI permissions no longer do
+  (B607): only a site's own roles give them there.
 - **V6. Network roles seeded by plugins** (`category_admin`,
   `comment_moderator`, `media_admin`, `oauth_admin`, `redirect_admin`) exist
   only network wide; a site has no copy to assign. Part S4.
@@ -577,9 +578,9 @@ within each group by what breaks a move.
   templates, and the API description `routes/api_v1.rs` serves). Part S25
   (BG50's list).
 - **V29. Logs without a site.** `audit_log` (`trovato_audit_log`, kept off
-  site hosts by `tenant_scope::NETWORK_ONLY_TABLES`), `ai_usage_log` and
-  `tool_invocation` have no `tenant_id`, so a site's audit trail and AI spend
-  cannot move with it. `system_log` and `security_audit_log` stay operator
+  site hosts by `tenant_scope::NETWORK_ONLY_TABLES`) and
+  `tool_invocation` have no `tenant_id`, so a site's audit trail
+  cannot move with it. `ai_usage_log` names its site since B607. `system_log` and `security_audit_log` stay operator
   logs. Part S26.
 - **V30. Links and origins from `SITE_URL`.** Account mail links
   (`routes/password_reset.rs`, `routes/auth.rs`) name the site's own address
@@ -983,7 +984,7 @@ budget per site or a reason it does not.
 | Router rebuild on a gather save | `routes/live.rs` `LiveRoutes::rebuild` | builds the saving site's router only; a shared gather, a plugin's routes or a vocabulary owner still build every one | built (BG66a) |
 | Cache generations | `cache/generation.rs` `CacheKind::bump` | a write clears a kind for every site | S24 (BG62) |
 | Plugin snapshot reload | `plugin/site_plugins.rs` (every minute, whole) | whole reread per server | S25 |
-| AI spend | `ai_usage_log` (no site, V29) | network budget only | S26 |
+| AI spend | `ai_usage_log`, by `tenant_id` (B607) | the site's own budget, provider and key | done |
 | Mail and messages | `MAIL_*`, `MESSAGE_*` limits | per site limits exist | - |
 | Static index builds | one bundle (V16) | to be per site | S12 (BG70) |
 | Database pool | `DATABASE_MAX_CONNECTIONS` | none | measured by BG64; a site on its own database is BG63, after 1.0 |
@@ -1174,7 +1175,7 @@ written work it continues, replaces or must merge beside.
 | Part | Goal | Files | Depends on | Size | Overlaps |
 |---|---|---|---|---|---|
 | S1 | Every account belongs to one tenant: names unique per tenant, sessions per tenant, operators on the network, `import --site` takes `user` records, existing installs split shared accounts (V1, V2, V3) | `models/user.rs`, `import/user.rs`, `session.rs`, migrations | - | landed | is BG56, merged as `8a094275` |
-| S2 | The network's implicit roles grant nothing on a site: a network only permission the operator allows a site (`use ai`) is granted by the operator to the site's own role, and a test asserts that no network assignment or `is_admin` reaches a site host (V5) | `models/role.rs` (`site_anonymous_permissions`, `implicit_grant_holds_on_site`), `permissions.rs`, a migration seeding the operator allowed grants into each site's implicit roles | S1 | 1 h | builds on BG52b; BG56 decision 5 |
+| S2 | The network's implicit roles grant nothing on a site: a network only permission the operator allows a site is granted by the operator to the site's own role (`use ai` is the site owner's to grant since B607), and a test asserts that no network assignment or `is_admin` reaches a site host (V5) | `models/role.rs` (`site_anonymous_permissions`, `implicit_grant_holds_on_site`), `permissions.rs`, a migration seeding the operator allowed grants into each site's implicit roles | S1 | 1 h | builds on BG52b; BG56 decision 5 |
 | S3 | The Inventory as code: `tenant_scope` lists every table as site, both or operator with its export key, and a test fails when a migration creates a table no list names; `NETWORK_ONLY_TABLES` and the per site lists derive from it | `tenant_scope.rs`, new test | - | 1 h | - |
 | S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_site` copies the plugin seeded network roles (whose site storage names are already per site) and operator written templates of kinds already keyed per site; `trovato site adopt-template` (V6). Copies of other kinds land with the part that keys them per site | `services/tenant_service.rs` `create_site`, gather, type and format seeding paths, new `trovato site adopt-template`, migration | S3 | under 2 h | BG52c (role grants) |
 | S5 | Item types: a site may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for sites; copy on write on a site's first edit; `narrow_to_site` stores the site's own instead of skipping "inherited"; network written types become templates; the main site's edit of a catalogue type writes the main site's own copy (V7) | migration replacing `site_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | under 2 h | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
@@ -1198,7 +1199,7 @@ written work it continues, replaces or must merge beside.
 | S23 | Request path fairness per site | as its prompt says | - | written prompt | is BG66a |
 | S24 | Cache invalidation per site | as its prompt says | - | written prompt | is BG62 |
 | S25 | Startup registries filtered per site, and the plugin snapshot reloaded by change rather than whole every minute; the API description built and served per site from the routes that site serves (V28) | `plugin/permission_registry.rs`, `assistant/registry.rs`, `content/page_builder_components.rs`, `tools/plugin.rs`, `plugin/admin_nav_registry.rs`, `content/record_type.rs`, `theme/engine.rs`, `plugin/site_plugins.rs`, `state.rs` `openapi`, `routes/api_v1.rs` | - | 1.5 h | replaces BG50's list; beside BG68 (merged); the per site route choice of BG53 (merged) decides which plugin route the description lists |
-| S26 | Logs and usage per site: `audit_log`, `ai_usage_log`, `tool_invocation` name their site; a site's owner reads its own audit trail; AI budgets per site; `erased_account` records the erased account's tenant (V29, V3) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | 1.5 h | - |
+| S26 | Logs and usage per site: `audit_log`, `tool_invocation` name their site (`ai_usage_log` and AI budgets per site are done, B607); a site's owner reads its own audit trail; `erased_account` records the erased account's tenant (V29, V3) | migrations, `trovato_audit_log`, `services/ai_token_budget.rs`, `tenant_scope.rs` | S1 | 1.5 h | - |
 | S27 | Links, origins and account secrets per site: the form action origin per site; passkeys as BG40 decides, rewritten for accounts per site (mail links landed with BG56); each account's recovery code hashes keyed by a random per account key stored sealed, so a move can carry them (V30, V31) | `content/filter.rs`, `services/totp.rs`, `models/user_recovery_code.rs`, a migration (existing codes keep verifying under the install key until the account next makes codes), with BG40 | S1 | 1.5 h | BG40 (its prompt assumes network wide accounts); BG39's mail links landed with BG56 |
 | S28 | Read only window and the site's end: `trovato site freeze` (close to new work, drain queued and running jobs, due timers and outboxes, expire members' data exports, then pause), `thaw`, `moved`, `delete` (V32) | `middleware/tenant.rs` (beside `refuse_on_disabled_site`), `services/tenant_service.rs`, `main.rs`, cron and queue pause | S3 | under 2 h | BG58 decisions 6 and 7 |
 | S29 | `trovato site export`: manifest (with the effective plugin set and `GATHER_MAX_PAGE_SIZE`), rows in Inventory order, files, plugin rows, theme, resealed secrets and recovery code keys; refuses a table not yet per site (V31, V32) | new `site_move` module, `main.rs` | S1, S3, S16, S27, S28 | under 2 h | BG58 decisions 1 to 3 |
@@ -1983,7 +1984,7 @@ with roles and assignments optionally scoped to a site:
   published items (the access rule's step 4 opens a published item to anyone
   holding `access content`, and on this site nobody outside its roles does)
   without touching any other site. A network only permission cannot be held
-  by a site role, so the network's two roles still grant those (`use ai`) on
+  by a site role, so the network's two roles still grant those on
   every site; only what a site role may hold moves. An account's own network
   roles still apply on every site, and a network role's `is_admin` grants nothing on a site's host (BG94). The site's
   `authenticated user` role is read in the statement that reads the

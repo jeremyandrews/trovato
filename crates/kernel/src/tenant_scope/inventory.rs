@@ -165,8 +165,8 @@ pub const TABLES: &[TableEntry] = &[
     TableEntry {
         name: "ai_usage_log",
         kind: TableKind::Site,
-        export: ExportKey::ViaUser,
-        violation: Some("V29"),
+        export: ExportKey::OwnTenantId,
+        violation: None,
         lists: Lists::NONE,
     },
     TableEntry {

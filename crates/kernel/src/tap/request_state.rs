@@ -325,15 +325,6 @@ impl UserContext {
         self.permissions.iter().any(|p| p == permission)
     }
 
-    /// [`has_permission`](Self::has_permission), except that a site's own
-    /// administrator holds what they hold there ([`can`](Self::can)): for a
-    /// check that asks the roles alone because the network's administrator is
-    /// decided beside it.
-    pub fn holds_as_listed(&self, permission: &str) -> bool {
-        self.has_permission(permission)
-            || (self.is_admin && self.site_admin && self.can(permission))
-    }
-
     /// Whether this user may do a thing: the **effective** permission.
     ///
     /// A site administrator (a user holding a role with `is_admin`) holds everything;

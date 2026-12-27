@@ -376,7 +376,7 @@ impl AiTokenBudgetService {
     ///
     /// Returns `None` if no budget configuration has been saved.
     pub async fn get_config(&self) -> Result<Option<BudgetConfig>> {
-        let value = SiteConfig::get(&self.db, CONFIG_KEY).await?;
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY).await?;
         match value {
             Some(v) => {
                 let config: BudgetConfig =
@@ -390,13 +390,13 @@ impl AiTokenBudgetService {
     /// Save budget configuration to site config.
     pub async fn save_config(&self, config: &BudgetConfig) -> Result<()> {
         let value = serde_json::to_value(config).context("failed to serialize budget config")?;
-        SiteConfig::set(&self.db, CONFIG_KEY, value).await
+        SiteConfig::set_here(&self.db, CONFIG_KEY, value).await
     }
 
     /// Load the model→price table (P11c / D-44) from site config, or an empty
     /// table when unset (every model unpriced ⇒ tokens-only).
     pub async fn get_pricing_config(&self) -> Result<AiPricingConfig> {
-        let value = SiteConfig::get(&self.db, CONFIG_KEY_PRICING)
+        let value = SiteConfig::get_own_here(&self.db, CONFIG_KEY_PRICING)
             .await
             .context("failed to read ai_pricing config")?;
         match value {
@@ -408,7 +408,7 @@ impl AiTokenBudgetService {
     /// Persist the model→price table (P11c / D-44) to site config.
     pub async fn save_pricing_config(&self, config: &AiPricingConfig) -> Result<()> {
         let value = serde_json::to_value(config).context("failed to serialize ai_pricing")?;
-        SiteConfig::set(&self.db, CONFIG_KEY_PRICING, value).await
+        SiteConfig::set_here(&self.db, CONFIG_KEY_PRICING, value).await
     }
 
     /// Estimate the cost of a call (P11c / D-44) from its model and token counts,
@@ -501,7 +501,7 @@ impl AiTokenBudgetService {
         limit: u64,
     ) -> Result<()> {
         // Atomic: ensure ai_budget_overrides key exists, then set the provider limit.
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
             r#"
             UPDATE users
             SET data = jsonb_set(
@@ -513,9 +513,9 @@ impl AiTokenBudgetService {
                 ARRAY['ai_budget_overrides', $2],
                 to_jsonb($3::bigint)
             )
-            WHERE id = $1
+            WHERE id = $1/*TENANT*/
             "#,
-        )
+        )))
         .bind(user_id)
         .bind(provider_id)
         .bind(limit as i64)
@@ -537,13 +537,13 @@ impl AiTokenBudgetService {
         user_id: Uuid,
         provider_id: &str,
     ) -> Result<()> {
-        sqlx::query(
+        sqlx::query(sqlx::AssertSqlSafe(crate::tenant_scope::scoped_sql(
             r#"
             UPDATE users
             SET data = data #- ARRAY['ai_budget_overrides', $2]
-            WHERE id = $1 AND data->'ai_budget_overrides' ? $2
+            WHERE id = $1 AND data->'ai_budget_overrides' ? $2/*TENANT*/
             "#,
-        )
+        )))
         .bind(user_id)
         .bind(provider_id)
         .execute(pool)
@@ -580,8 +580,8 @@ impl AiTokenBudgetService {
             INSERT INTO ai_usage_log
                 (user_id, plugin_name, provider_id, operation, model,
                  prompt_tokens, completion_tokens, total_tokens, latency_ms,
-                 cost_estimate, prompt_hash, profile_surface)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 cost_estimate, prompt_hash, profile_surface, tenant_id)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             "#,
         )
         .bind(entry.user_id)
@@ -596,6 +596,7 @@ impl AiTokenBudgetService {
         .bind(entry.cost_estimate)
         .bind(prompt_hash)
         .bind(profile_surface)
+        .bind(crate::tenant_scope::write_tenant())
         .execute(pool)
         .await
         .context("failed to insert ai_usage_log entry")?;
@@ -615,12 +616,13 @@ impl AiTokenBudgetService {
             r#"
             SELECT COALESCE(SUM(total_tokens), 0)
             FROM ai_usage_log
-            WHERE user_id = $1 AND provider_id = $2 AND created >= $3
+            WHERE user_id = $1 AND provider_id = $2 AND created >= $3 AND tenant_id = $4
             "#,
         )
         .bind(user_id)
         .bind(provider_id)
         .bind(since)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to query usage for period")?;
@@ -646,13 +648,14 @@ impl AiTokenBudgetService {
             r#"
             SELECT COALESCE(SUM(total_tokens), 0)
             FROM ai_usage_log
-            WHERE plugin_name = $1 AND provider_id = $2 AND created >= $3
+            WHERE plugin_name = $1 AND provider_id = $2 AND created >= $3 AND tenant_id = $4
               AND user_id IS NULL
             "#,
         )
         .bind(plugin_name)
         .bind(provider_id)
         .bind(since)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to query plugin usage for period")?;
@@ -674,13 +677,14 @@ impl AiTokenBudgetService {
             r#"
             SELECT COALESCE(SUM(cost_estimate), 0)
             FROM ai_usage_log
-            WHERE plugin_name = $1 AND provider_id = $2 AND created >= $3
+            WHERE plugin_name = $1 AND provider_id = $2 AND created >= $3 AND tenant_id = $4
               AND user_id IS NULL
             "#,
         )
         .bind(plugin_name)
         .bind(provider_id)
         .bind(since)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to query plugin cost for period")?;
@@ -706,13 +710,14 @@ impl AiTokenBudgetService {
             r#"
             SELECT COUNT(*)
             FROM ai_usage_log
-            WHERE plugin_name = $1 AND provider_id = $2 AND created >= $3
+            WHERE plugin_name = $1 AND provider_id = $2 AND created >= $3 AND tenant_id = $4
               AND user_id IS NULL AND cost_estimate IS NULL
             "#,
         )
         .bind(plugin_name)
         .bind(provider_id)
         .bind(since)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_one(pool)
         .await
         .context("failed to count unpriced plugin calls for period")?;
@@ -1013,11 +1018,23 @@ impl AiTokenBudgetService {
         // Load user's role names.
         // Uses Role model directly: AiTokenBudgetService has no RoleService
         // reference, and this is a read-only lookup with no cache to invalidate.
-        let roles = crate::models::Role::get_user_roles(pool, user_id).await?;
+        // On a hosted site the limits are on the site's own roles.
+        let roles: Vec<String> = match crate::tenant_scope::job_tenant() {
+            Some(site) => {
+                crate::models::Role::site_assignments(pool, user_id, site)
+                    .await?
+                    .roles
+            }
+            None => crate::models::Role::get_user_roles(pool, user_id)
+                .await?
+                .into_iter()
+                .map(|role| role.machine_name)
+                .collect(),
+        };
 
         let mut highest_limit: Option<u64> = None;
         for role in &roles {
-            if let Some(&role_limit) = provider_defaults.get(&role.machine_name) {
+            if let Some(&role_limit) = provider_defaults.get(role) {
                 if role_limit == 0 {
                     return Ok(0); // Any role with 0 → unlimited
                 }
@@ -1052,12 +1069,13 @@ impl AiTokenBudgetService {
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COUNT(*) AS request_count
             FROM ai_usage_log
-            WHERE created >= $1
+            WHERE created >= $1 AND tenant_id = $2
             GROUP BY provider_id
             ORDER BY total_tokens DESC
             "#,
         )
         .bind(since)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(&self.db)
         .await
         .context("failed to query usage by provider")?;
@@ -1082,12 +1100,13 @@ impl AiTokenBudgetService {
                    l.prompt_hash, COALESCE(l.profile_surface, '')
             FROM ai_usage_log l
             LEFT JOIN users u ON l.user_id = u.id
-            WHERE l.prompt_hash IS NOT NULL
+            WHERE l.prompt_hash IS NOT NULL AND l.tenant_id = $2
             ORDER BY l.created DESC
             LIMIT $1
             "#,
         )
         .bind(limit)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(&self.db)
         .await
         .context("failed to query traced calls")?;
@@ -1118,7 +1137,7 @@ impl AiTokenBudgetService {
                    COUNT(*) AS request_count
             FROM ai_usage_log l
             LEFT JOIN users u ON l.user_id = u.id
-            WHERE l.created >= $1 AND l.user_id IS NOT NULL
+            WHERE l.created >= $1 AND l.user_id IS NOT NULL AND l.tenant_id = $3
             GROUP BY l.user_id, u.name, l.provider_id
             ORDER BY total_tokens DESC
             LIMIT $2
@@ -1126,6 +1145,7 @@ impl AiTokenBudgetService {
         )
         .bind(since)
         .bind(limit)
+        .bind(crate::tenant_scope::write_tenant())
         .fetch_all(&self.db)
         .await
         .context("failed to query usage by user")?;
