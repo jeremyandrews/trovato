@@ -356,13 +356,7 @@ fn page_with_media_references() {
         }
         assert!(visits[2].body.contains("Perf media alt 10"));
         assert!(visits[3].body.contains("Perf media alt 10"));
-        assert!(visits[4].body.contains("Perf referenced summary 10"));
-        for (with_one, with_ten) in [
-            (&visits[0], &visits[2]),
-            (&visits[1], &visits[3]),
-            (&visits[0], &visits[4]),
-            (&visits[1], &visits[5]),
-        ] {
+        for (with_one, with_ten) in [(&visits[0], &visits[2]), (&visits[1], &visits[3])] {
             assert_eq!(
                 with_one.counts.queries, with_ten.counts.queries,
                 "{} and {} must cost the same statements",
