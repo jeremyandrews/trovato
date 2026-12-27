@@ -172,6 +172,9 @@ pub const TABLE_PROTECTED: &str = "table-protected";
 const PROTECTED_TABLES: &[&str] = &[
     "_sqlx_migrations",
     "account_audit_key",
+    // Sealed AI provider keys (B607): neither the key nor its sealed form
+    // ever leaves the kernel.
+    "ai_provider_key",
     "pending_file_erasure",
     "api_tokens",
     "email_verification_tokens",

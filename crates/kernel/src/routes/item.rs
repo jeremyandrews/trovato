@@ -939,6 +939,37 @@ async fn view_item(
         );
     }
 
+    // The edit bar (B657), for a signed in viewer who may edit or translate
+    // the item. Nobody else's page carries, or pays for, anything.
+    if user.authenticated {
+        // A link naming its stage shows that stage; the edit form opens the
+        // session's.
+        let working_stage = if query.stage.is_some() {
+            super::helpers::viewer_stage(&state, &user, &session).await
+        } else {
+            stage
+        };
+        let tasks = super::item_tasks::item_tasks(
+            &state,
+            &user,
+            super::item_tasks::ItemPage {
+                id,
+                stage,
+                working_stage,
+                language: &active_language,
+                path: context
+                    .get("requested_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&item_path),
+                query: raw_query.as_deref(),
+            },
+        )
+        .await;
+        if !tasks.is_empty() {
+            context.insert(super::item_tasks::ITEM_TASKS_KEY, &tasks);
+        }
+    }
+
     // The canonical address, and every language this item can be read in with
     // its address there, computed before `inject_site_context_for` so that the
     // tiles it renders (a language switcher among them) see the same facts a

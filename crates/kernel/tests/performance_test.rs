@@ -160,7 +160,7 @@ fn item_page_with_comments() {
         measure(
             site,
             "item",
-            &[Visitor::Anonymous, Visitor::User],
+            &[Visitor::Anonymous, Visitor::User, Visitor::Admin],
             &path,
             &[
                 "Post 1:",

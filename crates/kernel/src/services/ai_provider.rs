@@ -1,12 +1,17 @@
 //! AI provider registry for managing LLM and AI service configurations.
 //!
-//! Stores provider configurations in `site_config` (JSONB). API keys are
-//! referenced by environment variable name only — the actual key value is
-//! resolved at runtime via `std::env::var` and never persisted in the database
-//! or exposed to templates.
+//! Stores provider configurations in `site_config` (JSONB). A provider's API
+//! key is either stored, sealed under `ENCRYPTION_KEY` in a table of its own
+//! ([`crate::models::ai_provider_key`]), or named as an environment variable,
+//! never both. `AiProviderService::resolve_api_key` is the one place either
+//! becomes a key, at send time; the plain key is never in `site_config`, a
+//! template, a log line or a plugin's hands.
 //!
 //! ## Security
 //!
+//! - A stored key is bound to its site, its provider and the scheme, host and
+//!   port of the provider's address: pointing the provider elsewhere, by any
+//!   path, leaves a key that cannot be opened, and then nothing is sent.
 //! - API key env var names are validated against an allowlist pattern and a
 //!   denylist of known-sensitive process variables.
 //! - Base URLs are validated for scheme (http/https only) and blocked from
@@ -26,8 +31,9 @@ use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use crate::circuit_breaker::{BreakerConfig, CircuitBreaker};
-use crate::models::SiteConfig;
+use crate::models::{AiProviderKey, SiteConfig};
 use crate::net_policy::is_disallowed_ip;
+use crate::secret_box::SecretBox;
 use crate::services::ai_chat::ChatStreamEvent;
 use crate::services::ai_token_budget::{AiTokenBudgetService, BudgetAction, UsageLogEntry};
 use crate::services::ai_tools::{self, ChatCompletion, ChatMessage, ToolSpec};
@@ -112,16 +118,111 @@ impl fmt::Display for ProviderProtocol {
     }
 }
 
-/// The env var reference [`AiProviderService::mask_key_ref`] masks a
-/// provider's key behind, for a template to turn into words.
+/// What a screen may say about a provider's key
+/// ([`AiProviderService::key_refs`]), for a template to turn into words:
+/// never the key, nor its sealed form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyRefDisplay {
+    /// A stored key this server can use, ending in these characters (none
+    /// for a key too short to show any).
+    Stored(String),
+    /// A stored key that cannot be opened and so is not sent: the provider's
+    /// address changed, or `ENCRYPTION_KEY` did. It has to be entered again.
+    StoredUnusable,
     /// The provider names no environment variable at all.
     NotConfigured,
     /// The named variable currently holds a value.
     Set(String),
     /// The named variable is not currently set in the environment.
     NotSet(String),
+}
+
+/// Longest API key that may be stored, in bytes.
+const PROVIDER_KEY_MAX: usize = 4_096;
+
+/// Shortest key whose last four characters are shown: of a shorter one they
+/// would be too much of the key.
+const LAST_FOUR_MIN_LEN: usize = 12;
+
+/// The `SecretBox` purpose AI provider keys are sealed under.
+const PROVIDER_KEY_PURPOSE: &str = "ai.provider_key";
+
+/// An API key a person entered, checked. Its `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderKey(String);
+
+impl ProviderKey {
+    /// Check a typed key, without the spaces a paste brings along. The key
+    /// travels in an HTTP header, so it must be visible ASCII; the message
+    /// never repeats it.
+    pub fn parse(typed: &str) -> Result<Self, &'static str> {
+        let key = typed.trim();
+        if key.is_empty() {
+            return Err("Enter the API key.");
+        }
+        if key.len() > PROVIDER_KEY_MAX || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(
+                "This is not an API key: it is too long, or has spaces or characters no key has.",
+            );
+        }
+        Ok(Self(key.to_string()))
+    }
+
+    /// The last four characters, or nothing for a short key.
+    fn last_four(&self) -> &str {
+        if self.0.len() < LAST_FOUR_MIN_LEN {
+            return "";
+        }
+        // ASCII, so every byte offset is a character boundary.
+        &self.0[self.0.len() - 4..]
+    }
+}
+
+impl fmt::Debug for ProviderKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProviderKey(<redacted>)")
+    }
+}
+
+/// What saving a provider does to its stored key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyChange {
+    /// Leave it as it is.
+    Keep,
+    /// Store this one in its place.
+    Set(ProviderKey),
+    /// Remove it.
+    Remove,
+}
+
+/// A stored key that cannot be used, so the provider is not called at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("The stored API key can no longer be read. Enter the key again.")]
+pub struct KeyUnusable;
+
+/// The scheme, host and port of a provider's address: what a stored key is
+/// bound to. `None` for an address with no host, which no send accepts.
+fn provider_origin(base_url: &str) -> Option<String> {
+    let url = url::Url::parse(base_url).ok()?;
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    Some(format!("{}://{host}:{port}", url.scheme()))
+}
+
+/// Whether two provider addresses name one server, so a key stored for the
+/// one opens for the other.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    provider_origin(a).is_some_and(|origin| Some(origin) == provider_origin(b))
+}
+
+/// The associated data a stored key is sealed with: site, provider id and
+/// origin. The id's length comes before it, so no two of these read alike.
+fn provider_key_aad(site: uuid::Uuid, provider_id: &str, origin: &str) -> Vec<u8> {
+    let mut aad = site.as_bytes().to_vec();
+    aad.extend_from_slice(&(provider_id.len() as u64).to_be_bytes());
+    aad.extend_from_slice(provider_id.as_bytes());
+    aad.extend_from_slice(origin.as_bytes());
+    aad
 }
 
 /// A model bound to a specific operation type within a provider.
@@ -144,7 +245,8 @@ pub struct AiProviderConfig {
     pub protocol: ProviderProtocol,
     /// Base URL for the API (e.g. `https://api.openai.com/v1`).
     pub base_url: String,
-    /// Name of the environment variable that holds the API key.
+    /// Name of the environment variable that holds the API key; empty for a
+    /// provider with a stored key, or with none.
     pub api_key_env: String,
     /// Models available on this provider, keyed by operation type.
     pub models: Vec<OperationModel>,
@@ -169,7 +271,8 @@ pub struct AiDefaults {
 pub struct ResolvedProvider {
     /// The full provider configuration.
     pub config: AiProviderConfig,
-    /// The resolved API key (from the environment variable), if set.
+    /// The resolved API key (stored, or from the environment variable), if
+    /// the provider has one.
     pub api_key: Option<String>,
     /// The model identifier for the requested operation.
     pub model: String,
@@ -667,6 +770,16 @@ fn loopback_allowed_for_tests(base_url: &str) -> bool {
         .contains(base_url.trim_end_matches('/'))
 }
 
+/// Whether a provider may have this address, asked when one is saved, tested
+/// and sent to: [`validate_base_url`], but for a loopback stand-in a test
+/// allowed by name.
+pub fn check_provider_address(base_url: &str) -> Result<(), String> {
+    if loopback_allowed_for_tests(base_url) {
+        return Ok(());
+    }
+    validate_base_url(base_url)
+}
+
 /// Result of a connection test against a provider endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionTestResult {
@@ -959,6 +1072,9 @@ pub struct AiProviderService {
     generate_breakers: std::sync::Mutex<HashMap<String, Arc<CircuitBreaker>>>,
     /// Budget checks and usage recording for every send.
     budgets: AiTokenBudgetService,
+    /// Seals and opens stored keys. `None` without `ENCRYPTION_KEY`: then no
+    /// key can be stored, and one stored earlier cannot be used.
+    secret_box: Option<Arc<SecretBox>>,
 }
 
 impl AiProviderService {
@@ -1027,8 +1143,26 @@ impl AiProviderService {
             ),
             generate_breakers: std::sync::Mutex::new(HashMap::new()),
             budgets: AiTokenBudgetService::new(db.clone()),
+            secret_box: None,
             db,
         })
+    }
+
+    /// The same service, able to store and use sealed keys.
+    pub fn with_secret_box(mut self, secret_box: Option<Arc<SecretBox>>) -> Self {
+        self.secret_box = secret_box;
+        self
+    }
+
+    /// Whether this server can store a key, that is whether its operator set
+    /// `ENCRYPTION_KEY`.
+    pub fn can_store_keys(&self) -> bool {
+        self.secret_box.is_some()
+    }
+
+    /// The site whose providers and keys this call reads and writes.
+    fn site(&self) -> uuid::Uuid {
+        crate::models::tenant::DEFAULT_TENANT_ID
     }
 
     /// Check whether this site permits work for a feature.
@@ -1196,11 +1330,56 @@ impl AiProviderService {
         Ok(providers.into_iter().find(|p| p.id == id))
     }
 
-    /// Create or update a provider (upsert by `config.id`).
+    /// Create or update a provider (upsert by `config.id`), leaving its
+    /// stored key as it is: [`Self::save_provider_with_key`].
+    pub async fn save_provider(&self, config: AiProviderConfig) -> Result<()> {
+        self.save_provider_with_key(config, KeyChange::Keep).await
+    }
+
+    /// Create or update a provider (upsert by `config.id`) and change its
+    /// stored key, both or neither.
+    ///
+    /// A provider that names an environment variable has no stored key: one
+    /// it had is removed. A kept key whose provider now points at another
+    /// server stays unusable rather than being removed, so the provider sends
+    /// nothing until the key is entered again, where a provider with no key
+    /// at all would be called without one.
     ///
     /// Holds a write lock for the duration to prevent concurrent
     /// read-modify-write races.
-    pub async fn save_provider(&self, config: AiProviderConfig) -> Result<()> {
+    pub async fn save_provider_with_key(
+        &self,
+        config: AiProviderConfig,
+        change: KeyChange,
+    ) -> Result<()> {
+        let site = self.site();
+        let sealed = match &change {
+            KeyChange::Set(key) => {
+                anyhow::ensure!(
+                    config.api_key_env.is_empty(),
+                    "a provider has a stored key or an environment variable, not both"
+                );
+                let secret_box = self
+                    .secret_box
+                    .as_ref()
+                    .context("no key can be stored: ENCRYPTION_KEY is not set")?;
+                let origin =
+                    provider_origin(&config.base_url).context("the base URL names no server")?;
+                Some((
+                    secret_box.seal(
+                        PROVIDER_KEY_PURPOSE,
+                        &provider_key_aad(site, &config.id, &origin),
+                        key.0.as_bytes(),
+                    ),
+                    key.last_four().to_string(),
+                    secret_box.key_id(),
+                ))
+            }
+            KeyChange::Keep | KeyChange::Remove => None,
+        };
+        let id = config.id.clone();
+        let removes = change == KeyChange::Remove || !config.api_key_env.is_empty();
+
         let _guard = self.write_lock.lock().await;
 
         let mut providers = self.list_providers().await?;
@@ -1212,14 +1391,26 @@ impl AiProviderService {
         }
 
         let value = serde_json::to_value(&providers).context("failed to serialize ai_providers")?;
-        SiteConfig::set(&self.db, CONFIG_KEY_PROVIDERS, value)
+        let mut tx = self.db.begin().await?;
+        SiteConfig::set_in(&mut *tx, CONFIG_KEY_PROVIDERS, value, site)
             .await
-            .context("failed to save ai_providers config")
+            .context("failed to save ai_providers config")?;
+        if let Some((sealed, last_four, sealed_with)) = &sealed {
+            AiProviderKey::put(&mut *tx, site, &id, sealed, last_four, sealed_with).await?;
+        } else if removes {
+            AiProviderKey::delete(&mut *tx, site, &id).await?;
+        }
+        tx.commit().await?;
+        crate::models::site_config::bump_for_key(CONFIG_KEY_PROVIDERS);
+        crate::models::site_config::purge_for_key(CONFIG_KEY_PROVIDERS);
+        Ok(())
     }
 
     /// Delete a provider by ID. Returns `true` if found and removed.
     ///
-    /// Also removes this provider from any default assignments.
+    /// Its stored key goes with it (`SiteConfig` removes the keys no provider
+    /// uses whenever `ai_providers` is written), and so does this provider in
+    /// any default assignment.
     /// Both operations are performed under a single write lock.
     pub async fn delete_provider(&self, id: &str) -> Result<bool> {
         let _guard = self.write_lock.lock().await;
@@ -1336,7 +1527,11 @@ impl AiProviderService {
             None => return Ok(None),
         };
 
-        let api_key = Self::resolve_api_key(&config);
+        // A provider whose key cannot be read answers as one that is not
+        // there: nothing is sent, with a wrong key or with none.
+        let Ok(api_key) = self.resolve_api_key(&config).await? else {
+            return Ok(None);
+        };
 
         Ok(Some(ResolvedProvider {
             config,
@@ -1345,22 +1540,78 @@ impl AiProviderService {
         }))
     }
 
-    /// Resolve the API key from the environment variable referenced by the config.
-    pub fn resolve_api_key(config: &AiProviderConfig) -> Option<String> {
-        if config.api_key_env.is_empty() {
-            return None;
+    /// The API key `config` is called with, the one place a key is resolved:
+    /// every send, the stream, embeddings and the connection test use it.
+    ///
+    /// An environment variable when the provider names one, else its stored
+    /// key, else none (`Ok(Ok(None))`: a server that asks for no key). A
+    /// stored key that cannot be opened is [`KeyUnusable`], and the caller
+    /// must not call the provider.
+    async fn resolve_api_key(
+        &self,
+        config: &AiProviderConfig,
+    ) -> Result<Result<Option<String>, KeyUnusable>> {
+        if !config.api_key_env.is_empty() {
+            return Ok(Ok(std::env::var(&config.api_key_env).ok()));
         }
-        std::env::var(&config.api_key_env).ok()
+        let Some(row) = AiProviderKey::find(&self.db, self.site(), &config.id).await? else {
+            return Ok(Ok(None));
+        };
+        let opened = self.open_key(config, &row);
+        if opened.is_err() {
+            tracing::warn!(
+                provider = %config.id,
+                "the provider's stored API key cannot be read; it has to be entered again"
+            );
+        }
+        Ok(opened.map(Some))
     }
 
-    /// Check whether the referenced environment variable is set.
-    pub fn key_is_set(config: &AiProviderConfig) -> bool {
-        Self::resolve_api_key(config).is_some()
+    /// Open a stored key for the address `config` names now.
+    fn open_key(
+        &self,
+        config: &AiProviderConfig,
+        row: &AiProviderKey,
+    ) -> Result<String, KeyUnusable> {
+        let secret_box = self.secret_box.as_ref().ok_or(KeyUnusable)?;
+        let origin = provider_origin(&config.base_url).ok_or(KeyUnusable)?;
+        let key = secret_box
+            .open(
+                PROVIDER_KEY_PURPOSE,
+                &provider_key_aad(self.site(), &config.id, &origin),
+                &row.sealed,
+            )
+            .map_err(|_| KeyUnusable)?;
+        String::from_utf8(key).map_err(|_| KeyUnusable)
     }
 
-    /// The masked key reference for display: never the key itself, only
-    /// which environment variable holds it (if any) and whether it is
-    /// currently set.
+    /// What a screen may say about each provider's key, by provider id.
+    pub async fn key_refs(
+        &self,
+        configs: &[AiProviderConfig],
+    ) -> Result<HashMap<String, KeyRefDisplay>> {
+        let stored = AiProviderKey::of_site(&self.db, self.site()).await?;
+        Ok(configs
+            .iter()
+            .map(|config| {
+                let shown = match stored.get(&config.id) {
+                    Some(row) if config.api_key_env.is_empty() => {
+                        if self.open_key(config, row).is_ok() {
+                            KeyRefDisplay::Stored(row.last_four.clone())
+                        } else {
+                            KeyRefDisplay::StoredUnusable
+                        }
+                    }
+                    _ => Self::mask_key_ref(config),
+                };
+                (config.id.clone(), shown)
+            })
+            .collect())
+    }
+
+    /// The masked reference of a provider with no stored key: which
+    /// environment variable holds its key (if any) and whether it is
+    /// currently set, never the key itself.
     ///
     /// Display text does not belong in a service (B253), so this returns
     /// the env var name and its state rather than English words; the
@@ -1369,7 +1620,7 @@ impl AiProviderService {
         if config.api_key_env.is_empty() {
             return KeyRefDisplay::NotConfigured;
         }
-        if Self::key_is_set(config) {
+        if std::env::var(&config.api_key_env).is_ok() {
             KeyRefDisplay::Set(config.api_key_env.clone())
         } else {
             KeyRefDisplay::NotSet(config.api_key_env.clone())
@@ -1396,10 +1647,7 @@ impl AiProviderService {
 
     /// The base URL check every send makes.
     fn check_send_url(base_url: &str) -> Result<(), AiCallError> {
-        if loopback_allowed_for_tests(base_url) {
-            return Ok(());
-        }
-        validate_base_url(base_url).map_err(|reason| {
+        check_provider_address(base_url).map_err(|reason| {
             tracing::warn!(
                 base_url = %base_url,
                 reason = %reason,
@@ -1919,9 +2167,7 @@ impl AiProviderService {
             };
         }
         // Validate URL before making any outbound request
-        if !loopback_allowed_for_tests(&config.base_url)
-            && let Err(msg) = validate_base_url(&config.base_url)
-        {
+        if let Err(msg) = check_provider_address(&config.base_url) {
             return ConnectionTestResult {
                 success: false,
                 disabled: None,
@@ -1930,7 +2176,20 @@ impl AiProviderService {
             };
         }
 
-        let api_key = Self::resolve_api_key(config);
+        let refused = |message: String| ConnectionTestResult {
+            success: false,
+            disabled: None,
+            message,
+            latency_ms: 0,
+        };
+        let api_key = match self.resolve_api_key(config).await {
+            Ok(Ok(api_key)) => api_key,
+            Ok(Err(unusable)) => return refused(unusable.to_string()),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to read a provider's stored key");
+                return refused("The provider's API key could not be read.".to_string());
+            }
+        };
         let start = Instant::now();
 
         // Wrap the provider call with a circuit breaker to prevent cascading
@@ -2927,6 +3186,32 @@ mod tests {
     }
 
     // ---- mask_key_ref ----
+
+    #[test]
+    fn a_provider_key_is_checked_and_never_printed() {
+        let key = ProviderKey::parse("  sk-live-0123456789abcd\n").unwrap();
+        assert_eq!(key.last_four(), "abcd");
+        assert!(!format!("{key:?} {:?}", KeyChange::Set(key.clone())).contains("sk-live"));
+        assert_eq!(ProviderKey::parse("ollama").unwrap().last_four(), "");
+        for bad in ["", "   ", "sk two", "sk-\u{e9}", "sk\r\nx-evil: 1"] {
+            assert!(ProviderKey::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(ProviderKey::parse(&"k".repeat(PROVIDER_KEY_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn what_a_key_is_bound_to_reads_one_way_only() {
+        let site = uuid::Uuid::from_u128(1);
+        let aad = provider_key_aad(site, "ab", "https://x:443");
+        assert_ne!(aad, provider_key_aad(site, "a", "bhttps://x:443"));
+        assert_ne!(
+            aad,
+            provider_key_aad(uuid::Uuid::from_u128(2), "ab", "https://x:443")
+        );
+        assert!(same_origin("https://X.example/v1", "https://x.example:443"));
+        assert!(!same_origin("https://x.example", "http://x.example"));
+        assert!(!same_origin("not a url", "not a url"));
+    }
 
     #[test]
     fn mask_key_ref_empty_env() {

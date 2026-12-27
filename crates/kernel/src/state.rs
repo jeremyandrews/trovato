@@ -1343,12 +1343,19 @@ impl AppState {
             Arc::new(registry)
         };
 
+        let secret_box = config
+            .encryption_key
+            .map(|key| Arc::new(crate::secret_box::SecretBox::new(*key.as_bytes())));
+
         // Create AI provider service (also backs gather semantic search,
         // so it is built before it).
-        let ai_providers = Arc::new(services::ai_provider::AiProviderService::with_operator(
-            db.clone(),
-            &config.ai_operator,
-        )?);
+        let ai_providers = Arc::new(
+            services::ai_provider::AiProviderService::with_operator(
+                db.clone(),
+                &config.ai_operator,
+            )?
+            .with_secret_box(secret_box.clone()),
+        );
         tracing::info!(operator = %config.ai_operator, "loaded TROVATO_AI");
 
         // Create gather service and load queries
@@ -1830,10 +1837,6 @@ impl AppState {
                 Err(e) => tracing::warn!(error = %e, "could not backfill the passkey RP ID"),
             }
         }
-
-        let secret_box = config
-            .encryption_key
-            .map(|key| Arc::new(crate::secret_box::SecretBox::new(*key.as_bytes())));
 
         // The per-user session index. Its TTL matches the session's own
         // inactivity expiry so the registry and the sessions it describes
