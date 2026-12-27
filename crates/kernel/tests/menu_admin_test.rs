@@ -788,6 +788,40 @@ fn two_saves_at_once_never_store_a_loop() {
     });
 }
 
+/// Nor when they read one snapshot from start to end (B400f): under repeatable
+/// read a commit does not see what another committed meanwhile, so it cannot
+/// check the parent it stores.
+#[test]
+fn two_saves_under_repeatable_read_never_store_a_loop() {
+    run_test(async {
+        let app = shared_app().await;
+        let menu = fresh_menu(app);
+        let live = trovato_kernel::models::stage::LIVE_STAGE_ID;
+        let a = raw_link(app, &menu, live, None).await.unwrap();
+        let b = raw_link(app, &menu, live, None).await.unwrap();
+        let mut saves = Vec::new();
+        for (link, parent) in [(a, b), (b, a)] {
+            let mut tx = app.db.begin().await.unwrap();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
+                .bind(parent)
+                .bind(link)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            saves.push(tx);
+        }
+        for save in saves {
+            let _ = save.commit().await;
+        }
+        let parents = (stored_parent(app, a).await, stored_parent(app, b).await);
+        assert_ne!(parents, (Some(b), Some(a)), "a loop is stored");
+    });
+}
+
 /// Whatever writes a link, a parent is on Live or on the link's own stage
 /// (B400f): neither a link under a parent on another stage, nor a parent moved
 /// away from a link under it, is stored.

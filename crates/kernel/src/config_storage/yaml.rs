@@ -1069,11 +1069,11 @@ async fn import_set(
 
         // The menu links of a set are saved together: only the tree they leave
         // has to be one, not each step on the way to it.
-        let mut menu_links: HashMap<String, Result<()>> = HashMap::new();
+        let mut menu_links = Vec::new();
         if entity_type == entity_types::MENU_LINK {
             let links: Vec<&MenuLink> = ordered.iter().filter_map(|pe| menu_link_of(pe)).collect();
             match storage.save_menu_links(&links).await {
-                Ok(saved) => menu_links.extend(links.iter().map(|l| l.id.to_string()).zip(saved)),
+                Ok(saved) => menu_links = saved,
                 Err(e) => {
                     for pe in &ordered {
                         failures.push(ConfigImportFailure {
@@ -1088,6 +1088,8 @@ async fn import_set(
 
         let mut count = 0usize;
         let mut saved_items = Vec::new();
+        // Answered in the order of `ordered`, which holds menu links alone then.
+        let mut menu_links = menu_links.into_iter();
 
         for pe in ordered {
             // A tag's tap runs once the import has written it and its parents
@@ -1113,7 +1115,7 @@ async fn import_set(
             } else {
                 None
             };
-            let result = match menu_links.remove(&pe.entity.id()) {
+            let result = match menu_links.next() {
                 Some(result) => result,
                 None => storage.save(&pe.entity).await,
             };

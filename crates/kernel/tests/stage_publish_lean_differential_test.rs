@@ -775,11 +775,13 @@ impl Counts {
                 _ => "conflict on config",
             });
         }
-        let deleted: BTreeSet<Uuid> = s
-            .deletions
+        // Deleted by the plan, not only recorded: a cancelled or skipped
+        // deletion takes nothing with it.
+        let deleted: BTreeSet<Uuid> = plan
+            .steps()
             .iter()
-            .filter_map(|d| match d {
-                Deletion::Item { id, .. } => Some(*id),
+            .filter_map(|step| match step {
+                PublishStep::DeleteItem { id } => Some(*id),
                 _ => None,
             })
             .collect();

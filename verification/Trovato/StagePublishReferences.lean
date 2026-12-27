@@ -559,14 +559,15 @@ theorem above_is_right {db : Db} {s : PublishSnapshot} (hr : Reads db s) (rules 
 
 /-- Everything `st` refers to is there: a revision's item is on Live; an alias
 is there, and the item it leads to is on Live; a menu link is there, the item
-its path names is on Live, no alias of its path still waits on the stage, and
-it hangs at the top level or under a link on Live. The other steps refer to
+its path names is on Live, no alias it leads through still waits on the stage,
+and it hangs at the top level or under a link on Live. The other steps refer to
 nothing but the row they write. -/
 def Satisfied (src : Uuid) (db : Db) : PublishStep → Prop
   | .PublishRevision item _ => ItemLive db item
   | .MoveAlias id => ∃ row, db.alias id = some row ∧ PathLive db row.source
   | .MoveMenuLink id => ∃ row, db.link id = some row ∧ PathLive db row.path
-      ∧ (∀ a w, db.alias a = some w → w.alias = row.path → w.stage ≠ src)
+      ∧ (item_of_path row.path = none →
+        ∀ a w, db.alias a = some w → w.alias = row.path → w.stage ≠ src)
       ∧ ∀ p, row.parent = some p → LinkLive db p
   | _ => True
 
@@ -623,13 +624,17 @@ theorem alias_fate_none {k : List Key} {items : ItemsPlan} {a : StagedAlias}
 
 theorem link_fate_none {k : List Key} {items : ItemsPlan} {gone : List Uuid} {l : StagedMenuLink}
     (h : menu_link_fate s k items gone l = none) :
-    item_fate s k items l.path = none ∧ unmoved_alias s k items gone l.path = none := by
+    item_fate s k items l.path = none
+      ∧ (item_of_path l.path = none → unmoved_alias s k items gone l.path = none) := by
   unfold menu_link_fate at h
   split at h
   · cases h
   · split at h
-    · cases h
-    · exact ⟨h, by assumption⟩
+    · rename_i ht
+      have hn : item_of_path l.path = none := by simpa [through_alias] using ht
+      exact ⟨by unfold item_fate; rw [hn], fun _ => h⟩
+    · rename_i ht
+      exact ⟨h, fun hn => absurd (by simp [through_alias, hn]) ht⟩
 
 /-- Every alias of a moving link's path that the plan leaves moves too. -/
 theorem unmoved_none {k : List Key} {items : ItemsPlan} {gone : List Uuid} {path : String}
@@ -722,7 +727,7 @@ theorem moving_link_satisfied (hr : Reads db s) (rules : MenuRules db.link) {id 
     rw [← hsteps]
     refine live_after_is_live hr (fate_none hf1 x hx) ?_
     simp
-  · intro a w ha hw hstage
+  · intro hn a w ha hw hstage
     have h1 : ((apply s.stage_id db steps).alias a).map (·.stage) = some s.stage_id := by
       rw [ha]; simp [hstage]
     rw [alias_stage] at h1
@@ -736,7 +741,7 @@ theorem moving_link_satisfied (hr : Reads db s) (rules : MenuRules db.link) {id 
       have hng : b.id ∉ AD s r := fun hm => hdel (by
         rw [← hsteps]; simp only [List.mem_append, List.mem_map]
         exact .inr (.inl ⟨_, hm, rfl⟩))
-      have hfa := unmoved_none hf2 hb hng (by rw [ha', hw, hpath])
+      have hfa := unmoved_none (hf2 (by rw [hpath]; exact hn)) hb hng (by rw [ha', hw, hpath])
       have hmv : .MoveAlias b.id ∈ steps := by
         rw [← hsteps]; simp only [List.mem_append, List.mem_map]
         exact .inr (.inr (.inr (.inl ⟨_, mem_movedAliases.mpr ⟨b, hb, rfl, hng, hfa⟩, rfl⟩)))
@@ -1077,8 +1082,11 @@ theorem a_publish_leaves_nothing_dangling (hr : Reads db s) (rules : MenuRules d
       rw [hr.links m hm'] at hq; cases hq
       exact .inl (moved_target_live hr hw (link_fate_none hf).1 hx)
 
-/-- Every Live alias and menu link leads to an item on Live, when it names one,
-and the menu keeps its rules. -/
+/-- Every Live alias and menu link leads to an item on Live, when its path names
+one (`/item/{id}`), and the menu keeps its rules. A menu link through an alias
+names no item, so nothing is said of it here: `no_menu_link_outlives_its_alias`
+covers it when a page is deleted. A stage that deletes only the alias leaves the
+link, as deleting an alias by hand does. -/
 structure ReferenceClosed (db : Db) : Prop where
   aliases : ∀ a row, db.alias a = some row → row.stage = LIVE_STAGE_ID → PathLive db row.source
   links : ∀ l row, db.link l = some row → row.stage = LIVE_STAGE_ID → PathLive db row.path
@@ -1243,8 +1251,116 @@ theorem no_menu_link_outlives_its_alias (hr : Reads db s) (hs : Storable s)
             have := unmoved_of_left (items := itemsOf s r) hc'
               (staged_alias_not_deleted hs hc' hc2) (alias_fate_of_skipped hc2)
             rw [hca, ← hqp] at this
-            exact absurd (link_fate_none hf).2 this
+            exact absurd ((link_fate_none hf).2 (by rw [hqp]; exact hn)) this
       · exact absurd (mem_deleted_links.mpr ⟨.inl ⟨hc, ha⟩, hk⟩) hng
+
+/-- Steps that move and delete neither the alias nor the menu link of a stage
+column leave it. -/
+theorem eff_untouched {src : Uuid} {mv dl : PublishStep} : ∀ {steps : List PublishStep}
+    {o : Option Uuid}, mv ∉ steps → dl ∉ steps → steps.foldl (eff src mv dl) o = o
+  | [], _, _, _ => rfl
+  | st :: rest, o, hm, hd => by
+    simp only [List.mem_cons, not_or] at hm hd
+    have : eff src mv dl o st = o := by
+      unfold eff; rw [ite_eq_right (fun e => hd.1 e.symm), ite_eq_right (fun e => hm.1 e.symm)]
+    rw [List.foldl_cons, this]; exact eff_untouched hm.2 hd.2
+
+/-- What a publish leaves alone it leaves as it was: a skipped item, alias or menu link, and what leads to one, keeps every column. Only a menu link's parent can change, when the publish deletes that parent: the link then hangs under the nearest link above it that stays, or at the top level. -/
+theorem what_is_left_alone_stays_as_it_was (rules : MenuRules db.link) (hs : Storable s)
+    (r : ConflictResolution) (e : Entity) (h : LeftAlone s r e) :
+    let after := apply s.stage_id db (plan_publish s r).steps
+    match e with
+    | .Item x => after.item x = db.item x
+    | .Alias a => after.alias a = db.alias a
+    | .MenuLink l => ∀ row, db.link l = some row → ∃ gone parent,
+        (∀ p, p ∈ gone ↔ .DeleteMenuLink p ∈ (plan_publish s r).steps)
+        ∧ Climbs db.link gone row.parent parent
+        ∧ after.link l = some { row with parent := parent } := by
+  have hno := skip_writes_nothing s r hs e h
+  cases e with
+  | Item x =>
+    have : ∀ (steps : List PublishStep) (d : Db), (∀ st ∈ steps, st.entity ≠ some (.Item x)) →
+        (apply s.stage_id d steps).item x = d.item x := by
+      intro steps
+      induction steps with
+      | nil => intros; rfl
+      | cons st rest ih =>
+        intro d hd
+        rw [apply, List.foldl_cons, ← apply, ih _ fun y hy => hd y (List.mem_cons_of_mem _ hy)]
+        have h1 := hd st (List.mem_cons_self ..)
+        cases st <;> simp only [applyStep, put] <;> try rfl
+        all_goals
+          rw [ite_eq_right]
+          intro e; subst e; exact h1 rfl
+    exact this _ _ hno
+  | Alias a =>
+    have : ∀ (steps : List PublishStep) (d : Db), (∀ st ∈ steps, st.entity ≠ some (.Alias a)) →
+        (apply s.stage_id d steps).alias a = d.alias a := by
+      intro steps
+      induction steps with
+      | nil => intros; rfl
+      | cons st rest ih =>
+        intro d hd
+        rw [apply, List.foldl_cons, ← apply, ih _ fun y hy => hd y (List.mem_cons_of_mem _ hy)]
+        have h1 := hd st (List.mem_cons_self ..)
+        cases st <;> simp only [applyStep, put] <;> try rfl
+        all_goals
+          rw [ite_eq_right]
+          intro e; subst e; exact h1 rfl
+    exact this _ _ hno
+  | MenuLink l =>
+    intro after row hrow
+    have hmv : .MoveMenuLink l ∉ (plan_publish s r).steps := fun hm => hno _ hm rfl
+    have hdl : .DeleteMenuLink l ∉ (plan_publish s r).steps := fun hm => hno _ hm rfl
+    have hst : ((apply s.stage_id db (plan_publish s r).steps).link l).map (·.stage)
+        = some row.stage := by
+      rw [link_stage, eff_untouched hmv hdl, hrow]; rfl
+    obtain ⟨new, hnew, hstage⟩ := Option.map_eq_some_iff.mp hst
+    obtain ⟨q, hq, hpath, hten⟩ := link_columns _ _ _ _ _ hnew
+    rw [hrow] at hq; cases hq
+    have hrw : ∀ {p}, new.parent = p → some new = some { row with parent := p } := by
+      intro p hp
+      obtain ⟨_, _, _, _⟩ := new
+      simp only at hstage hpath hten hp
+      subst hstage hp; rw [← hpath, ← hten]
+    rcases steps_eq s r with ⟨_, _, he⟩ | he
+    · rw [he] at hnew ⊢
+      have h2 : db.link l = some new := hnew
+      rw [hrow] at h2; cases h2
+      refine ⟨[], row.parent, by simp, ?_, by
+        show (apply s.stage_id db (plan_publish s r).steps).link l = _
+        rw [he]; exact hrow⟩
+      cases row.parent with
+      | none => exact .top
+      | some p => exact .stop p (by simp)
+    · refine ⟨LD s r, new.parent, fun p => ?_, ?_, by rw [hnew]; exact hrw rfl⟩
+      · rw [he, dependents_eq]
+        simp only [List.mem_append, List.mem_map, PublishStep.DeleteMenuLink.injEq, exists_eq_right,
+          reduceCtorEq, and_false, exists_false, false_or, or_false, mem_discards]
+        refine ⟨.inr, fun hp => hp.resolve_left fun hp => ?_⟩
+        rcases item_steps_only hp with ⟨_, e⟩ | ⟨_, _, e⟩ | ⟨_, e⟩ <;> cases e
+      · have hlinks : (apply s.stage_id db ((itemsOf s r).steps ++ ((AD s r).map .DeleteAlias
+            ++ (LD s r).map .DeleteMenuLink))).link = (LD s r).foldl delLink db.link := by
+          rw [apply_append, apply_append, links_after_deletes, links_untouched, links_untouched]
+          · intro st h
+            rcases item_steps_only h with ⟨_, rfl⟩ | ⟨_, _, rfl⟩ | ⟨_, rfl⟩ <;> simp
+          · intro st h
+            obtain ⟨_, _, rfl⟩ := List.mem_map.mp h; simp
+        have hsplit : (plan_publish s r).steps = ((itemsOf s r).steps ++ ((AD s r).map .DeleteAlias
+            ++ (LD s r).map .DeleteMenuLink)) ++ ((AM s r).map .MoveAlias
+              ++ ((LM s r).map PublishStep.MoveMenuLink ++ discards s)) := by
+          rw [he, dependents_eq]; simp only [List.append_assoc]
+        have hpar : ((apply s.stage_id db (plan_publish s r).steps).link l).map (·.parent)
+            = (((LD s r).foldl delLink db.link) l).map (·.parent) := by
+          rw [hsplit, apply_append, parents_unmoved, hlinks]
+          intro st h x e
+          rw [e] at h
+          simp [mem_discards] at h
+        rw [hnew, Option.map_some] at hpar
+        obtain ⟨w, hw, hwp⟩ := Option.map_eq_some_iff.mp hpar.symm
+        obtain ⟨q', hq', hc⟩ := parent_after_deletes _ rules hw
+        rw [hrow] at hq'; cases hq'
+        rw [hwp] at hc; exact hc
 
 end Plan
 

@@ -30,8 +30,22 @@ const TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 const LIVE_PAGE = '/spring-sale-tools';
 const LIVE = '0193a5a0-0000-7000-8000-000000000001';
 
+/** Run `statement` with psql and answer what it prints. The connection goes
+ * through the environment: an argument shows in the process list, and in the
+ * error of a command that fails. */
 function sql(statement) {
-  execFileSync(PSQL, [DATABASE_URL, '-v', 'ON_ERROR_STOP=1', '-q', '-c', statement]);
+  const { hostname, port, username, password, pathname, searchParams } = new URL(DATABASE_URL);
+  const env = {
+    ...process.env,
+    PGHOST: decodeURIComponent(hostname),
+    PGPORT: port || '5432',
+    PGUSER: decodeURIComponent(username),
+    PGPASSWORD: decodeURIComponent(password),
+    PGDATABASE: decodeURIComponent(pathname.slice(1)),
+  };
+  if (searchParams.get('sslmode')) env.PGSSLMODE = searchParams.get('sslmode');
+  delete env.DATABASE_URL;
+  return execFileSync(PSQL, ['-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', statement], { env, encoding: 'utf8' });
 }
 
 async function axe(page, label) {
@@ -100,7 +114,10 @@ async function main() {
 
   // Someone moves the new page's alias on Live. Skip is the default, and the
   // confirm page says the page stays with it.
-  sql(`UPDATE url_alias SET alias = '/spring-sale-tools' WHERE alias = '/spring-sale' AND stage_id = '${LIVE}'`);
+  const found = sql(`SELECT id FROM url_alias WHERE alias = '/spring-sale' AND stage_id = '${LIVE}'`).split('\n').filter(Boolean);
+  // One alias of one site: on a database with more, another site's would move too.
+  if (found.length !== 1) throw new Error(`expected one Live alias /spring-sale, found ${found.length}`);
+  sql(`UPDATE url_alias SET alias = '${LIVE_PAGE}' WHERE id = '${found[0]}'`);
   await page.goto(confirm);
   await press(page, 'Undo publish');
   await axe(page, 'undo confirm, alias edited');

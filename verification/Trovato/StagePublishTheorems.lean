@@ -1373,9 +1373,8 @@ theorem skip_writes_nothing (s : PublishSnapshot) (r : ConflictResolution) (hs :
         rcases h with h | h
         · exact hn (List.contains_iff_mem.mpr (mem_unwritten.mpr h))
         · obtain ⟨x, hx, h⟩ := named h
-          split at hf
-          · cases hf
-          · rw [item_fate_of_skipped hx h] at hf; cases hf
+          rw [ite_eq_right (by simp [through_alias, hx]), item_fate_of_skipped hx h] at hf
+          cases hf
     · rcases (mem_deleted_links.mp (deleteMenuLink_mem hst)).1 with ⟨hc, _⟩ | ⟨hrec, _⟩
       · rcases mem_cascade_links.mp hc with ⟨m, hm, _, hi⟩ | ⟨m, hm, hn, ht, hi⟩
         · exact hs.linkOnce l hl m hm (congrArg uuidText hi.symm)
@@ -1396,12 +1395,8 @@ theorem skip_writes_nothing (s : PublishSnapshot) (r : ConflictResolution) (hs :
       unfold menu_link_fate at hf
       split at hf
       · cases hf
-      · split at hf
-        · cases hf
-        · rename_i hu
-          rw [← hp] at hu
-          exact unmoved_of_left ha (staged_alias_not_deleted hs ha h)
-            (alias_fate_of_skipped h) hu
+      · rw [ite_eq_left (by simp [through_alias, hn]), ← hp] at hf
+        exact unmoved_of_left ha (staged_alias_not_deleted hs ha h) (alias_fate_of_skipped h) hf
     · rcases (mem_deleted_links.mp (deleteMenuLink_mem hst)).1 with ⟨_, hc⟩ | ⟨hrec, _⟩
       · refine hc ?_
         have hstay : staged_alias_stays (unwritten s r) a = true := by
@@ -1434,7 +1429,7 @@ theorem skip_writes_nothing (s : PublishSnapshot) (r : ConflictResolution) (hs :
 
 /-- A menu link that leads through a Live alias whose recorded deletion is skipped goes only if the stage deletes the link itself, even when the alias's path is also that of a page the publish deletes. -/
 theorem a_skipped_alias_deletion_keeps_its_links (s : PublishSnapshot) (r : ConflictResolution)
-    (hs : Storable s) (row : LiveRow) (hrow : row ∈ s.live.rows)
+    (row : LiveRow) (hrow : row ∈ s.live.rows)
     (hkind : row.entity_type = URL_ALIAS) (hskip : Skipped s r (rowKey URL_ALIAS row.id))
     (id : Uuid) (path : String) (tenant : Option Uuid)
     (hl : (∃ l ∈ s.live.menu_links, l.id = id ∧ l.path = path ∧ l.tenant = tenant)
@@ -1442,7 +1437,6 @@ theorem a_skipped_alias_deletion_keeps_its_links (s : PublishSnapshot) (r : Conf
     (hp : row.label = path) (hn : item_of_path path = none)
     (ht : same_site row.tenant tenant = true)
     (h : .DeleteMenuLink id ∈ (plan_publish s r).steps) : linkRecorded s id := by
-  have _ := hs
   rcases (mem_deleted_links.mp (deleteMenuLink_mem h)).1 with ⟨_, hc⟩ | ⟨hrec, _⟩
   · refine absurd ?_ hc
     have ht' : through_kept_live_alias s (unwritten s r) path tenant = true := by

@@ -21,7 +21,7 @@ planned without looking at the item at all.
 One path can be the alias of two pages, one per language. Deleting one of them no
 longer takes a menu link with that path when you skip the alias of the other. A
 menu link to `/item/{id}` is a link to that page only, even if someone made an
-alias spelled the same.
+alias spelled the same, and a staged one no longer waits for such an alias.
 
 A menu is now a tree at every write, and a menu link's parent is on Live or on
 the link's own stage. A config import followed a link's parents only inside its
@@ -33,9 +33,20 @@ A publish holds back a link whose parent will not be on Live and says so, and an
 undo or a move hangs the link under the nearest link above that it may, or at the
 top level. See UPGRADING.md for a query that lists links stored the old way.
 
-What a publish promises is now proven, not only tested: that it writes in an order
-where nothing points at what is not there yet, leaves nothing on Live leading
-nowhere, writes nothing on Cancel, leaves alone what you skip and what belongs to
-it, reports every change made elsewhere, touches only the stage it publishes, and
-shows nobody an item they may not see. The proofs are in `verification/`, and a
-test on every pull request holds the code to them.
+What the publish plan promises is now proven, not only tested:
+
+- It writes in an order where nothing points at what is not there yet.
+- It leaves no new alias or menu link on Live leading to a page that is gone. A
+  stage that deletes only an alias, not its page, still leaves a menu link through
+  it, as deleting an alias by hand does.
+- It writes nothing on Cancel.
+- It leaves alone what you skip, and a page whose deletion you skip keeps its
+  aliases and menu links. A menu link that stays while its parent is deleted moves
+  up to the nearest link above.
+- It reports an item, alias, menu link or config entity it changes that also
+  changed elsewhere, and touches only what the stage holds or deletes.
+- It shows nobody an item the access rule does not allow.
+
+The proofs are in `verification/`, start from the menu rule above, and say nothing
+of older menu data that breaks it. A test on every pull request compares the code
+with the model they are about.

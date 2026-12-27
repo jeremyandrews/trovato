@@ -633,8 +633,8 @@ all of it.
 
 1. **Reference order** (`every_reference_is_written_first`). Whenever a step
    runs, what it refers to is already there. The item a moved alias leads to is
-   on Live; so is the item a moved menu link leads to, no alias of the link's
-   path still waits on the stage, and the link hangs at the top level or under a
+   on Live; so is the item a moved menu link leads to, no alias the link leads
+   through still waits on the stage, and the link hangs at the top level or under a
    link on Live, after the deletes have handed it on. The item of a published
    revision is on Live. `steps_run_in_phase_order` says it of the phases: all
    items before all aliases and menu links.
@@ -645,7 +645,9 @@ all of it.
    somewhere stays one (`a_publish_keeps_references_closed`). A menu link may
    lead through an alias: when its page is deleted the link goes too, unless
    another Live alias of that path still serves it
-   (`no_menu_link_outlives_its_alias`).
+   (`no_menu_link_outlives_its_alias`). Not covered: a stage that deletes only
+   the alias, not the page, leaves a menu link through it, as deleting an alias
+   by hand does. The link then leads to an address nothing serves.
 
 `Trovato/StagePublishTheorems.lean`:
 
@@ -663,7 +665,11 @@ all of it.
    record (`a_skipped_alias_deletion_keeps_its_links`). Two things are changes
    of their own and may still be written: the recorded deletion of a Live alias
    or menu link whose item the stage only edits, and the deletion of a link
-   under a skipped one, when that link's own page is deleted.
+   under a skipped one, when that link's own page is deleted. What is left alone
+   keeps every column (`what_is_left_alone_stays_as_it_was`, in
+   `StagePublishReferences.lean`), with one exception: when the publish deletes
+   the parent of a menu link that stays, the link hangs under the nearest link
+   above it that stays, or at the top level, as after any menu link delete.
 5. **Conflicts are complete** (`every_change_elsewhere_is_reported`). An item, an
    alias path or a config entity the stage changes and another stage changes
    too is reported, and so is one that changed on Live after it was staged: an
@@ -695,12 +701,13 @@ it is (`Access.decide`):
 ### How it is held to the Rust
 
 `trovato_spec --publish` reads a snapshot and a resolution as the Rust writes
-them and answers with the plan. `crates/kernel/tests/stage_publish_lean_differential_test.rs`
-generates snapshots a loader could have read, from few enough items, paths and
-stages that they meet, and compares the conflicts, in order, and the steps, in
-order. A conflict, a conflict the resolution skips, a deleted item a Live alias
-leads to and one a menu link leads to are each in at least a quarter of the
-cases, and every kind of conflict and step, a held menu link and a menu loop
+them and answers with the plan.
+`crates/kernel/tests/stage_publish_lean_differential_test.rs` generates
+snapshots a loader could have read, from few enough items, paths and stages that
+they meet, and compares the conflicts, in order, and the steps, in order. A
+conflict, a conflict the resolution skips, an item the plan deletes that a Live
+alias leads to and one a menu link leads to are each in at least a quarter of
+the cases, and every kind of conflict and step, a held menu link and a menu loop
 from old data in at least one in a hundred; the test prints the shares and fails
 when one is short. `apply` is held to the Rust by reading: it is checked by no
 generated case, though the integration tests of `stage_workflow_test` and

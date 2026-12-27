@@ -730,13 +730,13 @@ def unmoved_alias (s : PublishSnapshot) (skipped : List Key) (items : ItemsPlan)
   else if fates.contains (some .Skipped) then some .Skipped
   else none
 
-/-- `menu_link_fate`: its parent left aside. -/
+/-- `menu_link_fate`: its parent left aside. A link to an item depends on that
+item, any other on the staged aliases of its path. -/
 def menu_link_fate (s : PublishSnapshot) (skipped : List Key) (items : ItemsPlan)
     (gone : List Uuid) (l : StagedMenuLink) : Option Unmoved :=
   if menu_link_skipped skipped l.id then some .Skipped
-  else match unmoved_alias s skipped items gone l.path with
-    | some fate => some fate
-    | none => item_fate s skipped items l.path
+  else if through_alias l.path then unmoved_alias s skipped items gone l.path
+  else item_fate s skipped items l.path
 
 /-- `Above`: what a staged menu link hangs under once the deletes have run. -/
 inductive Above where

@@ -15,7 +15,9 @@
 -- Two transactions that each read an allowed tree could still store a loop
 -- between them, so a commit that hangs a link, or moves one off a stage, takes
 -- one lock first and reads after it what the others committed. It is taken at
--- the end of the transaction and held only for the commit.
+-- the end of the transaction and held only for the commit. Under repeatable
+-- read or serializable a transaction does not see those commits, so there a link
+-- is refused: nothing in the kernel writes one so.
 --
 -- Nothing stored is changed. A loop or a parent on another stage from before
 -- stays until somebody moves one of its links; a write that leaves the parent and
@@ -37,6 +39,11 @@ BEGIN
     -- At the top level and on Live, which any link may hang under.
     IF NEW.parent_id IS NULL AND NEW.stage_id = live THEN
         RETURN NULL;
+    END IF;
+
+    IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+        RAISE EXCEPTION 'menu link % needs a read committed transaction: its parent cannot be checked in a % one', NEW.id, current_setting('transaction_isolation')
+            USING ERRCODE = 'feature_not_supported', TABLE = 'menu_link';
     END IF;
 
     PERFORM pg_advisory_xact_lock(hashtext('menu_link_parent_rule'));

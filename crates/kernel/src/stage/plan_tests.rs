@@ -650,6 +650,56 @@ fn a_menu_link_to_an_item_is_not_a_link_through_an_alias_spelled_like_it() {
     );
 }
 
+/// A staged menu link to an item publishes with that item, whatever becomes of
+/// a staged alias spelled like the item's path (B400f): the alias middleware
+/// never looks one up there, so the link does not lead through it.
+#[test]
+fn a_staged_link_to_an_item_does_not_wait_for_an_alias_spelled_like_it() {
+    let (named, missing) = (item(0), item(1));
+    let link = Uuid::from_u128(2000);
+    let mut snapshot = PublishSnapshot {
+        stage_id: stage(),
+        aliases: vec![StagedAlias {
+            tenant: None,
+            id: Uuid::from_u128(1000),
+            alias: format!("/item/{named}"),
+            language: "en".into(),
+            source: format!("/item/{missing}"),
+        }],
+        menu_links: vec![StagedMenuLink {
+            tenant: None,
+            id: link,
+            path: format!("/item/{named}"),
+            parent: None,
+        }],
+        live: LiveState {
+            items: vec![live_item_row(named, 5)],
+            ..LiveState::default()
+        },
+        ..PublishSnapshot::default()
+    };
+    let moves = [PublishStep::MoveMenuLink { id: link }];
+
+    // The alias is held: the item it leads to is not on Live.
+    let plan = plan_publish(&snapshot, &ConflictResolution::OverwriteAll);
+    assert_eq!(plan.steps(), &moves);
+    assert!(
+        !has_conflict(&plan, "menu_link", &link.to_string()),
+        "{plan:?}"
+    );
+
+    // The alias is skipped: another stage has one of the same path.
+    snapshot.other_stages = vec![OtherStageTouch {
+        stage_id: other_stage(1),
+        touch: OtherTouch::Alias {
+            alias: format!("/item/{named}"),
+            language: "en".into(),
+        },
+    }];
+    let plan = plan_publish(&snapshot, &ConflictResolution::SkipAll);
+    assert_eq!(plan.steps(), &moves);
+}
+
 /// One path can be the alias of two items, one per language. A menu link
 /// through it depends on both, so it stays with the one that is skipped when
 /// the other's item goes (B400f).
@@ -1697,13 +1747,17 @@ fn skipped_by(plan: &PublishPlan, resolution: &ConflictResolution) -> BTreeSet<(
 }
 
 /// Live's aliases, menu links and items after the steps, as
-/// `(alias id -> (text, source), link id -> path, items)`.
+/// What is on Live: the items, each alias's text, source and site, and each
+/// menu link's path and site.
 #[derive(Debug, Clone, Default)]
 struct World {
     items: BTreeSet<Uuid>,
-    aliases: std::collections::BTreeMap<Uuid, (String, String)>,
-    links: std::collections::BTreeMap<Uuid, String>,
+    aliases: std::collections::BTreeMap<Uuid, WorldAlias>,
+    links: std::collections::BTreeMap<Uuid, (String, Option<Uuid>)>,
 }
+
+/// An alias's text, source and site.
+type WorldAlias = (String, String, Option<Uuid>);
 
 fn initial_world(s: &PublishSnapshot) -> World {
     World {
@@ -1712,18 +1766,18 @@ fn initial_world(s: &PublishSnapshot) -> World {
             .live
             .aliases
             .iter()
-            .map(|a| (a.id, (a.alias.clone(), a.source.clone())))
+            .map(|a| (a.id, (a.alias.clone(), a.source.clone(), a.tenant)))
             .collect(),
         links: s
             .live
             .menu_links
             .iter()
-            .map(|l| (l.id, l.path.clone()))
+            .map(|l| (l.id, (l.path.clone(), l.tenant)))
             .chain(
                 s.parents
                     .iter()
                     .filter(|l| l.live && !s.live.menu_links.iter().any(|m| m.id == l.id))
-                    .map(|l| (l.id, "/elsewhere".to_string())),
+                    .map(|l| (l.id, ("/elsewhere".to_string(), None))),
             )
             .collect(),
     }
@@ -1747,11 +1801,11 @@ fn apply(s: &PublishSnapshot, world: &mut World, step: &PublishStep) {
             let a = staged_alias(s, *id).unwrap();
             world
                 .aliases
-                .insert(*id, (a.alias.clone(), a.source.clone()));
+                .insert(*id, (a.alias.clone(), a.source.clone(), a.tenant));
         }
         PublishStep::MoveMenuLink { id } => {
             let l = staged_link(s, *id).unwrap();
-            world.links.insert(*id, l.path.clone());
+            world.links.insert(*id, (l.path.clone(), l.tenant));
         }
         PublishStep::PublishConfig { .. }
         | PublishStep::PublishCategory { .. }
@@ -1761,37 +1815,35 @@ fn apply(s: &PublishSnapshot, world: &mut World, step: &PublishStep) {
 }
 
 /// The references in `world` that point at nothing: aliases and menu links
-/// to a missing item, and menu links to an alias path that was on Live (in
-/// `live_aliases`, Live's aliases before and after the publish) for an item
-/// that is now `gone`. A staged alias that never reaches Live is not a path
-/// on Live, so it gives a Live menu link nothing to point at.
+/// to a missing item, and menu links to a path that was their site's alias on
+/// Live (in `live_aliases`, Live's aliases before and after the publish) for
+/// an item that is now `gone`. A staged alias that never reaches Live is not a
+/// path on Live, so it gives a Live menu link nothing to point at.
 fn dangling(
     world: &World,
     gone: &BTreeSet<Uuid>,
-    live_aliases: &std::collections::BTreeMap<Uuid, (String, String)>,
+    live_aliases: &std::collections::BTreeMap<Uuid, WorldAlias>,
 ) -> BTreeSet<(&'static str, Uuid)> {
-    let alias_items: std::collections::BTreeMap<&str, Uuid> = live_aliases
-        .values()
-        .filter_map(|(alias, source)| Some((alias.as_str(), item_of_path(source)?)))
-        .filter(|(_, item)| gone.contains(item))
-        .collect();
     let mut out = BTreeSet::new();
-    for (id, (_, source)) in &world.aliases {
+    for (id, (_, source, _)) in &world.aliases {
         if let Some(item) = item_of_path(source)
             && !world.items.contains(&item)
         {
             out.insert(("alias", *id));
         }
     }
-    for (id, path) in &world.links {
+    for (id, (path, tenant)) in &world.links {
+        let serves = |(text, _, site): &WorldAlias| text == path && same_site(*site, *tenant);
         let missing = match item_of_path(path) {
             Some(item) => !world.items.contains(&item),
             // One path can be two items' alias, one per language: a link is
-            // served while either is on Live
+            // served while one of its own site is on Live
             // (`a_menu_link_through_two_aliases_stays_with_the_skipped_one`).
             None => {
-                alias_items.contains_key(path.as_str())
-                    && !world.aliases.values().any(|(alias, _)| alias == path)
+                live_aliases
+                    .values()
+                    .any(|a| serves(a) && item_of_path(&a.1).is_some_and(|i| gone.contains(&i)))
+                    && !world.aliases.values().any(serves)
             }
         };
         if missing {
@@ -1799,6 +1851,25 @@ fn dangling(
         }
     }
     out
+}
+
+/// `s` with each alias and menu link on the site `sites` draws for it, or on
+/// none it names, and each changed Live row on its own row's site.
+fn on_sites(mut s: PublishSnapshot, sites: &[Option<u128>]) -> PublishSnapshot {
+    let mut drawn = sites
+        .iter()
+        .map(|site| site.map(|n| Uuid::from_u128(9000 + n)));
+    let mut next = || drawn.next().flatten();
+    s.aliases.iter_mut().for_each(|a| a.tenant = next());
+    s.live.aliases.iter_mut().for_each(|a| a.tenant = next());
+    s.menu_links.iter_mut().for_each(|l| l.tenant = next());
+    s.live.menu_links.iter_mut().for_each(|l| l.tenant = next());
+    for row in &mut s.live.rows {
+        let alias = s.live.aliases.iter().find(|a| a.id == row.id);
+        let link = s.live.menu_links.iter().find(|l| l.id == row.id);
+        row.tenant = alias.map(|a| a.tenant).or(link.map(|l| l.tenant)).flatten();
+    }
+    s
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1893,10 +1964,13 @@ proptest! {
                 PublishStep::MoveMenuLink { id } => {
                     let l = staged_link(&s, *id).unwrap();
                     prop_assert!(!skipped.contains(&(MENU_LINK.into(), id.to_string())), "{step:?}");
-                    prop_assert!(!skipped.contains(&(URL_ALIAS.into(), l.path.clone())), "{step:?}");
-                    if let Some(item) = item_of_path(&l.path) {
-                        prop_assert!(!skipped.contains(&(ITEM.into(), item.to_string())), "{step:?}");
-                    }
+                    // A path names an item or leads through an alias, not both
+                    // (`a_staged_link_to_an_item_does_not_wait_for_an_alias_spelled_like_it`).
+                    let depends_on = match item_of_path(&l.path) {
+                        Some(item) => (ITEM.to_string(), item.to_string()),
+                        None => (URL_ALIAS.to_string(), l.path.clone()),
+                    };
+                    prop_assert!(!skipped.contains(&depends_on), "{step:?}");
                 }
                 // Taken with its item, or recorded beside the deletion of
                 // its item (B400f): no row of an item whose deletion is
@@ -2052,8 +2126,12 @@ proptest! {
 
     /// The published state has no dangling reference the publish made.
     #[test]
-    fn the_published_state_has_no_new_dangling_reference(raw in raw(), resolution in resolution()) {
-        let s = build(&raw);
+    fn the_published_state_has_no_new_dangling_reference(
+        raw in raw(),
+        sites in prop::collection::vec(prop::option::weighted(0.8, 0..2u128), 20),
+        resolution in resolution(),
+    ) {
+        let s = on_sites(build(&raw), &sites);
         let plan = plan_publish(&s, &resolution);
         let before = initial_world(&s);
         let mut after = before.clone();
@@ -2203,7 +2281,7 @@ proptest! {
         for step in plan.steps() {
             apply(&s, &mut after, step);
         }
-        for (id, (_, source)) in &before.aliases {
+        for (id, (_, source, _)) in &before.aliases {
             if skipped.contains(&(URL_ALIAS.into(), id.to_string())) {
                 prop_assert!(after.aliases.contains_key(id));
                 if let Some(item) = item_of_path(source).filter(|i| before.items.contains(i)) {
@@ -2211,7 +2289,7 @@ proptest! {
                 }
             }
         }
-        for (id, path) in &before.links {
+        for (id, (path, _)) in &before.links {
             if !skipped.contains(&(MENU_LINK.into(), id.to_string())) {
                 continue;
             }
@@ -2219,7 +2297,7 @@ proptest! {
             if let Some(item) = item_of_path(path).filter(|i| before.items.contains(i)) {
                 prop_assert!(after.items.contains(&item), "link {id} leads to {item}, gone");
             }
-            for (alias, (text, source)) in &before.aliases {
+            for (alias, (text, source, _)) in &before.aliases {
                 if item_of_path(path).is_none()
                     && text == path
                     && let Some(item) = item_of_path(source)

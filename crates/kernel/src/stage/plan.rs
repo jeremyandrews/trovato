@@ -1037,28 +1037,66 @@ fn needed_by_skipped(
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    let mut needed = Vec::new();
-    for item in deleted {
-        let (takes_aliases, takes_links) =
-            cascade_of_deletions(snapshot, skipped, &BTreeSet::from([item]));
-        let mut rows: Vec<String> = takes_aliases
-            .intersection(&skipped_aliases)
-            .map(|id| format!("{URL_ALIAS}:{id}"))
-            .collect();
-        rows.extend(
-            takes_links
-                .intersection(&skipped_links)
-                .map(|id| format!("{MENU_LINK}:{id}")),
-        );
-        if !rows.is_empty() {
-            needed.push(labelled(
+    let leads_to = |path: &str| item_of_path(path).filter(|item| deleted.contains(item));
+
+    // The aliases deleting one of these items would take, by path.
+    let mut by_path: HashMap<&str, Vec<(Option<Uuid>, Uuid)>> = HashMap::new();
+    let live = snapshot
+        .live
+        .aliases
+        .iter()
+        .map(|a| (a.alias.as_str(), a.tenant, a.source.as_str()));
+    let staged = snapshot
+        .aliases
+        .iter()
+        .filter(|a| !alias_skipped(skipped, &a.alias))
+        .map(|a| (a.alias.as_str(), a.tenant, a.source.as_str()));
+    for (path, tenant, source) in live.chain(staged) {
+        if let Some(item) = leads_to(source) {
+            by_path.entry(path).or_default().push((tenant, item));
+        }
+    }
+
+    // For each item, the skipped rows its deletion would take: aliases, then
+    // menu links, each by id.
+    let mut taken: BTreeMap<Uuid, BTreeSet<(u8, Uuid)>> = BTreeMap::new();
+    for alias in &snapshot.live.aliases {
+        if skipped_aliases.contains(&alias.id)
+            && let Some(item) = leads_to(&alias.source)
+        {
+            taken.entry(item).or_default().insert((0, alias.id));
+        }
+    }
+    for link in &snapshot.live.menu_links {
+        if !skipped_links.contains(&link.id) {
+            continue;
+        }
+        let through = by_path
+            .get(link.path.as_str())
+            .filter(|_| through_alias(&link.path))
+            .into_iter()
+            .flatten()
+            .filter(|(tenant, _)| same_site(*tenant, link.tenant))
+            .map(|(_, item)| *item);
+        for item in leads_to(&link.path).into_iter().chain(through) {
+            taken.entry(item).or_default().insert((1, link.id));
+        }
+    }
+
+    taken
+        .into_iter()
+        .map(|(item, rows)| {
+            let rows = rows
+                .into_iter()
+                .map(|(kind, id)| format!("{}:{id}", [URL_ALIAS, MENU_LINK][usize::from(kind)]))
+                .collect();
+            labelled(
                 item,
                 live_items.get(&item).map_or("", |l| l.title.as_str()),
                 ConflictType::NeededBySkipped { rows },
-            ));
-        }
-    }
-    needed
+            )
+        })
+        .collect()
 }
 
 /// The Live aliases and menu links that stay because an item stays (B400f),
@@ -1360,8 +1398,9 @@ fn alias_fate(
     }
 }
 
-/// Whether a staged menu link moves, leaving its parent aside ([`LinkTree`]). It depends on
-/// its item, and on any staged alias whose path it links to.
+/// Whether a staged menu link moves, leaving its parent aside ([`LinkTree`]). A
+/// link to an item depends on that item; any other, on the staged aliases whose
+/// path it links to.
 fn menu_link_fate(
     link: &StagedMenuLink,
     skipped: &BTreeSet<(String, String)>,
@@ -1371,10 +1410,9 @@ fn menu_link_fate(
     if menu_link_skipped(skipped, link.id) {
         return Some(Unmoved::Skipped);
     }
-    if let Some(fate) = unmoved_aliases.get(&link.path) {
-        return Some(*fate);
-    }
-    let item = item_of_path(&link.path)?;
+    let Some(item) = item_of_path(&link.path) else {
+        return unmoved_aliases.get(&link.path).copied();
+    };
     if item_skipped(skipped, item) {
         Some(Unmoved::Skipped)
     } else if live_after.contains(&item) {
@@ -1445,25 +1483,33 @@ impl<'a> LinkTree<'a> {
     /// some height, under a link that does not move, one that is elsewhere, or
     /// itself.
     fn moves(&self, own: &BTreeMap<Uuid, Option<Unmoved>>) -> Vec<Uuid> {
-        let mut moved: Vec<Uuid> = Vec::new();
-        let mut on_live: BTreeSet<Uuid> = BTreeSet::new();
-        loop {
-            let ready: Vec<Uuid> = own
-                .iter()
-                .filter(|(id, fate)| fate.is_none() && !on_live.contains(id))
-                .map(|(id, _)| *id)
-                .filter(|id| match self.above(self.staged[id]) {
-                    Above::Top | Above::Live => true,
-                    Above::Staged(parent) => on_live.contains(&parent),
-                    Above::Elsewhere(_) => false,
-                })
-                .collect();
-            if ready.is_empty() {
-                return moved;
+        // What each hangs under is read once: the rounds are as many as the
+        // tree is deep.
+        let mut ready: Vec<Uuid> = Vec::new();
+        let mut waiting: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for id in own
+            .iter()
+            .filter(|(_, fate)| fate.is_none())
+            .map(|(id, _)| *id)
+        {
+            match self.above(self.staged[&id]) {
+                Above::Top | Above::Live => ready.push(id),
+                Above::Staged(parent) => waiting.entry(parent).or_default().push(id),
+                Above::Elsewhere(_) => {}
             }
-            on_live.extend(&ready);
-            moved.extend(ready);
         }
+        let mut moved: Vec<Uuid> = Vec::new();
+        while !ready.is_empty() {
+            let mut next: Vec<Uuid> = ready
+                .iter()
+                .filter_map(|id| waiting.remove(id))
+                .flatten()
+                .collect();
+            next.sort_unstable();
+            moved.append(&mut ready);
+            ready = next;
+        }
+        moved
     }
 
     /// Why a link that does not move for its own sake does not: `None` when

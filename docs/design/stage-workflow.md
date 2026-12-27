@@ -310,7 +310,8 @@ code that only follows it.
   two items, one per language. When one item is deleted and the alias of the
   other is skipped, or its item is, a menu link with that path stays with the
   one that stays. A link whose path is an item's own (`/item/{id}`) leads to
-  that item only: an alias spelled like it is never resolved.
+  that item only: an alias spelled like it is never resolved, and a staged link
+  to an item never waits for one.
 - **Overwrite** publishes the entity: the last publish wins. Since B429 a
   `PerEntity` resolution that does not name a conflicted entity skips it
   (section 10); before, it overwrote it.
@@ -337,7 +338,9 @@ constraint trigger `menu_link_parent` (migration
 `20261231204046_menu_link_parent_rule`): what a transaction commits is checked,
 not what it passes through. A commit that hangs a link takes one advisory lock
 before it looks, so two saves that are each allowed by what they read cannot
-store a loop between them. What each writer does first is for the person:
+store a loop between them. That needs a commit to see what others committed, so
+the trigger refuses a link hung in a repeatable read or serializable
+transaction; the kernel writes menu links in none. What each writer does first is for the person:
 
 - the menu form, the item form and the menu tools refuse the parent at its
   field (`menu_edit::check_link`, `item_form::save_menu_link`), and say the same
@@ -380,7 +383,9 @@ over random snapshots and resolutions; run at 10,000 cases each):
    is reported (checked against an independent oracle);
 5. every step names an entity of the stage: a staged row, a deletion it
    recorded, or a reference to an item the same plan deletes;
-6. the published state has no dangling reference the publish made;
+6. the published state has no dangling reference the publish made (an alias
+   deletion recorded without its page's is an exception: a menu link through that
+   alias stays, as when an alias is deleted by hand);
 7. a snapshot survives a JSON round trip and plans the same.
 
 **And proven** (B400f). `verification/` holds a Lean model of `plan_publish`,

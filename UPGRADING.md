@@ -16,7 +16,9 @@ most of this.
 **What changed:** the database refuses a menu link that would be its own
 ancestor, and one whose parent is on a stage that is neither Live nor the
 link's own. A config import that would store either fails, names the file and
-writes none of its links.
+writes none of its links. A link given a parent, or moved off Live, in a
+repeatable read or serializable transaction is refused too, since the check could
+not see what others committed: use read committed, PostgreSQL's default.
 
 **How to find out before you upgrade:** this lists the links already stored that
 way. Nothing changes them for you, and they can still be edited:
