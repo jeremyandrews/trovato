@@ -228,9 +228,8 @@ hands it to the renderers rows of `tile` go through, so the two draw the
 same HTML; the machine name, id and region it is drawn with are its
 placement's. It is drawn only when published. Outside a region (the JSON
 API, MCP, `item-api.get-item`, a gather) it is seen and changed only by a
-holder of the permission that opens the tile screens where the request is:
-`administer site tiles` on a hosted site's own host, `administer site` on
-the network's host and on a single site. It has no page (`/item/{id}` answers 404), is in no
+holder of `administer site tiles` or `administer site`, the permissions that
+open the tile screens. It has no page (`/item/{id}` answers 404), is in no
 listing, search or sitemap, and is Live only for now: a tile item's save in a
 stage is refused. Pages still draw the rows of `tile`; placing tile items is
 BG15 part 14, and moving the rows BG15 part 15

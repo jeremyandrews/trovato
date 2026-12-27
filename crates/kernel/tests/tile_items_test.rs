@@ -548,9 +548,8 @@ async fn get(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
 
 /// Outside rendering, a tile item is refused through the JSON API, MCP and
 /// the item service to a holder of `access content` and of `view any
-/// content`, and returned to who may open the tile screens here: on the
-/// network's host, a holder of `administer site`, and not of `administer
-/// site tiles`, which opens a hosted site's own screens alone.
+/// content`, and returned to a holder of `administer site tiles` or
+/// `administer site`.
 #[test]
 fn a_tile_item_is_seen_outside_rendering_only_by_who_manages_tiles() {
     run_test(async {
@@ -563,7 +562,7 @@ fn a_tile_item_is_seen_outside_rendering_only_by_who_manages_tiles() {
             (vec!["access content"], false),
             (vec!["access content", "view any content"], false),
             (vec!["access content", "administer content"], false),
-            (vec!["access content", "administer site tiles"], false),
+            (vec!["access content", "administer site tiles"], true),
             (vec!["access content", "administer site"], true),
         ] {
             let (user, cookies) = common::user_holding(app, "bg15n", &perms).await;
@@ -601,8 +600,8 @@ fn a_tile_item_is_seen_outside_rendering_only_by_who_manages_tiles() {
 }
 
 /// The plugin call `item-api.get-item` answers `null` for a tile item to a
-/// holder of `access content`, `view any content` or, on the network's host,
-/// `administer site tiles`, and the item to a holder of `administer site`.
+/// holder of `access content` or `view any content`, and the item to a tile
+/// manager.
 #[test]
 fn get_item_from_a_plugin_follows_the_tile_rule() {
     run_test(async {
@@ -612,8 +611,7 @@ fn get_item_from_a_plugin_follows_the_tile_rule() {
         for (perms, sees) in [
             (vec!["access content"], false),
             (vec!["access content", "view any content"], false),
-            (vec!["access content", "administer site tiles"], false),
-            (vec!["access content", "administer site"], true),
+            (vec!["access content", "administer site tiles"], true),
         ] {
             let user = UserContext::authenticated(
                 Uuid::now_v7(),
@@ -718,7 +716,7 @@ fn a_tile_item_is_in_no_pagefind_document_sitemap_or_dashboard() {
             "bg15n-d",
             &[
                 "access content",
-                "administer site",
+                "administer site tiles",
                 "publish content",
                 "access administration pages",
                 "create content",
@@ -728,7 +726,7 @@ fn a_tile_item_is_in_no_pagefind_document_sitemap_or_dashboard() {
         let owner_ctx = UserContext::authenticated(
             owner,
             vec![
-                "administer site".to_string(),
+                "administer site tiles".to_string(),
                 "access content".to_string(),
                 "publish content".to_string(),
             ],
@@ -861,7 +859,7 @@ fn a_bad_tile_value_is_refused_on_every_write_path() {
         let (user, _) = common::user_holding(
             app,
             "bg15n-w",
-            &["access content", "administer site", "create content"],
+            &["access content", "administer site tiles", "create content"],
         )
         .await;
         let token = common::tool_token(app, user).await;
@@ -980,9 +978,6 @@ fn only_who_manages_tiles_writes_a_tile_item() {
                 "edit any content".to_string(),
                 "delete any content".to_string(),
                 "administer content".to_string(),
-                // A hosted site's own tile screens' permission, which opens
-                // nothing on the network's host.
-                "administer site tiles".to_string(),
             ],
         );
         assert!(
@@ -1016,13 +1011,13 @@ fn only_who_manages_tiles_writes_a_tile_item() {
         let (manager_id, _) = common::user_holding(
             app,
             "bg15n-mg",
-            &["administer site", "access content", "publish content"],
+            &["administer site tiles", "access content", "publish content"],
         )
         .await;
         let manager = UserContext::authenticated(
             manager_id,
             vec![
-                "administer site".to_string(),
+                "administer site tiles".to_string(),
                 "access content".to_string(),
                 "publish content".to_string(),
             ],
@@ -1064,9 +1059,7 @@ fn only_who_manages_tiles_writes_a_tile_item() {
 }
 
 /// The owner of one site never gets another site's tile item: on site B it
-/// is no item at all, whatever they hold. On its own site's host a tile item
-/// opens to `administer site tiles`, which opens the site's tile screens
-/// there, and not to `administer site`.
+/// is no item at all, whatever they hold.
 #[test]
 fn a_site_owner_never_gets_another_sites_tile_item() {
     run_test(async {
@@ -1093,25 +1086,6 @@ fn a_site_owner_never_gets_another_sites_tile_item() {
                 "access content".to_string(),
                 "administer site".to_string(),
             ],
-        );
-        // On a site's own host its tile screens open to `administer site
-        // tiles` alone, and so does its tile item: `administer site` opens the
-        // network's screens, not the site's.
-        let network_manager = UserContext::authenticated(
-            Uuid::now_v7(),
-            vec!["access content".to_string(), "administer site".to_string()],
-        );
-        let by_network_manager = a
-            .within(
-                app.state
-                    .items()
-                    .load_for_view_filtered(item.id, &network_manager, "view"),
-            )
-            .await
-            .unwrap();
-        assert!(
-            by_network_manager.is_none(),
-            "administer site opened a site's tile item"
         );
         let on_a = a
             .within(

@@ -1718,10 +1718,8 @@ store), BG11u (stages for non content kinds).
     as `custom_html`); the machine name, id and region are the placement's
     and are passed in. There is no `administer tiles`: outside rendering a
     tile item is seen and changed by whoever may open the site's tile screens
-    today where the request is: a holder of `administer site tiles` on a
-    hosted site's own host, of `administer site` on the network's host and
-    on a single site (`access::tile`, which reads either, given viewer facts
-    that hold only the one that counts there; the SQL site rule, and the Lean theorem
+    today, a holder of `administer site tiles` or `administer site`
+    (`access::tile`, the SQL site rule, and the Lean theorem
     `tile_visible_only_if`). Values no constraint can judge (a text format
     that exists, a spread that parses, a language code) are a field's
     `settings.tile_value`, judged with the other field checks on every write

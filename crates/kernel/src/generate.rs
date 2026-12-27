@@ -292,9 +292,8 @@ fn tiles_sql(seed: u64, users: u64, words: &str) -> String {
            SELECT rev, id, author, title, 1, fields, created, 'generated' FROM rows \
          ) \
          INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
-                           changed, promote, sticky, fields, comment_count, language, \
-                           item_group_id) \
-         SELECT id, rev, type, title, author, 1, created, created, 0, 0, fields, 0, 'en', id \
+                           changed, promote, sticky, fields, language, item_group_id) \
+         SELECT id, rev, type, title, author, 1, created, created, 0, 0, fields, 'en', id \
          FROM rows",
         item_id = id_sql(seed, "tile", "n"),
         rev_id = id_sql(seed, "tile_rev", "n"),
