@@ -648,7 +648,7 @@ fn a_provider_of_another_host_is_not_found_anywhere() {
                 assert_eq!(status, StatusCode::NOT_FOUND, "{action}: {body}");
             }
             let list = owner_b.page(PROVIDERS).await;
-            let (_, body) = owner_b
+            let (status, body) = owner_b
                 .post_form(
                     &list,
                     "ai_provider_test_form",
@@ -656,6 +656,7 @@ fn a_provider_of_another_host_is_not_found_anywhere() {
                     &[],
                 )
                 .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
             assert!(body.contains("Provider not found."), "{body}");
             // Named by a plugin or by kernel code, it is no provider.
             h.b.within(async {

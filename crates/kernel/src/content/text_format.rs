@@ -645,6 +645,9 @@ pub fn validate(format: &TextFormat, existing: Option<&TextFormat>) -> Vec<(&'st
                     .to_string(),
             ));
         }
+        if existing.is_none() && is_reserved(&format.format) {
+            problems.push(("format", RESERVED_NAME.to_string()));
+        }
         if existing.is_none() && is_network_format(&format.format) {
             problems.push((
                 "format",

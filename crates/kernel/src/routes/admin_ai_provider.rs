@@ -706,12 +706,16 @@ async fn test_provider(
     let Ok(form_state) =
         admin_form::check(&state, &session, &user, &posted, TEST_FORM_ID, Vec::new()).await
     else {
-        return test_reply(&session, false, "CSRF validation failed.", 0).await;
+        let reply = test_reply(&session, false, "CSRF validation failed.", 0).await;
+        return (axum::http::StatusCode::FORBIDDEN, reply).into_response();
     };
 
     let config = match state.ai_providers().get_provider(&provider_id).await {
         Ok(Some(c)) => c,
-        Ok(None) => return test_reply(&session, false, "Provider not found.", 0).await,
+        Ok(None) => {
+            let reply = test_reply(&session, false, "Provider not found.", 0).await;
+            return (axum::http::StatusCode::NOT_FOUND, reply).into_response();
+        }
         Err(e) => {
             let message = format!("Failed to load provider: {e}");
             return test_reply(&session, false, &message, 0).await;

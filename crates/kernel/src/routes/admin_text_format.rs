@@ -273,7 +273,11 @@ impl Values {
             convert_newlines: self.convert_newlines,
             convert_urls: self.convert_urls,
         };
-        if existing.is_none() && text_format::is_reserved(&format.format) {
+        // On a site's own host `validate` says so itself.
+        if existing.is_none()
+            && crate::tenant_scope::site_host_tenant().is_none()
+            && text_format::is_reserved(&format.format)
+        {
             errors.push(ValidationError::field("format", text_format::RESERVED_NAME));
         }
         errors.extend(
