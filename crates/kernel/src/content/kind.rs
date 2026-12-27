@@ -99,6 +99,12 @@ pub const fn content_or_media_predicate() -> &'static str {
     "kind IN (0, 5)"
 }
 
+/// [`content_or_media_predicate`] for a statement that names its tables:
+/// the literal `item.kind IN (0, 5)`.
+pub const fn content_or_media_predicate_qualified() -> &'static str {
+    "item.kind IN (0, 5)"
+}
+
 /// [`listable_predicate`] for a statement that aliases `item` (`alias.kind = 0`):
 /// `alias` is a name written in code, never request text.
 pub fn listable_predicate_on(alias: &str) -> String {

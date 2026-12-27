@@ -1862,7 +1862,9 @@ impl DirectConfigStorage {
         crate::models::Item::delete(&self.pool, uuid).await
     }
 
-    /// List all items (optionally filtered by type).
+    /// List all items (optionally filtered by type). No comment and no tag is
+    /// among them: neither can be imported back without its host or its
+    /// category (BG11 parts 8 and 12).
     async fn list_items(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let item_type_filter = filter
             .and_then(|f| f.field.as_deref())
@@ -1873,7 +1875,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 AND kind <> 1 ORDER BY created",
+                 FROM item WHERE type = $1 AND kind NOT IN (1, 2) ORDER BY created",
             )
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1883,7 +1885,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE kind <> 1 ORDER BY created",
+                 FROM item WHERE kind NOT IN (1, 2) ORDER BY created",
             )
             .fetch_all(&self.pool)
             .await

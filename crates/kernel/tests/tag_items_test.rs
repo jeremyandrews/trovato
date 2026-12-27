@@ -1248,3 +1248,210 @@ fn every_writer_of_a_tag_row_follows_the_same_rules() {
         assert!(edges(app, other.id).await.is_empty());
     });
 }
+
+// =============================================================================
+// Review regressions
+// =============================================================================
+
+/// The `parent` field a child holds, as its ids.
+async fn parent_field(app: &TestApp, id: Uuid) -> Value {
+    sqlx::query_scalar::<_, Value>(
+        "SELECT COALESCE(fields->'parent', '[]'::jsonb) FROM item WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&app.db)
+    .await
+    .unwrap()
+}
+
+/// A parent deleted by any path, the model's delete that config import and
+/// `trovato import` use included, leaves its children's `parent` field in step
+/// with their edges, whatever shape the field held the parent in; and an edit
+/// of a child that names no parents after that is not refused.
+#[test]
+fn every_delete_of_a_parent_leaves_its_childrens_field_in_step() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 2, None).await;
+        let p = make(app, &c, "P", &[]).await;
+        let q = make(app, &c, "Q", &[]).await;
+        let child = make(app, &c, "Child", &[p.id, q.id]).await;
+        // The field may hold a parent as a reference object.
+        sqlx::query(
+            "UPDATE item SET fields = jsonb_set(fields, '{parent}', \
+             jsonb_build_array(jsonb_build_object('target_id', $2::text), $3::text)) WHERE id = $1",
+        )
+        .bind(child.id)
+        .bind(p.id.to_string())
+        .bind(q.id.to_string())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        assert!(
+            trovato_kernel::models::Item::delete(&app.db, p.id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(parent_field(app, child.id).await, json!([q.id.to_string()]));
+        assert_eq!(edges(app, child.id).await, set(&[q.id]));
+        let edited = items
+            .update_tag(
+                child.id,
+                TagChange {
+                    label: Some("Child edited".to_string()),
+                    ..Default::default()
+                },
+                &admin(),
+            )
+            .await
+            .expect("an edit after the parent went")
+            .expect("the tag");
+        assert_eq!(edited.parent_ids, vec![q.id]);
+        // The last parent gone, the field goes too.
+        assert!(items.delete_tag(q.id, &admin()).await.unwrap());
+        assert_eq!(parent_field(app, child.id).await, json!([]));
+        assert!(edges(app, child.id).await.is_empty());
+    });
+}
+
+/// Tags made at once with no slug each get one of their own: the free slug is
+/// chosen under the category's lock.
+#[test]
+fn tags_made_at_once_get_distinct_slugs() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let who = admin();
+        let make_one = || items.create_tag(new_tag(&c, "News", &[]), &who);
+        let (m1, m2, m3, m4, m5, m6) = tokio::join!(
+            make_one(),
+            make_one(),
+            make_one(),
+            make_one(),
+            make_one(),
+            make_one()
+        );
+        let made = [m1, m2, m3, m4, m5, m6];
+        let slugs: BTreeSet<String> = made
+            .into_iter()
+            .map(|m| m.expect("made").slug.expect("a slug"))
+            .collect();
+        let wanted: BTreeSet<String> = ["news", "news-1", "news-2", "news-3", "news-4", "news-5"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(slugs, wanted);
+    });
+}
+
+/// A generic edit of a tag at a revision another edit replaced is refused, as
+/// any item's is.
+#[test]
+fn a_tag_edit_at_a_replaced_revision_is_refused() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let tag = make(app, &c, "First", &[]).await;
+        let first: Uuid = sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
+            .bind(tag.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let change = |title: &str| UpdateItem {
+            title: Some(title.to_string()),
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: None,
+            log: None,
+            stage_id: None,
+            author_id: None,
+            created: None,
+        };
+        items
+            .update(tag.id, change("Second"), &admin())
+            .await
+            .unwrap()
+            .expect("the tag");
+        let stale = items
+            .update_expecting(tag.id, change("Third"), first, &admin())
+            .await
+            .expect_err("refused");
+        assert!(
+            stale
+                .downcast_ref::<trovato_kernel::models::item::RevisionChanged>()
+                .is_some(),
+            "{stale:#}"
+        );
+        assert_eq!(items.tag(tag.id).await.unwrap().unwrap().label, "Second");
+    });
+}
+
+/// A weight an import stored with a fraction keeps its place in the order,
+/// page after page.
+#[test]
+fn a_fractional_weight_keeps_its_place_in_the_pages() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let a = items
+            .create_tag(
+                NewTag {
+                    weight: Some(1),
+                    ..new_tag(&c, "A", &[])
+                },
+                &admin(),
+            )
+            .await
+            .unwrap();
+        let b = make(app, &c, "B", &[]).await;
+        let d = items
+            .create_tag(
+                NewTag {
+                    weight: Some(2),
+                    ..new_tag(&c, "D", &[])
+                },
+                &admin(),
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE item SET fields = jsonb_set(fields, '{weight}', '1.5') WHERE id = $1")
+            .bind(b.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut after = None;
+        for _ in 0..10 {
+            let page = items.tags_in_order(&c, after.as_ref(), 1).await.unwrap();
+            seen.extend(page.tags.iter().map(|t| t.id));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, vec![a.id, b.id, d.id]);
+    });
+}
+
+/// The config export of items holds no tag item: it could not be imported
+/// back without its category.
+#[test]
+fn the_config_export_holds_no_tag_item() {
+    run_test(async {
+        use trovato_kernel::config_storage::{ConfigStorage, DirectConfigStorage, entity_types};
+        let app = app();
+        let c = category(app, 0, None).await;
+        let tag = make(app, &c, "Exported", &[]).await;
+        let storage = DirectConfigStorage::new(app.db.clone());
+        let listed = storage.list(entity_types::ITEM, None).await.unwrap();
+        assert!(
+            listed.iter().all(|e| e.id() != tag.id.to_string()),
+            "a tag item is in the config export"
+        );
+    });
+}
