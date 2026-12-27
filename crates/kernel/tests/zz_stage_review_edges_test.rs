@@ -650,14 +650,28 @@ fn a_stage_with_only_an_alias_or_a_menu_link_has_changes() {
 // =============================================================================
 
 /// Discarding a staged menu link that a link on Live hangs under would
-/// change that Live link, so it is refused and nothing changes.
+/// change that Live link, so it is refused and nothing changes. Only data from
+/// before B400f holds such a pair (the `menu_link_parent` trigger refuses it
+/// now), so the child is hung there past the triggers.
 #[test]
 fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
     run_test(async {
         let app = shared_app().await;
         let stage = create_stage(&app.db, "b429child").await;
         let parent = insert_link(&app.db, stage, "/b429-edge-parent", None).await;
-        let child = insert_link(&app.db, LIVE_STAGE_ID, "/b429-edge-child", Some(parent)).await;
+        let child = insert_link(&app.db, LIVE_STAGE_ID, "/b429-edge-child", None).await;
+        let mut tx = app.db.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE menu_link SET parent_id = $2 WHERE id = $1")
+            .bind(child)
+            .bind(parent)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         let key = format!("menu_link:{parent}");
 
         for preview in [true, false] {
