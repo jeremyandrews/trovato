@@ -574,6 +574,17 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "item_tag_parent",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            kernel_written: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "item_translation",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
@@ -1264,6 +1275,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_reference",
     "item_revision",
     "item_tag_index",
+    "item_tag_parent",
     "item_translation",
     "item_unique",
     "lens_config",
@@ -1728,8 +1740,9 @@ mod tests {
         // `oauth_client` (B419g); `menu` (BG100) is one
         // beside `menu_link`; `write_probe` is an operator
         // table. `file_reference` went with BG15 part 6b, and `comment`, a view
-        // since, with BG11 part 9.
-        assert_eq!(count(TableKind::Site), 90);
+        // since, with BG11 part 9; `item_tag_parent` (BG11 part 12) is a site
+        // table.
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 21);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);
