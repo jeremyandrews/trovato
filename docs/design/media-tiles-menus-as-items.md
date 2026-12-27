@@ -814,7 +814,8 @@ needs it.
   `parent` (a `RecordReference` to a link of the same menu, cardinality 1),
   `weight` (Integer), `expanded` (Boolean), `description` (Text, the title
   attribute). Status is "enabled". Links are translatable (the title and
-  description per language through item translation) and revisioned.
+  description per language through item translation, each translation an item:
+  [translations-as-items.md](translations-as-items.md)) and revisioned.
 - One new column, `item.menu_name VARCHAR(64)`, NULL for every other kind:
   every menu query starts from it. No foreign key, because a foreign key to
   `menu` needs a plain index on 100,000,000 `item` rows for its checks;
@@ -974,9 +975,11 @@ setting come after this plan, on the storage BG15w leaves.
   revision holds it) apply unchanged. Config aliases are Live only and
   checked against the claims and the unique index when saved.
 - Translations keep their aliases in `url_alias` rows of their language,
-  written on Live as today. Until the later "per language aliases on the
-  stage overlay" part (which needs BG15x and the stage parts) moves them into
-  the translation's revision the same way, a change to a translation's alias
+  written on Live as today. A translation has no revision yet: it becomes an
+  item with revisions of its own in
+  [translations-as-items.md](translations-as-items.md) (part T3), and part T7
+  there, the "per language aliases on the stage overlay" work, then records
+  the alias on the translation's revision the same way. Until T7, a change to a translation's alias
   made inside a stage is refused with a message saying it can be made on Live,
   so no stage edit changes Live. Nothing built here is thrown away by that
   part.
@@ -2000,7 +2003,7 @@ stage parts run beside each other once BG11u and their own chain have landed.
 | Rich text image insert (the editor's image button opens the picker and stores a media reference in the text) | BG15m, with the embedded reference written into `item_reference` by the same row effects |
 | Image crop centre on derivatives (a focal point field on the `image` type, used by image styles) | BG15c, BG15j, BG15m |
 | oEmbed remote media (fetching the provider's embed and thumbnail for `remote_video`) | BG15c, BG15d, BG15m |
-| Per language aliases on the stage overlay | BG15x, BG15zb (and BG15z, BG15za for media and tile translations) |
+| Per language aliases on the stage overlay | part T7 of [translations-as-items.md](translations-as-items.md): BG15x and T6 there, for every kind at once |
 | Pattern redirects and the URL tester | BG15w |
 | The trailing slash setting | BG15w |
 | Mega menu rendering | BG15v |
