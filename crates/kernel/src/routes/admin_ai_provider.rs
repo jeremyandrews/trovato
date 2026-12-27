@@ -15,8 +15,8 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::User;
 use crate::services::ai_provider::{
-    AiDefaults, AiOperationType, AiProviderConfig, AiProviderService, KeyRefDisplay,
-    OperationModel, ProviderProtocol, validate_base_url, validate_env_var_name,
+    AiDefaults, AiOperationType, AiProviderConfig, KeyChange, KeyRefDisplay, OperationModel,
+    ProviderKey, ProviderProtocol, check_provider_address, same_origin, validate_env_var_name,
 };
 use crate::state::AppState;
 
@@ -105,14 +105,17 @@ fn operations() -> Vec<serde_json::Value> {
 /// Values are not pre-escaped here because Tera autoescapes all `{{ }}`
 /// interpolations. Pre-escaping would cause double encoding.
 ///
-/// `key_ref_state` and `api_key_env` carry [`KeyRefDisplay`] apart so the
-/// template can translate the sentence with `t()` (B253): the env var name
-/// itself is data, never translated, only the words around it.
-fn provider_view(config: &AiProviderConfig) -> serde_json::Value {
-    let (key_ref_state, api_key_env) = match AiProviderService::mask_key_ref(config) {
-        KeyRefDisplay::NotConfigured => ("not_configured", String::new()),
-        KeyRefDisplay::Set(env) => ("set", env),
-        KeyRefDisplay::NotSet(env) => ("not_set", env),
+/// `key_ref_state`, `api_key_env` and `key_last_four` carry
+/// [`KeyRefDisplay`] apart so the template can translate the sentence with
+/// `t()` (B253): the env var name and the characters are data, never
+/// translated, only the words around them.
+fn provider_view(config: &AiProviderConfig, key: &KeyRefDisplay) -> serde_json::Value {
+    let (key_ref_state, api_key_env, last_four) = match key {
+        KeyRefDisplay::Stored(last_four) => ("stored", "", last_four.as_str()),
+        KeyRefDisplay::StoredUnusable => ("stored_unusable", "", ""),
+        KeyRefDisplay::NotConfigured => ("not_configured", "", ""),
+        KeyRefDisplay::Set(env) => ("set", env.as_str(), ""),
+        KeyRefDisplay::NotSet(env) => ("not_set", env.as_str(), ""),
     };
     serde_json::json!({
         "id": config.id,
@@ -121,6 +124,7 @@ fn provider_view(config: &AiProviderConfig) -> serde_json::Value {
         "base_url": config.base_url,
         "key_ref_state": key_ref_state,
         "api_key_env": api_key_env,
+        "key_last_four": last_four,
         "models": config.models.iter().map(|m| serde_json::json!({
             "operation": m.operation.to_string(),
             "model": m.model,
@@ -145,7 +149,8 @@ fn cancel_link(text: &AdminText) -> String {
 // Forms
 // =============================================================================
 
-/// What the provider form shows: a stored provider, or what was posted.
+/// What the provider form shows: a stored provider, or what was posted. A
+/// typed API key is in neither: the form never shows one back.
 #[derive(Debug, Default)]
 struct ProviderValues {
     label: String,
@@ -215,15 +220,84 @@ fn model_rows_html(
     .ok()
 }
 
-/// The add and edit form.
+/// The write only API key field: what is stored, in words, above an empty
+/// input.
+fn key_field(text: &AdminText, key: &KeyRefDisplay) -> FormElement {
+    let field = FormElement::password()
+        .title("API key")
+        .attribute("autocomplete", "new-password")
+        .attribute("spellcheck", "false")
+        .weight(3);
+    let status = |words: String| format!(r#"<p class="ai-key-status">{words}</p>"#);
+    match key {
+        KeyRefDisplay::Stored(last_four) => field
+            .prefix(status(if last_four.is_empty() {
+                text.html("An API key is set.", &[])
+            } else {
+                text.html(
+                    "An API key is set, ending in {last_four}.",
+                    &[("last_four", last_four)],
+                )
+            }))
+            .description(
+                "Leave this blank to keep the key, or enter another to replace it. If you \
+                 change the base URL to another server, enter the key again.",
+            ),
+        KeyRefDisplay::StoredUnusable => field
+            .prefix(status(text.html(
+                "The stored API key can no longer be read, so nothing is sent to this provider.",
+                &[],
+            )))
+            .description("Enter the key again."),
+        KeyRefDisplay::NotConfigured | KeyRefDisplay::Set(_) | KeyRefDisplay::NotSet(_) => field
+            .description(
+                "Kept encrypted, and never shown again after you save. Leave it blank for a \
+                 provider that needs no key.",
+            ),
+    }
+}
+
+/// The add and edit form. `key` is what is stored now, and `can_store`
+/// whether this server can store a key at all.
 fn provider_form(
     action: &str,
     text: &AdminText,
     values: &ProviderValues,
+    key: &KeyRefDisplay,
+    can_store: bool,
     model_rows: String,
 ) -> crate::form::Form {
-    crate::form::Form::new(PROVIDER_FORM_ID)
-        .action(action)
+    let mut form = crate::form::Form::new(PROVIDER_FORM_ID);
+    form = if can_store {
+        form.element("api_key", key_field(text, key))
+    } else {
+        form.element(
+            "api_key_unavailable",
+            FormElement::markup(format!(
+                r#"<p class="form-item__label">{}</p><p class="ai-key-status">{}</p>"#,
+                text.html("API key", &[]),
+                text.html(
+                    "This server cannot store a key yet. Its operator has to set \
+                     ENCRYPTION_KEY in the server's environment and restart it. Until then, \
+                     name an environment variable that holds the key.",
+                    &[],
+                )
+            ))
+            .weight(3),
+        )
+    };
+    if matches!(
+        key,
+        KeyRefDisplay::Stored(_) | KeyRefDisplay::StoredUnusable
+    ) {
+        form = form.element(
+            "remove_api_key",
+            FormElement::checkbox()
+                .title("Remove the stored key")
+                .weight(4),
+        );
+    }
+    form.action(action)
         .element(
             "label",
             FormElement::textfield()
@@ -269,14 +343,15 @@ fn provider_form(
             FormElement::textfield()
                 .title("API Key Environment Variable")
                 .description(
-                    "Name of the environment variable containing the API key, for example \
-                     OPENAI_API_KEY. The key itself is never stored in the database.",
+                    "Instead of a stored key: the name of an environment variable of the \
+                     server that holds it, for example OPENAI_API_KEY. A provider uses one or \
+                     the other, so naming a variable removes a stored key.",
                 )
                 .default_value(values.api_key_env.clone())
                 .attribute("autocomplete", "off")
                 .attribute("spellcheck", "false")
                 .attribute("autocapitalize", "characters")
-                .weight(3),
+                .weight(5),
         )
         .element(
             "rate_limit_rpm",
@@ -289,16 +364,16 @@ fn provider_form(
                     values.rate_limit_rpm.clone()
                 })
                 .attribute("min", "0")
-                .weight(4),
+                .weight(6),
         )
         .element(
             "enabled",
             FormElement::checkbox()
                 .title("Enabled")
                 .default_value(values.enabled)
-                .weight(5),
+                .weight(7),
         )
-        .element("models", FormElement::markup(model_rows).weight(6))
+        .element("models", FormElement::markup(model_rows).weight(8))
         .element(
             "op",
             FormElement::submit("Save provider")
@@ -355,6 +430,80 @@ fn delete_form_for(id: &str) -> crate::form::Form {
         )
 }
 
+/// Take the typed API key out of a submission. Plugins are handed what a form
+/// posted (`tap_form_validate`, `tap_form_submit`), and the key is not theirs
+/// to see, so it leaves the submission before anything else reads it.
+fn take_key(posted: &mut PostedForm) -> Option<String> {
+    let mut typed = None;
+    posted.0.retain_mut(|(name, value)| {
+        let is_key = name == "api_key" || name.starts_with("api_key[");
+        if is_key && !value.trim().is_empty() {
+            typed = Some(std::mem::take(value));
+        }
+        !is_key
+    });
+    typed
+}
+
+/// What a submission does to the stored key, checked. `stored` is the
+/// provider as saved now and what is known of its key.
+fn read_key(
+    typed: Option<&str>,
+    posted: &PostedForm,
+    stored: Option<(&AiProviderConfig, &KeyRefDisplay)>,
+    can_store: bool,
+) -> Result<KeyChange, ValidationError> {
+    let removes = posted.contains("remove_api_key");
+    let names_variable = !posted
+        .get("api_key_env")
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    if let Some(typed) = typed {
+        if !can_store {
+            return Err(ValidationError::form(
+                "This server cannot store a key until its operator sets ENCRYPTION_KEY.",
+            ));
+        }
+        if removes {
+            return Err(ValidationError::field(
+                "api_key",
+                "Enter a new key or remove the stored one, not both.",
+            ));
+        }
+        if names_variable {
+            return Err(ValidationError::field(
+                "api_key",
+                "A provider uses a stored key or an environment variable, not both. Clear one \
+                 of the two.",
+            ));
+        }
+        return ProviderKey::parse(typed)
+            .map(KeyChange::Set)
+            .map_err(|message| ValidationError::field("api_key", message));
+    }
+    if removes || names_variable {
+        return Ok(KeyChange::Remove);
+    }
+    let Some((config, KeyRefDisplay::Stored(_) | KeyRefDisplay::StoredUnusable)) = stored else {
+        return Ok(KeyChange::Keep);
+    };
+    if same_origin(
+        &config.base_url,
+        posted.get("base_url").unwrap_or_default().trim(),
+    ) {
+        return Ok(KeyChange::Keep);
+    }
+    // Without the field there is nothing to point at, so the form says it.
+    let message = "The base URL now names another server, and the stored key was given for the \
+                   earlier one. Enter the key again, or remove it.";
+    Err(if can_store {
+        ValidationError::field("api_key", message)
+    } else {
+        ValidationError::form(message)
+    })
+}
+
 /// What the provider form posted, checked: the provider to save, or the
 /// problems with it.
 fn read_provider(
@@ -376,7 +525,7 @@ fn read_provider(
         .to_string();
     if base_url.is_empty() {
         errors.push(ValidationError::field("base_url", "Base URL is required."));
-    } else if let Err(msg) = validate_base_url(&base_url) {
+    } else if let Err(msg) = check_provider_address(&base_url) {
         errors.push(ValidationError::field("base_url", msg));
     }
     let api_key_env = posted
@@ -450,7 +599,17 @@ async fn list_providers(State(state): State<AppState>, session: Session) -> Resp
         (test, defaults)
     };
 
-    let provider_views: Vec<serde_json::Value> = providers.iter().map(provider_view).collect();
+    let keys = match state.ai_providers().key_refs(&providers).await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read the AI provider keys");
+            return render_server_error("Failed to load AI providers.");
+        }
+    };
+    let provider_views: Vec<serde_json::Value> = providers
+        .iter()
+        .map(|p| provider_view(p, keys.get(&p.id).unwrap_or(&KeyRefDisplay::NotConfigured)))
+        .collect();
 
     let mut context = tera::Context::new();
     context.insert("providers", &provider_views);
@@ -591,13 +750,33 @@ async fn save_defaults(
 // Add and edit
 // =============================================================================
 
-/// Render the provider form at `action`, with `values` and `errors`.
+/// What is known of `config`'s key, or the page to show when it cannot be
+/// read.
+async fn key_ref(state: &AppState, config: &AiProviderConfig) -> Result<KeyRefDisplay, Response> {
+    match state
+        .ai_providers()
+        .key_refs(std::slice::from_ref(config))
+        .await
+    {
+        Ok(mut keys) => Ok(keys
+            .remove(&config.id)
+            .unwrap_or(KeyRefDisplay::NotConfigured)),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to read an AI provider's key");
+            Err(render_server_error("Failed to load AI provider."))
+        }
+    }
+}
+
+/// Render the provider form at `action`, with `values` and `errors`. `key` is
+/// what is known of the key of the provider being edited, `None` for a new
+/// one.
 async fn render_provider_form(
     state: &AppState,
     session: &Session,
     user: &User,
     action: &str,
-    editing: bool,
+    key: Option<&KeyRefDisplay>,
     values: &ProviderValues,
     errors: &[ValidationError],
 ) -> Response {
@@ -606,7 +785,14 @@ async fn render_provider_form(
     let Some(model_rows) = model_rows_html(state, &text, &values.models) else {
         return render_server_error("The form could not be displayed.");
     };
-    let form = provider_form(action, &text, values, model_rows);
+    let form = provider_form(
+        action,
+        &text,
+        values,
+        key.unwrap_or(&KeyRefDisplay::NotConfigured),
+        state.ai_providers().can_store_keys(),
+        model_rows,
+    );
     let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
@@ -614,7 +800,7 @@ async fn render_provider_form(
 
     let mut context = tera::Context::new();
     context.insert("form", &form_html);
-    context.insert("editing", &editing);
+    context.insert("editing", &key.is_some());
     context.insert("operations", &operations());
     context.insert("path", action);
 
@@ -634,7 +820,7 @@ async fn add_provider_form(State(state): State<AppState>, session: Session) -> R
         &session,
         &user,
         &format!("{BASE}/add"),
-        false,
+        None,
         &ProviderValues::default(),
         &[],
     )
@@ -673,13 +859,17 @@ async fn edit_provider_form(
             return render_server_error("Failed to load AI provider.");
         }
     };
+    let key = match key_ref(&state, &config).await {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
 
     render_provider_form(
         &state,
         &session,
         &user,
         &format!("{BASE}/{provider_id}/edit"),
-        true,
+        Some(&key),
         &ProviderValues::of(&config),
         &[],
     )
@@ -703,9 +893,10 @@ async fn edit_provider_submit(
 async fn save_provider(
     state: AppState,
     session: Session,
-    posted: PostedForm,
+    mut posted: PostedForm,
     editing: Option<String>,
 ) -> Response {
+    let typed_key = take_key(&mut posted);
     let user = match require_permission(&state, &session, "configure ai").await {
         Ok(user) => user,
         Err(redirect) => return redirect,
@@ -715,19 +906,34 @@ async fn save_provider(
         None => format!("{BASE}/add"),
     };
 
+    let mut stored = None;
     if let Some(id) = &editing {
-        match state.ai_providers().get_provider(id).await {
-            Ok(Some(_)) => {}
+        let config = match state.ai_providers().get_provider(id).await {
+            Ok(Some(config)) => config,
             Ok(None) => return render_not_found(),
             Err(e) => {
                 tracing::error!(error = %e, "failed to load AI provider");
                 return render_server_error("Failed to load AI provider.");
             }
-        }
+        };
+        let key = match key_ref(&state, &config).await {
+            Ok(key) => key,
+            Err(response) => return response,
+        };
+        stored = Some((config, key));
     }
 
     let parsed = read_provider(&posted);
-    let errors = parsed.as_ref().err().cloned().unwrap_or_default();
+    let mut errors = parsed.as_ref().err().cloned().unwrap_or_default();
+    let key_change = read_key(
+        typed_key.as_deref(),
+        &posted,
+        stored.as_ref().map(|(config, key)| (config, key)),
+        state.ai_providers().can_store_keys(),
+    );
+    if let Err(error) = &key_change {
+        errors.push(error.clone());
+    }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, PROVIDER_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -737,7 +943,7 @@ async fn save_provider(
                     &session,
                     &user,
                     &action,
-                    editing.is_some(),
+                    stored.as_ref().map(|(_, key)| key),
                     &ProviderValues::posted(&posted),
                     &errors,
                 )
@@ -745,7 +951,9 @@ async fn save_provider(
             }
             Err(Err(response)) => return response,
         };
-    let Ok((label, protocol, base_url, api_key_env, rate_limit_rpm, enabled)) = parsed else {
+    let (Ok((label, protocol, base_url, api_key_env, rate_limit_rpm, enabled)), Ok(key_change)) =
+        (parsed, key_change)
+    else {
         return render_not_found();
     };
 
@@ -762,7 +970,11 @@ async fn save_provider(
         enabled,
     };
 
-    match state.ai_providers().save_provider(config).await {
+    match state
+        .ai_providers()
+        .save_provider_with_key(config, key_change)
+        .await
+    {
         Ok(()) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let msg = match &editing {
@@ -821,7 +1033,10 @@ async fn delete_provider_form(
         Err(response) => return response,
     };
     let mut context = tera::Context::new();
-    context.insert("provider", &provider_view(&config));
+    context.insert(
+        "provider",
+        &provider_view(&config, &KeyRefDisplay::NotConfigured),
+    );
     context.insert("form", &form_html);
     context.insert("path", &path);
     render_admin_template(&state, &viewer, "admin/ai-provider-delete.html", context).await
@@ -886,4 +1101,95 @@ pub fn router() -> Router<AppState> {
         )
         .route("/admin/system/ai-providers/{id}/test", post(test_provider))
         .route("/admin/system/ai-providers/defaults", post(save_defaults))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn posted(pairs: &[(&str, &str)]) -> PostedForm {
+        PostedForm(
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        )
+    }
+
+    fn stored_at(base_url: &str) -> AiProviderConfig {
+        AiProviderConfig {
+            id: "p".into(),
+            label: "P".into(),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: base_url.into(),
+            api_key_env: String::new(),
+            models: Vec::new(),
+            rate_limit_rpm: 0,
+            enabled: true,
+        }
+    }
+
+    /// What is left of the submission is what plugins are handed.
+    #[test]
+    fn the_key_leaves_the_submission_before_plugins_see_it() {
+        let mut form = posted(&[
+            ("label", "P"),
+            ("api_key", "sk-secret-value-1234"),
+            ("api_key[]", "sk-secret-other"),
+            ("api_key_env", ""),
+        ]);
+        assert!(take_key(&mut form).is_some());
+        assert!(!format!("{:?}", form.0).contains("sk-secret"));
+        assert_eq!(form.get("api_key_env"), Some(""));
+        assert_eq!(take_key(&mut posted(&[("api_key", "  ")])), None);
+    }
+
+    #[test]
+    fn a_blank_key_is_kept_only_for_the_same_server() {
+        let config = stored_at("https://api.example.com/v1");
+        let key = KeyRefDisplay::Stored("1234".into());
+        let change = |base_url: &str, more: &[(&str, &str)]| {
+            let mut pairs = vec![("base_url", base_url)];
+            pairs.extend_from_slice(more);
+            read_key(None, &posted(&pairs), Some((&config, &key)), true)
+        };
+        assert_eq!(
+            change("https://api.example.com:443/v2", &[]).unwrap(),
+            KeyChange::Keep
+        );
+        for elsewhere in [
+            "https://evil.example.com/v1",
+            "http://api.example.com/v1",
+            "https://api.example.com:8443/v1",
+        ] {
+            let error = change(elsewhere, &[]).unwrap_err();
+            assert_eq!(error.field.as_deref(), Some("api_key"), "{elsewhere}");
+        }
+        assert_eq!(
+            change("https://evil.example.com/v1", &[("remove_api_key", "1")]).unwrap(),
+            KeyChange::Remove
+        );
+        assert_eq!(
+            change(
+                "https://evil.example.com/v1",
+                &[("api_key_env", "SOME_KEY")]
+            )
+            .unwrap(),
+            KeyChange::Remove
+        );
+    }
+
+    #[test]
+    fn a_typed_key_is_alone_and_needs_a_server_that_can_store_it() {
+        let read = |more: &[(&str, &str)], can_store| {
+            read_key(Some("sk-secret-value-1234"), &posted(more), None, can_store)
+        };
+        assert!(matches!(read(&[], true), Ok(KeyChange::Set(_))));
+        assert!(read(&[], false).is_err());
+        assert!(read(&[("api_key_env", "SOME_KEY")], true).is_err());
+        assert!(read(&[("remove_api_key", "1")], true).is_err());
+        let error = read_key(Some("sk secret"), &posted(&[]), None, true).unwrap_err();
+        assert!(!error.message.contains("sk secret"));
+    }
 }

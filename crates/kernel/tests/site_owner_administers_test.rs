@@ -679,7 +679,22 @@ async fn network_type(label: &str) -> String {
         )
         .await
         .expect("a network type");
-    app.cleanup_content_type_on_exit(&name);
+    // Its items first, which keep a type from going: this runs before the
+    // cleanup of the sites they are on.
+    let kind = name.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&kind)
+                .execute(&app.db)
+                .await
+                .expect("remove the network type");
+        }
+        app.state.content_types().invalidate(&kind);
+    });
     name
 }
 
@@ -1365,10 +1380,18 @@ fn a_standalone_install_gives_and_takes_one_type() {
         };
         let db = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item WHERE author_id = $1")
-                .bind(member)
-                .execute(&db)
-                .await;
+            for sql in [
+                "DELETE FROM tool_invocation WHERE user_id = $1",
+                "DELETE FROM tool_proposal WHERE user_id = $1",
+                "DELETE FROM item WHERE author_id = $1",
+                "DELETE FROM users WHERE id = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(member)
+                    .execute(&db)
+                    .await
+                    .expect("remove the member and what they made");
+            }
         });
 
         let (status, answer) = set("create content", true).await;
