@@ -18,7 +18,7 @@
 //! files just before, in the same transaction, and the tag index with
 //! its aggregate deltas (`item_tag_index` and `item_aggregate`,
 //! [`crate::aggregate`]), and the parent edges of a tag row
-//! (`item_tag_parent`, [`crate::content::tag_kind::row_effects`], BG11
+//! (`item_tag_parent`, `crate::content::tag_kind::row_effects`, BG11
 //! part 12), judged by the category's rules in the same transaction. Later
 //! parts add theirs here, beside them, not in each writer.
 //!

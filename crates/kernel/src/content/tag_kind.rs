@@ -12,7 +12,7 @@
 //!
 //! `item_tag_parent` holds one row per tag and parent, written from the
 //! `parent` field by every write of a tag row, in its transaction
-//! ([`row_effects`], from [`crate::content::item_write::apply_row_effects`]),
+//! (`row_effects`, from [`crate::content::item_write::apply_row_effects`]),
 //! so an import and a config import of items follow the same rules as
 //! [`ItemService::create_tag`]:
 //!
