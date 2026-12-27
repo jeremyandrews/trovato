@@ -1,9 +1,9 @@
 # Media, tiles and menu links as items
 
 Status: design and part plan (BG15a). Part 1, the item reference index
-(BG15b), part 2, the media kind and the published image rule (BG15ca and
-BG15cb), and part 18, the menu link kind (BG15s), are built, and so is every
-other part marked **Built** below; the rest is not yet. Each part in
+(BG15b), and part 2, the media kind and the published image rule (BG15ca and
+BG15cb), are built, and so is part 13, the tile kind and its types (BG15n);
+the part plan marks each other part built as it lands. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
 generic field validation, row effects, aggregate store and Kind access step it
@@ -148,8 +148,9 @@ changed or were wrong are marked **changed**.
   be placed in two regions.
 - Tile types are fixed in kernel code (`render_tile_html` in
   `crates/kernel/src/services/tile.rs`): `custom_html`, `menu`,
-  `gather_query`, `language_switcher`, `user_login`, `search_form`, `chat`.
-  No plugin defines a tile type.
+  `gather_query`, `language_switcher`, `user_login`, `search_form`,
+  `section_menu` (B626, after this survey) and `chat`. No plugin defines a
+  tile type.
 - Visibility: `Tile::is_visible` and `path_matches` in
   `crates/kernel/src/models/tile.rs`, reading `paths`, `paths_exclude`,
   `roles`, `audience` and `item_types` out of untyped JSON on every call
@@ -678,17 +679,30 @@ per region.
   | Tile type | Renderer | Fields |
   |---|---|---|
   | `basic` (today `custom_html`) | `text` | `body` (TextLong with its text format) |
-  | `menu` | `menu` | `menu` (List of the site's menus), `depth` (Integer) |
-  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean) |
-  | `language_switcher` | `language_switcher` | `languages` (List of the network's languages; none for every one) |
+  | `menu` | `menu` | `menu` (Text, a menu's machine name), `display` (List of the standard and documentation displays) |
+  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean), `hide_title_when_empty` (Boolean), `spread` and `row` (Text, the JSON of the display override), `offset` (Integer, 0 or more) |
+  | `language_switcher` | `language_switcher` | `languages` (Text, one value per language code; none for every one) |
   | `user_login` | `user_login` | none |
-  | `search_form` | `search_form` | none |
+  | `search_form` | `search_form` | `search_label`, `search_placeholder` (Text) |
+  | `section_menu` | `section_menu` | `max_level` (Integer, 2 or 3), `min_sections` (Integer, 1 to 50) |
   | `chat` | `chat` | none |
+
+  Every tile type also has `title_heading` (List: `h2`, `h3`, `h4`, `none`),
+  the heading its title is drawn in. As built (BG15n), each field holds one
+  key of today's `config`, so no tile loses a setting when it moves:
+  `body` holds `body` and `format`, `menu` holds `menu_name`, `gather` holds
+  `query_id`, `search_label` and `search_placeholder` hold `label` and
+  `placeholder`, and every other field holds the key of its own name. The
+  menu tile has no `depth`: no tile reads one on `main`. The lists of a
+  site's menus and of the network's languages are Text fields checked on
+  every write (`settings.tile_value`, `content::tile_kind::check_values`),
+  since a List field's choices are fixed in its definition.
 
   A site adds fields to any tile type and adds tile types on the `text`
   renderer (a "promo" tile with an image `Media` field, a link and a body),
-  whose template is `elements/tile--{type}.html` with the default
-  `elements/tile.html`. Renderers stay kernel code; a plugin tile renderer is
+  whose template is `elements/tile--{type}.html`, which reads the item's
+  own fields as `tile.fields`; with no template the filtered body is drawn
+  as it is, as a `custom_html` tile's is today. Renderers stay kernel code; a plugin tile renderer is
   not part of this plan (none exists today).
 - **Placement is config**, a narrow table exported as
   `tile_placement.<machine_name>.yml`:
@@ -814,8 +828,7 @@ needs it.
   `parent` (a `RecordReference` to a link of the same menu, cardinality 1),
   `weight` (Integer), `expanded` (Boolean), `description` (Text, the title
   attribute). Status is "enabled". Links are translatable (the title and
-  description per language through item translation, each translation an item:
-  [translations-as-items.md](translations-as-items.md)) and revisioned.
+  description per language through item translation) and revisioned.
 - One new column, `item.menu_name VARCHAR(64)`, NULL for every other kind:
   every menu query starts from it. No foreign key, because a foreign key to
   `menu` needs a plain index on 100,000,000 `item` rows for its checks;
@@ -975,11 +988,9 @@ setting come after this plan, on the storage BG15w leaves.
   revision holds it) apply unchanged. Config aliases are Live only and
   checked against the claims and the unique index when saved.
 - Translations keep their aliases in `url_alias` rows of their language,
-  written on Live as today. A translation has no revision yet: it becomes an
-  item with revisions of its own in
-  [translations-as-items.md](translations-as-items.md) (part T3), and part T7
-  there, the "per language aliases on the stage overlay" work, then records
-  the alias on the translation's revision the same way. Until T7, a change to a translation's alias
+  written on Live as today. Until the later "per language aliases on the
+  stage overlay" part (which needs BG15x and the stage parts) moves them into
+  the translation's revision the same way, a change to a translation's alias
   made inside a stage is refused with a message saying it can be made on Live,
   so no stage edit changes Live. Nothing built here is thrown away by that
   part.
@@ -1067,15 +1078,17 @@ The three rules:
 |---|---|---|---|
 | media | `administer media`, `access media overview` or `edit any media`, each for every media item of the site, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media`; `administer media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
 | tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
-| menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to the people who may change the site's menus | the people who may change the site's menus: `administer menus`, and on a hosted site `administer site menus` (`services::site_menu::permission_here`; the item form's menu settings keep their gate) | the same |
+| menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to `administer menus` | `administer menus` (the item form's menu settings keep their gate) | `administer menus` |
 
 The Lean model (`verification/Trovato/Access.lean`) gains the three rules with
 a theorem that a media item is never visible to a viewer without
 `access media overview`, `edit any media` or `administer media` unless an item
 using it is visible to that viewer or the viewer is its author
 (`media_visible_only_if`, built in BG15e), and a theorem that a tile
-is never visible outside rendering without `administer tiles`; the
-differential test covers them.
+is never visible outside rendering without `administer tiles`
+(`tile_visible_only_if`, built in BG15n, where `administer tiles` is
+`administer site tiles` or `administer site`: the permissions that open a
+site's tile screens on `main`); the differential test covers them.
 
 Per read path:
 
@@ -1679,7 +1692,7 @@ store), BG11u (stages for non content kinds).
 
 ### Tiles
 
-13. **Tile kind and tile types (BG15n).**
+13. **Tile kind and tile types (BG15n).** **Built.**
     Scope: kind 6; the seven tile types with their fields and renderers;
     `ItemService` for kind 6; the tile Kind rule (rendering and elsewhere);
     rendering a tile item as a new function beside today's;
@@ -1692,6 +1705,30 @@ store), BG11u (stages for non content kinds).
     are absent from BG11f's listings. Fails on `main`: no kind 6.
     **Split if needed**: the kind, its access rule and four tile types first;
     the other three types and `trovato generate` second.
+    As built, in one pull request, without the split: eight tile types, not
+    seven (`section_menu` came after this plan), with a field for every
+    config key a tile holds on `main` ([Shape](#shape)), each type naming its
+    renderer in `settings.tile.renderer` and `has_page` off. A type of one of
+    the eight names already there with another kind stops the migration with
+    a message naming it. `content::tile_kind` turns a tile item's fields into
+    the config a row of `tile` holds, and
+    `services::tile::render_tile_item_html` draws it through today's
+    renderers, so a tile item draws byte for byte what a tile of the same
+    config draws, old classes and template names included (`basic` is drawn
+    as `custom_html`); the machine name, id and region are the placement's
+    and are passed in. There is no `administer tiles`: outside rendering a
+    tile item is seen and changed by whoever may open the site's tile screens
+    today, a holder of `administer site tiles` or `administer site`
+    (`access::tile`, the SQL site rule, and the Lean theorem
+    `tile_visible_only_if`). Values no constraint can judge (a text format
+    that exists, a spread that parses, a language code) are a field's
+    `settings.tile_value`, judged with the other field checks on every write
+    path. Tile items are Live only for now (`TileLiveOnly`), and `/item/{id}`
+    answers 404 for one whoever asks. The Pagefind export, the dashboard's
+    own content and the unpublished count now read `kind = 0`, which also
+    leaves out the kinds other than content and comment they listed before
+    (media among them). Publishing a tile item still needs `publish
+    content`, as for any item.
     Waits on: BG11b, BG11f, BG11g. Unblocks: BG15o.
 
 14. **Placement and typed conditions (BG15o).**
@@ -1758,8 +1795,8 @@ store), BG11u (stages for non content kinds).
 
 ### Menu links
 
-18. **Menus as config and the menu link kind (BG15s).** **Built.**
-    The first half was built by BG100 ([menus.md](menus.md)): the `menu` table and `menu.*.yml`,
+18. **Menus as config and the menu link kind (BG15s).**
+    Built by BG100 ([menus.md](menus.md)): the `menu` table and `menu.*.yml`,
     the refusal to delete a menu in use, and the item form's menus from
     `settings.menus`. This part uses that table and never makes another. When
     the links leave `menu_link`, so must the trigger that makes a missing
@@ -1776,23 +1813,7 @@ store), BG11u (stages for non content kinds).
     Tests first: `crates/kernel/tests/menu_link_items_test.rs`: a link to an
     item renders the item's alias and the new alias after it changes; a menu
     delete is refused while it has link items too; links are absent from BG11f's
-    listings; `EXPLAIN` of the menu load. Failed on `main`: no kind 7.
-    As built:
-    - The menu a link is in is given to `ItemService::create_menu_link` and
-      never changes. The menu's row is held while the link is written, so a
-      delete or a rename of the menu waits for it and is then refused.
-    - A link item is not found on any page, screen, API or tool of content, and
-      nothing offers one to editors before part 19, which checks circles, depth
-      and number under a lock.
-    - A `Link` value may name content and media, not a menu link or a comment.
-    - Link items are Live only (part 27), pass no publish gate or moderation,
-      get no path alias, and take no retention window from their author's
-      default. An erased account's links stay, as the `Deleted` account's.
-    - They are in no config export and `trovato import` refuses them: neither
-      has a place for the menu. Part 20 gives them one.
-    - `menu::item_links::load` runs one statement for the links, one for the
-      addresses of the items they name, and one more in another language, and
-      does not cache what it read. Part 20 caches it as `config_menus` does.
+    listings; `EXPLAIN` of the menu load. Fails on `main`: no kind 7.
     Waits on: BG15b, BG11b, BG11f, BG11g. Unblocks: BG15t.
 
 19. **Serialized parent changes (BG15t).**
@@ -2003,7 +2024,7 @@ stage parts run beside each other once BG11u and their own chain have landed.
 | Rich text image insert (the editor's image button opens the picker and stores a media reference in the text) | BG15m, with the embedded reference written into `item_reference` by the same row effects |
 | Image crop centre on derivatives (a focal point field on the `image` type, used by image styles) | BG15c, BG15j, BG15m |
 | oEmbed remote media (fetching the provider's embed and thumbnail for `remote_video`) | BG15c, BG15d, BG15m |
-| Per language aliases on the stage overlay | part T7 of [translations-as-items.md](translations-as-items.md): BG15x and T6 there, for every kind at once |
+| Per language aliases on the stage overlay | BG15x, BG15zb (and BG15z, BG15za for media and tile translations) |
 | Pattern redirects and the URL tester | BG15w |
 | The trailing slash setting | BG15w |
 | Mega menu rendering | BG15v |

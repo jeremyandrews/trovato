@@ -102,10 +102,6 @@ exits 0, or exits nonzero on any failure.
   transaction rolls back. It does not apply to the wait for another run, which polls
   the lock. A `-- no-transaction` kernel migration (a concurrent index build)
   runs without it, and it is put back for every other migration.
-- One statement of a plugin's migration may run for 30 minutes
-  (`PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`); past that the plugin's migrations
-  roll back and the command fails. The kernel's own migrations have no such
-  limit.
 - `--lock-attempts <N>` (default 20) and `--retry-backoff-ms <MS>` (default
   100): a statement cancelled on the lock timeout is tried again in a fresh
   transaction, after a random wait up to the backoff, which doubles each try
@@ -619,8 +615,8 @@ next request. How the strings are used:
 
 ```
 trovato generate --items <N> [--comments <N>] [--tags <N>] [--users <N>]
-                 [--media <N>] [--menu-links <N>] [--seed <N>]
-                 [--batch <ROWS>] [--parallel <N>]
+                 [--media <N>] [--tiles <N>] [--seed <N>] [--batch <ROWS>]
+                 [--parallel <N>]
                  --admin-password <PASSWORD>
 ```
 
@@ -644,8 +640,10 @@ dates, authors and tags all come from the seed and the row number. It writes:
   file is written to storage. Images are published with alt text, except one
   in ten published as decorative without it and one in ten unpublished
   without it. It needs `trovato_media` installed and enabled.
-- `--menu-links` menu link items (default 0) in the `main` menu, each with one
-  revision. No page draws them yet: menus still come from the `menu_link` table.
+- `--tiles` tile items (default 0), one of each of the eight tile types in
+  turn (`basic`, `menu`, `gather_query`, `language_switcher`, `user_login`,
+  `search_form`, `section_menu`, `chat`), each published on Live with one
+  revision. Pages do not draw them yet: no placement names them.
 
 It then sets the front page to `/blog` and analyses the tables. Every
 generated account has the `--admin-password` password, at least 12 characters.
@@ -666,7 +664,7 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 `trovato_blog` must be on the plugin path: the posts are its `blog` type.
-`--demo` refuses every size option, `--media` and `--menu-links` included.
+`--demo` refuses every size option, `--media` and `--tiles` included.
 
 ### Demo content
 
@@ -913,11 +911,6 @@ site runs no plugin migrations and resolves no `env:` value.
   `unchanged`, so importing a site's own export, or the same directory a
   second time, reports no change.
 - Without `--site` both commands are as they always were.
-
-With or without `--site`, an import keeps what it replaces: every item it
-creates or changes gets a version in its history, by the `system` account with
-the log line `Config import`, and the words it replaced stay as the version
-before. An item its file leaves as it is gets none.
 
 The order to move a single site onto a hosted site is in
 [`docs/deployment/hosted-tenancy.md`](deployment/hosted-tenancy.md#loading-a-single-site-into-a-hosted-site).
