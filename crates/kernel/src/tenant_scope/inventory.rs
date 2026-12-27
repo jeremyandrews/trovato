@@ -1737,10 +1737,10 @@ mod tests {
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
         // beside `menu_link`; `write_probe` is an operator
-        // table. `file_reference` went with BG15 part 6b, and `comment`, a view
-        // since, with BG11 part 9.
+        // table; `ai_provider_key` (B607) is a both table. `file_reference`
+        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9.
         assert_eq!(count(TableKind::Site), 90);
-        assert_eq!(count(TableKind::Both), 21);
+        assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);
     }
