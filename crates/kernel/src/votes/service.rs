@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -25,6 +26,24 @@ use crate::tap::{RequestState, UserContext};
 const RATE_CATEGORY: &str = "vote";
 const RATE_LIMIT: u32 = 60;
 
+tokio::task_local! {
+    /// Set while `tap_vote` is dispatched. A handler that voted would be told of
+    /// its own vote, without end, so a vote made there is refused.
+    static TELLING: ();
+}
+
+/// Whether this call is made from inside a `tap_vote` handler.
+fn inside_tap() -> bool {
+    TELLING.try_with(|()| ()).is_ok()
+}
+
+/// Run a future as though `tap_vote` were being dispatched around it: the hook
+/// for testing the guard without a fixture plugin that votes from its handler.
+#[doc(hidden)]
+pub async fn telling_for_test<F: std::future::Future>(f: F) -> F::Output {
+    TELLING.scope((), f).await
+}
+
 /// Why a vote was refused.
 #[derive(Debug)]
 pub enum VoteError {
@@ -34,6 +53,8 @@ pub enum VoteError {
     Anonymous,
     /// Refused: the reason.
     Forbidden(String),
+    /// Made from inside a `tap_vote` handler.
+    InsideTap,
     /// The ballot or the target type does not fit the kind.
     Invalid(String),
     /// Too many votes; seconds to wait.
@@ -137,6 +158,9 @@ pub async fn cast(
     value: Option<f64>,
     reaction: Option<&str>,
 ) -> Result<(Arc<VoteKind>, Outcome), VoteError> {
+    if inside_tap() {
+        return Err(VoteError::InsideTap);
+    }
     let kind = kind_for(kind_name)?;
     if !voter.authenticated {
         return Err(VoteError::Anonymous);
@@ -188,6 +212,9 @@ pub async fn retract(
     target_type: &str,
     target_id: Uuid,
 ) -> Result<(Arc<VoteKind>, Outcome), VoteError> {
+    if inside_tap() {
+        return Err(VoteError::InsideTap);
+    }
     let kind = kind_for(kind_name)?;
     if !voter.authenticated {
         return Err(VoteError::Anonymous);
@@ -289,10 +316,75 @@ async fn after_commit(
         crate::services::system_account::context_or_unloaded(state.db()).await,
         state.tap_services().clone(),
     );
-    state
-        .tap_dispatcher()
-        .dispatch("tap_vote", &payload.to_string(), request)
+    TELLING
+        .scope(
+            (),
+            state
+                .tap_dispatcher()
+                .dispatch("tap_vote", &payload.to_string(), request),
+        )
         .await;
+}
+
+/// What a caller casts: `{"value": 4}` or `{"reaction": "love"}`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ballots {
+    #[serde(default)]
+    pub value: Option<f64>,
+    #[serde(default)]
+    pub reaction: Option<String>,
+}
+
+/// A target's votes as every caller reads them: the REST routes and the `vote`
+/// host interface.
+pub fn body(
+    kind: &VoteKind,
+    target_type: &str,
+    target_id: Uuid,
+    tally: &Tally,
+    mine: Option<&Ballot>,
+) -> serde_json::Value {
+    let reactions: serde_json::Value = if kind.reactions.is_empty() {
+        json!({})
+    } else {
+        kind.reactions
+            .iter()
+            .map(|r| {
+                (
+                    r.key.clone(),
+                    json!(tally.reactions.get(&r.key).copied().unwrap_or(0)),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    json!({
+        "kind": kind.name,
+        "target_type": target_type,
+        "target_id": target_id,
+        "aggregate": tally.aggregate,
+        "reactions": reactions,
+        "mine": mine,
+    })
+}
+
+/// The answer to a write: the caller's own ballot always, the totals only to
+/// a caller who may read this kind's results.
+pub fn write_body(
+    ctx: &UserContext,
+    kind: &VoteKind,
+    target_type: &str,
+    target_id: Uuid,
+    outcome: &Outcome,
+    mine: Option<&Ballot>,
+) -> serde_json::Value {
+    let tally = if ctx.can(&kind.results_permission()) {
+        outcome.tally.clone()
+    } else {
+        Tally::default()
+    };
+    body(kind, target_type, target_id, &tally, mine)
 }
 
 /// What `tap_vote` receives: the event (`cast`, `change` or `retract`), the
