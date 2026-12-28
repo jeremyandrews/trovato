@@ -148,6 +148,8 @@ mod tests {
                 host_viewable: false,
                 tag_owned: owned,
                 owner_permission: false,
+                menu_permission: None,
+                target_viewable: false,
             },
             stage: StageFacts::live(),
             groups: GroupAccessFacts::none(),

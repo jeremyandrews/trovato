@@ -734,6 +734,26 @@ pub trait ConfigStorage: Send + Sync {
     /// what was kept of them for its items. A no-op by default.
     fn forget_files(&self, _files: &[Uuid]) {}
 
+    /// An import is about to save the items `items`: a link of one of them may
+    /// name another before that one is stored, and is looked up afterwards
+    /// ([`Self::missing_links`]). A no-op by default, which checks every link
+    /// against what is stored.
+    fn expect_items(&self, _items: &[Uuid]) {}
+
+    /// The links of the saved ones of `items` that name another of them which is
+    /// not there now that all were tried, or cannot be linked to, each with the
+    /// item it is in. None by default.
+    async fn missing_links(
+        &self,
+        _items: &[Uuid],
+    ) -> Result<Vec<(Uuid, crate::content::field_values::LinkTarget)>> {
+        Ok(Vec::new())
+    }
+
+    /// The import of the items `items` has ended: forget them. A no-op by
+    /// default.
+    fn forget_items(&self, _items: &[Uuid]) {}
+
     /// Whether the install this storage writes resolves sites by host
     /// (`host` mode), where each site's own gathers are served apart: what
     /// config import compares feed paths by. `false` (a single site, every

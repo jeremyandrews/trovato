@@ -20,6 +20,7 @@ pub mod comment;
 pub mod decide;
 pub(crate) mod files;
 pub mod media;
+pub mod menu_link;
 pub mod sql;
 pub mod tag;
 

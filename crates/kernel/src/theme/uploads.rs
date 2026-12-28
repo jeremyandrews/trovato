@@ -1047,7 +1047,6 @@ async fn create_media(
         None,
         Some(adoption),
         None,
-        None,
     )
     .await?;
     Ok(id)

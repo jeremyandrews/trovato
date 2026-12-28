@@ -48,6 +48,7 @@ pub mod columns;
 pub mod draw;
 pub mod format;
 pub mod lens;
+pub(crate) mod link_targets;
 pub mod lint;
 pub mod listing;
 pub mod load;

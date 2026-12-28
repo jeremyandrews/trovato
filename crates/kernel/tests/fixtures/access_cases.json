@@ -4266,5 +4266,513 @@
       "allowed": false,
       "step": "tag_deny"
     }
+  },
+  {
+    "name": "enabled_link_seen_by_who_may_follow_it",
+    "why": "An enabled menu link is seen by whoever may follow it, with no permission of their own.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "link_follow"
+    }
+  },
+  {
+    "name": "link_to_a_hidden_item_is_hidden",
+    "why": "A link that leads to an item the viewer may not see is hidden with it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "disabled_link_hidden_from_its_author",
+    "why": "A disabled link is for the people who may change the menus; having made it is no such right.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view own unpublished content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": false,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "disabled_link_seen_by_a_menu_editor",
+    "why": "The holder of the permission that changes the site's menus sees every link of it, also one they could not follow.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site menus"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 7,
+        "menu_permission": "administer site menus"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "link_administer"
+    }
+  },
+  {
+    "name": "menu_editor_changes_a_link",
+    "why": "The same permission changes a link.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer menus"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "link_administer"
+    }
+  },
+  {
+    "name": "no_content_grant_changes_a_link",
+    "why": "No grant on content reaches a menu link, not one named for its type.",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer content",
+          "edit any content",
+          "edit any menu_link",
+          "edit menu_link content",
+          "edit own content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "the_other_menu_permission_changes_nothing",
+    "why": "On a hosted site the menus are changed with the site's own permission, not with the one of a single site.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer menus"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer site menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "a_link_of_another_site_is_nobodys",
+    "why": "A link of a site the request is not on names no permission, so no one sees or changes it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer menus",
+          "administer site menus",
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "a_plugin_opens_no_link",
+    "why": "No plugin is asked about a menu link: a grant opens none.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant_unpublished"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "link_on_internal_stage_hidden_from_anonymous",
+    "why": "The stage step holds for a menu link as for content: nothing on an Internal stage is seen by the anonymous visitor.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "an_unknown_operation_on_a_link_is_denied",
+    "why": "The rule knows a view and the four writes; the menu permission grants no other operation.",
+    "facts": {
+      "operation": "publish",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer menus"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
   }
 ]

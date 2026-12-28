@@ -94,7 +94,9 @@ async fn check_title(run: &Run<'_>, item_type: &str, title: &str) -> Result<()> 
 /// Check `fields` against `item_type` as the forms, the JSON API and
 /// `ItemService` check a write by an administrator, and return the file
 /// references they hold, after putting `fields` in its canonical shape,
-/// with the type's media settings when it is a media type.
+/// with the type's media settings when it is a media type, and the items its
+/// changed `Link` fields name, checked once every record is stored
+/// ([`verify_links`]).
 /// `previous` is the stored fields on a change, and `titles` the title
 /// written and the stored one, for the type's rules and title constraints.
 async fn check_fields(
@@ -103,7 +105,11 @@ async fn check_fields(
     fields: &mut Value,
     previous: Option<&Value>,
     titles: crate::content::item_checks::Titles<'_>,
-) -> Result<(FileReferences, Option<MediaTypeSettings>)> {
+) -> Result<(
+    FileReferences,
+    Option<MediaTypeSettings>,
+    Vec<crate::content::field_values::LinkTarget>,
+)> {
     // From the database when the registry's copy has expired: an import runs
     // longer than the registry's time to live, and the cache alone answered
     // "does not exist" for a stored type from the moment its entry expired
@@ -198,6 +204,33 @@ async fn moderated_state(
     }
 }
 
+/// Check that every item a record's `Link` field names is one the site has, with
+/// every record of the import stored: a record may name an item a later one
+/// brings. One query for each batch of links.
+///
+/// # Errors
+///
+/// The line and field of the first link that names none.
+pub(crate) async fn verify_links(
+    run: &mut Run<'_>,
+) -> std::result::Result<(), super::ImportFailed> {
+    use crate::content::field_values::{InvalidFieldValues, linkable_items};
+
+    let links = std::mem::take(&mut run.link_targets);
+    for batch in links.chunks(1_000) {
+        let ids: Vec<Uuid> = batch.iter().map(|(_, link)| link.item).collect();
+        let failed = |line: usize, message: String| super::ImportFailed { line, message };
+        let found = linkable_items(&mut run.tx, &ids)
+            .await
+            .map_err(|e| failed(batch[0].0, format!("{e:#}")))?;
+        if let Some((line, link)) = batch.iter().find(|(_, link)| !found.contains(&link.item)) {
+            let refusal = InvalidFieldValues(vec![link.refusal()]);
+            return Err(failed(*line, refusal.to_string()));
+        }
+    }
+    Ok(())
+}
+
 /// Import one `item` record: create it, change it with a new revision, or
 /// find it as the record says and leave it.
 pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<Outcome> {
@@ -242,6 +275,15 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         .filter(|from| *from != r.item_type);
     if stored
         .as_ref()
+        .is_some_and(|s| s.kind == crate::content::kind::MENU_LINK_CODE)
+    {
+        anyhow::bail!(
+            "item {} is a menu link, which an import does not change",
+            r.id
+        );
+    }
+    if stored
+        .as_ref()
         .is_some_and(|s| s.kind == crate::content::kind::COMMENT_CODE)
     {
         anyhow::bail!(
@@ -253,7 +295,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     // Telephone's `e164`), as every other write path does, so the comparison
     // with the stored item below sees what would be written.
     let same_type = stored.as_ref().filter(|_| type_change.is_none());
-    let (refs, media) = check_fields(
+    let (refs, media, links) = check_fields(
         run,
         &r.item_type,
         &mut fields,
@@ -266,6 +308,8 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         },
     )
     .await?;
+    run.link_targets
+        .extend(links.into_iter().map(|link| (run.line, link)));
     // A media item's source writes its metadata (and refuses a file of a
     // type it does not take, or a local address for a remote media), as
     // every other write of one does.

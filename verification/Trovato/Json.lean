@@ -112,6 +112,12 @@ instance : FromJson ItemFacts where
       | .error _ => pure false
     owner_permission := ← match j.getObjVal? "owner_permission" with
       | .ok b => fromJson? b
+      | .error _ => pure false
+    menu_permission := ← match j.getObjVal? "menu_permission" with
+      | .ok p => fromJson? p
+      | .error _ => pure none
+    target_viewable := ← match j.getObjVal? "target_viewable" with
+      | .ok b => fromJson? b
       | .error _ => pure false }
 
 instance : FromJson StageFacts where
@@ -207,6 +213,10 @@ instance : ToJson ItemFacts where
     ++ (if f.host_viewable then [("host_viewable", toJson true)] else [])
     ++ (if f.tag_owned then [("tag_owned", toJson true)] else [])
     ++ (if f.owner_permission then [("owner_permission", toJson true)] else [])
+    ++ (match f.menu_permission with
+      | some p => [("menu_permission", toJson p)]
+      | none => [])
+    ++ (if f.target_viewable then [("target_viewable", toJson true)] else [])
 
 instance : ToJson StageFacts where
   toJson

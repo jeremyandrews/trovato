@@ -228,6 +228,11 @@ pub(crate) struct Run<'a> {
     pub(crate) users_to_revoke_sessions: Vec<Uuid>,
     /// `--skip-upload-limits`: a file over its limit is registered anyway.
     pub(crate) skip_upload_limits: bool,
+    /// The line being imported.
+    pub(crate) line: usize,
+    /// `(line, link)` of every item a `Link` field a record changed names, to be
+    /// checked once every record is stored ([`item::verify_links`]).
+    pub(crate) link_targets: Vec<(usize, crate::content::field_values::LinkTarget)>,
     /// Warnings the records raised, for the report.
     pub(crate) warnings: Vec<String>,
     /// Group types a group record wrote or whose groups it touched: their
@@ -407,6 +412,8 @@ pub(crate) async fn import_from<R: BufRead>(
         group_types: HashSet::new(),
         group_users: HashSet::new(),
         book_pages: Vec::new(),
+        line: 0,
+        link_targets: Vec::new(),
         book_table: None,
     };
     let mut report = ImportReport {
@@ -455,6 +462,7 @@ pub(crate) async fn import_from<R: BufRead>(
             }
             newly_touched = run.touched.insert(key);
         }
+        run.line = number;
         let outcome = match apply(&mut run, record).await {
             Ok(outcome) => outcome,
             // A refused file wrote nothing: report it, keep going.
@@ -495,6 +503,7 @@ pub(crate) async fn import_from<R: BufRead>(
     let outlines = std::mem::take(&mut run.book_pages);
     book::verify(&mut run, &outlines).await?;
 
+    item::verify_links(&mut run).await?;
     // A record may name an item a later line creates: with all of them
     // stored, the items' references are written again.
     for chunk in written_items.chunks(crate::content::references::REBUILD_BATCH_SIZE) {

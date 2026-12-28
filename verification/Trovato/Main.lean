@@ -15,7 +15,9 @@ group role's grant, a plugin's grant, the media rule's grant to the
 signed in author viewing their own media item or for a media item that an
 item the viewer may view uses, or the comment rule's grant of a view of a
 published comment, or of their own to its signed in author, on an item the
-viewer may view, or its plugin's grant).
+viewer may view, or its plugin's grant, or the menu link rule's grant of a
+view of an enabled link to who may follow it). The permission the menu link rule
+reads is the one the link itself names.
 -/
 
 namespace Trovato
@@ -212,6 +214,33 @@ theorem step_tag_reads (f : AccessFacts) (h : (step_tag f).allowed = true) :
           unfold tag_write at h ⊢; repeat' split at h
           all_goals simp_all [AccessDecision.allow, AccessDecision.deny, stepReads, tagTermReads]
 
+/-- When the menu link rule allows, either the viewer holds the permission the
+link names, or it is a view of an enabled link they may follow. -/
+theorem step_link_reads (f : AccessFacts) (h : (step_link f).allowed = true) :
+    ((step_link f).step = .LinkAdminister ∧ ∃ perm, f.item.menu_permission = some perm
+        ∧ has_permission f.viewer perm = true)
+    ∨ ((step_link f).step = .LinkFollow ∧ f.operation = "view"
+        ∧ f.item.published = true ∧ f.item.target_viewable = true) := by
+  unfold step_link at h ⊢
+  split at h
+  · simp [AccessDecision.deny] at h
+  · rename_i hs; simp only [hs, Bool.false_eq_true, ite_false]
+    split at h
+    · simp [AccessDecision.deny] at h
+    · rename_i ho; simp only [ho, Bool.false_eq_true, ite_false]
+      split at h
+      · simp [AccessDecision.deny] at h
+      · rename_i permission hp
+        split at h
+        · rename_i hh; simp only [hp, hh, ite_true]
+          exact Or.inl ⟨rfl, permission, rfl, hh⟩
+        · rename_i hh; simp only [hp, hh, Bool.false_eq_true, ite_false]
+          split at h
+          · rename_i hf; simp only [hf, ite_true]
+            simp only [Bool.and_eq_true, beq_iff_eq] at hf
+            exact Or.inr ⟨rfl, hf.1.1, hf.1.2, hf.2⟩
+          · simp [AccessDecision.deny] at h
+
 theorem viewer_has {p : Principal} {g : RoleGrants} {f : AccessFacts} {perm : String}
     (h : has_permission (f.for_principal p g).viewer perm = true) :
     perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true := by
@@ -232,7 +261,7 @@ theorem any_held {p : Principal} {g : RoleGrants} {f : AccessFacts} {own : Bool}
   obtain ⟨gr, ⟨hm, ho⟩, hh⟩ := h
   exact ⟨_, ⟨gr, hm, ho, rfl⟩, viewer_has hh⟩
 
-/-- When a principal is allowed an item, either the one administrator bypass applied, or a group role or a plugin granted it, or the media rule granted the signed in author their own media item or an item using it that the viewer may view, or the comment rule granted a view of a published comment, or of their own to its signed in author, on an item the viewer may view, or a plugin's grant of another operation on a comment, or the step that allowed read a site permission that the principal's roles grant within its token's scope and that `may` allows. -/
+/-- When a principal is allowed an item, either the one administrator bypass applied, or a group role or a plugin granted it, or the media rule granted the signed in author their own media item or an item using it that the viewer may view, or the comment rule granted a view of a published comment, or of their own to its signed in author, on an item the viewer may view, or a plugin's grant of another operation on a comment, or the tag rule granted a view of a published tag of a site wide category, a grant through the permission its category's owner declares or the owner plugin's grant, or the menu link rule granted the holder of the permission the link names, which the principal's roles grant within its token's scope, or a view of an enabled link to who may follow it, or the step that allowed read a site permission that the principal's roles grant within its token's scope and that `may` allows. -/
 theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) (facts : AccessFacts)
     (allowed : (decide p g facts).allowed = true) :
     ((decide p g facts).step = .Bypass ∧ p.bypassesAccess = true)
@@ -253,6 +282,10 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
         ∧ facts.item.published = true ∧ facts.item.tag_owned = false)
     ∨ ((decide p g facts).step = .TagOwnerPermission ∧ facts.item.owner_permission = true)
     ∨ ((decide p g facts).step = .TagOwnerGrant ∧ .Grant ∈ facts.plugins)
+    ∨ ((decide p g facts).step = .LinkAdminister ∧ ∃ perm, facts.item.menu_permission = some perm
+        ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true)
+    ∨ ((decide p g facts).step = .LinkFollow ∧ facts.operation = "view"
+        ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide p g facts).step perm
         ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true := by
   let f := facts.for_principal p g
@@ -278,13 +311,19 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           ∧ facts.item.published = true ∧ facts.item.tag_owned = false)
       ∨ ((decide_item_access f).step = .TagOwnerPermission ∧ facts.item.owner_permission = true)
       ∨ ((decide_item_access f).step = .TagOwnerGrant ∧ .Grant ∈ facts.plugins)
+      ∨ ((decide_item_access f).step = .LinkAdminister
+          ∧ ∃ perm, facts.item.menu_permission = some perm
+          ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true)
+      ∨ ((decide_item_access f).step = .LinkFollow ∧ facts.operation = "view"
+          ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
       ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide_item_access f).step perm
           ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true :=
     fun perm hs hh =>
-      .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, hs, viewer_has hh⟩))))))))))
+      .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
+        ⟨perm, hs, viewer_has hh⟩)))))))))))))
   rw [allowed_iff_step] at allowed
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rcases step_kind_some h with ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
+  · rcases step_kind_some h with ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
     · rw [hdec] at allowed; cases allowed
     · have hm : (step_media f).allowed = true := by
         rw [step_media_allowing, ← hdec]; exact allowed
@@ -310,6 +349,14 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
       · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hv, hp, ho⟩))))))))
       · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, ho⟩)))))))))
       · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hg⟩))))))))))
+    · have hm : (step_link f).allowed = true := by
+        rw [step_link_allowing, ← hdec]; exact allowed
+      rw [hdec]
+      rcases step_link_reads f hm with ⟨hs, perm, hp, hh⟩ | ⟨hs, hv, hp, ht⟩
+      · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl
+          ⟨hs, perm, hp, viewer_has hh⟩)))))))))))
+      · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl
+          ⟨hs, hv, hp, ht⟩))))))))))))
   · obtain ⟨hdec, hadmin⟩ := step_bypass_some h
     exact Or.inl ⟨by rw [hdec]; rfl, hadmin⟩
   · rcases step_stage_some h with hdec | hdec <;> rw [hdec] at allowed <;> cases allowed
@@ -330,18 +377,20 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ha
       obtain ⟨perm, hs, hv⟩ := any_held ha'
-      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, by rw [hr]; exact hs, hv⟩))))))))))
+      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
+        ⟨perm, by rw [hr]; exact hs, hv⟩)))))))))))))
     · have ho' : (ROLE_GRANTS.filter (fun gr => gr.own == true)).any (fun gr =>
           has_permission f.viewer (gr.permission f.operation f.item.item_type)) = true := by
         have e : (fun gr : RoleGrant => gr.own == true) = (fun gr => gr.own) := by
           funext gr; cases gr.own <;> rfl
         rw [e]; exact ho
       obtain ⟨perm, hs, hv⟩ := any_held ho'
-      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, by rw [hr]; exact hs, hv⟩))))))))))
+      exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (
+        ⟨perm, by rw [hr]; exact hs, hv⟩)))))))))))))
     · exact site VIEW_OWN_UNPUBLISHED (by rw [hr]; rfl) hv
     · rw [hr] at allowed; cases allowed
 
-/-- The anonymous visitor, with or without a token, is allowed an item only through a site permission the site configured for the anonymous role (inside the token's scope), a group role's grant, a plugin's grant, the media rule's grant for an item using a media item, or the comment rule's grant of a published comment on an item they may view or a plugin's grant on a comment: it has no bypass and is nobody's author. -/
+/-- The anonymous visitor, with or without a token, is allowed an item only through a site permission the site configured for the anonymous role (inside the token's scope), a group role's grant, a plugin's grant, the media rule's grant for an item using a media item, or the comment rule's grant of a published comment on an item they may view or a plugin's grant on a comment, the tag rule's grant of a published tag of a site wide category, through the owner's declared permission or the owner plugin's grant, or the menu link rule's grant of an enabled link they may follow or, when the anonymous role holds the permission the link names, of any: it has no bypass and is nobody's author. -/
 theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleGrants)
     (facts : AccessFacts) (allowed : (decide ⟨.Anonymous, t⟩ g facts).allowed = true) :
     ((decide ⟨.Anonymous, t⟩ g facts).step = .GroupAllow)
@@ -355,11 +404,16 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .TagOwnerPermission
         ∧ facts.item.owner_permission = true)
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .TagOwnerGrant ∧ .Grant ∈ facts.plugins)
+    ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .LinkAdminister
+        ∧ ∃ perm, facts.item.menu_permission = some perm ∧ perm ∈ grantsOf g ANONYMOUS_ROLE_ID)
+    ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .LinkFollow
+        ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide ⟨.Anonymous, t⟩ g facts).step perm
         ∧ perm ∈ grantsOf g ANONYMOUS_ROLE_ID := by
   rcases access_allowed_only_by_roles_and_scope _ g facts allowed with
     ⟨_, hb⟩ | ⟨hs, _⟩ | ⟨hs, _⟩ | ⟨_, _, ha⟩ | ⟨hs, _⟩ | ⟨hs, _, hh, hp⟩ | ⟨_, _, _, ha⟩
-    | ⟨hs, hv, _⟩ | ⟨hs, _, hp, ho⟩ | ⟨hs, ho⟩ | ⟨hs, hg⟩ | ⟨perm, hs, hu, _⟩
+    | ⟨hs, hv, _⟩ | ⟨hs, _, hp, ho⟩ | ⟨hs, ho⟩ | ⟨hs, hg⟩ | ⟨hs, perm, hp, hu, _⟩ | ⟨hs, _, hp, ht⟩
+    | ⟨perm, hs, hu, _⟩
   · simp [Principal.bypassesAccess, Principal.isAdmin, Principal.isAdminKind] at hb
   · exact Or.inl hs
   · exact Or.inr (Or.inl hs)
@@ -371,7 +425,10 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
   · exact .inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hp, ho⟩)))))
   · exact .inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, ho⟩))))))
   · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hg⟩)))))))
-  · refine .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr ⟨perm, hs, ?_⟩)))))))
+  · refine .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, perm, hp, ?_⟩))))))))
+    simpa [roleUnion, Principal.roles] using hu
+  · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl ⟨hs, hp, ht⟩)))))))))
+  · refine .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (⟨perm, hs, ?_⟩))))))))))
     simpa [roleUnion, Principal.roles] using hu
 
 /-! ## Publishing a stage and access

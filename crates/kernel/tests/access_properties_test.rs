@@ -124,6 +124,8 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             host_viewable: false,
             tag_owned: false,
             owner_permission: false,
+            menu_permission: None,
+            target_viewable: false,
         })
 }
 
@@ -677,6 +679,50 @@ proptest! {
         f.viewer.authenticated = false;
         let d = decide_item_access(&f);
         prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+    }
+
+    /// 12. A menu link is decided by the menu link rule alone: every content
+    ///     grant, plugin grant and group standing together open nothing to a
+    ///     viewer without the permission it names, its author among them, but
+    ///     the view of an enabled link they may follow.
+    #[test]
+    fn no_content_grant_reaches_a_menu_link(
+        mut f in facts(),
+        op in prop::sample::select(vec!["view", "update", "edit", "delete", "create"]),
+        target_viewable in any::<bool>(),
+        here in any::<bool>(),
+    ) {
+        f.item.kind = 7;
+        f.item.target_viewable = target_viewable;
+        f.item.menu_permission = here.then(|| "administer site menus".to_string());
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        for op in ["view", "update", "edit", "delete", "create"] {
+            for p in [
+                format!("{op} any content"),
+                format!("{op} any {}", f.item.item_type),
+                format!("{op} {} content", f.item.item_type),
+                format!("{op} own content"),
+                format!("{op} own {}", f.item.item_type),
+            ] {
+                f.viewer.permissions.push(p);
+            }
+        }
+        for p in ["access content", "view own unpublished content", "bypass group access",
+                  "administer content", "administer menus"] {
+            f.viewer.permissions.push(p.to_string());
+        }
+        f.plugins.push(PluginVerdict::GrantUnpublished);
+        let d = decide_item_access(&f);
+        if d.allowed {
+            prop_assert_eq!(d.step, AccessStep::LinkFollow);
+            prop_assert!(
+                op == "view" && here && target_viewable && f.item.published,
+                "{f:?} -> {d:?}"
+            );
+        } else {
+            prop_assert_eq!(d.step, AccessStep::LinkDeny);
+        }
     }
 
     /// The rule is total and deterministic: the same facts, the same answer.

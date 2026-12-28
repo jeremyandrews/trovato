@@ -19,8 +19,9 @@
 //!    category tag, a form submission, a profile) is decided by its kind's
 //!    rule alone, and no step below ever sees it. A media item is decided by
 //!    the media rule ([`super::media`], BG15 part 4), a comment item by the
-//!    comment rule ([`super::comment`], BG11 part 8) and a tag item by the tag
-//!    rule ([`super::tag`], BG11 part 12); every other kind has no
+//!    comment rule ([`super::comment`], BG11 part 8), a tag item by the tag
+//!    rule ([`super::tag`], BG11 part 12) and a menu link item by the menu link
+//!    rule ([`super::menu_link`], BG15 part 18); every other kind has no
 //!    rule yet, so is denied, until its own part replaces the deny with its
 //!    rule. The role grants that open content (`view any content`, `edit any
 //!    content`, `{op} any {type}`) never reach another kind.
@@ -159,6 +160,19 @@ pub struct ItemFacts {
     /// alone. Absent from a fact file, and left out of one when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_permission: bool,
+    /// The permission that lets one change the menus of the site this menu link
+    /// is on, asked where the request is
+    /// ([`crate::services::site_menu::permission_here`]); `None` for a link of a
+    /// site the request is not on (BG15 part 18). Read for a menu link item
+    /// alone. Absent from a fact file, and left out of one when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_permission: Option<String>,
+    /// The viewer may follow this menu link: they may view the item it names,
+    /// or its path is not known to be closed to them (BG15 part 18). Read for a
+    /// menu link item alone, by its rule's view. Absent from a fact file, and
+    /// left out of one when false, as `used_by_viewable` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_viewable: bool,
 }
 
 /// A stage's visibility.
@@ -337,7 +351,8 @@ pub enum AccessStep {
     /// Step 1: the administrator.
     Bypass,
     /// The Kind step, right after step 1: an item of a kind other than
-    /// content, media, comment and tag, which no kind's rule allows yet.
+    /// content, media, comment, tag and menu link, which no kind's rule allows
+    /// yet.
     KindDeny,
     /// Step 2: the stage could not be found.
     StageMissing,
@@ -412,6 +427,12 @@ pub enum AccessStep {
     TagOwnerDeny,
     /// The tag rule: nothing granted it.
     TagDeny,
+    /// The menu link rule: the permission that changes the site's menus.
+    LinkAdminister,
+    /// The menu link rule: an enabled link the viewer may follow.
+    LinkFollow,
+    /// The menu link rule: nothing granted it.
+    LinkDeny,
 }
 
 /// The rule's answer.
@@ -479,11 +500,13 @@ pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
 /// decided by its kind's rule alone, and the steps below (stage, groups, the
 /// published fast path, `tap_item_access`, roles) never see it. A media item
 /// ([`crate::content::kind::MEDIA_CODE`]) is decided by the media rule,
-/// [`super::media::step_media`] (BG15 part 4), and a comment item
+/// [`super::media::step_media`] (BG15 part 4), a comment item
 /// ([`crate::content::kind::COMMENT_CODE`]) by the comment rule,
-/// [`super::comment::step_comment`] (BG11 part 8), and a tag item
+/// [`super::comment::step_comment`] (BG11 part 8), a tag item
 /// ([`crate::content::kind::TAG_CODE`]) by the tag rule, [`super::tag::step_tag`]
-/// (BG11 part 12). No other kind but content has
+/// (BG11 part 12), and a menu link item
+/// ([`crate::content::kind::MENU_LINK_CODE`]) by the menu link rule,
+/// [`super::menu_link::step_link`] (BG15 part 18). No other kind but content has
 /// a rule yet, so each is denied, to every viewer the bypass does not admit,
 /// the background principal included. Content is known by its code alone
 /// ([`crate::content::kind::CONTENT_CODE`]); every other row of the
@@ -494,6 +517,7 @@ pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
         crate::content::kind::MEDIA_CODE => Some(super::media::step_media(facts)),
         crate::content::kind::COMMENT_CODE => Some(super::comment::step_comment(facts)),
         crate::content::kind::TAG_CODE => Some(super::tag::step_tag(facts)),
+        crate::content::kind::MENU_LINK_CODE => Some(super::menu_link::step_link(facts)),
         _ => Some(AccessDecision::deny(AccessStep::KindDeny)),
     }
 }
@@ -1144,6 +1168,8 @@ impl ItemFacts {
             host_viewable: false,
             tag_owned: false,
             owner_permission: false,
+            menu_permission: None,
+            target_viewable: false,
         }
     }
 }
@@ -1218,6 +1244,8 @@ mod tests {
                 host_viewable: false,
                 tag_owned: false,
                 owner_permission: false,
+                menu_permission: None,
+                target_viewable: false,
             },
             stage,
             groups: GroupAccessFacts::none(),

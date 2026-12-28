@@ -138,6 +138,8 @@ fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
             host_viewable: false,
             tag_owned: false,
             owner_permission: false,
+            menu_permission: None,
+            target_viewable: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),

@@ -70,6 +70,11 @@ def CREATE_TERMS : String := "create category terms"
 def EDIT_TERMS : String := "edit category terms"
 /-- `DELETE_TERMS`. -/
 def DELETE_TERMS : String := "delete category terms"
+/-- `MENU_LINK_CODE` (`crates/kernel/src/content/kind.rs`): the code of the menu
+link kind, decided by the menu link rule (`step_link`, BG15 part 18). -/
+def MENU_LINK_CODE : Int := 7
+/-- `LINK_WRITES` (`crates/kernel/src/access/menu_link.rs`). -/
+def LINK_WRITES : List String := ["create", "edit", "update", "delete"]
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
 def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
@@ -104,7 +109,10 @@ media rule alone; serde reads a missing one as false, and so does the decoder.
 comment rule alone, with the same default. `tag_owned`: the tag's category
 is owned by a plugin's owner, and `owner_permission`: the viewer holds the
 permission that owner declares, both read by the tag rule alone, with the same
-default. -/
+default. `menu_permission`: the permission that changes the menus of the site a
+menu link is on, none for a link of a site the request is not on;
+`target_viewable`: the viewer may follow the link. Both are read by the menu
+link rule alone, and a missing one reads as none and false. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -115,6 +123,8 @@ structure ItemFacts where
   host_viewable : Bool := false
   tag_owned : Bool := false
   owner_permission : Bool := false
+  menu_permission : Option String := none
+  target_viewable : Bool := false
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -233,6 +243,9 @@ inductive AccessStep where
   | TagOwnerGrant
   | TagOwnerDeny
   | TagDeny
+  | LinkAdminister
+  | LinkFollow
+  | LinkDeny
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessDecision`. -/
@@ -613,15 +626,36 @@ def step_tag (facts : AccessFacts) : AccessDecision :=
       if has_permission facts.viewer ADMINISTER_CATEGORIES then allow .TagAdminister
       else tag_write facts term
 
+/-- `step_link` (`crates/kernel/src/access/menu_link.rs`): the menu link rule,
+which decides a menu link in place of the Kind step's deny (BG15 part 18). The
+stage step holds first, as for content. Then only a view and the writes of
+`LINK_WRITES` are known operations; a link that names no permission, one of a
+site the request is not on, is nobody's; the holder of the permission it names
+may do any of them; and a published link is seen by who may follow it. -/
+def step_link (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .LinkDeny
+  else if !(facts.operation == "view") && !LINK_WRITES.contains facts.operation then
+    deny .LinkDeny
+  else
+    match facts.item.menu_permission with
+    | none => deny .LinkDeny
+    | some permission =>
+      if has_permission facts.viewer permission then allow .LinkAdminister
+      else if facts.operation == "view" && facts.item.published && facts.item.target_viewable
+      then allow .LinkFollow
+      else deny .LinkDeny
+
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
 content is decided by its kind's rule alone: a media item by `step_media`, a
-comment by `step_comment`, a tag by `step_tag`; no other kind has a rule yet,
-so each is denied, and no later step sees it. -/
+comment by `step_comment`, a tag by `step_tag`, a menu link by `step_link`; no
+other kind has a rule yet, so each is denied, and no later step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
   else if facts.item.kind = COMMENT_CODE then some (step_comment facts)
   else if facts.item.kind = TAG_CODE then some (step_tag facts)
+  else if facts.item.kind = MENU_LINK_CODE then some (step_link facts)
   else some (deny .KindDeny)
 
 /-- `step_stage`: step 2. -/

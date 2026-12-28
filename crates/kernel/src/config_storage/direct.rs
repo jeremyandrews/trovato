@@ -26,6 +26,16 @@ use crate::models::{
     UpdateTag, UrlAlias,
 };
 
+/// What [`DirectConfigStorage`] knows of the items an import is saving.
+#[derive(Default)]
+struct ComingItems {
+    /// All of them. Behind an `Arc`, so each save reads them without a copy.
+    ids: Arc<std::collections::HashSet<Uuid>>,
+    /// The links stored so far to one of them that was not looked up, each with
+    /// the item it is in.
+    unchecked: Vec<(Uuid, crate::content::field_values::LinkTarget)>,
+}
+
 /// Direct database implementation of ConfigStorage.
 ///
 /// This implementation executes SQL directly against the database.
@@ -53,6 +63,10 @@ pub struct DirectConfigStorage {
     /// import, which forgets its own when it ends (`forget_files`). Shared by
     /// every clone.
     file_alts: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, String>>>,
+    /// The items the import running now brings, which their links may name before
+    /// they are stored. Of one import, which forgets its own when it ends
+    /// (`forget_items`). Shared by every clone.
+    coming_items: Arc<std::sync::Mutex<ComingItems>>,
     /// Where the themes are, for what each one offers. Without them only the
     /// stock theme's settings are checked against its options.
     themes_dirs: Vec<std::path::PathBuf>,
@@ -207,6 +221,13 @@ pub(super) async fn item_refusal(
 }
 
 impl DirectConfigStorage {
+    /// What the import running now brings.
+    fn coming(&self) -> std::sync::MutexGuard<'_, ComingItems> {
+        self.coming_items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Create a new DirectConfigStorage with a database connection pool.
     pub fn new(pool: PgPool) -> Self {
         Self {
@@ -217,6 +238,7 @@ impl DirectConfigStorage {
             host_mode: false,
             lifecycle: None,
             file_alts: Arc::default(),
+            coming_items: Arc::default(),
             themes_dirs: Vec::new(),
         }
     }
@@ -670,12 +692,14 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        // The comment and tag types are the kernel's own, seeded on every site.
+        // The comment, tag and menu link types are the kernel's own, seeded on
+        // every site.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
             .filter(|t| {
                 t.kind != crate::content::kind::COMMENT_KIND
                     && t.kind != crate::content::kind::TAG_KIND
+                    && t.kind != crate::content::kind::MENU_LINK_KIND
             })
             .map(ConfigEntity::ItemType)
             .collect();
@@ -1538,18 +1562,18 @@ impl DirectConfigStorage {
     }
 
     async fn save_item_translation(&self, translation: &ConfigItemTranslation) -> Result<()> {
-        let item_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM item WHERE id = $1)")
+        let item: Option<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1")
                 .bind(translation.item_id)
-                .fetch_one(&self.pool)
+                .fetch_optional(&self.pool)
                 .await
                 .context("failed to check the translated item exists")?;
-        if !item_exists {
+        let Some((item_type, item_fields)) = item else {
             anyhow::bail!(
                 "item_translation names item {}, which does not exist",
                 translation.item_id
             );
-        }
+        };
 
         let language_exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM language WHERE id = $1)")
@@ -1564,6 +1588,30 @@ impl DirectConfigStorage {
             );
         }
 
+        // Its links are judged as an item's are; one the stored translation has,
+        // or the item itself, is not judged again.
+        let mut fields = translation.fields.clone();
+        let stored: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT fields FROM item_translation WHERE item_id = $1 AND language = $2",
+        )
+        .bind(translation.item_id)
+        .bind(&translation.language)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read the stored translation")?;
+        let mut conn = self.pool.acquire().await?;
+        let (definitions, _, _, _) =
+            crate::content::file_refs::load_type_checks(&mut conn, &item_type).await?;
+        crate::content::field_values::check_links(
+            &mut conn,
+            &mut fields,
+            &definitions,
+            stored.as_ref().or(Some(&item_fields)),
+            &Default::default(),
+        )
+        .await?;
+        drop(conn);
+
         sqlx::query(
             r#"
             INSERT INTO item_translation (item_id, language, title, fields)
@@ -1577,7 +1625,7 @@ impl DirectConfigStorage {
         .bind(translation.item_id)
         .bind(&translation.language)
         .bind(&translation.title)
-        .bind(&translation.fields)
+        .bind(&fields)
         .execute(&self.pool)
         .await
         .context("failed to save item translation")?;
@@ -1646,18 +1694,14 @@ impl DirectConfigStorage {
         let stored = row
             .as_ref()
             .map(|row| (row.item_type.clone(), row.fields.clone()));
-        // A comment is placed on its host, which a config item cannot name.
-        let of_comments: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)",
-        )
-        .bind(&item.item_type)
-        .bind(crate::content::kind::COMMENT_KIND)
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to read the imported item's kind")?;
-        if of_comments {
-            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
-        }
+        // A comment is placed on its host and a menu link in its menu, which a
+        // config item cannot name.
+        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM item_type WHERE type = $1")
+            .bind(&item.item_type)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("failed to read the imported item's kind")?;
+        crate::content::menu_link_kind::refuse_unplaced(kind.as_deref())?;
         // The upsert keeps the stored item's type, so an import under another
         // type must not carry a different kind's fields into it: an input of
         // the form type naming a content item's id would otherwise publish
@@ -1694,6 +1738,20 @@ impl DirectConfigStorage {
         )
         .await?;
         let mut fields = item.fields.clone();
+        let written_type = stored
+            .as_ref()
+            .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
+        let (definitions, _, _, _) =
+            crate::content::file_refs::load_type_checks(&mut tx, written_type).await?;
+        let coming = Arc::clone(&self.coming().ids);
+        let unchecked = crate::content::field_values::check_links(
+            &mut tx,
+            &mut fields,
+            &definitions,
+            stored.as_ref().map(|(_, f)| f),
+            &coming,
+        )
+        .await?;
         if let Some(media) = &media {
             crate::content::media::fill_metadata(
                 &mut tx,
@@ -1843,6 +1901,11 @@ impl DirectConfigStorage {
         )
         .await?;
         tx.commit().await.context("failed to commit item import")?;
+        if !unchecked.is_empty() {
+            self.coming()
+                .unchecked
+                .extend(unchecked.into_iter().map(|link| (item.id, link)));
+        }
 
         // The alias the item's type pattern gives it, as every other item write
         // does. Aliases import before items, so an item the set brings an alias
@@ -1875,7 +1938,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 AND kind NOT IN (1, 2) ORDER BY created",
+                 FROM item WHERE type = $1 AND kind NOT IN (1, 2, 7) ORDER BY created",
             )
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1885,7 +1948,7 @@ impl DirectConfigStorage {
             sqlx::query_as(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE kind NOT IN (1, 2) ORDER BY created",
+                 FROM item WHERE kind NOT IN (1, 2, 7) ORDER BY created",
             )
             .fetch_all(&self.pool)
             .await
@@ -2659,6 +2722,39 @@ impl ConfigStorage for DirectConfigStorage {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|id, _| !files.contains(id));
+    }
+
+    fn expect_items(&self, items: &[Uuid]) {
+        Arc::make_mut(&mut self.coming().ids).extend(items);
+    }
+
+    async fn missing_links(
+        &self,
+        items: &[Uuid],
+    ) -> Result<Vec<(Uuid, crate::content::field_values::LinkTarget)>> {
+        let items: std::collections::HashSet<&Uuid> = items.iter().collect();
+        let mut links: Vec<(Uuid, crate::content::field_values::LinkTarget)> = self
+            .coming()
+            .unchecked
+            .iter()
+            .filter(|(item, _)| items.contains(item))
+            .cloned()
+            .collect();
+        if links.is_empty() {
+            return Ok(links);
+        }
+        let targets: Vec<Uuid> = links.iter().map(|(_, link)| link.item).collect();
+        let mut conn = self.pool.acquire().await?;
+        let there = crate::content::field_values::linkable_items(&mut conn, &targets).await?;
+        links.retain(|(_, link)| !there.contains(&link.item));
+        Ok(links)
+    }
+
+    fn forget_items(&self, items: &[Uuid]) {
+        let items: std::collections::HashSet<&Uuid> = items.iter().collect();
+        let mut coming = self.coming();
+        Arc::make_mut(&mut coming.ids).retain(|id| !items.contains(id));
+        coming.unchecked.retain(|(item, _)| !items.contains(item));
     }
 
     async fn prepare_taps(&self) -> Result<()> {

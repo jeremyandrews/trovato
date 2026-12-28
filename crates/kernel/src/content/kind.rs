@@ -11,8 +11,8 @@
 //! `item_kind`. Only content, the default every listing shows, is known here,
 //! as the literal `kind = 0` of [`listable_predicate`], media by name
 //! ([`MEDIA_KIND`]), whose types have a source, comment ([`COMMENT_KIND`]),
-//! whose items have a host, and tag ([`TAG_KIND`]), whose items are in a
-//! category.
+//! whose items have a host, tag ([`TAG_KIND`]), whose items are in a
+//! category, and menu link ([`MENU_LINK_KIND`]), whose items are in a menu.
 //!
 //! The predicates are literal SQL text, never a bound parameter, so a generic
 //! plan can still prove a partial index on `kind`. An explicit list of kinds
@@ -56,6 +56,14 @@ pub const TAG_KIND: &str = "tag";
 /// The code of the tag kind, as `item.kind` stores it: a row
 /// `20261231003300_item_kinds.sql` registers.
 pub const TAG_CODE: i16 = 2;
+/// The name of the menu link kind (BG15 part 18), whose items are each in one
+/// menu of their site ([`crate::content::menu_link_kind`]) and are decided by a
+/// rule of their own ([`crate::access::menu_link`]).
+pub const MENU_LINK_KIND: &str = "menu_link";
+
+/// The code of the menu link kind, as `item.kind` stores it: the row the
+/// `menu_link_items` migration registers.
+pub const MENU_LINK_CODE: i16 = 7;
 
 /// The status an item of kind `kind` gets from a stored revision's `status`.
 /// Statuses 2 and 3 are a comment's alone, and the database refuses them
@@ -103,6 +111,18 @@ pub const fn content_or_media_predicate() -> &'static str {
 /// the literal `item.kind IN (0, 5)`.
 pub const fn content_or_media_predicate_qualified() -> &'static str {
     "item.kind IN (0, 5)"
+}
+
+/// Menu links only, for a statement that names its tables: the literal
+/// `item.kind = 7`, so the partial index on a menu's links applies.
+pub const fn menu_link_predicate_qualified() -> &'static str {
+    "item.kind = 7"
+}
+
+/// [`menu_link_predicate_qualified`] for a statement that aliases `item`:
+/// `alias` is a name written in code, never request text.
+pub fn menu_link_predicate_on(alias: &str) -> String {
+    format!("{alias}.kind = 7")
 }
 
 /// [`listable_predicate`] for a statement that aliases `item` (`alias.kind = 0`):
@@ -178,6 +198,8 @@ mod tests {
             listable_predicate_qualified().to_string(),
             content_or_media_predicate().to_string(),
             listable_predicate_on("i"),
+            menu_link_predicate_qualified().to_string(),
+            menu_link_predicate_on("l"),
             kinds_predicate(&[]),
             kinds_predicate(&names),
         ];

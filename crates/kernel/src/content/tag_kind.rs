@@ -62,7 +62,7 @@ use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use super::field_values::{FieldValueError, InvalidFieldValues};
-use super::item_checks::Titles;
+use super::item_checks::{LinkTargets, Titles};
 use super::item_service::ItemService;
 use super::item_write::ItemRow;
 use super::kind::{TAG_CODE, TAG_KIND};
@@ -630,6 +630,8 @@ impl ItemService {
                 host_viewable: false,
                 tag_owned: false,
                 owner_permission: false,
+                menu_permission: None,
+                target_viewable: false,
             },
             stage: crate::access::StageFacts::live(),
             groups: crate::access::GroupAccessFacts::none(),
@@ -808,6 +810,7 @@ impl ItemService {
                     status: Some(1),
                     stored_status: None,
                 },
+                LinkTargets::Now,
             )
             .await?;
         if kind.as_deref() != Some(TAG_KIND) {
@@ -850,8 +853,7 @@ impl ItemService {
             None,
             None,
             None,
-            None,
-            Some(&category.id),
+            Some(crate::models::item::Place::Category(&category.id)),
         )
         .await
         .map_err(slug_refusal)?;
@@ -998,6 +1000,7 @@ impl ItemService {
                     status: Some(1),
                     stored_status: Some(item.status),
                 },
+                LinkTargets::Now,
             )
             .await?;
         let category: Option<String> =

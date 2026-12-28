@@ -41,7 +41,9 @@ use trovato_kernel::access::{
     Standing, ViewerFacts, decide_item_access,
 };
 use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
-use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, TAG_CODE};
+use trovato_kernel::content::kind::{
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TAG_CODE,
+};
 use trovato_kernel::group::{RoleScope, normalize_operation};
 use trovato_kernel::models::role::well_known;
 use trovato_kernel::permission_model::{
@@ -281,22 +283,30 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         )
 }
 
+/// The permissions a menu link names: a single site's and a hosted site's.
+const MENU_PERMISSIONS: [&str; 2] = ["administer menus", "administer site menus"];
+
+/// The operations the menu link rule knows, the view most of all.
+const LINK_OPERATIONS: [&str; 6] = ["view", "view", "create", "edit", "update", "delete"];
+
 fn item() -> impl Strategy<Value = ItemFacts> {
     (
         uuid(),
         prop::sample::select(ITEM_TYPES.to_vec()),
         uuid(),
         prop::bool::weighted(0.5),
-        // Content most draws; media (decided by the media rule) and a comment
-        // (by the comment rule) one in eight each, which `facts()` gives an
-        // operation and a permission of their rule in four draws of ten;
+        // Content most draws; media (decided by the media rule), a comment (by
+        // the comment rule) and a tag (by the tag rule) one in eleven each and a
+        // menu link (by the menu link rule) one in thirteen, which `facts()`
+        // gives an operation and a permission of their rule in four draws of ten;
         // otherwise a registered kind or any other code, which the Kind step
         // denies alike.
         prop_oneof![
-            30 => Just(0_i16),
+            32 => Just(0_i16),
             5 => Just(5_i16),
             5 => Just(1_i16),
             5 => Just(2_i16),
+            4 => Just(7_i16),
             1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
@@ -307,8 +317,16 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         prop::bool::weighted(0.7),
         // Its category is owned, and the viewer holds the owner's declared
         // permission: read by the tag rule alone.
-        prop::bool::weighted(0.5),
-        prop::bool::weighted(0.3),
+        (prop::bool::weighted(0.5), prop::bool::weighted(0.3)),
+        // The permission a menu link names, none for one of another site, and
+        // whether the viewer may follow it: read by the menu link rule alone.
+        (
+            prop::option::weighted(
+                0.9,
+                prop::sample::select(MENU_PERMISSIONS.to_vec()).prop_map(str::to_string),
+            ),
+            prop::bool::weighted(0.7),
+        ),
     )
         .prop_map(
             |(
@@ -319,8 +337,8 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 kind,
                 used_by_viewable,
                 host_viewable,
-                tag_owned,
-                owner_permission,
+                (tag_owned, owner_permission),
+                (menu_permission, target_viewable),
             )| ItemFacts {
                 id,
                 item_type: t.to_string(),
@@ -331,6 +349,8 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 host_viewable,
                 tag_owned,
                 owner_permission,
+                menu_permission,
+                target_viewable,
             },
         )
 }
@@ -564,7 +584,7 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                 if own {
                     item.author_id = viewer.id;
                 }
-                // In four draws of ten, a media item or a comment comes with
+                // In four draws of ten, a media item, a comment or a menu link comes with
                 // an operation and a permission of its rule that decides it,
                 // and the viewer's own content item with a permission that
                 // grants the operation on their own items: `view own
@@ -585,6 +605,11 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                     let (fit_op, permission) = *pick.get(&TAG_FITS);
                     op = fit_op;
                     viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == MENU_LINK_CODE {
+                    op = LINK_OPERATIONS[pick.index(LINK_OPERATIONS.len())];
+                    viewer
+                        .permissions
+                        .push(MENU_PERMISSIONS[pick.index(2)].to_string());
                 } else if fitting && item.kind == CONTENT_CODE && own {
                     let permission = if op == "view" && !item.published {
                         "view own unpublished content".to_string()
@@ -899,6 +924,9 @@ steps!(
     TagOwnerGrant,
     TagOwnerDeny,
     TagDeny,
+    LinkAdminister,
+    LinkFollow,
+    LinkDeny,
 );
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1152,8 @@ fn own_unpublished_line(author: &str) -> String {
             host_viewable: false,
             tag_owned: false,
             owner_permission: false,
+            menu_permission: None,
+            target_viewable: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1247,6 +1277,8 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 host_viewable: i == 10,
                 tag_owned: i == 13,
                 owner_permission: i == 14,
+                menu_permission: (i == 15).then(|| "menu permission".to_string()),
+                target_viewable: i == 16,
             },
             stage: if i == 12 {
                 StageFacts::Missing

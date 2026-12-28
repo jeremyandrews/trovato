@@ -23,6 +23,11 @@
 //!   without it and not decorative, the rows a "missing alt text" listing
 //!   finds. With `--media 0` (the default) the marker is the
 //!   one a site generated before the option holds;
+//! - `--menu-links` menu link items in the `main` menu, ten to a branch: one at
+//!   the top and nine under it. Of every four, three lead to a post and one to a
+//!   path; one in twenty is disabled. Pages draw their menus from the
+//!   `menu_link` table, so none of them shows yet. With `--menu-links 0` (the
+//!   default) the marker is the one a site generated before the option holds;
 //! - the site marked installed, its front page set to `/blog`;
 //! - an `account.created` security event for every account, the
 //!   administrator's with `details.admin`, in the transaction that writes them.
@@ -64,6 +69,10 @@ pub struct GenerateOptions {
     /// the marker it was written with.
     #[serde(skip_serializing_if = "is_zero")]
     pub media: u64,
+    /// Menu link items in the `main` menu. Left out of the marker when 0, as
+    /// `media` is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub menu_links: u64,
     /// The seed every value is derived from.
     pub seed: u64,
     /// Rows per statement. Shapes no row, so not part of the marker.
@@ -233,6 +242,46 @@ fn media_sql(seed: u64, users: u64, words: &str) -> String {
         rev_id = id_sql(seed, "media_rev", "n"),
         file_id = id_sql(seed, "media_file", "n"),
         author = id_sql(seed, "user", &format!("1 + (n * 5) % {users}")),
+    )
+}
+
+/// The statement writing menu links `$1..=$3` (`$2` the generator's clock) in
+/// the default site's `main` menu, with their one revision each.
+///
+/// Link `n` is the first of its ten at the top of the menu, or under that one.
+/// It leads to post `1 + (n * 13) % items`, or, for every fourth, to the path
+/// `/section-<n>`; every twentieth is disabled. What the links name is indexed
+/// afterwards ([`write_row_effects`]): a link's parent may be in another batch.
+fn menu_links_sql(options: &GenerateOptions, words: &str) -> String {
+    let seed = options.seed;
+    format!(
+        "WITH rows AS ( \
+           SELECT n, {link_id} AS id, {rev_id} AS rev, {author} AS author, \
+             'Link ' || n || ': ' || w[1 + (n * 19) % 64] || ' ' || w[1 + (n * 31 + 9) % 64] \
+               AS title, \
+             CASE WHEN n % 20 = 0 THEN 0 ELSE 1 END AS status, \
+             $2::bigint - n * 60 AS created, \
+             jsonb_strip_nulls(jsonb_build_object( \
+               'link', CASE WHEN n % 4 = 0 THEN jsonb_build_object('uri', '/section-' || n) \
+                 ELSE jsonb_build_object('target_item', {post_id}) END, \
+               'parent', CASE WHEN n % 10 <> 1 THEN {parent_id} END, \
+               'weight', n)) AS fields \
+           FROM generate_series($1::bigint, $3::bigint) n, (SELECT {words} AS w) lists \
+         ), rev AS ( \
+           INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+           SELECT rev, id, author, title, status, fields, created, 'generated' FROM rows \
+         ) \
+         INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                           changed, promote, sticky, fields, language, \
+                           item_group_id, menu_name) \
+         SELECT id, rev, 'menu_link', title, author, status, created, created, 0, 0, fields, \
+                'en', id, 'main' \
+         FROM rows",
+        link_id = id_sql(seed, "menu_link", "n"),
+        rev_id = id_sql(seed, "menu_link_rev", "n"),
+        author = id_sql(seed, "admin", "0"),
+        post_id = id_sql(seed, "item", &format!("1 + (n * 13) % {}", options.items)),
+        parent_id = id_sql(seed, "menu_link", "n - (n - 1) % 10"),
     )
 }
 
@@ -456,7 +505,7 @@ pub async fn generate(
         rows: items,
         seconds: started.elapsed().as_secs_f64(),
     });
-    claim_unique_values(pool, options, &progress).await?;
+    write_row_effects(pool, "blog", options, &progress).await?;
     let started = Instant::now();
     let indexed = index_tags(pool, options, &progress).await?;
     if indexed > 0 {
@@ -559,6 +608,42 @@ pub async fn generate(
         });
     }
 
+    if options.menu_links > 0 {
+        let started = Instant::now();
+        // Every site has the menu; one whose setup has not run has no record.
+        sqlx::query(
+            "INSERT INTO menu (tenant_id, name, label) VALUES ($1, 'main', 'Main menu') \
+             ON CONFLICT (tenant_id, name) DO NOTHING",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .execute(pool)
+        .await
+        .context("making the main menu")?;
+        run_batches(
+            pool,
+            "menu links",
+            options.menu_links,
+            options,
+            &progress,
+            menu_links_sql(options, &words),
+            vec![now],
+        )
+        .await
+        .context("writing menu links")?;
+        write_row_effects(
+            pool,
+            crate::content::menu_link_kind::MENU_LINK_TYPE,
+            options,
+            &progress,
+        )
+        .await?;
+        report.phases.push(PhaseReport {
+            name: "menu links",
+            rows: options.menu_links,
+            seconds: started.elapsed().as_secs_f64(),
+        });
+    }
+
     // The site itself, and statistics for the planner.
     let started = Instant::now();
     progress("site settings and ANALYZE");
@@ -581,19 +666,21 @@ pub async fn generate(
     Ok(report)
 }
 
-/// The row side effects of the generated posts
+/// The row side effects of the generated items of type `item_type`
 /// ([`crate::content::item_write::apply_row_effects`]), which the batched
-/// inserts above do not run: when the `blog` type has a unique field, each
-/// post claims its values, and when it has a field that names items, each
-/// post's references are written, `options.batch` posts per transaction. A
-/// type with neither (the plugin's own) costs one read of its definitions.
-async fn claim_unique_values(
+/// inserts above do not run: when the type has a unique field, each item claims
+/// its values, and when it has a field that names items, each item's references
+/// are written, `options.batch` items per transaction. A type with neither (the
+/// plugin's own `blog`) costs one read of its definitions.
+async fn write_row_effects(
     pool: &PgPool,
+    item_type: &str,
     options: &GenerateOptions,
     progress: &(impl Fn(&str) + Send + Sync),
 ) -> Result<()> {
     let mut conn = pool.acquire().await?;
-    let definitions = crate::content::file_refs::load_field_definitions(&mut conn, "blog").await?;
+    let definitions =
+        crate::content::file_refs::load_field_definitions(&mut conn, item_type).await?;
     drop(conn);
     if crate::content::unique::unique_fields(&definitions).is_empty()
         && !crate::content::references::has_reference_fields(&definitions)
@@ -606,11 +693,12 @@ async fn claim_unique_values(
     loop {
         let mut tx = pool.begin().await?;
         let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
-            "SELECT id, fields FROM item WHERE type = 'blog' AND ($1::uuid IS NULL OR id > $1) \
+            "SELECT id, fields FROM item WHERE type = $3 AND ($1::uuid IS NULL OR id > $1) \
              ORDER BY id LIMIT $2",
         )
         .bind(after)
         .bind(batch)
+        .bind(item_type)
         .fetch_all(&mut *tx)
         .await?;
         let Some(last) = rows.last().map(|r| r.0) else {
@@ -622,13 +710,13 @@ async fn claim_unique_values(
                 None,
                 Some(crate::content::item_write::ItemRow {
                     id: *id,
-                    item_type: "blog",
+                    item_type,
                     fields,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )
             .await
-            .context("claiming the generated posts' unique values")?;
+            .context("writing the generated items' unique values and references")?;
         }
         tx.commit().await?;
         after = Some(last);
