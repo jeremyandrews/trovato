@@ -367,8 +367,8 @@ pub fn link_targets(
 }
 
 /// Which of `ids` a `Link` of the site written now may name, in one query: the
-/// items of that site, except comments and menu links, which have no page of
-/// their own to lead to.
+/// items of that site that stand alone. A comment, a menu link and a
+/// translation have no page of their own to lead to.
 pub async fn linkable_items(
     conn: &mut PgConnection,
     ids: &[Uuid],
@@ -376,14 +376,13 @@ pub async fn linkable_items(
     if ids.is_empty() {
         return Ok(Default::default());
     }
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM item WHERE id = ANY($1) AND tenant_id = $2 AND kind NOT IN ($3, $4)",
-    )
+    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM item WHERE id = ANY($1) AND tenant_id = $2 AND {}",
+        crate::content::kind::standalone_predicate(),
+    )))
     .bind(ids)
     // The site a write stores its rows on, also outside a request's scope.
     .bind(crate::tenant_scope::write_tenant())
-    .bind(crate::content::kind::COMMENT_CODE)
-    .bind(crate::content::kind::MENU_LINK_CODE)
     .fetch_all(conn)
     .await
     .context("failed to look up the items the links name")?;

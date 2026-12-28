@@ -703,7 +703,7 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_item_view_alter` | | | Declared in the WIT, not called by the kernel yet |
 | `tap_item_presave` | `{item_type, title, fields, status}` | `{"fields": {...}}` or `{}` | Before a create or update is written: the one tap that can change a write. Returned fields are merged into the item, last plugin wins per field |
 | `tap_item_insert` | the created item | ignored | Notification after the row exists. It cannot refuse the write, and what it returns, an error included, is logged at most and never read |
-| `tap_item_update` | the updated item | ignored | Notification after the update, as `tap_item_insert` |
+| `tap_item_update` | the updated item | ignored | Notification after the update, as `tap_item_insert`. Also after a translation of the item was saved or removed: on the screen, by a plugin, or by a config import that changed it, which runs as the background `system` account |
 | `tap_item_update_index` | the saved item | ignored | Notification after a create or update, for a plugin that keeps its own index |
 | `tap_item_delete` | the item being deleted | ignored | Notification before the row is removed. It cannot abort the delete |
 | `tap_item_access` | `ItemAccessInput` | `AccessResult` | Control item visibility |
@@ -1592,6 +1592,12 @@ let moved = host::save_item(&json!({ "id": id, "stage": "curated" }))?;
 // `item` makes none, so nothing sees that change.
 let judged = item.current_revision_id;
 let verdict = host::save_item(&json!({ "id": id, "status": 1, "expected_revision_id": judged }))?;
+
+// Give an item its web address, on a create or an update, as the item form's
+// address field does: a path on the item's stage and in its language. A kernel
+// path or another page's address is `ERR_ITEM_ADDRESS_TAKEN`, and what is no
+// path `ERR_ITEM_INVALID_FIELDS`, both before anything is written.
+let named = host::save_item(&json!({ "id": id, "address": "/my-topic" }))?;
 
 // Delete: `Err(ERR_ITEM_NOT_FOUND)` when no item has that id.
 host::delete_item(&id)?;

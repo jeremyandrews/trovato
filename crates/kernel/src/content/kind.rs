@@ -92,6 +92,43 @@ pub const fn listable_predicate_qualified() -> &'static str {
     "item.kind = 0"
 }
 
+/// An item that stands on its own: not a comment and not a translation (code
+/// 8, `docs/design/translations-as-items.md`), which both belong to the item
+/// they hang on, and not a menu link, which belongs to its menu. For a
+/// statement over `item` alone that lists, counts or deletes a person's or a
+/// site's items of every other kind, or asks which of them can have a page.
+///
+/// Write this, never `kind <> 1`: `translation_guard_test` refuses that by hand.
+/// PostgreSQL proves the partial indexes that leave translations out from it.
+pub const fn standalone_predicate() -> &'static str {
+    "kind NOT IN (1, 7, 8)"
+}
+
+/// [`standalone_predicate`] for a statement that aliases `item`, or names it
+/// beside other tables (`alias` is then `item`): a name written in code, never
+/// request text.
+pub fn standalone_predicate_on(alias: &str) -> String {
+    format!("{alias}.{}", standalone_predicate())
+}
+
+/// Whether an item of kind `kind` stands on its own: [`standalone_predicate`]
+/// of a loaded row.
+pub const fn stands_alone(kind: i16) -> bool {
+    !matches!(kind, COMMENT_CODE | MENU_LINK_CODE | 8)
+}
+
+/// Every item but a comment, translations and menu links included: for what follows a
+/// person's words wherever they are (a data export, a link rewrite), where the
+/// comments have a statement of their own.
+pub const fn not_comment_predicate() -> &'static str {
+    "kind <> 1"
+}
+
+/// [`not_comment_predicate`] for a statement that aliases `item`.
+pub fn not_comment_predicate_on(alias: &str) -> String {
+    format!("{alias}.{}", not_comment_predicate())
+}
+
 /// Media only, for a statement that names its tables: the literal
 /// `item.kind = 5`, never a bound parameter.
 pub const fn media_predicate_qualified() -> &'static str {
@@ -254,6 +291,10 @@ mod tests {
             listable_predicate().to_string(),
             listable_predicate_qualified().to_string(),
             listable_predicate_on("i"),
+            standalone_predicate().to_string(),
+            standalone_predicate_on("i"),
+            not_comment_predicate().to_string(),
+            not_comment_predicate_on("i"),
             menu_link_predicate_qualified().to_string(),
             menu_link_predicate_on("l"),
             kinds_predicate(&[]),
@@ -267,6 +308,16 @@ mod tests {
             kinds_predicate(&names),
             "item.kind IN (SELECT code FROM item_kind WHERE name IN ('form', 'tag'))"
         );
+    }
+
+    /// What a statement and a loaded row say of each kind.
+    #[test]
+    fn what_belongs_to_an_item_or_a_menu_does_not_stand_alone() {
+        assert_eq!(standalone_predicate_on("i"), "i.kind NOT IN (1, 7, 8)");
+        assert_eq!(not_comment_predicate_on("i"), "i.kind <> 1");
+        for kind in 0..=9 {
+            assert_eq!(stands_alone(kind), !matches!(kind, 1 | 7 | 8), "{kind}");
+        }
     }
 
     #[test]

@@ -57,7 +57,12 @@ static POSTMARK_TURN: common::SiteLock = common::SiteLock::new("plugin:trovato_m
 
 /// Both plugins loaded once, as the kernel loads them.
 fn dispatcher() -> Arc<TapDispatcher> {
-    let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
+    dispatcher_with(&PluginConfig::default())
+}
+
+/// The same with these settings.
+fn dispatcher_with(config: &PluginConfig) -> Arc<TapDispatcher> {
+    let mut runtime = PluginRuntime::new(config).expect("create runtime");
     for name in [POSTMARK, FAULTY] {
         runtime
             .load_plugin(&plugins_dir().join(name))
@@ -71,7 +76,14 @@ fn dispatcher() -> Arc<TapDispatcher> {
 }
 
 fn plugin_transport(plugin: &str, db: &PgPool) -> Arc<PluginMailTransport> {
-    let dispatcher = dispatcher();
+    plugin_transport_on(dispatcher(), plugin, db)
+}
+
+fn plugin_transport_on(
+    dispatcher: Arc<TapDispatcher>,
+    plugin: &str,
+    db: &PgPool,
+) -> Arc<PluginMailTransport> {
     let services = RequestServices::for_background(db.clone(), None, None, reqwest::Client::new())
         .with_plugin_runtime(Arc::clone(dispatcher.runtime()));
     Arc::new(PluginMailTransport::new(plugin, dispatcher, services))
@@ -667,9 +679,24 @@ fn a_misbehaving_plugin_is_a_temporary_failure_and_trips_its_breaker() {
     });
 }
 
-/// A plugin that never returns is cut off and is a temporary failure.
+/// A plugin that never returns is cut off at the time limit and is a temporary
+/// failure. The instruction limit is off here: it is on by default and always
+/// ends an endless loop first.
 #[test]
 fn a_plugin_that_never_returns_is_a_temporary_failure() {
+    run_test(async {
+        let app = shared_app().await;
+        let mut config = PluginConfig::default();
+        config.limits.enable_fuel = false;
+        let transport = plugin_transport_on(dispatcher_with(&config), FAULTY, &app.db);
+        let e = transport.deliver(&outgoing("loop")).await.unwrap_err();
+        assert!(!e.permanent && !e.not_accepted, "{e}");
+    });
+}
+
+/// So is one the instruction limit stops, with the default settings.
+#[test]
+fn a_plugin_that_burns_its_instructions_is_a_temporary_failure() {
     run_test(async {
         let app = shared_app().await;
         let transport = plugin_transport(FAULTY, &app.db);
