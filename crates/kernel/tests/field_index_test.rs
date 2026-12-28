@@ -1116,12 +1116,13 @@ async fn a_save_during_the_fill_keeps_its_value() {
     let pool = site.pool.clone();
     let drain = tokio::spawn(async move { field_index::drain_with(&pool, 0).await });
     let mut waited = 0;
+    let mut watch = trovato_test_utils::login_role::activity_watcher(&site.pool).await;
     loop {
         let fill_waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
              AND query LIKE 'UPDATE item SET filter_values%')",
         )
-        .fetch_one(&site.pool)
+        .fetch_one(&mut watch)
         .await
         .unwrap();
         if fill_waiting {

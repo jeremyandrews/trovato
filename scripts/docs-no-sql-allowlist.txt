@@ -39,5 +39,4 @@ docs/testing/two-process-failures.md | DELETE FROM ONLY "public"."role_permissio
 docs/testing/two-process-failures.md | DELETE FROM role_permissions rp USING roles r | A test failure write up quoting the statements in a Postgres deadlock log; asks no one to run SQL
 docs/tutorial/OUTLINE.md | Every `psql` command named a database | The tutorial's internal plan, read by its maintainers, describing the tutorial's past
 docs/tutorial/part-08-production-ready.md | `psql` bumps no counter | Warns against hand SQL; does not instruct it
-UPGRADING.md | docker compose exec postgres psql -U trovato -d trovato \ | A superuser's setting of the server's own role, from a file the repository ships; it writes to no table, and the kernel cannot do it for itself
 docs/plugin-capabilities.md | migration that says `CREATE TABLE IF NOT EXISTS` with a kernel table | Says what a plugin's own migration does with such a statement; asks no one to run SQL

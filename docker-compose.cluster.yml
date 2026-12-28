@@ -64,14 +64,19 @@ x-kernel: &kernel
 services:
   postgres:
     image: pgvector/pgvector:pg17
+    # The roles of docker-compose.yml: the kernels' own is no superuser.
     environment:
-      POSTGRES_USER: trovato
+      POSTGRES_USER: trovato_superuser
       POSTGRES_PASSWORD: trovato
       POSTGRES_DB: trovato
+      APP_ROLE: trovato
+      APP_PASSWORD: trovato
+    volumes:
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     ports:
       - "${CLUSTER_PG_PORT:-25432}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U trovato"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trovato"]
       interval: 2s
       timeout: 5s
       retries: 30

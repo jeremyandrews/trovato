@@ -131,14 +131,16 @@ flush_redis() {
 }
 # The hunt drops only the database it created: the first CREATE fails on a
 # name that exists, and nothing is dropped before it succeeded.
+# Only the role that logged in may end the sessions a killed test left open, and
+# DATABASE_URL's role acts as another, the databases' owner: SET ROLE NONE.
 CREATED=""
 drop_db() {
   [ -n "$CREATED" ] || return 0
-  pg "$DATABASE_URL" -qX -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 && CREATED=""
+  pg "$DATABASE_URL" -qX -c "SET ROLE NONE" -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 && CREATED=""
 }
 fresh_db() {
   if [ -n "$CREATED" ]; then
-    pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "DROP DATABASE \"$HUNT_DB\" WITH (FORCE)" > /dev/null || return 1
+    pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "SET ROLE NONE" -c "DROP DATABASE \"$HUNT_DB\" WITH (FORCE)" > /dev/null || return 1
     CREATED=""
   fi
   pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$HUNT_DB\"" > /dev/null || return 1

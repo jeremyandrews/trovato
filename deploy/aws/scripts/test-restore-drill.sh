@@ -41,6 +41,10 @@ AWS_ACCESS_KEY_ID="drill$(openssl rand -hex 8)"
 AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 24)"
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
 unset AWS_PROFILE AWS_SESSION_TOKEN
+# trovato is this throwaway server's superuser, not a plain role as in CI's other
+# jobs: pg_restore of a dump that has pgvector comments on the extension, which
+# only the extension's owner may, and restore-site.sh drops the extension with the
+# schema and has to create it again, which only a superuser may.
 run --name "$ID-pg" --network-alias pg -e POSTGRES_USER=trovato -e POSTGRES_PASSWORD=trovato -e POSTGRES_DB=site -p 127.0.0.1::5432 "$POSTGRES_IMAGE"
 run --name "$ID-redis" --network-alias redis "$REDIS_IMAGE"
 port() { docker port "$ID-$1" "$2/tcp" | head -n 1 | sed 's/.*://'; }

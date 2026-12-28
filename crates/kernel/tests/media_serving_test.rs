@@ -1481,7 +1481,7 @@ fn a_file_is_never_served_on_another_site() {
 ///
 /// The first is written through the item triggers, and the others are copies
 /// of it but for their ids and times, written with the triggers off
-/// (`session_replication_role = replica`, as `gather_batch_test` seeds). The
+/// ([`common::triggers`], as `gather_batch_test` seeds). The
 /// triggers derive a row from its type, title and values, which the copies
 /// share, so each column holds what the triggers would have written; the
 /// assertion below holds every copy to the first. Through the triggers, whose
@@ -1489,7 +1489,6 @@ fn a_file_is_never_served_on_another_site() {
 /// file seeds were a fifth of its work.
 async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> String {
     let marker = Uuid::now_v7().simple().to_string();
-    let mut seed = app.db.begin().await.expect("begin the seed");
     sqlx::query(
         "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
                            sticky, fields, language, item_group_id) \
@@ -1499,13 +1498,10 @@ async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> S
     .bind(&marker)
     .bind(item_type)
     .bind(Uuid::nil())
-    .execute(&mut *seed)
+    .execute(&app.db)
     .await
     .expect("seed the first item");
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *seed)
-        .await
-        .expect("a replica session for the copies");
+    let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
     // The first insert's values, and what its triggers set.
     sqlx::query(
         "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
@@ -1521,11 +1517,7 @@ async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> S
     .execute(&mut *seed)
     .await
     .expect("seed the copies");
-    sqlx::query("SET LOCAL session_replication_role = origin")
-        .execute(&mut *seed)
-        .await
-        .expect("the triggers back on");
-    seed.commit().await.expect("commit the seed");
+    common::triggers::commit_with_triggers(seed, &["item"]).await;
     // Each row against the first with the first's id and times swapped for its
     // own: every other column, those added later too, must be equal. Compared
     // as records, row by row, rather than as distinct JSONB values, which

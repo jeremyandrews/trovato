@@ -7,6 +7,36 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## The development database role is not a superuser
+
+**Who this affects:** you develop or test Trovato on the PostgreSQL of
+`docker-compose.yml`. Nothing changes for a production site: its role was yours to
+choose, and `deploy/aws` already uses one that is not a superuser.
+
+**What changed:** a new volume has three roles. The kernel still connects as
+`trovato` (`POSTGRES_USER` and `POSTGRES_PASSWORD` in `.env`), which is no superuser
+now and acts as `trovato_owner`, the owner of every database. The server's superuser
+is `trovato_superuser`, which can log in only inside the container. So a query that
+needs a superuser fails on your machine and in CI, not first on a real site.
+
+**A volume you have keeps working as it is**, and its `trovato` stays a superuser.
+`DATABASE_URL=... ./scripts/ci-database-role.sh --check` tells which kind you have.
+
+**To move a volume to the plain role,** stop every kernel and test that uses it,
+then:
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres bash < docker/postgres/move-to-plain-role.sh
+```
+
+It renames the superuser, makes the two roles, and gives `trovato_owner` every
+database the old role owned with all that is in it. No row changes and
+`DATABASE_URL` stays the same. If it stops half way, run it again. It also sets the
+limit on temporary files of the entry below. On a volume that has the new roles,
+name `trovato_superuser` in commands of your own that need a superuser. On a volume
+that is already moved, the script changes nothing.
+
 ## A plugin's calls have limits on rows, bytes, locks and instructions
 
 **Who this affects:** a site that runs a plugin of its own, or one from another
@@ -53,17 +83,9 @@ Until the plugin does, raise the setting.
 
 **Your database server:** the temporary files of one session should have a limit
 as well, so that one query cannot fill the disk. Only a superuser can set it. A new
-volume of `docker-compose.yml` has it. For one that exists:
-
-```sh
-docker compose up -d postgres
-docker compose exec postgres psql -U trovato -d trovato \
-  -f /docker-entrypoint-initdb.d/10-role-limits.sql
-```
-
-Then restart the kernel. On a server of your own, a superuser that runs
-`docker/postgres/init/10-role-limits.sql` sets the limit for itself: name the role of
-your `DATABASE_URL` in place of `CURRENT_USER`. Building an index on
+volume of `docker-compose.yml` has it, and one that exists gets it with the commands
+of the entry above. On a server of your own, a superuser sets it on the role of your
+`DATABASE_URL`, as `docker/postgres/init/10-roles.sql` does. Building an index on
 a very large table uses temporary files too: raise the limit for that. On Amazon
 RDS nobody is a superuser, so set `temp_file_limit` (in kB, `4194304`) in the
 instance's parameter group; `deploy/aws` does.

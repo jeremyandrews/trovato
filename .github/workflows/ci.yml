@@ -616,7 +616,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_test
         options: >-
@@ -646,7 +646,10 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
         run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
@@ -879,7 +882,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_test
         options: >-
@@ -913,7 +916,10 @@ jobs:
         run: echo "count=$TOTAL_SHARDS" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v5
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
         run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
@@ -1358,7 +1364,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_test
         options: >-
@@ -1391,7 +1397,10 @@ jobs:
       TOTAL_SHARDS: 4
     steps:
       - uses: actions/checkout@v5
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
         run: ./scripts/ci-database-role.sh
       # As in the Test job, for the same 50-odd linked binaries.
       - name: Free up runner disk space
@@ -1492,7 +1501,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_test
         options: >-
@@ -1543,7 +1552,10 @@ jobs:
           echo "the job started ${age} s before this step"
           echo "WATCHDOG_JOB_STARTED=$(( $(date +%s) - age ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
         run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
@@ -1999,7 +2011,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_a11y
         options: >-
@@ -2036,7 +2048,10 @@ jobs:
       PART: ${{ matrix.part }}/${{ needs.a11y-kernel.outputs.admin-count }}
     steps:
       - uses: actions/checkout@v5
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_a11y
         run: ./scripts/ci-database-role.sh
       - uses: actions/download-artifact@v4
         with:
@@ -2288,7 +2303,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_theme_a11y
         options: >-
@@ -2326,7 +2341,10 @@ jobs:
       PART: ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }}
     steps:
       - uses: actions/checkout@v5
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_theme_a11y
         run: ./scripts/ci-database-role.sh
       - uses: actions/download-artifact@v4
         with:
@@ -2591,6 +2609,17 @@ jobs:
       # compose file itself keeps public registries for a local run.
       - name: Start the cluster
         run: docker compose -f docker-compose.cluster.yml -f .github/docker-compose.cluster.ci.yml up -d --no-build
+      # Compose made the roles, on the cluster's new volume.
+      - name: Check the database role
+        run: |
+          for _ in $(seq 60); do psql "$TROVATO_CLUSTER_DATABASE_URL" -c 'SELECT 1' > /dev/null 2>&1 && break; sleep 1; done
+          DATABASE_URL="$TROVATO_CLUSTER_DATABASE_URL" ./scripts/ci-database-role.sh --check
+      # docker-compose.yml on a new volume, and the commands of UPGRADING.md on
+      # one from before the kernel's role was split from the superuser.
+      - name: Compose database roles, new volume and old
+        env:
+          POSTGRES_IMAGE: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg17
+        run: ./scripts/test-compose-database.sh
       - name: Wait for the cluster test build
         run: |
           until [ -f "$RUNNER_TEMP/cluster-test-build.rc" ]; do sleep 2; done
@@ -2715,7 +2744,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_test
         options: >-
@@ -2745,7 +2774,10 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
         run: ./scripts/ci-database-role.sh
       - uses: dtolnay/rust-toolchain@master
         with:

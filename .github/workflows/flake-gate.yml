@@ -157,7 +157,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
         env:
-          POSTGRES_USER: trovato
+          POSTGRES_USER: trovato_superuser
           POSTGRES_PASSWORD: trovato
           POSTGRES_DB: trovato_test
         options: >-
@@ -193,7 +193,10 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: Give the database role its limits
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
         run: ./scripts/ci-database-role.sh
 
       # Every step needs the toolchain: the lint, the selection and the gate are

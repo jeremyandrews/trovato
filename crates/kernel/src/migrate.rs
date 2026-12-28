@@ -307,6 +307,12 @@ impl Watch {
     async fn observe(&self, poll: Duration, seen: &mut Option<String>) -> Infallible {
         tokio::time::sleep(poll).await;
         if let Ok(mut conn) = PgConnection::connect_with(&self.options).await {
+            // PostgreSQL shows another session's statement only to a member of
+            // the role that logged it in. The kernel's role may act as an owner
+            // role that is no such member (`ALTER ROLE ... SET role`, as
+            // deploy/aws makes it), and the blocker would then have no statement.
+            // Without the right, the diagnosis only says less.
+            let _ = sqlx::query("SET ROLE NONE").execute(&mut conn).await;
             // Every kind of lock counts, not only a table's: a wait for a row
             // is one for the transaction that wrote it, and its table is that
             // of the row lock the waiter took first. `pg_blocking_pids` lists
