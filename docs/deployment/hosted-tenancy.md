@@ -697,7 +697,10 @@ network role's permissions; a role left with none (`oauth_admin`, which holds
 only `administer oauth clients`) is not copied. The `anonymous`,
 `authenticated` and administrator roles are never copied, and a name the site
 has already (`owner`, `author`, `moderator`, `system`) keeps the site's own
-role. Nobody is given a copy: the site's owner gives it on the account form.
+role. The permissions that spend or show the site's own AI (`use ai`,
+`configure ai`, `view ai usage`) are never copied: only the site's owner
+gives them, and `--replace` below leaves those a copy was given. Nobody is
+given a copy: the site's owner gives it on the account form.
 
 A site created before a role existed, or before this release, does not get
 it by itself. Give it one:

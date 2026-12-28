@@ -435,7 +435,9 @@ Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
   of that name already keeps it as it is and the command says nothing changed.
   With `--replace`, that role is given the network role's permissions: the
   command prints `added: ` and `removed: ` lines naming them, and writes the
-  events every role change writes. An unknown site, kind or role, an implicit
+  events every role change writes. The site's own AI permissions (`use ai`,
+  `configure ai`, `view ai usage`) are never copied and never taken away by
+  `--replace`: only the site's owner gives them. An unknown site, kind or role, an implicit
   or administrator role, a name every site has (`owner`, `author`,
   `moderator`, `system`) and a role holding no permission a site role may hold
   are refused, and nothing changes.

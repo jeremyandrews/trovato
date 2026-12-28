@@ -442,7 +442,9 @@ enum SiteAction {
         id: String,
         /// Give the site's copy the template's permissions as they are now,
         /// adding what it lacks and taking away what the template does not
-        /// hold, and print both.
+        /// hold, and print both. The site's own AI permissions (`use ai`,
+        /// `configure ai`, `view ai usage`) are never copied nor taken away:
+        /// only the site's owner gives them.
         #[arg(long)]
         replace: bool,
     },

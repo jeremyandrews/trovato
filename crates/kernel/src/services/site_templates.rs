@@ -28,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::models::role::{permission_diff, site_role_may_hold};
+use crate::models::role::{SITE_CHOSEN_PERMISSIONS, permission_diff, site_role_may_hold};
 use crate::services::audit::AuditTrail;
 use crate::services::role::{record_grants, record_role};
 use crate::services::site_roles::{self, IMPLICIT_ROLES};
@@ -93,13 +93,15 @@ impl RoleTemplate {
     }
 
     /// The permissions a copy on `tenant` holds: those a role of the site may
-    /// be given.
+    /// be given, but the ones that spend or show the site's own AI
+    /// ([`SITE_CHOSEN_PERMISSIONS`]), which only the site's owner gives there.
     fn copied_permissions(&self, tenant: Uuid) -> Vec<&str> {
         self.permissions
             .iter()
             .map(String::as_str)
             .filter(|p| {
                 site_role_may_hold(tenant, p)
+                    && !SITE_CHOSEN_PERMISSIONS.contains(p)
                     && site_roles::refuse_grants(tenant, &self.machine_name, &[p], &[]).is_ok()
             })
             .collect()
@@ -347,7 +349,13 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     let wanted: Vec<String> = permissions.iter().map(|p| (*p).to_string()).collect();
     let (add, remove) = permission_diff(&current, &wanted);
     let add: Vec<&str> = add.iter().map(String::as_str).collect();
-    let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
+    // The site's own AI permissions are the site owner's choice, never the
+    // template's: a copy keeps those it was given.
+    let remove: Vec<&str> = remove
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !SITE_CHOSEN_PERMISSIONS.contains(p))
+        .collect();
     let diff =
         site_roles::change_grants_in(&mut tx, &audit, tenant, &existing, &add, &remove).await?;
     record_origin_in(
@@ -396,6 +404,10 @@ mod tests {
                 "administer site configuration".into(),
                 "administer users".into(),
                 "use full_html".into(),
+                // The site's own AI: only its owner gives these there.
+                "use ai".into(),
+                "configure ai".into(),
+                "view ai usage".into(),
             ],
         };
         let site = Uuid::from_u128(0x5_4000);

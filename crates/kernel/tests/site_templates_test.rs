@@ -216,11 +216,15 @@ async fn site_role(tenant: Uuid, machine: &str) -> Option<(Uuid, Vec<String>)> {
     Some((id, Role::get_permissions(&app().db, id).await.unwrap()))
 }
 
-/// What the site's copy of `permissions` holds: what a site role may hold.
+/// What the site's copy of `permissions` holds: what a site role may hold,
+/// but the site's own AI permissions, which only its owner gives there.
 fn site_holdable(tenant: Uuid, permissions: &[String]) -> Vec<String> {
     let mut held: Vec<String> = permissions
         .iter()
-        .filter(|p| site_role_may_hold(tenant, p))
+        .filter(|p| {
+            site_role_may_hold(tenant, p)
+                && !trovato_kernel::models::role::SITE_CHOSEN_PERMISSIONS.contains(&p.as_str())
+        })
         .cloned()
         .collect();
     held.sort();
@@ -416,6 +420,9 @@ fn a_new_site_copies_the_networks_ordinary_roles() {
                 // Network only: left out of the copy.
                 "administer site configuration",
                 "administer users",
+                // The site's own AI: only its owner gives it there.
+                "use ai",
+                "configure ai",
             ],
             false,
         )
@@ -744,6 +751,8 @@ fn adopt_template_copies_once_and_replaces_on_request() {
                 "access administration pages",
                 "administer site members",
                 "administer users",
+                // The site's own AI: never copied, and never taken away.
+                "use ai",
             ],
             false,
         )
@@ -787,6 +796,10 @@ fn adopt_template_copies_once_and_replaces_on_request() {
         let (ok, again) = cli(&["site", "adopt-template", &site.machine, "role", &name]).await;
         assert!(ok && again.contains("nothing changed"), "{again}");
         assert_eq!(site_role(site.tenant, &name).await.unwrap().1, held);
+        // The site's owner gives the copy an AI permission of the site's own.
+        Role::add_permission(&app.db, copy, "configure ai")
+            .await
+            .unwrap();
 
         let (ok, replaced) = cli(&[
             "site",
@@ -814,6 +827,7 @@ fn adopt_template_copies_once_and_replaces_on_request() {
                 copy,
                 vec![
                     "access administration pages".to_string(),
+                    "configure ai".to_string(),
                     "view own site mail".to_string()
                 ]
             )
