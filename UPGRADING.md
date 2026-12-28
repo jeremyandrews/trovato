@@ -34,13 +34,10 @@ Every start now also records what the kernel and the enabled plugins ship (item
 types, gathers, text formats) with a hash of each. `trovato site catalogue`
 lists them and marks the ones edited on the network; nothing is overwritten.
 
-**Find out before you upgrade.** List the network roles a new site will get a
-copy of (every role that is not `anonymous`, `authenticated` or an
-administrator role):
-
-```sh
-psql "$DATABASE_URL" -c "SELECT machine_name FROM roles WHERE tenant_id IS NULL AND NOT is_admin AND machine_name NOT IN ('anonymous', 'authenticated') ORDER BY 1"
-```
+**Find out before you upgrade.** The roles page of the network,
+`/admin/people/roles` on the main site, lists the roles a new site will get a
+copy of: every role there but `anonymous`, `authenticated` and the
+administrator roles.
 
 A role you would not want on new sites can be deleted from the network before
 you create them; deleting it later changes no site that already has a copy.
