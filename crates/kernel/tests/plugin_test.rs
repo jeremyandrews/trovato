@@ -1717,8 +1717,8 @@ async fn execute_raw_cannot_change_the_session() {
 
 /// The database control, on its own.
 ///
-/// `SELECT nextval(...)` is a read to the parser and a write to the server. The
-/// guard allows it; the `BEGIN READ ONLY` transaction is what refuses it. This
+/// A `SELECT` from a view that calls `nextval` is a read to the parser and a
+/// write to the server. The guard allows it; the `BEGIN READ ONLY` transaction is what refuses it. This
 /// is the test that would still fail the attack if the parser were wrong, which
 /// is the whole reason the transaction is there.
 #[tokio::test]
@@ -1731,24 +1731,31 @@ async fn a_read_that_writes_is_stopped_by_the_read_only_transaction() {
     .execute(&pool)
     .await
     .expect("create sequence");
+    let view = format!("{seq}_view");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE VIEW {view} AS SELECT nextval('{seq}') AS n"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create view");
     let before: i64 =
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT last_value FROM {seq}")))
             .fetch_one(&pool)
             .await
             .expect("read sequence");
 
-    // The parser is happy with this one: it is a SELECT of a function call, and
-    // the function is not on the denylist.
+    // The parser is happy with this one: it is a SELECT from a view, and what
+    // the view calls is not in the statement.
     assert!(
         trovato_kernel::host::sql_guard::check_query_raw(
-            &format!("SELECT nextval('{seq}')"),
+            &format!("SELECT n FROM {view}"),
             &raw_probe_state("rawsql_probe").await.db_policy
         )
         .is_ok(),
         "the parser must accept this, or the test is not testing the transaction"
     );
 
-    let code = run_raw_probe(&query_raw_wat(&format!("SELECT nextval('{seq}')"))).await;
+    let code = run_raw_probe(&query_raw_wat(&format!("SELECT n FROM {view}"))).await;
     assert_eq!(
         code,
         trovato_sdk::host_errors::ERR_SQL_FAILED,
@@ -1762,7 +1769,7 @@ async fn a_read_that_writes_is_stopped_by_the_read_only_transaction() {
             .expect("read sequence");
     assert_eq!(before, after, "the sequence must not have advanced");
 
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SEQUENCE {seq}")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SEQUENCE {seq} CASCADE")))
         .execute(&pool)
         .await
         .ok();

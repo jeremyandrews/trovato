@@ -237,8 +237,9 @@ listed:
   an extension's, cannot be called from raw SQL; a trigger or a column default
   that calls it still can.
 - `OPERATOR(schema.+)`, and the types that look a name up in the server's
-  catalog, such as `regclass` and `regproc`, whose names cannot be used without a
-  cast either. `regconfig` works. To learn whether your own table is there, query
+  catalog: `regclass`, `regproc` and their kind, `aclitem`, and the rows of the
+  catalog's own tables (`NULL::pg_class`). The names of the first ones cannot be
+  used for a column or a label either. `regconfig` works. To learn whether your own table is there, query
   it: the call fails when it is not.
 - A name after a dot that PostgreSQL can read as a call. It calls a function of
   one argument written as a field of that argument, so `(x).pg_sleep` is
@@ -248,6 +249,13 @@ listed:
   alias of a function in `FROM`, name its columns to use any other:
   `FROM unnest($1::text[]) AS t(slug)`, then `t.slug`. Give that alias to nothing
   else in the statement, a table in another subquery included.
+
+- A listed name, or a name after a table's alias, for which PostgreSQL would call
+  a function that is not its own. `lower(x)` runs `public.lower(varchar)` where
+  somebody made one and `x` is a `varchar`. When the database has such a
+  function, write `pg_catalog.lower(x)`, and give a column that has a function's
+  name another. The kernel reads which there are when it starts and when it
+  enables a plugin.
 
 To wait, or to try your plugin against the statement timeout, use a query that is
 slow by itself: `pg_sleep` is not listed. If a function you need is plain in the

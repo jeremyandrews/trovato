@@ -298,6 +298,10 @@ async fn do_query_raw(
     }
     guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     let scoped = scope_raw(sql)?;
+    if let std::borrow::Cow::Owned(sql) = &scoped.sql {
+        // The text that runs is not the one judged above.
+        guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
+    }
     run_query(pool, &scoped.sql, params).await
 }
 
@@ -441,6 +445,9 @@ async fn do_execute_raw(
     }
     guard_raw(policy, sql, sql_guard::check_execute_raw(sql, policy))?;
     let scoped = scope_raw(sql)?;
+    if let std::borrow::Cow::Owned(sql) = &scoped.sql {
+        guard_raw(policy, sql, sql_guard::check_execute_raw(sql, policy))?;
+    }
     let stamped = scoped
         .site
         .filter(|_| !scoped.stamped.is_empty())
@@ -2727,6 +2734,12 @@ mod tests {
     /// plugin whose SQL nobody checked.
     #[test]
     fn every_shipped_plugin_statement_is_still_accepted() {
+        // The statement as a site's own host sends it, when that is another.
+        let on_a_site_host = |sql: &str| match sql_scope::scope(sql, Uuid::from_u128(1)) {
+            Ok(sql_scope::Scoped::Rewritten { sql, .. }) => Some(sql),
+            Ok(_) => None,
+            Err(refusal) => panic!("a site's host refuses {sql}: {refusal}"),
+        };
         // query-raw
         for (plugin, sql) in [
             (
@@ -2837,6 +2850,12 @@ mod tests {
                 sql_guard::check_query_raw(sql, &raw_policy(plugin)).is_ok(),
                 "{plugin} sends this through query-raw and it must still run: {sql}"
             );
+            if let Some(written) = on_a_site_host(sql) {
+                assert!(
+                    sql_guard::check_query_raw(&written, &raw_policy(plugin)).is_ok(),
+                    "{plugin} on a site's host: {written}"
+                );
+            }
         }
 
         // execute-raw
@@ -2891,6 +2910,12 @@ mod tests {
                 sql_guard::check_execute_raw(sql, &raw_policy(plugin)).is_ok(),
                 "{plugin} sends this through execute-raw and it must still run: {sql}"
             );
+            if let Some(written) = on_a_site_host(sql) {
+                assert!(
+                    sql_guard::check_execute_raw(&written, &raw_policy(plugin)).is_ok(),
+                    "{plugin} on a site's host: {written}"
+                );
+            }
         }
     }
 

@@ -194,6 +194,12 @@ pub(super) enum Lexeme {
     },
     /// `(`
     Open,
+    /// `)`
+    Close,
+    /// `::`
+    Cast,
+    /// A string.
+    Text,
     /// `.` outside a number.
     Dot,
     /// Anything else but white space and comments.
@@ -230,7 +236,7 @@ pub(super) fn lexemes(sql: &str) -> Vec<Lexeme> {
                     at,
                 }),
                 '-' | '/' => {}
-                _ => found.push(Lexeme::Other),
+                _ => found.push(Lexeme::Text),
             }
             i = region.end;
             continue;
@@ -250,6 +256,8 @@ pub(super) fn lexemes(sql: &str) -> Vec<Lexeme> {
             }
         } else if c == '$' {
             run(i + 1, |c| c.is_ascii_digit())
+        } else if c == ':' && text.get(i + 1) == Some(&':') {
+            i + 2
         } else {
             i + 1
         };
@@ -261,6 +269,8 @@ pub(super) fn lexemes(sql: &str) -> Vec<Lexeme> {
                 at,
             }),
             '(' => found.push(Lexeme::Open),
+            ')' => found.push(Lexeme::Close),
+            ':' if end == i + 2 => found.push(Lexeme::Cast),
             '.' => found.push(Lexeme::Dot),
             _ => found.push(Lexeme::Other),
         }
@@ -368,6 +378,9 @@ mod tests {
                     format!("{mark}{text}{mark}@{}:{}", at.line, at.column)
                 }
                 Lexeme::Open => "(".to_string(),
+                Lexeme::Close => ")".to_string(),
+                Lexeme::Cast => "::".to_string(),
+                Lexeme::Text => "'".to_string(),
                 Lexeme::Dot => ".".to_string(),
                 Lexeme::Other => "?".to_string(),
             })
@@ -378,10 +391,11 @@ mod tests {
     #[test]
     fn names_dots_and_parentheses_are_read_as_postgresql_reads_them() {
         for (sql, lexemes) in [
-            ("a.b (1.5)", "a@1:1 . b@1:3 ( ? ?"),
+            ("a.b (1.5)", "a@1:1 . b@1:3 ( ? )"),
+            ("a::b :c", "a@1:1 :: b@1:4 ? c@1:7"),
             ("\"a\"\"b\" /* x( */ .\n  é$1(", "\"a\"b\"@1:1 . é$1@2:3 ("),
             ("f -- g(\n(", "f@1:1 ("),
-            ("'f(' || $$g($$ E'\\'h(' i", "? ? ? ? e@1:16 ? i@1:24"),
+            ("'f(' || $$g($$ E'\\'h(' i", "' ? ? ' e@1:16 ' i@1:24"),
             ("$1.f, $1f(", "? . f@1:4 ? ? f@1:9 ("),
             (
                 "1.f 1.5.f a[1].f",

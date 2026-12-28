@@ -91,6 +91,9 @@ pub enum RawSqlReject {
     FieldCall(String),
     /// The same after the alias of a function in `FROM`: the alias, the name.
     AliasFieldCall(String, String),
+    /// The statement has a name for which PostgreSQL would call a function
+    /// that is not its own.
+    OtherFunction(String),
 }
 
 impl std::fmt::Display for RawSqlReject {
@@ -125,6 +128,13 @@ impl std::fmt::Display for RawSqlReject {
                 "raw SQL has {n} after a value in brackets, where PostgreSQL can read it as a \
                  call of a function of that name; select a table's column as table.{n}, or \
                  the whole value and read {n} in the plugin; see docs/plugin-capabilities.md"
+            ),
+            Self::OtherFunction(n) => write!(
+                f,
+                "raw SQL has {n}, and this database has a function of that name that is not \
+                 PostgreSQL's own and could be called for it; write pg_catalog.{n}(...) for \
+                 PostgreSQL's, or give the column another name; see \
+                 docs/plugin-capabilities.md"
             ),
             Self::AliasFieldCall(alias, n) => write!(
                 f,
@@ -274,6 +284,11 @@ fn parse_one(sql: &str) -> Result<Statement, RawSqlReject> {
     }
 }
 
+/// Whether `sql` reads as exactly `statement`.
+pub(super) fn reads_as(sql: &str, statement: &Statement) -> bool {
+    parse_one(sql).is_ok_and(|read| read == *statement)
+}
+
 /// What `query-raw` will carry: one read, with no write anywhere inside it,
 /// of tables `policy` opens to its plugin.
 pub fn check_query_raw(sql: &str, policy: &DbPolicy) -> Result<(), RawSqlReject> {
@@ -374,18 +389,21 @@ fn walk(
     if let ControlFlow::Break(reject) = statement.visit(&mut guard) {
         return Err(reject);
     }
-    sql_functions::check(sql, &guard.written).map_err(|refused| match refused {
-        sql_functions::Refused::Call(name) => RawSqlReject::DeniedFunction(name),
-        sql_functions::Refused::Field(name) => RawSqlReject::FieldCall(name),
-        sql_functions::Refused::AliasField { alias, name } => {
-            RawSqlReject::AliasFieldCall(alias, name)
+    sql_functions::check(sql, &guard.written, &sql_functions::others()).map_err(|refused| {
+        match refused {
+            sql_functions::Refused::Call(name) => RawSqlReject::DeniedFunction(name),
+            sql_functions::Refused::Field(name) => RawSqlReject::FieldCall(name),
+            sql_functions::Refused::AliasField { alias, name } => {
+                RawSqlReject::AliasFieldCall(alias, name)
+            }
+            sql_functions::Refused::Other(name) => RawSqlReject::OtherFunction(name),
+            sql_functions::Refused::Operator => {
+                RawSqlReject::Ambiguous("OPERATOR(...); write the operator by itself".to_string())
+            }
+            sql_functions::Refused::CatalogType(name) => RawSqlReject::Ambiguous(format!(
+                "the type {name}, which looks a name up in the server's catalog"
+            )),
         }
-        sql_functions::Refused::Operator => {
-            RawSqlReject::Ambiguous("OPERATOR(...); write the operator by itself".to_string())
-        }
-        sql_functions::Refused::CatalogType(name) => RawSqlReject::Ambiguous(format!(
-            "the type {name}, which looks a name up in the server's catalog"
-        )),
     })
 }
 

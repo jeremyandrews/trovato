@@ -336,3 +336,25 @@ fn the_in_tree_plugins_statements_scope_and_reparse() {
     }
     assert!(scoped >= 15, "the corpus is read: {scoped} scoped");
 }
+
+/// The parser prints some strings without the quotes they need: a type's
+/// modifier, and a quote inside a bit string. The text that would run then has
+/// code in it that nobody judged, so the statement is refused.
+#[test]
+fn a_statement_that_prints_as_another_is_refused() {
+    for sql in [
+        "SELECT 'a'::bpchar('1), pg_read_file(''/etc/hostname'') FROM item --') FROM item",
+        "SELECT B'1'', pg_read_file(''/etc/hostname'') FROM item --' FROM item",
+        "SELECT X'1'', pg_advisory_lock(1) FROM item --' FROM item",
+        "SELECT title FROM item WHERE title = 'a'::bpchar('1)) UNION ALL SELECT pass FROM users --')",
+        "SELECT title FROM item WHERE title = 'a'::bpchar('1)) OR true --')",
+        "DELETE FROM item WHERE title = 'a'::bpchar('1)) OR true --')",
+        "UPDATE item SET title = 'a'::bpchar('1) || (SELECT pass FROM users) --')",
+        "INSERT INTO item (title) VALUES ('a'::bpchar('1) || current_setting(''port''), NULL) --'))",
+    ] {
+        assert_eq!(refused(sql), ScopeRefusal::PrintsDifferently, "{sql}");
+    }
+    // What prints as itself runs.
+    rw("SELECT B'101', X'1F', E'a\\'b', 'it''s', $$q'q$$, \"ti\"\"tle\" FROM item");
+    rw("SELECT 'a'::bpchar(1), 1::numeric(10, 2), 'b'::varchar(3) FROM item");
+}

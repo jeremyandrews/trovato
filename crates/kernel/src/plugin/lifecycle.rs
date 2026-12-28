@@ -366,6 +366,9 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
     // The tables its taps write exist before any of them runs, as at boot.
     if !info.migrations.files.is_empty() {
         migration::run_plugin_migrations(pool, plugin, &info, &dir).await?;
+        crate::host::sql_functions::learn(pool)
+            .await
+            .context("could not read the database's functions")?;
     }
     if !status::set_status(pool, plugin, status::STATUS_ENABLED).await? {
         return Err(LifecycleError::NotInstalled(plugin.to_string()));

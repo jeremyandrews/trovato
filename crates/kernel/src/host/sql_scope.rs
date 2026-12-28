@@ -61,6 +61,8 @@ pub enum ScopeRefusal {
     Unsupported(&'static str),
     /// The statement changes `tenant_id` of a scoped table.
     SetsTenant,
+    /// The rewritten statement, printed, does not read as itself.
+    PrintsDifferently,
     /// A scoped table the rewriter saw but could not place a predicate on.
     Uncovered {
         /// Scoped relation instances the statement names.
@@ -76,6 +78,12 @@ impl std::fmt::Display for ScopeRefusal {
             Self::Unparseable(e) => write!(f, "raw SQL does not parse: {e}"),
             Self::Unsupported(why) => write!(f, "a shape that cannot be scoped to a site: {why}"),
             Self::SetsTenant => write!(f, "an UPDATE may not set tenant_id"),
+            Self::PrintsDifferently => {
+                write!(
+                    f,
+                    "a string or type that cannot be written back as it was read"
+                )
+            }
             Self::Uncovered { named, scoped } => write!(
                 f,
                 "{named} scoped table instances named, only {scoped} could be scoped"
@@ -203,8 +211,14 @@ pub fn scope(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
     }
     rewriter.stamped.sort_unstable();
     rewriter.stamped.dedup();
+    // The parser leaves the quotes out of some strings it prints, and what was
+    // text is then code that nobody judged.
+    let printed = statement.to_string();
+    if !super::sql_guard::reads_as(&printed, &statement) {
+        return Err(ScopeRefusal::PrintsDifferently);
+    }
     Ok(Scoped::Rewritten {
-        sql: statement.to_string(),
+        sql: printed,
         stamped: rewriter.stamped,
     })
 }

@@ -676,6 +676,12 @@ impl AppState {
             .await
             .context("failed to load plugins")?;
 
+        // What plugins and administrators added to the database's functions,
+        // so that raw SQL calls none of them by the name of a listed one.
+        crate::host::sql_functions::learn(&db)
+            .await
+            .context("failed to read the database's functions")?;
+
         // One line naming every plugin that runs SQL the kernel does not
         // compile, so an operator reading the boot log sees each grant (D-60).
         let raw_sql = plugin_runtime.raw_sql_holders();

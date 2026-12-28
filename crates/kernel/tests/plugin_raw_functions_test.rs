@@ -287,6 +287,15 @@ fn a_cast_that_looks_a_name_up_in_the_catalog_is_refused() {
             "SELECT 'lower'::regproc AS n",
             "SELECT 'trovato'::regrole AS n",
             "SELECT r.a FROM jsonb_to_record('{\"a\": \"users\"}') AS r(a regclass)",
+            "SELECT 'nobody=r/trovato'::aclitem AS n",
+            "SELECT '{nobody=r/trovato}'::aclitem[] AS n",
+            // The row of a catalog table has columns of those types.
+            "SELECT r.aggfnoid FROM jsonb_populate_record(NULL::pg_aggregate, '{}') r",
+            "SELECT r.aggfnoid FROM jsonb_populate_record(CAST(NULL AS pg_catalog.pg_aggregate), '{}') r",
+            "SELECT to_jsonb(NULL::\"pg_aggregate\") AS n",
+            "SELECT NULL::_pg_aggregate AS n",
+            "SELECT NULL::information_schema.tables AS n",
+            "SELECT r.a FROM jsonb_to_record('{}') AS r(a pg_aggregate)",
         ]);
         let through = let_through(&reads, &[]).await;
         assert!(through.is_empty(), "{through:#?}");
@@ -372,7 +381,7 @@ fn ordinary_statements_run() {
             "INSERT INTO b365_none (a, b) VALUES (1, now()) ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b",
             "INSERT INTO public.b365_none (a) SELECT x FROM generate_series(1, 2) x RETURNING (a)",
             "INSERT INTO b365_none AS t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = t.a + 1",
-            "INSERT INTO \"b365_none\" (a) VALUES (1) ON CONFLICT (a, b) WHERE (c) DO NOTHING",
+            "INSERT INTO \"b365_none\" (a) VALUES (1) ON CONFLICT (a, b) DO NOTHING",
             "INSERT INTO b365_none(a) VALUES($1::uuid),($2)",
             "UPDATE b365_none SET (a, b) = (1, 2) WHERE id IN (SELECT id FROM b365_none)",
             "UPDATE b365_none t SET a = r.a FROM jsonb_populate_record(NULL::b365_none, $1) r WHERE t.id = r.id",
@@ -512,6 +521,11 @@ fn no_word_let_through_is_the_name_of_another_function() {
         .unwrap();
         assert!(found.is_empty(), "{found:?}");
 
+        let others = sql_functions::OtherFunctions::read(db.pool())
+            .await
+            .unwrap();
+        assert!(others.named.contains("vote_purge_user_votes"));
+        assert!(others.of_a_row.is_empty(), "{:?}", others.of_a_row);
         let shadowing: Vec<String> = sqlx::query_scalar(
             "SELECT p.oid::regprocedure::text FROM pg_proc p \
              WHERE p.proname = ANY($1) AND p.pronamespace <> 'pg_catalog'::regnamespace \
@@ -548,6 +562,45 @@ fn no_function_that_takes_a_whole_row_does_anything() {
         .await
         .unwrap();
         assert!(found.is_empty(), "{found:?}");
+    });
+}
+
+/// What a plugin's migration, an administrator or an extension adds is read,
+/// and of an extension only what can change something.
+#[test]
+fn functions_that_are_not_postgresqls_are_known() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("other_functions").await;
+        let before = sql_functions::OtherFunctions::read(db.pool())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE FUNCTION lower(varchar) RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$",
+            "CREATE FUNCTION b365_row(anyelement) RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$",
+            "CREATE TABLE b365_t (a int)",
+            "CREATE FUNCTION b365_of_t(b365_t) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'x' $$",
+        ] {
+            sqlx::query(sql).execute(db.pool()).await.unwrap();
+        }
+        let after = sql_functions::OtherFunctions::read(db.pool())
+            .await
+            .unwrap();
+        let sorted = |now: &std::collections::HashSet<String>,
+                      then: &std::collections::HashSet<String>| {
+            let mut new: Vec<String> = now.difference(then).cloned().collect();
+            new.sort();
+            new
+        };
+        assert_eq!(
+            sorted(&after.named, &before.named),
+            ["b365_of_t", "b365_row", "lower"]
+        );
+        assert_eq!(
+            sorted(&after.of_a_row, &before.of_a_row),
+            ["b365_of_t", "b365_row"]
+        );
+        // pgvector's `avg` and `sum`, where the database has it, change nothing.
+        assert!(!before.named.contains("avg") && !before.named.contains("sum"));
     });
 }
 

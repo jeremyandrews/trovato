@@ -864,6 +864,33 @@ fn shapes_that_cannot_be_scoped_are_refused_on_a_site_host() {
             i64::from(ERR_TABLE_NOT_DECLARED),
             "{full_join:?}"
         );
+        // The scoped statement is printed from the parser's tree, which loses
+        // the quotes of these: each would run code its string held.
+        for (write, sql) in [
+            (
+                false,
+                "SELECT 'a'::bpchar('1), pg_read_file(''/etc/hostname'') FROM item --') FROM item",
+            ),
+            (
+                false,
+                "SELECT B'1'', current_setting(''port'') FROM item --' FROM item",
+            ),
+            (
+                false,
+                "SELECT title FROM item WHERE title = 'a'::bpchar('1)) UNION ALL SELECT name FROM users --')",
+            ),
+            (
+                true,
+                "UPDATE item SET title = 'taken' WHERE title = 'a'::bpchar('1)) OR true --')",
+            ),
+        ] {
+            let printed = raw(app, on_a, write, sql, &json!([])).await;
+            assert_eq!(
+                printed.code,
+                i64::from(ERR_TABLE_NOT_DECLARED),
+                "{sql}: {printed:?}"
+            );
+        }
         let gone: i64 =
             sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE alias = 'refused-alias'")
                 .fetch_one(&app.db)

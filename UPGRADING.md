@@ -27,8 +27,10 @@ the function and the statement. Refused as well:
 - A function in a schema other than `pg_catalog`, `public.lower(x)` included, and
   so every function your own migrations or an extension created. Triggers, column
   defaults and an extension's operators work as before.
-- `OPERATOR(schema.+)`, casts to `regclass`, `regproc` and the other types that
-  look a name up in the server's catalog, and `current_user` and its like as a
+- A listed name, when your database has a function of that name in `public` that
+  takes other types: write `pg_catalog.lower(x)`.
+- `OPERATOR(schema.+)`, casts to `regclass`, `regproc`, `aclitem` and the other
+  types that look a name up in the server's catalog, and `current_user` and its like as a
   table in `FROM`.
 - `(value).name`, except for the columns `key`, `value` and a few more, and
   `alias.name` after a function in `FROM` whose columns are not named. Write
@@ -56,6 +58,15 @@ them:
 
 ```sh
 grep -rniE '::[[:space:]]*"?_?reg[a-z]+|\)[[:space:]]*\.[[:space:]]*[a-z_"]+[^a-z_"(]|from[[:space:]]+(current|session|system)_|operator[[:space:]]*\(' path/to/the/plugin/src
+```
+
+This lists the functions in your database that are not PostgreSQL's own. Raw SQL
+can no longer call one whose name is not on the list:
+
+```sql
+SELECT oid::regprocedure FROM pg_proc
+ WHERE pronamespace = 'public'::regnamespace AND prorettype <> 'trigger'::regtype
+ ORDER BY 1;
 ```
 
 Last, look at each function in a `FROM`: does the statement name its columns?
