@@ -202,7 +202,7 @@ fn media_sql(staged: bool) -> String {
 
 impl ItemService {
     /// The media items `ids` name that `viewer` may see on the items `rows`,
-    /// each as [`MediaRow::entry`] gives it, by its id. `rows` are items the
+    /// each as `MediaRow::entry` gives it, by its id. `rows` are items the
     /// caller already decided the viewer may view; `stages` the stages the
     /// request reads, Live among them or not. One statement, and none when
     /// `ids` is empty.

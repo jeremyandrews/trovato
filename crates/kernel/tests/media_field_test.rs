@@ -188,6 +188,24 @@ fn media_statements(ran: &[String]) -> Vec<&String> {
     ran.iter().filter(|s| s.contains("file_managed")).collect()
 }
 
+/// The statements of `ran` that read items, their references or their files
+/// and ran more than once: what a page asks once a row. The page's total is
+/// `performance_test`'s to hold, alone on its site; here another test may
+/// clear a shared cache meanwhile, which costs a page one more read of
+/// something else.
+fn repeated_content_reads(ran: &[String]) -> Vec<&String> {
+    let content = |s: &str| {
+        let s = s.to_lowercase().replace('"', "");
+        ["from item ", "join item ", "item_reference", "file_managed"]
+            .iter()
+            .any(|table| s.contains(table))
+    };
+    let mut seen = std::collections::HashSet::new();
+    ran.iter()
+        .filter(|s| content(s) && !seen.insert(s.as_str()))
+        .collect()
+}
+
 // =============================================================================
 // What a test makes
 // =============================================================================
@@ -930,7 +948,6 @@ fn a_page_reads_all_its_media_in_one_statement() {
         }
         assert_eq!(media_statements(&ran).len(), 1, "{ran:#?}");
 
-        let mut statements = Vec::new();
         for rows in [2, 20] {
             let marker = own("bg15kcards");
             for (n, photo) in media[..rows].iter().enumerate() {
@@ -954,9 +971,12 @@ fn a_page_reads_all_its_media_in_one_statement() {
                 assert_eq!(attribute(images[0], "alt"), Some(format!("Alt {n} here")));
             }
             assert_eq!(media_statements(&ran).len(), 1, "{rows} rows: {ran:#?}");
-            statements.push(ran.len());
+            let repeated = repeated_content_reads(&ran);
+            assert!(
+                repeated.is_empty(),
+                "{rows} rows: asked once a row: {repeated:#?}"
+            );
         }
-        assert_eq!(statements[0], statements[1], "twenty rows cost what two do");
     });
 }
 

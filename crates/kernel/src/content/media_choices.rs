@@ -45,7 +45,7 @@ struct Row {
 
 impl ItemService {
     /// What each `Media` field of `fields` offers `editor`, by field name: the
-    /// media items `chosen` has for it, in order, then the newest [`NEWEST`]
+    /// media items `chosen` has for it, in order, then the newest `NEWEST`
     /// others.
     ///
     /// # Errors

@@ -10,7 +10,7 @@
 //! ([`crate::content::field_values::link_targets`]) and, for the writer's own
 //! view of them, by `ItemService`. The uses go to the item reference index as
 //! a reference's do ([`crate::content::references`]). A page reads all its
-//! media at once ([`crate::content::media_load`]).
+//! media at once (`content::media_load`).
 
 use serde_json::Value;
 use trovato_sdk::types::{FieldDefinition, FieldType};
