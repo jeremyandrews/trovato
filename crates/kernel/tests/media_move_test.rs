@@ -161,6 +161,43 @@ async fn site(pool: &PgPool, name: &str) -> Uuid {
         .id
 }
 
+/// A site as the release before the move made it, on a database migrated only
+/// that far. This release's site creation also copies the network's roles
+/// into the site and records each copy in `template_origin` (BG57s4), a table
+/// that schema does not have yet, and the release before made no copies. So
+/// the tables come from their own migration for the creation, and the copies
+/// and the tables then go, leaving what that release left.
+async fn site_before_the_move(pool: &PgPool, name: &str) -> Uuid {
+    let file = std::fs::read_dir(migrations_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("_catalogue_and_template_origin.sql")
+        })
+        .expect("the migration that makes template_origin");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(std::fs::read_to_string(&file).unwrap()))
+        .execute(pool)
+        .await
+        .unwrap();
+    let tenant = site(pool, name).await;
+    sqlx::query(
+        "DELETE FROM roles WHERE id IN \
+           (SELECT role_id FROM template_origin WHERE tenant_id = $1)",
+    )
+    .bind(tenant)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql("DROP TABLE template_origin; DROP TABLE catalogue_definition")
+        .execute(pool)
+        .await
+        .unwrap();
+    tenant
+}
+
 /// A file as an upload stores it: `status` 1 is permanent, 0 temporary.
 struct Seed<'a> {
     name: &'a str,
@@ -366,7 +403,7 @@ async fn checks_again(pool: &PgPool) -> Result<(), sqlx::Error> {
 async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
     let db = before_the_move("bg15f_move", true).await;
     let pool = db.pool();
-    let old_site = site(pool, "bg15f_before").await;
+    let old_site = site_before_the_move(pool, "bg15f_before").await;
     // As the release before the move made a site: no role of it has a media
     // permission, nor the author one for the type `media` of that schema, and
     // one of its own types is named like a permission's end.
@@ -979,7 +1016,7 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
 async fn the_move_makes_the_types_it_needs_and_leaves_a_sites_own_alone() {
     let db = before_the_move("bg15f_names", false).await;
     let pool = db.pool();
-    let tenant = site(pool, "bg15f_names").await;
+    let tenant = site_before_the_move(pool, "bg15f_names").await;
     let ann = account(pool, "bg15f_ann", NETWORK).await;
     // A content type of the site's own already uses one of the names, and a
     // hosted site has its own `audio`.
