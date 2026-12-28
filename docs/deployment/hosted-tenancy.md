@@ -700,7 +700,11 @@ has already (`owner`, `author`, `moderator`, `system`) keeps the site's own
 role. The permissions that spend or show the site's own AI (`use ai`,
 `configure ai`, `view ai usage`) are never copied: only the site's owner
 gives them, and `--replace` below leaves those a copy was given. Nobody is
-given a copy: the site's owner gives it on the account form.
+given a copy: the site's owner gives it on the account form, as they give
+every role of theirs (and whom they let manage the site's people may give it
+when they hold every permission it holds). A copy takes the network role's
+label, or its machine name when another role of the site has that label, or
+its machine name and a number when that is taken too.
 
 A site created before a role existed, or before this release, does not get
 it by itself. Give it one:
@@ -726,7 +730,9 @@ kernel and the enabled plugins ship, one a line: owner, kind, id and
 network) or `missing` (not stored). The catalogue reports an edit and changes
 nothing. A start leaves an edited gather or text format as it is; a plugin's
 item type has its label, description and declared fields written again from
-the plugin at every start, as before. `--json` adds both hashes.
+the plugin at every start, as before. `--json` adds both hashes. The
+load testing plugin, `goose`, is not built with the others and ships no
+catalogue file, so its item types are not listed.
 
 ```sh
 trovato site catalogue

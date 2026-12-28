@@ -859,7 +859,7 @@ pub async fn machine_name_problem<'e, E: sqlx::PgExecutor<'e>>(
 /// Let one change at a time name a role of the site, until `conn`'s
 /// transaction ends: no index refuses a label twice, so the check and the
 /// write that relies on it must not have another's between them.
-async fn lock_labels(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
+pub(crate) async fn lock_labels(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(9403, hashtext($1::text))")
         .bind(tenant)
         .execute(conn)

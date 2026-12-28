@@ -184,9 +184,11 @@ pub fn shipped_by(enabled: impl Fn(&str) -> bool) -> Result<Vec<Shipped>> {
 
 /// Write what the kernel and the enabled plugins ship to
 /// `catalogue_definition`, and take away the rows of those owners that they
-/// no longer ship: one statement, whatever changed. Returns how many rows it
-/// wrote or removed, 0 when the table already said so. A plugin that is not
-/// enabled keeps its rows as they were.
+/// no longer ship, and every row of an owner that ships nothing now (one no
+/// longer in [`SHIPPED_FILES`]): one statement, whatever changed. Returns how
+/// many rows it wrote or removed, 0 when the table already said so. A plugin
+/// that ships definitions and is not enabled keeps its rows as they were:
+/// what it seeded stays in the database while it is disabled.
 ///
 /// # Errors
 ///
@@ -214,7 +216,8 @@ pub async fn record_shipped(pool: &PgPool, enabled: impl Fn(&str) -> bool) -> Re
                     OR catalogue_definition.sha256 IS DISTINCT FROM EXCLUDED.sha256 \
              RETURNING 1 \
          ), removed AS ( \
-             DELETE FROM catalogue_definition c WHERE c.owner = ANY($5) \
+             DELETE FROM catalogue_definition c \
+             WHERE (c.owner = ANY($5) OR c.owner <> ALL($6)) \
                AND NOT EXISTS (SELECT 1 FROM shipped s WHERE s.kind = c.kind AND s.id = c.id) \
              RETURNING 1 \
          ) \
@@ -225,6 +228,7 @@ pub async fn record_shipped(pool: &PgPool, enabled: impl Fn(&str) -> bool) -> Re
     .bind(column(|s| &s.id))
     .bind(column(|s| &s.sha256))
     .bind(&owners)
+    .bind(self::owners().into_iter().collect::<Vec<_>>())
     .fetch_one(pool)
     .await
     .context("failed to record what the code ships")?;

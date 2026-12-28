@@ -24,6 +24,8 @@
 //! **To add a kind:** a variant of [`TemplateKind`] with its name, and its
 //! arms in [`TemplateKind::as_str`], [`copy_into_new_site_in`] and [`adopt`].
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -175,22 +177,89 @@ async fn record_origin_in(
 
 /// The label a copy of `template` takes on `tenant`: the template's, unless
 /// another role of the site has it or it is no label a site role may have,
-/// then its machine name.
-async fn copy_label<'a>(
+/// then its machine name, then its machine name and the first number from 2
+/// that makes it one no role of the site has. One statement.
+async fn copy_label(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
-    template: &'a RoleTemplate,
-) -> Result<&'a str> {
-    let label = template.label.trim();
-    if label.is_empty() || label.chars().count() > site_roles::LABEL_MAX {
-        return Ok(&template.machine_name);
-    }
-    Ok(
-        match site_roles::label_problem(&mut *conn, tenant, None, label).await? {
-            None => label,
-            Some(_) => &template.machine_name,
-        },
+    template: &RoleTemplate,
+) -> Result<String> {
+    let taken: HashSet<String> = sqlx::query_scalar(
+        "SELECT COALESCE(local_name, machine_name)::text FROM roles WHERE tenant_id = $1",
     )
+    .bind(tenant)
+    .fetch_all(&mut *conn)
+    .await
+    .context("failed to read the site's role labels")?
+    .into_iter()
+    .collect();
+    Ok(free_label(&taken, &template.label, &template.machine_name))
+}
+
+/// The first of `label` (trimmed), `machine_name`, `machine_name 2`,
+/// `machine_name 3`, ... that a site role may have and `taken` does not hold.
+fn free_label(taken: &HashSet<String>, label: &str, machine_name: &str) -> String {
+    let usable = |candidate: &str| {
+        !candidate.is_empty()
+            && candidate.chars().count() <= site_roles::LABEL_MAX
+            && !candidate.chars().any(char::is_control)
+            && !taken.contains(candidate)
+    };
+    let label = label.trim();
+    if usable(label) {
+        return label.to_string();
+    }
+    if usable(machine_name) {
+        return machine_name.to_string();
+    }
+    // `taken` is finite, so some number is free.
+    let mut n = 2_usize;
+    loop {
+        let candidate = format!("{machine_name} {n}");
+        if usable(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Make the site `tenant`'s own copy of `template`, holding `permissions`,
+/// and record its origin, on `conn`. `None`, writing nothing, when the site
+/// has a role of that name already. The caller holds the site's label lock
+/// ([`site_roles::lock_labels`]), or the site is one its transaction is
+/// creating, which nobody else sees yet; a role of the name that appears
+/// all the same is refused, never added to.
+async fn copy_role_in(
+    conn: &mut sqlx::PgConnection,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    template: &RoleTemplate,
+    permissions: &[&str],
+) -> Result<Option<site_roles::RoleAdded>> {
+    let name = template.machine_name.as_str();
+    if site_roles::role_by_name_in(conn, tenant, name)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let label = copy_label(conn, tenant, template).await?;
+    let added =
+        site_roles::create_role_counted_in(conn, audit, tenant, name, Some(&label), permissions)
+            .await?;
+    if !added.created {
+        bail!("the site was given a role {name:?} meanwhile; nothing was copied, try again");
+    }
+    record_origin_in(
+        conn,
+        tenant,
+        TemplateKind::Role,
+        name,
+        &template.sha256(),
+        Some(added.role.id),
+    )
+    .await?;
+    Ok(Some(added))
 }
 
 /// Copy every template into the new site `tenant`, on its creation's own
@@ -213,12 +282,7 @@ pub async fn copy_into_new_site_in(
             TemplateKind::Role => {
                 let audit = AuditTrail::disabled();
                 for template in role_templates_in(conn, None).await? {
-                    let name = template.machine_name.as_str();
-                    if template.is_admin
-                        || site_roles::kept_role(name).is_some()
-                        || site_roles::role_by_name_in(conn, tenant, name)
-                            .await?
-                            .is_some()
+                    if template.is_admin || site_roles::kept_role(&template.machine_name).is_some()
                     {
                         continue;
                     }
@@ -226,26 +290,12 @@ pub async fn copy_into_new_site_in(
                     if permissions.is_empty() {
                         continue;
                     }
-                    let label = copy_label(conn, tenant, &template).await?.to_string();
-                    let added = site_roles::create_role_counted_in(
-                        conn,
-                        &audit,
-                        tenant,
-                        name,
-                        Some(&label),
-                        &permissions,
-                    )
-                    .await?;
-                    record_origin_in(
-                        conn,
-                        tenant,
-                        kind,
-                        name,
-                        &template.sha256(),
-                        Some(added.role.id),
-                    )
-                    .await?;
-                    copied.push(name.to_string());
+                    if copy_role_in(conn, &audit, tenant, &template, &permissions)
+                        .await?
+                        .is_some()
+                    {
+                        copied.push(template.machine_name);
+                    }
                 }
             }
         }
@@ -313,27 +363,10 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     if permissions.is_empty() {
         bail!("{name:?} holds no permission a site role may hold, so a site has nothing to copy");
     }
-    let hash = template.sha256();
-    let Some(existing) = site_roles::role_by_name_in(&mut tx, tenant, name).await? else {
-        let label = copy_label(&mut tx, tenant, &template).await?.to_string();
-        let added = site_roles::create_role_counted_in(
-            &mut tx,
-            &audit,
-            tenant,
-            name,
-            Some(&label),
-            &permissions,
-        )
-        .await?;
-        record_origin_in(
-            &mut tx,
-            tenant,
-            TemplateKind::Role,
-            name,
-            &hash,
-            Some(added.role.id),
-        )
-        .await?;
+    // One change at a time names a role of the site: the screens that make
+    // and rename one wait for this, and it for them.
+    site_roles::lock_labels(&mut tx, tenant).await?;
+    if let Some(added) = copy_role_in(&mut tx, &audit, tenant, &template, &permissions).await? {
         tx.commit().await?;
         site_roles::roles_changed(tenant);
         record_role(&audit, "create", added.role.id, &added.role.name).await;
@@ -341,10 +374,13 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
         return Ok(Adopted::Copied {
             permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
         });
-    };
+    }
     if !replace {
         return Ok(Adopted::Unchanged);
     }
+    let existing = site_roles::role_by_name_in(&mut tx, tenant, name)
+        .await?
+        .context("the site's role went away meanwhile")?;
     let current = crate::models::Role::get_permissions(&mut *tx, existing.id).await?;
     let wanted: Vec<String> = permissions.iter().map(|p| (*p).to_string()).collect();
     let (add, remove) = permission_diff(&current, &wanted);
@@ -358,19 +394,21 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
         .collect();
     let diff =
         site_roles::change_grants_in(&mut tx, &audit, tenant, &existing, &add, &remove).await?;
+    if diff.is_empty() {
+        // Nothing changed, so nothing is recorded either: the role's origin,
+        // or its having none, stays as it was.
+        return Ok(Adopted::Unchanged);
+    }
     record_origin_in(
         &mut tx,
         tenant,
         TemplateKind::Role,
         name,
-        &hash,
+        &template.sha256(),
         Some(existing.id),
     )
     .await?;
     tx.commit().await?;
-    if diff.is_empty() {
-        return Ok(Adopted::Unchanged);
-    }
     site_roles::roles_changed(tenant);
     record_grants(&audit, existing.id, &existing.name, &diff).await;
     Ok(Adopted::Replaced {
@@ -418,5 +456,23 @@ mod tests {
         let mut changed = template.clone();
         changed.permissions.push("view own site mail".into());
         assert_ne!(template.sha256(), changed.sha256());
+    }
+
+    #[test]
+    fn a_copy_takes_a_label_no_role_of_the_site_has() {
+        let taken = |labels: &[&str]| -> HashSet<String> {
+            labels.iter().map(|l| (*l).to_string()).collect()
+        };
+        assert_eq!(free_label(&taken(&["Owner"]), " Desk ", "desk"), "Desk");
+        assert_eq!(free_label(&taken(&["Desk"]), "Desk", "desk"), "desk");
+        assert_eq!(free_label(&taken(&["desk"]), "desk", "desk"), "desk 2");
+        assert_eq!(
+            free_label(&taken(&["Desk", "desk", "desk 2"]), "Desk", "desk"),
+            "desk 3"
+        );
+        assert_eq!(free_label(&taken(&[]), "two\nlines", "desk"), "desk");
+        assert_eq!(free_label(&taken(&[]), "", "desk"), "desk");
+        let long = "x".repeat(site_roles::LABEL_MAX + 1);
+        assert_eq!(free_label(&taken(&[]), &long, "desk"), "desk");
     }
 }

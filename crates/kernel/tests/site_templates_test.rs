@@ -122,6 +122,9 @@ fn clean_up_site(machine: &str) {
             "DELETE FROM user_tenant WHERE tenant_id = $1",
             "DELETE FROM users WHERE tenant_id = $1",
             "DELETE FROM site_config WHERE tenant_id = $1",
+            // The events of its roles name them only in their details.
+            "DELETE FROM security_audit_log WHERE details->>'role_id' IN \
+             (SELECT id::text FROM roles WHERE tenant_id = $1)",
             "DELETE FROM roles WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
         ] {
@@ -236,6 +239,20 @@ fn site_holdable(tenant: Uuid, permissions: &[String]) -> Vec<String> {
 async fn origin(tenant: Uuid, machine: &str) -> Option<(String, Option<Uuid>)> {
     sqlx::query_as(
         "SELECT template_sha256, role_id FROM template_origin \
+         WHERE tenant_id = $1 AND kind = 'role' AND template_id = $2",
+    )
+    .bind(tenant)
+    .bind(machine)
+    .fetch_optional(&app().db)
+    .await
+    .expect("read the origin row")
+}
+
+/// The whole origin row of the role template `machine`, when the copy was
+/// made or replaced included.
+async fn origin_row(tenant: Uuid, machine: &str) -> Option<(String, Option<Uuid>, i64)> {
+    sqlx::query_as(
+        "SELECT template_sha256::text, role_id, copied FROM template_origin \
          WHERE tenant_id = $1 AND kind = 'role' AND template_id = $2",
     )
     .bind(tenant)
@@ -524,25 +541,34 @@ fn a_sites_own_owner_is_never_a_copy() {
         let before = seed_site("s4own").await;
         let owner_before = site_role(before.tenant, "owner").await.expect("owner");
 
-        // The network's roles of these names, if any test left one, would
-        // be the template; this test writes its own and takes it away.
+        // Every run of this test writes the network's roles of these names,
+        // so one runs at a time across processes: the lock goes with the
+        // transaction, when the test ends or fails.
+        let mut one_at_a_time = app.db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('site_templates_test: reserved names'))")
+            .execute(&mut *one_at_a_time)
+            .await
+            .unwrap();
         let mut made = Vec::new();
         for name in ["owner", "author", "moderator"] {
-            if network_role_id(name).await.is_none() {
-                made.push(
-                    network_role(
-                        name,
-                        &["administer site members", "view own site mail"],
-                        false,
-                    )
-                    .await,
-                );
-            }
+            assert!(
+                network_role_id(name).await.is_none(),
+                "premise: the network has no role {name} but this test's"
+            );
+            made.push(
+                network_role(
+                    name,
+                    &["administer site members", "view own site mail"],
+                    false,
+                )
+                .await,
+            );
         }
         let site = seed_site("s4own").await;
         for id in made {
             Role::delete(&app.db, id).await.unwrap();
         }
+        one_at_a_time.rollback().await.unwrap();
         let owner = site_role(site.tenant, "owner").await.expect("owner");
         assert_eq!(
             owner.1, owner_before.1,
@@ -846,6 +872,19 @@ fn adopt_template_copies_once_and_replaces_on_request() {
             ]
         );
 
+        // A copy time no write of this second could give, so that one
+        // rewriting the row shows.
+        sqlx::query(
+            "UPDATE template_origin SET copied = 1 \
+             WHERE tenant_id = $1 AND kind = 'role' AND template_id = $2",
+        )
+        .bind(site.tenant)
+        .bind(&name)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let settled = origin_row(site.tenant, &name).await;
+        assert_eq!(settled.as_ref().map(|o| o.2), Some(1));
         // Again with --replace: already the template's, nothing changes.
         let (ok, again) = cli(&[
             "site",
@@ -859,6 +898,61 @@ fn adopt_template_copies_once_and_replaces_on_request() {
         assert!(ok, "{again}");
         assert!(again.contains("nothing changed"), "{again}");
         assert_eq!(events(copy).await.len(), 3);
+        assert_eq!(
+            origin_row(site.tenant, &name).await,
+            settled,
+            "a replacement that changes nothing records nothing"
+        );
+
+        // A role the site made itself under a template's name, already
+        // holding what the template gives, is no copy, before or after a
+        // replacement that changes nothing.
+        let own = format!("s4_own_{}", suffix());
+        network_role(&own, &["access administration pages"], false).await;
+        {
+            let mut conn = app.db.acquire().await.unwrap();
+            site_roles::create_role_in(
+                &mut conn,
+                site.tenant,
+                &own,
+                &["access administration pages"],
+            )
+            .await
+            .unwrap();
+        }
+        for args in [vec![], vec!["--replace"]] {
+            let mut command = vec!["site", "adopt-template", &site.machine, "role", &own];
+            command.extend(args);
+            let (ok, out) = cli(&command).await;
+            assert!(ok && out.contains("nothing changed"), "{out}");
+            assert!(origin(site.tenant, &own).await.is_none(), "{out}");
+        }
+
+        // A copy takes a label no role of the site has: here the template's
+        // label and its machine name are both taken.
+        let crowded = format!("s4_crowded_{}", suffix());
+        network_role(&crowded, &["access administration pages"], false).await;
+        site_roles::create_site_role(
+            &app.db,
+            &trovato_kernel::services::audit::AuditTrail::disabled(),
+            site.tenant,
+            &format!("s4_holder_{}", suffix()),
+            &crowded,
+        )
+        .await
+        .unwrap();
+        let (ok, out) = cli(&["site", "adopt-template", &site.machine, "role", &crowded]).await;
+        assert!(ok, "{out}");
+        let label: String = sqlx::query_scalar(
+            "SELECT COALESCE(local_name, machine_name)::text FROM roles \
+             WHERE tenant_id = $1 AND machine_name = $2",
+        )
+        .bind(site.tenant)
+        .bind(&crowded)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(label, format!("{crowded} 2"));
     });
 }
 
@@ -1018,9 +1112,12 @@ fn a_failed_creation_leaves_no_site_role_or_origin() {
         let left: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM tenant WHERE machine_name = $1), \
                     (SELECT COUNT(*) FROM tenant_domain WHERE hostname = $2), \
-                    (SELECT COUNT(*) FROM roles WHERE tenant_id IS NOT NULL \
-                       AND machine_name = $3), \
-                    (SELECT COUNT(*) FROM template_origin WHERE template_id = $3)",
+                    (SELECT COUNT(*) FROM roles r LEFT JOIN tenant t ON t.id = r.tenant_id \
+                       WHERE r.tenant_id IS NOT NULL AND r.machine_name = $3 \
+                         AND (t.id IS NULL OR t.machine_name = $1)), \
+                    (SELECT COUNT(*) FROM template_origin o \
+                       LEFT JOIN tenant t ON t.id = o.tenant_id \
+                       WHERE o.template_id = $3 AND (t.id IS NULL OR t.machine_name = $1))",
         )
         .bind(&machine)
         .bind(format!("{machine}.{BASE_DOMAIN}"))
@@ -1117,6 +1214,25 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
         .execute(&first.db)
         .await
         .unwrap();
+        // A row of an owner that ships nothing now goes at the next start; a
+        // row of a plugin that ships definitions but is not enabled here
+        // stays, as what it seeded stays while it is disabled.
+        let hash = "0".repeat(64);
+        for (owner, id) in [
+            ("trovato_retired", "retired.listing"),
+            ("trovato_media", "media.disabled_listing"),
+        ] {
+            sqlx::query(
+                "INSERT INTO catalogue_definition (kind, id, owner, sha256, recorded) \
+                 VALUES ('gather', $1, $2, $3, 0)",
+            )
+            .bind(id)
+            .bind(owner)
+            .bind(&hash)
+            .execute(&first.db)
+            .await
+            .unwrap();
+        }
         drop(first);
         let second = start_on(&db, plugins.path()).await;
         let label: String =
@@ -1128,8 +1244,19 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
             label, "Everything we have",
             "a start keeps the operator's edit"
         );
+        let kept: Vec<(String, String)> =
+            sqlx::query_as("SELECT owner::text, id::text FROM catalogue_definition WHERE recorded = 0")
+                .fetch_all(&second.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            kept,
+            [("trovato_media".to_string(), "media.disabled_listing".to_string())],
+            "the retired owner's row went, the disabled plugin's stayed"
+        );
         let after: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT owner, kind, id, sha256 FROM catalogue_definition ORDER BY kind, id",
+            "SELECT owner, kind, id, sha256 FROM catalogue_definition WHERE recorded <> 0 \
+             ORDER BY kind, id",
         )
         .fetch_all(&second.db)
         .await
@@ -1139,10 +1266,10 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
             "the shipped hashes are the code's, never the edit's"
         );
         for (owner, kind, id, state) in catalogue(&db.url()).await {
-            let expected = if id == "core.all_items" {
-                "edited"
-            } else {
-                "shipped"
+            let expected = match id.as_str() {
+                "core.all_items" => "edited",
+                "media.disabled_listing" => "missing",
+                _ => "shipped",
             };
             assert_eq!(state, expected, "{owner} {kind} {id}");
         }

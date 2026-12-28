@@ -2594,11 +2594,27 @@ fn an_owners_save_changes_no_role_of_anywhere_else() {
 
         // Other tests make network roles meanwhile, so of those this test
         // does not own it compares the grants on this type: all a save names.
-        // Other tests' sites made meanwhile hold copies of `network` (S4),
-        // so it compares the network's and `b`'s, the places it owns.
+        // Every role of every place but `a` is compared, but the copies of
+        // `network` that other tests' sites made meanwhile take (S4), which
+        // come and go with those sites: one statement, so one snapshot.
         let elsewhere = async || {
-            let mut grants = field_grants(&kind).await;
-            grants.retain(|(site, _, _)| site.is_none() || *site == Some(b.tenant));
+            let grants: Vec<(Option<Uuid>, Uuid, String)> = sqlx::query_as(
+                "SELECT r.tenant_id, r.id, p.permission::text FROM role_permissions p \
+                 JOIN roles r ON r.id = p.role_id \
+                 WHERE (starts_with(p.permission, 'view field ' || $1 || ' ') \
+                        OR starts_with(p.permission, 'edit field ' || $1 || ' ')) \
+                   AND r.tenant_id IS DISTINCT FROM $2 \
+                   AND NOT EXISTS (SELECT 1 FROM template_origin o \
+                       JOIN roles n ON n.tenant_id IS NULL AND n.machine_name = o.template_id \
+                       WHERE o.kind = 'role' AND o.role_id = r.id AND n.id = $3) \
+                 ORDER BY 1, 2, 3",
+            )
+            .bind(&kind)
+            .bind(a.tenant)
+            .bind(network)
+            .fetch_all(&app().db)
+            .await
+            .unwrap();
             (grants, held(network).await, site_grants(b.tenant).await)
         };
         let before = elsewhere().await;

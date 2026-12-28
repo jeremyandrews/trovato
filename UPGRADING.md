@@ -32,12 +32,19 @@ it added and what it took away.
 
 Every start now also records what the kernel and the enabled plugins ship (item
 types, gathers, text formats) with a hash of each. `trovato site catalogue`
-lists them and marks the ones edited on the network; nothing is overwritten.
+lists them and marks the ones edited on the network. Recording them changes no
+definition: an edited gather or text format stays as it is. A plugin's item type
+has its label, description and declared fields written again from the plugin at
+every start, as before this release, so an edit to those is not kept and the
+catalogue then lists the type as shipped.
 
 **Find out before you upgrade.** The roles page of the network,
-`/admin/people/roles` on the main site, lists the roles a new site will get a
-copy of: every role there but `anonymous`, `authenticated` and the
-administrator roles.
+`/admin/people/roles` on the main site, lists the roles a new site may get a copy
+of. It gets none of `anonymous`, `authenticated`, the administrator roles, or a
+role named `owner`, `author`, `moderator` or `system`, which every site has of
+its own. Of the rest, a copy holds only the permissions a site role may hold,
+and a role holding none of those (`oauth_admin`, which holds only `administer
+oauth clients`, or a role with no permission) is not copied.
 
 A role you would not want on new sites can be deleted from the network before
 you create them; deleting it later changes no site that already has a copy.
