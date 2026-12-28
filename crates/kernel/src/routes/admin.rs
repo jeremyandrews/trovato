@@ -822,7 +822,7 @@ async fn media_library(
 /// single use, so a request that passes gets the next one in the same response
 /// header. `add_field` is the content type field screen's trigger and asks
 /// what that screen's form asks
-/// ([`super::admin_content_type::type_admin_permission`]): `administer site`,
+/// ([`crate::services::type_admin::permission_here`]): `administer site`,
 /// and on a site's own host `administer site item types`, for that site's own
 /// types only. Every other trigger is the form pipeline's
 /// ([`super::item_form::ajax`]), held to whoever may open the form.
@@ -837,7 +837,7 @@ async fn ajax_callback(
     let mut admin_lang = state.default_language().to_string();
     let mut field_admin = None;
     if request.trigger == "add_field" {
-        let permission = super::admin_content_type::type_admin_permission();
+        let permission = crate::services::type_admin::permission_here();
         match super::helpers::require_permission_json(&state, &session, permission).await {
             Ok(user) => {
                 let prefs = super::admin_nav::Preferences::load(state.db(), user.id).await;
