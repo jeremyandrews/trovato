@@ -360,6 +360,7 @@ pub fn site_options() -> trovato_kernel::generate::GenerateOptions {
         users: 7,
         media: 0,
         tiles: 0,
+        menu_links: 0,
         seed: 1,
         batch: 1000,
         parallel: 1,

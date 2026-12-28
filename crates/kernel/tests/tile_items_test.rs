@@ -915,8 +915,8 @@ fn a_tile_item_saved_in_a_stage_is_refused() {
             .expect_err("a tile item was made in a stage");
         assert!(
             refused
-                .downcast_ref::<trovato_kernel::content::tile_kind::TileLiveOnly>()
-                .is_some(),
+                .downcast_ref::<trovato_kernel::content::kind::LiveOnly>()
+                .is_some_and(|r| r.kind == "tile"),
             "{refused:#}"
         );
         let item = tile_item(app, "basic", &marker, json!({ "body": "<p>Live</p>" })).await;
@@ -936,8 +936,8 @@ fn a_tile_item_saved_in_a_stage_is_refused() {
             .expect_err("a tile item was saved into a stage");
         assert!(
             refused
-                .downcast_ref::<trovato_kernel::content::tile_kind::TileLiveOnly>()
-                .is_some(),
+                .downcast_ref::<trovato_kernel::content::kind::LiveOnly>()
+                .is_some_and(|r| r.kind == "tile"),
             "{refused:#}"
         );
         let stored: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1")
@@ -979,7 +979,7 @@ fn only_who_manages_tiles_writes_a_tile_item() {
         assert!(
             !app.state
                 .items()
-                .may_create_type("basic", &editor, true)
+                .may_create_type("basic", &editor)
                 .await
                 .unwrap()
         );
@@ -1021,7 +1021,7 @@ fn only_who_manages_tiles_writes_a_tile_item() {
         assert!(
             app.state
                 .items()
-                .may_create_type("basic", &manager, false)
+                .may_create_type("basic", &manager)
                 .await
                 .unwrap()
         );
@@ -1129,6 +1129,7 @@ fn generate_writes_the_same_tile_items_for_one_seed() {
                 tags: 2,
                 users: 2,
                 media: 0,
+                menu_links: 0,
                 tiles: 17,
                 seed: 9,
                 batch: 5,

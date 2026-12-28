@@ -26,6 +26,11 @@
 //! - `--tiles` tile items (BG15 part 13), one of each of the eight tile types in
 //!   turn, each published on Live with one revision; with `--tiles 0` (the
 //!   default) the marker is the one a site generated before the option holds;
+//! - `--menu-links` menu link items in the `main` menu, ten to a branch: one at
+//!   the top and nine under it. Of every four, three lead to a post and one to a
+//!   path; one in twenty is disabled. Pages draw their menus from the
+//!   `menu_link` table, so none of them shows yet. With `--menu-links 0` (the
+//!   default) the marker is the one a site generated before the option holds;
 //! - the site marked installed, its front page set to `/blog`;
 //! - an `account.created` security event for every account, the
 //!   administrator's with `details.admin`, in the transaction that writes them.
@@ -33,8 +38,8 @@
 //! The `trovato_blog` plugin's own gathers give the site its listing (`/blog`), term
 //! pages (`/blog/tag/<slug>`) and feeds. Search vectors are built by the
 //! item trigger as each post is written. Comments are written with the
-//! comment triggers that update their post off: their text is not in the
-//! posts' search vectors, and each post is written with its comment count.
+//! triggers that fold a comment into its post off: their text is not in the
+//! posts' search vectors.
 //!
 //! It does nothing when the same site is already there, and refuses any other
 //! database that is not empty: a different generated site, a run that did not
@@ -71,6 +76,10 @@ pub struct GenerateOptions {
     /// turn. Left out of the marker when 0, as `media` is.
     #[serde(skip_serializing_if = "is_zero")]
     pub tiles: u64,
+    /// Menu link items in the `main` menu. Left out of the marker when 0, as
+    /// `media` is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub menu_links: u64,
     /// The seed every value is derived from.
     pub seed: u64,
     /// Rows per statement. Shapes no row, so not part of the marker.
@@ -224,9 +233,9 @@ fn media_sql(seed: u64, users: u64, words: &str) -> String {
            SELECT rev, id, author, title, status, fields, created, 'generated' FROM rows \
          ), items AS ( \
            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
-                             changed, promote, sticky, fields, comment_count, language, \
+                             changed, promote, sticky, fields, language, \
                              item_group_id) \
-           SELECT id, rev, type, title, author, status, created, created, 0, 0, fields, 0, 'en', id \
+           SELECT id, rev, type, title, author, status, created, created, 0, 0, fields, 'en', id \
            FROM rows \
          ) \
          INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
@@ -298,6 +307,46 @@ fn tiles_sql(seed: u64, users: u64, words: &str) -> String {
         item_id = id_sql(seed, "tile", "n"),
         rev_id = id_sql(seed, "tile_rev", "n"),
         author = id_sql(seed, "user", &format!("1 + (n * 3) % {users}")),
+    )
+}
+
+/// The statement writing menu links `$1..=$3` (`$2` the generator's clock) in
+/// the default site's `main` menu, with their one revision each.
+///
+/// Link `n` is the first of its ten at the top of the menu, or under that one.
+/// It leads to post `1 + (n * 13) % items`, or, for every fourth, to the path
+/// `/section-<n>`; every twentieth is disabled. What the links name is indexed
+/// afterwards ([`write_row_effects`]): a link's parent may be in another batch.
+fn menu_links_sql(options: &GenerateOptions, words: &str) -> String {
+    let seed = options.seed;
+    format!(
+        "WITH rows AS ( \
+           SELECT n, {link_id} AS id, {rev_id} AS rev, {author} AS author, \
+             'Link ' || n || ': ' || w[1 + (n * 19) % 64] || ' ' || w[1 + (n * 31 + 9) % 64] \
+               AS title, \
+             CASE WHEN n % 20 = 0 THEN 0 ELSE 1 END AS status, \
+             $2::bigint - n * 60 AS created, \
+             jsonb_strip_nulls(jsonb_build_object( \
+               'link', CASE WHEN n % 4 = 0 THEN jsonb_build_object('uri', '/section-' || n) \
+                 ELSE jsonb_build_object('target_item', {post_id}) END, \
+               'parent', CASE WHEN n % 10 <> 1 THEN {parent_id} END, \
+               'weight', n)) AS fields \
+           FROM generate_series($1::bigint, $3::bigint) n, (SELECT {words} AS w) lists \
+         ), rev AS ( \
+           INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+           SELECT rev, id, author, title, status, fields, created, 'generated' FROM rows \
+         ) \
+         INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                           changed, promote, sticky, fields, language, \
+                           item_group_id, menu_name) \
+         SELECT id, rev, 'menu_link', title, author, status, created, created, 0, 0, fields, \
+                'en', id, 'main' \
+         FROM rows",
+        link_id = id_sql(seed, "menu_link", "n"),
+        rev_id = id_sql(seed, "menu_link_rev", "n"),
+        author = id_sql(seed, "admin", "0"),
+        post_id = id_sql(seed, "item", &format!("1 + (n * 13) % {}", options.items)),
+        parent_id = id_sql(seed, "menu_link", "n - (n - 1) % 10"),
     )
 }
 
@@ -496,19 +545,17 @@ pub async fn generate(
                    || w[1 + (n * 11 + 2) % 64] || '.</p>', \
                  'format', 'filtered_html'), \
                'field_tags', jsonb_build_array(({tag_a})::text, ({tag_b})::text) \
-             ) AS fields, \
-             ($3::bigint / $4::bigint + CASE WHEN n <= $3::bigint % $4::bigint THEN 1 ELSE 0 END)::int \
-               AS comment_count \
-           FROM generate_series($1::bigint, $5::bigint) n, \
+             ) AS fields \
+           FROM generate_series($1::bigint, $3::bigint) n, \
                 (SELECT {words} AS w, {paragraphs} AS p) lists \
          ), rev AS ( \
            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
            SELECT rev, id, author, title, 1, fields, created, 'generated' FROM src \
          ) \
          INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
-                           changed, promote, sticky, fields, comment_count, language, \
+                           changed, promote, sticky, fields, language, \
                            item_group_id) \
-         SELECT id, rev, 'blog', title, author, 1, created, created, 0, 0, fields, comment_count, 'en', \
+         SELECT id, rev, 'blog', title, author, 1, created, created, 0, 0, fields, 'en', \
            id \
          FROM src",
         item_id = id_sql(seed, "item", "n"),
@@ -525,7 +572,7 @@ pub async fn generate(
         options,
         &progress,
         item_sql,
-        vec![now, i64::try_from(comments)?, i64::try_from(items)?],
+        vec![now],
     )
     .await
     .context("writing items")?;
@@ -534,7 +581,7 @@ pub async fn generate(
         rows: items,
         seconds: started.elapsed().as_secs_f64(),
     });
-    claim_unique_values(pool, options, &progress).await?;
+    write_row_effects(pool, "blog", options, &progress).await?;
     let started = Instant::now();
     let indexed = index_tags(pool, options, &progress).await?;
     if indexed > 0 {
@@ -546,69 +593,67 @@ pub async fn generate(
     }
 
     // Comments: comment `n` belongs to post `1 + (n - 1) % items`, so the
-    // newest posts have the most. With the comment triggers that write the
-    // post off: each would update the post's row once per comment, the
-    // search one to add the comment's text and the count one to add one to a
-    // `comment_count` the posts were written with already.
+    // newest posts have the most, and is a second older than the one before,
+    // so a post's first comment is the last of its numbers. Written as the
+    // move of the comment table writes them: with the triggers that fold a
+    // comment's words into its post off, for these statements alone, and the
+    // counts after.
     if comments > 0 {
         let started = Instant::now();
         let comment_sql = format!(
-            "INSERT INTO comment (id, item_id, author_id, body, body_format, status, created, changed, depth) \
-             SELECT {id}, {item}, {author}, \
-               '<p>Comment ' || n || ' on post ' || (1 + (n - 1) % $3::bigint) || '.</p>', \
-               'filtered_html', 1, $2::bigint - n, $2::bigint - n, 0 \
-             FROM generate_series($1::bigint, $4::bigint) n",
+            "WITH src AS ( \
+               SELECT {id} AS id, {rev} AS rev, {item} AS host, {author} AS author, \
+                 jsonb_build_object('body', jsonb_build_object( \
+                   'value', '<p>Comment ' || n || ' on post ' || (1 + (n - 1) % $3::bigint) || '.</p>', \
+                   'format', 'filtered_html')) AS fields, \
+                 $2::bigint - n AS created, \
+                 {thread} AS thread \
+               FROM (SELECT set_config('trovato.comment_move', 'on', true)) quiet, \
+                    generate_series($1::bigint, $5::bigint) n \
+             ), rev AS ( \
+               INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+               SELECT rev, id, author, '', 1, fields, created, 'generated' FROM src \
+             ) \
+             INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                               changed, promote, sticky, fields, language, item_group_id, \
+                               host_id, thread) \
+             SELECT id, rev, 'comment', '', author, 1, created, created, 0, 0, fields, 'en', id, \
+                    host, thread \
+             FROM src",
             id = id_sql(seed, "comment", "n"),
+            rev = id_sql(seed, "comment_rev", "n"),
             item = id_sql(seed, "item", "1 + (n - 1) % $3::bigint"),
             author = id_sql(seed, "user", &format!("1 + (n * 3) % {}", options.users)),
+            // Of a post's `total` comments, comment `n` is the one before
+            // `(n - 1) / items` others.
+            thread = segment_sql(
+                "($4::bigint / $3::bigint \
+                  + CASE WHEN (n - 1) % $3::bigint < $4::bigint % $3::bigint THEN 1 ELSE 0 END \
+                  - (n - 1) / $3::bigint)"
+            ),
         );
-        let extra = vec![now, i64::try_from(items)?];
-        let result = async {
-            for trigger in POST_TRIGGERS {
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "ALTER TABLE comment DISABLE TRIGGER {trigger}"
-                )))
-                .execute(pool)
-                .await?;
-            }
-            run_batches(
-                pool,
-                "comments",
-                comments,
-                options,
-                &progress,
-                comment_sql,
-                extra,
+        run_batches(
+            pool,
+            "comments",
+            comments,
+            options,
+            &progress,
+            comment_sql,
+            vec![now, i64::try_from(items)?, i64::try_from(comments)?],
+        )
+        .await
+        .context("writing comments")?;
+        for scope in [crate::aggregate::ALL, crate::aggregate::PUBLIC] {
+            sqlx::query(
+                "INSERT INTO item_aggregate (name, key, scope, value) \
+                 SELECT $1, host_id::text, $2, count(*) FROM item WHERE kind = 1 GROUP BY host_id \
+                 ON CONFLICT (name, key, scope) DO UPDATE SET value = EXCLUDED.value",
             )
-            .await
-        }
-        .await;
-        // Both, whatever happens to either: a trigger left off is a database
-        // that drifts.
-        let mut enabled = Ok(());
-        for trigger in POST_TRIGGERS {
-            let r = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "ALTER TABLE comment ENABLE TRIGGER {trigger}"
-            )))
+            .bind(crate::aggregate::COMMENTS)
+            .bind(scope)
             .execute(pool)
-            .await;
-            if let Err(e) = r
-                && enabled.is_ok()
-            {
-                enabled = Err(e);
-            }
-        }
-        match (result, enabled) {
-            (Err(e), Err(enable)) => {
-                return Err(e.context(format!(
-                    "writing comments; re-enabling the comment triggers failed too ({enable}), \
-                     and the next `trovato generate` turns them back on"
-                )));
-            }
-            (result, enabled) => {
-                result.context("writing comments")?;
-                enabled.context("re-enabling the comment triggers")?;
-            }
+            .await
+            .context("counting comments")?;
         }
         report.phases.push(PhaseReport {
             name: "comments",
@@ -660,6 +705,42 @@ pub async fn generate(
         });
     }
 
+    if options.menu_links > 0 {
+        let started = Instant::now();
+        // Every site has the menu; one whose setup has not run has no record.
+        sqlx::query(
+            "INSERT INTO menu (tenant_id, name, label) VALUES ($1, 'main', 'Main menu') \
+             ON CONFLICT (tenant_id, name) DO NOTHING",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .execute(pool)
+        .await
+        .context("making the main menu")?;
+        run_batches(
+            pool,
+            "menu links",
+            options.menu_links,
+            options,
+            &progress,
+            menu_links_sql(options, &words),
+            vec![now],
+        )
+        .await
+        .context("writing menu links")?;
+        write_row_effects(
+            pool,
+            crate::content::menu_link_kind::MENU_LINK_TYPE,
+            options,
+            &progress,
+        )
+        .await?;
+        report.phases.push(PhaseReport {
+            name: "menu links",
+            rows: options.menu_links,
+            seconds: started.elapsed().as_secs_f64(),
+        });
+    }
+
     // The site itself, and statistics for the planner.
     let started = Instant::now();
     progress("site settings and ANALYZE");
@@ -671,7 +752,7 @@ pub async fn generate(
     ] {
         crate::models::SiteConfig::set(pool, key, value).await?;
     }
-    sqlx::query("ANALYZE users, category_tag, item, item_revision, comment, file_managed")
+    sqlx::query("ANALYZE users, category_tag, item, item_revision, item_aggregate, file_managed")
         .execute(pool)
         .await?;
     report.phases.push(PhaseReport {
@@ -682,19 +763,21 @@ pub async fn generate(
     Ok(report)
 }
 
-/// The row side effects of the generated posts
+/// The row side effects of the generated items of type `item_type`
 /// ([`crate::content::item_write::apply_row_effects`]), which the batched
-/// inserts above do not run: when the `blog` type has a unique field, each
-/// post claims its values, and when it has a field that names items, each
-/// post's references are written, `options.batch` posts per transaction. A
-/// type with neither (the plugin's own) costs one read of its definitions.
-async fn claim_unique_values(
+/// inserts above do not run: when the type has a unique field, each item claims
+/// its values, and when it has a field that names items, each item's references
+/// are written, `options.batch` items per transaction. A type with neither (the
+/// plugin's own `blog`) costs one read of its definitions.
+async fn write_row_effects(
     pool: &PgPool,
+    item_type: &str,
     options: &GenerateOptions,
     progress: &(impl Fn(&str) + Send + Sync),
 ) -> Result<()> {
     let mut conn = pool.acquire().await?;
-    let definitions = crate::content::file_refs::load_field_definitions(&mut conn, "blog").await?;
+    let definitions =
+        crate::content::file_refs::load_field_definitions(&mut conn, item_type).await?;
     drop(conn);
     if crate::content::unique::unique_fields(&definitions).is_empty()
         && !crate::content::references::has_reference_fields(&definitions)
@@ -707,11 +790,12 @@ async fn claim_unique_values(
     loop {
         let mut tx = pool.begin().await?;
         let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
-            "SELECT id, fields FROM item WHERE type = 'blog' AND ($1::uuid IS NULL OR id > $1) \
+            "SELECT id, fields FROM item WHERE type = $3 AND ($1::uuid IS NULL OR id > $1) \
              ORDER BY id LIMIT $2",
         )
         .bind(after)
         .bind(batch)
+        .bind(item_type)
         .fetch_all(&mut *tx)
         .await?;
         let Some(last) = rows.last().map(|r| r.0) else {
@@ -723,13 +807,13 @@ async fn claim_unique_values(
                 None,
                 Some(crate::content::item_write::ItemRow {
                     id: *id,
-                    item_type: "blog",
+                    item_type,
                     fields,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )
             .await
-            .context("claiming the generated posts' unique values")?;
+            .context("writing the generated items' unique values and references")?;
         }
         tx.commit().await?;
         after = Some(last);
@@ -810,7 +894,7 @@ async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<
     // A migrated database starts with the anonymous user, the service accounts, the default site
     // and the Live stage tag, and nothing else any of these tables hold.
     let has_content: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM item) OR EXISTS (SELECT 1 FROM comment) \
+        "SELECT EXISTS (SELECT 1 FROM item) \
          OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000' AND service_kind IS NULL) \
          OR EXISTS (SELECT 1 FROM category_tag WHERE id <> $1) \
          OR EXISTS (SELECT 1 FROM file_managed) \
@@ -829,32 +913,30 @@ async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<
     Ok(false)
 }
 
-/// The comment triggers that write to the comment's post, off while comments
-/// are generated.
-const POST_TRIGGERS: [&str; 2] = ["trg_comment_search", "trigger_update_comment_count"];
-
-/// Re-enable the comment triggers a crashed run may have left off. Whether
-/// any was off.
-pub async fn repair_after_crash(pool: &PgPool) -> Result<bool> {
-    let mut repaired = false;
-    for trigger in POST_TRIGGERS {
-        let disabled: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'comment'::regclass \
-             AND tgname = $1 AND tgenabled = 'D')",
+/// SQL for [`crate::content::comment_kind::segment`] of the number `n`, for up
+/// to six digits: two billion comments on one post.
+fn segment_sql(n: &str) -> String {
+    let digit = |power: u64| {
+        format!(
+            "substr('0123456789abcdefghijklmnopqrstuvwxyz', (({n}) / {power} % 36)::int + 1, 1)"
         )
-        .bind(trigger)
-        .fetch_one(pool)
-        .await?;
-        if disabled {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "ALTER TABLE comment ENABLE TRIGGER {trigger}"
-            )))
-            .execute(pool)
-            .await?;
-            repaired = true;
-        }
+    };
+    let mut sql = String::from("CASE");
+    let mut digits = String::new();
+    let mut power = 1_u64;
+    for length in 1..=6 {
+        digits = if digits.is_empty() {
+            digit(power)
+        } else {
+            format!("{} || {digits}", digit(power))
+        };
+        power *= 36;
+        sql.push_str(&format!(
+            " WHEN ({n}) < {power} THEN '{length}' || {digits}"
+        ));
     }
-    Ok(repaired)
+    sql.push_str(" END");
+    sql
 }
 
 /// Run `sql` for every batch of `1..=total`, `options.parallel` statements at

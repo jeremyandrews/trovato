@@ -4,8 +4,9 @@
 //!
 //! Built from the same pieces the pure rule reads: the Kind step (content,
 //! the literal `item.kind = 0`, media, `item.kind = 5`, by the media rule
-//! of [`super::media`], and tiles, `item.kind = 6`, by the tile rule of
-//! [`super::tile`]), step 2's Internal stage rule, step
+//! of [`super::media`], tiles, `item.kind = 6`, by the tile rule of
+//! [`super::tile`], and, apart, menu links, `item.kind = 7`, by the rule of
+//! [`super::menu_link`]), step 2's Internal stage rule, step
 //! 4's published fast path and step 6's [`ROLE_GRANTS`], each
 //! grant read back from the viewer's permissions with
 //! [`super::decide::RoleGrant::granted_types`]. The agreement test
@@ -128,6 +129,7 @@ pub struct SiteRule {
     content: String,
     media: Option<String>,
     tile: Option<String>,
+    link: Option<(String, bool)>,
     reads_author: bool,
     content_reads_author: bool,
 }
@@ -159,6 +161,24 @@ impl SiteRule {
     /// from any group predicate, which governs content alone.
     pub fn tile_sql(&self) -> Option<&str> {
         self.tile.as_deref()
+    }
+
+    /// The menu link part, which [`Self::as_sql`] leaves out: what the rule
+    /// admits of menu link rows (BG15 part 18), with whether it reads the author
+    /// placeholder; `None` when it admits none. For a listing that asks for menu
+    /// links, so that no other listing's statement carries it.
+    ///
+    /// Exact for a viewer who may change the site's menus. For anyone else it
+    /// admits the enabled links to a content item of the site on Live, in no
+    /// group, that the content rule admits; a link to a path, to an item of
+    /// another kind, or to one a group or a plugin opens, is left to the item
+    /// check, so it never admits a row the check refuses. The caller filters the
+    /// site, as on every statement over `item`: the permission is the one of
+    /// where the statement runs.
+    pub fn link_sql(&self) -> Option<(&str, bool)> {
+        self.link
+            .as_ref()
+            .map(|(sql, reads)| (sql.as_str(), *reads))
     }
 
     /// Whether the expression reads the author placeholder, so its caller
@@ -202,7 +222,8 @@ pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 ///
 /// - the Kind step: a row of any kind but content, media and tile is refused
 ///   (every allowing branch carries `item.kind = 0`, `item.kind = 5` or
-///   `item.kind = 6`);
+///   `item.kind = 6`), and a menu link is admitted by [`SiteRule::link_sql`]
+///   alone;
 /// - step 2: an anonymous viewer is refused every Internal stage;
 /// - step 4: viewing a published item on a stage that is not Internal, with
 ///   `access content`;
@@ -241,6 +262,12 @@ pub fn site_rule_sql(
         },
         None => (None, false),
     };
+    let link = link_rule(viewer, op, author_param).map(|(l, reads)| {
+        match (not_internal(internal_stages), viewer.authenticated) {
+            (Some(n), false) => (format!("({n} AND {l})"), reads),
+            _ => (l, reads),
+        }
+    });
     // The tile rule (BG15 part 13), with step 2 as for media.
     let tile = tile_rule(viewer, op).map(|t| {
         match (not_internal(internal_stages), viewer.authenticated) {
@@ -263,6 +290,7 @@ pub fn site_rule_sql(
         content,
         media,
         tile,
+        link,
         reads_author: content_reads_author || media_reads_author,
         content_reads_author,
     }
@@ -391,9 +419,47 @@ fn media_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(Str
     }
 }
 
+/// The menu link rule ([`super::menu_link::step_link`]) over the `item` row, for
+/// menu link rows alone (the literal `item.kind = 7`), with whether it reads the
+/// author placeholder: [`SiteRule::link_sql`]. `None` when it admits no row.
+fn link_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(String, bool)> {
+    let links = crate::content::kind::menu_link_predicate_qualified();
+    let view = op == "view";
+    if !view && !super::menu_link::LINK_WRITES.contains(&op) {
+        return None;
+    }
+    if has_permission(viewer, crate::services::site_menu::permission_here()) {
+        return Some((links.to_string(), false));
+    }
+    if !view {
+        return None;
+    }
+    // Live is always Public, so the target's rule needs no Internal stage.
+    let (target_rule, reads_author) = content_rule(viewer, "view", None, author_param, "target");
+    if target_rule == "FALSE" {
+        return None;
+    }
+    let live = live_stage();
+    let field = crate::content::menu_link_kind::LINK;
+    Some((
+        format!(
+            "({links} AND item.status = 1 AND EXISTS (SELECT 1 FROM item_reference r \
+             JOIN item target ON target.id = r.target_id \
+             WHERE r.source_id = item.id AND r.field = '{field}' AND r.stage_id = {live} \
+             AND r.tenant_id = item.tenant_id AND target.tenant_id = item.tenant_id \
+             AND target.stage_id = {live} \
+             AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = target.type) \
+             AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
+             AND gc.target_id = target.id AND gc.kind = 'content') \
+             AND {target_rule}))"
+        ),
+        reads_author,
+    ))
+}
+
 /// "Used by an item the viewer may view" over the `item` row (a media row):
 /// a content item of the row's own site, on Live and in no group, whose Live
-/// values use it (an `item_reference` row) and which the content rule admits
+/// values use it (an `item_reference` row, not by a `Link`) and which the content rule admits
 /// to the viewer. `None` when the content rule admits no source. The item
 /// check also counts a source a group or a stage other than Live opens to the
 /// viewer ([`super::ItemFacts::used_by_viewable`]); this one leaves those to
@@ -414,7 +480,8 @@ pub fn used_by_viewable_sql(viewer: &ViewerFacts, author_param: &str) -> Option<
              AND NOT EXISTS (SELECT 1 FROM group_type gt WHERE gt.machine_name = src.type) \
              AND NOT EXISTS (SELECT 1 FROM group_relationship gc WHERE gc.target_type = 'item' \
              AND gc.target_id = src.id AND gc.kind = 'content') \
-             AND {source_rule})"
+             AND {by_value} AND {source_rule})",
+            by_value = crate::content::references::not_by_link("src", "r"),
         ),
         reads_author,
     ))

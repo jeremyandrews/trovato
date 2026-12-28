@@ -92,6 +92,8 @@ mod tests {
                 kind: crate::content::kind::TILE_CODE,
                 used_by_viewable: false,
                 host_viewable: false,
+                menu_permission: None,
+                target_viewable: false,
             },
             operation: operation.to_string(),
             stage: StageFacts::Found {

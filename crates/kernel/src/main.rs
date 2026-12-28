@@ -282,7 +282,7 @@ enum Commands {
         #[arg(
             long,
             value_enum,
-            conflicts_with_all = ["items", "comments", "tags", "users", "media", "tiles", "seed", "batch", "parallel"]
+            conflicts_with_all = ["items", "comments", "tags", "users", "media", "menu_links", "tiles", "seed", "batch", "parallel"]
         )]
         demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
@@ -299,6 +299,10 @@ enum Commands {
         /// mostly images, each owning one file row; no file is stored.
         #[arg(long, default_value_t = 0)]
         media: u64,
+        /// Menu link items in the main menu, one in ten at its top. No page
+        /// draws them yet.
+        #[arg(long, default_value_t = 0)]
+        menu_links: u64,
         /// Tile items of the eight tile types, one of each in turn, each
         /// published on Live.
         #[arg(long, default_value_t = 0)]
@@ -1380,6 +1384,7 @@ async fn main() -> Result<()> {
             tags,
             users,
             media,
+            menu_links,
             tiles,
             seed,
             batch,
@@ -1395,6 +1400,7 @@ async fn main() -> Result<()> {
                 tags,
                 users,
                 media,
+                menu_links,
                 tiles,
                 seed,
                 batch,
@@ -1438,9 +1444,6 @@ async fn run_generate_command(
     let state = AppState::new(&config)
         .await
         .context("failed to initialize application state")?;
-    if generate::repair_after_crash(state.db()).await? {
-        warn!("re-enabled the comment triggers a crashed generate run left off");
-    }
     println!("Generating {options:?}");
     let report = generate::generate(state.db(), &options, admin_password, |line| {
         println!("  {line}");
@@ -1612,6 +1615,13 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
         "Applied {} kernel and {} plugin migration(s).",
         applied.kernel, applied.plugins
     );
+    if applied.plugins > 0 {
+        // Running servers read again which functions the database has.
+        println!(
+            "{}",
+            bump_from_cli(&config, &[CacheKind::SitePlugins]).await
+        );
+    }
     Ok(())
 }
 
@@ -2748,7 +2758,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             .into_iter()
             .collect();
         storage.set_field_kinds(
-            content::field_kinds::load_for_cli(&config.plugins_dirs, &enabled).await,
+            content::field_kinds::load_for_cli(&pool, &config.plugins_dirs, &enabled).await,
         );
     }
 
@@ -5269,6 +5279,7 @@ mod generate_cli_tests {
             "--batch",
             "--parallel",
             "--media",
+            "--menu-links",
             "--tiles",
         ] {
             let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))

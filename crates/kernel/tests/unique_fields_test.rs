@@ -942,6 +942,7 @@ fn trovato_generate_claims_what_it_writes() {
             users: 1,
             media: 0,
             tiles: 0,
+            menu_links: 0,
             seed: 11,
             batch: 10,
             parallel: 1,

@@ -852,8 +852,8 @@ impl ContentTypeRegistry {
     }
 
     /// List all content types: every type an editor makes items of. The
-    /// comment type is none, nor is a tile type (BG15 part 13), drawn in
-    /// regions; each is found by its name ([`Self::get`]).
+    /// comment type is none, nor is the menu link type, nor a tile type (BG15
+    /// part 13), drawn in regions; each is found by its name ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let mut all: Vec<ContentTypeDefinition> = self
             .inner
@@ -862,6 +862,7 @@ impl ContentTypeRegistry {
             .filter(|(name, _v)| {
                 let kind = self.kind_of(name);
                 kind != crate::content::kind::COMMENT_KIND
+                    && kind != crate::content::kind::MENU_LINK_KIND
                     && kind != crate::content::kind::TILE_KIND
             })
             .map(|(_k, v)| v.def)
@@ -876,6 +877,25 @@ impl ContentTypeRegistry {
             );
         }
         all
+    }
+
+    /// The types of [`Self::list`] `user` may create an item of, as
+    /// [`crate::content::ItemService::may_create_type`] decides it: what every
+    /// list that offers to add content shows.
+    pub fn creatable_by(&self, user: &crate::tap::UserContext) -> Vec<ContentTypeDefinition> {
+        let media = crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user));
+        self.list()
+            .into_iter()
+            .filter(|t| {
+                if self.kind_of(&t.machine_name) == crate::content::kind::MEDIA_KIND {
+                    media
+                } else {
+                    user.can(&crate::content::type_permissions::create_permission(
+                        &t.machine_name,
+                    ))
+                }
+            })
+            .collect()
     }
 
     /// List all content types (async version for API compatibility).

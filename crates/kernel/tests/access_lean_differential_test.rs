@@ -29,7 +29,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
-use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
+use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestCaseError, TestRng, TestRunner};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use trovato_kernel::access::decide::{
@@ -41,6 +41,9 @@ use trovato_kernel::access::{
     Standing, ViewerFacts, decide_item_access,
 };
 use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
+use trovato_kernel::content::kind::{
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TILE_CODE,
+};
 use trovato_kernel::group::{RoleScope, normalize_operation};
 use trovato_kernel::models::role::well_known;
 use trovato_kernel::permission_model::{
@@ -213,6 +216,10 @@ fn some_of(pool: &[&'static str], max: usize) -> impl Strategy<Value = Vec<Strin
         .prop_map(|v| v.into_iter().map(str::to_string).collect())
 }
 
+/// A viewer whose permissions are drawn without regard to the item and the
+/// operation. `facts()`, which sees both, adds one that fits them in a share
+/// of draws: one that decides a media create, a comment create or the
+/// viewer's own content is otherwise too rare to be reached on every run.
 fn viewer() -> impl Strategy<Value = ViewerFacts> {
     let perms = prop::collection::vec(prop::sample::select(site_permissions()), 0..=4);
     (
@@ -274,21 +281,30 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         )
 }
 
+/// The permissions a menu link names: a single site's and a hosted site's.
+const MENU_PERMISSIONS: [&str; 2] = ["administer menus", "administer site menus"];
+
+/// The operations the menu link rule knows, the view most of all.
+const LINK_OPERATIONS: [&str; 6] = ["view", "view", "create", "edit", "update", "delete"];
+
 fn item() -> impl Strategy<Value = ItemFacts> {
     (
         uuid(),
         prop::sample::select(ITEM_TYPES.to_vec()),
         uuid(),
         prop::bool::weighted(0.5),
-        // Content most draws; media (decided by the media rule), a comment
-        // (by the comment rule) and a tile (by the tile rule) one in nine
-        // each; otherwise a registered kind or any other code, which the Kind
-        // step denies alike.
+        // Content most draws; media (decided by the media rule) and a comment
+        // (by the comment rule) one in ten each, a menu link (by the menu link
+        // rule) one in twelve and a tile (by the tile rule) one in twenty five,
+        // which `facts()` gives an operation and a permission of their rule in
+        // four draws of ten; otherwise a registered kind or any other code,
+        // which the Kind step denies alike.
         prop_oneof![
-            30 => Just(0_i16),
+            32 => Just(0_i16),
             5 => Just(5_i16),
             5 => Just(1_i16),
-            5 => Just(6_i16),
+            4 => Just(7_i16),
+            2 => Just(6_i16),
             1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
@@ -297,9 +313,27 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         // The item it is on is one the viewer may view: read by the comment
         // rule alone.
         prop::bool::weighted(0.7),
+        // The permission a menu link names, none for one of another site, and
+        // whether the viewer may follow it: read by the menu link rule alone.
+        (
+            prop::option::weighted(
+                0.9,
+                prop::sample::select(MENU_PERMISSIONS.to_vec()).prop_map(str::to_string),
+            ),
+            prop::bool::weighted(0.7),
+        ),
     )
         .prop_map(
-            |(id, t, author_id, published, kind, used_by_viewable, host_viewable)| ItemFacts {
+            |(
+                id,
+                t,
+                author_id,
+                published,
+                kind,
+                used_by_viewable,
+                host_viewable,
+                (menu_permission, target_viewable),
+            )| ItemFacts {
                 id,
                 item_type: t.to_string(),
                 author_id,
@@ -307,6 +341,8 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 kind,
                 used_by_viewable,
                 host_viewable,
+                menu_permission,
+                target_viewable,
             },
         )
 }
@@ -460,6 +496,55 @@ fn plugins() -> impl Strategy<Value = Vec<PluginVerdict>> {
     prop::collection::vec(verdict, 0..=3)
 }
 
+/// An operation and a media permission that decides it on a media item, for
+/// the share of media items `facts()` gives a fitting permission: each media
+/// step that allows by a permission, `MediaCreate` included, is then expected
+/// about a hundred times or more in 20,000 cases. `MediaUsedBy`, which no
+/// permission decides and which any fitting view permission comes before, is
+/// left to the unfitted draws. `edit own media` and `delete own media` decide
+/// only for the item's author.
+const MEDIA_FITS: [(&str, &str); 10] = [
+    ("view", "administer media"),
+    ("view", "access media overview"),
+    ("view", "edit any media"),
+    ("create", "create media"),
+    ("create", "create media"),
+    ("create", "administer media"),
+    ("update", "edit any media"),
+    ("edit", "edit own media"),
+    ("delete", "delete any media"),
+    ("delete", "delete own media"),
+];
+
+/// An operation and a comment permission that decides it on a comment item,
+/// as [`MEDIA_FITS`]. A comment create also needs no plugin to answer Deny or
+/// Grant, which leaves about two cases in five, as does every other
+/// operation but view, so the pairs lean to create and to the any
+/// permissions. `edit own comments` and `delete own comments` decide only for the
+/// comment's author.
+const COMMENT_FITS: [(&str, &str); 10] = [
+    ("create", "post comments"),
+    ("create", "post comments"),
+    ("create", "post comments"),
+    ("update", "edit any comment"),
+    ("edit", "edit any comment"),
+    ("delete", "delete any comment"),
+    ("view", "administer comments"),
+    ("edit", "edit own comments"),
+    ("delete", "delete own comments"),
+    ("delete", "administer comments"),
+];
+
+/// An operation and a tile permission that decides it on a tile item (BG15
+/// part 13), as [`MEDIA_FITS`].
+const TILE_FITS: [(&str, &str); 5] = [
+    ("view", "administer site tiles"),
+    ("create", "administer site tiles"),
+    ("update", "administer site"),
+    ("edit", "administer site tiles"),
+    ("delete", "administer site"),
+];
+
 fn facts() -> impl Strategy<Value = AccessFacts> {
     (
         prop_oneof![
@@ -477,12 +562,53 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
         // the operations no group governs are left out.
         prop::bool::weighted(0.33),
         (group_type(), group_type(), standing()),
+        // A permission that fits the operation and the item (B575bl): drawn
+        // independently, the permissions that decide a media or comment
+        // create or an author's own content are too rare to reach every run.
+        (prop::bool::weighted(0.4), any::<prop::sample::Index>()),
     )
         .prop_map(
-            |(op, viewer, mut item, stage, mut groups, plugins, own, nested, extra)| {
+            |(op, mut viewer, mut item, stage, mut groups, plugins, own, nested, extra, fit)| {
+                let mut op = op;
                 // The viewer's own item, more often than three ids would give.
                 if own {
                     item.author_id = viewer.id;
+                }
+                // In four draws of ten, a media item, a comment, a menu link or a tile comes with
+                // an operation and a permission of its rule that decides it,
+                // and the viewer's own content item with a permission that
+                // grants the operation on their own items: `view own
+                // unpublished content` for a view of an unpublished one,
+                // `{op} own content` or `{op} own {type}` otherwise. The
+                // other six are left as drawn, so every other combination is
+                // still generated.
+                let (fitting, pick) = fit;
+                if fitting && item.kind == MEDIA_CODE {
+                    let (fit_op, permission) = *pick.get(&MEDIA_FITS);
+                    op = fit_op;
+                    viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == COMMENT_CODE {
+                    let (fit_op, permission) = *pick.get(&COMMENT_FITS);
+                    op = fit_op;
+                    viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == MENU_LINK_CODE {
+                    op = LINK_OPERATIONS[pick.index(LINK_OPERATIONS.len())];
+                    viewer
+                        .permissions
+                        .push(MENU_PERMISSIONS[pick.index(2)].to_string());
+                } else if fitting && item.kind == TILE_CODE {
+                    let (fit_op, permission) = *pick.get(&TILE_FITS);
+                    op = fit_op;
+                    viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == CONTENT_CODE && own {
+                    let permission = if op == "view" && !item.published {
+                        "view own unpublished content".to_string()
+                    } else if pick.index(2) == 0 {
+                        format!("{op} own content")
+                    } else {
+                        format!("{op} own {}", item.item_type)
+                    };
+                    viewer.permissions.push(permission);
                 }
                 if nested
                     && let GroupAccessFacts::Read {
@@ -523,7 +649,6 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
 // What the generated cases covered
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
 struct Counts {
     cases: u64,
     /// By the step's position in `EVERY_STEP`.
@@ -547,6 +672,25 @@ struct Counts {
     /// group clauses for the item's own type, the content clauses for the
     /// groups it is listed in) is held only through the floor.
     floor_decides: u64,
+}
+
+// Written out: `Default` is derived for arrays of at most 32 elements, and
+// `EVERY_STEP` holds more steps than that.
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            cases: 0,
+            steps: [0; EVERY_STEP.len()],
+            private_group: 0,
+            internal_stage: 0,
+            plugin_deny: 0,
+            unpublished: 0,
+            nested_group_item: 0,
+            bypass_viewer: 0,
+            floor_reached: 0,
+            floor_decides: 0,
+        }
+    }
 }
 
 /// The permissions the rule's clauses read for `op` (normalized) on an item
@@ -759,6 +903,9 @@ steps!(
     CommentPluginGrant,
     CommentPluginDeny,
     CommentDeny,
+    LinkAdminister,
+    LinkFollow,
+    LinkDeny,
     TileAdminister,
     TileDeny,
 );
@@ -795,12 +942,22 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     };
     let oracle = RefCell::new(oracle);
     let counts = RefCell::new(Counts::default());
-    // PROPTEST_CASES sets the number of cases (256 when unset).
-    let config = Config {
+    // PROPTEST_CASES sets the number of cases (256 when unset). The seed is
+    // random on each run unless PROPTEST_RNG_SEED sets it; it is drawn here
+    // so it can be printed, and a failure is repeated by running again with
+    // the line below.
+    let mut config = Config {
         failure_persistence: None,
         ..Config::default()
     };
+    let seed = match config.rng_seed {
+        RngSeed::Fixed(seed) => seed,
+        RngSeed::Random => rand::random(),
+    };
+    config.rng_seed = RngSeed::Fixed(seed);
     let cases = config.cases;
+    let repeat = format!("repeat this run with PROPTEST_RNG_SEED={seed} PROPTEST_CASES={cases}");
+    println!("{repeat}");
     let mut runner = TestRunner::new(config);
     let result = runner.run(&facts(), |facts| {
         let lean = oracle.borrow_mut().ask(&facts);
@@ -812,7 +969,7 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         }
     });
     if let Err(e) = result {
-        panic!("{e}");
+        panic!("{e}\n{repeat}");
     }
 
     let counts = counts.into_inner();
@@ -838,7 +995,7 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         // thousand cases is not chance but a generator that stopped making it.
         assert!(
             counts.cases < 1000 || pct(n) >= 25.0,
-            "the generator should give {what} in a quarter of cases, not {:.1}%",
+            "the generator should give {what} in a quarter of cases, not {:.1}%; {repeat}",
             pct(n)
         );
     }
@@ -854,7 +1011,7 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
         // Each is biased to a quarter of cases or more (B480).
         assert!(
             counts.cases < 1000 || pct(n) >= 20.0,
-            "the generator should give {what} in a quarter of cases, not {:.1}%",
+            "the generator should give {what} in a quarter of cases, not {:.1}%; {repeat}",
             pct(n)
         );
     }
@@ -870,17 +1027,24 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     );
     assert!(
         counts.cases < 1000 || pct(n) >= 4.0,
-        "the generator should give the anonymous floor deciding in about 6% of cases, not {:.1}%",
+        "the generator should give the anonymous floor deciding in about 6% of cases, not {:.1}%; {repeat}",
         pct(n)
     );
-    // Every step is reached once the run is big enough to expect it: the
-    // rarest (a comment created) decides about 0.05% of cases, so 20,000
-    // expect about ten.
+    // Every step is reached once the run is big enough to expect it. Over
+    // fifty runs of 20,000 (B575bl) the rarest, MediaUsedBy, decided 64
+    // cases on average and never fewer than 51; RoleOwnUnpublished, CommentAny
+    // and CommentCreate averaged 77, 79 and 93. A step expected 64 times
+    // misses a run by chance fewer than once in 10^27 (e^-64), so a miss is a
+    // generator or a rule that stopped reaching the step. Without the
+    // fitting permissions of `facts()` CommentCreate averaged 12 and
+    // MediaCreate 20, and before the media and comment permissions were drawn
+    // apart from the pool MediaCreate averaged 4.2, so a run missed it about
+    // once in 70 (e^-4.2).
     if counts.cases >= 20_000 {
         for &step in EVERY_STEP {
             assert!(
                 counts.steps[step_index(step)] > 0,
-                "no generated case was decided by {step:?}"
+                "no generated case was decided by {step:?}; {repeat}"
             );
         }
     }
@@ -967,6 +1131,8 @@ fn own_unpublished_line(author: &str) -> String {
             kind: 0,
             used_by_viewable: false,
             host_viewable: false,
+            menu_permission: None,
+            target_viewable: false,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1088,6 +1254,8 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 kind: i16::try_from(i).expect("a small index"),
                 used_by_viewable: i == 9,
                 host_viewable: i == 10,
+                menu_permission: (i == 13).then(|| "menu permission".to_string()),
+                target_viewable: i == 14,
             },
             stage: if i == 12 {
                 StageFacts::Missing

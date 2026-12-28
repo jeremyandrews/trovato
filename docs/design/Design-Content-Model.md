@@ -70,8 +70,9 @@ them with the type.
 | `comment_mode` | TEXT | A per item override of the type's comment setting. |
 | `retention_days` | INTEGER | A per item retention period. |
 | `tenant_id` | UUID | The site the row belongs to. |
-| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 6 tile. A copy of its type's kind, set by a database trigger. |
+| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 6 tile, 7 menu link. A copy of its type's kind, set by a database trigger. |
 | `host_id` | UUID | A comment's host: the item it is on. References `item(id)` and goes with it. NULL for every other kind. |
+| `menu_name` | VARCHAR(64) | The menu a menu link item is in, by the name of its `menu` record. NULL for every other kind, which a check holds. |
 | `thread` | TEXT | A comment's place in its host's thread: one segment per level joined by `.`, so that keys sort into thread order. NULL for every other kind. |
 
 ### Item kinds
@@ -90,8 +91,9 @@ items in the one `item` table, told apart by a kind. A type has a kind
 | `profile` | 4 |
 | `media` | 5 |
 | `tile` | 6 |
+| `menu_link` | 7 |
 
-The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so is `tile` (BG15 part 13).
+The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so are `tile` (BG15 part 13), whose eight types the kernel seeds, and `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds.
 
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
@@ -102,14 +104,29 @@ kind is refused, and so is changing a type's kind once it has items (a
 always `content`; a site's own type is content. `item_search_vector` returns an
 empty vector for a kind whose `item_kind.searchable` is false (all but `content` and `comment` as seeded).
 
-Every gather, feed and item listing in `models::Item` returns content only
-unless it asks for another kind. The predicate is the literal SQL text
+Every listing of the site's content (gathers, feeds, search, the sitemap, the
+static index, autocomplete, the dashboard, the listings in `models::Item`)
+returns content only unless it asks for another kind. The predicate is the literal SQL text
 `kind = 0` (`content::kind::listable_predicate()`), never a bound parameter, so
 a generic plan can still prove a partial index; it is added beside the site
 filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
 not listings and stay unfiltered. The design is in
-[everything-is-an-item.md](everything-is-an-item.md#item-kinds).
+[everything-is-an-item.md](everything-is-an-item.md#item-kinds), with
+[every statement over `item`](everything-is-an-item.md#every-statement-over-item)
+and why it is a listing or not.
+
+Three more things are content's alone:
+
+- **The address.** `/item/{id}` answers 404 for another kind, or 301 to the
+  address of a comment, a tag or a profile when the viewer may open it.
+- **The item taps.** A plugin hears of content, and of another kind only when
+  its manifest names it in `item_tap_kinds`
+  ([plugin-development.md](../plugin-development.md#items-of-other-kinds)).
+- **Stages.** A save in a stage, or a move to one, of an item of another kind
+  is refused with a message that names the kind (`content::kind::LiveOnly`):
+  on the form, 409 from the API, a conflict from MCP and
+  `ERR_ITEM_INVALID_FIELDS` from a plugin's `save-item`.
 
 ### Comment items
 
@@ -259,7 +276,7 @@ stored shape, and the one place that knows each shape is
 | `Integer`, `Float`, `Boolean` | A JSON number or boolean. |
 | `RecordReference` | A UUID string, or an object holding `target_id`. |
 | `CategoryReference(category)` | A JSON array of tag UUID strings, whatever the field's cardinality. |
-| `Link` | `{"uri": "...", "title": "...", "new_tab": true}`, the last two left out when empty. |
+| `Link` | `{"uri": "...", "title": "...", "new_tab": true}`, the last two left out when empty. In place of `uri` it may name an item of the site, `{"target_item": "<uuid>"}`, and then prints that item's address as it is now, in the language of the page, to who may see the item. A value with both is refused. |
 | `Telephone` | `{"value": "as entered", "e164": "+..."}`, `e164` left out when no country prefix is recognisable. |
 | `DateTime` | `{"value": "2026-12-01T22:00", "zone": "America/New_York", "utc": "2026-12-02T03:00:00Z"}`: a wall clock time (`YYYY-MM-DDTHH:MM[:SS]`), an IANA zone and the UTC instant. A writer sends `value` and `zone`; the kernel computes `utc` on every write and ignores one it is sent. A zone the database does not know, a missing zone and a local time inside a spring forward gap are refused; a time that happens twice (a fall back overlap) is the earlier instant. Gather sorts and compares by `utc`; search does not index it. |
 | `Compound`, `Blocks` | A JSON array of `{type, weight, data}` sections. |
@@ -462,7 +479,9 @@ deletes its rows. It is a lookup index, rebuildable from the fields, never a
 second source of truth (`content::references`). Its rows come
 from `RecordReference` fields, and from `File` fields and `/files/` paths
 embedded in any text (through the media item that owns the file); `Media` and
-`Link` values that name an item join later ([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#the-item-reference-index)).
+A `Link` value that names an item (`target_item`) is indexed too. Its row
+does not open a media item to the people who see the page, as the row of a
+`File` field does: a link shows nothing of what it leads to.
 
 **What a row means.** A reference value is a uuid string, `{"target_id": …}`
 or `{"value": …}`, or a list of those; each names one target. A row is
@@ -542,6 +561,24 @@ On a moderated type a save over a published item may only add a draft
 revision. Then the item row, its alias, its file references and the search
 index keep the published revision, and the update taps do not fire.
 
+**Config import** writes items with SQL of its own
+(`config_storage/direct.rs`, `save_item`) and keeps the same promise: an item
+it creates or changes gets a version, which becomes the current one in the
+same transaction, whatever the item's type. Its author is the `system` account
+of the item's site and its log line is `Config import`. On a moderated type it
+holds the state the workflow gave the item. An item the file leaves as it is
+gets none, so importing the same files again adds nothing. A change of
+anything the file sets counts, the status or `promote` as much as the words.
+
+**Words that no version holds.** Something else may have changed the row
+alone: an import by a release before this rule, or SQL. Before it overwrites
+such an item, the import records the stored words as a version
+(`Item::keep_words`, the database function `keep_item_words`), so the history
+holds both. The function dates that version after the current one and before
+any draft that is ahead of it, so a waiting draft stays the item's latest
+version. The migration `versions_for_item_words` did the same once for every
+item earlier imports left.
+
 Loading goes through the same service. Items are cached per server in
 memory. A write drops its item from the cache of its own server and bumps the
 `Items` cache generation, which tells every other server to clear its item
@@ -589,7 +626,7 @@ is the answer:
    on each page, stopping at the first page with one the viewer may view.
    Every create of a media type asks the media rule's create
    (`ItemService::may_create_type` at the routes, the tools and the item host
-   API, and the create itself), never `create content` or `create {type}
+   API, and the create itself), never `create {type}
    content`; a media item's translation is an edit of it, never `translate
    content`. A gather that lists media is read by the access scan for a
    viewer who does not see every media item, because the SQL form of "used
@@ -604,7 +641,13 @@ is the answer:
    allows), then `administer comments`, `edit any comment` or `delete any
    comment`, `edit own comments` or `delete own comments` for its signed in
    author, and `post comments` to create one. The SQL forms of the rule admit
-   no comment row, since nothing lists comment items yet. No
+   no comment row, since nothing lists comment items yet. A menu link item
+   (kind `menu_link`, code 7) is decided by the menu link rule (BG15 part 18,
+   `crate::access::menu_link`), after the same two stage denials: to make,
+   change or delete it, the viewer must hold the permission that changes the
+   menus of its site (`services::site_menu::permission_here`), who also see
+   every link of it; anybody else sees an enabled link they may follow, one to
+   an item they may view or to a path nothing closes to them. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
@@ -666,7 +709,7 @@ media`, and their own for anyone else signed in.
 | Gather | `GatherQueryBuilder::add_access_predicate`, `add_select_fields` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
 | `GET /api/v1/items`, MCP `list_items` | `ItemService::list_filtered` | over approximation of the published items (group predicate), then `check_access` |
 | `GET /api/v1/items/{type}` | `Item::list_of_type` | over approximation (group predicate), then `check_access` |
-| `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |
+| `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates`; `reference_candidates` for a field whose declared target is a type of another kind | over approximation of the published items (content only, or the target's kind; group predicate), then `check_access`, and for media what the viewer may browse |
 | Front page | `Item::list_promoted` | over approximation (published, promoted, Live), then `check_access` |
 | Plugin `query-items` | `Item::list_filtered_on_stages` | over approximation (requested stages), then `check_access` for a user |
 | Series and book listings (plugins) | `trovato_series` `tap_item_view`, `trovato_book` `load_book`, `load_books`: plugin `query-raw` | over approximation (type, status, a JSON field, a plugin table), then `visible-items`, which decides each id with `ItemService::access_batch` |

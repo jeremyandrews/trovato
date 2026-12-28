@@ -3,7 +3,7 @@
 //!
 //! A tile type is a network item type of kind `tile` whose
 //! `settings.tile.renderer` names one of the kernel's renderers
-//! ([`TileRenderer`]). `20261231203152_tile_kind.sql` seeds one type per tile
+//! ([`TileRenderer`]). `20270101035358_tile_kind.sql` seeds one type per tile
 //! type the `tile` table knows ([`TILE_TYPES`]), and a type's fields hold what
 //! a tile row keeps in its untyped `config`, one field per key
 //! ([`CONFIG_FIELDS`]):
@@ -36,7 +36,8 @@
 //! [`check_values`] on every write path with the other field checks.
 //!
 //! Tile items are Live only for now: `ItemService` refuses to save one in a
-//! stage ([`TileLiveOnly`]), until tiles in stages (BG15 part 26).
+//! stage ([`super::kind::LiveOnly`], as every kind but content), until tiles
+//! in stages (BG15 part 26).
 
 use serde_json::{Map, Value, json};
 use trovato_sdk::types::FieldDefinition;
@@ -128,7 +129,7 @@ impl TileRenderer {
     }
 }
 
-/// The tile types `20261231203152_tile_kind.sql` seeds, each with its
+/// The tile types `20270101035358_tile_kind.sql` seeds, each with its
 /// renderer: one for every `tile_type` a row of `tile` can have.
 pub const TILE_TYPES: [(&str, TileRenderer); 8] = [
     ("basic", TileRenderer::Text),
@@ -498,19 +499,6 @@ pub fn check_values(
     }
     errors
 }
-
-/// A tile item was to be saved in a stage, or moved to one: tile items are
-/// Live only until tiles in stages (BG15 part 26).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TileLiveOnly;
-
-impl std::fmt::Display for TileLiveOnly {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("tile items are saved on Live only")
-    }
-}
-
-impl std::error::Error for TileLiveOnly {}
 
 /// Refuse a tile type whose settings name no renderer the kernel has.
 ///
