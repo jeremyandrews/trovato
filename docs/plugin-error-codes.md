@@ -120,6 +120,19 @@ read from cron or the queue without `item_background`.
 | -80 | `ERR_QUERY_INVALID` | The definition is refused: `stage_aware = false` on content, an include, `semantic_similarity`, a plugin-table base joining content, a `url` filter other than `equals` or `in`, or anything the gather validator rejects | The host log names the reason; see `docs/design/plugin-query-surface.md` |
 | -81 | `ERR_QUERY_BOUND` | More than 100 rows per call, 32 filters (grouped ones and `having` included), 8 sorts, 3 relationships, filter groups nested past 3, or more than 8 `group_by` columns or aggregates | Page with `page`, or split the query |
 
+## Vote Errors
+
+Returned by `host::cast_vote` and `host::retract_vote` (`trovato:kernel/vote`,
+added by BG172). They also return `-12` when the write fails and `-14` for a
+request that is not valid JSON.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -116 | `ERR_VOTE_NOT_FOUND` | No such vote kind or target, or the user may not view the target | Answer as for a missing page |
+| -117 | `ERR_VOTE_DENIED` | Not signed in, no `vote <kind>`, the user's own content, or a call from cron, a queue worker or a `tap_vote` handler | Offer the vote only where it is allowed |
+| -118 | `ERR_VOTE_INVALID` | The value or reaction does not fit the kind, or the kind takes no votes on this target | Fix the request or the kind |
+| -119 | `ERR_VOTE_RATE_LIMITED` | Over 60 casts, changes and retracts a minute | Ask the user to wait |
+
 ## Vocabulary Errors
 
 Returned by `host::create_owned_vocabulary` and `host::list_owned_vocabularies`

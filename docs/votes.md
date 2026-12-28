@@ -124,6 +124,26 @@ Statuses: 400 for a bad value, 401 when not signed in, 403 for a missing
 permission or the author rule, 404 for an unknown kind or a target the caller
 may not view, 429 over the rate limit.
 
+## From a plugin
+
+A plugin that declares the `vote` host interface casts and retracts the acting
+user's own vote, by the rules above. It is the way for a page of plain forms,
+as the REST routes need a script for the token header.
+
+```rust
+use trovato_sdk::types::VoteRequest;
+
+let answer = host::cast_vote(&VoteRequest::comment("helpful", &comment_id).value(1.0))?;
+let answer = host::retract_vote(&VoteRequest::comment("helpful", &comment_id))?;
+```
+
+Both return what `PUT` and `DELETE` answer. A refusal is `-116` (no such kind or
+target, or one the user may not view), `-117` (not allowed), `-118` (the ballot
+or the target does not fit) or `-119` (rate limit). No call names another voter;
+cron and queue workers act for no person and cannot vote, and neither can a
+`tap_vote` handler. Totals and the user's own votes are read with the `query`
+interface, as under Gather below.
+
 ## The tap
 
 `tap_vote` is called after the transaction commits, on every cast, change and
