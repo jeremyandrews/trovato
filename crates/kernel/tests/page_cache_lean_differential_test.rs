@@ -221,17 +221,17 @@ struct ReqSpec {
 
 fn req_spec() -> impl Strategy<Value = ReqSpec> {
     (
-        prop_oneof![8 => 0..2usize, 1 => 2..4usize],
+        prop_oneof![10 => Just(0usize), 2 => Just(1usize), 1 => 2..4usize],
         0..3usize,
-        prop_oneof![10 => 0..3usize, 1 => 3..6usize],
-        prop_oneof![10 => 0..3usize, 1 => 3..5usize],
+        prop_oneof![10 => Just(0usize), 3 => 1..3usize, 1 => 3..6usize],
+        prop_oneof![12 => Just(0usize), 2 => 1..3usize, 1 => 3..5usize],
         prop_oneof![10 => Just(0usize), 2 => Just(1usize), 1 => 2..5usize],
         prop_oneof![8 => 0..3usize, 2 => 3..7usize],
         prop::bool::weighted(0.1),
-        any::<bool>(),
         prop::bool::weighted(0.2),
+        prop::bool::weighted(0.1),
         prop::bool::weighted(0.2),
-        prop::bool::weighted(0.15),
+        prop::bool::weighted(0.1),
     )
         .prop_map(
             |(
@@ -601,7 +601,7 @@ fn step() -> impl Strategy<Value = Step> {
 fn run_strategy() -> impl Strategy<Value = (u64, Vec<Step>)> {
     (
         prop::sample::select(vec![0u64, 600]),
-        prop::collection::vec(step(), 1..24),
+        prop::collection::vec(step(), 1..32),
     )
 }
 
