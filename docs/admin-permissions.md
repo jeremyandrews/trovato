@@ -188,7 +188,9 @@ implicitly, like every permission here.
 | `/admin/content/files` | GET | `access files` |
 | `/admin/content/files/{id}` | GET | `access files` |
 | `/admin/content/files/{id}/delete` | POST | `administer files` |
-| `/admin/media` | GET | `access files` |
+| `/admin/content/media` | GET | `access media overview` |
+| `/media` | GET | `access media overview`; the same list in the site's theme |
+| `/admin/media` | GET | none: it only redirects to `/admin/content/media` |
 
 ### Media items
 
@@ -202,7 +204,7 @@ holds the four of someone who uploads: `access media overview`, `create media`,
 
 | Permission | Grants |
 |---|---|
-| `access media overview` | see every media item of the site, published or not (what the media library and the picker will list, when they are built) |
+| `access media overview` | see every media item of the site, published or not (what the media library lists, and the picker will when it is built) |
 | `create media` | create media items of any type |
 | `edit own media` | edit the media items you uploaded |
 | `edit any media` | see and edit every media item of the site |

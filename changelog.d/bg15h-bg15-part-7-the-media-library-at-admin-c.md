@@ -1,1 +1,1 @@
-**Behavior change:** `/admin/media` redirects to the new media library at `/admin/content/media`, which lists every media item of the site as a grid or a table and asks `access media overview` instead of `access files`; `/media` shows the same list in the site theme.
+**Behavior change:** `/admin/media` redirects to the new media library, `/admin/content/media`, which lists every media item as a grid or a table and asks `access media overview`; `/media` shows the same list in the site theme.

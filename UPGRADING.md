@@ -7,6 +7,30 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## The media library takes `/media` and `/admin/content/media`
+
+**Who this affects:** a site with a page of its own at `/media`, and a site
+where someone browses media with `access files` alone.
+
+**What changed:** `/admin/content/media` lists every media item of the site, and
+`/media` shows the same list in the site's theme. Both ask `access media
+overview`. `/admin/media` redirects to the first.
+
+- An item, a gather or a redirect at the address `/media` is no longer reached:
+  the media library answers there. Give the page another address before you
+  upgrade.
+- The older list at `/admin/media` asked `access files`. The upgrade that made
+  files media items gave those roles `access media overview` too; a role given
+  `access files` since then needs it under **People > Permissions**.
+- The upgrade writes the search words of every media item, in batches, and
+  builds seven indexes without blocking writes.
+
+**Find out before you upgrade.** This lists what stands at `/media`:
+
+```sql
+SELECT source, alias FROM url_alias WHERE alias = '/media';
+```
+
 ## A plugin whose name is not its own does not load
 
 **Who this affects:** a site that runs plugins of its own, or a changed copy of a
