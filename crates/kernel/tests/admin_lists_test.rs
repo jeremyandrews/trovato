@@ -645,7 +645,10 @@ fn the_content_listings_filter_through_pipeline_get_forms() {
         );
         get_pipeline_form(&page, "list-sort", "files sort");
 
-        let (status, page) = get(app, &cookies, "/admin/media?type=image").await;
+        // The select offers the site's media types: the media plugin's.
+        common::ensure_plugin_tables(app, "trovato_media");
+        app.state.content_types().reload_from_db().await.unwrap();
+        let (status, page) = get(app, &cookies, "/admin/content/media?type=image").await;
         assert_eq!(status, StatusCode::OK);
         let filter = get_pipeline_form(&page, "list-filter", "media");
         assert!(
@@ -657,7 +660,7 @@ fn the_content_listings_filter_through_pipeline_get_forms() {
             "{filter}"
         );
         // The older address for every type still lists every type.
-        let (status, page) = get(app, &cookies, "/admin/media?type=all").await;
+        let (status, page) = get(app, &cookies, "/admin/content/media?type=all").await;
         assert_eq!(status, StatusCode::OK);
         let filter = get_pipeline_form(&page, "list-filter", "media, all");
         assert!(!filter.contains(" selected>"), "{filter}");

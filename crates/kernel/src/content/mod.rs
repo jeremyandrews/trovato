@@ -36,6 +36,7 @@ pub mod item_taps;
 pub mod item_write;
 pub mod kind;
 pub mod media;
+pub mod media_library;
 pub mod menu_link_kind;
 pub mod moderation;
 pub mod owned_vocabulary;

@@ -188,18 +188,20 @@ async fn save_alt(app: &TestApp, cookies: &str, media: Uuid, alt: &str) {
     assert!(status.is_redirection(), "{status}: {page}");
 }
 
-/// The card of the file named `filename` on `/admin/media`.
-async fn card(app: &TestApp, cookies: &str, filename: &str) -> String {
-    let (status, page) = get(app, &format!("/admin/media?q={filename}"), cookies).await;
+/// The card of the media item `media` on `/admin/content/media`.
+async fn card(app: &TestApp, cookies: &str, media: Uuid) -> String {
+    let (status, page) = get(app, "/admin/content/media", cookies).await;
     assert_eq!(status, StatusCode::OK);
-    let grid = page
-        .find("<ul class=\"media-grid\">")
-        .unwrap_or_else(|| panic!("no file on the page: {page}"));
-    let end = grid + page[grid..].find("</ul>").unwrap();
-    page[grid..end].replace("&#x2F;", "/")
+    let page = page.replace("&#x2F;", "/");
+    let name = page
+        .find(&format!("id=\"row-{media}\""))
+        .unwrap_or_else(|| panic!("the media item is not on the page: {page}"));
+    let start = page[..name].rfind("<li class=\"media-card\">").unwrap();
+    let end = name + page[name..].find("</li>").unwrap();
+    page[start..end].to_string()
 }
 
-/// `/admin/media` shows each file's media item and its alternative text, and
+/// `/admin/content/media` shows each media item and its alternative text, and
 /// links to where the media item is edited. What is saved there is what the
 /// list and the page showing the image say.
 #[test]
@@ -210,12 +212,12 @@ fn alt_text_saved_on_the_media_item_shows_in_the_library_and_on_the_page() {
         let shown = page_with_image(app).await;
         let edit = format!("href=\"/item/{}/edit\"", shown.media);
 
-        let listed = card(app, &cookies, &shown.filename).await;
+        let listed = card(app, &cookies, shown.media).await;
         assert!(listed.contains(&edit), "{listed}");
         assert!(listed.contains("No alt text"), "{listed}");
 
         save_alt(app, &cookies, shown.media, "Boats at \"dawn\"").await;
-        let listed = card(app, &cookies, &shown.filename).await;
+        let listed = card(app, &cookies, shown.media).await;
         assert!(listed.contains("Boats at &quot;dawn&quot;"), "{listed}");
         assert!(!listed.contains("No alt text"), "{listed}");
         let (_, page) = get(app, &format!("/item/{}", shown.page), "").await;
@@ -227,7 +229,7 @@ fn alt_text_saved_on_the_media_item_shows_in_the_library_and_on_the_page() {
             .execute(&app.db)
             .await
             .unwrap();
-        let listed = card(app, &cookies, &shown.filename).await;
+        let listed = card(app, &cookies, shown.media).await;
         assert!(listed.contains("Harbour morning"), "{listed}");
     });
 }

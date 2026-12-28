@@ -400,12 +400,21 @@ fn both_addresses_ask_access_media_overview() {
             assert_eq!(get(app, path, "").await.status, StatusCode::FORBIDDEN);
             assert_eq!(get(app, path, &other).await.status, StatusCode::FORBIDDEN);
         }
-        // One list, two shells.
+        // One list, two shells: this test's own rows, since the others add
+        // theirs between the two requests.
+        let mut mine = vec![id];
+        for n in 1..=4 {
+            let at = now - n;
+            mine.push(media(app, author, "document", "Quay", 1, (at, at), json!({})).await);
+        }
         let admin = library(app, ADMIN, &editor).await;
         let front = library(app, FRONT, &editor).await;
         assert!(admin.contains("class=\"admin-main") || admin.contains("admin-shell"));
         assert!(!front.contains("admin.css"), "/media is in the site theme");
-        assert_eq!(listed(&admin), listed(&front));
+        for page in [&admin, &front] {
+            let rows = listed(page).into_iter().filter(|id| mine.contains(id));
+            assert_eq!(rows.collect::<Vec<_>>(), mine);
+        }
     });
 }
 
