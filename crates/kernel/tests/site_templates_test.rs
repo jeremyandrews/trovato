@@ -1056,6 +1056,19 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
     run_test(async {
         let db = trovato_test_utils::ScratchDb::create("bg57s4_catalogue").await;
         trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        // Installed as `trovato install` and the install form install a site:
+        // that step ships a definition too (the `page` body's editor).
+        assert!(
+            trovato_kernel::services::install::finish_site_setup(
+                db.pool(),
+                "Catalogue",
+                None,
+                None
+            )
+            .await
+            .is_ok(),
+            "install the site"
+        );
         let plugins = tempfile::tempdir().unwrap();
         let first = start_on(&db, plugins.path()).await;
 

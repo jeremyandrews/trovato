@@ -59,6 +59,19 @@ fn the_catalogue_files_are_what_a_fresh_install_holds() {
     run_test(async {
         let db = trovato_test_utils::ScratchDb::create("bg57s4_shipped").await;
         trovato_kernel::db::run_migrations(db.pool()).await.unwrap();
+        // Installed as `trovato install` and the install form install a site:
+        // that step ships a definition too (the `page` body's editor).
+        assert!(
+            trovato_kernel::services::install::finish_site_setup(
+                db.pool(),
+                "Catalogue",
+                None,
+                None
+            )
+            .await
+            .is_ok(),
+            "install the site"
+        );
         let plugins = shipped_plugins();
         for name in &plugins {
             trovato_kernel::plugin::status::install_plugin(db.pool(), name, "1.0.0")
