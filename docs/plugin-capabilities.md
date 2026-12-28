@@ -208,19 +208,21 @@ plugin and the function.
 | For | Functions |
 |---|---|
 | Conditions | `coalesce`, `greatest`, `least`, `nullif`, `num_nonnulls`, `num_nulls` |
-| Aggregates | `array_agg`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `count`, `covar_pop`, `covar_samp`, `every`, `grouping`, `json_agg`, `json_object_agg`, `jsonb_agg`, `jsonb_object_agg`, `max`, `min`, `mode`, `percentile_cont`, `percentile_disc`, `range_agg`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `var_pop`, `var_samp`, `variance` |
+| Aggregates | `array_agg`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `count`, `covar_pop`, `covar_samp`, `every`, `grouping`, `json_agg`, `json_object_agg`, `jsonb_agg`, `jsonb_object_agg`, `max`, `min`, `mode`, `percentile_cont`, `percentile_disc`, `range_agg`, `range_intersect_agg`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `var_pop`, `var_samp`, `variance` |
 | Windows | `cume_dist`, `dense_rank`, `first_value`, `lag`, `last_value`, `lead`, `nth_value`, `ntile`, `percent_rank`, `rank`, `row_number` |
 | Text | `ascii`, `bit_length`, `btrim`, `char_length`, `character_length`, `chr`, `concat`, `concat_ws`, `format`, `initcap`, `is_normalized`, `left`, `length`, `lower`, `lpad`, `ltrim`, `md5`, `normalize`, `octet_length`, `overlay`, `parse_ident`, `position`, `quote_ident`, `quote_literal`, `quote_nullable`, `regexp_count`, `regexp_instr`, `regexp_like`, `regexp_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_substr`, `repeat`, `replace`, `reverse`, `right`, `rpad`, `rtrim`, `split_part`, `starts_with`, `string_to_array`, `string_to_table`, `strpos`, `substr`, `substring`, `to_hex`, `translate`, `trim`, `upper` |
-| Bytes and hashes | `convert_from`, `convert_to`, `decode`, `encode`, `get_bit`, `get_byte`, `hashtext`, `hashtextextended`, `set_bit`, `set_byte`, `sha224`, `sha256`, `sha384`, `sha512` |
-| Numbers | `abs`, `acos`, `asin`, `atan`, `atan2`, `cbrt`, `ceil`, `ceiling`, `cos`, `cot`, `degrees`, `div`, `exp`, `factorial`, `floor`, `gcd`, `lcm`, `ln`, `log`, `log10`, `min_scale`, `mod`, `pi`, `pow`, `power`, `radians`, `random`, `round`, `scale`, `sign`, `sin`, `sqrt`, `tan`, `trim_scale`, `trunc`, `width_bucket` |
-| Dates and times | `age`, `clock_timestamp`, `current_time`, `current_timestamp`, `date`, `date_bin`, `date_part`, `date_trunc`, `extract`, `isfinite`, `justify_days`, `justify_hours`, `justify_interval`, `localtime`, `localtimestamp`, `make_date`, `make_interval`, `make_time`, `make_timestamp`, `make_timestamptz`, `now`, `statement_timestamp`, `to_char`, `to_date`, `to_number`, `to_timestamp`, `transaction_timestamp` |
+| Bytes and hashes | `bit_count`, `convert_from`, `convert_to`, `decode`, `encode`, `get_bit`, `get_byte`, `hashtext`, `hashtextextended`, `set_bit`, `set_byte`, `sha224`, `sha256`, `sha384`, `sha512` |
+| Numbers | `abs`, `acos`, `acosd`, `acosh`, `asin`, `asind`, `asinh`, `atan`, `atan2`, `atan2d`, `atand`, `atanh`, `cbrt`, `ceil`, `ceiling`, `cos`, `cosd`, `cosh`, `cot`, `cotd`, `degrees`, `div`, `exp`, `factorial`, `floor`, `gcd`, `lcm`, `ln`, `log`, `log10`, `min_scale`, `mod`, `pg_size_pretty`, `pi`, `pow`, `power`, `radians`, `random`, `round`, `scale`, `sign`, `sin`, `sind`, `sinh`, `sqrt`, `tan`, `tand`, `tanh`, `trim_scale`, `trunc`, `width_bucket` |
+| Dates and times | `age`, `clock_timestamp`, `current_time`, `current_timestamp`, `date`, `date_bin`, `date_part`, `date_trunc`, `extract`, `isfinite`, `justify_days`, `justify_hours`, `justify_interval`, `localtime`, `localtimestamp`, `make_date`, `make_interval`, `make_time`, `make_timestamp`, `make_timestamptz`, `now`, `statement_timestamp`, `timezone`, `to_char`, `to_date`, `to_number`, `to_timestamp`, `transaction_timestamp` |
 | Arrays and sets | `array_append`, `array_cat`, `array_dims`, `array_fill`, `array_length`, `array_lower`, `array_ndims`, `array_position`, `array_positions`, `array_prepend`, `array_remove`, `array_replace`, `array_to_string`, `array_upper`, `cardinality`, `generate_series`, `generate_subscripts`, `trim_array`, `unnest` |
 | Making JSON | `array_to_json`, `json_array`, `json_arrayagg`, `json_build_array`, `json_build_object`, `json_object`, `json_objectagg`, `jsonb_build_array`, `jsonb_build_object`, `jsonb_object`, `row_to_json`, `to_json`, `to_jsonb` |
 | Reading json | `json_array_elements`, `json_array_elements_text`, `json_array_length`, `json_each`, `json_each_text`, `json_exists`, `json_extract_path`, `json_extract_path_text`, `json_object_keys`, `json_populate_record`, `json_populate_recordset`, `json_query`, `json_strip_nulls`, `json_to_record`, `json_to_recordset`, `json_typeof`, `json_value` |
 | Reading jsonb | `jsonb_array_elements`, `jsonb_array_elements_text`, `jsonb_array_length`, `jsonb_each`, `jsonb_each_text`, `jsonb_extract_path`, `jsonb_extract_path_text`, `jsonb_insert`, `jsonb_object_keys`, `jsonb_path_exists`, `jsonb_path_exists_tz`, `jsonb_path_match`, `jsonb_path_match_tz`, `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_array_tz`, `jsonb_path_query_first`, `jsonb_path_query_first_tz`, `jsonb_path_query_tz`, `jsonb_populate_record`, `jsonb_populate_recordset`, `jsonb_pretty`, `jsonb_set`, `jsonb_set_lax`, `jsonb_strip_nulls`, `jsonb_to_record`, `jsonb_to_recordset`, `jsonb_typeof` |
 | Text search | `array_to_tsvector`, `json_to_tsvector`, `jsonb_to_tsvector`, `numnode`, `phraseto_tsquery`, `plainto_tsquery`, `querytree`, `setweight`, `strip`, `to_tsquery`, `to_tsvector`, `ts_delete`, `ts_filter`, `ts_headline`, `ts_rank`, `ts_rank_cd`, `tsquery_phrase`, `tsvector_to_array`, `websearch_to_tsquery` |
-| Ranges, enums and addresses | `daterange`, `enum_first`, `enum_last`, `enum_range`, `family`, `host`, `int4range`, `int8range`, `isempty`, `lower_inc`, `lower_inf`, `masklen`, `network`, `numrange`, `range_merge`, `tsrange`, `tstzrange`, `upper_inc`, `upper_inf` |
+| Ranges, enums and addresses | `abbrev`, `broadcast`, `datemultirange`, `daterange`, `enum_first`, `enum_last`, `enum_range`, `family`, `host`, `hostmask`, `inet_merge`, `inet_same_family`, `int4multirange`, `int4range`, `int8multirange`, `int8range`, `isempty`, `lower_inc`, `lower_inf`, `masklen`, `multirange`, `netmask`, `network`, `nummultirange`, `numrange`, `range_merge`, `set_masklen`, `tsmultirange`, `tsrange`, `tstzmultirange`, `tstzrange`, `upper_inc`, `upper_inf` |
 | Identifiers | `gen_random_uuid` |
+| Shapes | `box`, `circle`, `point` |
+| Casts | `bool`, `float4`, `float8`, `int2`, `int4`, `int8`, `text` |
 | Locks | `pg_advisory_xact_lock`, `pg_advisory_xact_lock_shared`, `pg_try_advisory_xact_lock`, `pg_try_advisory_xact_lock_shared` |
 
 <!-- /functions -->
@@ -235,17 +237,23 @@ listed:
   an extension's, cannot be called from raw SQL; a trigger or a column default
   that calls it still can.
 - `OPERATOR(schema.+)`, and the types that look a name up in the server's
-  catalog, such as `regclass` and `regproc`. `regconfig` works.
+  catalog, such as `regclass` and `regproc`, whose names cannot be used without a
+  cast either. `regconfig` works. To learn whether your own table is there, query
+  it: the call fails when it is not.
 - A name after a dot that PostgreSQL can read as a call. It calls a function of
   one argument written as a field of that argument, so `(x).pg_sleep` is
   `pg_sleep(x)`. After a value in brackets only `key`, `value`, `ordinality`,
-  `lexeme`, `positions`, `weights` and the functions above can follow. After the
+  `lexeme`, `positions`, `weights` and the functions above can follow, so select a
+  composite value whole and read its fields in the plugin. After the
   alias of a function in `FROM`, name its columns to use any other:
-  `FROM unnest($1::text[]) AS t(slug)`, then `t.slug`.
+  `FROM unnest($1::text[]) AS t(slug)`, then `t.slug`. Give that alias to nothing
+  else in the statement, a table in another subquery included.
 
 To wait, or to try your plugin against the statement timeout, use a query that is
 slow by itself: `pg_sleep` is not listed. If a function you need is plain in the
-sense above, ask for it with an issue.
+sense above and in every PostgreSQL release from 15 on, ask for it with an issue.
+`json_exists`, `json_query` and `json_value` need PostgreSQL 17, and the SQL form
+of `json_array` and its like needs 16.
 
 ### Where a grant shows
 

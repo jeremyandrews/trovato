@@ -86,9 +86,11 @@ pub enum RawSqlReject {
     Ambiguous(String),
     /// The statement calls a function that is not one raw SQL may call.
     DeniedFunction(String),
-    /// The statement has a name after a dot that PostgreSQL can read as the
-    /// call of a function.
+    /// The statement has a name after a value and a dot, which PostgreSQL can
+    /// read as the call of a function.
     FieldCall(String),
+    /// The same after the alias of a function in `FROM`: the alias, the name.
+    AliasFieldCall(String, String),
 }
 
 impl std::fmt::Display for RawSqlReject {
@@ -120,9 +122,16 @@ impl std::fmt::Display for RawSqlReject {
             ),
             Self::FieldCall(n) => write!(
                 f,
-                "raw SQL has {n} after a value, where PostgreSQL can read it as a call of a \
-                 function of that name; name the columns of a function in FROM, as in \
-                 AS t({n}), and see docs/plugin-capabilities.md"
+                "raw SQL has {n} after a value in brackets, where PostgreSQL can read it as a \
+                 call of a function of that name; select a table's column as table.{n}, or \
+                 the whole value and read {n} in the plugin; see docs/plugin-capabilities.md"
+            ),
+            Self::AliasFieldCall(alias, n) => write!(
+                f,
+                "raw SQL has {alias}.{n}, which PostgreSQL can read as a call of the function \
+                 {n}, because {alias} is a function in FROM; name its columns, as in \
+                 AS {alias}({n}), and use the alias {alias} nowhere else in the statement; \
+                 see docs/plugin-capabilities.md"
             ),
         }
     }
@@ -368,6 +377,12 @@ fn walk(
     sql_functions::check(sql, &guard.written).map_err(|refused| match refused {
         sql_functions::Refused::Call(name) => RawSqlReject::DeniedFunction(name),
         sql_functions::Refused::Field(name) => RawSqlReject::FieldCall(name),
+        sql_functions::Refused::AliasField { alias, name } => {
+            RawSqlReject::AliasFieldCall(alias, name)
+        }
+        sql_functions::Refused::Operator => {
+            RawSqlReject::Ambiguous("OPERATOR(...); write the operator by itself".to_string())
+        }
         sql_functions::Refused::CatalogType(name) => RawSqlReject::Ambiguous(format!(
             "the type {name}, which looks a name up in the server's catalog"
         )),

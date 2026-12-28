@@ -32,14 +32,15 @@ the function and the statement. Refused as well:
   table in `FROM`.
 - `(value).name`, except for the columns `key`, `value` and a few more, and
   `alias.name` after a function in `FROM` whose columns are not named. Write
-  `FROM unnest($1::text[]) AS t(slug)` and then `t.slug`; read a field of a
-  composite column in the plugin instead of in SQL.
+  `FROM unnest($1::text[]) AS t(slug)` and then `t.slug`, and use the alias `t`
+  for nothing else in the statement; read a field of a composite column in the
+  plugin instead of in SQL.
 
 **Find out before you upgrade.** List the plugins that hold raw SQL, where
 `plugins` is each directory in your `PLUGINS_DIR`:
 
 ```sh
-grep -nE '^raw_sql *= *true' plugins/*/*.info.toml
+grep -nE '^[[:space:]]*(capabilities\.)?raw_sql[[:space:]]*=[[:space:]]*true' plugins/*/*.info.toml
 ```
 
 Leave out the plugins that came with Trovato. For each one that is left, this
@@ -47,11 +48,22 @@ lists every name before a parenthesis in its source, most of them Rust. Compare
 those in its SQL with the list:
 
 ```sh
-grep -rhoE '[A-Za-z_][A-Za-z0-9_.]*\(' path/to/the/plugin/src | sort -u
+grep -rhoE '[A-Za-z_][A-Za-z0-9_."]*[[:space:]]*\(' path/to/the/plugin/src | sort -u
 ```
 
+And this shows the lines that may hold one of the other shapes, Rust again among
+them:
+
+```sh
+grep -rniE '::[[:space:]]*"?_?reg[a-z]+|\)[[:space:]]*\.[[:space:]]*[a-z_"]+[^a-z_"(]|from[[:space:]]+(current|session|system)_|operator[[:space:]]*\(' path/to/the/plugin/src
+```
+
+Last, look at each function in a `FROM`: does the statement name its columns?
+
 **What to do instead:** compute the value in the plugin, or let a trigger or a
-column default of your own table call the function. Change and rebuild the plugin
+column default of your own table call the function. Instead of
+`to_regclass('my_table')`, query the table: the call fails when it is not there.
+Change and rebuild the plugin
 before you upgrade: the listed functions work in the release you run now too.
 
 ## The kernel's tables are closed to plugins

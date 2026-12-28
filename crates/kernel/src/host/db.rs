@@ -2828,6 +2828,10 @@ mod tests {
                  LEFT JOIN doc_ingest_status s ON s.item_id = held.id AND s.source_field = $2",
             ),
             ("test_e2e_callee", "SELECT 1 FROM undeclared_table"),
+            (
+                "test_lifecycle_taps",
+                "SELECT count(*) AS n FROM tlt_marker",
+            ),
         ] {
             assert!(
                 sql_guard::check_query_raw(sql, &raw_policy(plugin)).is_ok(),
@@ -2995,6 +2999,23 @@ mod tests {
                 &item_policy(),
                 &lazy_pool(),
                 "SELECT * FROM ts_stat('SELECT 1 FROM item')",
+                &[],
+            )
+            .await
+            .unwrap_err()
+        })
+        .await;
+        assert_eq!(
+            refused,
+            host_errors::ERR_DDL_REJECTED,
+            "the guard refuses this one first too"
+        );
+        // One that only the scoping refuses.
+        let refused = crate::tenant_scope::scope(site, async {
+            do_query_raw(
+                &item_policy(),
+                &lazy_pool(),
+                "SELECT 1 FROM item a FULL JOIN other o ON o.item_id = a.id",
                 &[],
             )
             .await

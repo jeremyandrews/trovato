@@ -202,6 +202,9 @@ fn no_spelling_of_a_name_gets_a_function_called() {
             "SELECT \"numeric\"(1) AS n",
             // A word of the grammar that PostgreSQL also lets a function have.
             "SELECT over(1) AS n",
+            "SELECT system('a') AS n",
+            "SELECT * FROM bernoulli(1) q",
+            "SELECT value(1) AS n",
             "SELECT zone(1) AS n",
             "SELECT * FROM conflict(1) q",
             "SELECT * FROM rows(1) q",
@@ -248,6 +251,9 @@ fn a_function_written_as_a_field_is_refused() {
             // Named as a column in one place, called in another.
             "SELECT g.current_setting FROM unnest(ARRAY['port']) g WHERE EXISTS \
              (SELECT 1 FROM generate_series(1, 1) AS g(current_setting))",
+            // A table's alias in one place, a function's in another.
+            "SELECT t.name FROM b365_none t WHERE t.a IN \
+             (SELECT t.s FROM unnest(ARRAY['port']) AS t(s))",
             // PostgreSQL cuts a name at 63 bytes.
             "SELECT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaX.current_setting \
              FROM unnest(ARRAY['port']) \
@@ -348,6 +354,11 @@ fn ordinary_statements_run() {
             "SELECT DISTINCT ON (x) x FROM generate_series(1, 2) x ORDER BY x",
             "SELECT 1 AS n FROM (SELECT 1 AS a) x JOIN (SELECT 1 AS a) y USING (a)",
             "SELECT CASE WHEN (true) THEN (1) ELSE (2) END AS n",
+            "SELECT (now(), now()) OVERLAPS (now(), now()) AS n",
+            "SELECT JSON_OBJECT('a' VALUE (1 + 2)) AS n",
+            "SELECT sum(x) OVER (ORDER BY x GROUPS (1) PRECEDING) AS n FROM generate_series(1, 2) x",
+            "SELECT int8('1') AS a, text(1.5::numeric) AS b, timezone('UTC', now()) AS c, \
+             host('10.0.0.1'::inet) AS d",
             "SELECT x.count, x.date, x.name FROM (SELECT 1 AS count, 2 AS date, 3 AS name) x",
         ] {
             let code = query_raw(&policy, sql, &json!([])).await;
@@ -357,6 +368,7 @@ fn ordinary_statements_run() {
         }
         // The guard alone: the tables are not there.
         for sql in [
+            "DELETE FROM b365_none WHERE id IN (SELECT id FROM b365_none TABLESAMPLE BERNOULLI (10))",
             "INSERT INTO b365_none (a, b) VALUES (1, now()) ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b",
             "INSERT INTO public.b365_none (a) SELECT x FROM generate_series(1, 2) x RETURNING (a)",
             "INSERT INTO b365_none AS t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = t.a + 1",
@@ -391,6 +403,10 @@ fn the_refusal_names_the_function() {
         ("SELECT public.lower('A')", "public.lower"),
         ("SELECT xmlconcat('<a/>')", "xmlconcat"),
         ("SELECT (0::float8).pg_sleep", "pg_sleep"),
+        (
+            "SELECT g.pg_sleep FROM generate_series(1, 2) g",
+            "g.pg_sleep",
+        ),
     ] {
         let refusal = sql_guard::check_query_raw(sql, &raw_policy())
             .expect_err(sql)

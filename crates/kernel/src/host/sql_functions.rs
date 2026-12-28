@@ -33,8 +33,7 @@
 //!
 //! * An operator runs its function. Only the ones on the search path can be
 //!   written, which are PostgreSQL's and those of an extension the operator
-//!   installed. `OPERATOR(schema.+)`, which reaches others, is not on the list
-//!   and so is refused.
+//!   installed. `OPERATOR(schema.+)`, which reaches others, is refused.
 //! * A cast runs the input function of its type or the cast's own. PostgreSQL's
 //!   compute from the value and the session's settings alone, except the types
 //!   that look a name up in the catalog ([`CATALOG_TYPES`]), which are refused.
@@ -55,8 +54,11 @@ use super::sql_text::{self, Lexeme};
 /// The functions, sorted. Each is in `pg_catalog` of every PostgreSQL release
 /// Trovato supports.
 pub const ALLOWED: &[&str] = &[
+    "abbrev",
     "abs",
     "acos",
+    "acosd",
+    "acosh",
     "age",
     "array_agg",
     "array_append",
@@ -77,15 +79,24 @@ pub const ALLOWED: &[&str] = &[
     "array_upper",
     "ascii",
     "asin",
+    "asind",
+    "asinh",
     "atan",
     "atan2",
+    "atan2d",
+    "atand",
+    "atanh",
     "avg",
     "bit_and",
+    "bit_count",
     "bit_length",
     "bit_or",
     "bit_xor",
+    "bool",
     "bool_and",
     "bool_or",
+    "box",
+    "broadcast",
     "btrim",
     "cardinality",
     "cbrt",
@@ -94,6 +105,7 @@ pub const ALLOWED: &[&str] = &[
     "char_length",
     "character_length",
     "chr",
+    "circle",
     "clock_timestamp",
     "concat",
     "concat_ws",
@@ -101,7 +113,10 @@ pub const ALLOWED: &[&str] = &[
     "convert_to",
     "corr",
     "cos",
+    "cosd",
+    "cosh",
     "cot",
+    "cotd",
     "count",
     "covar_pop",
     "covar_samp",
@@ -110,6 +125,7 @@ pub const ALLOWED: &[&str] = &[
     "date_bin",
     "date_part",
     "date_trunc",
+    "datemultirange",
     "daterange",
     "decode",
     "degrees",
@@ -125,6 +141,8 @@ pub const ALLOWED: &[&str] = &[
     "factorial",
     "family",
     "first_value",
+    "float4",
+    "float8",
     "floor",
     "format",
     "gcd",
@@ -136,8 +154,16 @@ pub const ALLOWED: &[&str] = &[
     "hashtext",
     "hashtextextended",
     "host",
+    "hostmask",
+    "inet_merge",
+    "inet_same_family",
     "initcap",
+    "int2",
+    "int4",
+    "int4multirange",
     "int4range",
+    "int8",
+    "int8multirange",
     "int8range",
     "is_normalized",
     "isempty",
@@ -225,6 +251,8 @@ pub const ALLOWED: &[&str] = &[
     "min_scale",
     "mod",
     "mode",
+    "multirange",
+    "netmask",
     "network",
     "normalize",
     "now",
@@ -232,6 +260,7 @@ pub const ALLOWED: &[&str] = &[
     "ntile",
     "num_nonnulls",
     "num_nulls",
+    "nummultirange",
     "numnode",
     "numrange",
     "octet_length",
@@ -242,11 +271,13 @@ pub const ALLOWED: &[&str] = &[
     "percentile_disc",
     "pg_advisory_xact_lock",
     "pg_advisory_xact_lock_shared",
+    "pg_size_pretty",
     "pg_try_advisory_xact_lock",
     "pg_try_advisory_xact_lock_shared",
     "phraseto_tsquery",
     "pi",
     "plainto_tsquery",
+    "point",
     "position",
     "pow",
     "power",
@@ -257,6 +288,7 @@ pub const ALLOWED: &[&str] = &[
     "radians",
     "random",
     "range_agg",
+    "range_intersect_agg",
     "range_merge",
     "rank",
     "regexp_count",
@@ -289,6 +321,7 @@ pub const ALLOWED: &[&str] = &[
     "scale",
     "set_bit",
     "set_byte",
+    "set_masklen",
     "setweight",
     "sha224",
     "sha256",
@@ -296,6 +329,8 @@ pub const ALLOWED: &[&str] = &[
     "sha512",
     "sign",
     "sin",
+    "sind",
+    "sinh",
     "split_part",
     "sqrt",
     "starts_with",
@@ -312,6 +347,10 @@ pub const ALLOWED: &[&str] = &[
     "substring",
     "sum",
     "tan",
+    "tand",
+    "tanh",
+    "text",
+    "timezone",
     "to_char",
     "to_date",
     "to_hex",
@@ -331,8 +370,10 @@ pub const ALLOWED: &[&str] = &[
     "ts_headline",
     "ts_rank",
     "ts_rank_cd",
+    "tsmultirange",
     "tsquery_phrase",
     "tsrange",
+    "tstzmultirange",
     "tstzrange",
     "tsvector_to_array",
     "unnest",
@@ -409,6 +450,7 @@ pub const GRAMMAR: &[&str] = &[
     "for",
     "from",
     "group",
+    "groups",
     "having",
     "ilike",
     "in",
@@ -425,6 +467,7 @@ pub const GRAMMAR: &[&str] = &[
     "on",
     "or",
     "over",
+    "overlaps",
     "placing",
     "range",
     "repeatable",
@@ -432,6 +475,7 @@ pub const GRAMMAR: &[&str] = &[
     "rollup",
     "row",
     "rows",
+    "second",
     "select",
     "set",
     "sets",
@@ -442,11 +486,16 @@ pub const GRAMMAR: &[&str] = &[
     "trailing",
     "union",
     "using",
+    "value",
     "values",
     "variadic",
     "when",
     "where",
     "zone",
+    // The methods of `TABLESAMPLE`. PostgreSQL has a function for each, which
+    // only it can call.
+    "bernoulli",
+    "system",
     // `CAST (`, whose type is judged with every other name.
     "cast",
     // Types.
@@ -467,7 +516,15 @@ pub const GRAMMAR: &[&str] = &[
 
 /// Types with a length that PostgreSQL also has a function named like, which
 /// casts to the type.
-const CASTING_TYPES: &[&str] = &["bpchar", "timestamptz", "timetz", "varbit", "vector"];
+const CASTING_TYPES: &[&str] = &[
+    "bpchar",
+    "halfvec",
+    "sparsevec",
+    "timestamptz",
+    "timetz",
+    "varbit",
+    "vector",
+];
 
 /// The columns PostgreSQL gives the rows of the listed functions. None is the
 /// name of a function.
@@ -521,6 +578,10 @@ pub(super) enum Refused {
     Call(String),
     /// It has this name after a value, where it can be a call.
     Field(String),
+    /// It has this name after the alias of a function in `FROM`.
+    AliasField { alias: String, name: String },
+    /// It names an operator's schema.
+    Operator,
     /// It uses this type.
     CatalogType(String),
 }
@@ -637,7 +698,8 @@ impl Written {
             columns.insert(name.clone());
         }
         // One name can stand for two functions, in two subqueries: only a
-        // column of both is one wherever the name is used.
+        // column of both is one wherever the name is used. It can stand for a
+        // table in another, too, and is judged as the function there.
         self.functions
             .entry(name)
             .and_modify(|known| known.retain(|column| columns.contains(column)))
@@ -688,6 +750,9 @@ pub(super) fn check(sql: &str, written: &Written) -> Result<(), Refused> {
                 return Err(Refused::Field(name.clone()));
             }
         } else if called {
+            if matches!(chain.as_slice(), [(name, false)] if name == "operator") {
+                return Err(Refused::Operator);
+            }
             let of_the_grammar = match chain.as_slice() {
                 [(name, false)] => {
                     GRAMMAR.contains(&name.as_str()) || CASTING_TYPES.contains(&name.as_str())
@@ -705,7 +770,10 @@ pub(super) fn check(sql: &str, written: &Written) -> Result<(), Refused> {
             && !columns.contains(name)
             && !is_field(name)
         {
-            return Err(Refused::Field(name.clone()));
+            return Err(Refused::AliasField {
+                alias: of.clone(),
+                name: name.clone(),
+            });
         }
     }
     Ok(())
