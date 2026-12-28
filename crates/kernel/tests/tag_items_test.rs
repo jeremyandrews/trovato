@@ -25,6 +25,7 @@ use axum::http::{Request, StatusCode};
 use common::{SiteLock, TestApp, defer_cleanup, run_test};
 use serde_json::{Value, json};
 use trovato_kernel::content::InvalidFieldValues;
+use trovato_kernel::content::kind::LiveOnly;
 use trovato_kernel::content::owned_vocabulary::{self, OwnerAccess};
 use trovato_kernel::content::tag_kind::{self, NewTag, TagChange, TagItem, TagRefused};
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -177,6 +178,15 @@ fn refusal<T: std::fmt::Debug>(result: anyhow::Result<T>) -> TagRefused {
     match e.downcast_ref::<TagRefused>() {
         Some(refused) => *refused,
         None => panic!("not a tag refusal: {e:#}"),
+    }
+}
+
+/// The shared Live only refusal of `result`, which names the kind.
+fn live_only<T: std::fmt::Debug>(result: anyhow::Result<T>) -> LiveOnly {
+    let e = result.expect_err("refused");
+    match e.downcast_ref::<LiveOnly>() {
+        Some(refused) => refused.clone(),
+        None => panic!("not a Live only refusal: {e:#}"),
     }
 }
 
@@ -1126,15 +1136,17 @@ fn a_tag_item_in_a_stage_is_refused() {
             created: None,
         };
         assert_eq!(
-            refusal(
+            live_only(
                 items
                     .update_in_stage(tag.id, change.clone(), stage, &admin())
                     .await
             ),
-            TagRefused::LiveOnly
+            LiveOnly {
+                kind: "tag".to_string()
+            }
         );
         assert_eq!(
-            refusal(
+            live_only(
                 items
                     .update(
                         tag.id,
@@ -1146,7 +1158,9 @@ fn a_tag_item_in_a_stage_is_refused() {
                     )
                     .await
             ),
-            TagRefused::LiveOnly
+            LiveOnly {
+                kind: "tag".to_string()
+            }
         );
         let staged = items
             .create(
@@ -1165,7 +1179,13 @@ fn a_tag_item_in_a_stage_is_refused() {
                 &admin(),
             )
             .await;
-        assert!(staged.is_err(), "a tag item made in a stage");
+        assert_eq!(
+            live_only(staged),
+            LiveOnly {
+                kind: "tag".to_string()
+            },
+            "a tag item made in a stage"
+        );
         let stored: i64 =
             sqlx::query_scalar("SELECT count(*) FROM item WHERE stage_id = $1 AND kind = 2")
                 .bind(stage)

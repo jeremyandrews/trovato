@@ -202,8 +202,6 @@ pub enum TagRefused {
     CategoryNotFound,
     /// The writer may not do this.
     Denied,
-    /// Tags are Live only: not made in a stage, not saved in one.
-    LiveOnly,
     /// A tag row with no category: only [`ItemService::create_tag`] makes
     /// one.
     NoCategory,
@@ -216,7 +214,6 @@ impl std::fmt::Display for TagRefused {
         f.write_str(match self {
             Self::CategoryNotFound => "Category not found",
             Self::Denied => "access denied",
-            Self::LiveOnly => "Tags are not part of a stage",
             Self::NoCategory => "A tag is made in a category",
             Self::NoTagType => "This category's tag type is not a tag type",
         })
@@ -938,7 +935,10 @@ impl ItemService {
             return Ok(None);
         };
         if item.stage_id != LIVE_STAGE_ID {
-            return Err(TagRefused::LiveOnly.into());
+            return Err(super::kind::LiveOnly {
+                kind: TAG_KIND.to_string(),
+            }
+            .into());
         }
         if !self.check_access(&item, "update", user).await? {
             return Err(TagRefused::Denied.into());
@@ -1089,7 +1089,10 @@ impl ItemService {
         if stage.is_some_and(|s| s != LIVE_STAGE_ID)
             || input.stage_id.is_some_and(|s| s != LIVE_STAGE_ID)
         {
-            return Err(TagRefused::LiveOnly.into());
+            return Err(super::kind::LiveOnly {
+                kind: TAG_KIND.to_string(),
+            }
+            .into());
         }
         let Some(item) = self.load(id).await? else {
             return Ok(None);

@@ -1716,10 +1716,6 @@ impl ItemService {
                 .await?;
             }
         }
-        // A tag is made in its category, which this input cannot name.
-        if kind.as_deref() == Some(crate::content::kind::TAG_KIND) {
-            return Err(crate::content::tag_kind::TagRefused::NoCategory.into());
-        }
         Self::gate_status(input.status)?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
@@ -1733,7 +1729,10 @@ impl ItemService {
             anyhow::bail!("access denied");
         }
         // An item of any kind but content is made on Live.
-        if let Some(kind) = kind.filter(|k| k != crate::content::kind::CONTENT_KIND) {
+        if let Some(kind) = kind
+            .clone()
+            .filter(|k| k != crate::content::kind::CONTENT_KIND)
+        {
             match input.stage_id {
                 Some(stage) if stage != LIVE_STAGE_ID => {
                     warn!(user_id = %user.id, stage = %stage, %kind, "create refused: items of this kind are Live only");
@@ -1753,6 +1752,11 @@ impl ItemService {
                     input.stage_id = Some(LIVE_STAGE_ID);
                 }
             }
+        }
+        // A tag is made in its category, which this input cannot name: past
+        // the stage, so a tag asked for in a stage hears it is Live only.
+        if kind.as_deref() == Some(crate::content::kind::TAG_KIND) {
+            return Err(crate::content::tag_kind::TagRefused::NoCategory.into());
         }
         // A media item's source writes its metadata.
         if let Some(media) = &media
