@@ -514,6 +514,26 @@ pub struct RetentionOutcome {
     pub revisions: u64,
 }
 
+/// An address an item cannot have ([`ItemService::check_address`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressRefused {
+    /// Not a path of the site: empty, too long, or with a space, `?` or `#`.
+    NotAPath,
+    /// One of the kernel's own paths, or another page's address.
+    Taken,
+}
+
+impl std::fmt::Display for AddressRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAPath => "the address is not a path of the site",
+            Self::Taken => "the address is taken",
+        })
+    }
+}
+
+impl std::error::Error for AddressRefused {}
+
 /// A write refused by one of the two item write gates.
 ///
 /// Returned inside `anyhow::Error` so every caller finds it the same way —
@@ -6792,6 +6812,63 @@ impl ItemService {
         } else {
             Err(WriteDenied::CommentMode)
         }
+    }
+
+    /// `requested` as the address `id` (or an item about to be made) could
+    /// have on `stage`, checked before the write it goes with: refused when it
+    /// is no path, a kernel path, or another page's address there.
+    ///
+    /// Who may ask is who may write the item: the item form's own address
+    /// field asks nothing more.
+    pub async fn check_address(
+        &self,
+        id: Option<Uuid>,
+        stage: Uuid,
+        requested: &str,
+    ) -> Result<String> {
+        use crate::models::UrlAlias;
+        use crate::services::{reserved_path, url_alias};
+
+        let address = url_alias::normalize_path(requested);
+        if address == "/"
+            || address.chars().count() > 255
+            || address
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
+        {
+            return Err(AddressRefused::NotAPath.into());
+        }
+        let pool = &self.inner.pool;
+        let source = id.map(|id| format!("/item/{id}"));
+        if reserved_path::is_reserved_alias(pool, &address).await?
+            || UrlAlias::taken_by_another(pool, &address, stage, source.as_deref()).await?
+        {
+            return Err(AddressRefused::Taken.into());
+        }
+        Ok(address)
+    }
+
+    /// Make `address`, which [`Self::check_address`] answered, the address of
+    /// `item`, a write already decided and made. Another request may have taken
+    /// it since the check: then the item is saved and has no new address.
+    pub async fn set_address(&self, item: &Item, address: &str) -> Result<()> {
+        let audit = self.inner.audit.get().cloned().unwrap_or_default();
+        crate::services::url_alias::UrlAliasService::new(self.inner.pool.clone(), audit)
+            .set_for_item(item, address)
+            .await
+            .map_err(|e| {
+                let taken = e.chain().any(|c| {
+                    c.downcast_ref::<sqlx::Error>()
+                        .and_then(sqlx::Error::as_database_error)
+                        .is_some_and(|d| d.is_unique_violation())
+                });
+                if taken {
+                    AddressRefused::Taken.into()
+                } else {
+                    e
+                }
+            })?;
+        Ok(())
     }
 
     /// Set `id`'s own comment override: `"open"`, `"closed"`, `"hidden"`, or

@@ -3795,6 +3795,106 @@ pub fn assert_tools_describe_without_changing_anything<S, H, O>(
 }
 
 // =============================================================================
+// Votes (BG172): `vote` host interface
+// =============================================================================
+
+/// What a plugin sends `vote::cast` and `vote::retract`: the kind, the target
+/// and, to cast, the ballot. The voter is always the acting user.
+///
+/// `#[non_exhaustive]`: build it with [`VoteRequest::item`] or
+/// [`VoteRequest::comment`] and a setter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteRequest {
+    /// The vote kind, `<name>` of `vote_kind.<name>`.
+    pub kind: String,
+    /// `item` or `comment`.
+    pub target_type: String,
+    pub target_id: String,
+    /// Stars, or -1 or 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// The key of one of the kind's reactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<String>,
+}
+
+impl VoteRequest {
+    fn on(kind: impl Into<String>, target_type: &str, id: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            target_type: target_type.to_string(),
+            target_id: id.into(),
+            value: None,
+            reaction: None,
+        }
+    }
+
+    /// A vote of `kind` on the item `id`.
+    pub fn item(kind: impl Into<String>, id: impl Into<String>) -> Self {
+        Self::on(kind, "item", id)
+    }
+
+    /// A vote of `kind` on the comment `id`.
+    pub fn comment(kind: impl Into<String>, id: impl Into<String>) -> Self {
+        Self::on(kind, "comment", id)
+    }
+
+    /// Cast this many stars, or -1 or 1.
+    #[must_use]
+    pub fn value(mut self, value: f64) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    /// Cast this reaction.
+    #[must_use]
+    pub fn reaction(mut self, reaction: impl Into<String>) -> Self {
+        self.reaction = Some(reaction.into());
+        self
+    }
+}
+
+/// One vote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteBallot {
+    /// Stars, -1 or 1, or 1 for a reaction.
+    pub value: f64,
+    #[serde(default)]
+    pub reaction: Option<String>,
+}
+
+/// The totals of one target and kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteTotals {
+    pub count: i64,
+    pub sum: f64,
+    pub average: f64,
+    pub bayesian: f64,
+}
+
+/// What `vote::cast` and `vote::retract` return.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteAnswer {
+    pub kind: String,
+    pub target_type: String,
+    pub target_id: String,
+    /// `None` when nobody has voted, and for a user without `view <kind>
+    /// results`.
+    #[serde(default)]
+    pub aggregate: Option<VoteTotals>,
+    /// Votes per reaction, all zero for that user.
+    #[serde(default)]
+    pub reactions: std::collections::BTreeMap<String, i64>,
+    /// The acting user's vote now.
+    #[serde(default)]
+    pub mine: Option<VoteBallot>,
+}
+
+// =============================================================================
 // Owned vocabularies (B108): `vocabulary` host interface and
 // `tap_vocabulary_owner_access`
 // =============================================================================
