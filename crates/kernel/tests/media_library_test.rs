@@ -7,10 +7,10 @@
 //! shows, forward and back, under each sort, alone and with one type: no row
 //! may come twice or be missed, rows that share a time or a name included.
 //! The statement each of those pages runs is taken from the request itself and
-//! explained on a table the planner believes holds millions of rows.
+//! explained on a table of 20,000 rows of ten sites.
 //!
 //! The tests share a site on a scratch database of this binary's own; the one
-//! that explains statements changes the planner's statistics, so it has
+//! that explains statements seeds rows and turns autovacuum off, so it has
 //! another. Both go when the process exits.
 //!
 //! Requires Postgres + Redis.
@@ -635,51 +635,50 @@ fn nodes(plan: &Value, all: &mut Vec<Value>) {
 /// The statement each page runs, taken from the request: under each sort,
 /// alone and with one type, on the first page, the next and the one before,
 /// it is one scan of the sort's own index, sorts nothing and never reads
-/// `item` whole, in a table the planner believes holds 10,000,000 media.
+/// `item` whole, on the real statistics of 20,000 rows of ten sites.
 #[test]
-fn every_page_is_one_index_scan_at_ten_million_media() {
+fn every_page_is_one_index_scan() {
     run_test(async {
         let app = planned_site();
         let (author, cookies) = holder(app, &[OVERVIEW]).await;
-        // As a replica, so the triggers and the checks of another site's
-        // author stay out of it: the plans read no value they would write.
-        let mut seed = app.db.begin().await.unwrap();
-        for sql in [
-            "SET LOCAL session_replication_role = replica",
+        // The item's own triggers off, as its owner turns them off, so the
+        // words and versions they write stay out of it: the plans read no
+        // value they would write.
+        sqlx::query(
             "INSERT INTO tenant (id, name, machine_name) \
              SELECT md5('bg15h-site-' || n)::uuid, 'bg15h ' || n, 'bg15h-' || n \
-             FROM generate_series(1, 4) n",
-        ] {
-            sqlx::query(sql).execute(&mut *seed).await.expect(sql);
-        }
-        // Half the media are this site's; a tenth of the rows are content.
+             FROM generate_series(1, 9) n",
+        )
+        .execute(&app.db)
+        .await
+        .expect("seed the other sites");
+        let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
+        // One row in ten is this site's, and its times do not follow the order
+        // rows were written in; a tenth of the rows are content.
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
                                sticky, fields, language, tenant_id, kind) \
              SELECT gen_random_uuid(), \
                     CASE WHEN n % 10 = 9 THEN 'page' \
-                         ELSE (ARRAY['image','image','image','document','video'])[1 + n % 5] END, \
-                    'Media ' || md5(n::text), $1, 1, 1600000000 + n * 60, \
-                    1600000000 + (n * 7919 % 10000) * 60, 0, 0, '{}', 'en', \
-                    CASE WHEN n % 2 = 0 THEN $2 ELSE md5('bg15h-site-' || (1 + n / 2 % 4))::uuid END, \
+                         ELSE (ARRAY['image','image','image','document','video'])[1 + n / 10 % 5] END, \
+                    'Media ' || md5(n::text), $1, 1, 1600000000 + (n * 7919 % 20000) * 60, \
+                    1600000000 + (n * 104729 % 20000) * 60, 0, 0, '{}', 'en', \
+                    CASE WHEN n % 10 = 0 THEN $2 ELSE md5('bg15h-site-' || (n % 10))::uuid END, \
                     CASE WHEN n % 10 = 9 THEN 0 ELSE 5 END \
-             FROM generate_series(1, 10000) n",
+             FROM generate_series(1, 20000) n",
         )
         .bind(author)
         .bind(DEFAULT_TENANT_ID)
         .execute(&mut *seed)
         .await
         .expect("seed the media");
-        seed.commit().await.unwrap();
+        common::triggers::commit_with_triggers(seed, &["item"]).await;
+        // The real statistics of these rows: writing larger ones into
+        // `pg_class` takes a superuser, which the tests do not connect as. A
+        // larger table only makes the refused scans dearer beside an index.
         for sql in [
             "ALTER TABLE item SET (autovacuum_enabled = false)",
             "ANALYZE item",
-            // The planner takes a table's rows for its pages now times
-            // `reltuples / relpages`, so the ratio is what makes it read these
-            // 10,000 rows as 11,000,000.
-            "UPDATE pg_class SET reltuples = reltuples * 1100, relpages = relpages \
-             WHERE oid = 'item'::regclass \
-                OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'item'::regclass)",
         ] {
             sqlx::query(sql).execute(&app.db).await.expect(sql);
         }
