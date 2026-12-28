@@ -87,7 +87,7 @@ table is refused as writing one is.
 | Mail | `mail` |
 | The acting user's votes on items and comments | `vote` |
 | Groups and their members | `group-api` |
-| Vocabularies the plugin owns | `vocabulary` |
+| Tags, and the vocabularies the plugin owns | `vocabulary` |
 
 A manifest that names a kernel table in `db_tables` or under `[config] tables`
 is refused when it is read, with an error that names the plugin and the table. A
