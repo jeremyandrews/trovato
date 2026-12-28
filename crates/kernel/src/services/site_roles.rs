@@ -341,7 +341,7 @@ pub async fn create_role_in(
     // Site creation's own roles, which the site's creation stands for.
     let audit = AuditTrail::disabled();
     Ok(
-        create_role_counted_in(conn, &audit, tenant, name, permissions)
+        create_role_counted_in(conn, &audit, tenant, name, None, permissions)
             .await?
             .role
             .id,
@@ -359,11 +359,11 @@ pub struct RoleGrantsAdded {
 }
 
 /// What [`create_role_counted_in`] did, for the rows written once it commits.
-struct RoleAdded {
-    role: Role,
+pub(crate) struct RoleAdded {
+    pub(crate) role: Role,
     /// Whether this made the role, rather than finding it.
-    created: bool,
-    diff: GrantDiff,
+    pub(crate) created: bool,
+    pub(crate) diff: GrantDiff,
 }
 
 /// A role of the site as a write on it reads it, its label as
@@ -371,12 +371,15 @@ struct RoleAdded {
 const ROLE_COLUMNS: &str = "id, machine_name, COALESCE(local_name, machine_name) AS name, \
      created, is_admin, tenant_id";
 
-/// [`create_role_in`], counting the grants it wrote.
-async fn create_role_counted_in(
+/// [`create_role_in`], counting the grants it wrote. A role it makes is
+/// labelled `label`, or its name when that is `None`; a role the site has
+/// already keeps its label. Every site role is inserted through here.
+pub(crate) async fn create_role_counted_in(
     conn: &mut sqlx::PgConnection,
     audit: &AuditTrail,
     tenant: Uuid,
     name: &str,
+    label: Option<&str>,
     permissions: &[&str],
 ) -> Result<RoleAdded> {
     validate_role_name(name)?;
@@ -387,7 +390,7 @@ async fn create_role_counted_in(
     let (role, created) = match role_by_name_in(conn, tenant, name).await? {
         Some(role) => (role, false),
         None => {
-            let label = implicit_label(name).unwrap_or(name);
+            let label = implicit_label(name).or(label).unwrap_or(name);
             (
                 insert_role_in(conn, audit, tenant, name, label).await?,
                 true,
@@ -445,7 +448,7 @@ async fn insert_role_in(
 /// the `role.permissions_changed` naming what changed. Every grant and
 /// revocation on a site's role goes through here, so through
 /// [`refuse_grants`].
-async fn change_grants_in(
+pub(crate) async fn change_grants_in(
     conn: &mut sqlx::PgConnection,
     audit: &AuditTrail,
     tenant: Uuid,
@@ -471,7 +474,7 @@ async fn change_grants_in(
 
 /// The site's own role named `machine_name`, locked until `conn`'s
 /// transaction ends; `None` when it has none.
-async fn role_by_name_in(
+pub(crate) async fn role_by_name_in(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
     machine_name: &str,
@@ -505,7 +508,7 @@ async fn role_by_id_in(conn: &mut sqlx::PgConnection, tenant: Uuid, id: Uuid) ->
 /// What follows a committed change to a site's roles: every server drops what
 /// it cached of the site's permissions, and the edge cache what it keeps, a
 /// page cached for a visitor the role no longer lets see it included.
-fn roles_changed(tenant: Uuid) {
+pub(crate) fn roles_changed(tenant: Uuid) {
     bump_tenant(CacheKind::Permissions, tenant);
     crate::edge_cache::purge_everything();
 }
@@ -581,7 +584,7 @@ pub async fn add_role_counted(
         role,
         created,
         diff,
-    } = create_role_counted_in(&mut tx, &audit, tenant.id, name, permissions).await?;
+    } = create_role_counted_in(&mut tx, &audit, tenant.id, name, None, permissions).await?;
     tx.commit().await?;
     bump_tenant(CacheKind::Permissions, tenant.id);
     if created {

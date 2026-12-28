@@ -57,6 +57,7 @@ pub mod site_items;
 pub mod site_menu;
 pub mod site_roles;
 pub mod site_settings;
+pub mod site_templates;
 pub mod social_icons;
 pub mod standard_menus;
 pub mod system_account;
