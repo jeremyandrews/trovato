@@ -375,7 +375,20 @@ fn a_definition_naming_an_undeclared_table_is_refused() {
         let answer = run_query(app, visitor(), join, json!({})).await;
         assert_eq!(answer.code, host_errors::ERR_TABLE_NOT_DECLARED);
 
-        // A protected table is refused whatever the manifest says.
+        // A protected table is refused whatever the plugin declares. A manifest
+        // that names one does not parse, so it is declared past the parser.
+        let mut greedy = PluginInfo::parse_str(
+            "name = \"query_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
+             [capabilities]\nhost_interfaces = [\"query\", \"item-api\"]\n",
+            std::path::Path::new("query_probe.info.toml"),
+        )
+        .expect("probe manifest parses");
+        greedy
+            .capabilities
+            .as_mut()
+            .expect("it declares capabilities")
+            .db_tables
+            .push("users".to_string());
         let answer = probe(
             app,
             &query_probe(
@@ -383,7 +396,7 @@ fn a_definition_naming_an_undeclared_table_is_refused() {
                 "{}",
             ),
             visitor(),
-            policy(&["users"]),
+            DbPolicy::derive(&greedy, std::path::Path::new(".")),
             false,
         )
         .await;

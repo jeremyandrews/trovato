@@ -54,8 +54,9 @@ underscores, starting with a letter.
 - `api_version` names the plugin API the plugin was built against; omitted, it
   is the current kernel API. An in tree plugin carries the project version as
   its `version` (`docs/design/Versioning.md`, "Plugin manifests").
-- Content tables do not belong in `db_tables`: read content with `query` and
-  write it with `item-api` (`docs/plugin-capabilities.md`).
+- A kernel table in `db_tables` keeps the plugin from loading, and raw SQL that
+  names one is refused: read content with `query` and write it with `item-api`
+  (`docs/plugin-capabilities.md#kernel-tables`).
 - A table of the plugin's own whose rows each belong to one site goes in
   `site_tables` as well as `db_tables`: on a site's host the structured `db`
   calls then read and store that site only, and raw SQL naming it is refused
