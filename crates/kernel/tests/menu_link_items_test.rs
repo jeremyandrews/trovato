@@ -2035,6 +2035,7 @@ fn a_menu_with_a_link_item_is_not_deleted_or_renamed() {
 
 /// Wait until a statement holding `text` waits for a lock.
 async fn wait_for_a_lock(pool: &PgPool, text: &str) {
+    let mut watch = trovato_test_utils::login_role::activity_watcher(pool).await;
     for _ in 0..2_000 {
         let waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
@@ -2042,7 +2043,7 @@ async fn wait_for_a_lock(pool: &PgPool, text: &str) {
              AND pid <> pg_backend_pid())",
         )
         .bind(text)
-        .fetch_one(pool)
+        .fetch_one(&mut watch)
         .await
         .expect("read who waits");
         if waiting {

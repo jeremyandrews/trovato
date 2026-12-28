@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! A gather row carries its File fields' files (B337 rows 7 and 17).
 //!
 //! The item page resolves a File field to `{id, url, filename, mime, size, alt}`

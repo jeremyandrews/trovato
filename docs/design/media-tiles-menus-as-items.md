@@ -1169,7 +1169,7 @@ on `kind` and built concurrently in `-- no-transaction` migrations.
 | Media use count | `item_aggregate` | one row | BG15j |
 | Delete check | `item_reference_published`; primary key with `stage_id` | Index Only Scan, Limit 1, twice | BG15j |
 | References of one item, on write | `item_reference_source` | Index Scan, the item's rows | BG15b |
-| Media of a page's `Media` fields | primary key of `item`, `file_managed (media_id)` | one statement for the page | BG15k |
+| Media of a page's `Media` fields | primary key of `item`, primary key of `file_managed` on the file id the source field holds, then `item_reference` primary key | one statement for the page's own fields or its rows; one more when items drawn through a reference lens have others | BG15k |
 | Tiles of a page, cold | `tile_placement_region`, then `item` primary key | two Index Scans; 0 statements warm | BG15r |
 | Tile library, 100,000 tiles | `(tenant_id, type, lower(title), id) WHERE kind = 6` | Index Scan with keyset, Limit 50 | BG15q |
 | Item delete cascades | `tile_placement_tile`, `redirect (target_item_id)`, `item_reference` primary key | Index Scans | BG15o, BG15w, BG15b |
@@ -1646,7 +1646,7 @@ store), BG11u (stages for non content kinds).
    delete and "used in" second.
    Waits on: BG15h, BG11h. Unblocks: image crop centre (with BG15m).
 
-10. **The Media field and its formatter (BG15k).**
+10. **The Media field and its formatter (BG15k).** **Built.**
     Scope: `FieldType::Media` (SDK addition) and `File` marked deprecated;
     its settings and the field UI offering it (and no longer offering `File`
     for new fields); `check_item` judging allowed types, site and
@@ -1662,6 +1662,44 @@ store), BG11u (stages for non content kinds).
     20 rows with media runs one media statement. Fails on `main`: no `Media`
     type.
     Waits on: BG15g. Unblocks: BG15l.
+    As built:
+    - The rule `shown_by_use` had is kept for a `Media` field. A media item that
+      is unpublished, not on Live or in a group is shown by no `Media` field to a
+      visitor, and its file is not served for that use, so the page and the file
+      route agree and a picture an editor hid does not come back. Who sees every
+      media item, and its author, see it on the page. The form marks such a
+      choice and a save warns of it.
+    - Uses by a `Media` field are not counted in `media_public_uses`, as those by
+      a `RecordReference` are not: the exact path decides them.
+    - The formatter is one look, `media`, the default of the field in every lens,
+      and `image`, the galleries, `file_table` and `media_player` take a `Media`
+      field too. It draws by what the media item holds, not through a lens of the
+      media type.
+    - `content::media_load` is the one read. It gives each media item the shape
+      of a file entry, keyed by the media item's id, so `referenced_files`, a
+      gather row's `files` and every image look read it. A listing's rows bring
+      what their gather read, and nothing is read twice. Items drawn through a
+      reference lens are known only once they are loaded, so media that only
+      they name take one more statement, however many such items there are, as
+      their files do.
+    - Nothing keeps the media of an item between requests: who may see one turns
+      on the viewer, the use and the stage. Each is a tag of the page, so a page
+      held by a cache is purged when it changes.
+    - A media item's own field limits hold on the page that shows it. One whose
+      source field the viewer may not see is skipped.
+    - An item's version in a stage that names a Live media item does not show it
+      to a reader who could not see it otherwise: the file route judges a Live
+      file by its Live uses alone. A file that waits on the stage shows there.
+    - A media item has no page, so the transcript is on the page that plays it,
+      in a closed `<details>` under the player that a link opens.
+    - No upload takes an audio or a video file yet, so a player draws only what
+      an import brought.
+    - What an item stores already is not judged again, so a media item deleted or
+      hidden since never blocks a save, also one that adds another.
+    - Imports, configuration imports and comments have no writer to ask, or no
+      form field: they are judged by kind, type and site alone.
+    - The widget is a select of the media chosen and the newest 50. BG15l
+      replaces it.
 
 11. **The picker without JavaScript (BG15l).**
     Scope: the widget's markup: the select of the chosen and the newest of

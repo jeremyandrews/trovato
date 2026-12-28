@@ -74,11 +74,14 @@ impl FieldKind {
             FieldType::Integer | FieldType::Float => Self::Number,
             FieldType::CategoryReference(_) => Self::List,
             FieldType::DateTime => Self::Instant,
+            // `File` is deprecated for new fields; a listing still filters on it.
+            #[allow(deprecated)]
             FieldType::Text { .. }
             | FieldType::Boolean
             | FieldType::Date
             | FieldType::Email
             | FieldType::File
+            | FieldType::Media
             | FieldType::RecordReference(_) => Self::Text,
             _ => return None,
         };

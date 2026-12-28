@@ -1,0 +1,1 @@
+An item gather and a plugin's item query with `kinds: ["comment"]` list comments to everyone who may read them, by the same rule as a single comment: published, on an item the reader may view, and under no deleted comment. Until now they listed comments to administrators alone and nothing to anyone else. A gather of `comment` beside another kind is unchanged.

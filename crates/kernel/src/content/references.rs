@@ -53,12 +53,13 @@ pub(crate) fn has_reference_fields(definitions: &[FieldDefinition]) -> bool {
 }
 
 /// Whether the field `definition` names items: a `RecordReference`, a `Link`,
-/// which may name the item it leads to, or a `File` field, which names the
-/// media item owning each file.
+/// which may name the item it leads to, a `Media` field, or a `File` field, which
+/// names the media item owning each file.
+#[allow(deprecated)] // `File` values keep their uses for as long as they are stored.
 fn names_items(definition: &FieldDefinition) -> bool {
     matches!(
         definition.field_type,
-        FieldType::RecordReference(_) | FieldType::Link | FieldType::File
+        FieldType::RecordReference(_) | FieldType::Link | FieldType::Media | FieldType::File
     )
 }
 
@@ -67,7 +68,7 @@ fn names_items(definition: &FieldDefinition) -> bool {
 pub(crate) fn file_fields(definitions: &[FieldDefinition]) -> Vec<String> {
     definitions
         .iter()
-        .filter(|d| matches!(d.field_type, FieldType::File))
+        .filter(|d| crate::content::file_refs::is_file_field(d))
         .map(|d| d.field_name.clone())
         .collect()
 }
@@ -86,7 +87,7 @@ pub(crate) fn references_in(
     for definition in definitions.iter().filter(|d| names_items(d)) {
         let mut ids = BTreeSet::new();
         let value = fields.get(&definition.field_name);
-        if matches!(definition.field_type, FieldType::File) {
+        if crate::content::file_refs::is_file_field(definition) {
             // A `File` value as the file references read it, so the index
             // names the media item of exactly the files the item attaches.
             ids.extend(crate::content::file_refs::file_field_ids(value));

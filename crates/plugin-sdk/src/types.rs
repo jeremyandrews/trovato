@@ -249,6 +249,15 @@ pub enum FieldType {
     Float,
     Boolean,
     RecordReference(String),
+    /// A file, named by its id.
+    ///
+    /// Use [`FieldType::Media`] for a new field: it names a media item, which
+    /// has the file, its alternative text and its own access rule. A `File`
+    /// value keeps working, and keeps its shape, for all of 1.x.
+    #[deprecated(
+        note = "use `FieldType::Media` for new fields; `File` values keep working for all of 1.x, \
+                and the variant is removed in 2.0"
+    )]
     File,
     Date,
     Email,
@@ -335,6 +344,23 @@ pub enum FieldType {
     /// Added in the next release. Additive: a plugin that matches on
     /// `FieldType` needs a `_` arm or this one.
     DateTime,
+    /// Media items (an image, a document, a video, audio, a remote video), each
+    /// named by its id.
+    ///
+    /// Storage format: a media item's id as a JSON string, or an array of them
+    /// when the field's cardinality is not 1, exactly as a `RecordReference`,
+    /// so the JSON API, gathers and plugins read it like any reference. Every
+    /// write is checked: a value the write adds must be a media item of the
+    /// site, of a type the field allows, that the writer may view.
+    ///
+    /// Two settings (`FieldDefinition::settings`), both optional: `media_types`,
+    /// the machine names of the media types the field takes (none or an empty
+    /// array: every type), and `image_style`, the image style its images are
+    /// drawn through.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    Media,
     /// A kind of field a plugin declares (an address, a geographic point, a
     /// rating scale): `kind` is `<plugin machine name>:<name>`, and the
     /// kernel looks up its parts in the declaring plugin's [`FieldKind`]
@@ -4279,6 +4305,8 @@ mod tests {
     /// `check_json`, `type_name`) and `content::form` (`widget`), then add it
     /// here.
     #[test]
+    // `File` is deprecated and still a kind the kernel handles.
+    #[allow(deprecated)]
     fn every_field_kind_is_handled_by_the_kernel() {
         fn handled(kind: &FieldType) {
             match kind {
@@ -4299,6 +4327,7 @@ mod tests {
                 | FieldType::List
                 | FieldType::Telephone
                 | FieldType::DateTime
+                | FieldType::Media
                 | FieldType::Plugin { .. } => {}
             }
         }
@@ -4307,6 +4336,7 @@ mod tests {
         handled(&FieldType::List);
         handled(&FieldType::Telephone);
         handled(&FieldType::DateTime);
+        handled(&FieldType::Media);
         handled(&FieldType::Plugin {
             kind: "plugin:kind".into(),
         });

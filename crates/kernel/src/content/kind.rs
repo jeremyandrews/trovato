@@ -151,6 +151,12 @@ pub const fn tile_predicate_qualified() -> &'static str {
     "item.kind = 6"
 }
 
+/// Comments only, for a statement that names its tables: the literal
+/// `item.kind = 1`, never a bound parameter.
+pub const fn comment_predicate_qualified() -> &'static str {
+    "item.kind = 1"
+}
+
 /// Menu links only, for a statement that names its tables: the literal
 /// `item.kind = 7`, so the partial index on a menu's links applies.
 pub const fn menu_link_predicate_qualified() -> &'static str {

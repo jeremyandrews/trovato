@@ -30,6 +30,38 @@ This is the fastest workflow — native `cargo build` uses incremental compilati
 
 **Prerequisites:** Rust 1.85+ (`rustup`), `wasm32-wasip1` target (`rustup target add wasm32-wasip1`)
 
+### The database roles
+
+The kernel connects as `trovato`, which is not a superuser, as on a production
+site: what needs a superuser fails here too. `docker/postgres/init` makes the roles
+when the volume is new:
+
+| Role | What it is |
+|---|---|
+| `trovato` | The kernel and the tests log in as it. `POSTGRES_USER` and `POSTGRES_PASSWORD` in `.env` name it. |
+| `trovato_owner` | Owns every database and what is in it. `trovato` acts as it from the first statement, so what it creates is the owner's. Nobody logs in as it. |
+| `trovato_superuser` | The server's superuser, with no password: it logs in only inside the container. |
+
+`trovato` may create databases, so a database for the tests is one command:
+
+```bash
+docker compose exec postgres createdb -U trovato trovato_test
+```
+
+To load a dump into a new database, leave out the roles and comments it names,
+because the comment on pgvector belongs to a superuser:
+
+```bash
+docker compose exec postgres createdb -U trovato restored
+docker compose exec -T postgres pg_restore -U trovato -d restored \
+  --no-owner --no-acl --no-comments --exit-on-error < site.dump
+```
+
+A database that `trovato_superuser` creates is not the kernel's to write in. A
+volume from before the roles were split still has `trovato` as its superuser;
+[UPGRADING.md](../UPGRADING.md#the-development-database-role-is-not-a-superuser)
+has the commands to move it.
+
 ---
 
 ## Option 2: Dev Container (No Rust Required)
