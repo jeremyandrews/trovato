@@ -96,6 +96,9 @@ trovato migrate --dry-run    # list what would be applied; change nothing
 - **Nonzero exit on any failure**: connection, lock, a failed migration, an
   edited applied migration (checksum mismatch), a dirty migration, or an
   unknown applied migration marked incompatible (see 3).
+- **One statement of a plugin's migration has a time limit** as well:
+  `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`, 30 minutes by default (B365). A
+  kernel migration has none.
 - **`lock_timeout` covers migration statements, not the wait for the lock.**
   Our lock is polled with `pg_try_advisory_lock`, which never waits, so a
   second run waits for the first whatever the timeout. The timeout

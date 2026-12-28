@@ -86,6 +86,10 @@ pub struct MigrationLock {
     /// What [`set_lock_timeout`](Self::set_lock_timeout) asked for; `None`
     /// keeps the session default.
     lock_timeout: Option<Duration>,
+    /// What one statement of a plugin's migration may take
+    /// (`PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`). Kept here because every way
+    /// to run a plugin's migrations takes this lock, so none runs without it.
+    plugin_statement_timeout: Duration,
     /// Tries a run makes before a lock timeout fails it.
     attempts: u32,
     /// First ceiling of the wait between tries.
@@ -140,6 +144,11 @@ impl MigrationLock {
                 return Ok(Self {
                     conn,
                     lock_timeout: None,
+                    plugin_statement_timeout: Duration::from_secs(
+                        crate::plugin::PluginConfig::from_env()
+                            .limits
+                            .migration_statement_timeout_secs,
+                    ),
                     attempts: 1,
                     backoff: Policy::default().backoff,
                     options,
@@ -203,6 +212,23 @@ impl MigrationLock {
             pid: self.pid,
             timeout: self.lock_timeout.filter(|t| !t.is_zero()),
         }
+    }
+
+    pub(crate) fn plugin_statement_timeout(&self) -> Duration {
+        self.plugin_statement_timeout
+    }
+
+    /// Put the session back as it was before a plugin's migrations ran, so that
+    /// a setting or a role one plugin left behind is not the next one's.
+    ///
+    /// `RESET ALL` leaves the role and the session's user alone, and each of
+    /// them may have been changed by a plugin.
+    pub(crate) async fn restore_session(&mut self) -> Result<()> {
+        sqlx::raw_sql("RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL")
+            .execute(&mut self.conn)
+            .await
+            .context("failed to reset the session after a plugin's migrations")?;
+        self.apply_lock_timeout(self.lock_timeout).await
     }
 
     /// Put the session's `lock_timeout` to `timeout`, or back to its default.
