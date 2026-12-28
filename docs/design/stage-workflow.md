@@ -603,8 +603,10 @@ and a deletion record of the item's Live row, which hides the old address in
 the stage while it answers on Live. An emptied field is the deletion record
 alone. Another stage's address is never touched, and no other item may take
 the stage's address on Live or in another stage meanwhile (the address
-claims in `item_unique`). A translation's address cannot be changed in a
-stage; translations,
+claims in `item_unique`). The stage's row and its deletion record go with
+the pending revision: a discard of either alone is refused, and a publish that
+skips the revision keeps the Live address. A translation's address cannot be
+changed in a stage; translations,
 which have no versions yet, are refused in a stage for an item that is not the
 stage's own (the translate and withdraw pages say so). That ends when a
 translation is an item with stage revisions of its own

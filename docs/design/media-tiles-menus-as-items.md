@@ -1905,13 +1905,29 @@ store), BG11u (stages for non content kinds).
       deletion records carry it out, drop it, list it and reverse it as they
       do any other. The stage lookup is one statement over the stage's rows
       and Live's, without the Live rows the stage removes; Live's lookup is
-      unchanged. An item's extra addresses are never recorded for removal,
-      so they keep answering in the stage and after the publish.
+      unchanged. An item's extra addresses are not recorded for removal, so
+      they keep answering in the stage and after the publish, except the one
+      the stage makes the item's address, which is hidden in the stage so the
+      publish makes way for the stage's row (and answers there again when the
+      stage moves off it). The stage's row and the record are the pending
+      revision's: a discard takes them with the revision and refuses either
+      alone, and a publish that skips the revision or the stage's address
+      keeps the Live row.
     - A new item's automatic address is chosen in its own transaction, the
-      next free suffix taken in a savepoint; an update's pathauto rewrite
-      stays after the save until BG15y.
-    - The alias screens, in a stage, refuse a change to an item's address:
-      a translation's is changed on Live, the item's own on its form.
+      next free suffix taken in a savepoint. A Live update that keeps the
+      address follows the pattern in its own transaction too, so its
+      revision records the address it ends at; a revert to a revision that
+      recorded none keeps the current address, the pattern not applied. A
+      draft ahead of the published revision writes its address in the
+      draft's transaction, after the draft's checks.
+    - The alias screens, in a stage, refuse a change or a delete of an
+      item's address: a translation's is changed on Live, the item's own on
+      its form. A session stage that cannot be told, or an item that cannot
+      be read, refuses rather than writing Live.
+    - Where the upgrade left a stage row of one item at an address Live
+      gives another, the Live holder moving off it hands the claim to the
+      stage's row. The versions `keep_item_words` writes (a config import's,
+      the words repair's) record the address too.
 
 24. **Automatic redirects and pathauto on revisions (BG15y).**
     Scope: a redirect of `origin` 1 when a Live alias changes and at publish;
