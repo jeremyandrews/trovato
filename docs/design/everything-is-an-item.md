@@ -1667,8 +1667,9 @@ every kind is an item.
      subject, the body and the status that were judged.
    - The view `comment` is the gather base of that name, under the old columns,
      so a stored gather and the one `trovato_comments` seeds needed no rewrite.
-     An item gather of `kinds: ["comment"]` still lists nothing: the site rule in
-     SQL admits no comment.
+     An item gather of `kinds: ["comment"]` listed nothing then: the site rule in
+     SQL admits no comment. It lists them since BG172, each decided by the comment
+     rule after it is read, with the items they are on read once a batch.
    - A thread is paged by number up to 200 pages, and by first and next links
      past them. The moderation screen shows up to 200 pages.
    - 100,000 comments, half of them replies, moved in 28 seconds.

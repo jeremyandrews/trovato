@@ -1678,6 +1678,13 @@ was last changed or, if later, when the newest of those comments was made, so a
 field, a sort or a filter; `last_activity` is returned only when `fields` names
 it.
 
+An item query lists content. `"kinds": ["comment"]` lists comments instead: their
+`host_id` is the item each is on, `created` when it was made and `fields.body` its
+text. The reader gets the comments the item's own page would show them: published,
+on an item they may view, and under no deleted comment. Ask for them alone: beside
+`content` they are left out. A filter or an `exists` on
+`host_id` narrows them to one item, or to the items of one group.
+
 `filter_groups` add `or` (and nested `and`) to a definition, at most three deep.
 Every grouped filter counts toward the 32. Over the plugin's own table,
 `group_by`, `aggregates` (`count`, `sum`, `min`, `max`, `avg`), `having` and
