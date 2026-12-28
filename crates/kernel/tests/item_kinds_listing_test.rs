@@ -1247,6 +1247,9 @@ fn the_search_vector_is_empty_for_form_tag_and_profile_items() {
                     .unwrap();
             match kind {
                 "content" | "comment" => assert!(len > 0, "{kind} must be searchable"),
+                // For the media library's words filter. Search still returns none:
+                // media_library_test asks it.
+                "media" => assert!(len > 0, "a media item has its words"),
                 _ => assert_eq!(len, 0, "{kind} must have an empty vector"),
             }
         }
