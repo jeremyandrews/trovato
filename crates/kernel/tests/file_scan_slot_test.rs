@@ -120,14 +120,36 @@ fn policy(on_error: ScanOnError, oversize: ScanOversize, max_bytes: u64) -> File
     }
 }
 
+/// The plugins these tests use.
+const PLUGINS: [&str; 3] = [BYTES, HASH, "test_plugin_api"];
+
+/// A plugins directory that holds only [`PLUGINS`]. An app compiles every
+/// enabled plugin it finds, and the tests build an app each, one after the
+/// other: with the whole `plugins/` directory each new plugin of the kernel
+/// made every one of them slower.
+fn plugins_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for name in PLUGINS {
+        let built = common::project_root().join("plugins").join(name);
+        assert!(
+            built.join(format!("{name}.wasm")).exists(),
+            "'{name}' is not built: ./scripts/ci-build-plugins.sh"
+        );
+        std::os::unix::fs::symlink(built, dir.path().join(name)).unwrap();
+    }
+    dir
+}
+
 /// A site whose `file.scan` slot is `setting`, with the scripted providers enabled.
 async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
     let shared = shared_app().await;
-    for name in [BYTES, HASH, "test_plugin_api"] {
+    for name in PLUGINS {
         enable(&shared.db, name).await;
     }
+    let plugins = plugins_dir();
+    let plugins_path = plugins.path().to_path_buf();
     let app = TestApp::with_config(move |c| {
-        c.plugins_dirs = vec![common::project_root().join("plugins")];
+        c.plugins_dirs = vec![plugins_path];
         c.slots =
             SlotChoices::from_settings(|k| (k == "SLOT_FILE_SCAN").then(|| setting.to_string()))
                 .unwrap();
@@ -143,6 +165,7 @@ async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
     let pool = app.db.clone();
     defer_cleanup(move || async move {
         pool.close().await;
+        drop(plugins);
     });
     app
 }
