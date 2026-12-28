@@ -61,6 +61,10 @@ pub(crate) const SOURCE_SQL: &str = r#"translate(
         U&'\E000\E001', ''
     )"#;
 
+/// [`SOURCE_SQL`] of an item whose long text the viewer may not be shown: its
+/// title, the two markers removed.
+pub(crate) const TITLE_SQL: &str = r#"translate(COALESCE(title, ''), U&'\E000\E001', '')"#;
+
 /// Turn a `ts_headline` result into the snippet's HTML: text escaped once, the
 /// marked spans wrapped in `<mark>`.
 ///

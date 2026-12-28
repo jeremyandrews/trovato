@@ -93,7 +93,7 @@ fn service_error(e: anyhow::Error) -> ToolError {
 
 /// Run a service's write with the caller as the account its events name,
 /// whatever task the call runs on.
-async fn as_caller<F: Future>(ctx: &ToolContext, write: F) -> F::Output {
+pub(super) async fn as_caller<F: Future>(ctx: &ToolContext, write: F) -> F::Output {
     AuditActor {
         user_id: Some(ctx.user.id),
         ..AuditActor::current()
@@ -105,7 +105,7 @@ async fn as_caller<F: Future>(ctx: &ToolContext, write: F) -> F::Output {
 /// Drop what this server cached of the site's permissions, after a committed
 /// write to its roles. The write told every other server; this one answers the
 /// next request with the change. The network's role service does its own.
-fn changed_here(state: &AppState) {
+pub(super) fn changed_here(state: &AppState) {
     if let Some(site) = site() {
         state.permissions().clear_local_tenant(site);
     }
