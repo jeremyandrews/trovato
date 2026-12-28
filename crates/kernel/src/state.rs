@@ -2139,6 +2139,15 @@ impl AppState {
             }));
         }
 
+        // A plugin's vote (`host::vote`) is decided by what decides the REST
+        // routes' votes. Weak, as below: the state holds these services.
+        {
+            let weak = Arc::downgrade(&state.inner);
+            state.tap_services().set_vote_state(Arc::new(move || {
+                weak.upgrade().map(|inner| AppState { inner })
+            }));
+        }
+
         // A `category_term` gather lists an owned vocabulary to exactly the
         // viewers the category API shows it to, which may take the owner
         // plugin's answer. Weak, so the gather service does not keep the

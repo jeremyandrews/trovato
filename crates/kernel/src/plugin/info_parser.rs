@@ -858,6 +858,8 @@ pub const KNOWN_HOST_INTERFACES: &[&str] = &[
     "message",
     // Convert a stored document to Markdown (added by B297c).
     "doc-convert",
+    // Cast and retract the acting user's vote (added by BG172 in 0.108.0).
+    "vote",
 ];
 
 fn default_true() -> bool {

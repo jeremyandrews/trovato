@@ -626,6 +626,25 @@ interface doc-convert {
     convert-file: func(file-id: string, options-json: string) -> result<string, string>;
 }
 
+/// Votes (BG172): the acting user's own vote on an item or a comment, by the
+/// rules of `docs/votes.md`, the ones the REST routes apply.
+///
+/// `cast` takes `{kind, target_type, target_id, value | reaction}` and casts or
+/// changes the vote; `retract` takes `{kind, target_type, target_id}`. Both
+/// return what the REST routes answer: `{kind, target_type, target_id,
+/// aggregate, reactions, mine}`, the totals only for a user who holds `view
+/// <kind> results`. Errors: -116 no such kind or target, or one the user may not
+/// view; -117 not signed in, no `vote <kind>`, the user's own target, a call
+/// from cron or the queue, or one made while `tap-vote` runs; -118 the ballot or
+/// the target does not fit the kind; -119 over the rate limit. Totals and the
+/// user's own votes are read through `query`.
+///
+/// Added by BG172 in 0.108.0: a new interface; no existing signature changed.
+interface vote {
+    cast: func(request-json: string) -> result<string, string>;
+    retract: func(request-json: string) -> result<string, string>;
+}
+
 /// Owned vocabularies: vocabularies that belong to an owner the plugin
 /// declares under `[[vocabulary_owners]]` in its manifest (a group, a club).
 /// `create-owned` takes `{owner_type, owner_id, id, label, description?,
@@ -801,6 +820,7 @@ world plugin {
     import message;
     import geo;
     import doc-convert;
+    import vote;
 
     // --- Tap export naming convention (PF-3 / D-1, sub-decision 1) ----------
     // Host *import* fields above are kebab-case and match these WIT identifiers
