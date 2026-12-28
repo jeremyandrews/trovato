@@ -697,6 +697,31 @@ awk '/^  test-budgets:/ { on = 1; next } on && /^  [a-z]/ { exit } on' "$ROOT/.g
 if grep -qE "^    if: .*needs\.test\.result" "$WORK/budgets-job"; then fail "budgets job: runs whatever the shards' result"; else pass "budgets job: runs whatever the shards' result"; fi
 if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budgets-job")" -eq 2 ]; then pass "budgets job: drift and suite wait for green shards"; else fail "budgets job: drift and suite wait for green shards"; fi
 
+# The last Admin accessibility job runs whatever became of its parts, a
+# cancelled run included, and its own check is run here on each outcome: only
+# a kernel and parts that all succeeded pass.
+a11y_verdict_always() {
+  awk '
+    /^  admin-a11y-all:/ { on = 1; next }
+    on && /^  [a-z]/ { exit }
+    on && /^    if: \$\{\{ always\(\) \}\}$/ { job = 1 }
+    on && /^      - / { step = /- name: Every part passed$/ }
+    on && step && /^        if: \$\{\{ always\(\) \}\}$/ { check = 1 }
+    END { exit !(job && check) }' "$1"
+}
+expect "admin a11y: the last job runs on a cancelled run" 0 a11y_verdict_always "$ROOT/.github/workflows/ci.yml"
+awk '/^  admin-a11y-all:/ { on = 1 } on && /^    if:/ { print "    if: ${{ !cancelled() }}"; on = 0; next } { print }' \
+  "$ROOT/.github/workflows/ci.yml" > "$WORK/a11y-skipped.yml"
+expect "admin a11y: a last job a cancelled run skips fails" 1 a11y_verdict_always "$WORK/a11y-skipped.yml"
+awk '/^  admin-a11y-all:/ { on = 1; next } on && /^  [a-z]/ { exit }
+  on && /^      - / { step = /- name: Every part passed$/; run = 0 }
+  step && run { sub(/^          /, ""); print }
+  step && /^        run: \|$/ { run = 1 }' "$ROOT/.github/workflows/ci.yml" > "$WORK/a11y-verdict.sh"
+expect "admin a11y: the kernel and every part passed" 0 env RESULTS="success success" bash -e "$WORK/a11y-verdict.sh"
+for results in "success failure" "success cancelled" "success skipped" "failure skipped" "cancelled skipped"; do
+  expect "admin a11y: '$results' fails" 1 env RESULTS="$results" bash -e "$WORK/a11y-verdict.sh"
+done
+
 # The Test and Coverage jobs split over the same shards (B619a), Coverage's with
 # its offsets on top (above): the same shard list, and each job's one TOTAL_SHARDS line reads the count from its own
 # matrix, so changing one list without the other, or setting a literal
