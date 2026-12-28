@@ -81,7 +81,8 @@ impl std::fmt::Display for ScopeRefusal {
             Self::PrintsDifferently => {
                 write!(
                     f,
-                    "a string or type that cannot be written back as it was read"
+                    "a string, type or expression that cannot be written back as it was read; \
+                     try a simpler form or a parameter"
                 )
             }
             Self::Uncovered { named, scoped } => write!(
@@ -724,9 +725,9 @@ fn nullable_side(join: &Join) -> Nullable {
 
 /// Put `predicates` in the `ON` of an outer `join`.
 fn place_in_on(join: &mut Join, predicates: Vec<Expr>) -> Result<(), ScopeRefusal> {
-    let Some(extra) = predicates.into_iter().reduce(and) else {
+    if predicates.is_empty() {
         return Ok(());
-    };
+    }
     let (JoinOperator::Left(constraint)
     | JoinOperator::LeftOuter(constraint)
     | JoinOperator::Right(constraint)
@@ -739,7 +740,11 @@ fn place_in_on(join: &mut Join, predicates: Vec<Expr>) -> Result<(), ScopeRefusa
     match constraint {
         JoinConstraint::On(on) => {
             let existing = std::mem::replace(on, Expr::Value(sqlparser::ast::Value::Null.into()));
-            *on = and(Expr::Nested(Box::new(existing)), extra);
+            // One at a time: `a AND (b AND c)` prints without the brackets it
+            // has no node for, and would not read back as itself.
+            *on = predicates
+                .into_iter()
+                .fold(Expr::Nested(Box::new(existing)), and);
             Ok(())
         }
         _ => Err(ScopeRefusal::Unsupported(

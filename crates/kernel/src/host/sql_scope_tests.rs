@@ -354,7 +354,15 @@ fn a_statement_that_prints_as_another_is_refused() {
     ] {
         assert_eq!(refused(sql), ScopeRefusal::PrintsDifferently, "{sql}");
     }
-    // What prints as itself runs.
+    // What prints as itself runs, two scoped tables in one ON included.
+    rw(
+        "SELECT o.id FROM other o LEFT JOIN (item i JOIN comment c ON c.item_id = i.id) \
+        ON i.author = o.id",
+    );
+    rw(
+        "SELECT i.title FROM item i JOIN comment c ON c.item_id = i.id \
+        RIGHT JOIN other o ON o.id = i.author",
+    );
     rw("SELECT B'101', X'1F', E'a\\'b', 'it''s', $$q'q$$, \"ti\"\"tle\" FROM item");
     rw("SELECT 'a'::bpchar(1), 1::numeric(10, 2), 'b'::varchar(3) FROM item");
 }

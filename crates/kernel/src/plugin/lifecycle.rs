@@ -369,6 +369,8 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
         crate::host::sql_functions::learn(pool)
             .await
             .context("could not read the database's functions")?;
+        // The other servers read them again too.
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::SitePlugins);
     }
     if !status::set_status(pool, plugin, status::STATUS_ENABLED).await? {
         return Err(LifecycleError::NotInstalled(plugin.to_string()));

@@ -8,27 +8,29 @@
 //! # Finding the calls
 //!
 //! The parser's tree is not asked where the calls are. In PostgreSQL's grammar
-//! a call is always a name and then `(`, so [`check`] reads the statement's own
-//! names ([`sql_text::lexemes`]) and wants a reason for every one that stands
+//! a call is always a name and then `(`, so `check` reads the statement's own
+//! names (`sql_text::lexemes`) and wants a reason for every one that stands
 //! there: it is on the list, it is a word of the grammar, or it is a name the
 //! parser saw columns listed behind (`INSERT INTO t (a)`, `AS t(a)`). A call in
 //! a place the parser does not know, or does not show, is refused like any
-//! other. The guard asks [`is_allowed`] about the calls the parser does see as
+//! other. The guard asks `is_allowed` about the calls the parser does see as
 //! well, so a word of the grammar passes only as one.
 //!
 //! PostgreSQL has one more way to write a call: a function of one argument as a
 //! field of it, `(1::int8).pg_advisory_lock`. That looks like a column, so what
 //! may stand after the dot depends on what is before it.
 //!
-//! * After a value in brackets or a parameter: only [`FIELDS`] and the listed
+//! * After a value in brackets or a parameter: only `FIELDS` and the listed
 //!   functions.
 //! * After the name of a function in `FROM` that gives plain values
 //!   (`generate_series(1, 3) g`, then `g.x`): those, and the columns the
-//!   statement names for it ([`Written::add_function`]).
+//!   statement names for it (`Written::add_function`).
 //! * After any other name, which is a table, a CTE or a subquery: anything but
-//!   the name of a function in [`OtherFunctions`]. The argument would be a whole
+//!   the name of a function in `OtherFunctions`. The argument would be a whole
 //!   row, and the only functions PostgreSQL itself has for one, whatever its
-//!   type, are plain ones such as `to_json` and `count`.
+//!   type, are plain ones such as `to_json` and `count`. (An implicit cast from
+//!   a table's type would give it more. Only a migration or an administrator can
+//!   make one, and nothing looks for it.)
 //!
 //! # What else runs a function
 //!
@@ -38,16 +40,17 @@
 //! * A cast runs the input function of its type or the cast's own, and the
 //!   checks of a domain. PostgreSQL's compute from the value and the session's
 //!   settings alone, except the types that look a name up in the catalog
-//!   ([`CATALOG_TYPES`]), which are refused, and so are the row types of the
-//!   catalog's own tables, which are made of those.
+//!   (`CATALOG_TYPES`), which are refused, and so is every name that begins
+//!   `pg_`, because the rows of the catalog's tables are made of those.
 //! * `current_user` and its like take no argument and say who is connected.
 //!
 //! A name with no schema is looked for in `pg_catalog` first, but a function of
 //! the same name in `public` whose argument types fit better is the one that
-//! runs. So a listed name that is also one of [`OtherFunctions`] needs
-//! `pg_catalog.` before it. The kernel reads those at start and after it has
-//! run a plugin's migrations; one that somebody makes by hand while the server
-//! runs is known from the next start.
+//! runs. So a listed name that is also one of `OtherFunctions` needs
+//! `pg_catalog.` before it. The kernel reads those at start, after it has run a
+//! plugin's migrations, and when a command or another server says that it did;
+//! one that somebody makes by hand is known after `trovato cache clear` or the
+//! next start.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard};
@@ -57,6 +60,7 @@ use sqlparser::tokenizer::Location;
 use sqlx::PgPool;
 
 use super::sql_text::{self, Lexeme};
+use crate::cache::reload::ReloadOrder;
 
 /// The functions, sorted. Each is in `pg_catalog` of every PostgreSQL release
 /// Trovato supports.
@@ -589,11 +593,11 @@ const PLAIN_PG_TYPES: &[&str] = &["pg_lsn", "pg_snapshot"];
 /// with no schema when its argument types fit better, and for a name after a
 /// table's when it takes a row.
 ///
-/// Functions of an extension that change nothing are left out: a `replace` for
-/// `citext` is what a call of `replace` should find.
+/// Immutable functions of an extension are left out: a `replace` for `citext`
+/// is what a call of `replace` should find.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct OtherFunctions {
-    /// The name of each that takes an argument.
+    /// The name of each that a call with no schema can reach.
     pub named: HashSet<String>,
     /// The name of each that can be called with one row and nothing else.
     pub of_a_row: HashSet<String>,
@@ -607,13 +611,28 @@ impl OtherFunctions {
     /// When the catalog cannot be read.
     pub async fn read(pool: &PgPool) -> sqlx::Result<Self> {
         let rows: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT p.proname::text, p.pronargs - p.pronargdefaults <= 1 AND (t.typtype = 'c' \
-                 OR t.typname IN ('record', 'any', 'anyelement', 'anynonarray', \
-                                  'anycompatible', 'anycompatiblenonarray')) \
-             FROM pg_proc p JOIN pg_type t ON t.oid = p.proargtypes[0] \
+            // A row can be the argument of a domain over its type, and the only
+            // one of a VARIADIC parameter. A function PostgreSQL has with no
+            // argument too is the one that a call with none finds.
+            "WITH RECURSIVE takes AS ( \
+                 SELECT p.oid AS fn, CASE WHEN p.pronargs = 1 AND p.provariadic <> 0 \
+                                     THEN p.provariadic ELSE p.proargtypes[0] END AS ty \
+                 FROM pg_proc p WHERE p.pronargs > 0 AND p.pronargs - p.pronargdefaults <= 1 \
+                 UNION \
+                 SELECT takes.fn, t.typbasetype FROM takes JOIN pg_type t ON t.oid = takes.ty \
+                 WHERE t.typtype = 'd') \
+             SELECT p.proname::text, EXISTS \
+                    (SELECT 1 FROM takes JOIN pg_type t ON t.oid = takes.ty \
+                     WHERE takes.fn = p.oid AND (t.typtype = 'c' \
+                       OR t.typname IN ('record', 'any', 'anyelement', 'anynonarray', \
+                                        'anycompatible', 'anycompatiblenonarray'))) \
+             FROM pg_proc p \
              WHERE p.pronamespace NOT IN \
                    ('pg_catalog'::regnamespace, 'information_schema'::regnamespace) \
-               AND (p.provolatile = 'v' OR NOT EXISTS \
+               AND (p.pronargs > 0 OR NOT EXISTS \
+                    (SELECT 1 FROM pg_proc own WHERE own.proname = p.proname \
+                     AND own.pronargs = 0 AND own.pronamespace = 'pg_catalog'::regnamespace)) \
+               AND (p.provolatile <> 'i' OR NOT EXISTS \
                     (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass \
                      AND d.objid = p.oid AND d.deptype = 'e'))",
         )
@@ -633,16 +652,22 @@ impl OtherFunctions {
 /// What this server last read of its database's [`OtherFunctions`].
 static OTHERS: LazyLock<RwLock<OtherFunctions>> = LazyLock::new(RwLock::default);
 
+/// Orders the reads, so that the newest is the one that stays.
+static ORDER: ReloadOrder = ReloadOrder::new();
+
 /// Read [`OtherFunctions`] again, for every statement judged from now on: at
-/// start, and after a plugin's migrations have run in a serving process.
+/// start, after a plugin's migrations have run, and when another process says
+/// that it changed something about the plugins.
 ///
 /// # Errors
 ///
 /// When the catalog cannot be read; what was known stays.
 pub async fn learn(pool: &PgPool) -> sqlx::Result<()> {
-    let found = OtherFunctions::read(pool).await?;
-    *OTHERS.write().unwrap_or_else(PoisonError::into_inner) = found;
-    Ok(())
+    let publish = |found| {
+        let mut others = OTHERS.write().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *others, found)
+    };
+    ORDER.run(OtherFunctions::read(pool), publish).await
 }
 
 /// What [`learn`] last found.
@@ -788,49 +813,29 @@ impl Written {
     }
 }
 
-fn is_word(lexeme: &Lexeme, word: &str) -> bool {
-    matches!(lexeme, Lexeme::Name { text, quoted: false, .. } if text.eq_ignore_ascii_case(word))
-}
-
-/// Whether the name that takes up `begin..end` can be a type: after `::`, after
-/// the `AS` of a `CAST`, after another name as in a column's definition, or
-/// before a string. `open` is as in [`check`].
-fn is_type(lexemes: &[Lexeme], begin: usize, end: usize, open: &[bool]) -> bool {
-    if lexemes.get(end) == Some(&Lexeme::Text) {
-        return true;
-    }
-    let Some(before) = begin.checked_sub(1).map(|at| &lexemes[at]) else {
-        return false;
-    };
-    match before {
-        Lexeme::Cast => true,
-        Lexeme::Name { quoted: true, .. } => true,
-        name if is_word(name, "as") => open.last() == Some(&true),
-        // The type of `json_value(... RETURNING type)`.
-        name if is_word(name, "returning") => !open.is_empty(),
-        Lexeme::Name { text, .. } => !GRAMMAR.contains(&text.to_ascii_lowercase().as_str()),
-        _ => false,
-    }
-}
-
-/// Whether `chain`, a type's name, is the row of one of the catalog's tables.
+/// Whether `chain` has a name of the catalog's in it that no statement of a
+/// plugin needs: one that begins `pg_`, which as a type is the row of a catalog
+/// table, or anything in `information_schema`. It is asked wherever a name
+/// stands, because a type can follow a column's name, and a database's name can
+/// stand before the schema's.
 fn is_of_the_catalog(chain: &[(String, bool)]) -> bool {
-    let name = match chain {
-        [(name, _)] => name,
-        [(schema, _), _] if schema == "information_schema" => return true,
-        [(schema, _), (name, _)] if schema == "pg_catalog" => name,
-        _ => return false,
-    };
-    let name = name.trim_start_matches('_');
-    name.starts_with("pg_") && !PLAIN_PG_TYPES.contains(&name)
+    chain.iter().enumerate().any(|(i, (name, _))| {
+        let is_schema = i + 1 < chain.len();
+        if name == "information_schema" {
+            return true;
+        }
+        let name = name.trim_start_matches('_');
+        name.starts_with("pg_")
+            && !(is_schema && name == "pg_catalog")
+            && !PLAIN_PG_TYPES.contains(&name)
+            && ALLOWED.binary_search(&name).is_err()
+    })
 }
 
 /// Refuse `sql` if it calls a function that is not listed, by a name before
-/// `(` or after a dot, or casts to a type that reads the catalog.
+/// `(` or after a dot, or has a name of the catalog's in it.
 pub(super) fn check(sql: &str, written: &Written, others: &OtherFunctions) -> Result<(), Refused> {
     let lexemes = sql_text::lexemes(sql);
-    // For each `(` that is open, whether it is a `CAST`'s.
-    let mut open: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < lexemes.len() {
         // A name and those joined to it by dots.
@@ -849,13 +854,6 @@ pub(super) fn check(sql: &str, written: &Written, others: &OtherFunctions) -> Re
             i += 1;
         }
         let Some(last) = last else {
-            match lexemes[i] {
-                Lexeme::Open => open.push(begin > 0 && is_word(&lexemes[begin - 1], "cast")),
-                Lexeme::Close => {
-                    open.pop();
-                }
-                _ => {}
-            }
             i += 1;
             continue;
         };
@@ -864,10 +862,6 @@ pub(super) fn check(sql: &str, written: &Written, others: &OtherFunctions) -> Re
             .find(|(name, _)| CATALOG_TYPES.contains(&name.trim_start_matches('_')))
         {
             return Err(Refused::CatalogType(name.clone()));
-        }
-
-        if is_type(&lexemes, begin, i, &open) && is_of_the_catalog(&chain) {
-            return Err(Refused::CatalogType(spelled(&chain)));
         }
 
         let is_field = |name: &str| FIELDS.contains(&name) || ALLOWED.binary_search(&name).is_ok();
@@ -907,7 +901,8 @@ pub(super) fn check(sql: &str, written: &Written, others: &OtherFunctions) -> Re
             }
         } else if let [.., (of, _), (name, _)] = chain.as_slice() {
             let is_call = match written.functions.get(of) {
-                Some(columns) if columns.contains(name) => false,
+                // The alias can be a table's in another subquery.
+                Some(columns) if columns.contains(name) => others.of_a_row.contains(name),
                 Some(_) if is_field(name) => others.named.contains(name),
                 Some(_) => {
                     return Err(Refused::AliasField {
@@ -920,6 +915,9 @@ pub(super) fn check(sql: &str, written: &Written, others: &OtherFunctions) -> Re
             if is_call {
                 return Err(Refused::Other(name.clone()));
             }
+        }
+        if is_of_the_catalog(&chain) {
+            return Err(Refused::CatalogType(spelled(&chain)));
         }
     }
     Ok(())
@@ -960,6 +958,24 @@ mod tests {
         ] {
             assert_eq!(judge(sql, &others), Ok(()), "{sql}");
         }
+    }
+
+    /// One alias can be a function's in one subquery and a row's in another.
+    #[test]
+    fn a_function_of_a_row_is_found_behind_an_alias_of_two_meanings() {
+        let others = OtherFunctions {
+            named: HashSet::from(["audit_row".to_string()]),
+            of_a_row: HashSet::from(["audit_row".to_string()]),
+        };
+        let mut written = Written::default();
+        let (function, alias) = (Ident::new("generate_series"), Ident::new("x"));
+        let columns = [Ident::new("audit_row"), Ident::new("n")];
+        written.add_function(Some(&function), Some(&alias), columns.iter());
+        assert_eq!(
+            check("SELECT x.audit_row FROM t x", &written, &others),
+            Err(Refused::Other("audit_row".to_string()))
+        );
+        assert_eq!(check("SELECT x.n FROM t x", &written, &others), Ok(()));
     }
 
     #[test]

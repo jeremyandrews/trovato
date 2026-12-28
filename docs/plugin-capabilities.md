@@ -238,9 +238,11 @@ listed:
   that calls it still can.
 - `OPERATOR(schema.+)`, and the types that look a name up in the server's
   catalog: `regclass`, `regproc` and their kind, `aclitem`, and the rows of the
-  catalog's own tables (`NULL::pg_class`). The names of the first ones cannot be
-  used for a column or a label either. `regconfig` works. To learn whether your own table is there, query
-  it: the call fails when it is not.
+  catalog's own tables (`NULL::pg_class`). Those names, and every other name that
+  begins `pg_`, cannot be used for a column or a label either. `regconfig` works.
+  To learn whether your own table is there, query it: the call fails when it is
+  not.
+- `x ISNULL` and `x NOTNULL`: write `IS NULL` and `IS NOT NULL`.
 - A name after a dot that PostgreSQL can read as a call. It calls a function of
   one argument written as a field of that argument, so `(x).pg_sleep` is
   `pg_sleep(x)`. After a value in brackets only `key`, `value`, `ordinality`,
@@ -254,8 +256,8 @@ listed:
   a function that is not its own. `lower(x)` runs `public.lower(varchar)` where
   somebody made one and `x` is a `varchar`. When the database has such a
   function, write `pg_catalog.lower(x)`, and give a column that has a function's
-  name another. The kernel reads which there are when it starts and when it
-  enables a plugin.
+  name another. The kernel reads which there are when it starts and whenever
+  plugin migrations run; after you make one by hand, run `trovato cache clear`.
 
 To wait, or to try your plugin against the statement timeout, use a query that is
 slow by itself: `pg_sleep` is not listed. If a function you need is plain in the

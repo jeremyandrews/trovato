@@ -30,8 +30,9 @@ the function and the statement. Refused as well:
 - A listed name, when your database has a function of that name in `public` that
   takes other types: write `pg_catalog.lower(x)`.
 - `OPERATOR(schema.+)`, casts to `regclass`, `regproc`, `aclitem` and the other
-  types that look a name up in the server's catalog, and `current_user` and its like as a
-  table in `FROM`.
+  types that look a name up in the server's catalog, any other name that begins
+  `pg_`, `x ISNULL` (write `IS NULL`), and `current_user` and its like as a table
+  in `FROM`.
 - `(value).name`, except for the columns `key`, `value` and a few more, and
   `alias.name` after a function in `FROM` whose columns are not named. Write
   `FROM unnest($1::text[]) AS t(slug)` and then `t.slug`, and use the alias `t`

@@ -276,6 +276,10 @@ fn a_function_written_as_a_field_is_refused() {
 #[test]
 fn a_cast_that_looks_a_name_up_in_the_catalog_is_refused() {
     run_test(async {
+        let database: String = sqlx::query_scalar("SELECT quote_ident(current_database())")
+            .fetch_one(&common::shared_app().await.db)
+            .await
+            .unwrap();
         let reads = owned(&[
             "SELECT 'users'::regclass AS n",
             "SELECT CAST('users' AS RegClass) AS n",
@@ -296,9 +300,31 @@ fn a_cast_that_looks_a_name_up_in_the_catalog_is_refused() {
             "SELECT NULL::_pg_aggregate AS n",
             "SELECT NULL::information_schema.tables AS n",
             "SELECT r.a FROM jsonb_to_record('{}') AS r(a pg_aggregate)",
+            // Behind a column with the name of a word, and a database's name.
+            "SELECT r.value FROM jsonb_to_record('{}') AS r(value pg_aggregate)",
+            "SELECT r.first FROM jsonb_to_record('{}') AS r(first pg_catalog.pg_type)",
+            &format!("SELECT NULL::{database}.pg_catalog.pg_aggregate AS n"),
+            &format!("SELECT CAST(NULL AS {database}.pg_catalog.pg_aggregate) AS n"),
+            &format!("SELECT NULL::{database}.information_schema.tables AS n"),
         ]);
         let through = let_through(&reads, &[]).await;
         assert!(through.is_empty(), "{through:#?}");
+    });
+}
+
+/// `id ISNULL` is a test to PostgreSQL and a label to the parser, so a site's
+/// own host would run another statement than the network's.
+#[test]
+fn a_test_the_parser_takes_for_a_label_is_refused() {
+    run_test(async {
+        let reads = owned(&[
+            "SELECT t.id isnull FROM (SELECT 1 AS id) t",
+            "SELECT t.id NotNull FROM (SELECT 1 AS id) t",
+        ]);
+        let through = let_through(&reads, &[]).await;
+        assert!(through.is_empty(), "{through:#?}");
+        let sql = "SELECT t.id IS NULL AS \"isnull\" FROM (SELECT 1 AS id) t";
+        assert!(query_raw(&raw_policy(), sql, &json!([])).await > 0);
     });
 }
 
@@ -336,7 +362,7 @@ fn ordinary_statements_run() {
             "SELECT r.a, r.b FROM jsonb_to_record('{\"a\": 1}') AS r(a int, b numeric(4, 1))",
             "SELECT r.a FROM jsonb_to_recordset('[{\"a\": 1}]') AS r(a int)",
             "SELECT x.n, y.m FROM (SELECT 1 AS n) x JOIN LATERAL (SELECT x.n AS m) y ON (true)",
-            "SELECT x.pg_sleep, x.regular FROM (SELECT 1 AS pg_sleep, 2 AS regular) x",
+            "SELECT x.dblink, x.regular FROM (SELECT 1 AS dblink, 2 AS regular) x",
             "WITH c(n) AS (SELECT 1), d (n, m) AS (SELECT 1, 2) SELECT c.n, d.m FROM c, d",
             "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
             "SELECT v.a, v.b FROM (VALUES (1, 'x'), (2, 'y')) v (a, b) WHERE v.a IN (1, 2) AND NOT (v.a = 2)",
@@ -386,7 +412,7 @@ fn ordinary_statements_run() {
             "UPDATE b365_none SET (a, b) = (1, 2) WHERE id IN (SELECT id FROM b365_none)",
             "UPDATE b365_none t SET a = r.a FROM jsonb_populate_record(NULL::b365_none, $1) r WHERE t.id = r.id",
             "UPDATE b365_none SET fields = fields || jsonb_build_object('a', $2::bigint) WHERE NOT (fields ? 'a')",
-            "DELETE FROM b365_none t USING b365_other o WHERE o.id = t.id AND t.pg_sleep = 1",
+            "DELETE FROM b365_none t USING b365_other o WHERE o.id = t.id AND t.dblink = 1",
         ] {
             if let Err(e) = sql_guard::check_execute_raw(sql, &policy) {
                 stopped.push(format!("{sql}: {e}"));
@@ -579,6 +605,13 @@ fn functions_that_are_not_postgresqls_are_known() {
             "CREATE FUNCTION b365_row(anyelement) RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$",
             "CREATE TABLE b365_t (a int)",
             "CREATE FUNCTION b365_of_t(b365_t) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'x' $$",
+            "CREATE DOMAIN b365_d AS b365_t",
+            "CREATE DOMAIN b365_dd AS b365_d",
+            "CREATE FUNCTION b365_of_d(b365_dd) RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$",
+            "CREATE FUNCTION b365_of_many(VARIADIC b365_t[]) RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$",
+            // Without an argument: PostgreSQL has no `upper()`, and has `now()`.
+            "CREATE FUNCTION upper() RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$",
+            "CREATE FUNCTION now() RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$",
         ] {
             sqlx::query(sql).execute(db.pool()).await.unwrap();
         }
@@ -593,11 +626,18 @@ fn functions_that_are_not_postgresqls_are_known() {
         };
         assert_eq!(
             sorted(&after.named, &before.named),
-            ["b365_of_t", "b365_row", "lower"]
+            [
+                "b365_of_d",
+                "b365_of_many",
+                "b365_of_t",
+                "b365_row",
+                "lower",
+                "upper"
+            ]
         );
         assert_eq!(
             sorted(&after.of_a_row, &before.of_a_row),
-            ["b365_of_t", "b365_row"]
+            ["b365_of_d", "b365_of_many", "b365_of_t", "b365_row"]
         );
         // pgvector's `avg` and `sum`, where the database has it, change nothing.
         assert!(!before.named.contains("avg") && !before.named.contains("sum"));

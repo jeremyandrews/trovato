@@ -401,7 +401,7 @@ fn walk(
                 RawSqlReject::Ambiguous("OPERATOR(...); write the operator by itself".to_string())
             }
             sql_functions::Refused::CatalogType(name) => RawSqlReject::Ambiguous(format!(
-                "the type {name}, which looks a name up in the server's catalog"
+                "the name {name}, which can be a type that reads the server's catalog"
             )),
         }
     })
@@ -673,6 +673,18 @@ impl Visitor for Guard<'_> {
     }
 
     fn pre_visit_ident(&mut self, ident: &Ident) -> ControlFlow<Self::Break> {
+        // `id ISNULL` is a test to PostgreSQL. The parser takes it for `id` with
+        // a label, and would print it as that.
+        if ident.quote_style.is_none()
+            && ["isnull", "notnull"]
+                .iter()
+                .any(|word| ident.value.eq_ignore_ascii_case(word))
+        {
+            return ControlFlow::Break(RawSqlReject::Ambiguous(format!(
+                "the word {}; write IS NULL or IS NOT NULL",
+                ident.value.to_ascii_uppercase()
+            )));
+        }
         match reserved(ident) {
             Some(word) if INTRODUCES_A_TABLE.contains(&word.as_str()) => not_a_name(&word),
             _ => ControlFlow::Continue(()),
