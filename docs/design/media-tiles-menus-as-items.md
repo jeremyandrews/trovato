@@ -1,9 +1,10 @@
 # Media, tiles and menu links as items
 
 Status: design and part plan (BG15a). Part 1, the item reference index
-(BG15b), and part 2, the media kind and the published image rule (BG15ca and
-BG15cb), are built, and so is part 13, the tile kind and its types (BG15n);
-the part plan marks each other part built as it lands. Each part in
+(BG15b), part 2, the media kind and the published image rule (BG15ca and
+BG15cb), part 13, the tile kind and its types (BG15n), and part 18, the menu
+link kind (BG15s), are built, and so is every
+other part marked **Built** below; the rest is not yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
 generic field validation, row effects, aggregate store and Kind access step it
@@ -828,7 +829,8 @@ needs it.
   `parent` (a `RecordReference` to a link of the same menu, cardinality 1),
   `weight` (Integer), `expanded` (Boolean), `description` (Text, the title
   attribute). Status is "enabled". Links are translatable (the title and
-  description per language through item translation) and revisioned.
+  description per language through item translation, each translation an item:
+  [translations-as-items.md](translations-as-items.md)) and revisioned.
 - One new column, `item.menu_name VARCHAR(64)`, NULL for every other kind:
   every menu query starts from it. No foreign key, because a foreign key to
   `menu` needs a plain index on 100,000,000 `item` rows for its checks;
@@ -988,9 +990,11 @@ setting come after this plan, on the storage BG15w leaves.
   revision holds it) apply unchanged. Config aliases are Live only and
   checked against the claims and the unique index when saved.
 - Translations keep their aliases in `url_alias` rows of their language,
-  written on Live as today. Until the later "per language aliases on the
-  stage overlay" part (which needs BG15x and the stage parts) moves them into
-  the translation's revision the same way, a change to a translation's alias
+  written on Live as today. A translation has no revision yet: it becomes an
+  item with revisions of its own in
+  [translations-as-items.md](translations-as-items.md) (part T3), and part T7
+  there, the "per language aliases on the stage overlay" work, then records
+  the alias on the translation's revision the same way. Until T7, a change to a translation's alias
   made inside a stage is refused with a message saying it can be made on Live,
   so no stage edit changes Live. Nothing built here is thrown away by that
   part.
@@ -1078,7 +1082,7 @@ The three rules:
 |---|---|---|---|
 | media | `administer media`, `access media overview` or `edit any media`, each for every media item of the site, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media`; `administer media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
 | tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
-| menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to `administer menus` | `administer menus` (the item form's menu settings keep their gate) | `administer menus` |
+| menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to the people who may change the site's menus | the people who may change the site's menus: `administer menus`, and on a hosted site `administer site menus` (`services::site_menu::permission_here`; the item form's menu settings keep their gate) | the same |
 
 The Lean model (`verification/Trovato/Access.lean`) gains the three rules with
 a theorem that a media item is never visible to a viewer without
@@ -1723,11 +1727,10 @@ store), BG11u (stages for non content kinds).
     `tile_visible_only_if`). Values no constraint can judge (a text format
     that exists, a spread that parses, a language code) are a field's
     `settings.tile_value`, judged with the other field checks on every write
-    path. Tile items are Live only for now (`TileLiveOnly`), and `/item/{id}`
-    answers 404 for one whoever asks. The Pagefind export, the dashboard's
-    own content and the unpublished count now read `kind = 0`, which also
-    leaves out the kinds other than content and comment they listed before
-    (media among them). Publishing a tile item still needs `publish
+    path. Tile items are Live only for now (`LiveOnly`, as every kind but
+    content), and `/item/{id}` answers 404 for one whoever asks. The Pagefind
+    export, the dashboard's own content and the unpublished count already
+    read `kind = 0` (BG11 part 5b). Publishing a tile item still needs `publish
     content`, as for any item.
     Waits on: BG11b, BG11f, BG11g. Unblocks: BG15o.
 
@@ -1795,8 +1798,8 @@ store), BG11u (stages for non content kinds).
 
 ### Menu links
 
-18. **Menus as config and the menu link kind (BG15s).**
-    Built by BG100 ([menus.md](menus.md)): the `menu` table and `menu.*.yml`,
+18. **Menus as config and the menu link kind (BG15s).** **Built.**
+    The first half was built by BG100 ([menus.md](menus.md)): the `menu` table and `menu.*.yml`,
     the refusal to delete a menu in use, and the item form's menus from
     `settings.menus`. This part uses that table and never makes another. When
     the links leave `menu_link`, so must the trigger that makes a missing
@@ -1813,7 +1816,23 @@ store), BG11u (stages for non content kinds).
     Tests first: `crates/kernel/tests/menu_link_items_test.rs`: a link to an
     item renders the item's alias and the new alias after it changes; a menu
     delete is refused while it has link items too; links are absent from BG11f's
-    listings; `EXPLAIN` of the menu load. Fails on `main`: no kind 7.
+    listings; `EXPLAIN` of the menu load. Failed on `main`: no kind 7.
+    As built:
+    - The menu a link is in is given to `ItemService::create_menu_link` and
+      never changes. The menu's row is held while the link is written, so a
+      delete or a rename of the menu waits for it and is then refused.
+    - A link item is not found on any page, screen, API or tool of content, and
+      nothing offers one to editors before part 19, which checks circles, depth
+      and number under a lock.
+    - A `Link` value may name content and media, not a menu link or a comment.
+    - Link items are Live only (part 27), pass no publish gate or moderation,
+      get no path alias, and take no retention window from their author's
+      default. An erased account's links stay, as the `Deleted` account's.
+    - They are in no config export and `trovato import` refuses them: neither
+      has a place for the menu. Part 20 gives them one.
+    - `menu::item_links::load` runs one statement for the links, one for the
+      addresses of the items they name, and one more in another language, and
+      does not cache what it read. Part 20 caches it as `config_menus` does.
     Waits on: BG15b, BG11b, BG11f, BG11g. Unblocks: BG15t.
 
 19. **Serialized parent changes (BG15t).**
@@ -2024,7 +2043,7 @@ stage parts run beside each other once BG11u and their own chain have landed.
 | Rich text image insert (the editor's image button opens the picker and stores a media reference in the text) | BG15m, with the embedded reference written into `item_reference` by the same row effects |
 | Image crop centre on derivatives (a focal point field on the `image` type, used by image styles) | BG15c, BG15j, BG15m |
 | oEmbed remote media (fetching the provider's embed and thumbnail for `remote_video`) | BG15c, BG15d, BG15m |
-| Per language aliases on the stage overlay | BG15x, BG15zb (and BG15z, BG15za for media and tile translations) |
+| Per language aliases on the stage overlay | part T7 of [translations-as-items.md](translations-as-items.md): BG15x and T6 there, for every kind at once |
 | Pattern redirects and the URL tester | BG15w |
 | The trailing slash setting | BG15w |
 | Mega menu rendering | BG15v |
