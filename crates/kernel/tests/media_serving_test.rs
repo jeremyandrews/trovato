@@ -1564,9 +1564,9 @@ async fn maintain(app: &TestApp, sql: &'static str) {
     }
 }
 
-/// 10,000 drafts and one published page use a media item, in a table the
-/// planner believes holds ten million rows: the published use is found by the
-/// index of published uses.
+/// 10,000 drafts and one published page use a media item: the published use is
+/// found by the index of published uses, and no table is read whole. Larger
+/// tables only make that dearer beside an index.
 #[test]
 fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
     run_test(async {
@@ -1578,22 +1578,27 @@ fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
         let media = old_media(app, uploader, &file).await;
         many_uses(app, media, PAGE, 10_000).await;
         create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
+        // Files enough that reading them all costs more than their index. They go
+        // with the site's own database.
+        sqlx::query(
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+                                       created, changed) \
+             SELECT gen_random_uuid(), $1, 'seed.txt', 'local://seed-' || n || '.txt', \
+                    'text/plain', 1, 1, n, n FROM generate_series(1, 10000) n",
+        )
+        .bind(uploader)
+        .execute(&app.db)
+        .await
+        .expect("seed the files");
         for sql in [
             "ALTER TABLE item_reference SET (autovacuum_enabled = false)",
             "ALTER TABLE item SET (autovacuum_enabled = false)",
+            "ALTER TABLE file_managed SET (autovacuum_enabled = false)",
             // Of a site whose media items are used five times each on average.
             "ALTER TABLE item_reference ALTER COLUMN target_id SET (n_distinct = -0.2)",
             "ANALYZE item_reference",
             "ANALYZE item",
-            "UPDATE pg_class SET reltuples = reltuples * 1000 WHERE oid IN \
-             ('item_reference'::regclass, 'item_reference_pkey'::regclass, \
-              'item_reference_source'::regclass, 'item_reference_published'::regclass)",
-            "UPDATE pg_class SET reltuples = reltuples * 100 WHERE oid IN \
-             ('item'::regclass, 'item_pkey'::regclass)",
-            "UPDATE pg_class SET reltuples = 100000, relpages = 1 \
-             WHERE oid = 'file_managed'::regclass",
-            "UPDATE pg_class SET reltuples = 100000, relpages = 1 \
-             WHERE oid = 'file_managed_pkey'::regclass",
+            "ANALYZE file_managed",
         ] {
             maintain(app, sql).await;
         }

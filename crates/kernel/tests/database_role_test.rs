@@ -48,3 +48,25 @@ async fn ci_connects_as_a_role_that_is_no_superuser() {
         "{session} has no temp_file_limit: run scripts/ci-database-role.sh in this job"
     );
 }
+
+/// A scratch database goes with its test also while something is still connected
+/// to it. The role the tests act as may not end that session, only the one that
+/// logged in may, and the drop is silent about a refusal: every such test left its
+/// database on the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scratch_database_in_use_is_dropped() {
+    let db = trovato_test_utils::ScratchDb::create("role_in_use").await;
+    let name = db.name().to_string();
+    let mut open = PgConnection::connect(&db.url()).await.unwrap();
+    drop(db);
+    let mut conn = PgConnection::connect(&trovato_test_utils::env::database_url())
+        .await
+        .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_database WHERE datname = $1")
+        .bind(&name)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "{name} is still there");
+    assert!(open.ping().await.is_err(), "its session was ended");
+}
