@@ -6,6 +6,9 @@ import Trovato.JsonTheorems
 import Trovato.EdgeCache
 import Trovato.EdgeCacheTheorems
 import Trovato.EdgeCacheJson
+import Trovato.PageCache
+import Trovato.PageCacheTheorems
+import Trovato.PageCacheJson
 import Trovato.GatherPaging
 import Trovato.GatherPagingTheorems
 import Trovato.FieldFilter

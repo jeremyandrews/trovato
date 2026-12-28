@@ -2,6 +2,7 @@ import Trovato.JsonTheorems
 import Lean
 import Trovato.AccessTheorems
 import Trovato.EdgeCacheTheorems
+import Trovato.PageCacheTheorems
 import Trovato.GatherPagingTheorems
 import Trovato.FieldFilterTheorems
 import Trovato.PermissionsTheorems
@@ -12,10 +13,10 @@ import Trovato.Main
 # Proof hygiene
 
 Prints the axioms each theorem in `Trovato.JsonTheorems`,
-`Trovato.AccessTheorems`, `Trovato.EdgeCacheTheorems`, `Trovato.GatherPagingTheorems`,
+`Trovato.AccessTheorems`, `Trovato.EdgeCacheTheorems`, `Trovato.PageCacheTheorems`, `Trovato.GatherPagingTheorems`,
 `Trovato.FieldFilterTheorems`, `Trovato.PermissionsTheorems`, `Trovato.StagePublishTheorems`,
 `Trovato.StagePublishReferences`, the composed `Trovato.Main` and
-the models' own `Trovato.Access`, `Trovato.EdgeCache`, `Trovato.GatherPaging`,
+the models' own `Trovato.Access`, `Trovato.EdgeCache`, `Trovato.PageCache`, `Trovato.GatherPaging`,
 `Trovato.FieldFilter`, `Trovato.Permissions` and `Trovato.StagePublish` depends on, and fails if any depends on
 `sorryAx` or on an axiom other than `propext`, `Classical.choice` and
 `Quot.sound`. `native_decide` would show up here as `Lean.ofReduceBool`.
@@ -33,7 +34,8 @@ def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 def checkedModules : List Name :=
   [`Trovato.JsonTheorems, `Trovato.AccessTheorems, `Trovato.Access, `Trovato.EdgeCacheTheorems,
-    `Trovato.EdgeCache, `Trovato.GatherPagingTheorems, `Trovato.GatherPaging,
+    `Trovato.EdgeCache, `Trovato.PageCacheTheorems, `Trovato.PageCache,
+    `Trovato.GatherPagingTheorems, `Trovato.GatherPaging,
     `Trovato.FieldFilterTheorems, `Trovato.FieldFilter, `Trovato.PermissionsTheorems,
     `Trovato.Permissions, `Trovato.StagePublishTheorems, `Trovato.StagePublishReferences,
     `Trovato.StagePublish, `Trovato.Main]
