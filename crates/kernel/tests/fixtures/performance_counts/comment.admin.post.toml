@@ -12,9 +12,9 @@ renders = 0
 count = 1
 sql = "commit"
 
-["comment.admin.post".statements."insert:item:ca170cb7"]
+["comment.admin.post".statements."insert:item:f9bff1d0"]
 count = 1
-sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null and $?::text is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?)"
+sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name, category_id) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null and $?::text is null and $?::text is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?)"
 
 ["comment.admin.post".statements."insert:item_aggregate:89b2a3f6"]
 count = 2
@@ -31,6 +31,10 @@ sql = "insert into mail_outbox (tenant_id, kind, priority, category, recipient, 
 ["comment.admin.post".statements."select:-:4cbb0a0a"]
 count = 1
 sql = "select pg_advisory_xact_lock_shared(hashtext(? || $?)), pg_advisory_xact_lock_shared(hashtext(? || $?))"
+
+["comment.admin.post".statements."select:item:2b01f34c"]
+count = 1
+sql = "select settings -> ?, (select kind from item where id = $?) from (select type, settings, ? as rank from site_item_type where tenant_id = (select nullif(tenant_id, $?) from item where id = $?) union all select type, settings, ? from item_type) t where type = $? order by rank limit ?"
 
 ["comment.admin.post".statements."select:item:7a38623e"]
 count = 1
@@ -55,10 +59,6 @@ sql = "select type as type_name, label, description, has_title, title_label, plu
 ["comment.admin.post".statements."select:select:0e3587c7"]
 count = 1
 sql = "select settings -> ?, settings -> ?, settings -> ?, title_label, media, kind from (select type, settings, title_label, null::jsonb as media, ? as kind, ? as rank from site_item_type where tenant_id = $? union all select type, settings, title_label, case when kind = $? then coalesce(settings -> ?::jsonb) end, kind, ? from item_type) t where type = $? order by rank limit ?"
-
-["comment.admin.post".statements."select:select:74ae5deb"]
-count = 1
-sql = "select settings -> ? from (select type, settings, ? as rank from site_item_type where tenant_id = (select nullif(tenant_id, $?) from item where id = $?) union all select type, settings, ? from item_type) t where type = $? order by rank limit ?"
 
 ["comment.admin.post".statements."select:site_config:897f0424"]
 count = 4
