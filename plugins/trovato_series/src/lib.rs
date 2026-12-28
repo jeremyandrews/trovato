@@ -6,6 +6,7 @@
 
 use serde::Deserialize;
 use trovato_sdk::host;
+use trovato_sdk::host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED;
 use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
 
@@ -14,6 +15,64 @@ use trovato_sdk::render::escape_html;
 struct SeriesSibling {
     id: String,
     title: String,
+    created: i64,
+}
+
+/// How many parts of a series one query reads. Titles long enough that so many
+/// do not fit the answer are read in smaller pages.
+const PAGE: usize = 500;
+
+/// Every published part of the series `title`, oldest first, read a page at a
+/// time. `None` when a query fails, which is logged.
+fn series_parts(title: &str) -> Option<Vec<SeriesSibling>> {
+    let mut parts: Vec<SeriesSibling> = Vec::new();
+    let mut limit = PAGE;
+    loop {
+        // The part the page before ended at; before the first, none is.
+        let (created, id) = parts
+            .last()
+            .map_or((i64::MIN, Uuid::nil().to_string()), |last| {
+                (last.created, last.id.clone())
+            });
+        let answer = host::query_raw(
+            // The content-type column on `item` is `type`, not `item_type`: the
+            // latter is the *table* of type definitions. Querying `item_type` made
+            // every sibling lookup fail, so this tap returned an empty fragment on
+            // every blog post it was supposed to decorate.
+            "SELECT id::text, title, created FROM item \
+             WHERE type = 'blog' \
+             AND status = 1 \
+             AND fields->>'field_series_title' = $1 \
+             AND (created, id) > ($2, $3::uuid) \
+             ORDER BY created ASC, item.id ASC LIMIT $4",
+            &[
+                serde_json::json!(title),
+                serde_json::json!(created),
+                serde_json::json!(id),
+                serde_json::json!(limit),
+            ],
+        );
+        let page: Vec<SeriesSibling> = match answer {
+            Ok(json) => serde_json::from_str(&json).ok()?,
+            Err(code) if code == ERR_SDK_OUTPUT_BUFFER_EXCEEDED && limit > 1 => {
+                limit /= 2;
+                continue;
+            }
+            Err(code) => {
+                host::log(
+                    "warn",
+                    "trovato_series",
+                    &format!("Series query failed with code {code}"),
+                );
+                return None;
+            }
+        };
+        let last = page.len() < limit;
+        parts.extend(page);
+        if last {
+            return Some(parts);
+        }
+    }
 }
 
 /// Register the series navigation permission.
@@ -48,33 +107,8 @@ pub fn tap_item_view(item: Item) -> String {
         _ => return String::new(),
     };
 
-    // Query for all items in the same series, ordered by created date
-    let siblings_json = match host::query_raw(
-        // The content-type column on `item` is `type`, not `item_type` — the
-        // latter is the *table* of type definitions. Querying `item_type` made
-        // every sibling lookup fail, so this tap returned an empty fragment on
-        // every blog post it was supposed to decorate.
-        "SELECT id::text, title FROM item \
-         WHERE type = 'blog' \
-         AND status = 1 \
-         AND fields->>'field_series_title' = $1 \
-         ORDER BY created ASC",
-        &[serde_json::json!(series_title)],
-    ) {
-        Ok(json) => json,
-        Err(code) => {
-            host::log(
-                "warn",
-                "trovato_series",
-                &format!("Series query failed with code {code}"),
-            );
-            return String::new();
-        }
-    };
-
-    let found: Vec<SeriesSibling> = match serde_json::from_str(&siblings_json) {
-        Ok(s) => s,
-        Err(_) => return String::new(),
+    let Some(found) = series_parts(&series_title) else {
+        return String::new();
     };
 
     // The query over-approximates (it cannot see stage, group or access), so

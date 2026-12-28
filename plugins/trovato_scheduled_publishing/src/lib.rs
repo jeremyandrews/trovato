@@ -354,10 +354,15 @@ pub fn tap_timer(input: TimerInput) -> serde_json::Value {
                 .get("at")
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(input.run_at);
-            let put_back = match host::execute_raw(
-                change.restore,
-                &[serde_json::json!(id), serde_json::json!(at)],
-            ) {
+            // Three tries: each gives up after a short wait for the item's lock,
+            // and a date that is not put back is lost.
+            let restore = || {
+                host::execute_raw(
+                    change.restore,
+                    &[serde_json::json!(id), serde_json::json!(at)],
+                )
+            };
+            let put_back = match restore().or_else(|_| restore()).or_else(|_| restore()) {
                 Ok(_) => "its date is kept".to_string(),
                 Err(restore) => format!("its date could not be put back: host error {restore}"),
             };

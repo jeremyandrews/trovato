@@ -2669,11 +2669,44 @@ Ops cannot refer to one another's results, so a row whose id a later op needs
 gets an id the plugin made itself, such as a UUID. More than 50 ops is `-82`,
 a malformed op, an empty array, or an `update` with neither `set` nor `add`, the
 same column in both, or a delta that is not an integer, is `-14`. A table outside
-your allowlist is `-16`, and a bad name `-15`. Each statement has the 5 second
-limit a single call has, and the batch is rolled back past 15 seconds in all
+your allowlist is `-16`, and a bad name `-15`. Each statement has the
+[limits](#limits-on-what-a-call-reads-and-waits) a single call has, and the batch is rolled back past 15 seconds in all
 (`-12`). The answer comes back through the same 256 KiB output buffer as an
 `insert`'s, so a batch whose answer would not fit is rolled back and answers `-82`;
 keep returned rows small. There is no raw SQL in a batch.
+
+### Limits on what a call reads and waits
+
+Every statement of a `db` call, raw or structured, runs under these limits. The
+operator can change them ([INSTALL.md](../INSTALL.md#plugin-limits)).
+
+| Limit | Default | Past it |
+|---|---|---|
+| Rows a statement returns | 10,000 | `-89`, `ERR_DB_RESULT_TOO_LARGE` |
+| Bytes a statement returns, counted as what PostgreSQL sends or as the JSON your plugin gets, whichever is more | 16 MB | `-89` |
+| Wait for a lock | 2 seconds | `-12`, `ERR_SQL_FAILED` |
+| Time a statement runs | 5 seconds, not a setting | `-12` |
+
+You get all the rows or the error, never the first 10,000. The rows a write
+returns count too: a structured insert or upsert, a `RETURNING`, and each
+statement of a `batch`, whose whole answer has the same number of bytes. The write
+is rolled back. `rows affected` is not limited. The output buffer of the SDK is
+smaller than 16 MB (256 KiB, and `-103` when it is full), so most plugins meet
+that first.
+
+Read a long table a page at a time, starting after the last row you have. A
+`select` with a `limit` works while one page is enough; for more, compare the
+sort key in raw SQL, as `trovato_series` and `trovato_book` do:
+
+```rust
+"SELECT id, name FROM my_table WHERE id > $1 ORDER BY id LIMIT 500"
+```
+
+The log line `plugin query refused` names the plugin, the limit and the
+statement.
+
+A statement of a plugin's migration has 30 minutes. `SET` in a migration lasts
+until the plugin's migrations end, and no longer.
 
 ### Raw SQL (Requires `raw_sql`)
 
