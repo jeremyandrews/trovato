@@ -586,7 +586,7 @@ async fn call_export_in_store(
     //
     // The extension is bounded in turn. Crediting host-call time without a
     // ceiling means a guest that loops over slow host calls — `query-raw` with
-    // a `pg_sleep`, say, each one bounded only by the statement timeout — buys
+    // a slow statement, say, each one bounded only by the statement timeout — buys
     // itself another second of deadline for every second it waits, and is
     // never interrupted. Request-scoped dispatch has no other clock, so one
     // plugin could hold a request open for as long as it liked. Past the
