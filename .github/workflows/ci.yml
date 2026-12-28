@@ -2062,13 +2062,22 @@ jobs:
       - name: Run the browser checks
         working-directory: tests/admin-a11y
         run: node scripts/parts.mjs run "$PART"
-      # Always, not only after a failure: the last job counts the tests in
-      # each part's results.
-      - name: Keep the results
+      # The report alone, always: the last job counts the tests in it.
+      - name: Keep the report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: admin-a11y-${{ matrix.part }}
+          name: admin-a11y-report-${{ matrix.part }}
+          overwrite: true
+          path: tests/admin-a11y/test-results/results.json
+          retention-days: 7
+      # Traces and the server's log, for reading what went wrong; a part cut
+      # off at its limit is cancelled, not failed.
+      - name: Keep the failures
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-a11y-failures-${{ matrix.part }}
           overwrite: true
           path: |
             tests/admin-a11y/test-results/
@@ -2077,11 +2086,12 @@ jobs:
 
   # The one result to look for, or to require: every part passed, and between
   # them they ran each test once. The list they are held to is read here
-  # afresh, not from the parts.
+  # afresh, not from the parts. It runs even when the run is cancelled, and is
+  # red then: a skipped job counts as passed where a check is required.
   admin-a11y-all:
     name: Admin accessibility
     needs: [a11y-kernel, admin-a11y]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -2089,6 +2099,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Every part passed
+        if: ${{ always() }}
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
@@ -2105,7 +2116,7 @@ jobs:
       - uses: actions/download-artifact@v4
         if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
         with:
-          pattern: admin-a11y-*
+          pattern: admin-a11y-report-*
           path: ${{ runner.temp }}/parts
       - name: The parts ran every test once
         if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}

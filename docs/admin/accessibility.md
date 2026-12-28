@@ -61,8 +61,10 @@ file missing from them still runs.
 
 The last job, `Admin accessibility`, is the one result to look for. It fails
 unless every part passed and the parts' own reports hold every test of the
-full list exactly once. Each part keeps its results, traces and server log for
-seven days as `admin-a11y-<part>`.
+full list exactly once, and it is red when the run is cancelled. Each part
+keeps its report for seven days as `admin-a11y-report-<part>`, and one that
+fails or is cut off keeps its traces and server log as
+`admin-a11y-failures-<part>`.
 
 A part's limit of 40 minutes is there to catch a hang. When the slowest part
 nears 20 minutes, raise `ADMIN_PARTS` by one; nothing else changes. To run one

@@ -6,8 +6,8 @@
 //
 //   node scripts/parts.mjs run 1/2          run the first of two parts
 //   node scripts/parts.mjs verify <dir> 2   the parts whose results are under
-//                                           <dir>/admin-a11y-<part> ran every
-//                                           test once
+//                                           <dir>/admin-a11y-report-<part> ran
+//                                           every test once
 //
 // `npm test` still runs the checks whole.
 import { spawnSync } from 'node:child_process';
@@ -34,7 +34,7 @@ export const testListOf = (part) => part.groups.map(({ file }) => `${file}\n`).j
 
 export const checks = {
   heading: 'Checks',
-  artifact: (_, part) => `admin-a11y-${part}`,
+  artifact: (_, part) => `admin-a11y-report-${part}`,
   list: () => listed('npm', ['test', '--silent', '--'], { cwd: root }),
   groups: filesOf,
   run: (part) => {

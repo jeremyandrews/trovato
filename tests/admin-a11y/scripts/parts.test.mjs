@@ -35,8 +35,8 @@ const verified = (reports, count) => {
   try {
     for (const [i, it] of reports.entries()) {
       if (!it) continue;
-      mkdirSync(join(dir, `admin-a11y-${i + 1}`, 'test-results'), { recursive: true });
-      writeFileSync(join(dir, `admin-a11y-${i + 1}`, 'test-results', 'results.json'), JSON.stringify(it));
+      mkdirSync(join(dir, `admin-a11y-report-${i + 1}`));
+      writeFileSync(join(dir, `admin-a11y-report-${i + 1}`, 'results.json'), JSON.stringify(it));
     }
     return main({ ...checks, list: () => tests }, ['administration'], ['verify', dir, String(count)]);
   } finally {
