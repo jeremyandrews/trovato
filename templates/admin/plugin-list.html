@@ -13,7 +13,7 @@
 {% if raw_sql_count > 0 %}
 <p class="plugin-raw-sql-note" id="plugin-raw-sql-note">
     <span class="badge badge--raw-sql">{{ t(s="raw SQL") }}</span>
-    {{ t(s="{count} plugin holds {capability}: SQL the kernel does not compile, which can read any table outside the protected floor with no viewer, stage or language applied.", plural="{count} plugins hold {capability}: SQL the kernel does not compile, which can read any table outside the protected floor with no viewer, stage or language applied.", count=raw_sql_count, capability="raw_sql") }}
+    {{ t(s="{count} plugin holds {capability}: SQL the kernel does not compile, which can read and write other plugins' tables and any kernel table opened to that plugin, with no viewer, stage or language applied.", plural="{count} plugins hold {capability}: SQL the kernel does not compile, which can read and write other plugins' tables and any kernel table opened to that plugin, with no viewer, stage or language applied.", count=raw_sql_count, capability="raw_sql") }}
     {{ t(s="Grant it only to a plugin you trust with all of the site's content.") }}
     {{ t(s="See {document}.", document="docs/plugin-capabilities.md") }}
 </p>
@@ -40,6 +40,8 @@
                 <th scope="row" id="plugin-{{ plugin.name }}"><code id="row-{{ key }}">{{ plugin.name }}</code>{% if plugin.raw_sql %} <span class="badge badge--raw-sql" data-raw-sql="{{ plugin.name }}" title="{{ t(s='Holds raw_sql: runs SQL the kernel does not compile') }}">{{ t(s="raw SQL") }}</span>{% endif %}</th>
                 <td>{{ plugin.description }}{% if plugin.tools | length > 0 %}
                     <div class="plugin-tools" data-plugin-tools="{{ plugin.name }}">{{ t(s="Tools:") }} {% for tool in plugin.tools %}<code>{{ tool }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</div>
+                {% endif %}{% if plugin.db_tables | length > 0 %}
+                    <div class="plugin-tables" data-plugin-tables="{{ plugin.name }}">{{ t(s="Tables:") }} {% for table in plugin.db_tables %}<code>{{ table }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</div>
                 {% endif %}</td>
                 <td>{{ plugin.version }}</td>
                 <td>{{ plugin.dependencies }}</td>

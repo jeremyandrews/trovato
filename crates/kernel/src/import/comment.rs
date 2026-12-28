@@ -144,13 +144,15 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         }
     }
 
-    let item: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2 AND kind <> 1")
-            .bind(r.item_id)
-            .bind(run.tenant)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the item")?;
+    let item: Option<i32> = sqlx::query_scalar(
+        // Not on a comment, nor on a menu link.
+        "SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2 AND kind NOT IN (1, 7)",
+    )
+    .bind(r.item_id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the item")?;
     if item.is_none() {
         refuse_other_site(run, SiteTable::Item, r.item_id).await?;
         anyhow::bail!(

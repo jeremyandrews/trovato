@@ -23,7 +23,7 @@ item_background = false
 | Key | Default | Grants |
 |---|---|---|
 | `host_interfaces` | `[]` | The host interfaces the plugin's linker exposes. A call to one it did not declare cannot link. The names are in [the list below](#host-interfaces). |
-| `db_tables` | `[]` | Tables the `db` calls and `query` may reach beyond the ones the plugin's own migrations create. The kernel's protected tables (users, roles, tokens, site config, the plugin registry and the rest of the protected floor, `PROTECTED_TABLES` in `plugin/db_policy.rs`) are refused whatever this says. Content tables do not belong here: read content with `query`, write it with `item-api`. |
+| `db_tables` | `[]` | Tables the `db` calls and `query` may reach beyond the ones the plugin's own migrations create. The kernel's own tables are closed to plugins: a manifest that names one is refused and the plugin does not load. See [Kernel tables](#kernel-tables). |
 | `site_tables` | `[]` | The plugin's own tables whose rows each belong to one site. See [`site_tables`](#site_tables). Added in 0.107.0 (BG54a). |
 | `raw_sql` | `false` | `db.query-raw` and `db.execute-raw`. See [`raw_sql`](#raw_sql). |
 | `item_background` | `false` | `item-api` and content reads through `query` from cron and the queue worker, where there is no user, with kernel authority. Without it those calls are refused (-61). |
@@ -68,6 +68,47 @@ with conditions, `upsert`, `insert-many` up to 500 rows, and `batch`, up to 50 w
 kernel calls `tap_timer` when one is due. Its table, `scheduled_timer`, is on
 the protected floor: no `raw_sql` plugin reads or writes another owner's
 timers. See [plugin-timers.md](plugin-timers.md).
+
+## Kernel tables
+
+A plugin reaches its own tables and none of the kernel's. Every table and view
+the kernel's migrations make, and every name PostgreSQL or the migration ledger
+keeps for itself (`pg_...`, `information_schema`, `_sqlx...`), is refused in the
+structured `db` calls and in raw SQL with `ERR_TABLE_NOT_DECLARED` (-16). The
+host log names the plugin, the table and what to use instead. Reading a kernel
+table is refused as writing one is.
+
+| For | Use |
+|---|---|
+| Content: items, their fields, translations and addresses | `query` to list, `item-api` to load and save |
+| Accounts | `user-api` |
+| Settings | `variables`, and `[config.settings]` in the manifest |
+| Background work and precise times | `queue`, `timer` |
+| Mail | `mail` |
+| Groups and their members | `group-api` |
+| Vocabularies the plugin owns | `vocabulary` |
+
+A manifest that names a kernel table in `db_tables` or under `[config] tables`
+is refused when it is read, with an error that names the plugin and the table. A
+migration that says `CREATE TABLE IF NOT EXISTS` with a kernel table's name still
+runs, so a table can move from a plugin to the kernel, and gives the plugin no
+access.
+
+The kernel's parser does not read every statement as PostgreSQL does, so a few
+shapes are refused (`ERR_DDL_REJECTED`, -11) over the plugin's own tables too:
+`ONLY` before a table's name, the `TABLE name` command, a reserved word used as a
+name or a label without quotes or `AS`, a comment or a quote written directly
+after an operator the parser reads on from (`&>'a'`), a string continued on the
+next line, and a name with Unicode escapes (`U&"..."`). The host log says which.
+
+The only way past the rule is one entry in `EXCEPTIONS`
+(`crates/kernel/src/plugin/db_policy.rs`): one plugin, one table, to read or to
+write, with the reason beside it. It exists for shipped plugins that no host
+interface serves. The tables that hold secrets or grants (`PROTECTED_TABLES` in
+the same file) stay closed to raw SQL for every plugin, exceptions included.
+
+The admin plugin listing shows the tables each manifest declares beside its raw
+SQL mark.
 
 ## `site_tables`
 
@@ -122,15 +163,16 @@ site alone. The design is "Plugin storage per site" in
 
 ## `raw_sql`
 
-> `raw_sql` lets a plugin run SQL the kernel does not compile: it can read any
-> table outside the protected floor with no viewer, stage or language applied,
-> so grant it only to a plugin you trust with all of the site's content, and only
-> when the query seam and the structured `db` writes cannot express what it does.
+> `raw_sql` lets a plugin run SQL the kernel does not compile: it can read and
+> write other plugins' tables, and any kernel table opened to that plugin, with
+> no viewer, stage or language applied, so grant it only to a plugin you trust
+> with that data, and only when the query seam and the structured `db` writes
+> cannot express what it does.
 
 What the kernel still checks on a raw statement: it is parsed as PostgreSQL and
 judged as a tree, `query-raw` takes one read and runs in a `READ ONLY`
 transaction, `execute-raw` takes one `INSERT`, `UPDATE` or `DELETE`, neither may
-name a protected table or call a function that changes session state or reads
+name a table [closed to the plugin](#kernel-tables) or call a function that changes session state or reads
 the server's files, and a statement that does not parse is refused. What it does
 not check is which rows the statement reads: unpublished items, other stages,
 fields a visitor may not see. That is the risk an administrator takes on.
@@ -162,7 +204,7 @@ count per group do not: `plugins/test_site_queries` does all of them with no
   It names the loaded (enabled) holders; the listing marks every holder on
   disk, enabled or not.
 
-![The admin plugin listing: a note above the table counts the plugins holding raw_sql, and each holder carries a raw SQL mark](images/plugin-listing-raw-sql.png)
+![The admin plugin listing: a note above the table counts the plugins holding raw_sql, each holder carries a raw SQL mark, and each plugin lists the tables it declares](images/plugin-listing-raw-sql.png)
 
 The design, and why `raw_sql` stays one flag rather than a read and a write
 grant, is [plugin-query-surface.md](design/plugin-query-surface.md) (D-60).

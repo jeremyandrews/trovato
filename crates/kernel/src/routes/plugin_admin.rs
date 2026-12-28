@@ -63,6 +63,9 @@ struct PluginRow {
     default_enabled: bool,
     /// The manifest grants `raw_sql`; the listing marks it.
     raw_sql: bool,
+    /// The tables the manifest declares in `db_tables`, beyond the ones the
+    /// plugin's own migrations create.
+    db_tables: Vec<String>,
     /// The stored status differs from what this server is running: the
     /// change waits for a restart.
     pending_restart: bool,
@@ -268,6 +271,11 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             set_up: status_map.get(name).is_some_and(|s| set_up(s)),
             default_enabled: info.default_enabled,
             raw_sql: info.holds_raw_sql(),
+            db_tables: info
+                .capabilities
+                .as_ref()
+                .map(|caps| caps.db_tables.clone())
+                .unwrap_or_default(),
             pending_restart: status_map
                 .get(name)
                 .is_some_and(|s| (s.status == STATUS_ENABLED) != state.is_plugin_enabled(name)),
@@ -296,6 +304,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                 set_up: set_up(ps),
                 default_enabled: true,
                 raw_sql: false,
+                db_tables: Vec::new(),
                 pending_restart: (ps.status == STATUS_ENABLED) != state.is_plugin_enabled(&ps.name),
                 has_settings: false,
                 tools: Vec::new(),

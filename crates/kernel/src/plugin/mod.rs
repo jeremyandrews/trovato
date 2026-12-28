@@ -16,6 +16,7 @@ mod dependency;
 mod error;
 pub mod gate;
 mod info_parser;
+pub mod kernel_tables;
 pub mod lifecycle;
 pub mod limits;
 pub mod migration;

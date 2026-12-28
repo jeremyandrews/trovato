@@ -1078,8 +1078,40 @@ async fn import_set(
             entities.iter().collect()
         };
 
+        // A link of an item may name an item a later file holds.
+        let coming: Vec<Uuid> = if entity_type == entity_types::ITEM {
+            ordered
+                .iter()
+                .filter_map(|pe| pe.entity.id().parse().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        storage.expect_items(&coming);
+
+        // The menu links of a set are saved together: only the tree they leave
+        // has to be one, not each step on the way to it.
+        let mut menu_links = Vec::new();
+        if entity_type == entity_types::MENU_LINK {
+            let links: Vec<&MenuLink> = ordered.iter().filter_map(|pe| menu_link_of(pe)).collect();
+            match storage.save_menu_links(&links).await {
+                Ok(saved) => menu_links = saved,
+                Err(e) => {
+                    for pe in &ordered {
+                        failures.push(ConfigImportFailure {
+                            filename: pe.filename.clone(),
+                            error: format!("failed to save: {e:#}"),
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
         let mut count = 0usize;
         let mut saved_items = Vec::new();
+        // Answered in the order of `ordered`, which holds menu links alone then.
+        let mut menu_links = menu_links.into_iter();
 
         for pe in ordered {
             // A tag's tap runs once the import has written it and its parents
@@ -1105,7 +1137,11 @@ async fn import_set(
             } else {
                 None
             };
-            if let Err(e) = storage.save(&pe.entity).await {
+            let result = match menu_links.next() {
+                Some(result) => result,
+                None => storage.save(&pe.entity).await,
+            };
+            if let Err(e) = result {
                 failures.push(ConfigImportFailure {
                     filename: pe.filename.clone(),
                     error: format!("failed to save: {e:#}"),
@@ -1149,6 +1185,17 @@ async fn import_set(
                     }
                 }
             }
+        }
+
+        // One that was not stored after all leaves no link to it behind.
+        let missing = storage.missing_links(&coming).await;
+        storage.forget_items(&coming);
+        match missing {
+            Ok(missing) => drop_missing_links(storage, entities, missing, &mut failures).await,
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: "(item links)".to_string(),
+                error: format!("failed to look up the items links name: {e:#}"),
+            }),
         }
 
         // An item file may name an item a later file holds: with the group
@@ -1218,6 +1265,48 @@ async fn import_set(
     info!(total = result.total(), "Config import complete");
 
     Ok(result)
+}
+
+/// Save the items of `entities` again that have a link of `missing`, without
+/// it, and say so for each: a set may name an item a later file holds, and that
+/// file may fail.
+async fn drop_missing_links(
+    storage: &dyn ConfigStorage,
+    entities: &[ParsedEntity],
+    missing: Vec<(Uuid, crate::content::field_values::LinkTarget)>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let mut links: BTreeMap<Uuid, Vec<crate::content::field_values::LinkTarget>> = BTreeMap::new();
+    for (item, link) in missing {
+        links.entry(item).or_default().push(link);
+    }
+    if links.is_empty() {
+        return;
+    }
+    for pe in entities {
+        let ConfigEntity::Item(item) = &pe.entity else {
+            continue;
+        };
+        let Some(links) = links.get(&item.id) else {
+            continue;
+        };
+        let mut item = item.clone();
+        if let Some(fields) = item.fields.as_object_mut() {
+            for link in links {
+                fields.remove(&link.field);
+            }
+        }
+        let why: Vec<String> = links.iter().map(|link| link.refusal().message).collect();
+        let why = why.join(" ");
+        let error = match storage.save(&ConfigEntity::Item(item)).await {
+            Ok(()) => format!("saved without a link: {why}"),
+            Err(e) => format!("{why} The link could not be taken out: {e:#}"),
+        };
+        failures.push(ConfigImportFailure {
+            filename: pe.filename.clone(),
+            error,
+        });
+    }
 }
 
 /// Entity types keyed by a UUID that is unique across every site, so a second
@@ -2540,15 +2629,53 @@ async fn validate_item_field_values(
         }
     }
 
+    // The items the links name: one the set brings counts, and one query says
+    // which of the others the site has.
+    let brought: HashSet<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    let targets_of = |item: &ConfigItem| -> Vec<field_values::LinkTarget> {
+        let Some((defs, _)) = definitions.get(&type_of(item)) else {
+            return Vec::new();
+        };
+        let previous = stored.get(&item.id).map(|(_, _, fields, _)| fields);
+        field_values::link_targets(&item.fields, defs, previous)
+    };
+    let elsewhere: Vec<Uuid> = items
+        .iter()
+        .flat_map(|(_, item)| targets_of(item))
+        .map(|target| target.item)
+        .filter(|id| !brought.contains(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let linkable = if elsewhere.is_empty() {
+        HashSet::new()
+    } else {
+        let found = match pool.acquire().await {
+            Ok(mut conn) => field_values::linkable_items(&mut conn, &elsewhere).await,
+            Err(e) => Err(e.into()),
+        };
+        match found {
+            Ok(found) => found,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: items[0].0.filename.clone(),
+                    error: format!("{e:#}"),
+                });
+                return;
+            }
+        }
+    };
+
     for (pe, item) in items {
         let Some((defs, type_rules)) = definitions.get(&type_of(item)) else {
             continue;
         };
+        let links = targets_of(item);
         let stored = stored.get(&item.id);
         // The one judgement every item write runs: constraints, then shape,
         // cardinality and categories, then the type's rules and title
         // constraints.
-        let errors = crate::content::item_checks::check_write(
+        let mut errors = crate::content::item_checks::check_write(
             defs,
             type_rules,
             Some(&item.fields),
@@ -2561,6 +2688,12 @@ async fn validate_item_field_values(
             },
             &categories,
             kinds,
+        );
+        errors.extend(
+            links
+                .iter()
+                .filter(|l| !brought.contains(&l.item) && !linkable.contains(&l.item))
+                .map(field_values::LinkTarget::refusal),
         );
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
@@ -3466,18 +3599,18 @@ fn menu_link_of(pe: &ParsedEntity) -> Option<&MenuLink> {
     }
 }
 
-/// Resolve every menu link's declared parent, and reject a parent chain that
-/// loops.
+/// Resolve every menu link's declared parent, and refuse a parent chain that
+/// loops and a parent on another stage.
 ///
-/// Without this, a missing parent surfaces as a foreign-key rejection partway
+/// Without this, a missing parent surfaces as a foreign key refusal partway
 /// through the save pass, reported against whichever file happened to be saved
-/// first, and a cycle has no natural error at all: the foreign key permits one,
-/// so the tree would import and then be unrenderable.
+/// first, and a loop or a parent on another stage as one refusal of the whole
+/// group by the `menu_link_parent` trigger, naming a link and no file.
 ///
-/// The walk stops when the chain leaves the import set. A link whose parent is
-/// already a row is rooted in the database's own tree, which every path that
-/// writes it keeps acyclic, so following it further would not tell us anything
-/// this pass could act on.
+/// The tree checked is the one the import leaves: a link in the set as its file
+/// has it, any other as it is stored. A chain that leaves the set is followed
+/// through the stored links, since one of those may hang under a link the set
+/// moves (B400f).
 async fn validate_menu_link_parents(
     storage: &dyn ConfigStorage,
     parsed: &BTreeMap<String, Vec<ParsedEntity>>,
@@ -3487,10 +3620,12 @@ async fn validate_menu_link_parents(
         return;
     };
 
-    let by_id: HashMap<Uuid, &MenuLink> = links
+    // Each link's parent and stage: the set's now, the stored ones as they are
+    // come to, `None` for a link that is nowhere.
+    let mut tree: HashMap<Uuid, Option<(Option<Uuid>, Uuid)>> = links
         .iter()
         .filter_map(menu_link_of)
-        .map(|link| (link.id, link))
+        .map(|link| (link.id, Some((link.parent_id, link.stage_id))))
         .collect();
 
     for pe in links {
@@ -3500,53 +3635,58 @@ async fn validate_menu_link_parents(
         let Some(parent_id) = link.parent_id else {
             continue;
         };
-
-        if parent_id == link.id {
+        let mut fail = |error: String| {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
-                error: "menu link references itself as parent".to_string(),
+                error,
             });
+        };
+
+        if parent_id == link.id {
+            fail("menu link references itself as parent".to_string());
             continue;
         }
 
-        if !by_id.contains_key(&parent_id) {
-            match storage
-                .load(entity_types::MENU_LINK, &parent_id.to_string())
-                .await
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!(
-                        "parent menu link {parent_id} not found in import set or database"
-                    ),
-                }),
-                Err(e) => failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!("failed to verify parent menu link {parent_id}: {e:#}"),
-                }),
-            }
-            continue;
-        }
-
-        // Walk up within the set. Revisiting an id means the chain loops.
+        // Walk up. Coming to a link twice means the chain loops.
         let mut seen: HashSet<Uuid> = HashSet::from([link.id]);
-        let mut cursor = parent_id;
-        loop {
-            if !seen.insert(cursor) {
-                failures.push(ConfigImportFailure {
-                    filename: pe.filename.clone(),
-                    error: format!(
-                        "menu link {} is its own ancestor: the parent chain forms a cycle",
-                        link.id
-                    ),
-                });
+        let mut cursor = Some(parent_id);
+        while let Some(id) = cursor {
+            if !seen.insert(id) {
+                fail(format!(
+                    "menu link {} is its own ancestor or under one that is: the parent chain \
+                     forms a cycle",
+                    link.id
+                ));
                 break;
             }
-            match by_id.get(&cursor).and_then(|parent| parent.parent_id) {
-                Some(next) => cursor = next,
-                None => break,
+            if let std::collections::hash_map::Entry::Vacant(unread) = tree.entry(id) {
+                match storage.load(entity_types::MENU_LINK, &id.to_string()).await {
+                    Ok(Some(ConfigEntity::MenuLink(stored))) => {
+                        unread.insert(Some((stored.parent_id, stored.stage_id)));
+                    }
+                    Ok(_) => {
+                        unread.insert(None);
+                    }
+                    Err(e) => {
+                        fail(format!("failed to verify parent menu link {id}: {e:#}"));
+                        break;
+                    }
+                }
             }
+            let Some((above, stage)) = tree.get(&id).copied().flatten() else {
+                fail(format!(
+                    "parent menu link {id} not found in import set or database"
+                ));
+                break;
+            };
+            if id == parent_id && !crate::models::menu_link::may_hang_under(link.stage_id, stage) {
+                fail(format!(
+                    "parent menu link {id} is on another stage: a parent must be on Live or on \
+                     the link's own stage"
+                ));
+                break;
+            }
+            cursor = above;
         }
     }
 }

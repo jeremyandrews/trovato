@@ -501,16 +501,18 @@ pub fn applies(key: &str, t: &FieldType) -> bool {
 }
 
 /// Whether `value` holds nothing: null, blank text, an empty list, a
-/// `Link` without a URI, a `{"value": …}` wrapper (a `TextLong`, a
-/// `Telephone`) around nothing. A Link is judged by its `uri` alone, whatever
-/// other members it carries.
+/// `Link` without a URI or an item, a `{"value": …}` wrapper (a `TextLong`, a
+/// `Telephone`) around nothing. A Link is judged by its `uri` or `target_item`
+/// alone, whatever other members it carries.
 pub fn is_empty(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => s.trim().is_empty(),
         Some(Value::Array(values)) => values.iter().all(|v| is_empty(Some(v))),
         Some(Value::Object(obj)) => {
-            if let Some(uri) = obj.get("uri") {
+            if obj.get("target_item").is_some_and(|id| !id.is_null()) {
+                false
+            } else if let Some(uri) = obj.get("uri") {
                 is_empty(Some(uri))
             } else if let Some(inner) = obj.get("value") {
                 is_empty(Some(inner))
@@ -524,10 +526,16 @@ pub fn is_empty(value: Option<&Value>) -> bool {
 
 /// The text a length, pattern or allowed value judges in one value of
 /// `field_type`: the text without markup of a `TextLong`, the URI of a
-/// `Link`, the entered number of a `Telephone`, a number as it is written
+/// `Link` (the item's own path, `/item/<id>`, of one that names an item), the
+/// entered number of a `Telephone`, a number as it is written
 /// (the text a `Text` field shows for one); `None` when the value holds no
 /// text. Borrowed unless markup had to be removed or a number written out.
 fn text_of<'v>(field_type: &FieldType, value: &'v Value) -> Option<Cow<'v, str>> {
+    if matches!(field_type, FieldType::Link)
+        && let Some(id) = crate::content::field_value::link_target(value)
+    {
+        return Some(Cow::Owned(format!("/item/{id}")));
+    }
     let inner = match field_type {
         FieldType::Link => value.get("uri").unwrap_or(value),
         _ => value.get("value").unwrap_or(value),
