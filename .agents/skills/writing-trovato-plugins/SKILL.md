@@ -88,7 +88,8 @@ underscores, starting with a letter.
 - A failed call returns a negative code; handle the codes the call can return
   (`docs/plugin-error-codes.md`).
 - Use the structured `db` calls; never build SQL by concatenation. `raw_sql` is
-  a declared trust grant, not a convenience (`docs/plugin-capabilities.md`).
+  a declared trust grant, not a convenience, and calls only listed functions
+  (`docs/plugin-capabilities.md#functions-raw-sql-may-call`).
 - A plugin has no filesystem (`README.md`).
 
 ## Access

@@ -3306,8 +3306,10 @@ A theme's checks run in two parts, each a CI job with its own database,
 Redis and server, because the specs switch the sites' settings: two workers
 on one server would overwrite each other's. `theme-a11y-themes` lists the
 themes and holds the number of parts (`PARTS` in `ci.yml`), so a new theme
-gets its parts with no edit. `theme-a11y-kernel` builds the kernel once, and
-a part refuses one built from another commit than its own checkout's.
+gets its parts with no edit. `a11y-kernel` builds the kernel once, for
+these parts and the Admin accessibility job's
+([accessibility.md](../admin/accessibility.md), "In CI"), and a part refuses one
+built from another commit than its own checkout's.
 
 `tests/theme-a11y/scripts/parts.mjs` deals the tests out. It asks Playwright
 for the theme's list, keeps together the tests that share a `beforeAll` (a
