@@ -1,0 +1,18 @@
+[package]
+name = "test_item_taps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BG11p5b test fixture: records every item tap it receives, with the whole payload"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+# `raw_value`: the payload is recorded as the text it came as.
+serde_json = { workspace = true, features = ["raw_value"] }

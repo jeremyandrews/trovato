@@ -31,7 +31,7 @@ use uuid::Uuid;
 use super::field_value;
 use super::field_values::{FieldValueError, InvalidFieldValues};
 use super::item_service::ItemService;
-use super::kind::{COMMENT_KIND, MENU_LINK_CODE, MENU_LINK_KIND};
+use super::kind::{COMMENT_KIND, LiveOnly, MENU_LINK_CODE, MENU_LINK_KIND};
 use crate::models::menu::STANDARD_MENUS;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, Item};
@@ -121,9 +121,6 @@ pub enum MenuLinkRefused {
     /// A menu link written without its menu: only
     /// [`ItemService::create_menu_link`] makes one.
     NoMenu,
-    /// Menu links are Live only: not made in a stage, saved in one or moved to
-    /// one.
-    LiveOnly,
     /// The type `menu_link` is not the kernel's.
     NoMenuLinkType,
 }
@@ -134,7 +131,6 @@ impl std::fmt::Display for MenuLinkRefused {
             Self::Denied => "access denied",
             Self::UnknownMenu => "This site has no such menu",
             Self::NoMenu => "A menu link is made in a menu",
-            Self::LiveOnly => "Menu links are not part of a stage",
             Self::NoMenuLinkType => "This site has no menu link type",
         })
     }
@@ -242,7 +238,8 @@ impl ItemService {
     ///
     /// # Errors
     ///
-    /// [`MenuLinkRefused`], [`InvalidFieldValues`], or a failed statement;
+    /// [`MenuLinkRefused`], [`LiveOnly`] when it names a stage,
+    /// [`InvalidFieldValues`], or a failed statement;
     /// nothing is stored.
     pub async fn create_menu_link(&self, new: NewMenuLink, user: &UserContext) -> Result<Item> {
         if !user.can(permission_here()) {
@@ -250,7 +247,10 @@ impl ItemService {
             return Err(MenuLinkRefused::Denied.into());
         }
         if new.stage_id.is_some_and(|stage| stage != LIVE_STAGE_ID) {
-            return Err(MenuLinkRefused::LiveOnly.into());
+            return Err(LiveOnly {
+                kind: MENU_LINK_KIND.to_string(),
+            }
+            .into());
         }
         let fields = new.fields();
         let input = CreateItem {

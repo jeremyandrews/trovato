@@ -214,7 +214,12 @@ GET /api/v1/items?page=1&per_page=20&include=author
 GET /api/v1/item/{id}?include=author
 ```
 
-Returns a single item object (same shape as list items).
+Returns a single item object (same shape as list items). A media item is
+returned to whoever may see it. A comment answers 301 to
+`/api/v1/comment/{id}` when the caller may read it. A tag and a profile have no
+JSON resource of their own: they answer 301 to the tag's page and to
+`/user/{id}`, when that page exists and the caller may see the item. Everything
+else, a form submission included, is a 404.
 
 ### List Content Types
 
@@ -934,6 +939,12 @@ GET /api/v1/items/autocomplete?type=article&q=ru&per_page=10
 Suggestions for a reference field: a page (the first only; at most 50) of
 `{"id", "title"}`. `type=category_term` answers category terms for a term
 reference field and takes `item_type`, `field`, `item` and `owner`.
+
+Only content is suggested. A reference field whose declared target is a type
+of another kind, such as an image field, sends `item_type` (the type the field
+is on) and `field` (its machine name), and gets the items of that type the
+caller may browse. A `type` of another kind without a field that declares it
+answers an empty page.
 
 ```
 GET /api/v1/media/browse?page=1&per_page=24&type=image&q=logo&sort=newest

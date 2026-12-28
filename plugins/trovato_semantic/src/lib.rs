@@ -12,8 +12,8 @@
 //! update. The plugin records the item `pending` in `item_embed_state` and
 //! queues one job on its own `embed` queue; the save never waits on the AI
 //! provider. The queue worker loads the item as it is now, drops the job when
-//! the item is gone or a newer save changed its text (that save queued its own
-//! job), asks the AI provider for an embedding through the `ai-request` host
+//! the item is gone, has no state row (this plugin no longer keeps it) or a
+//! newer save changed its text (that save queued its own job), asks the AI provider for an embedding through the `ai-request` host
 //! call, and stores the vector with `db.store-embedding`, which takes the
 //! item's site from the item row. The status becomes `indexed`. A provider
 //! failure fails the job, so the queue retries it with backoff and finally
@@ -172,6 +172,17 @@ fn forget(item_id: &str) {
     let _ = db::delete(STATUS_TABLE, &json!({"item_key": item_id}));
 }
 
+/// Whether `item_id` has a state row: every item this plugin embeds does.
+fn has_state(item_id: &str) -> Result<bool, i32> {
+    db::select(&json!({
+        "table": STATUS_TABLE,
+        "columns": ["state"],
+        "where": {"item_key": item_id},
+        "limit": 1,
+    }))
+    .map(|rows| !rows.is_empty())
+}
+
 /// Mark `item_id` pending under `hash` and queue its job. An error when the
 /// status table cannot be written or the job cannot be queued.
 fn queue_item(item_id: &str, hash: &str) -> Result<(), i32> {
@@ -254,7 +265,7 @@ pub fn tap_queue_info() -> Value {
 /// Embed one item.
 ///
 /// `Ok` consumes the job: the embedding landed, or the job no longer applies
-/// (the item is gone, a newer save superseded it, or there is no provider to
+/// (the item is gone or no longer kept, a newer save superseded it, or there is no provider to
 /// ask). `Err` fails it, and the queue retries it and finally dead letters it.
 #[plugin_tap_result]
 pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
@@ -262,6 +273,11 @@ pub fn tap_queue_worker(job: Value) -> Result<Value, String> {
     else {
         return Ok(json!({"status": "discarded"}));
     };
+    // A job is queued after its item's row is written, so an item with none
+    // was deleted, or let go by an upgrade: its text is not sent anywhere.
+    if !has_state(item_id).map_err(|code| format!("read state: host error {code}"))? {
+        return Ok(json!({"status": "not kept"}));
+    }
     let item = match host::get_item(item_id) {
         Ok(Some(item)) => item,
         Ok(None) => {
