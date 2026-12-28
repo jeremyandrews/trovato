@@ -255,6 +255,17 @@ impl TapDispatcher {
                 );
                 DispatchOutcome::CpuExhausted
             }
+            // The same loop would burn the same fuel again: to a queue it is the
+            // CPU budget, whichever of the two ran out first.
+            Err(ExportCallError::Failed(cause)) if cause.is::<FuelExhausted>() => {
+                error!(
+                    plugin = %plugin_name,
+                    tap = %tap_name,
+                    error = %cause,
+                    "tap invocation cut off: guest used its whole fuel budget"
+                );
+                DispatchOutcome::CpuExhausted
+            }
             Err(ExportCallError::WallClockExceeded) => {
                 error!(
                     plugin = %plugin_name,
@@ -399,6 +410,11 @@ impl TapDispatcher {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct QueueGuestFailure(String);
+
+/// A call that ran out of fuel, with wasmtime's own words for it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct FuelExhausted(String);
 
 fn log_tap_failure(plugin: &str, tap: &str, error: &ExportCallError) {
     if matches!(error, ExportCallError::Failed(cause) if cause.is::<QueueGuestFailure>()) {
@@ -560,11 +576,17 @@ async fn call_export_in_store(
     // exhausting its cap cannot touch a concurrent call's budget.
     store.limiter(|state| &mut state.limiter);
 
-    // Fuel metering (WASM-4, opt-in). Only pour fuel when the engine was built
-    // with `consume_fuel` enabled; `set_fuel` errors otherwise. Off by default.
+    // Fuel metering (WASM-4). Every call has a fresh `Store`, so every call has
+    // the whole budget. Only pour fuel when the engine was built with
+    // `consume_fuel` enabled; `set_fuel` errors otherwise.
+    let fuel_limit = if BACKGROUND_TAPS.contains(&export) {
+        limits.background_fuel_limit
+    } else {
+        limits.fuel_limit
+    };
     if limits.enable_fuel {
         store
-            .set_fuel(limits.fuel_limit)
+            .set_fuel(fuel_limit)
             .into_anyhow()
             .with_context(|| format!("failed to set fuel for plugin '{}'", plugin.info.name))
             .map_err(ExportCallError::Failed)?;
@@ -636,7 +658,7 @@ async fn call_export_in_store(
     };
 
     // Allocate input in WASM memory and call the function.
-    call_export_function(
+    let called = call_export_function(
         &instance,
         &mut store,
         func,
@@ -644,14 +666,26 @@ async fn call_export_in_store(
         export == "tap_queue_worker",
         LIFECYCLE_TAPS.contains(&export),
     )
-    .await
-    .map_err(|e| {
+    .await;
+    let fuel_left = store.get_fuel().ok().filter(|_| limits.enable_fuel);
+    if let Some(left) = fuel_left {
+        debug!(
+            plugin = %plugin.info.name,
+            export,
+            fuel_used = fuel_limit.saturating_sub(left),
+            fuel_limit,
+            "plugin call fuel"
+        );
+    }
+    called.map_err(|e| {
         // The epoch callback records CPU exhaustion as it interrupts, so
         // the reason is known here rather than guessed from the clock.
         if wallclock_exceeded.load(Ordering::Relaxed) {
             ExportCallError::WallClockExceeded
         } else if cpu_exhausted.load(Ordering::Relaxed) {
             ExportCallError::CpuExhausted
+        } else if fuel_left == Some(0) {
+            ExportCallError::Failed(FuelExhausted(format!("{e:#}")).into())
         } else {
             ExportCallError::Failed(e)
         }
@@ -1135,11 +1169,55 @@ mod tests {
     }
 
     #[test]
-    fn default_config_has_fuel_off() {
+    fn default_config_has_fuel_on() {
         assert!(
-            !PluginConfig::default().limits.enable_fuel,
-            "fuel must be off by default"
+            PluginConfig::default().limits.enable_fuel,
+            "fuel is on by default"
         );
+    }
+
+    /// A background tap has a budget of its own, a request's stays the smaller,
+    /// and each call has the whole of it again.
+    #[tokio::test]
+    async fn a_background_tap_has_its_own_fuel() {
+        let limits = ResourceLimits {
+            enable_fuel: true,
+            fuel_limit: 10_000,
+            background_fuel_limit: 1_000_000,
+            ..ResourceLimits::default()
+        };
+        let mut runtime = PluginRuntime::new(&config_with_limits(limits)).unwrap();
+        // About 100,000 instructions, then "1".
+        let body = r#"(param i32 i32) (result i64) (local i32)
+            (loop $l
+                (local.set 2 (i32.add (local.get 2) (i32.const 1)))
+                (br_if $l (i32.lt_u (local.get 2) (i32.const 20000))))
+            (i32.store8 (i32.const 100) (i32.const 49))
+            (i64.or (i64.shl (i64.const 100) (i64.const 32)) (i64.const 1))"#;
+        let wat = format!(
+            r#"(module (memory (export "memory") 1)
+                (func (export "tap_cron") {body}) (func (export "run") {body}))"#
+        );
+        let plugin = load_wat_plugin(&mut runtime, "fuel_background", &wat);
+        for (export, enough) in [("tap_cron", true), ("run", false), ("tap_cron", true)] {
+            let done = instantiate_and_call_export(
+                &runtime,
+                &plugin,
+                export,
+                "{}",
+                RequestState::default(),
+                10,
+                std::time::Duration::from_secs(60),
+            )
+            .await;
+            match done {
+                Ok(out) if enough => assert_eq!(out, "1"),
+                Err(ExportCallError::Failed(e)) if !enough => {
+                    assert!(e.is::<FuelExhausted>(), "{export}: {e:#}");
+                }
+                other => panic!("{export}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

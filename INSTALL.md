@@ -114,6 +114,25 @@ RUST_LOG=info,sqlx=warn
 | `UPDATE_CHECK_INTERVAL_SECS` | `86400` | Minimum seconds between update checks |
 | `UPDATE_CHECK_ENDPOINT` | GitHub's latest-release API | The endpoint the check asks. Configurable so a test can point it at a local server. |
 
+### Plugin limits
+
+What one call of a plugin may use. The defaults suit every plugin that ships with
+Trovato. A plugin that meets a limit gets an error, and the server's log names the
+plugin and the limit.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PLUGIN_LIMIT_QUERY_ROWS` | `10000` | The most rows one SQL statement of a plugin may return. One more is an error, never a shorter answer. |
+| `PLUGIN_LIMIT_QUERY_BYTES` | `16777216` (16 MB) | The most bytes one SQL statement of a plugin may return. |
+| `PLUGIN_LOCK_TIMEOUT_MS` | `2000` | How long a plugin's SQL statement waits for a lock, in milliseconds. |
+| `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` | `1800` | How long one statement of a plugin's migration may run, in seconds. Raise it before you upgrade a plugin that rewrites a very large table. |
+| `PLUGIN_ENABLE_FUEL` | `true` | Whether the instructions a plugin runs are counted. Off, only the time limit stops a plugin that never ends. |
+| `PLUGIN_FUEL_LIMIT` | `10000000000` | The instructions one call may run. |
+| `PLUGIN_BACKGROUND_FUEL_LIMIT` | `150000000000` | The same for background work: cron, queue jobs, timers and installing. |
+
+A zero for one of the first four reads as the default. The memory and time limits
+are in `crates/kernel/src/config.rs` (`PluginConfig::from_env`).
+
 `.env.example` is the fuller reference, including the `POSTGRES_*` and
 `REDIS_PORT` settings that only `docker compose` reads.
 

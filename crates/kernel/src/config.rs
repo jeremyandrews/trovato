@@ -139,6 +139,13 @@ pub(crate) fn parse_bool_or(lookup: Lookup<'_>, name: &str, default: bool) -> bo
 /// Zero is rejected rather than honoured for every setting that uses this: a
 /// zero over-fetch factor, scan cap, or round cap would make the loop it bounds
 /// either infinite or unable to return a single row.
+pub(crate) fn parse_positive_u64_or(lookup: Lookup<'_>, name: &str, default: u64) -> u64 {
+    Some(parse_or(lookup, name, default))
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+/// As [`parse_positive_u64_or`], for a `u32`.
 pub(crate) fn parse_positive_or(lookup: Lookup<'_>, name: &str, default: u32) -> u32 {
     lookup(name)
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -160,10 +167,19 @@ impl crate::plugin::PluginConfig {
     /// - `PLUGIN_LIMIT_MEMORIES` (default 1) — memories per `Store`.
     /// - `PLUGIN_LIMIT_TABLES` (default 1) — tables per `Store`.
     /// - `PLUGIN_LIMIT_INSTANCES` (default 1) — instances per `Store`.
-    /// - `PLUGIN_ENABLE_FUEL` (default false) — opt-in fuel metering.
+    /// - `PLUGIN_ENABLE_FUEL` (default true): fuel metering.
     /// - `PLUGIN_FUEL_LIMIT` (default 10_000_000_000) — per-`Store` fuel budget.
+    /// - `PLUGIN_BACKGROUND_FUEL_LIMIT` (default 150_000_000_000): the budget of a
+    ///   background tap.
     /// - `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` (default 150) — epoch budget for
     ///   a background tap, and so the longest a single queue job may burn CPU.
+    ///
+    /// A plugin's SQL (B365); zero is not a limit, so it reads as the default:
+    /// - `PLUGIN_LIMIT_QUERY_ROWS` (default 10000): rows one statement returns.
+    /// - `PLUGIN_LIMIT_QUERY_BYTES` (default 16 MiB): bytes one statement returns.
+    /// - `PLUGIN_LOCK_TIMEOUT_MS` (default 2000): the wait for a lock.
+    /// - `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` (default 1800): one statement
+    ///   of a plugin's migration.
     ///
     /// Every variable falls back to its documented default when unset or
     /// unparseable. The pool slab and the limiter memory cap are kept coherent at
@@ -214,6 +230,31 @@ impl crate::plugin::PluginConfig {
                 ),
                 enable_fuel: parse_bool_or(lookup, "PLUGIN_ENABLE_FUEL", lim_defaults.enable_fuel),
                 fuel_limit: parse_or(lookup, "PLUGIN_FUEL_LIMIT", lim_defaults.fuel_limit),
+                background_fuel_limit: parse_or(
+                    lookup,
+                    "PLUGIN_BACKGROUND_FUEL_LIMIT",
+                    lim_defaults.background_fuel_limit,
+                ),
+                query_max_rows: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_LIMIT_QUERY_ROWS",
+                    lim_defaults.query_max_rows,
+                ),
+                query_max_bytes: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_LIMIT_QUERY_BYTES",
+                    lim_defaults.query_max_bytes,
+                ),
+                query_lock_timeout_ms: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_LOCK_TIMEOUT_MS",
+                    lim_defaults.query_lock_timeout_ms,
+                ),
+                migration_statement_timeout_secs: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS",
+                    lim_defaults.migration_statement_timeout_secs,
+                ),
                 background_tap_epoch_deadline_secs: parse_or(
                     lookup,
                     "PLUGIN_BACKGROUND_TAP_DEADLINE_SECS",
@@ -263,6 +304,11 @@ mod tests {
             ("PLUGIN_LIMIT_INSTANCES", "3"),
             ("PLUGIN_ENABLE_FUEL", "true"),
             ("PLUGIN_FUEL_LIMIT", "555"),
+            ("PLUGIN_BACKGROUND_FUEL_LIMIT", "556"),
+            ("PLUGIN_LIMIT_QUERY_ROWS", "8"),
+            ("PLUGIN_LIMIT_QUERY_BYTES", "9"),
+            ("PLUGIN_LOCK_TIMEOUT_MS", "10"),
+            ("PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS", "11"),
         ]);
         assert_eq!(config.max_instances, 42);
         assert_eq!(config.max_memory_pages, 128);
@@ -273,6 +319,11 @@ mod tests {
         assert_eq!(config.limits.max_instances, 3);
         assert!(config.limits.enable_fuel);
         assert_eq!(config.limits.fuel_limit, 555);
+        assert_eq!(config.limits.background_fuel_limit, 556);
+        assert_eq!(config.limits.query_max_rows, 8);
+        assert_eq!(config.limits.query_max_bytes, 9);
+        assert_eq!(config.limits.query_lock_timeout_ms, 10);
+        assert_eq!(config.limits.migration_statement_timeout_secs, 11);
     }
 
     /// Nothing configured yields the documented defaults.
@@ -290,8 +341,29 @@ mod tests {
         assert_eq!(config.limits.max_memories, 1);
         assert_eq!(config.limits.max_tables, 1);
         assert_eq!(config.limits.max_instances, 1);
-        assert!(!config.limits.enable_fuel);
+        assert!(config.limits.enable_fuel);
         assert_eq!(config.limits.fuel_limit, 10_000_000_000);
+        assert_eq!(config.limits.background_fuel_limit, 150_000_000_000);
+        assert_eq!(config.limits.query_max_rows, 10_000);
+        assert_eq!(config.limits.query_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(config.limits.query_lock_timeout_ms, 2_000);
+        assert_eq!(config.limits.migration_statement_timeout_secs, 1_800);
+    }
+
+    /// PostgreSQL reads a timeout of zero as none, and zero rows would refuse
+    /// every answer: neither is a limit anyone meant.
+    #[test]
+    fn a_plugin_sql_limit_of_zero_is_the_default() {
+        let zero = from_map(&[
+            ("PLUGIN_LIMIT_QUERY_ROWS", "0"),
+            ("PLUGIN_LIMIT_QUERY_BYTES", "0"),
+            ("PLUGIN_LOCK_TIMEOUT_MS", "0"),
+            ("PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS", "0"),
+        ]);
+        assert_eq!(zero.limits.query_max_rows, 10_000);
+        assert_eq!(zero.limits.query_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(zero.limits.query_lock_timeout_ms, 2_000);
+        assert_eq!(zero.limits.migration_statement_timeout_secs, 1_800);
     }
 
     /// The documented "unset *or unparseable*" fallback, which the old

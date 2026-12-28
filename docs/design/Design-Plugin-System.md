@@ -99,7 +99,7 @@ This has consequences plugin authors need to know.
 The dispatcher, in `crates/kernel/src/tap/dispatcher.rs`, runs one function, `instantiate_and_call_export`, for every tap and every plugin to plugin call.
 
 1. It creates a `PluginState` holding the request state, the plugin's name, its database policy, its capability flags and a resource limiter. It builds a `Store` around it.
-2. It sets the epoch deadline and, when fuel metering is enabled, the fuel budget.
+2. It sets the epoch deadline and, unless fuel metering is turned off, the fuel budget.
 3. It instantiates the module with the plugin's own `Linker`.
 4. It resolves the export. A missing export is reported as its own kind of failure, and the dispatcher logs it and moves on.
 5. It writes the input JSON into the plugin's memory. A plugin built against the current SDK exports an allocator, `__trovato_alloc`, and the host asks it for scratch space. A plugin built before that change gets the older protocol, which writes at offset zero and caps input at 64 KiB.
@@ -161,7 +161,9 @@ The kernel bounds what one call can use. The limits live in `crates/kernel/src/p
 | Guest CPU time, request taps | 10 seconds, measured with Wasmtime epochs that a background thread advances once a second |
 | Guest CPU time, background taps | 150 seconds. `tap_install`, `tap_cron`, `tap_queue_worker`, `tap_queue_info` and `tap_timer` count as background. |
 | Wall clock ceiling | 120 seconds for a request tap and 900 seconds for a background tap |
-| Fuel | Off by default. It can be enabled with a per-store budget. |
+| Fuel | On by default: 10,000,000,000 for a call, 150,000,000,000 for a background tap. |
+| Rows and bytes one SQL statement returns | 10,000 rows and 16 MB. Past either the call is refused. |
+| Wait of an SQL statement for a lock | 2 seconds |
 | Input and output size | 8 MiB for a plugin built against the current SDK |
 
 Time spent waiting inside host functions is credited back to the epoch budget, so a slow provider is not billed as a runaway loop. The wall clock ceiling bounds that credit, so a plugin looping over slow host calls is still cut off. The log records whether CPU or wall time ended a call.
