@@ -242,7 +242,8 @@ listed:
   begins `pg_`, cannot be used for a column or a label either. `regconfig` works.
   To learn whether your own table is there, query it: the call fails when it is
   not.
-- `x ISNULL` and `x NOTNULL`: write `IS NULL` and `IS NOT NULL`.
+- `x ISNULL`: write `x IS NULL`. Neither `isnull` nor `notnull` can be a label
+  without quotes.
 - A name after a dot that PostgreSQL can read as a call. It calls a function of
   one argument written as a field of that argument, so `(x).pg_sleep` is
   `pg_sleep(x)`. After a value in brackets only `key`, `value`, `ordinality`,

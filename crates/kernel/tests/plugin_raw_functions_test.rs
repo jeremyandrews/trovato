@@ -317,14 +317,16 @@ fn a_cast_that_looks_a_name_up_in_the_catalog_is_refused() {
 #[test]
 fn a_test_the_parser_takes_for_a_label_is_refused() {
     run_test(async {
-        let reads = owned(&[
-            "SELECT t.id isnull FROM (SELECT 1 AS id) t",
-            "SELECT t.id NotNull FROM (SELECT 1 AS id) t",
-        ]);
-        let through = let_through(&reads, &[]).await;
-        assert!(through.is_empty(), "{through:#?}");
-        let sql = "SELECT t.id IS NULL AS \"isnull\" FROM (SELECT 1 AS id) t";
-        assert!(query_raw(&raw_policy(), sql, &json!([])).await > 0);
+        let policy = raw_policy();
+        let label = "SELECT t.id IsNull FROM (SELECT 1 AS id) t";
+        assert_eq!(query_raw(&policy, label, &json!([])).await, REFUSED);
+        for sql in [
+            "SELECT t.id IS NULL AS \"isnull\" FROM (SELECT 1 AS id) t",
+            // The parser knows this one for what it is.
+            "SELECT t.id NOTNULL FROM (SELECT 1 AS id) t",
+        ] {
+            assert!(query_raw(&policy, sql, &json!([])).await > 0, "{sql}");
+        }
     });
 }
 
