@@ -12,17 +12,17 @@ renders = 0
 count = 1
 sql = "commit"
 
-["comment.admin.post".statements."insert:item:ca170cb7"]
+["comment.admin.post".statements."insert:item:097dd915"]
 count = 1
-sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null and $?::text is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?)"
+sql = "insert into item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name) values ($?, null, $?, coalesce($?, (select tag_id from stage_config where is_default), $?), $?, case when $?::uuid is null and $?::text is null then coalesce($?, (select data_retention_days from users where id = $?)) end, $?) returning stage_id"
 
 ["comment.admin.post".statements."insert:item_aggregate:89b2a3f6"]
 count = 2
 sql = "insert into item_aggregate (name, key, scope, value) select * from unnest($?::text[], $?::text[], $?::text[], $?::bigint[]) on conflict (name, key, scope) do update set value = item_aggregate.value + excluded.value"
 
-["comment.admin.post".statements."insert:item_revision:5e3bc47b"]
+["comment.admin.post".statements."insert:item_revision:eb0c4d92"]
 count = 1
-sql = "insert into item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) values ($?, (select tenant_id from item where id = $?), (select retention_days from item where id = $?))"
+sql = "insert into item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias) values ($?, (select tenant_id from item where id = $?), (select retention_days from item where id = $?), coalesce($?, item_alias_value($?, null)))"
 
 ["comment.admin.post".statements."insert:mail_outbox:1ff65cab"]
 count = 1
