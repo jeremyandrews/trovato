@@ -11,6 +11,7 @@
 INSTALL.md | psql --version | Checks the PostgreSQL client is installed before Trovato exists; reads nothing
 INSTALL.md | psql -c "CREATE USER trovato | One time PostgreSQL setup before Trovato exists, so there is no Trovato path to do it
 INSTALL.md | psql -c "CREATE DATABASE trovato | One time PostgreSQL setup before Trovato exists, so there is no Trovato path to do it
+UPGRADING.md | -c 'SELECT rolsuper FROM pg_roles | Asks a contributor's own development server which kind of role it has, before a kernel runs there; writes nothing
 UPGRADING.md | ALTER TABLE item ADD COLUMN summary TEXT; | Example of the kernel's own expand then contract migration contract, not an instruction to run
 UPGRADING.md | UPDATE item SET summary = teaser | Same migration contract example
 UPGRADING.md | ALTER TABLE item DROP COLUMN teaser; | Same migration contract example
