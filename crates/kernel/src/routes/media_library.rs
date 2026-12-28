@@ -48,8 +48,8 @@ const FILTER_SUBMIT: &str = "op";
 /// Mount the media library's routes.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route(ADMIN_PATH, get(admin_library))
-        .route(FRONT_PATH, get(front_library))
+        .route("/admin/content/media", get(admin_library))
+        .route("/media", get(front_library))
         .route("/admin/media", get(old_library))
 }
 
