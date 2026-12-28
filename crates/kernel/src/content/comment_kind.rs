@@ -1126,6 +1126,29 @@ pub(crate) async fn recount(conn: &mut PgConnection, hosts: &[Uuid]) -> Result<(
 // Reading a thread
 // ---------------------------------------------------------------------------
 
+/// When the item row named `item` was last active: the later of its own change
+/// and the newest comment a visitor of it sees (published, with every comment
+/// above it there and published). An expression for the select list, a condition
+/// or the order of a statement over items. `item` is an identifier of the
+/// caller's own, quoted where it has to be.
+///
+/// It reads an item's comments newest first by `idx_item_comment_flat` and stops
+/// at the first a visitor sees; a reply's parents are a range of
+/// `idx_item_comment_thread`.
+pub fn last_activity_sql(item: &str) -> String {
+    format!(
+        "GREATEST({item}.changed, COALESCE((SELECT _c.created FROM item _c \
+         WHERE _c.host_id = {item}.id AND _c.kind = {COMMENT_CODE} AND _c.status = {published} \
+         AND (strpos(_c.thread, '.') = 0 OR \
+         (SELECT count(*) FROM item _a WHERE _a.host_id = _c.host_id AND _a.kind = {COMMENT_CODE} \
+         AND _a.status = {published} AND _a.thread >= split_part(_c.thread, '.', 1) \
+         AND _a.thread < _c.thread AND starts_with(_c.thread, _a.thread || '.')) \
+         = length(_c.thread) - length(replace(_c.thread, '.', ''))) \
+         ORDER BY _c.created DESC, _c.id DESC LIMIT 1), 0))",
+        published = CommentStatus::Published.as_i16()
+    )
+}
+
 /// The statement of one page's read, on the request's site.
 ///
 /// Its parameters are the host (`$1`), the cursor's values in the order
