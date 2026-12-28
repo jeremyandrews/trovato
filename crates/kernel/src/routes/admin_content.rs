@@ -886,6 +886,7 @@ async fn render_content_form_page(
         item,
         &path,
         extra,
+        posted,
         preview_html.is_some(),
     )
     .await
@@ -1091,6 +1092,7 @@ async fn add_content_submit(
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
+            super::item_form::flash_hidden_media(&state, &session, &user_ctx, &item).await;
 
             // On the new item, as Drupal lands an editor on the post they made.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item.id).await)
@@ -1463,6 +1465,7 @@ async fn edit_content_submit(
                 .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, updated.stage_id).await;
+            super::item_form::flash_hidden_media(&state, &session, &user_ctx, &updated).await;
 
             // On the item, as Drupal lands an editor on the post they saved.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item_id).await)

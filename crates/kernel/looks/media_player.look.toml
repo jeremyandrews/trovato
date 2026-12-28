@@ -1,6 +1,6 @@
 # The `media_player` look (docs/design/display.md, section 2).
 label = "Audio or video player"
-accepts = ["file"]
+accepts = ["file", "media"]
 
 [[settings]]
 name = "controls"

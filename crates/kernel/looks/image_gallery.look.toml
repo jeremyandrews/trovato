@@ -1,6 +1,6 @@
 # The `image_gallery` look (docs/design/display.md, section 2).
 label = "Gallery"
-accepts = ["file"]
+accepts = ["file", "media"]
 values = "all"
 behaviour = "lightbox"
 

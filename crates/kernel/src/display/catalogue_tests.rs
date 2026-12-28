@@ -3,6 +3,9 @@
 //! (or the kernel) draws, with the stock templates and no database.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 
 use std::collections::HashMap;
 
@@ -22,6 +25,9 @@ const IMAGE_2: &str = "0193a5a0-0001-7000-8000-00000000000b";
 const VIDEO: &str = "0193a5a0-0001-7000-8000-00000000000c";
 const CAPTIONS: &str = "0193a5a0-0001-7000-8000-00000000000d";
 const PDF: &str = "0193a5a0-0001-7000-8000-00000000000e";
+const AUDIO: &str = "0193a5a0-0001-7000-8000-00000000000f";
+const REMOTE: &str = "0193a5a0-0001-7000-8000-000000000010";
+const DECORATIVE: &str = "0193a5a0-0001-7000-8000-000000000011";
 const TARGET: &str = "0193a5a0-0001-7000-8000-0000000000aa";
 const TERM: &str = "0193a5a0-0001-7000-8000-0000000000bb";
 const ITEM: &str = "0193a5a0-0001-7000-8000-000000000001";
@@ -71,7 +77,31 @@ fn support() -> Support {
             file(IMAGE_2, "image/png", "gulls.png", json!({})),
             file(VIDEO, "video/mp4", "tide.mp4", json!({})),
             file(CAPTIONS, "text/vtt", "tide.vtt", json!({})),
-            file(PDF, "application/pdf", "chart.pdf", json!({})),
+            file(
+                PDF,
+                "application/pdf",
+                "chart.pdf",
+                json!({ "name": "Tide <chart>" }),
+            ),
+            file(
+                AUDIO,
+                "audio/mpeg",
+                "talk.mp3",
+                json!({ "name": "Talk", "transcript": { "value": "Low <tide>", "format": "plain_text" } }),
+            ),
+            file(
+                DECORATIVE,
+                "image/png",
+                "sand.png",
+                json!({ "alt": "", "source": "image" }),
+            ),
+            (
+                uuid(REMOTE),
+                json!({
+                    "id": REMOTE, "url": "https://video.example/v", "mime": null,
+                    "filename": null, "size": null, "name": "Far tide",
+                }),
+            ),
         ]),
         ..Support::default()
     };
@@ -475,6 +505,65 @@ fn media_cases() -> Vec<Case> {
             .sibling("a", text(), json!("  "))
             .html(&["alt=\"Boats at dawn\""])
             .absent(&["<figcaption"]),
+        // A media item by what it holds; one that is not there is skipped.
+        case("media", FieldType::Media, json!([IMAGE, TARGET, IMAGE_2]))
+            .html(&[
+                "harbour.jpg",
+                "alt=\"Boats at dawn\"",
+                "gulls.png",
+                "alt=\"\"",
+            ])
+            .absent(&["<a ", TARGET]),
+        case("media", FieldType::Media, json!(PDF))
+            .html(&[
+                "href=\"/files/chart.pdf\"",
+                "type=\"application/pdf\"",
+                "Tide &lt;chart&gt;</a>",
+                "(2.0 KB)",
+            ])
+            .absent(&["<img"]),
+        case("media", FieldType::Media, json!(AUDIO)).html(&[
+            "<audio",
+            "Transcript of Talk",
+            "Low &lt;tide&gt;",
+            "id=\"transcript-",
+        ]),
+        case("media", FieldType::Media, json!(REMOTE))
+            .html(&["<a href=\"https://video.example/v\">Far tide</a>"])
+            .absent(&["<video", "field__file-size"]),
+        // A decorative one stays decorative in a link, which the title names.
+        case("media", FieldType::Media, json!(DECORATIVE))
+            .settings(json!({ "link": "item" }))
+            .html(&[
+                "alt=\"\"",
+                "<span class=\"visually-hidden\">Item 0193</span></a>",
+            ]),
+        case("media", FieldType::Media, json!(DECORATIVE))
+            .settings(json!({ "link": "file" }))
+            .html(&[
+                "alt=\"\"",
+                "<span class=\"visually-hidden\">Item 0193</span></a>",
+            ]),
+        case("image", FieldType::Media, json!(DECORATIVE))
+            .settings(json!({ "link": "lightbox" }))
+            .html(&[
+                "alt=\"\"",
+                "<span class=\"visually-hidden\">Item 0193</span></a>",
+            ]),
+        case("image_gallery", FieldType::Media, json!(DECORATIVE)).html(&[
+            "alt=\"\"",
+            "<span class=\"visually-hidden\">Item 0193</span></a>",
+        ]),
+        case("image_carousel", FieldType::Media, json!(DECORATIVE)).html(&[
+            "alt=\"\"",
+            "<span class=\"visually-hidden\">Item 0193</span></a>",
+        ]),
+        case("image_gallery", FieldType::Media, json!([IMAGE, REMOTE]))
+            .html(&["harbour.jpg"])
+            .absent(&["video.example"]),
+        case("file_table", FieldType::Media, json!([PDF, REMOTE]))
+            .html(&["chart.pdf"])
+            .absent(&["video.example"]),
         case("media_figure", FieldType::File, json!(PDF))
             .html(&["href=\"/files/chart.pdf\"", "chart.pdf", "(2.0 KB)"])
             .absent(&["<img", "<figure"]),

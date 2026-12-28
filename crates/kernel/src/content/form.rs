@@ -84,6 +84,9 @@ pub struct FormBuilder {
     /// The hint a `category_term` field limited to `vocabulary_owner` shows
     /// in place of suggestions while the form's owner field is empty.
     owner_hint: String,
+    /// What each `Media` field's select lists, by field name: a media item's id
+    /// and its words. The route resolves them.
+    media_choices: std::collections::HashMap<String, Vec<(String, String)>>,
     /// Per-field render mode, keyed by field name. A field with no entry is
     /// [`FieldMode::Editable`].
     field_modes: std::collections::HashMap<String, FieldMode>,
@@ -114,6 +117,10 @@ pub const LOG_WEIGHT: i32 = 950;
 /// Weight of the submit button: last.
 pub const SUBMIT_WEIGHT: i32 = 1000;
 
+/// What a `Media` field's select says it offers.
+const MEDIA_HELP: &str = "The media chosen already come first, then only the newest 50 media \
+                          items you may use.";
+
 impl FormBuilder {
     /// Create a new form builder for a content type.
     pub fn new(content_type: ContentTypeDefinition) -> Self {
@@ -129,6 +136,7 @@ impl FormBuilder {
             publish_allowed: false,
             layout_allowed: false,
             field_kinds: Default::default(),
+            media_choices: Default::default(),
             upload_limit: None,
             title_optional: false,
         }
@@ -194,6 +202,15 @@ impl FormBuilder {
         titles: std::collections::HashMap<String, String>,
     ) -> Self {
         self.reference_titles = titles;
+        self
+    }
+
+    /// Supply what each `Media` field's select lists, keyed by field name.
+    pub fn with_media_choices(
+        mut self,
+        choices: std::collections::HashMap<String, Vec<(String, String)>>,
+    ) -> Self {
+        self.media_choices = choices;
         self
     }
 
@@ -431,6 +448,11 @@ impl FormBuilder {
                 widget = widget.disabled();
             }
             return vec![(name.clone(), widget.weight(weight))];
+        }
+
+        // Several media are one select too: all that can be chosen is listed.
+        if matches!(field.field_type, FieldType::Media) {
+            return vec![(name.clone(), self.widget(field, value, mode).weight(weight))];
         }
 
         let stored = field_value::form_values(value);
@@ -709,6 +731,34 @@ impl FormBuilder {
                 FormElement::select(options).default_value(text)
             }
             FieldType::Telephone => FormElement::input("tel").default_value(text),
+            // The media chosen and the newest others, in one plain select. BG15l
+            // replaces it with the media picker.
+            FieldType::Media => {
+                let chosen: Vec<String> = crate::content::file_refs::distinct_uuids(value)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let mut choices = self
+                    .media_choices
+                    .get(&field.field_name)
+                    .cloned()
+                    .unwrap_or_default();
+                // A form no route gave choices still keeps what is stored.
+                let listed: std::collections::HashSet<&str> =
+                    choices.iter().map(|(choice, _)| choice.as_str()).collect();
+                let mut options: Vec<(String, String)> = chosen
+                    .iter()
+                    .filter(|id| !listed.contains(id.as_str()))
+                    .map(|id| (id.clone(), id.clone()))
+                    .collect();
+                options.append(&mut choices);
+                let select = if crate::content::field_values::stores_a_list(field) {
+                    FormElement::multi_select(options).default_value(serde_json::json!(chosen))
+                } else {
+                    FormElement::select(options).default_value(text)
+                };
+                select.data_options().description(MEDIA_HELP)
+            }
             FieldType::RecordReference(target_type) => {
                 let id = text;
                 // Display title for the current value: an inline `title` key if
@@ -777,7 +827,7 @@ impl FormBuilder {
                     .attribute("data-placeholder", self.default_placeholder.clone())
                     .default_value(text)
             }
-            FieldType::File => {
+            _ if crate::content::file_refs::is_file_field(field) => {
                 let mut element = FormElement::widget("file").default_value(text);
                 if let Some(limit) = &self.upload_limit {
                     element = element
