@@ -27,7 +27,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use regex::Regex;
 
 /// The one writer: file and function.
@@ -183,22 +182,214 @@ struct Unit {
     toks: Vec<Tok>,
 }
 
+/// A token, or a bracketed group of them. Read here and not with a crate: a
+/// dependency more, of a test even, is built again for the image of every pull
+/// request until it is on `main`.
+#[derive(Debug, Clone)]
+enum Tree {
+    Group(Bracket, Vec<Tree>),
+    Ident(String, usize),
+    Punct(char),
+    Str(String),
+    Lit(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Bracket {
+    Round,
+    Square,
+    Curly,
+}
+
+/// The tokens of a Rust source file that compiles; comments are none.
+///
+/// # Panics
+///
+/// Panics on brackets that do not match, a string without an end, or a
+/// character no token starts with: a source it misread is never passed.
+fn trees(source: &str) -> Vec<Tree> {
+    let c: Vec<char> = source.chars().collect();
+    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+    let word = |c: char| c == '_' || c.is_alphanumeric();
+    let mut open: Vec<(Bracket, Vec<Tree>)> = Vec::new();
+    let mut out: Vec<Tree> = Vec::new();
+    let (mut i, mut line) = (0, 1);
+    while i < c.len() {
+        let start = i;
+        match c[i] {
+            _ if c[i].is_whitespace() => i += 1,
+            '/' if at(i + 1) == '/' => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if at(i + 1) == '*' => {
+                let mut depth = 0;
+                loop {
+                    match (at(i), at(i + 1)) {
+                        ('/', '*') => (depth, i) = (depth + 1, i + 2),
+                        ('*', '/') => (depth, i) = (depth - 1, i + 2),
+                        _ => i += 1,
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    assert!(i < c.len(), "line {line}: a comment without an end");
+                }
+            }
+            '(' | '[' | '{' => {
+                let bracket = match c[i] {
+                    '(' => Bracket::Round,
+                    '[' => Bracket::Square,
+                    _ => Bracket::Curly,
+                };
+                open.push((bracket, std::mem::take(&mut out)));
+                i += 1;
+            }
+            ')' | ']' | '}' => {
+                let (bracket, before) = open.pop().expect("a bracket is open");
+                let closes = match bracket {
+                    Bracket::Round => ')',
+                    Bracket::Square => ']',
+                    Bracket::Curly => '}',
+                };
+                assert_eq!(c[i], closes, "line {line}");
+                let inside = std::mem::replace(&mut out, before);
+                out.push(Tree::Group(bracket, inside));
+                i += 1;
+            }
+            // `'a'` and `'\n'` are characters, `'a` a lifetime.
+            '\'' if at(i + 1) == '\\' || at(i + 2) == '\'' => {
+                i += if at(i + 1) == '\\' { 3 } else { 2 };
+                while at(i) != '\'' {
+                    assert!(i < c.len(), "line {line}: a character without an end");
+                    i += 1;
+                }
+                i += 1;
+                out.push(Tree::Lit(c[start..i].iter().collect()));
+            }
+            '"' => {
+                let (value, end) = quoted(&c, i);
+                i = end;
+                out.push(Tree::Str(value));
+            }
+            _ if c[i].is_ascii_digit() => {
+                // `1.5` but not `1..2` nor `1.max(2)`.
+                while word(at(i)) || (at(i) == '.' && at(i + 1).is_ascii_digit()) {
+                    i += 1;
+                }
+                out.push(Tree::Lit(c[start..i].iter().collect()));
+            }
+            _ if word(c[i]) => {
+                while word(at(i)) {
+                    i += 1;
+                }
+                let name: String = c[start..i].iter().collect();
+                let hashes = c[i..].iter().take_while(|c| **c == '#').count();
+                match name.as_str() {
+                    "r" | "br" | "cr" if at(i + hashes) == '"' => {
+                        let from = i + hashes + 1;
+                        let end = (from..c.len())
+                            .find(|e| c[*e] == '"' && (1..=hashes).all(|h| at(e + h) == '#'))
+                            .expect("a raw string has an end");
+                        i = end + 1 + hashes;
+                        let value: String = c[from..end].iter().collect();
+                        out.push(if name == "r" {
+                            Tree::Str(value)
+                        } else {
+                            Tree::Lit(value)
+                        });
+                    }
+                    "b" | "c" if at(i) == '"' => {
+                        i = quoted(&c, i).1;
+                        out.push(Tree::Lit(c[start..i].iter().collect()));
+                    }
+                    // `b'x'`: the character follows as its own token.
+                    "b" if at(i) == '\'' => {}
+                    "r" if hashes == 1 && word(at(i + 1)) => {
+                        i += 1;
+                        while word(at(i)) {
+                            i += 1;
+                        }
+                        out.push(Tree::Ident(c[start..i].iter().collect(), line));
+                    }
+                    _ => out.push(Tree::Ident(name, line)),
+                }
+            }
+            _ => {
+                assert!(
+                    "~!@#$%^&*-=+|;:,<.>/?'".contains(c[i]),
+                    "line {line}: {:?} starts no token",
+                    c[i]
+                );
+                out.push(Tree::Punct(c[i]));
+                i += 1;
+            }
+        }
+        line += c[start..i].iter().filter(|c| **c == '\n').count();
+    }
+    assert!(open.is_empty(), "a bracket without an end");
+    out
+}
+
+/// The value of the string that opens at `from`, and where it ends.
+fn quoted(c: &[char], from: usize) -> (String, usize) {
+    let (mut value, mut i) = (String::new(), from + 1);
+    loop {
+        match c.get(i).expect("a string has an end") {
+            '"' => return (value, i + 1),
+            '\\' => {
+                i += 2;
+                match c[i - 1] {
+                    // The line goes on after the space that starts the next.
+                    '\n' => {
+                        while c.get(i).is_some_and(|c| c.is_whitespace()) {
+                            i += 1;
+                        }
+                    }
+                    'n' => value.push('\n'),
+                    't' => value.push('\t'),
+                    'r' => value.push('\r'),
+                    '0' => value.push('\0'),
+                    kind @ ('x' | 'u') => {
+                        let digits: String = c[i..]
+                            .iter()
+                            .take(if kind == 'x' { 2 } else { 12 })
+                            .take_while(|c| **c != '}')
+                            .collect();
+                        i += digits.chars().count() + usize::from(kind == 'u');
+                        let code: String = digits.chars().filter(char::is_ascii_hexdigit).collect();
+                        let code = u32::from_str_radix(&code, 16).expect("an escape is hex");
+                        // A byte string's `\xff` is no character of a statement.
+                        value.push(char::from_u32(code).unwrap_or(' '));
+                    }
+                    other => value.push(other),
+                }
+            }
+            other => {
+                value.push(*other);
+                i += 1;
+            }
+        }
+    }
+}
+
 /// The units of a Rust source file, without its test code.
 fn units(source: &str) -> Vec<Unit> {
-    let stream: TokenStream = source.parse().expect("the source parses");
+    let stream = trees(source);
     let mut out = vec![Unit {
         name: "(file)".to_string(),
         line: 1,
         toks: Vec::new(),
     }];
-    walk(stream, 0, &mut out);
+    walk(&stream, 0, &mut out);
     out
 }
 
 /// Whether an attribute's group leaves what follows it out of a build that is
 /// not a test: `#[cfg(test)]`, `#[cfg(all(test, ..))]`, `#[test]`.
-fn is_test_attribute(group: &proc_macro2::Group) -> bool {
-    let text = group.stream().to_string().replace(' ', "");
+fn is_test_attribute(group: &[Tree]) -> bool {
+    let text = written(group);
     text == "test"
         || text == "tokio::test"
         || (text.starts_with("cfg(") && !text.contains("not(") && {
@@ -207,82 +398,79 @@ fn is_test_attribute(group: &proc_macro2::Group) -> bool {
         })
 }
 
-fn walk(stream: TokenStream, unit: usize, out: &mut Vec<Unit>) {
-    let trees: Vec<TokenTree> = stream.into_iter().collect();
+/// A group's tokens as text without spaces.
+fn written(group: &[Tree]) -> String {
+    group
+        .iter()
+        .map(|tree| match tree {
+            Tree::Group(_, inside) => format!("({})", written(inside)),
+            Tree::Ident(text, _) | Tree::Str(text) | Tree::Lit(text) => text.clone(),
+            Tree::Punct(p) => p.to_string(),
+        })
+        .collect()
+}
+
+fn walk(trees: &[Tree], unit: usize, out: &mut Vec<Unit>) {
     // The unit tokens go to: a `fn` until its body closes, a `const` until its
     // `;`, a type until its body closes.
     let mut current = unit;
     let mut skipping = false;
     let mut i = 0;
     while i < trees.len() {
-        if let (TokenTree::Punct(p), Some(TokenTree::Group(g))) = (&trees[i], trees.get(i + 1))
-            && p.as_char() == '#'
-            && g.delimiter() == Delimiter::Bracket
+        if let (Tree::Punct('#'), Some(Tree::Group(Bracket::Square, attribute))) =
+            (&trees[i], trees.get(i + 1))
         {
             // An attribute holds no statement, but for a derive's column names.
-            skipping |= is_test_attribute(g);
+            skipping |= is_test_attribute(attribute);
             i += 2;
             continue;
         }
         if skipping {
             // The item the test attribute is on ends at its body or its `;`.
-            let ends = match &trees[i] {
-                TokenTree::Group(g) => g.delimiter() == Delimiter::Brace,
-                TokenTree::Punct(p) => p.as_char() == ';' || p.as_char() == ',',
-                _ => false,
-            };
-            skipping = !ends;
+            skipping = !matches!(
+                &trees[i],
+                Tree::Group(Bracket::Curly, _) | Tree::Punct(';' | ',')
+            );
             i += 1;
             continue;
         }
         // `&'static str` and `*const u8` name a type, not a unit.
         let in_a_type = matches!(
             i.checked_sub(1).map(|before| &trees[before]),
-            Some(TokenTree::Punct(p)) if matches!(p.as_char(), '\'' | '*')
+            Some(Tree::Punct('\'' | '*'))
         );
-        if let (false, TokenTree::Ident(word), Some(TokenTree::Ident(name))) =
+        if let (false, Tree::Ident(word, line), Some(Tree::Ident(name, _))) =
             (in_a_type, &trees[i], trees.get(i + 1))
+            && matches!(word.as_str(), "fn" | "const" | "static" | "enum" | "struct")
+            && !matches!(name.as_str(), "fn" | "unsafe" | "async")
         {
-            let named = match word.to_string().as_str() {
-                "fn" | "const" | "static" | "enum" | "struct" => Some(name.to_string()),
-                _ => None,
-            };
-            if let Some(name) = named.filter(|n| n != "fn" && n != "unsafe" && n != "async") {
-                out.push(Unit {
-                    name,
-                    line: word.span().start().line,
-                    toks: Vec::new(),
-                });
-                current = out.len() - 1;
-                i += 2;
-                continue;
-            }
+            out.push(Unit {
+                name: name.clone(),
+                line: *line,
+                toks: Vec::new(),
+            });
+            current = out.len() - 1;
+            i += 2;
+            continue;
         }
         match &trees[i] {
-            TokenTree::Group(g) => {
+            Tree::Group(bracket, inside) => {
                 out[current].toks.push(Tok::Open);
-                walk(g.stream(), current, out);
+                walk(inside, current, out);
                 out[current].toks.push(Tok::Close);
-                if g.delimiter() == Delimiter::Brace {
+                if *bracket == Bracket::Curly {
                     current = unit;
                 }
             }
-            TokenTree::Ident(ident) => out[current].toks.push(Tok::Ident(ident.to_string())),
-            TokenTree::Punct(p) => {
-                out[current].toks.push(Tok::Punct(p.as_char()));
-                if p.as_char() == ';' {
+            Tree::Ident(ident, _) => out[current].toks.push(Tok::Ident(ident.clone())),
+            Tree::Punct(p) => {
+                out[current].toks.push(Tok::Punct(*p));
+                if *p == ';' {
                     current = unit;
                 }
             }
-            TokenTree::Literal(literal) => {
-                let text = literal.to_string();
-                out[current]
-                    .toks
-                    .push(match syn::parse_str::<syn::Lit>(&text) {
-                        Ok(syn::Lit::Str(s)) => Tok::Str(s.value()),
-                        _ => Tok::Lit(text),
-                    });
-            }
+            Tree::Str(value) => out[current].toks.push(Tok::Str(value.clone())),
+            Tree::Lit(text) => out[current].toks.push(Tok::Lit(text.clone())),
         }
         i += 1;
     }
