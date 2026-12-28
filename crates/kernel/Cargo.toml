@@ -35,7 +35,7 @@ wasmtime = { workspace = true }
 argon2 = { workspace = true }
 webauthn-rs = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_yml = { workspace = true }
 toml = { workspace = true }
 moka = { workspace = true }

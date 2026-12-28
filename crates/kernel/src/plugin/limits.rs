@@ -88,15 +88,34 @@ pub const REQUEST_WALLCLOCK_CEILING_SECS: u64 = 120;
 /// not by tripping this ceiling first.
 pub const BACKGROUND_WALLCLOCK_CEILING_SECS: u64 = 900;
 
-/// Whether per-`Store` fuel metering is enabled by default (off).
+/// Whether per-`Store` fuel metering is enabled by default (on, since B365).
 ///
-/// Epoch interruption remains the primary CPU bound. Fuel is a deterministic,
-/// opt-in second bound; enabling it injects per-operator accounting into
-/// generated code, so it stays off unless explicitly configured.
-pub const DEFAULT_ENABLE_FUEL: bool = false;
+/// Epoch interruption bounds a call's time, checked once a second. Fuel bounds
+/// the instructions it runs, which does not depend on how busy the machine is.
+/// It costs per-operator accounting in the generated code.
+pub const DEFAULT_ENABLE_FUEL: bool = true;
 
 /// Default per-`Store` fuel budget, consulted only when fuel is enabled.
 pub const DEFAULT_FUEL_LIMIT: u64 = 10_000_000_000;
+
+/// Default fuel budget of a background tap: the request budget times what a
+/// background tap has of the epoch budget (150 seconds against 10), so that a
+/// long import or a rebuild meets the two bounds in the same proportion.
+pub const DEFAULT_BACKGROUND_FUEL_LIMIT: u64 =
+    DEFAULT_FUEL_LIMIT / TAP_EPOCH_DEADLINE_SECS * BACKGROUND_TAP_EPOCH_DEADLINE_SECS;
+
+/// Default number of rows one plugin statement may return.
+pub const DEFAULT_QUERY_MAX_ROWS: u64 = 10_000;
+
+/// Default number of bytes one plugin statement may return: 16 MB.
+pub const DEFAULT_QUERY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default wait, in milliseconds, of a plugin statement for a lock.
+pub const DEFAULT_QUERY_LOCK_TIMEOUT_MS: u64 = 2_000;
+
+/// Default time, in seconds, one statement of a plugin's migration may take:
+/// 30 minutes, long enough to rewrite or index a large table.
+pub const DEFAULT_MIGRATION_STATEMENT_TIMEOUT_SECS: u64 = 30 * 60;
 
 /// Resolved per-`Store` resource bounds, derived from
 /// [`PluginConfig`](super::runtime::PluginConfig).
@@ -121,6 +140,18 @@ pub struct ResourceLimits {
     pub enable_fuel: bool,
     /// Per-`Store` fuel budget, consulted only when `enable_fuel` is set.
     pub fuel_limit: u64,
+    /// Fuel budget of a background tap, consulted only when `enable_fuel` is set.
+    pub background_fuel_limit: u64,
+    /// The most rows one statement of a `db` call may return. One more is an
+    /// error, never a shorter answer.
+    pub query_max_rows: u64,
+    /// The most bytes one statement of a `db` call may return, counted as what
+    /// PostgreSQL sends or as the JSON the plugin gets, whichever is more.
+    pub query_max_bytes: u64,
+    /// How long (milliseconds) a statement of a `db` call waits for a lock.
+    pub query_lock_timeout_ms: u64,
+    /// How long (seconds) one statement of a plugin's migration may take.
+    pub migration_statement_timeout_secs: u64,
     /// Epoch budget (seconds) for a background tap: `tap_cron`,
     /// `tap_queue_worker` and the rest of `BACKGROUND_TAPS`.
     ///
@@ -149,6 +180,11 @@ impl Default for ResourceLimits {
             max_instances: DEFAULT_MAX_INSTANCES,
             enable_fuel: DEFAULT_ENABLE_FUEL,
             fuel_limit: DEFAULT_FUEL_LIMIT,
+            background_fuel_limit: DEFAULT_BACKGROUND_FUEL_LIMIT,
+            query_max_rows: DEFAULT_QUERY_MAX_ROWS,
+            query_max_bytes: DEFAULT_QUERY_MAX_BYTES,
+            query_lock_timeout_ms: DEFAULT_QUERY_LOCK_TIMEOUT_MS,
+            migration_statement_timeout_secs: DEFAULT_MIGRATION_STATEMENT_TIMEOUT_SECS,
             background_tap_epoch_deadline_secs: BACKGROUND_TAP_EPOCH_DEADLINE_SECS,
             request_wallclock_ceiling_secs: REQUEST_WALLCLOCK_CEILING_SECS,
             background_wallclock_ceiling_secs: BACKGROUND_WALLCLOCK_CEILING_SECS,
@@ -184,6 +220,11 @@ impl PluginResourceLimiter {
             limits,
             plugin_name,
         }
+    }
+
+    /// The bounds of the call this limiter is for.
+    pub fn limits(&self) -> ResourceLimits {
+        self.limits
     }
 }
 
@@ -256,7 +297,13 @@ mod tests {
         assert_eq!(d.max_memories, 1);
         assert_eq!(d.max_tables, 1);
         assert_eq!(d.max_instances, 1);
-        assert!(!d.enable_fuel, "fuel must be off by default");
+        assert!(d.enable_fuel, "fuel is on by default");
+        assert_eq!(d.fuel_limit, 10_000_000_000);
+        assert_eq!(d.background_fuel_limit, 150_000_000_000);
+        assert_eq!(d.query_max_rows, 10_000);
+        assert_eq!(d.query_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(d.query_lock_timeout_ms, 2_000);
+        assert_eq!(d.migration_statement_timeout_secs, 1_800);
     }
 
     #[test]

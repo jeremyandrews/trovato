@@ -17,19 +17,17 @@ use regex::Regex;
 use sqlx::encode::{Encode, IsNull};
 use sqlx::error::BoxDynError;
 use sqlx::postgres::types::Oid;
-use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgRow, PgTypeInfo};
-use sqlx::{
-    Arguments, AssertSqlSafe, Column, Executor, PgConnection, PgPool, Postgres, Row, Type, TypeInfo,
-};
+use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgTypeInfo};
+use sqlx::{Arguments, Column, Postgres, Row, Type, TypeInfo};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
-use tokio_stream::StreamExt;
 use tracing::warn;
 use trovato_sdk::host_errors;
 use uuid::Uuid;
 use wasmtime::Linker;
 
+use super::db_session::{Access, Answer, Db, Keep, Session, Stop};
 use super::sql_guard;
 use super::sql_scope;
 use super::table_shape::{self, TableShape};
@@ -109,7 +107,8 @@ fn json_arguments(
 }
 
 /// Run `sql` in a transaction of its own, left open for the caller to end, and
-/// return its rows and how many it affected. An error is logged and rolled back.
+/// return what `keep` asks of its rows and how many it affected. An error is
+/// logged and rolled back, more rows or bytes than the plugin's limits included.
 ///
 /// A null is text wherever Postgres accepts that, so a statement that always
 /// worked means what it did (`tags || $1` appends a null to a `text[]`). Where
@@ -122,12 +121,13 @@ fn json_arguments(
 /// statement with a null names its parameters' types in its text. The types
 /// settled here are cached with it, and later calls run once.
 async fn run_statement(
-    conn: &mut PgConnection,
+    session: &mut Session<'_>,
     sql: &str,
     params: &[serde_json::Value],
     access: Access,
     timeout_ms: u32,
-) -> std::result::Result<(Vec<PgRow>, u64), i32> {
+    (keep, max_bytes): (Keep, usize),
+) -> std::result::Result<Answer, i32> {
     // The protocol's limit, checked before the parameters are copied.
     if params.len() > usize::from(u16::MAX) {
         warn!(
@@ -148,13 +148,16 @@ async fn run_statement(
         } else {
             Cow::Borrowed(sql)
         };
-        begin(conn, access, timeout_ms).await?;
-        let error = match collect(conn, sqlx::query_with(AssertSqlSafe(text.as_ref()), args)).await
-        {
-            Ok(done) => return Ok(done),
-            Err(error) => error,
+        session.begin(access, timeout_ms).await?;
+        let error = match session.read(text.as_ref(), args, keep, max_bytes).await {
+            Ok(answer) => return Ok(answer),
+            Err(Stop::Failed(error)) => error,
+            Err(Stop::Refused(code)) => {
+                session.rollback().await;
+                return Err(code);
+            }
         };
-        let _ = conn.execute("ROLLBACK").await;
+        session.rollback().await;
 
         let refused = error.as_database_error();
         let retry = match refused.and_then(|e| e.code()).as_deref() {
@@ -172,7 +175,9 @@ async fn run_statement(
             _ => false,
         };
         if !retry || started.elapsed() >= budget {
-            warn!(error = %error, sql = sql, "plugin statement failed");
+            session
+                .db()
+                .log_failure("plugin statement failed", sql, &error);
             return Err(host_errors::ERR_SQL_FAILED);
         }
     }
@@ -185,111 +190,110 @@ fn parameter_named(message: &str) -> Option<usize> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
-/// Every row `query` returns, and how many it affected.
-async fn collect(
-    conn: &mut PgConnection,
-    query: sqlx::query::Query<'_, Postgres, PgArguments>,
-) -> std::result::Result<(Vec<PgRow>, u64), sqlx::Error> {
-    let mut steps = conn.fetch_many(query);
-    let (mut rows, mut affected) = (Vec::new(), 0);
-    while let Some(step) = steps.next().await {
-        match step? {
-            sqlx::Either::Left(done) => affected += done.rows_affected(),
-            sqlx::Either::Right(row) => rows.push(row),
+/// A JSON value longer than this is given to the plugin as PostgreSQL wrote it.
+/// Taken apart, a value of many small parts holds 80 times its own size.
+const JSON_COPIED_FROM: usize = 64 * 1024;
+
+/// A row as a JSON object, by its columns' types. One column at a time is
+/// decoded, written and let go.
+pub(super) struct RowJson<'a>(pub(super) &'a sqlx::postgres::PgRow);
+
+impl serde::Serialize for RowJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = to.serialize_map(None)?;
+        for col in self.0.columns() {
+            // A name twice is one key, with the last column's value.
+            if self.0.try_column(col.name()).map(Column::ordinal).ok() != Some(col.ordinal()) {
+                continue;
+            }
+            match long_json(self.0, col) {
+                Some(json) => map.serialize_entry(col.name(), json)?,
+                None => map.serialize_entry(col.name(), &column_to_json(self.0, col))?,
+            }
         }
+        map.end()
     }
-    Ok((rows, affected))
 }
 
-/// Begin a transaction with `SET LOCAL statement_timeout`, which has no effect
-/// outside one. The access mode is set by BEGIN itself, before any other
-/// statement, so there is no window in which a write would be accepted.
-async fn begin(
-    conn: &mut PgConnection,
-    access: Access,
-    timeout_ms: u32,
-) -> std::result::Result<(), i32> {
-    conn.execute(access.begin()).await.map_err(|e| {
-        warn!(error = %e, "failed to begin transaction for plugin statement");
-        host_errors::ERR_SQL_FAILED
-    })?;
-    let timeout_result = conn
-        .execute(AssertSqlSafe(format!(
-            "SET LOCAL statement_timeout = '{timeout_ms}'"
-        )))
-        .await;
-    if let Err(e) = timeout_result {
-        warn!(error = %e, "failed to set statement_timeout");
-        let _ = conn.execute("ROLLBACK").await;
-        return Err(host_errors::ERR_SQL_FAILED);
+/// The text of a JSON column longer than [`JSON_COPIED_FROM`].
+fn long_json<'a>(
+    row: &'a sqlx::postgres::PgRow,
+    col: &sqlx::postgres::PgColumn,
+) -> Option<&'a serde_json::value::RawValue> {
+    if !matches!(col.type_info().name(), "JSON" | "JSONB") {
+        return None;
     }
-    Ok(())
+    let bytes = row.try_get_raw(col.name()).ok()?.as_bytes().ok()?;
+    if bytes.len() <= JSON_COPIED_FROM {
+        return None;
+    }
+    // Binary jsonb begins with its version.
+    let text = bytes.strip_prefix(&[1]).unwrap_or(bytes);
+    serde_json::from_slice(text).ok()
 }
 
-/// Serialize a sqlx Row to a JSON object using column metadata.
-fn row_to_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for col in row.columns() {
-        let name = col.name();
-        let type_name = col.type_info().name();
-        let value = match type_name {
-            "BOOL" => row
-                .try_get::<bool, _>(name)
-                .ok()
-                .map(serde_json::Value::Bool)
-                .unwrap_or(serde_json::Value::Null),
-            "INT2" => row
-                .try_get::<i16, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::Number(v.into()))
-                .unwrap_or(serde_json::Value::Null),
-            "INT4" => row
-                .try_get::<i32, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::Number(v.into()))
-                .unwrap_or(serde_json::Value::Null),
-            "INT8" => row
-                .try_get::<i64, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::Number(v.into()))
-                .unwrap_or(serde_json::Value::Null),
-            "FLOAT4" => row
-                .try_get::<f32, _>(name)
-                .ok()
-                .and_then(|v| serde_json::Number::from_f64(f64::from(v)))
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
-            "FLOAT8" => row
-                .try_get::<f64, _>(name)
-                .ok()
-                .and_then(serde_json::Number::from_f64)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
-            "UUID" => row
-                .try_get::<uuid::Uuid, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::String(v.to_string()))
-                .unwrap_or(serde_json::Value::Null),
-            "JSON" | "JSONB" => row
-                .try_get::<serde_json::Value, _>(name)
-                .ok()
-                .unwrap_or(serde_json::Value::Null),
-            // TEXT, VARCHAR, CHAR, and everything else → string
-            _ => row
-                .try_get::<String, _>(name)
-                .ok()
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null),
-        };
-        map.insert(name.to_string(), value);
+/// The value of one column.
+fn column_to_json(
+    row: &sqlx::postgres::PgRow,
+    col: &sqlx::postgres::PgColumn,
+) -> serde_json::Value {
+    let name = col.name();
+    match col.type_info().name() {
+        "BOOL" => row
+            .try_get::<bool, _>(name)
+            .ok()
+            .map(serde_json::Value::Bool)
+            .unwrap_or(serde_json::Value::Null),
+        "INT2" => row
+            .try_get::<i16, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::Number(v.into()))
+            .unwrap_or(serde_json::Value::Null),
+        "INT4" => row
+            .try_get::<i32, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::Number(v.into()))
+            .unwrap_or(serde_json::Value::Null),
+        "INT8" => row
+            .try_get::<i64, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::Number(v.into()))
+            .unwrap_or(serde_json::Value::Null),
+        "FLOAT4" => row
+            .try_get::<f32, _>(name)
+            .ok()
+            .and_then(|v| serde_json::Number::from_f64(f64::from(v)))
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        "FLOAT8" => row
+            .try_get::<f64, _>(name)
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        "UUID" => row
+            .try_get::<uuid::Uuid, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::String(v.to_string()))
+            .unwrap_or(serde_json::Value::Null),
+        "JSON" | "JSONB" => row
+            .try_get::<serde_json::Value, _>(name)
+            .ok()
+            .unwrap_or(serde_json::Value::Null),
+        // TEXT, VARCHAR, CHAR, and everything else → string
+        _ => row
+            .try_get::<String, _>(name)
+            .ok()
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
     }
-    serde_json::Value::Object(map)
 }
 
 /// Execute a SELECT query and return JSON results, writing to the WASM output buffer.
 async fn do_query_raw(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<String, i32> {
@@ -302,7 +306,7 @@ async fn do_query_raw(
         // The text that runs is not the one judged above.
         guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     }
-    run_query(pool, &scoped.sql, params).await
+    run_query(db, &scoped.sql, params).await
 }
 
 /// A structured `select`: the kernel built the statement from validated
@@ -311,19 +315,19 @@ async fn do_query_raw(
 /// table whoever asks) is not asked again. That is what lets a plugin read a
 /// protected table it owns (see `OWNER_EXEMPT`).
 async fn do_query_structured(
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<String, i32> {
     if has_semicolons(sql) {
         return Err(host_errors::ERR_DDL_REJECTED);
     }
-    run_query(pool, sql, params).await
+    run_query(db, sql, params).await
 }
 
 /// Run a read statement the caller has already judged.
 async fn run_query(
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<String, i32> {
@@ -331,7 +335,7 @@ async fn run_query(
     // first control and this is the second: a write the parser somehow blessed
     // is refused by the server, which does not depend on this kernel being
     // right about PostgreSQL's grammar.
-    fetch_rows(pool, sql, params, Access::ReadOnly).await
+    fetch_rows(db, sql, params, Access::ReadOnly).await
 }
 
 /// Map a raw-SQL rejection onto the ABI, logging which rule refused it.
@@ -368,65 +372,43 @@ fn guard_raw(
     }
 }
 
-/// Whether the transaction a statement runs in may write.
-///
-/// `query-raw` is [`Access::ReadOnly`]; `do_insert`'s `RETURNING *` runs the
-/// same row-fetching code and must stay [`Access::ReadWrite`], which is why
-/// this is a parameter rather than a property of the function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
-    ReadOnly,
-    ReadWrite,
-}
-
-impl Access {
-    /// The statement that opens the transaction.
-    ///
-    /// `BEGIN READ ONLY` makes the server the authority on whether anything
-    /// wrote, from the transaction's first statement rather than after some
-    /// first statement has already run.
-    fn begin(self) -> &'static str {
-        match self {
-            Access::ReadOnly => "BEGIN READ ONLY",
-            Access::ReadWrite => "BEGIN",
-        }
-    }
-}
-
 /// Execute a SQL statement that returns rows and serialize them as JSON.
 ///
 /// Shared implementation for `do_query_raw` (after the guard, read only) and
-/// `do_insert` (`RETURNING *`, read write). Wraps the query in an explicit
-/// transaction so `SET LOCAL statement_timeout` is scoped correctly (it has no
-/// effect outside a transaction).
+/// `do_insert` (`RETURNING *`, read write). Runs in a transaction of its own,
+/// which is what scopes its timeouts and rolls a refused write back.
 async fn fetch_rows(
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
     access: Access,
 ) -> std::result::Result<String, i32> {
-    fetch_rows_within(pool, sql, params, access, PLUGIN_QUERY_TIMEOUT_MS).await
+    fetch_rows_within(db, sql, params, access, PLUGIN_QUERY_TIMEOUT_MS).await
 }
 
 /// [`fetch_rows`] under a statement timeout of `timeout_ms`.
 async fn fetch_rows_within(
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
     access: Access,
     timeout_ms: u32,
 ) -> std::result::Result<String, i32> {
-    let mut conn = pool.acquire().await.map_err(|e| {
-        warn!(error = %e, "failed to acquire DB connection for plugin query");
-        host_errors::ERR_SQL_FAILED
-    })?;
+    let mut session = db.session().await?;
+    let keep = (Keep::All, db.max_bytes());
+    let answer = run_statement(&mut session, sql, params, access, timeout_ms, keep).await?;
+    session
+        .commit()
+        .await
+        .map_err(|e| commit_failed(db, sql, &e))?;
+    Ok(answer.json)
+}
 
-    let (rows, _) = run_statement(&mut conn, sql, params, access, timeout_ms).await?;
-
-    let _ = conn.execute("COMMIT").await;
-
-    let json_rows: Vec<serde_json::Value> = rows.iter().map(row_to_json).collect();
-    serde_json::to_string(&json_rows).map_err(|_| host_errors::ERR_SERIALIZE_FAILED)
+/// The code of a statement whose transaction did not commit: nothing it wrote
+/// was stored.
+fn commit_failed(db: &Db, sql: &str, error: &sqlx::Error) -> i32 {
+    db.log_failure("plugin statement failed at its commit", sql, error);
+    host_errors::ERR_SQL_FAILED
 }
 
 /// Execute a DML statement and return rows affected.
@@ -436,7 +418,7 @@ async fn fetch_rows_within(
 /// nothing else — see [`super::sql_guard`] for what that excludes and why.
 async fn do_execute_raw(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<u64, i32> {
@@ -452,28 +434,28 @@ async fn do_execute_raw(
         .site
         .filter(|_| !scoped.stamped.is_empty())
         .map(|site| (site, scoped.stamped.as_slice()));
-    run_execute_checked(pool, &scoped.sql, params, stamped).await
+    run_execute_checked(db, &scoped.sql, params, stamped).await
 }
 
 /// The structured write counterpart of `do_query_structured`.
 async fn do_execute_structured(
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<u64, i32> {
     if has_semicolons(sql) {
         return Err(host_errors::ERR_DDL_REJECTED);
     }
-    run_execute(pool, sql, params).await
+    run_execute(db, sql, params).await
 }
 
 /// Run a write statement the caller has already judged.
 async fn run_execute(
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
 ) -> std::result::Result<u64, i32> {
-    run_execute_checked(pool, sql, params, None).await
+    run_execute_checked(db, sql, params, None).await
 }
 
 /// [`run_execute`], and when `stamped` names a site and the trigger stamped
@@ -482,34 +464,31 @@ async fn run_execute(
 /// names, whatever the statement says, so a write naming another site's item
 /// is rolled back and refused with `item-access-denied`.
 async fn run_execute_checked(
-    pool: &PgPool,
+    db: &Db,
     sql: &str,
     params: &[serde_json::Value],
     stamped: Option<(Uuid, &[&'static str])>,
 ) -> std::result::Result<u64, i32> {
-    let mut conn = pool.acquire().await.map_err(|e| {
-        warn!(error = %e, "failed to acquire DB connection for plugin execute");
-        host_errors::ERR_SQL_FAILED
-    })?;
-
-    let (_, affected) = run_statement(
-        &mut conn,
+    let mut session = db.session().await?;
+    let answer = run_statement(
+        &mut session,
         sql,
         params,
         Access::ReadWrite,
         PLUGIN_QUERY_TIMEOUT_MS,
+        (Keep::Nothing, db.max_bytes()),
     )
     .await?;
 
     if let Some((site, tables)) = stamped {
         for table in tables {
             let Some(check) = stamped_check_sql(table) else {
-                let _ = conn.execute("ROLLBACK").await;
+                session.rollback().await;
                 return Err(host_errors::ERR_SQL_FAILED);
             };
             let landed_elsewhere = sqlx::query_scalar::<_, bool>(check)
                 .bind(site)
-                .fetch_one(&mut *conn)
+                .fetch_one(session.conn())
                 .await;
             match landed_elsewhere {
                 Ok(false) => {}
@@ -519,24 +498,27 @@ async fn run_execute_checked(
                         sql = sql,
                         "plugin raw write refused on a site host: it wrote a row of another site"
                     );
-                    let _ = conn.execute("ROLLBACK").await;
+                    session.rollback().await;
                     return Err(host_errors::ERR_ITEM_ACCESS_DENIED);
                 }
                 Err(e) => {
                     warn!(error = %e, table = *table, "could not check where a raw write landed");
-                    let _ = conn.execute("ROLLBACK").await;
+                    session.rollback().await;
                     return Err(host_errors::ERR_SQL_FAILED);
                 }
             }
         }
     }
 
-    let _ = conn.execute("COMMIT").await;
+    session
+        .commit()
+        .await
+        .map_err(|e| commit_failed(db, sql, &e))?;
     // Hand the connection back first: a reload the clear starts needs one.
-    drop(conn);
+    drop(session);
     clear_and_bump_tables(sql_guard::relations(sql).iter().map(String::as_str)).await;
 
-    Ok(affected)
+    Ok(answer.affected)
 }
 
 /// After a plugin write has committed: clear this server's in-process cache of
@@ -651,7 +633,7 @@ fn stamped_check_sql(table: &str) -> Option<&'static str> {
 /// Build and execute a structured SELECT query.
 async fn do_select(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     query_json: &str,
 ) -> std::result::Result<String, i32> {
     let query: SelectQuery =
@@ -662,9 +644,25 @@ async fn do_select(
         .where_clause
         .as_ref()
         .is_some_and(|w| w.values().any(binds_as_text));
-    let ctx = context(policy, pool, &query.table, texts, false).await?;
-    let stmt = select_stmt(policy, query_json, &ctx)?;
-    do_query_structured(pool, &stmt.sql, &stmt.params).await
+    let ctx = context(policy, db, &query.table, texts, false).await?;
+    let mut stmt = select_stmt(policy, query_json, &ctx)?;
+    bound_rows(&mut stmt, query.limit, db.rows_to_read());
+    do_query_structured(db, &stmt.sql, &stmt.params).await
+}
+
+/// Have a select read at most `most` rows, one more than its plugin may be
+/// given: that one says there are too many, and the database reads no further.
+/// `asked` is the plugin's own limit, the statement's last parameter.
+fn bound_rows(stmt: &mut Stmt, asked: Option<i64>, most: i64) {
+    match asked {
+        None => stmt.sql.push_str(&format!(" LIMIT {most}")),
+        Some(asked) if asked > most => {
+            if let Some(limit) = stmt.params.last_mut() {
+                *limit = serde_json::json!(most);
+            }
+        }
+        Some(_) => {}
+    }
 }
 
 /// A structured SELECT: the columns, `where` as equality on each key, the
@@ -785,7 +783,7 @@ struct SimilarityRequest {
 /// it declares.
 async fn do_similarity_search(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     request_json: &str,
 ) -> std::result::Result<String, i32> {
     let request: SimilarityRequest =
@@ -824,7 +822,10 @@ async fn do_similarity_search(
          FROM {table} WHERE model = $2{filter} \
          ORDER BY embedding <=> $1::vector LIMIT ${limit_slot}"
     );
-    fetch_rows_within(pool, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
+    // The kernel wrote this statement and has bounded `limit` above, so an
+    // operator's larger candidate pool is not a plugin reading too much.
+    let db = db.allowing_rows(u64::from(request.limit));
+    fetch_rows_within(&db, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
 }
 
 /// Allow `table` for a vector call: it passes the plugin's allowlist and the
@@ -889,7 +890,7 @@ struct StoreEmbeddingRequest {
 /// JSON array that is empty when the item does not exist in this scope.
 async fn do_store_embedding(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     request_json: &str,
 ) -> std::result::Result<String, i32> {
     let request: StoreEmbeddingRequest =
@@ -931,14 +932,7 @@ async fn do_store_embedding(
          embedding = EXCLUDED.embedding, created_at = EXTRACT(EPOCH FROM now())::BIGINT \
          RETURNING item_id"
     );
-    fetch_rows_within(
-        pool,
-        &sql,
-        &params,
-        Access::ReadWrite,
-        SIMILARITY_TIMEOUT_MS,
-    )
-    .await
+    fetch_rows_within(db, &sql, &params, Access::ReadWrite, SIMILARITY_TIMEOUT_MS).await
 }
 
 /// One statement a structured call builds: SQL over placeholders, the values
@@ -1089,7 +1083,7 @@ fn scoping_for(
 /// needs none of these reads nothing.
 async fn context(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     table: &str,
     texts: bool,
     upsert: bool,
@@ -1104,9 +1098,11 @@ async fn context(
             warn!(error = %e, table, "plugin db call could not read the table's shape");
             host_errors::ERR_SQL_FAILED
         };
-        let mut shape = table_shape::of(pool, table).await.map_err(failed)?;
+        let mut shape = table_shape::of(db.pool(), table).await.map_err(failed)?;
         if scoped_here && wants_fresh_shape(&folded, shape.as_deref()) {
-            shape = table_shape::refresh(pool, table).await.map_err(failed)?;
+            shape = table_shape::refresh(db.pool(), table)
+                .await
+                .map_err(failed)?;
         }
         shape
     } else {
@@ -1134,7 +1130,7 @@ fn wants_fresh_shape(table: &str, shape: Option<&TableShape>) -> bool {
 /// `required` every row must name its item (an insert), otherwise only a row
 /// that sets it is checked (an update, whose rows are the site's already).
 async fn check_item_site(
-    pool: &PgPool,
+    db: &Db,
     ctx: &Ctx,
     table: &str,
     values: &str,
@@ -1174,16 +1170,22 @@ async fn check_item_site(
         return Ok(());
     }
     let wanted: Vec<String> = items.into_iter().collect();
-    let held: i64 =
+    let failed = |e: sqlx::Error| {
+        db.log_failure("plugin db write could not check its items' site", table, &e);
+        host_errors::ERR_SQL_FAILED
+    };
+    let mut session = db.session().await?;
+    session
+        .begin(Access::ReadOnly, PLUGIN_QUERY_TIMEOUT_MS)
+        .await?;
+    let held: std::result::Result<i64, sqlx::Error> =
         sqlx::query_scalar("SELECT count(*) FROM item WHERE id::text = ANY($1) AND tenant_id = $2")
             .bind(&wanted)
             .bind(site)
-            .fetch_one(pool)
-            .await
-            .map_err(|e| {
-                warn!(error = %e, table, "plugin db write could not check its items' site");
-                host_errors::ERR_SQL_FAILED
-            })?;
+            .fetch_one(session.conn())
+            .await;
+    session.rollback().await;
+    let held = held.map_err(failed)?;
     if usize::try_from(held).ok() == Some(wanted.len()) {
         Ok(())
     } else {
@@ -1284,16 +1286,16 @@ fn insert_stmt(
 /// Build and execute a structured INSERT.
 async fn do_insert(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     table: &str,
     data_json: &str,
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, pool, table, any_text(data_json), false).await?;
-    check_item_site(pool, &ctx, table, data_json, true).await?;
+    let ctx = context(policy, db, table, any_text(data_json), false).await?;
+    check_item_site(db, &ctx, table, data_json, true).await?;
     let stmt = insert_stmt(policy, table, data_json, &ctx)?;
     // Bypass read-only guard since INSERT RETURNING needs row results.
-    let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
+    let rows = fetch_rows(db, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
     Ok(rows)
 }
@@ -1349,17 +1351,17 @@ fn update_stmt(
 /// Build and execute a structured UPDATE.
 async fn do_update(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     table: &str,
     data_json: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table, TableAccess::Write)?;
     let texts = any_text(data_json) || any_text(where_json);
-    let ctx = context(policy, pool, table, texts, false).await?;
-    check_item_site(pool, &ctx, table, data_json, false).await?;
+    let ctx = context(policy, db, table, texts, false).await?;
+    check_item_site(db, &ctx, table, data_json, false).await?;
     let stmt = update_stmt(policy, table, data_json, "{}", where_json, &ctx)?;
-    do_execute_structured(pool, &stmt.sql, &stmt.params).await
+    do_execute_structured(db, &stmt.sql, &stmt.params).await
 }
 
 /// One condition of an array `where`: `{"field", "op", "value"}`.
@@ -1491,14 +1493,14 @@ fn delete_stmt(
 /// Build and execute a structured DELETE.
 async fn do_delete(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     table: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, pool, table, any_text(where_json), false).await?;
+    let ctx = context(policy, db, table, any_text(where_json), false).await?;
     let stmt = delete_stmt(policy, table, where_json, &ctx)?;
-    do_execute_structured(pool, &stmt.sql, &stmt.params).await
+    do_execute_structured(db, &stmt.sql, &stmt.params).await
 }
 
 /// `upsert`'s conflict spec: the unique columns, and the columns a conflict
@@ -1615,16 +1617,16 @@ fn upsert_stmt(
 /// Build and execute a structured upsert.
 async fn do_upsert(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     table: &str,
     data_json: &str,
     conflict_json: &str,
 ) -> std::result::Result<String, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, pool, table, any_text(data_json), true).await?;
-    check_item_site(pool, &ctx, table, data_json, true).await?;
+    let ctx = context(policy, db, table, any_text(data_json), true).await?;
+    check_item_site(db, &ctx, table, data_json, true).await?;
     let stmt = upsert_stmt(policy, table, data_json, conflict_json, &ctx)?;
-    let rows = fetch_rows(pool, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
+    let rows = fetch_rows(db, &stmt.sql, &stmt.params, Access::ReadWrite).await?;
     clear_and_bump_tables([table]).await;
     Ok(rows)
 }
@@ -1665,7 +1667,7 @@ enum BatchOp {
 }
 
 /// What a batch op answers with, and whether it must match a row.
-enum Answer {
+enum OpAnswer {
     Row,
     Rows { guard: bool },
 }
@@ -1673,14 +1675,14 @@ enum Answer {
 /// An op that passed its single call's checks, ready to run.
 struct Planned {
     stmt: Stmt,
-    answer: Answer,
+    answer: OpAnswer,
 }
 
 /// Run an op through the same builder as its single call, under the same
 /// scoping.
 async fn plan_op(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     op: serde_json::Value,
 ) -> std::result::Result<Planned, i32> {
     let op: BatchOp = serde_json::from_value(op).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
@@ -1690,11 +1692,11 @@ async fn plan_op(
         BatchOp::Insert { table, data } => {
             let data = data.to_string();
             checked_table(policy, &table, TableAccess::Write)?;
-            let ctx = context(policy, pool, &table, any_text(&data), false).await?;
-            check_item_site(pool, &ctx, &table, &data, true).await?;
+            let ctx = context(policy, db, &table, any_text(&data), false).await?;
+            check_item_site(db, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: insert_stmt(policy, &table, &data, &ctx)?,
-                answer: Answer::Row,
+                answer: OpAnswer::Row,
             }
         }
         BatchOp::Update {
@@ -1707,11 +1709,11 @@ async fn plan_op(
             let (set, add, where_) = (json_or(set), json_or(add), where_.to_string());
             checked_table(policy, &table, TableAccess::Write)?;
             let texts = any_text(&set) || any_text(&where_);
-            let ctx = context(policy, pool, &table, texts, false).await?;
-            check_item_site(pool, &ctx, &table, &set, false).await?;
+            let ctx = context(policy, db, &table, texts, false).await?;
+            check_item_site(db, &ctx, &table, &set, false).await?;
             Planned {
                 stmt: update_stmt(policy, &table, &set, &add, &where_, &ctx)?,
-                answer: Answer::Rows { guard },
+                answer: OpAnswer::Rows { guard },
             }
         }
         BatchOp::Delete {
@@ -1721,10 +1723,10 @@ async fn plan_op(
         } => {
             let where_ = where_.to_string();
             checked_table(policy, &table, TableAccess::Write)?;
-            let ctx = context(policy, pool, &table, any_text(&where_), false).await?;
+            let ctx = context(policy, db, &table, any_text(&where_), false).await?;
             Planned {
                 stmt: delete_stmt(policy, &table, &where_, &ctx)?,
-                answer: Answer::Rows { guard },
+                answer: OpAnswer::Rows { guard },
             }
         }
         BatchOp::Upsert {
@@ -1734,11 +1736,11 @@ async fn plan_op(
         } => {
             let (data, conflict) = (data.to_string(), conflict.to_string());
             checked_table(policy, &table, TableAccess::Write)?;
-            let ctx = context(policy, pool, &table, any_text(&data), true).await?;
-            check_item_site(pool, &ctx, &table, &data, true).await?;
+            let ctx = context(policy, db, &table, any_text(&data), true).await?;
+            check_item_site(db, &ctx, &table, &data, true).await?;
             Planned {
                 stmt: upsert_stmt(policy, &table, &data, &conflict, &ctx)?,
-                answer: Answer::Row,
+                answer: OpAnswer::Row,
             }
         }
     })
@@ -1746,8 +1748,8 @@ async fn plan_op(
 
 /// The code a failed batch statement answers with: a unique or exclusion
 /// violation is told apart from a broken database.
-fn batch_error(op: usize, error: &sqlx::Error) -> i32 {
-    warn!(op, error = %error, "plugin batch op failed");
+fn batch_error(db: &Db, sql: &str, error: &sqlx::Error) -> i32 {
+    db.log_failure("plugin batch op failed", sql, error);
     let code = error.as_database_error().and_then(|e| e.code());
     match code.as_deref() {
         Some("23505" | "23P01") => host_errors::ERR_DB_CONSTRAINT,
@@ -1755,38 +1757,49 @@ fn batch_error(op: usize, error: &sqlx::Error) -> i32 {
     }
 }
 
-/// Run the ops in order on one transaction, one answer per op. The first
-/// failure, or a guarded op that matched no row, ends it.
+/// Run the ops in order on one transaction, and answer with a JSON array of one
+/// answer per op. The first failure, or a guarded op that matched no row, ends
+/// it. The whole answer is held to the bytes of one statement.
 async fn run_batch(
-    conn: &mut sqlx::PgConnection,
+    db: &Db,
+    session: &mut Session<'_>,
     plan: &[Planned],
-) -> std::result::Result<Vec<serde_json::Value>, i32> {
-    let mut answers = Vec::with_capacity(plan.len());
+) -> std::result::Result<String, i32> {
+    let mut answers = String::from("[");
     for (i, Planned { stmt, answer }) in plan.iter().enumerate() {
         let (args, _) = json_arguments(&stmt.params, &BTreeSet::new())?;
-        let query = sqlx::query_with(AssertSqlSafe(stmt.sql.as_str()), args);
-        answers.push(match answer {
-            Answer::Row => {
-                let rows = query
-                    .fetch_all(&mut *conn)
-                    .await
-                    .map_err(|e| batch_error(i, &e))?;
-                rows.first().map_or(serde_json::Value::Null, row_to_json)
-            }
-            Answer::Rows { guard } => {
-                let n = query
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|e| batch_error(i, &e))?
-                    .rows_affected();
-                if *guard && n == 0 {
-                    warn!(op = i, "plugin batch aborted: a guarded op matched no row");
-                    return Err(host_errors::ERR_DB_GUARD_UNMATCHED);
-                }
-                serde_json::json!({ "rows": n })
-            }
-        });
+        let (keep, guard) = match answer {
+            OpAnswer::Row => (Keep::First, false),
+            OpAnswer::Rows { guard } => (Keep::Nothing, *guard),
+        };
+        if i > 0 {
+            // Again for each op: what the one before set off, a trigger of the
+            // plugin's own, may have changed them.
+            session
+                .limit(PLUGIN_QUERY_TIMEOUT_MS)
+                .await
+                .map_err(|e| batch_error(db, &stmt.sql, &e))?;
+            answers.push(',');
+        }
+        // What is left, less the closing bracket.
+        let left = db.max_bytes().saturating_sub(answers.len() + 1);
+        let done = session
+            .read(&stmt.sql, args, keep, left)
+            .await
+            .map_err(|stop| match stop {
+                Stop::Failed(e) => batch_error(db, &stmt.sql, &e),
+                Stop::Refused(code) => code,
+            })?;
+        if guard && done.affected == 0 {
+            warn!(op = i, "plugin batch aborted: a guarded op matched no row");
+            return Err(host_errors::ERR_DB_GUARD_UNMATCHED);
+        }
+        match keep {
+            Keep::Nothing => answers.push_str(&format!("{{\"rows\":{}}}", done.affected)),
+            _ => answers.push_str(&done.json),
+        }
     }
+    answers.push(']');
     Ok(answers)
 }
 
@@ -1799,7 +1812,7 @@ async fn run_batch(
 /// ([`host_errors::ERR_DB_BATCH_TOO_LARGE`]), so an error never follows a commit.
 async fn do_batch(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     ops_json: &str,
     out_max: usize,
 ) -> std::result::Result<String, i32> {
@@ -1814,48 +1827,42 @@ async fn do_batch(
     let mut plan = Vec::with_capacity(ops.len());
     for (i, op) in ops.into_iter().enumerate() {
         plan.push(
-            plan_op(policy, pool, op)
+            plan_op(policy, db, op)
                 .await
                 .inspect_err(|code| warn!(op = i, code, "plugin batch refused"))?,
         );
     }
 
-    let failed = |e: sqlx::Error| {
-        warn!(error = %e, "plugin batch could not start");
-        host_errors::ERR_SQL_FAILED
-    };
-    let mut tx = pool.begin().await.map_err(failed)?;
-    tx.execute(AssertSqlSafe(format!(
-        "SET LOCAL statement_timeout = '{PLUGIN_QUERY_TIMEOUT_MS}'"
-    )))
-    .await
-    .map_err(failed)?;
+    let mut session = db.session().await?;
+    session
+        .begin(Access::ReadWrite, PLUGIN_QUERY_TIMEOUT_MS)
+        .await?;
     let budget = std::time::Duration::from_millis(u64::from(PLUGIN_QUERY_TIMEOUT_MS) * 3);
-    let answers = match tokio::time::timeout(budget, run_batch(&mut tx, &plan)).await {
-        Ok(Ok(answers)) => serde_json::to_string(&answers).ok(),
+    let run = run_batch(db, &mut session, &plan);
+    let answers = match tokio::time::timeout(budget, run).await {
+        Ok(Ok(answers)) if answers.len() < out_max => answers,
+        Ok(Ok(_)) => {
+            warn!("plugin batch rolled back: its answer does not fit the output buffer");
+            session.rollback().await;
+            return Err(host_errors::ERR_DB_BATCH_TOO_LARGE);
+        }
         Ok(Err(code)) => {
-            let _ = tx.rollback().await;
+            session.rollback().await;
             return Err(code);
         }
         Err(_) => {
             warn!("plugin batch rolled back: it ran past its time budget");
-            let _ = tx.rollback().await;
+            // Dropped with its statement still running, which closes it: a
+            // ROLLBACK would wait for that statement to end.
             return Err(host_errors::ERR_SQL_FAILED);
         }
     };
-    let answers = match answers {
-        Some(answers) if answers.len() < out_max => answers,
-        Some(_) => {
-            warn!("plugin batch rolled back: its answer does not fit the output buffer");
-            let _ = tx.rollback().await;
-            return Err(host_errors::ERR_DB_BATCH_TOO_LARGE);
-        }
-        None => {
-            let _ = tx.rollback().await;
-            return Err(host_errors::ERR_SERIALIZE_FAILED);
-        }
-    };
-    tx.commit().await.map_err(|e| batch_error(plan.len(), &e))?;
+    session
+        .commit()
+        .await
+        .map_err(|e| batch_error(db, "COMMIT", &e))?;
+    // Hand the connection back first: a reload the clear starts needs one.
+    drop(session);
     clear_and_bump_tables(plan.iter().map(|p| p.stmt.table.as_str())).await;
     Ok(answers)
 }
@@ -1873,15 +1880,15 @@ const MAX_BIND_PARAMS: usize = 65_535;
 /// [`host_errors::ERR_DB_BATCH_TOO_LARGE`] before anything is written.
 async fn do_insert_many(
     policy: &DbPolicy,
-    pool: &PgPool,
+    db: &Db,
     table: &str,
     rows_json: &str,
 ) -> std::result::Result<u64, i32> {
     checked_table(policy, table, TableAccess::Write)?;
-    let ctx = context(policy, pool, table, any_text(rows_json), false).await?;
-    check_item_site(pool, &ctx, table, rows_json, true).await?;
+    let ctx = context(policy, db, table, any_text(rows_json), false).await?;
+    check_item_site(db, &ctx, table, rows_json, true).await?;
     let stmt = insert_many_stmt(policy, table, rows_json, &ctx)?;
-    do_execute_structured(pool, &stmt.sql, &stmt.params).await
+    do_execute_structured(db, &stmt.sql, &stmt.params).await
 }
 
 /// The multi-row INSERT of [`do_insert_many`]; on a site host every row
@@ -1998,9 +2005,9 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
 
-                    match do_select(&policy, &pool, &query_json).await {
+                    match do_select(&policy, &db, &query_json).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -2051,9 +2058,9 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
 
-                    match do_insert(&policy, &pool, &table, &data_json).await {
+                    match do_insert(&policy, &db, &table, &data_json).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -2110,9 +2117,9 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return i64::from(host_errors::ERR_NO_SERVICES);
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
 
-                    match do_update(&policy, &pool, &table, &data_json, &where_json).await {
+                    match do_update(&policy, &db, &table, &data_json, &where_json).await {
                         Ok(rows) => rows as i64,
                         Err(code) => i64::from(code),
                     }
@@ -2149,9 +2156,9 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return i64::from(host_errors::ERR_NO_SERVICES);
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
 
-                    match do_delete(&policy, &pool, &table, &where_json).await {
+                    match do_delete(&policy, &db, &table, &where_json).await {
                         Ok(rows) => rows as i64,
                         Err(code) => i64::from(code),
                     }
@@ -2194,8 +2201,8 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
-                    let pool = services.db.clone();
-                    match do_upsert(&policy, &pool, &table, &data, &conflict).await {
+                    let db = Db::of(caller.data(), &services.db);
+                    match do_upsert(&policy, &db, &table, &data, &conflict).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -2232,8 +2239,8 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return i64::from(host_errors::ERR_NO_SERVICES);
                     };
-                    let pool = services.db.clone();
-                    match do_insert_many(&policy, &pool, &table, &rows).await {
+                    let db = Db::of(caller.data(), &services.db);
+                    match do_insert_many(&policy, &db, &table, &rows).await {
                         Ok(n) => n as i64,
                         Err(code) => i64::from(code),
                     }
@@ -2261,10 +2268,10 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
                     match do_batch(
                         &policy,
-                        &pool,
+                        &db,
                         &ops,
                         usize::try_from(out_max_len).unwrap_or(0),
                     )
@@ -2304,8 +2311,8 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
-                    let pool = services.db.clone();
-                    match do_similarity_search(&policy, &pool, &request).await {
+                    let db = Db::of(caller.data(), &services.db);
+                    match do_similarity_search(&policy, &db, &request).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -2340,8 +2347,8 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
-                    let pool = services.db.clone();
-                    match do_store_embedding(&policy, &pool, &request).await {
+                    let db = Db::of(caller.data(), &services.db);
+                    match do_store_embedding(&policy, &db, &request).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -2397,7 +2404,7 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return host_errors::ERR_NO_SERVICES;
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
 
                     let params: Vec<serde_json::Value> = match serde_json::from_str(&params_json) {
                         Ok(p) => p,
@@ -2405,7 +2412,7 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     };
 
                     let policy = caller.data().db_policy.clone();
-                    match do_query_raw(&policy, &pool, &sql, &params).await {
+                    match do_query_raw(&policy, &db, &sql, &params).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -2454,7 +2461,7 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return i64::from(host_errors::ERR_NO_SERVICES);
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
 
                     let params: Vec<serde_json::Value> = match serde_json::from_str(&params_json) {
                         Ok(p) => p,
@@ -2462,7 +2469,7 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     };
 
                     let policy = caller.data().db_policy.clone();
-                    match do_execute_raw(&policy, &pool, &sql, &params).await {
+                    match do_execute_raw(&policy, &db, &sql, &params).await {
                         Ok(rows) => rows as i64,
                         Err(code) => i64::from(code),
                     }
@@ -2500,18 +2507,15 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     let Some(services) = caller.data().request.services() else {
                         return i64::from(host_errors::ERR_NO_SERVICES);
                     };
-                    let pool = services.db.clone();
+                    let db = Db::of(caller.data(), &services.db);
                     let reason = format!("plugin:{}", caller.data().plugin_name);
                     let queued: Vec<crate::search::index_queue::Queued> = ids
                         .into_iter()
                         .map(crate::search::index_queue::Queued::upsert)
                         .collect();
-                    match crate::search::index_queue::enqueue(&pool, &queued, &reason).await {
+                    match do_enqueue(&db, &queued, &reason).await {
                         Ok(rows) => i64::try_from(rows).unwrap_or(i64::MAX),
-                        Err(e) => {
-                            warn!(error = %e, plugin = %reason, "search-index-enqueue failed");
-                            i64::from(host_errors::ERR_SQL_FAILED)
-                        }
+                        Err(code) => i64::from(code),
                     }
                 })
             },
@@ -2519,6 +2523,35 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
         .into_anyhow()?;
 
     Ok(())
+}
+
+/// How long the queueing of [`crate::search::index_queue::MAX_ENQUEUE`] items
+/// may run: more work than an ordinary plugin query.
+const ENQUEUE_TIMEOUT_MS: u32 = 30_000;
+
+/// Queue items for the static search index, all or none.
+async fn do_enqueue(
+    db: &Db,
+    queued: &[crate::search::index_queue::Queued],
+    reason: &str,
+) -> std::result::Result<u64, i32> {
+    let mut session = db.session().await?;
+    session.begin(Access::ReadWrite, ENQUEUE_TIMEOUT_MS).await?;
+    let done = match crate::search::index_queue::enqueue(session.conn(), queued, reason).await {
+        Ok(rows) => session
+            .commit()
+            .await
+            .map(|()| rows)
+            .map_err(anyhow::Error::new),
+        Err(e) => {
+            session.rollback().await;
+            Err(e)
+        }
+    };
+    done.map_err(|e| {
+        warn!(error = %format!("{e:#}"), plugin = reason, "search-index-enqueue failed");
+        host_errors::ERR_SQL_FAILED
+    })
 }
 
 /// The item ids of a `search-index-enqueue` call: a JSON array of UUID
@@ -2952,8 +2985,13 @@ mod tests {
 
     /// A lazy, never-connected pool: the WASM-2 table gate rejects before any
     /// query, so these tests need no live Postgres.
-    fn lazy_pool() -> PgPool {
-        PgPool::connect_lazy("postgres://localhost/trovato").expect("lazy pool")
+    fn lazy_pool() -> Db {
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/trovato").expect("lazy pool");
+        Db::new(
+            pool,
+            "probe",
+            crate::plugin::limits::ResourceLimits::default(),
+        )
     }
 
     /// A policy allowing exactly `owned` (a migration-owned table) with raw SQL

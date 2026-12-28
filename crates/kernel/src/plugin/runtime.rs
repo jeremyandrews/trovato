@@ -1009,11 +1009,10 @@ fn create_engine(config: &PluginConfig) -> Result<Engine> {
     // Plugins get a deadline set per invocation in the dispatcher.
     wasmtime_config.epoch_interruption(true);
 
-    // Fuel metering (WASM-4, opt-in). Off by default: wasmtime only injects
-    // per-operator fuel accounting into generated code when this flag is set, so
-    // leaving it off imposes no codegen or runtime overhead. When enabled it
-    // coexists with epoch interruption; each `Store` receives its budget in
-    // `instantiate_and_call_export`.
+    // Fuel metering (WASM-4), on by default: wasmtime injects per-operator fuel
+    // accounting into generated code when this flag is set, and turning it off
+    // removes that cost. It coexists with epoch interruption; each `Store`
+    // receives its budget in `instantiate_and_call_export`.
     if config.limits.enable_fuel {
         wasmtime_config.consume_fuel(true);
     }
