@@ -340,7 +340,8 @@ conference's Summary.
 
 **Avoid `raw_sql`.** The kernel parses and checks every raw statement and
 refuses one that names a kernel table, to read or to write
-([Kernel tables](../plugin-capabilities.md#kernel-tables)). The importer is one of
+([Kernel tables](../plugin-capabilities.md#kernel-tables)) or calls a function that is not
+[listed](../plugin-capabilities.md#functions-raw-sql-may-call). The importer is one of
 the few plugins with an exception, for `item`
 (`EXCEPTIONS` in `crates/kernel/src/plugin/db_policy.rs`). A raw write to `item` also skips the item
 service: no taps, no revision, no alias. It does clear the item caches

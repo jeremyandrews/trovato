@@ -20,6 +20,7 @@
 pub mod ai_stub;
 pub mod background_flood;
 pub mod comments;
+pub mod db_probe;
 pub mod import_fixture;
 pub mod migrated_db;
 pub mod own_site;
