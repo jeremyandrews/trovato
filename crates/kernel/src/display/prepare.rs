@@ -334,6 +334,8 @@ pub fn prepare(
     let styled = definition
         .and_then(crate::content::media_field::image_style)
         .filter(|_| definition.is_some_and(crate::content::media_field::is_media_field))
+        // One deleted since draws as a field with no style of its own.
+        .filter(|style| crate::services::image_style::resolve(style).is_some())
         .filter(|_| {
             text_setting(settings, "image_style", "").is_empty()
                 && text_setting(settings, "image_set", "").is_empty()

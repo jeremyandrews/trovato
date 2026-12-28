@@ -103,7 +103,9 @@ async fn build_site() -> TestApp {
         "field_name": "field_lead", "label": "Lead", "field_type": "Media",
         "settings": { "media_types": ["image"] }
     });
-    for (name, fields) in [(PAGE, json!([photos, any])), (CARD, json!([lead]))] {
+    // The field the settings test saves; no other test reads it.
+    let spare = json!({ "field_name": "field_spare", "label": "Spare", "field_type": "Media" });
+    for (name, fields) in [(PAGE, json!([photos, any])), (CARD, json!([lead, spare]))] {
         ItemType::create(
             &app.db,
             CreateItemType {
@@ -1164,5 +1166,210 @@ fn an_unpublished_picture_stays_hidden_until_it_is_published() {
             Some("Hidden for now")
         );
         assert_eq!(file_status(app, &hidden.path, "").await, StatusCode::OK);
+    });
+}
+
+// =============================================================================
+// Stages, players and the field's settings
+// =============================================================================
+
+/// A page whose version in a stage names a picture that waits on the stage shows
+/// it to a reader of that stage and to nobody else. One that names a picture on
+/// Live does not, as its file is not served for that use. Each time the file
+/// route says the same.
+#[test]
+fn a_stages_choice_shows_in_that_stage_alone() {
+    run_test(async {
+        let app = site();
+        let stage = common::create_test_stage(app, "bg15k").await;
+        let grants = ["access content", "use stages"];
+        let (_, reader) = common::user_holding(app, "bg15k", &grants).await;
+        for waits in [true, false] {
+            let photo = image(app, Uuid::nil(), true, Some("Only in the stage")).await;
+            if waits {
+                sqlx::query("UPDATE file_managed SET media_stage_id = $2 WHERE media_id = $1")
+                    .bind(photo.id)
+                    .bind(stage)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            }
+            let title = own("bg15kstage");
+            let id = create(app, PAGE, &title, Uuid::nil(), true, json!({}))
+                .await
+                .unwrap();
+            let fields = json!({ "field_photos": [photo.id.to_string()] });
+            app.state
+                .items()
+                .update_in_stage(
+                    id,
+                    UpdateItem {
+                        fields: Some(fields),
+                        ..no_change()
+                    },
+                    stage,
+                    &admin(),
+                )
+                .await
+                .expect("save in the stage")
+                .expect("the page");
+
+            let staged = format!("/item/{id}?stage={stage}");
+            for (url, cookies, shown) in [
+                (format!("/item/{id}"), "", false),
+                (staged.clone(), "", false),
+                (staged, reader.as_str(), waits),
+            ] {
+                let html = page(app, &url, cookies).await;
+                let images = images_of(&html, photo.file_name());
+                assert_eq!(
+                    images.len(),
+                    usize::from(shown),
+                    "{url} as {cookies:?}: {html}"
+                );
+                let served = file_status(app, &photo.path, cookies).await;
+                assert_eq!(served == StatusCode::OK, shown, "the file: {served}");
+            }
+        }
+    });
+}
+
+/// An audio file plays with a link to its transcript, which is on the page
+/// through its own text format; a remote video is a link to its address.
+#[test]
+fn audio_has_its_transcript_and_a_remote_video_is_a_link() {
+    run_test(async {
+        let app = site();
+        let name = own("talk");
+        let (file, path) = upload(
+            app,
+            Uuid::nil(),
+            &format!("{name}.txt"),
+            "text/plain",
+            b"stands in for sound",
+        )
+        .await;
+        // No upload takes a sound file yet; one can be there from an import.
+        sqlx::query("UPDATE file_managed SET filemime = 'audio/mpeg' WHERE id = $1")
+            .bind(file)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let audio = create(
+            app,
+            "audio",
+            &name,
+            Uuid::nil(),
+            true,
+            json!({
+                "file": file.to_string(),
+                "transcript": { "value": "Good <evening>", "format": "plain_text" },
+            }),
+        )
+        .await
+        .unwrap();
+        let far = own("far");
+        let address = format!("https://video.example.com/{far}");
+        let remote = create(
+            app,
+            "remote_video",
+            &far,
+            Uuid::nil(),
+            true,
+            json!({ "url": { "uri": address } }),
+        )
+        .await
+        .unwrap();
+        for (media, holds) in [
+            (
+                audio,
+                vec![
+                    format!("<audio src=\"/files/{path}\" controls"),
+                    format!(">Transcript of {name}</a>"),
+                    "Good &lt;evening&gt;".to_string(),
+                ],
+            ),
+            (remote, vec![format!("<a href=\"{address}\">{far}</a>")]),
+        ] {
+            let id = create(
+                app,
+                PAGE,
+                &own("bg15kplays"),
+                Uuid::nil(),
+                true,
+                json!({ "field_any": media.to_string() }),
+            )
+            .await
+            .unwrap();
+            let html = unescape(&page(app, &format!("/item/{id}"), "").await);
+            for part in holds {
+                assert!(html.contains(&part), "no {part}: {html}");
+            }
+        }
+    });
+}
+
+/// The form that adds a field offers Media and not File; the field's own form
+/// saves its media types and image style, and takes none it does not offer.
+#[test]
+fn the_field_form_saves_the_types_and_the_style() {
+    run_test(async {
+        let app = site();
+        let (_, cookies) = common::owned_login(app, "bg15k", true).await;
+        let fields = format!("/admin/structure/types/{CARD}/fields");
+        let html = page(app, &fields, &cookies).await;
+        assert!(html.contains("<option value=\"media\""), "{html}");
+        assert!(!html.contains("<option value=\"file\""), "{html}");
+
+        let url = format!("{fields}/field_spare/edit");
+        let settings = || {
+            app.state
+                .content_types()
+                .get(CARD)
+                .expect("the cards")
+                .fields
+                .into_iter()
+                .find(|f| f.field_name == "field_spare")
+                .expect("the field")
+                .settings
+        };
+        let save = |types: &'static [&'static str], style: &'static str| {
+            let (url, cookies) = (url.clone(), cookies.clone());
+            async move {
+                let form = page(app, &url, &cookies).await;
+                let mut pairs = vec![
+                    ("label", "Spare"),
+                    ("cardinality", "1"),
+                    ("image_style", style),
+                ];
+                pairs.extend(types.iter().map(|t| ("media_types[]", *t)));
+                submit(app, &url, &cookies, &form, &pairs).await
+            }
+        };
+        let (status, _, body) = save(&["image", "video"], "w400").await;
+        assert!(status.is_redirection(), "{status} {body}");
+        let kept = settings();
+        assert_eq!(kept["media_types"], json!(["image", "video"]));
+        assert_eq!(kept["image_style"], "w400");
+        let form = page(app, &url, &cookies).await;
+        let style = choices(&form, "image_style");
+        assert!(
+            style.iter().any(|c| c.value == "w400" && c.selected),
+            "{style:?}"
+        );
+
+        // A type that is no media type, and a style the site does not have.
+        for (types, style) in [(&[PAGE][..], ""), (&[][..], "no_such_style")] {
+            let (status, _, body) = save(types, style).await;
+            assert!(!status.is_redirection(), "{status}");
+            assert!(unescape(&body).contains("from the list"), "{body}");
+            assert_eq!(settings(), kept);
+        }
+
+        // None checked and no style: every type, and no setting left.
+        let (status, _, body) = save(&[], "").await;
+        assert!(status.is_redirection(), "{status} {body}");
+        assert!(settings().get("media_types").is_none_or(Value::is_null));
+        assert!(settings().get("image_style").is_none_or(Value::is_null));
     });
 }

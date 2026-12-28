@@ -16,6 +16,7 @@ use crate::content::submission::PostedForm;
 use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
+use crate::services::image_style;
 use crate::services::type_admin;
 use crate::state::AppState;
 
@@ -1708,10 +1709,11 @@ impl MediaOptions {
         types.sort_by(|a, b| a.1.cmp(&b.1));
         let mut styles = Vec::new();
         if state.image_styles().is_some() {
-            match crate::services::image_style::list_styles(state.db()).await {
-                Ok(found) => styles.extend(found.into_iter().map(|s| (s.name, s.label))),
-                Err(e) => tracing::warn!(error = %e, "the image styles could not be read"),
-            }
+            styles.extend(
+                image_style::stored_styles()
+                    .into_iter()
+                    .map(|style| (style.name, style.label)),
+            );
         }
         let missing = |options: &[(String, String)], name: &str| {
             !name.is_empty() && !options.iter().any(|(value, _)| value == name)
@@ -1738,7 +1740,11 @@ impl MediaOptions {
                 "Choose media types from the list.",
             ));
         }
-        if !chosen.style.is_empty() && !offered(&self.styles, &chosen.style) {
+        // A width the kernel makes itself (`w400`) is a style though none is listed.
+        if !chosen.style.is_empty()
+            && !offered(&self.styles, &chosen.style)
+            && image_style::resolve(&chosen.style).is_none()
+        {
             errors.push(ValidationError::field(
                 media_field::IMAGE_STYLE_SETTING,
                 "Choose an image style from the list.",

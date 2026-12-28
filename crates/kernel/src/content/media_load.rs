@@ -153,10 +153,12 @@ impl MediaRow {
 /// `$3` the site, `$4` whether the viewer sees every media item, `$5` the
 /// viewer when they are a signed in person. `staged` when the reader reads
 /// stages, which `$6` then holds: a media item is read as its open revision
-/// there, when it has one. Constant SQL.
+/// there, when it has one. A use counts on the stage the file waits on, else on
+/// the stage of the item that has it, as the file route counts it: an item's
+/// version in a stage does not open a Live file. Constant SQL.
 fn media_sql(staged: bool) -> String {
     let live = LIVE_STAGE_ID;
-    let (version, title, status, fields, on_stage, file_stage) = if staged {
+    let (version, title, status, fields, file_stage) = if staged {
         (
             format!(
                 " LEFT JOIN LATERAL (SELECT r.title, r.status, r.fields \
@@ -167,11 +169,10 @@ fn media_sql(staged: bool) -> String {
             "COALESCE(v.title, i.title)",
             "COALESCE(v.status, i.status)",
             "COALESCE(v.fields, i.fields)",
-            " OR r.stage_id = ANY($6)",
             " OR f.media_stage_id = ANY($6)",
         )
     } else {
-        (String::new(), "i.title", "i.status", "i.fields", "", "")
+        (String::new(), "i.title", "i.status", "i.fields", "")
     };
     format!(
         "SELECT m.id, m.title, m.item_type, m.source, m.held, {alt} AS alt, \
@@ -192,7 +193,7 @@ fn media_sql(staged: bool) -> String {
                SELECT 1 FROM item_reference r JOIN item s ON s.id = r.source_id \
                WHERE r.target_id = m.id AND r.source_id = ANY($2) \
                AND r.tenant_id = m.tenant_id AND s.tenant_id = m.tenant_id \
-               AND (r.stage_id = s.stage_id{on_stage}) AND {by_value}))",
+               AND r.stage_id = COALESCE(f.media_stage_id, s.stage_id) AND {by_value}))",
         alt = crate::content::media::alt_sql("m"),
         shown = crate::access::files::shown_to_readers("m"),
         by_value = crate::content::references::not_by_link("s", "r"),
