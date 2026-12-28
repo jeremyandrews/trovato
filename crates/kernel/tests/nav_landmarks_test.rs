@@ -159,7 +159,7 @@ fn every_nav_landmark_on_every_rendered_page_is_labelled() {
             "/admin".to_string(),
             "/admin/content".to_string(),
             "/admin/content/files".to_string(),
-            "/admin/media".to_string(),
+            "/admin/content/media".to_string(),
             "/admin/structure/aliases".to_string(),
             "/admin/structure/categories".to_string(),
         ];

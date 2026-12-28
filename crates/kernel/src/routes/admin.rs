@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::file::service::{FileStatus, MediaScope};
+use crate::file::service::FileStatus;
 use crate::form::{AjaxRequest, FormElement, ValidationError};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Comment, CommentStatus, SiteConfig, UpdateComment};
@@ -493,7 +493,7 @@ async fn delete_confirm_form(
     )
 }
 
-/// A file's media item, as the media library and the file's page show it.
+/// A file's media item, as the file's page shows it.
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
 struct FileMedia {
     #[serde(skip)]
@@ -687,128 +687,6 @@ async fn delete_file(
 // =============================================================================
 // Media Library
 // =============================================================================
-
-/// Media library page with grid display.
-///
-/// Lists the files with the media item of each: its title, its alternative text
-/// and, for someone who may edit it, the link to its form.
-///
-/// GET /admin/media
-async fn media_library(
-    State(state): State<AppState>,
-    session: Session,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> Response {
-    let user = match require_permission(&state, &session, "access files").await {
-        Ok(user) => user,
-        Err(redirect) => return redirect,
-    };
-
-    let type_filter = params.get("type").map(String::as_str);
-    // "All files" is the type select's default, not a filter: left in the
-    // query it would make every submitted form count as filtered.
-    let mut list_params = params.clone();
-    if type_filter == Some("all") {
-        list_params.remove("type");
-    }
-    let query = ListQuery::from_params(&list_params);
-    let search = Some(query.q.as_str()).filter(|q| !q.is_empty());
-
-    let mime_prefix: Option<&str> = match type_filter {
-        Some("image") => Some("image/"),
-        Some("document") => Some("application/"),
-        _ => None,
-    };
-
-    let files = match state
-        .files()
-        .list_filtered_media(
-            Some(FileStatus::Permanent),
-            mime_prefix,
-            search,
-            &MediaScope::All,
-            "newest",
-            PER_PAGE,
-            query.offset(),
-        )
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to list media");
-            return render_server_error("Failed to load media library.");
-        }
-    };
-
-    let total = state
-        .files()
-        .count_filtered_media(
-            Some(FileStatus::Permanent),
-            mime_prefix,
-            search,
-            &MediaScope::All,
-        )
-        .await
-        .unwrap_or(0);
-
-    // Build public URLs for each file
-    let storage = state.files().storage().clone();
-    let file_urls: std::collections::HashMap<String, String> = files
-        .iter()
-        .map(|f| (f.id.to_string(), storage.public_url(&f.uri)))
-        .collect();
-
-    let viewer = super::helpers::user_context_for(&state, &user).await;
-    let ids: Vec<uuid::Uuid> = files.iter().map(|f| f.id).collect();
-    let media = match media_of_files(&state, &viewer, &ids).await {
-        Ok(media) => media,
-        Err(e) => {
-            tracing::error!(error = %format!("{e:#}"), "failed to load the files' media items");
-            return render_server_error("Failed to load media library.");
-        }
-    };
-
-    let list = query.view(total, files.len(), None);
-    // "All files" is the type select's empty choice; an older address's
-    // `type=all` still reads as no type.
-    let type_value = type_filter
-        .filter(|t| matches!(*t, "image" | "document"))
-        .unwrap_or_default();
-    let forms = match super::admin_list::render_forms(
-        &state,
-        &session,
-        &user,
-        &list,
-        "/admin/media",
-        "Filter media",
-        "File name contains",
-        vec![(
-            "type",
-            FormElement::select(vec![
-                ("image".to_string(), "Images".to_string()),
-                ("document".to_string(), "Documents".to_string()),
-            ])
-            .title("Type")
-            .placeholder("All files")
-            .default_value(type_value),
-        )],
-    )
-    .await
-    {
-        Ok(forms) => forms,
-        Err(response) => return response,
-    };
-
-    let mut context = tera::Context::new();
-    forms.insert_into(&mut context);
-    context.insert("files", &files);
-    context.insert("file_urls", &file_urls);
-    context.insert("media", &media);
-    context.insert("list", &list);
-    context.insert("path", "/admin/media");
-
-    render_admin_template(&state, &viewer, "admin/media-library.html", context).await
-}
 
 // =============================================================================
 // AJAX Endpoint
@@ -1757,7 +1635,6 @@ pub fn router() -> Router<AppState> {
             get(delete_file_form).post(delete_file),
         )
         // Media library
-        .route("/admin/media", get(media_library))
         // Content type and search configuration management
         .merge(super::admin_content_type::router())
         .merge(super::admin_field_access::router())
