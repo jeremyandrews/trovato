@@ -309,7 +309,8 @@ pub async fn prune(pool: &PgPool, days: i64, max_rows: i64) -> Result<u64, sqlx:
 }
 
 /// Delete rows the 404 log no longer needs to show: a path that now resolves
-/// as a Live URL alias in its language, an existing item's `/item/<uuid>`, or
+/// as a Live URL alias in its language, an existing content item's
+/// `/item/<uuid>` (an item of another kind has no page there), or
 /// (only when `redirects_enabled`) a redirect source in its language.
 pub async fn clear_resolved(pool: &PgPool, redirects_enabled: bool) -> Result<u64, sqlx::Error> {
     clear_resolved_where(pool, redirects_enabled, None).await
@@ -352,7 +353,7 @@ async fn clear_resolved_where(
         "DELETE FROM not_found_log n WHERE ($1::text[] IS NULL OR n.path = ANY($1)) \
             AND n.path ~* '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
             AND EXISTS ( \
-            SELECT 1 FROM item i WHERE i.tenant_id = n.tenant_id AND i.id = \
+            SELECT 1 FROM item i WHERE i.tenant_id = n.tenant_id AND i.kind = 0 AND i.id = \
                 CASE WHEN n.path ~* '^/item/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
                      THEN substring(n.path from 7)::uuid END)",
     )

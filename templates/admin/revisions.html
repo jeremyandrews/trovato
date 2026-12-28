@@ -4,7 +4,7 @@
 
 {% block page_title %}{{ t(s="Revisions: {title}", title=item_title) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="Every saved version of this item, newest first. Pick two to compare them, or view, revert to or delete an earlier one.") }}</p>{% endblock page_intro %}
-{% block page_actions %}<a href="/item/{{ item_id }}" class="button">{{ t(s="View item") }}</a>{% endblock page_actions %}
+{% block page_actions %}{% if item_has_page %}<a href="/item/{{ item_id }}" class="button">{{ t(s="View item") }}</a>{% endif %}{% endblock page_actions %}
 {% block local_tasks %}{% if local_tasks is defined %}{{ tabs::tab_bar(local_tasks=local_tasks) }}{% endif %}{% endblock local_tasks %}
 
 {% block content %}

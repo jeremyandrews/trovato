@@ -107,8 +107,8 @@ async fn your_content(state: &AppState, viewer: &UserContext) -> Option<Panel> {
     if !viewer.authenticated {
         return None;
     }
-    // The viewer's content on this request's site (hosted tenancy part 2), and
-    // nothing else they wrote: a comment, a menu link.
+    // The viewer's content on this request's site (hosted tenancy part 2), not
+    // the comments they wrote or the media they uploaded.
     let kind = crate::content::kind::listable_predicate();
     let tenant = crate::tenant_scope::sql_filter("tenant_id");
     let (total, unpublished): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(

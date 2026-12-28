@@ -21,6 +21,7 @@ mod queue;
 mod request_context;
 pub mod sql_guard;
 pub mod sql_scope;
+mod sql_text;
 pub(crate) mod table_shape;
 pub mod text_format;
 pub mod timer;

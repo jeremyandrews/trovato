@@ -394,6 +394,46 @@ async fn item_by(app: &TestApp, author: Uuid, status: i16) -> Uuid {
     id
 }
 
+/// A published item of a media type of the test's own, uploaded by `author`.
+async fn media_by(app: &TestApp, author: Uuid) -> Uuid {
+    let name = format!("b156m_{}", &Uuid::now_v7().simple().to_string()[20..]);
+    let (db, owned) = (app.db.clone(), name.clone());
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "UPDATE item SET current_revision_id = NULL WHERE type = $1",
+            "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
+            "DELETE FROM item WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&owned).execute(&db).await;
+        }
+    });
+    sqlx::query(
+        "INSERT INTO item_type (type, label, plugin, settings, kind) VALUES ($1, $1, 'core', $2, 'media')",
+    )
+    .bind(&name)
+    .bind(serde_json::json!({
+        "fields": [{ "field_name": "file", "field_type": "File", "label": "File" }],
+        "media": { "source": "file", "source_field": "file" }
+    }))
+    .execute(&app.db)
+    .await
+    .expect("make a media type");
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, fields) \
+         VALUES ($1, $2, 'b156 media', 1, $3, 1, 1, $4, '{}'::jsonb)",
+    )
+    .bind(id)
+    .bind(&name)
+    .bind(author)
+    .bind(LIVE_STAGE_ID)
+    .execute(&app.db)
+    .await
+    .expect("upload a media item");
+    id
+}
+
 async fn cancel(app: &TestApp, cookies: &str, target: Uuid, method: &str) -> Answer {
     let form = get(app, &format!("/user/{target}/cancel"), cookies).await;
     assert_eq!(form.status, StatusCode::OK, "{}", form.body);
@@ -442,8 +482,10 @@ fn an_administrator_cancels_an_account_by_each_method() {
         let own = get(app, &format!("/user/{target}/cancel"), &target_cookies).await;
         assert_eq!(own.location.as_deref(), Some("/user/delete"));
 
-        // Block and unpublish.
+        // Block and unpublish. What the account uploaded goes with what it
+        // wrote: the listings by author name content alone, the cancel does not.
         let published = item_by(app, target, 1).await;
+        let media = media_by(app, target).await;
         let a = cancel(app, &admin_cookies, target, "block_unpublish").await;
         assert!(a.status.is_redirection(), "{}", a.body);
         let status: i16 = sqlx::query_scalar("SELECT status FROM users WHERE id = $1")
@@ -458,6 +500,12 @@ fn an_administrator_cancels_an_account_by_each_method() {
             .await
             .unwrap();
         assert_eq!(item_status, 0, "its content unpublished");
+        let media_status: i16 = sqlx::query_scalar("SELECT status FROM item WHERE id = $1")
+            .bind(media)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(media_status, 0, "its media unpublished");
 
         // Block only keeps the content.
         let (keeper, _) = member(app, "b156-keeper", &[]).await;

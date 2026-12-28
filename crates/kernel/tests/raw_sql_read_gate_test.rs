@@ -19,11 +19,23 @@
 
 use sqlx::{Executor, PgPool};
 use trovato_kernel::host::sql_guard;
+use trovato_kernel::plugin::{DbPolicy, PluginInfo};
 
 /// A table of this run's own, so nothing else's rows are at stake, and
 /// not the other copy of this test's either: the name carries a fresh UUID.
 fn probe_table() -> String {
     format!("raw_sql_read_gate_probe_{}", uuid::Uuid::now_v7().simple())
+}
+
+/// The policy of a plugin that holds `raw_sql` and nothing more.
+fn raw_policy() -> DbPolicy {
+    let info = PluginInfo::parse_str(
+        "name = \"read_gate_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
+         [capabilities]\nhost_interfaces = [\"db\"]\nraw_sql = true\n",
+        std::path::Path::new("read_gate_probe.info.toml"),
+    )
+    .expect("the manifest parses");
+    DbPolicy::derive(&info, std::path::Path::new("."))
 }
 
 fn writing_cte(table: &str) -> String {
@@ -124,7 +136,7 @@ async fn the_split(pool: PgPool, table: String) {
 
     // 3. The parser `query-raw` runs first refuses it too.
     assert_eq!(
-        sql_guard::check_query_raw(&writing_cte),
+        sql_guard::check_query_raw(&writing_cte, &raw_policy()),
         Err(sql_guard::RawSqlReject::WriteInsideQuery)
     );
 }

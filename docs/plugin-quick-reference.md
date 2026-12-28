@@ -264,6 +264,21 @@ item.changed              // i64 (unix timestamp)
 
 ---
 
+## Item Taps and Kinds
+
+The item taps are about content. To hear of another kind too, name it above
+the first table of the manifest:
+
+```toml
+item_tap_kinds = ["media"]   # any of: comment, tag, form, profile, media
+```
+
+Every item payload the plugin gets then has `"kind": "media"` or
+`"kind": "content"`. An unknown name refuses the plugin when it loads.
+`tap_item_access` is asked about content only, whatever the key says.
+
+---
+
 ## Access Results
 
 ```rust
@@ -439,7 +454,8 @@ The WIT declares `cache-api`, but the SDK has no binding for it yet, so a
 plugin cannot call the cache through `trovato_sdk::host`.
 
 ### Database
-Your own tables only (migration-created or `db_tables`); content goes through
+Your own tables only (migration-created or `db_tables`); a kernel table is refused
+(-16), in raw SQL too, and in `db_tables` keeps the plugin from loading. Content goes through
 `host::query`, `save_item` and `save_translation`.
 ```rust
 use trovato_sdk::host::db;

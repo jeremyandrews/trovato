@@ -7,6 +7,97 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Item taps and listings are about content
+
+**Who this affects:** authors and operators of plugins that implement an item
+tap, and sites that link to `/item/{id}` of a media item, a comment or a tag.
+
+**For plugin authors:** `tap_item_presave`, `tap_item_insert`,
+`tap_item_update`, `tap_item_update_index`, `tap_item_delete` and `tap_item_view`
+used to fire for media items too, which are uploads rather than pages. They now
+fire for content alone. If your plugin works on media, add one line above the
+first table of its `.info.toml`:
+
+```toml
+item_tap_kinds = ["media"]
+```
+
+It then hears of both, and each payload says `"kind": "media"` or
+`"kind": "content"`. Without the line nothing in the payload changes. A name
+that is not a registered kind stops the plugin from loading. The plugins
+`trovato_ai`, `trovato_doc_ingest` and `trovato_scheduled_publishing` have the
+line. `trovato_webhooks` does not: a webhook on "item created" is no longer
+called for an upload. `trovato_semantic` no longer sends the text of media items
+to the embedding provider. Its upgrade removes what it kept of them, and a job
+still waiting for one is dropped without asking the provider. A server of the
+old version that runs beside the new one may still send some until it stops.
+
+**What else changed:**
+
+- Search, the sitemap, the static search index, autocomplete, the dashboard and
+  the accessibility report show content only.
+- `/item/{id}` of a media item is a 404. The address of a comment, a tag or a
+  profile redirects to its own page for those who may see it.
+- An item that is not content cannot be saved in a stage or moved to one, as
+  media already could not.
+
+**Before you upgrade:** list your own plugins that implement an item tap, and
+decide for each whether it is about media.
+
+```sh
+grep -ln 'tap_item_' plugins/*/*.info.toml
+```
+
+## The kernel's tables are closed to plugins
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that reads or writes a kernel table such as `item`, `url_alias` or
+`plugin_queue`. The plugins shipped with Trovato and the Ritrovo importer are
+not affected. There is no downtime and no data changes.
+
+**What changed:** a plugin could name most kernel tables in `db_tables`, and raw
+SQL could reach every table outside a short protected list. Now every kernel
+table is refused, to read as well as to write:
+
+- A plugin whose manifest names a kernel table in `db_tables`, or under
+  `[config] tables`, **does not load**. Its pages and taps are gone until it is
+  changed. The log names the plugin and the table.
+- Raw SQL that names a kernel table, a `pg_` table or `information_schema` is
+  refused with -16 (`ERR_TABLE_NOT_DECLARED`), and the log line
+  `plugin raw SQL rejected` names the plugin and the statement.
+- A few SQL shapes the kernel's parser cannot follow are refused with -11
+  (`ERR_DDL_REJECTED`), for the plugin's own tables too: `ONLY` before a table's
+  name, the `TABLE name` command, a reserved word as a name or label without
+  quotes or `AS`, a comment directly after an operator, a string continued on
+  the next line, and a name with Unicode escapes.
+- A refused plugin can still be disabled and uninstalled. Until its manifest is
+  corrected, `trovato config export` leaves out its `[config] tables`.
+
+**Find out before you upgrade.** List the plugins that declare tables or hold
+raw SQL, where `plugins` is each directory in your `PLUGINS_DIR`:
+
+```sh
+grep -nE '^(db_tables|raw_sql|tables) *=' plugins/*/*.info.toml
+```
+
+Leave out the plugins that came with Trovato. For each one that is left, compare
+its `db_tables`, its `[config] tables` and the SQL in its source with the
+kernel's tables. This lists every table and view that no plugin's migration
+made, once you remove your plugins' own tables from it:
+
+```sql
+SELECT relname FROM pg_class
+ WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p', 'v', 'm')
+ ORDER BY relname;
+```
+
+**What to use instead:** `query` to list content, `item-api` to load and save
+it, `user-api` for accounts, `variables` for settings, `queue` and `timer` for
+background work, `group-api` for groups and `vocabulary` for vocabularies. The
+table is in [docs/plugin-capabilities.md](docs/plugin-capabilities.md#kernel-tables).
+Change and rebuild the plugin before you upgrade: these interfaces are in the
+release you run now, so the changed plugin works on both.
+
 ## A menu link's parent is checked wherever a link is written
 
 **Who this affects:** sites with a config set, a script or a plugin that writes
