@@ -2017,6 +2017,147 @@ pub fn sitemap_chunk_paths(index: &str) -> Vec<String> {
         .collect()
 }
 
+/// The sitemap of the site the caller runs in (the default site outside a
+/// `tenant_scope::scope`) as its anonymous visitor reads it: the index, then
+/// every item chunk it names, joined. Built by the handlers the routes call
+/// (`index_xml` and `chunk_xml`), at a chunk size reserved for this call.
+///
+/// Where the chunks start is cached per site, stage and chunk size, and a
+/// site with nothing to list keeps its empty list for a minute. Read at the
+/// production size on the default site, which every test shares, the list a
+/// request left there before the caller's items existed hides them (B575bq).
+/// A chunk size above any the routes use, reserved in `REDIS_URL` (where the
+/// shared app caches) so no concurrent caller in any process holds it too,
+/// gives this call a list of its own, walked when it first asks, after its
+/// items exist. The list and the reservation are removed when the test ends.
+///
+/// # Panics
+///
+/// Panics if Redis cannot be reached, or if the index or a chunk it names is
+/// not served.
+pub async fn sitemap_at_own_chunk_size(app: &TestApp) -> String {
+    use trovato_kernel::routes::sitemap::SITEMAP_CHUNK;
+    let redis_url = trovato_test_utils::env::redis_url();
+    let mut conn = redis::Client::open(redis_url.as_str())
+        .expect("redis url")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis connection");
+    // At most twice a chunk the routes serve, so a chunk holds no more than
+    // two of theirs would.
+    let size = loop {
+        let random = usize::try_from(Uuid::now_v7().as_u128() % SITEMAP_CHUNK as u128)
+            .expect("below SITEMAP_CHUNK");
+        let size = SITEMAP_CHUNK + 1 + random;
+        let reserved: Option<String> = redis::cmd("SET")
+            .arg(own_chunk_size_reservation(size))
+            .arg(1)
+            .arg("NX")
+            .arg("EX")
+            .arg(3600)
+            .query_async(&mut conn)
+            .await
+            .expect("reserve a chunk size");
+        if reserved.is_some() {
+            break size;
+        }
+    };
+    // Registered once the size is this call's: the reservation goes last,
+    // after the lists cached at its size.
+    defer_cleanup(move || async move {
+        forget_cached_keys(&redis_url, &format!("*sitemap:items:{size}:*")).await;
+        forget_cached_keys(&redis_url, &own_chunk_size_reservation(size)).await;
+    });
+    sitemap_at_chunk_size(app, size).await
+}
+
+/// The Redis key that reserves chunk size `size` for one
+/// [`sitemap_at_own_chunk_size`] call.
+fn own_chunk_size_reservation(size: usize) -> String {
+    format!("test:sitemap-own-chunk-size:{size}")
+}
+
+/// The sitemap of the site the caller runs in, as [`sitemap_at_own_chunk_size`]
+/// reads it, at chunk size `size`: for a caller whose site is its own, so no
+/// other test's request has cached its list.
+///
+/// # Panics
+///
+/// Panics if the index or a chunk it names is not served, or if the index
+/// names a chunk by any address but the one the route serves,
+/// `/sitemap-items-<n>.xml` with `n` from 1 and no leading zero or sign.
+pub async fn sitemap_at_chunk_size(app: &TestApp, size: usize) -> String {
+    use trovato_kernel::routes::sitemap::{chunk_xml, index_xml};
+    let index = index_xml(&app.state, size).await;
+    assert_eq!(
+        index.status(),
+        StatusCode::OK,
+        "the sitemap index is served"
+    );
+    let index = response_text(index).await;
+    let mut all = String::new();
+    for path in sitemap_chunk_paths(&index) {
+        let n: usize = path
+            .strip_prefix("/sitemap-items-")
+            .and_then(|file| file.strip_suffix(".xml"))
+            .and_then(|n| n.parse().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or_else(|| panic!("{path} names no chunk"));
+        assert_eq!(
+            path,
+            format!("/sitemap-items-{n}.xml"),
+            "the index names chunk {n} at the address the route serves"
+        );
+        let chunk = chunk_xml(&app.state, n, size).await;
+        assert_eq!(chunk.status(), StatusCode::OK, "{path} is served");
+        all.push_str(&response_text(chunk).await);
+    }
+    all
+}
+
+/// The body of `response` as text, refused past 64 MiB.
+async fn response_text(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
+        .await
+        .expect("read the body");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Delete the keys matching `pattern` in the Redis database at `redis_url`:
+/// for a cleanup, so `pattern` names keys only the calling test wrote, such
+/// as `t:{tenant}:*` for a site of its own. Walks the keys with `SCAN`, which
+/// never holds Redis for a whole pass. Best effort, like the rest of a
+/// cleanup.
+pub async fn forget_cached_keys(redis_url: &str, pattern: &str) {
+    let Ok(client) = redis::Client::open(redis_url) else {
+        return;
+    };
+    let Ok(mut conn) = client.get_multiplexed_async_connection().await else {
+        return;
+    };
+    let mut cursor: u64 = 0;
+    loop {
+        let Ok((next, keys)): Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(pattern)
+            .arg("COUNT")
+            .arg(1000)
+            .query_async(&mut conn)
+            .await
+        else {
+            return;
+        };
+        if !keys.is_empty() {
+            let _: Result<(), _> = redis::cmd("DEL").arg(&keys).query_async(&mut conn).await;
+        }
+        if next == 0 {
+            return;
+        }
+        cursor = next;
+    }
+}
+
 /// A full-scope API token for `user` that may apply its own writes (`apply`),
 /// removed again when the test ends with the user's tool audit rows, proposals
 /// and the token. For a test that calls a tool as a person would, over the JSON
