@@ -12,12 +12,22 @@
 //! address, and before this each item appeared once, in the default language,
 //! with no `hreflang` alternates at all.
 //!
+//! Each item test serves its sitemap on a site of its own (`common::own_site`),
+//! on that site's host. The index of a site is built from a list of where its
+//! chunks start, cached for the site; a site with nothing to list keeps its
+//! empty list for a minute. On the default site, which every test shares, a
+//! request made before this test's item existed (`sitemap_chunks_test`'s route
+//! test, on a fresh database) left that empty list behind, and the item was
+//! missing from the index until it expired (B575bq). A site of the test's own
+//! has no list until the test asks for one, after its item exists.
+//!
 //! Requires Postgres + Redis (the shared `TestApp`); runs in CI.
 
 mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use common::own_site::{OwnSite, host_app, own_site};
 use common::{TestApp, defer_cleanup, hold_until_cleanup, run_test, shared_app};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateItem, CreateUrlAlias, SiteConfig, UrlAlias};
@@ -92,49 +102,54 @@ async fn ensure_item_type(app: &TestApp) {
         .ok();
 }
 
-/// A published item with a URL alias unique to this run.
-async fn create_aliased_item(app: &TestApp, slug: &str) -> (Uuid, String) {
+/// A published item on `site`, with a URL alias unique to this run. The site's
+/// removal takes both with it.
+async fn create_aliased_item(site: &OwnSite, slug: &str) -> (Uuid, String) {
+    let app = host_app();
     ensure_item_type(app).await;
-
-    let id = app
-        .state
-        .items()
-        .create(
-            CreateItem {
-                item_type: ITEM_TYPE.to_string(),
-                title: "Sitemap fixture".to_string(),
-                author_id: Uuid::nil(),
-                status: Some(1),
-                promote: Some(0),
-                sticky: Some(0),
-                fields: Some(serde_json::json!({})),
-                stage_id: Some(LIVE_STAGE_ID),
-                language: Some("en".to_string()),
-                log: Some("sitemap test".to_string()),
-            },
-            &admin(),
-        )
-        .await
-        .expect("create item")
-        .id;
-
     let alias = format!("/{slug}");
-    UrlAlias::create(
-        &app.db,
-        CreateUrlAlias {
-            source: format!("/item/{id}"),
-            alias: alias.clone(),
-            language: Some("en".to_string()),
-            stage_id: Some(LIVE_STAGE_ID),
-        },
-    )
-    .await
-    .expect("create alias");
-
+    let id = site
+        .within(async {
+            let id = app
+                .state
+                .items()
+                .create(
+                    CreateItem {
+                        item_type: ITEM_TYPE.to_string(),
+                        title: "Sitemap fixture".to_string(),
+                        author_id: Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(serde_json::json!({})),
+                        stage_id: Some(LIVE_STAGE_ID),
+                        language: Some("en".to_string()),
+                        log: Some("sitemap test".to_string()),
+                    },
+                    &admin(),
+                )
+                .await
+                .expect("create item")
+                .id;
+            UrlAlias::create(
+                &app.db,
+                CreateUrlAlias {
+                    source: format!("/item/{id}"),
+                    alias: alias.clone(),
+                    language: Some("en".to_string()),
+                    stage_id: Some(LIVE_STAGE_ID),
+                },
+            )
+            .await
+            .expect("create alias");
+            id
+        })
+        .await;
     (id, alias)
 }
 
-async fn translate(app: &TestApp, item: Uuid, language: &str) {
+async fn translate(item: Uuid, language: &'static str) {
+    let app = host_app();
     // `item_translation` is the translation plugin's table, which the shared
     // app does not create. Without this the file passed only when an earlier
     // target in the same database had migrated the plugin, which is shard
@@ -150,17 +165,21 @@ async fn translate(app: &TestApp, item: Uuid, language: &str) {
     .execute(&app.db)
     .await
     .expect("record translation");
+    // The table has no key to the item, so the item's removal leaves the row.
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1 AND language = $2")
+            .bind(item)
+            .bind(language)
+            .execute(&db)
+            .await;
+    });
 }
 
-async fn fetch(app: &TestApp, path: &str) -> String {
-    let response = app
-        .request(
-            Request::builder()
-                .uri(path)
-                .body(Body::empty())
-                .expect("build request"),
-        )
-        .await;
+/// The body of `request`, which must be answered `200 OK`.
+async fn fetch_request(app: &TestApp, request: Request<Body>) -> String {
+    let path = request.uri().to_string();
+    let response = app.request(request).await;
     assert_eq!(response.status(), StatusCode::OK, "{path} must be served");
     let body = to_bytes(response.into_body(), 8 * 1024 * 1024)
         .await
@@ -168,14 +187,35 @@ async fn fetch(app: &TestApp, path: &str) -> String {
     String::from_utf8(body.to_vec()).expect("utf-8 body")
 }
 
-/// Every item chunk of the sitemap, joined: `/sitemap.xml` is an index of them.
-async fn fetch_sitemap(app: &TestApp) -> String {
-    let index = fetch(app, "/sitemap.xml").await;
+/// `path` on the default site of the shared app.
+async fn fetch(app: &TestApp, path: &str) -> String {
+    fetch_request(
+        app,
+        Request::builder()
+            .uri(path)
+            .body(Body::empty())
+            .expect("build request"),
+    )
+    .await
+}
+
+/// Every item chunk of `site`'s sitemap, joined: `/sitemap.xml` is an index of
+/// them. Requested on the site's host, as a crawler would.
+async fn fetch_sitemap(site: &OwnSite) -> String {
+    let app = host_app();
+    let index = fetch_request(app, site.get("/sitemap.xml")).await;
     let mut all = String::new();
     for path in common::sitemap_chunk_paths(&index) {
-        all.push_str(&fetch(app, &path).await);
+        all.push_str(&fetch_request(app, site.get(&path)).await);
     }
     all
+}
+
+/// The address every absolute link of `site` starts with: its own host, under
+/// the network's `https` scheme, written out here rather than asked of the
+/// code under test.
+fn base_of(site: &OwnSite) -> String {
+    format!("https://{}", site.host)
 }
 
 /// The defect, at the layer it lives: the served document's `<loc>` values were
@@ -183,12 +223,12 @@ async fn fetch_sitemap(app: &TestApp) -> String {
 #[test]
 fn every_loc_the_route_serves_is_absolute() {
     run_test(async {
-        let app = shared_app().await;
+        let site = own_site("b575bq-absolute").await;
         let slug = format!("sitemap-absolute-{}", Uuid::now_v7().simple());
-        let (_id, alias) = create_aliased_item(app, &slug).await;
+        let (_id, alias) = create_aliased_item(&site, &slug).await;
 
-        let xml = fetch_sitemap(app).await;
-        let base = app.state.runtime().site_url.trim_end_matches('/');
+        let xml = fetch_sitemap(&site).await;
+        let base = base_of(&site);
 
         assert!(
             xml.contains(&format!("<loc>{base}{alias}</loc>")),
@@ -217,13 +257,13 @@ fn every_loc_the_route_serves_is_absolute() {
 #[test]
 fn a_translated_item_is_listed_at_every_address_with_alternates() {
     run_test(async {
-        let app = shared_app().await;
+        let site = own_site("b575bq-translated").await;
         let slug = format!("sitemap-translated-{}", Uuid::now_v7().simple());
-        let (id, alias) = create_aliased_item(app, &slug).await;
-        translate(app, id, "it").await;
+        let (id, alias) = create_aliased_item(&site, &slug).await;
+        translate(id, "it").await;
 
-        let xml = fetch_sitemap(app).await;
-        let base = app.state.runtime().site_url.trim_end_matches('/');
+        let xml = fetch_sitemap(&site).await;
+        let base = base_of(&site);
 
         assert!(
             xml.contains(&format!("<loc>{base}{alias}</loc>")),
@@ -257,12 +297,12 @@ fn a_translated_item_is_listed_at_every_address_with_alternates() {
 #[test]
 fn an_untranslated_item_gets_one_entry() {
     run_test(async {
-        let app = shared_app().await;
+        let site = own_site("b575bq-single").await;
         let slug = format!("sitemap-single-{}", Uuid::now_v7().simple());
-        let (_id, alias) = create_aliased_item(app, &slug).await;
+        let (_id, alias) = create_aliased_item(&site, &slug).await;
 
-        let xml = fetch_sitemap(app).await;
-        let base = app.state.runtime().site_url.trim_end_matches('/');
+        let xml = fetch_sitemap(&site).await;
+        let base = base_of(&site);
 
         let entries = xml.matches(&format!("<loc>{base}{alias}</loc>")).count();
         assert_eq!(entries, 1, "an untranslated item is listed once");

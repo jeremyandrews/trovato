@@ -8,7 +8,8 @@
 //                                              <dir>/theme-a11y-<theme>-<part>
 //                                              ran every test once
 //
-// `npm test` still runs a theme's checks whole.
+// `npm test` still runs a theme's checks whole. The Admin accessibility job
+// deals and checks its parts with the same code (tests/admin-a11y/scripts/parts.mjs).
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -24,10 +25,16 @@ const COSTS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url
 
 // Every test of a Playwright JSON report (a run's, or `--list`'s) as its
 // titles from the spec file down. The file is the suite's, not the test's
-// location, which for `eachView` is demo.mjs.
+// location, which for `eachView` is demo.mjs. Where the configuration has
+// projects, the file is named with the test's: `[dark] › axe.spec.mjs`.
 export function testsOf(report) {
   const walk = (suite, path) => [
-    ...(suite.specs ?? []).flatMap((spec) => spec.tests.map(() => [...path, spec.title])),
+    ...(suite.specs ?? []).flatMap((spec) =>
+      spec.tests.map(({ projectName }) => {
+        const [file, ...titles] = [...path, spec.title];
+        return [projectName ? `[${projectName}] › ${file}` : file, ...titles];
+      }),
+    ),
     ...(suite.suites ?? []).flatMap((inner) => walk(inner, [...path, inner.title])),
   ];
   return report.suites.flatMap((file) => walk(file, [file.title]));
@@ -91,30 +98,42 @@ export function faultsOf(whole, parts) {
   ];
 }
 
-// Every test of THEME, listed without running any.
-function listed(theme) {
-  const { stdout, status, stderr } = spawnSync('npx', ['playwright', 'test', '--list', '--reporter=json'], {
-    cwd: root,
-    env: { ...process.env, THEME: theme },
+// A theme's checks, as `main` takes a set of checks: what the table calls
+// one, the artifact each part's results are kept in, the tests listed without
+// running any, their groups, and how to run a part.
+const themes = {
+  heading: 'Theme',
+  artifact: (theme, part) => `theme-a11y-${theme}-${part}`,
+  list: (theme) => listed('npx', ['playwright', 'test'], { cwd: root, env: { ...process.env, THEME: theme } }),
+  groups: (tests) => groupsOf(tests),
+  run: (part) => spawnSync('npx', ['playwright', 'test', '--grep', grepOf(part)], { cwd: root, stdio: 'inherit' }),
+};
+
+// The tests a Playwright command would run.
+export function listed(command, args, options) {
+  const { stdout, status, stderr } = spawnSync(command, [...args, '--list', '--reporter=json'], {
+    ...options,
     encoding: 'utf8',
     maxBuffer: 1 << 28,
   });
-  if (status !== 0) throw new Error(`the tests of ${theme} cannot be listed\n${stderr}${stdout.slice(0, 4000)}`);
-  const tests = testsOf(JSON.parse(stdout));
-  if (tests.length === 0) throw new Error(`${theme} has no tests`);
+  if (status !== 0) throw new Error(`the tests cannot be listed\n${stderr}${stdout?.slice(0, 4000)}`);
+  return testsOf(JSON.parse(stdout));
+}
+
+function listOf(checks, name) {
+  const tests = checks.list(name);
+  if (tests.length === 0) throw new Error(`${name} has no tests`);
   return tests;
 }
 
-function run(which) {
+function run(checks, name, which) {
   const [part, count] = (which ?? '').split('/').map(Number);
   if (!(part >= 1 && part <= count)) throw new Error(`which part? 1/2 is the first of two, not ${which}`);
-  const theme = process.env.THEME || 'foglio';
-  const tests = listed(theme);
-  const mine = partsOf(groupsOf(tests), count)[part - 1];
+  const tests = listOf(checks, name);
+  const mine = partsOf(checks.groups(tests), count)[part - 1];
   const size = mine.groups.reduce((n, group) => n + group.tests.length, 0);
-  console.log(`${theme}, part ${part} of ${count}: ${size} of ${tests.length} tests, about ${Math.round(mine.cost / 1000)} s`);
-  const { status } = spawnSync('npx', ['playwright', 'test', '--grep', grepOf(mine)], { cwd: root, stdio: 'inherit' });
-  return status ?? 1;
+  console.log(`${name}, part ${part} of ${count}: ${size} of ${tests.length} tests, about ${Math.round(mine.cost / 1000)} s`);
+  return checks.run(mine).status ?? 1;
 }
 
 function reportUnder(dir) {
@@ -124,32 +143,41 @@ function reportUnder(dir) {
   return file && JSON.parse(readFileSync(join(dir, file), 'utf8'));
 }
 
-function verify([dir, count, ...themes]) {
-  if (!(Number(count) >= 1) || themes.length === 0) throw new Error('verify <dir> <parts> <theme>...');
+function verify(checks, dir, count, names) {
+  if (!dir || !(Number(count) >= 1) || names.length === 0) throw new Error('verify <dir> <parts> <theme>...');
   let failed = false;
-  console.log('| Theme | Tests listed | Tests run, by part | Result |\n|---|---|---|---|');
+  console.log('| ' + checks.heading + ' | Tests listed | Tests run, by part | Skipped, by part | Result |\n|---|---|---|---|---|');
   const details = [];
-  for (const theme of themes) {
-    const whole = listed(theme);
+  for (const name of names) {
+    const whole = listOf(checks, name);
     const faults = [];
+    const skipped = [];
     const parts = Array.from({ length: Number(count) }, (_, i) => {
-      const report = reportUnder(join(dir, `theme-a11y-${theme}-${i + 1}`));
+      const report = reportUnder(join(dir, checks.artifact(name, i + 1)));
       if (!report) faults.push(`part ${i + 1} left no results`);
+      skipped.push(report?.stats?.skipped ?? '?');
       return report ? testsOf(report) : [];
     });
     faults.push(...faultsOf(whole, parts));
     failed ||= faults.length > 0;
-    console.log(`| ${theme} | ${whole.length} | ${parts.map((tests) => tests.length).join(' + ')} | ${faults.length ? 'fail' : 'every test once'} |`);
-    for (const fault of faults.slice(0, 20)) details.push(`${theme}: ${fault}`);
-    if (faults.length > 20) details.push(`${theme}: and ${faults.length - 20} more`);
+    console.log(`| ${name} | ${whole.length} | ${parts.map((tests) => tests.length).join(' + ')} | ${skipped.join(' + ')} | ${faults.length ? 'fail' : 'every test once'} |`);
+    for (const fault of faults.slice(0, 20)) details.push(`${name}: ${fault}`);
+    if (faults.length > 20) details.push(`${name}: and ${faults.length - 20} more`);
   }
   for (const line of details) console.error(`::error::${line}`);
   return failed ? 1 : 0;
 }
 
+// The exit code of `run <part>/<parts>` or `verify <dir> <parts>` for these
+// checks, whose names are `names`; a run is of the first.
+export function main(checks, names, [command, ...args]) {
+  if (command === 'run') return run(checks, names[0], args[0]);
+  if (command === 'verify') return verify(checks, args[0], args[1], names);
+  throw new Error('run <part>/<parts>, or verify <dir> <parts>');
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [command, ...args] = process.argv.slice(2);
-  if (command === 'run') process.exitCode = run(args[0]);
-  else if (command === 'verify') process.exitCode = verify(args);
-  else throw new Error('run <part>/<parts>, or verify <dir> <parts> <theme>...');
+  const [command, dir, count, ...named] = process.argv.slice(2);
+  const names = command === 'run' ? [process.env.THEME || 'foglio'] : named;
+  process.exitCode = main(themes, names, [command, dir, count]);
 }

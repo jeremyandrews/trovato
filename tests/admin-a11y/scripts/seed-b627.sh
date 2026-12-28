@@ -7,8 +7,8 @@
 #   TROVATO=target/debug/trovato scripts/seed-b627.sh
 #
 # Run from the repository root after seed-b547.sh. The plugin's wasm is
-# built here when it is not there yet: the CI job builds only the plugins in
-# seed-plugins.txt.
+# built here when it is not there yet; CI builds it with the others (it is in
+# fixture-plugins.txt).
 set -euo pipefail
 
 TROVATO="${TROVATO:-target/debug/trovato}"

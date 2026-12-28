@@ -298,6 +298,10 @@ async fn do_query_raw(
     }
     guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     let scoped = scope_raw(sql)?;
+    if let std::borrow::Cow::Owned(sql) = &scoped.sql {
+        // The text that runs is not the one judged above.
+        guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
+    }
     run_query(pool, &scoped.sql, params).await
 }
 
@@ -441,6 +445,9 @@ async fn do_execute_raw(
     }
     guard_raw(policy, sql, sql_guard::check_execute_raw(sql, policy))?;
     let scoped = scope_raw(sql)?;
+    if let std::borrow::Cow::Owned(sql) = &scoped.sql {
+        guard_raw(policy, sql, sql_guard::check_execute_raw(sql, policy))?;
+    }
     let stamped = scoped
         .site
         .filter(|_| !scoped.stamped.is_empty())
@@ -2662,15 +2669,17 @@ mod tests {
         }
     }
 
-    /// The allowed neighbours of those, so the denylist is a list and not a
-    /// prefix sweep: the transaction-scoped advisory lock ends with the
-    /// transaction, and a plugin is allowed to be slow.
+    /// The allowed neighbour of those: the transaction-scoped advisory lock
+    /// ends with the transaction. `pg_sleep` was one once and is not.
     #[test]
-    fn query_raw_allows_the_harmless_neighbours() {
+    fn query_raw_allows_the_harmless_neighbour() {
         assert!(
             sql_guard::check_query_raw("SELECT pg_advisory_xact_lock(1)", &item_policy()).is_ok()
         );
-        assert!(sql_guard::check_query_raw("SELECT pg_sleep(4)", &item_policy()).is_ok());
+        assert_eq!(
+            sql_guard::check_query_raw("SELECT pg_sleep(4)", &item_policy()),
+            Err(sql_guard::RawSqlReject::DeniedFunction("pg_sleep".into()))
+        );
     }
 
     /// A read that is not quite a read: `FOR UPDATE` takes a row lock, and
@@ -2725,6 +2734,12 @@ mod tests {
     /// plugin whose SQL nobody checked.
     #[test]
     fn every_shipped_plugin_statement_is_still_accepted() {
+        // The statement as a site's own host sends it, when that is another.
+        let on_a_site_host = |sql: &str| match sql_scope::scope(sql, Uuid::from_u128(1)) {
+            Ok(sql_scope::Scoped::Rewritten { sql, .. }) => Some(sql),
+            Ok(_) => None,
+            Err(refusal) => panic!("a site's host refuses {sql}: {refusal}"),
+        };
         // query-raw
         for (plugin, sql) in [
             (
@@ -2780,7 +2795,37 @@ mod tests {
                 "test_plugin_api",
                 "SELECT slug, text, method FROM tpa_notes WHERE user_id = $1::uuid ORDER BY slug",
             ),
-            ("test_queue_worker", "SELECT pg_sleep(4)"),
+            (
+                "test_queue_worker",
+                "SELECT 1 AS n FROM (SELECT generate_series(1, 1000000000000)) s \
+                 WHERE clock_timestamp() >= statement_timestamp() + \
+                 make_interval(secs => $1::float8) LIMIT 1",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "SELECT now() AT TIME ZONE $1",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "SELECT to_char(t, 'YYYY-MM-DD\"T\"HH24:MI' || CASE WHEN date_part('second', t) = 0 \
+                 THEN '' ELSE ':SS' END) AS local \
+                 FROM (SELECT to_timestamp($1) AT TIME ZONE $2 AS t) AS x",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "WITH probe AS (SELECT $1::timestamp AS wall, $2::text AS zone), \
+                 cand AS ( \
+                   SELECT wall, zone, \
+                     ((wall - interval '2 hours') AT TIME ZONE zone) + interval '2 hours' AS before_cand, \
+                     ((wall + interval '2 hours') AT TIME ZONE zone) - interval '2 hours' AS after_cand \
+                   FROM probe \
+                 ) \
+                 SELECT EXTRACT(EPOCH FROM before_cand)::bigint AS before_epoch, \
+                        EXTRACT(EPOCH FROM after_cand)::bigint AS after_epoch, \
+                        (before_cand AT TIME ZONE zone) = wall AS before_rt, \
+                        (after_cand AT TIME ZONE zone) = wall AS after_rt \
+                 FROM cand",
+            ),
             (
                 "trovato_groups",
                 "SELECT COUNT(*) AS n FROM group_relationship \
@@ -2796,11 +2841,21 @@ mod tests {
                  LEFT JOIN doc_ingest_status s ON s.item_id = held.id AND s.source_field = $2",
             ),
             ("test_e2e_callee", "SELECT 1 FROM undeclared_table"),
+            (
+                "test_lifecycle_taps",
+                "SELECT count(*) AS n FROM tlt_marker",
+            ),
         ] {
             assert!(
                 sql_guard::check_query_raw(sql, &raw_policy(plugin)).is_ok(),
                 "{plugin} sends this through query-raw and it must still run: {sql}"
             );
+            if let Some(written) = on_a_site_host(sql) {
+                assert!(
+                    sql_guard::check_query_raw(&written, &raw_policy(plugin)).is_ok(),
+                    "{plugin} on a site's host: {written}"
+                );
+            }
         }
 
         // execute-raw
@@ -2808,6 +2863,17 @@ mod tests {
             (
                 "trovato_scheduled_publishing",
                 "UPDATE item SET fields = fields - 'field_publish_on' WHERE id = $1::uuid",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "UPDATE item SET fields = fields || jsonb_build_object('field_publish_on', $2::bigint) \
+                 WHERE id = $1::uuid AND NOT (fields ? 'field_publish_on')",
+            ),
+            (
+                "trovato_doc_ingest",
+                "UPDATE doc_ingest_status SET status = 'failed', reason = $4, words = NULL, \
+                 changed = EXTRACT(EPOCH FROM NOW())::bigint \
+                 WHERE item_id = $1::uuid AND source_field = $2 AND file_id = $3::uuid",
             ),
             (
                 "trovato_book",
@@ -2844,6 +2910,12 @@ mod tests {
                 sql_guard::check_execute_raw(sql, &raw_policy(plugin)).is_ok(),
                 "{plugin} sends this through execute-raw and it must still run: {sql}"
             );
+            if let Some(written) = on_a_site_host(sql) {
+                assert!(
+                    sql_guard::check_execute_raw(&written, &raw_policy(plugin)).is_ok(),
+                    "{plugin} on a site's host: {written}"
+                );
+            }
         }
     }
 
@@ -2952,6 +3024,23 @@ mod tests {
                 &item_policy(),
                 &lazy_pool(),
                 "SELECT * FROM ts_stat('SELECT 1 FROM item')",
+                &[],
+            )
+            .await
+            .unwrap_err()
+        })
+        .await;
+        assert_eq!(
+            refused,
+            host_errors::ERR_DDL_REJECTED,
+            "the guard refuses this one first too"
+        );
+        // One that only the scoping refuses.
+        let refused = crate::tenant_scope::scope(site, async {
+            do_query_raw(
+                &item_policy(),
+                &lazy_pool(),
+                "SELECT 1 FROM item a FULL JOIN other o ON o.item_id = a.id",
                 &[],
             )
             .await

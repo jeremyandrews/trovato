@@ -154,6 +154,14 @@ pub async fn own_site(label: &str) -> OwnSite {
         trovato_kernel::cache::generation::bump(
             trovato_kernel::cache::generation::CacheKind::TenantDomains,
         );
+        // What the site's requests cached in the quiet database (a sitemap's
+        // boundary list, kept for an hour): every key of a site starts
+        // `t:{tenant}:`, and the site was this test's alone.
+        crate::forget_cached_keys(
+            &crate::perf::perf_redis_url(QUIET_REDIS_DB),
+            &format!("t:{tenant}:*"),
+        )
+        .await;
     });
     app.state
         .tenant_domains()

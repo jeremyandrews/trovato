@@ -18,7 +18,7 @@ The authoritative source is `crates/plugin-sdk/src/host_errors.rs`.
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
-| -11 | `ERR_DDL_REJECTED` | SQL statement rejected (CREATE, DROP, ALTER, etc.) | Use `execute_raw()` for DML; `query_raw()` for SELECT only |
+| -11 | `ERR_DDL_REJECTED` | SQL statement rejected (CREATE, DROP, ALTER, etc., or a function raw SQL may not call) | Use `execute_raw()` for DML; `query_raw()` for SELECT only; call only the [listed functions](plugin-capabilities.md#functions-raw-sql-may-call) |
 | -12 | `ERR_SQL_FAILED` | SQL execution failed (syntax, constraint, timeout) | Review query; check statement timeout (5s for plugins) |
 | -13 | `ERR_SERIALIZE_FAILED` | Result serialization to JSON failed | Kernel bug — file issue |
 | -14 | `ERR_PARAM_DESERIALIZE` | JSON parameter deserialization failed | Check parameter JSON format |

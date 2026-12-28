@@ -31,15 +31,11 @@ fn append(key: &str, entry: Value) {
 
 /// Whether the plugin's own table exists now: `present` or `absent`.
 fn own_table() -> &'static str {
-    let present = host::query_raw(
-        "SELECT to_regclass('tlt_marker') IS NOT NULL AS present",
-        &[],
-    )
-    .ok()
-    .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-    .and_then(|rows| rows.first()?.get("present")?.as_bool())
-    .unwrap_or(false);
-    if present { "present" } else { "absent" }
+    // A query of a table that is not there fails.
+    match host::query_raw("SELECT count(*) AS n FROM tlt_marker", &[]) {
+        Ok(_) => "present",
+        Err(_) => "absent",
+    }
 }
 
 /// Record a lifecycle tap, then fail with the reason `fail_<name>` holds.
