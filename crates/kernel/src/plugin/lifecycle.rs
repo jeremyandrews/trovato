@@ -254,7 +254,12 @@ async fn compiled_from(
         return Ok(loaded);
     }
     let dir = dir.ok_or_else(|| LifecycleError::NotFound(plugin.to_string()))?;
-    Ok(state.plugin_runtime().compile_detached(dir).await?)
+    let compiled = state.plugin_runtime().compile_detached(dir).await?;
+    if !compiled.info.item_tap_kinds.is_empty() {
+        let kinds = crate::content::kind::all_names(state.db()).await?;
+        compiled.info.check_item_tap_kinds(&kinds)?;
+    }
+    Ok(compiled)
 }
 
 /// [`compiled_from`], finding the plugin's directory first.

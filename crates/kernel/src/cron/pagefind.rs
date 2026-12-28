@@ -275,7 +275,9 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
 /// The candidate query of [`indexable_documents_for`]: published items on
 /// Live (`$1`), restricted to `$2` when it is not NULL, and to `group`, the
 /// anonymous visitor's group predicate, when there is one. Without one it is
-/// the statement this export ran before groups. Content alone (`kind = 0`).
+/// the statement this export ran before groups. Content alone
+/// ([`crate::content::kind::listable_predicate`]): a media item the visitor
+/// may view through the content using it is not a page to find.
 fn candidate_sql(group: Option<&str>) -> String {
     let group = group.map(|g| format!(" AND {g}")).unwrap_or_default();
     let kind = crate::content::kind::listable_predicate();

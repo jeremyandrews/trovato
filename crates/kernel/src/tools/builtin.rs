@@ -233,8 +233,8 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
             .join("; ");
         return ToolError::invalid(format!("/fields/{first}"), message);
     }
-    // A media item saved in a stage, or moved to one: media are Live only.
-    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+    // An item that is not content saved in a stage, or moved to one.
+    if let Some(refused) = e.downcast_ref::<crate::content::kind::LiveOnly>() {
         return ToolError::conflict(refused.to_string(), None);
     }
     // A comment written as another item is, or without the right.
@@ -307,6 +307,7 @@ pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
         || e.is::<crate::content::PageBuilderInvalid>()
         || e.is::<owned_vocabulary::TermsNotOwned>()
         || e.is::<crate::content::InvalidFieldValues>()
+        || e.is::<crate::content::kind::LiveOnly>()
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some_and(|r| *r != crate::content::comment_kind::CommentRefused::Denied)
         || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()
@@ -703,6 +704,13 @@ fn item_update() -> Tool {
                 .map_err(internal)?
                 .ok_or_else(|| ToolError::not_found(format!("item not found: {id}")))?;
             let row_stage = stored.stage_id;
+            // Before the retention window below is written: a save the stage
+            // rule refuses changes nothing.
+            ctx.state
+                .items()
+                .refuse_stage_before(&stored, input.write_stage, input.stage_id, &ctx.user)
+                .await
+                .map_err(|e| item_error(e, id))?;
             // The window is on the item row, not in a stage: a different one
             // asked for from a stage is refused rather than dropped.
             if let Some(days) = input.retention_days
@@ -1697,15 +1705,21 @@ mod write_error_tests {
     /// only, never an internal failure.
     #[test]
     fn a_media_item_in_a_stage_is_a_conflict() {
-        match super::write_error(crate::content::media::MediaLiveOnly.into()) {
-            ToolError::Conflict { message, .. } => {
-                assert!(message.contains("Live only"), "{message}");
+        let refused = || crate::content::kind::LiveOnly {
+            kind: crate::content::kind::MEDIA_KIND.to_string(),
+        };
+        for error in [
+            super::write_error(refused().into()),
+            item_error(refused().into(), uuid::Uuid::nil()),
+        ] {
+            match error {
+                ToolError::Conflict { message, .. } => {
+                    assert!(message.contains("Live only"), "{message}");
+                }
+                other => panic!("expected a conflict, got {other:?}"),
             }
-            other => panic!("expected a conflict, got {other:?}"),
         }
-        let status = super::write_error(crate::content::media::MediaLiveOnly.into())
-            .to_app_error()
-            .status();
+        let status = super::write_error(refused().into()).to_app_error().status();
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
     }
 }

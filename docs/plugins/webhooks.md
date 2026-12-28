@@ -31,7 +31,7 @@ event and delete it. Deleting an endpoint deletes its delivery log.
 
 | Event | Sent when |
 |---|---|
-| `item.insert`, `item.update`, `item.delete` | an item is created, saved or deleted |
+| `item.insert`, `item.update`, `item.delete` | a content item is created, saved or deleted; an upload to the media library is not one |
 | `comment.insert`, `comment.update`, `comment.delete` | a comment is created, saved or deleted |
 | `user.insert`, `user.update`, `user.delete` | an account is created, saved or deleted |
 | `webhook.ping` | you choose **Send test event**; it is sent whatever events the endpoint lists |

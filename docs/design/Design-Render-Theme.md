@@ -560,7 +560,8 @@ item the viewer may not view is left out altogether, files and all. The
 `alt` of a referenced item's file is the referenced item's `field_alt_text`
 (what a media item's editors write), else the alt text on the file record,
 else the referenced item's title. `url` is the referenced item's
-`/item/{id}` page. The page loads every item its reference fields name in one
+`/item/{id}` page, or null for one that is not content, such as a media item,
+which has no page. The page loads every item its reference fields name in one
 statement (none when they are cached) and decides access for all of them as
 one batch: the stages are read once when more than one item is off Live, and
 the group facts in at most one query. Every file of the page and of those

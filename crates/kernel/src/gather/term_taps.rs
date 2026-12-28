@@ -104,7 +104,7 @@ async fn dispatch(sink: &Sink, tap: &str, input: &str) {
     let state = RequestState::new(UserContext::anonymous(), sink.services.clone());
     for outcome in sink
         .dispatcher
-        .dispatch_each(tap, |_| std::borrow::Cow::Borrowed(input), state)
+        .dispatch_each(tap, |_| Some(std::borrow::Cow::Borrowed(input)), state)
         .await
     {
         if outcome.output.is_none() {

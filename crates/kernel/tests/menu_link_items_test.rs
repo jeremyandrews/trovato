@@ -381,6 +381,15 @@ fn link_refused<T: std::fmt::Debug>(result: anyhow::Result<T>) -> MenuLinkRefuse
     }
 }
 
+/// The refusal every kind but content gives a stage, naming this one.
+fn live_only<T: std::fmt::Debug>(result: anyhow::Result<T>) {
+    let e = result.expect_err("refused in a stage");
+    let refused = e
+        .downcast_ref::<trovato_kernel::content::kind::LiveOnly>()
+        .expect("the stage refusal");
+    assert_eq!(refused.kind, "menu_link");
+}
+
 fn drawn(tree: &[MenuTreeLink]) -> Vec<(&str, &str)> {
     tree.iter()
         .map(|link| (link.title.as_str(), link.path.as_str()))
@@ -1698,10 +1707,7 @@ fn a_menu_link_is_part_of_no_stage() {
         let user = admin(site.owner);
         let mut staged = new_link("side", "Staged", json!({ "uri": "/x" }));
         staged.stage_id = Some(stage);
-        assert_eq!(
-            link_refused(site.link_as(staged, &user).await),
-            MenuLinkRefused::LiveOnly
-        );
+        live_only(site.link_as(staged, &user).await);
         let link = site
             .link(new_link("side", "Live", json!({ "uri": "/x" })))
             .await
@@ -1718,7 +1724,7 @@ fn a_menu_link_is_part_of_no_stage() {
                     .update_in_stage(link.id, edit, stage, &user),
             )
             .await;
-        assert_eq!(link_refused(saved), MenuLinkRefused::LiveOnly);
+        live_only(saved);
         let moved = site
             .change(
                 link.id,
@@ -1728,7 +1734,7 @@ fn a_menu_link_is_part_of_no_stage() {
                 },
             )
             .await;
-        assert_eq!(link_refused(moved), MenuLinkRefused::LiveOnly);
+        live_only(moved);
         let revisions: i64 =
             sqlx::query_scalar("SELECT count(*) FROM stage_item_revision WHERE item_id = $1")
                 .bind(link.id)
