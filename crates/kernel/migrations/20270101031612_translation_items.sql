@@ -32,7 +32,7 @@ BEGIN
         WHERE s.type = 'translation'
     ) AS found LIMIT 1;
     IF taken IS NOT NULL THEN
-        RAISE EXCEPTION 'This upgrade adds an item type named "translation" for translations, and % has that name. Rename that type with the statements in UPGRADING.md, under "Translations get an item type named `translation`", then run the migrations again. No content is lost.', taken
+        RAISE EXCEPTION 'This upgrade adds an item type named "translation" for translations, and % has that name. Rename that type as UPGRADING.md says, under "Translations get an item type named `translation`", then run the migrations again. No content is lost.', taken
             USING ERRCODE = 'unique_violation';
     END IF;
 

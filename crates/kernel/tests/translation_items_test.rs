@@ -854,7 +854,7 @@ fn the_upgrade_stops_at_what_it_cannot_take() {
                 continue;
             }
 
-            // The cure `UPGRADING.md` gives, as it is written there, and then
+            // The cure `UPGRADING.md` gives, as it is shipped, and then
             // the upgrade goes on. The items keep all they had but the name of
             // their type.
             let item = Uuid::now_v7();
@@ -903,14 +903,11 @@ fn the_upgrade_stops_at_what_it_cannot_take() {
     });
 }
 
-/// The statements of `UPGRADING.md` that rename an item type `translation`.
-/// They run on the schema before the migration, which later ones do not change.
+/// The script `UPGRADING.md` names, which renames an item type `translation`. It
+/// runs on the schema before the migration, which later ones do not change.
 fn rename_of_the_upgrade_notes() -> String {
+    let script = "scripts/upgrade/rename-translation-type.sql";
     let notes = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
-    notes
-        .split("```sql\n")
-        .filter_map(|rest| rest.split_once("```").map(|(sql, _)| sql))
-        .find(|sql| sql.contains("SET LOCAL rename.new"))
-        .expect("the statements")
-        .to_string()
+    assert!(notes.contains(script), "UPGRADING.md names {script}");
+    std::fs::read_to_string(common::project_root().join(script)).unwrap()
 }
