@@ -881,3 +881,94 @@ fn a_turn_puts_back_the_plugin_rows_it_found() {
         assert_eq!(embedding().await, embedding_before, "the embedding is back");
     });
 }
+
+/// Embeddings are of content. What the plugin kept of a media item before it
+/// stopped hearing of them goes with the plugin's upgrade, and a job still
+/// queued for one is dropped without its text reaching the provider.
+#[test]
+fn an_upgrade_lets_go_of_media_and_drops_its_queued_jobs() {
+    run_test(async {
+        let app = common::semantic::app();
+        serial_turn(app).await;
+        let (base, hits) = stub_provider(false).await;
+        use_provider(app, &base).await;
+        let vector = common::semantic::pgvector_available(&app.db).await;
+
+        let page = save_page(app, &format!("k5b page {}", Uuid::now_v7().simple())).await;
+        let suffix = Uuid::now_v7().simple().to_string()[20..].to_string();
+        let media_type = format!("k5b_media_{suffix}");
+        let (pool, owned) = (app.db.clone(), media_type.clone());
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+            }
+        });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, has_title, plugin, kind, settings) \
+             VALUES ($1, $1, true, 'core', 'media', \
+             '{\"fields\":[{\"field_name\":\"file\",\"field_type\":\"File\",\"label\":\"File\"}],\
+               \"media\":{\"source\":\"file\",\"source_field\":\"file\"}}')",
+        )
+        .bind(&media_type)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let media = Uuid::now_v7();
+        forget_on_exit(app, media);
+        sqlx::query(
+            "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
+             fields) VALUES ($1, $2, 'k5b photo', 1, $3, 1, 1, $4, '{}'::jsonb)",
+        )
+        .bind(media)
+        .bind(&media_type)
+        .bind(Uuid::nil())
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        // As the earlier version left them: a row and a job, for the text the
+        // item still has.
+        sqlx::query("INSERT INTO item_embed_state (item_key, state) VALUES ($1, 'pending')")
+            .bind(media.to_string())
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // The hash the plugin itself queues a job of this text under.
+        let hash = "k5b photo"
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        sqlx::query(
+            "INSERT INTO plugin_queue (plugin_name, queue_name, payload, created_at) \
+             VALUES ($1, 'embed', $2, 0)",
+        )
+        .bind(PLUGIN)
+        .bind(json!({"item_id": media, "content_hash": format!("{hash:016x}")}))
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let upgrade =
+            common::project_root().join("plugins/trovato_semantic/migrations/004_content_only.sql");
+        let sql = std::fs::read_to_string(upgrade).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&app.db)
+            .await
+            .expect("the plugin's upgrade");
+        assert_eq!(state_of(app, media).await, None, "the media item's row");
+        assert!(
+            state_of(app, page).await.is_some(),
+            "the page keeps its own"
+        );
+
+        drain(app).await;
+        assert!(jobs_for(app, media).await.is_empty(), "the job is consumed");
+        assert_eq!(state_of(app, media).await, None, "and leaves no row");
+        // The page's own job is the only one that asked.
+        assert_eq!(hits.load(Ordering::SeqCst), usize::from(vector));
+    });
+}

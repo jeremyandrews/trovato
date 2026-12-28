@@ -103,6 +103,24 @@ fn refuse(viewer: &UserContext) -> Response {
     }
 }
 
+/// Whether `/user/{id}` shows `viewer` the account `id`: they may read
+/// profiles, and the account is there, a person's, and not blocked (its owner
+/// and an administrator of users read a blocked one). What another address
+/// asks before it sends the viewer there.
+pub(crate) async fn opens_for(state: &AppState, viewer: &UserContext, id: uuid::Uuid) -> bool {
+    if may_read_profiles(viewer, Some(id)).is_err() {
+        return false;
+    }
+    let target = state.users().find_by_id(id).await.ok().flatten();
+    target.is_some_and(|t| !t.is_service() && may_open(viewer, &t))
+}
+
+/// Whether a viewer who may read profiles reads this account's: a blocked one
+/// only as its owner or an administrator of users.
+fn may_open(viewer: &UserContext, target: &User) -> bool {
+    target.is_active() || viewer.is_author(target.id) || viewer.can("administer users")
+}
+
 /// The page for `target`, or 404 when there is none this viewer may see.
 async fn show(
     state: &AppState,
@@ -113,9 +131,7 @@ async fn show(
     let Some(target) = target.filter(|t| !t.is_service()) else {
         return render_not_found();
     };
-    let own = viewer.is_author(target.id);
-    let administers = viewer.can("administer users");
-    if !target.is_active() && !own && !administers {
+    if !may_open(viewer, &target) {
         return refuse(viewer);
     }
     render_account(state, session, viewer, &target).await

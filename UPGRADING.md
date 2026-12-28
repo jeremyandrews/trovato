@@ -7,6 +7,47 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Item taps and listings are about content
+
+**Who this affects:** authors and operators of plugins that implement an item
+tap, and sites that link to `/item/{id}` of a media item, a comment or a tag.
+
+**For plugin authors:** `tap_item_presave`, `tap_item_insert`,
+`tap_item_update`, `tap_item_update_index`, `tap_item_delete` and `tap_item_view`
+used to fire for media items too, which are uploads rather than pages. They now
+fire for content alone. If your plugin works on media, add one line above the
+first table of its `.info.toml`:
+
+```toml
+item_tap_kinds = ["media"]
+```
+
+It then hears of both, and each payload says `"kind": "media"` or
+`"kind": "content"`. Without the line nothing in the payload changes. A name
+that is not a registered kind stops the plugin from loading. The plugins
+`trovato_ai`, `trovato_doc_ingest` and `trovato_scheduled_publishing` have the
+line. `trovato_webhooks` does not: a webhook on "item created" is no longer
+called for an upload. `trovato_semantic` no longer sends the text of media items
+to the embedding provider. Its upgrade removes what it kept of them, and a job
+still waiting for one is dropped without asking the provider. A server of the
+old version that runs beside the new one may still send some until it stops.
+
+**What else changed:**
+
+- Search, the sitemap, the static search index, autocomplete, the dashboard and
+  the accessibility report show content only.
+- `/item/{id}` of a media item is a 404. The address of a comment, a tag or a
+  profile redirects to its own page for those who may see it.
+- An item that is not content cannot be saved in a stage or moved to one, as
+  media already could not.
+
+**Before you upgrade:** list your own plugins that implement an item tap, and
+decide for each whether it is about media.
+
+```sh
+grep -ln 'tap_item_' plugins/*/*.info.toml
+```
+
 ## The kernel's tables are closed to plugins
 
 **Who this affects:** a site that runs a plugin of its own, or one from another

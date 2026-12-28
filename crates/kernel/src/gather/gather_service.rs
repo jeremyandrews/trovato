@@ -1062,6 +1062,32 @@ impl GatherService {
             .map(|(path, placeholder)| path.replace(&placeholder, slug))
     }
 
+    /// The page of the term `id`: the route of [`Self::tag_url`], or its Live
+    /// alias in `language`. `None` for a term that is not there, has no slug,
+    /// or is in a category no route lists: it has no page of its own.
+    pub async fn term_page(&self, id: Uuid, language: &str) -> Result<Option<String>> {
+        let term: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT category_id, slug FROM category_tag WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .context("failed to read the term's slug")?;
+        let Some(page) = term.and_then(|(category, slug)| {
+            let slug = slug.filter(|s| !s.trim().is_empty())?;
+            self.tag_url(&category, &slug)
+        }) else {
+            return Ok(None);
+        };
+        let mut aliases = UrlAlias::canonical_aliases_for_stages(
+            &self.pool,
+            std::slice::from_ref(&page),
+            &[LIVE_STAGE_ID],
+            language,
+        )
+        .await?;
+        Ok(Some(aliases.remove(&page).unwrap_or(page)))
+    }
+
     /// The route template and its `{segment}` placeholder that serves the terms
     /// of `category` ([`Self::tag_url`] without the slug substituted), so a
     /// listing of many terms searches the cached routes once.

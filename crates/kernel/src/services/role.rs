@@ -537,13 +537,21 @@ impl RoleService {
     }
 
     /// Revoke the field permissions of a deleted field (or, with `None`, of
-    /// all of a type's fields) from every role (B531).
+    /// all of a type's fields) from the roles it concerned (B531): on a site's
+    /// own host that site's, else [`Role::revoke_field_permissions`] says
+    /// which.
     pub async fn revoke_field_permissions(
         &self,
         item_type: &str,
         field: Option<&str>,
     ) -> Result<()> {
-        let revoked = Role::revoke_field_permissions(&self.inner.pool, item_type, field).await?;
+        let revoked = Role::revoke_field_permissions(
+            &self.inner.pool,
+            item_type,
+            field,
+            crate::tenant_scope::site_host_tenant(),
+        )
+        .await?;
         if revoked > 0 {
             self.inner.permissions.invalidate_all();
         }
