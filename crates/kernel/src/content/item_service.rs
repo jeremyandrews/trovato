@@ -208,6 +208,18 @@ pub(crate) enum GroupPrefetch {
     Failed,
 }
 
+/// What a batch of items is viewed through, read once for the batch: a media
+/// item through the items that use it, a comment through the item it is on.
+#[derive(Default)]
+pub(crate) struct ViewedThrough {
+    /// The media items an item the viewer may view uses; `None` when each is
+    /// to be read on its own.
+    media: Option<HashSet<Uuid>>,
+    /// The comments on an item the viewer may view, with every comment above
+    /// them there; `None` when each is to be read on its own.
+    comments: Option<HashSet<Uuid>>,
+}
+
 /// A translation record for an item in a specific language.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct ItemTranslation {
@@ -5136,7 +5148,10 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<bool> {
-        self.check_access_inner(item, operation, user, None).await
+        let facts = self
+            .gather_access_facts(item, operation, user, None, None, None)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
     }
 
     /// Whether group rules let `user` do `operation` to `item`: false where
@@ -5400,28 +5415,93 @@ impl ItemService {
         Some(self.media_used_by_viewable(&media, user).await)
     }
 
+    /// What the media items and the comments of `items` are viewed through.
+    async fn viewed_through(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> ViewedThrough {
+        let refs: Vec<&Item> = items.iter().collect();
+        ViewedThrough {
+            media: self.media_used_prefetch(items, operation, user).await,
+            comments: self.comments_prefetch(&refs, operation, user).await,
+        }
+    }
+
+    /// What the comments among a gather's candidates are viewed through: the
+    /// items they are on, read and decided once for the batch.
+    pub(crate) async fn comments_viewed_through(
+        &self,
+        items: &[Option<Item>],
+        user: &UserContext,
+    ) -> ViewedThrough {
+        let refs: Vec<&Item> = items.iter().flatten().collect();
+        ViewedThrough {
+            media: None,
+            comments: self.comments_prefetch(&refs, "view", user).await,
+        }
+    }
+
+    /// The comments among `items` that `user` may view as far as the item each
+    /// is on and the comments above it say, for a batch that views. `None` when
+    /// there is at most one, when the viewer sees them all, or when it could not
+    /// be read: each is then read on its own.
+    ///
+    /// Boxed: the items they are on are a batch of their own, and no comment.
+    fn comments_prefetch<'a>(
+        &'a self,
+        items: &[&Item],
+        operation: &str,
+        user: &'a UserContext,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<HashSet<Uuid>>> + Send + 'a>> {
+        let ids: Vec<Uuid> = items
+            .iter()
+            .filter(|i| i.kind == crate::content::kind::COMMENT_CODE)
+            .map(|i| i.id)
+            .collect();
+        if operation != "view" || user.is_admin() || ids.len() < 2 {
+            return Box::pin(std::future::ready(None));
+        }
+        Box::pin(async move {
+            match self.comments_on_viewable(&ids, user).await {
+                Ok(seen) => Some(seen),
+                Err(e) => {
+                    warn!(error = %e, "the items of a batch of comments could not be read");
+                    None
+                }
+            }
+        })
+    }
+
     /// [`Self::check_access`] with the group facts of the batch `item` came
-    /// in already fetched by [`Self::group_prefetch`].
+    /// in already fetched by [`Self::group_prefetch`], and what its comments
+    /// are viewed through by [`Self::comments_viewed_through`].
     pub(crate) async fn check_access_prefetched(
         &self,
         item: &Item,
         operation: &str,
         user: &UserContext,
         groups: &GroupPrefetch,
+        through: Option<&ViewedThrough>,
     ) -> Result<bool> {
-        self.check_access_inner(item, operation, user, Some(groups))
-            .await
+        let facts = self
+            .gather_access_facts(item, operation, user, Some(groups), None, through)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
     }
 
-    async fn check_access_inner(
+    /// [`Self::check_access`] with what the comments of the batch `item` came in
+    /// are viewed through already read.
+    pub(crate) async fn check_access_through(
         &self,
         item: &Item,
         operation: &str,
         user: &UserContext,
-        groups: Option<&GroupPrefetch>,
+        through: &ViewedThrough,
     ) -> Result<bool> {
         let facts = self
-            .gather_access_facts(item, operation, user, groups, None, None)
+            .gather_access_facts(item, operation, user, None, None, Some(through))
             .await?;
         Ok(crate::access::decide_item_access(&facts).allowed)
     }
@@ -5462,7 +5542,7 @@ impl ItemService {
             .group_prefetch_of(&mut conn, &refs, operation, user)
             .await;
         drop(conn);
-        let used = self.media_used_prefetch(items, operation, user).await;
+        let through = self.viewed_through(items, operation, user).await;
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
@@ -5472,7 +5552,7 @@ impl ItemService {
                     user,
                     Some(&groups),
                     Some(&stages),
-                    used.as_ref(),
+                    Some(&through),
                 )
                 .await?,
             );
@@ -5487,7 +5567,7 @@ impl ItemService {
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
         stages: Option<&StageView>,
-        media_used: Option<&HashSet<Uuid>>,
+        through: Option<&ViewedThrough>,
     ) -> Result<crate::access::AccessFacts> {
         use crate::access::{
             AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
@@ -5555,7 +5635,7 @@ impl ItemService {
         }
         if media {
             if operation == "view" && !crate::access::media::step_media(&facts).allowed {
-                facts.item.used_by_viewable = match media_used {
+                facts.item.used_by_viewable = match through.and_then(|t| t.media.as_ref()) {
                     Some(used) => used.contains(&item.id),
                     None => {
                         let used = self.media_used_by_viewable(&[item.id], user).await;
@@ -5574,7 +5654,12 @@ impl ItemService {
         if comment {
             // The stage alone may close it, before anything else is asked.
             if decide::step_stage(&facts).is_none() {
-                self.comment_access_facts(item, user, &mut facts).await?;
+                match through.and_then(|t| t.comments.as_ref()) {
+                    Some(seen) if operation == "view" => {
+                        facts.item.host_viewable = seen.contains(&item.id);
+                    }
+                    _ => self.comment_access_facts(item, user, &mut facts).await?,
+                }
             }
             return Ok(facts);
         }
@@ -7123,7 +7208,7 @@ impl ItemService {
                 GroupPrefetch::Failed
             }
         };
-        let used = self.media_used_prefetch(items, operation, user).await;
+        let through = self.viewed_through(items, operation, user).await;
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
@@ -7133,7 +7218,7 @@ impl ItemService {
                     user,
                     Some(&groups),
                     stages.as_deref(),
-                    used.as_ref(),
+                    Some(&through),
                 )
                 .await
                 .map(|facts| crate::access::decide_item_access(&facts).allowed);

@@ -1015,6 +1015,80 @@ fn group_bounds_return_the_bound_error() {
 
 /// A per-test offset, so two runs against one database do not share `created`
 /// values.
+/// One comment item at `thread` on `host`; it goes with its host.
+async fn comment_at(app: &TestApp, host: Uuid, thread: &str, status: i16, created: i64) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, fields, kind, host_id, thread) \
+         VALUES ($1, 'comment', '', $2, $3, $4, $4, $5, '{}'::jsonb, 1, $6, $7)",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(Uuid::nil())
+    .bind(created)
+    .bind(LIVE_STAGE_ID)
+    .bind(host)
+    .bind(thread)
+    .execute(&app.db)
+    .await
+    .expect("seed comment");
+    id
+}
+
+/// A query that names the kind `comment` lists comments, each by the comment
+/// rule: on an item the reader may view, with every comment above it there, and
+/// published. The total and the pages count the same rows.
+#[test]
+fn a_query_of_comments_lists_those_the_reader_may_see() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_types(app).await;
+        let base = 2_200_000_000 + i64::from(rand_offset());
+        let open = seed(app, SITE, 1, base, LIVE_STAGE_ID, json!({})).await;
+        let draft = seed(app, SITE, 0, base, LIVE_STAGE_ID, json!({})).await;
+        let first = comment_at(app, open, "1a", 1, base + 1).await;
+        let reply = comment_at(app, open, "1a.10", 1, base + 2).await;
+        let _held = comment_at(app, open, "1b", 0, base + 3).await;
+        // The comment this one answers was deleted.
+        let _orphan = comment_at(app, open, "1c.10", 1, base + 4).await;
+        let behind = comment_at(app, draft, "1a", 1, base + 5).await;
+        let last = comment_at(app, open, "1d", 1, base + 6).await;
+
+        let listed = async |user: UserContext, page: i64| {
+            let definition = json!({
+                "base_table": "item",
+                "kinds": ["comment"],
+                "filters": [
+                    {"field": "host_id", "operator": "in", "value": [open, draft]},
+                    {"field": "status", "operator": "equals", "value": 1}
+                ],
+                "fields": [{"field_name": "id"}, {"field_name": "host_id"}],
+                "sorts": [{"field": "created", "direction": "asc"}]
+            });
+            let result =
+                run_query(app, user, definition, json!({"per_page": 2, "page": page})).await;
+            let ids: Vec<Uuid> = result
+                .items()
+                .iter()
+                .filter_map(|r| r["id"].as_str()?.parse().ok())
+                .collect();
+            (ids, result.json()["total"].as_i64())
+        };
+        assert_eq!(listed(visitor(), 1).await, (vec![first, reply], Some(3)));
+        assert_eq!(listed(visitor(), 2).await, (vec![last], Some(3)));
+        // Who may see the draft sees what was said on it.
+        assert_eq!(listed(editor(), 2).await, (vec![behind, last], Some(4)));
+
+        // A query that names no kind lists content alone.
+        let definition = json!({
+            "base_table": "item",
+            "filters": [{"field": "host_id", "operator": "equals", "value": open}]
+        });
+        let result = run_query(app, visitor(), definition, json!({})).await;
+        assert!(result.items().is_empty());
+    });
+}
+
 fn rand_offset() -> u32 {
     (Uuid::now_v7().as_u128() % 1_000_000) as u32 * 10
 }

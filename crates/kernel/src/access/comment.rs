@@ -31,8 +31,9 @@
 //!
 //! The same rule is in the Lean model (`verification/Trovato/Access.lean`).
 //! It is not in the site rule's SQL ([`super::sql::site_rule_sql`]), which
-//! admits no comment row: a listing of items never shows a comment, and a thread
-//! and the moderation list ask this rule.
+//! admits no comment row: a listing of content never shows a comment. A thread,
+//! the moderation list and a listing of the kind `comment` alone ask this
+//! rule, the last one row by row over a batch.
 
 use super::decide::{
     AccessDecision, AccessFacts, AccessStep, PluginVerdict, StageFacts, ViewerFacts,
