@@ -25,7 +25,7 @@
 #     wasm32-wasip1`, continuation lines joined) or copies a named plugin out
 #     of target/wasm32-wasip1/release, the shape of the list that drifted. A
 #     job that builds a different set for its own reason reads it from a file,
-#     as admin-a11y does with seed-plugins.txt;
+#     as a11y-kernel does with seed-plugins.txt and fixture-plugins.txt;
 #   - the script's `--list` fails or prints nothing, or names a plugin with no
 #     plugins/<name>/Cargo.toml.
 #

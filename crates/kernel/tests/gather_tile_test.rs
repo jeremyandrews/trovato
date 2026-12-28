@@ -92,7 +92,8 @@ async fn published(
 }
 
 /// Register a conference gather over titles containing `marker`, sorted by
-/// title, with `extra` merged into its definition. Removed when the test ends.
+/// title, with `extra` merged into its definition. Removed when the test ends,
+/// with the redirect its `canonical_url` adds: deleting a gather leaves that.
 async fn gather(app: &TestApp, marker: &str, extra: serde_json::Value) -> String {
     let query_id = format!("b74_tile_{marker}");
     let mut definition = serde_json::json!({
@@ -131,16 +132,23 @@ async fn gather(app: &TestApp, marker: &str, extra: serde_json::Value) -> String
         "plugin": "core"
     }))
     .expect("gather deserializes");
+    let state = app.state.clone();
+    let cleanup_id = query_id.clone();
+    defer_cleanup(move || async move {
+        let _ = state.gather().delete_query(&cleanup_id).await;
+        // A server that read the gathers just before the delete still adds
+        // the redirect of each one it read: let it finish first.
+        common::settle_cache_generations().await;
+        let _ = sqlx::query("DELETE FROM redirect WHERE source = $1")
+            .bind(format!("/gather/{cleanup_id}"))
+            .execute(state.db())
+            .await;
+    });
     app.state
         .gather()
         .register_query(query)
         .await
         .expect("register gather");
-    let state = app.state.clone();
-    let cleanup_id = query_id.clone();
-    defer_cleanup(move || async move {
-        let _ = state.gather().delete_query(&cleanup_id).await;
-    });
     query_id
 }
 

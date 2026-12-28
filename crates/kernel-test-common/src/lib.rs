@@ -81,6 +81,26 @@ const CONFERENCE_SEED_LOCK: i64 = 0x_C0FF_EE00_0001;
 /// by every test.
 static SHARED_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// Where every app of this test process builds its search index.
+///
+/// The name is this process's alone. A process id by itself is not: the system
+/// hands ids out again, and a process that got a used one found an earlier
+/// run's published index there. `/search` then left the search to the browser,
+/// so a test that counts searches on the server failed.
+static PAGEFIND_DIR: std::sync::LazyLock<std::path::PathBuf> =
+    std::sync::LazyLock::new(new_pagefind_dir);
+
+/// A search index directory that no earlier process can have used.
+fn new_pagefind_dir() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join(format!(
+            "trovato-test-pagefind-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ))
+        .join("pagefind")
+}
+
 /// Get a reference to the shared [`TestApp`].
 ///
 /// The app is lazily initialized on first call and reused thereafter.
@@ -530,9 +550,7 @@ impl TestApp {
         // repository's `static/pagefind`. One directory per test process, in
         // the system temporary directory.
         if std::env::var_os("PAGEFIND_OUTPUT_DIR").is_none() {
-            config.runtime.pagefind_output_dir = std::env::temp_dir()
-                .join(format!("trovato-test-pagefind-{}", std::process::id()))
-                .join("pagefind");
+            config.runtime.pagefind_output_dir = PAGEFIND_DIR.clone();
         }
 
         // Trust the mocked loopback peer (see MockConnectInfo below) so the
@@ -2254,4 +2272,14 @@ pub async fn deleted_user_id(pool: &PgPool) -> Uuid {
     )
     .await
     .expect("the deleted user account")
+}
+
+#[cfg(test)]
+mod pagefind_dir_tests {
+    /// A process id that is handed out a second time never finds the first
+    /// process's index.
+    #[test]
+    fn an_index_directory_is_never_an_earlier_runs() {
+        assert_ne!(super::new_pagefind_dir(), super::new_pagefind_dir());
+    }
 }
