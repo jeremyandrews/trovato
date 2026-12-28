@@ -1927,6 +1927,8 @@ impl GatherQueryBuilder {
     /// has no such columns.
     fn column_expr(&self, table: &str, field: &str) -> SimpleExpr {
         if field == LAST_ACTIVITY && self.holds_items(table) && is_safe_identifier(table) {
+            // Value-free: the text holds the table name checked above and nothing
+            // of the request.
             return Expr::cust(crate::content::comment_kind::last_activity_sql(&format!(
                 "\"{table}\""
             )));
