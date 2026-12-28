@@ -664,6 +664,11 @@ impl DirectConfigStorage {
                 }
             }
         }
+        if let Some(problem) =
+            ItemType::kernels_own_problem(&self.pool, &item_type.type_name, &item_type.kind).await?
+        {
+            anyhow::bail!(problem);
+        }
         let input = crate::models::item_type::CreateItemType {
             type_name: item_type.type_name.clone(),
             label: item_type.label.clone(),

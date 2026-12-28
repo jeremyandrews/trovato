@@ -32,7 +32,7 @@ BEGIN
         WHERE s.type = 'translation'
     ) AS found LIMIT 1;
     IF taken IS NOT NULL THEN
-        RAISE EXCEPTION 'This upgrade adds an item type named "translation" for translations, and % has that name. Rename or delete that type, then run the migrations again.', taken
+        RAISE EXCEPTION 'This upgrade adds an item type named "translation" for translations, and % has that name. Rename that type with the statements in UPGRADING.md, under "Translations get an item type named `translation`", then run the migrations again. No content is lost.', taken
             USING ERRCODE = 'unique_violation';
     END IF;
 
@@ -40,7 +40,7 @@ BEGIN
     SELECT id, kind INTO stray FROM item
     WHERE (kind IN (1, 8)) <> (host_id IS NOT NULL) LIMIT 1;
     IF FOUND THEN
-        RAISE EXCEPTION 'Item % (kind %) breaks a rule this upgrade adds: a comment is on an item (host_id), and no other item is. UPGRADING.md has the query that lists every such item. Correct or delete them, then run the migrations again.', stray.id, stray.kind
+        RAISE EXCEPTION 'Item % (kind %) breaks a rule this upgrade adds: a comment is on an item (host_id), and no other item is. UPGRADING.md, under "Translations get an item type named `translation`", has the query that lists every such item. Correct or delete them, then run the migrations again.', stray.id, stray.kind
             USING ERRCODE = 'check_violation';
     END IF;
 END;

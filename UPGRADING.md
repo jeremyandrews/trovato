@@ -10,18 +10,14 @@ is you **before** you upgrade.
 ## Translations get an item type named `translation`, and a comment must have an item
 
 **Who this affects:** a site that has an item type with the machine name
-`translation`, and a site where a statement run by hand left a comment without
-the item it is on. The upgrade stops at either, with a message that names it, and
-changes nothing. Every site: the indexes of `item` that serve listings are built
-again, without translations. Writes go on while they are built.
+`translation`. And every site a little: the indexes of `item` that serve listings
+are built again, without translations; writes go on while they are.
 
-**What changed:** the kernel adds the item kind and the item type `translation`,
-where the words of an item in another language will be kept. No translation has
-moved yet. The database now holds that a comment is on an item, and that no other
-item is. A form submission is no longer translated, for an administrator either:
-like a comment, it is what one person said.
-
-**Before you upgrade,** look for a type of the name, the network's or a site's:
+**Check before you upgrade, on the release you run now.** The upgrade stops at a
+type of that name, and stopping there is downtime: the migrations before it are
+already in the database, some of which the old release cannot run on, and the new
+release does not start until the rest have run. No content is lost, but the site
+is down until you have renamed the type.
 
 ```sql
 SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
@@ -30,20 +26,218 @@ SELECT t.machine_name, s.type, s.label FROM site_item_type s
 JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation';
 ```
 
-Rename or delete it. Then look for a comment without an item, and for an item of
-another kind that says it is on one:
+When this prints nothing, you have nothing to do. Otherwise rename the type, as
+below, before you upgrade.
+
+**What changed:** the kernel adds the item kind and the item type `translation`,
+where the words of an item in another language will be kept. No translation has
+moved yet. The database now holds that a comment is on an item, and that no other
+item is. A form submission is no longer translated, for an administrator either:
+like a comment, it is what one person said. A config import refuses a file that
+would turn one of the kernel's own types (`comment`, `menu_link`, `translation`)
+into a type of another kind.
+
+### Renaming the type
+
+No screen or command of Trovato renames an item type, so it is done in the
+database, in one transaction. It works on 0.107.0, before the upgrade, and on a
+database the upgrade has stopped at. Items, their versions, their translations and
+their addresses are kept.
+
+1. Back up the database. Where the site has many items of the type, choose a quiet
+   hour: each of them is written once, and searched anew.
+2. Run this with `psql`, with the new name, and the site, in its first lines. Run
+   it once for each line the query above printed.
+
+```sql
+BEGIN;
+-- The type's new machine name: lower case letters, digits and underscores, at
+-- most 32 characters, not in use. And whose type it is: '' for the network's,
+-- or the machine name of the site.
+SET LOCAL rename.new = 'article_translation';
+SET LOCAL rename.site = '';
+
+DO $$
+DECLARE
+    old  CONSTANT TEXT := 'translation';
+    new  CONSTANT TEXT := current_setting('rename.new');
+    of   CONSTANT TEXT := current_setting('rename.site');
+    site UUID;  -- NULL: the network's type, so every site's rows
+    n    BIGINT;
+BEGIN
+    IF new !~ '^[a-z][a-z0-9_]{0,31}$' OR new IN ('any', 'own', 'content', 'comment', 'menu_link', old) THEN
+        RAISE EXCEPTION 'choose another name than "%"', new;
+    END IF;
+    IF of <> '' THEN
+        SELECT id INTO STRICT site FROM tenant WHERE machine_name = of;
+    END IF;
+    IF EXISTS (SELECT 1 FROM item_type WHERE type = new)
+       OR EXISTS (SELECT 1 FROM site_item_type
+                  WHERE type = new AND (site IS NULL OR tenant_id = site)) THEN
+        RAISE EXCEPTION 'there is a type named "%" already', new;
+    END IF;
+
+    -- The type under its new name, then its items, then the old name goes. A
+    -- type with items cannot be renamed in place, nor deleted.
+    IF site IS NULL THEN
+        CREATE TEMP TABLE renamed ON COMMIT DROP AS SELECT * FROM item_type WHERE type = old;
+        UPDATE renamed SET type = new;
+        INSERT INTO item_type SELECT * FROM renamed;
+    ELSE
+        CREATE TEMP TABLE renamed ON COMMIT DROP AS
+            SELECT * FROM site_item_type WHERE type = old AND tenant_id = site;
+        UPDATE renamed SET type = new;
+        INSERT INTO site_item_type SELECT * FROM renamed;
+    END IF;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n <> 1 THEN
+        RAISE EXCEPTION 'there is no type "%" to rename here', old;
+    END IF;
+    UPDATE item SET type = new WHERE type = old AND (site IS NULL OR tenant_id = site);
+    GET DIAGNOSTICS n = ROW_COUNT;
+    UPDATE item_unique SET item_type = new
+        WHERE item_type = old AND (site IS NULL OR tenant_id = site);
+    UPDATE search_field_config SET bundle = new WHERE site IS NULL AND bundle = old;
+    INSERT INTO lens_config (item_type, lens, config, changed)
+        SELECT new, lens, config, changed FROM lens_config WHERE item_type = old;
+    IF site IS NULL THEN
+        DELETE FROM item_type WHERE type = old;
+    ELSE
+        DELETE FROM site_item_type WHERE type = old AND tenant_id = site;
+    END IF;
+    DELETE FROM lens_config WHERE item_type = old
+        AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old);
+
+    -- What a role may do with it. The new name starts with no grant of its own.
+    DELETE FROM role_permissions p USING roles r
+        WHERE r.id = p.role_id AND (site IS NULL OR r.tenant_id = site)
+          AND (p.permission ~ ('^(view|create|edit|delete|clone) ' || new || ' content$')
+               OR p.permission ~ ('^(view|edit|delete) own ' || new || '$')
+               OR p.permission ~ ('^(view|edit) field ' || new || ' '));
+    UPDATE role_permissions p
+        SET permission = regexp_replace(p.permission, ' ' || old || '( |$)', ' ' || new || '\1')
+        FROM roles r
+        WHERE r.id = p.role_id AND (site IS NULL OR r.tenant_id = site)
+          AND (p.permission ~ ('^(view|create|edit|delete|clone) ' || old || ' content$')
+               OR p.permission ~ ('^(view|edit|delete) own ' || old || '$')
+               OR p.permission ~ ('^(view|edit) field ' || old || ' '));
+
+    -- Fields of any type that refer to items of it.
+    UPDATE item_type t SET settings = jsonb_set(t.settings, '{fields}', (
+            SELECT jsonb_agg(CASE WHEN f #>> '{field_type,RecordReference}' = old
+                THEN jsonb_set(f, '{field_type,RecordReference}', to_jsonb(new)) ELSE f END ORDER BY i)
+            FROM jsonb_array_elements(t.settings -> 'fields') WITH ORDINALITY x(f, i)))
+        WHERE site IS NULL
+          AND t.settings @> jsonb_build_object('fields', jsonb_build_array(
+              jsonb_build_object('field_type', jsonb_build_object('RecordReference', old))));
+    UPDATE site_item_type t SET settings = jsonb_set(t.settings, '{fields}', (
+            SELECT jsonb_agg(CASE WHEN f #>> '{field_type,RecordReference}' = old
+                THEN jsonb_set(f, '{field_type,RecordReference}', to_jsonb(new)) ELSE f END ORDER BY i)
+            FROM jsonb_array_elements(t.settings -> 'fields') WITH ORDINALITY x(f, i)))
+        WHERE (site IS NULL OR t.tenant_id = site)
+          AND t.settings @> jsonb_build_object('fields', jsonb_build_array(
+              jsonb_build_object('field_type', jsonb_build_object('RecordReference', old))));
+
+    -- Listings of the type, tiles shown on its pages, groups that hold it.
+    UPDATE gather_query SET definition = jsonb_set(definition, '{item_type}', to_jsonb(new))
+        WHERE definition ->> 'item_type' = old AND (site IS NULL OR tenant_id = site);
+    UPDATE tile SET visibility = jsonb_set(visibility, '{item_types}', (
+            SELECT jsonb_agg(CASE WHEN v = to_jsonb(old) THEN to_jsonb(new) ELSE v END ORDER BY i)
+            FROM jsonb_array_elements(visibility -> 'item_types') WITH ORDINALITY x(v, i)))
+        WHERE visibility -> 'item_types' @> to_jsonb(ARRAY[old]) AND (site IS NULL OR tenant_id = site);
+    UPDATE group_type SET config = jsonb_set(config, '{content_types}', (
+            SELECT jsonb_agg(CASE WHEN v ->> 'item_type' = old
+                THEN jsonb_set(v, '{item_type}', to_jsonb(new)) ELSE v END ORDER BY i)
+            FROM jsonb_array_elements(config -> 'content_types') WITH ORDINALITY x(v, i)))
+        WHERE config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
+          AND (site IS NULL OR tenant_id = site);
+
+    -- The pattern of its addresses and its weight in search.
+    UPDATE site_config SET value = (value - old) || jsonb_build_object(new, value -> old)
+        WHERE key = 'pathauto_patterns' AND value ? old AND (site IS NULL OR tenant_id = site);
+    UPDATE site_config SET value = jsonb_set(value, '{type_boosts}',
+            ((value -> 'type_boosts') - old) || jsonb_build_object(new, value -> 'type_boosts' -> old))
+        WHERE key = 'search' AND value -> 'type_boosts' ? old AND (site IS NULL OR tenant_id = site);
+
+    -- The document ingest plugin, where it is installed.
+    IF to_regclass('doc_ingest_mapping') IS NOT NULL THEN
+        IF site IS NULL THEN
+            EXECUTE 'UPDATE doc_ingest_mapping SET item_type = $1 WHERE item_type = $2' USING new, old;
+        ELSE
+            EXECUTE 'INSERT INTO doc_ingest_mapping (item_type, source_field, target_field, enabled)
+                     SELECT $1, source_field, target_field, enabled
+                     FROM doc_ingest_mapping WHERE item_type = $2' USING new, old;
+            EXECUTE 'DELETE FROM doc_ingest_mapping WHERE item_type = $1
+                     AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = $1)' USING old;
+        END IF;
+    END IF;
+    RAISE NOTICE 'the type "%" is now "%", with % items', old, new, n;
+END;
+$$;
+COMMIT;
+```
+
+3. Run `trovato cache clear`, when the site is running.
+4. Ask what still names the type, and correct it by hand: a listing that filters on
+   it, a block on a page, a change waiting in a stage. A line may also be the same
+   word used for something else.
+
+```sql
+SELECT 'gather ' || query_id AS what FROM gather_query
+    WHERE definition::text || display::text LIKE '%"translation"%'
+UNION ALL SELECT 'tile ' || machine_name FROM tile
+    WHERE config::text || visibility::text LIKE '%"translation"%'
+UNION ALL SELECT 'group type ' || machine_name FROM group_type WHERE config::text LIKE '%"translation"%'
+UNION ALL SELECT 'setting ' || key FROM site_config WHERE value::text LIKE '%"translation"%'
+UNION ALL SELECT 'item type ' || type FROM item_type WHERE settings::text LIKE '%"translation"%'
+UNION ALL SELECT 'item type ' || type FROM site_item_type WHERE settings::text LIKE '%"translation"%'
+UNION ALL SELECT 'staged change to ' || a.entity_type || ' ' || a.entity_id
+    FROM config_stage_association a JOIN config_revision r ON r.id = a.target_revision_id
+    WHERE a.entity_id = 'translation' OR r.data::text LIKE '%"translation"%'
+UNION ALL SELECT 'item ' || id || ' (' || title || ')' FROM item
+    WHERE fields::text LIKE '%"translation"%';
+```
+
+5. What is outside the database is yours to change:
+   - **Exported config.** Export again after the rename, and delete the old
+     `item_type.translation.yml`. Files that name the type (items, gathers, tiles,
+     roles, lenses, search) are written with the new name.
+   - **A plugin that declares the type** makes it again when it starts. Install a
+     version that declares the new name before you upgrade. The same goes for a
+     plugin's own tables and settings that hold a type name; of those shipped with
+     Trovato only the document ingest mapping does, and it is carried above.
+   - **Templates** named after the type, such as `elements/item--translation.html`.
+   - **Links and programs** that name it: `/item/add/translation`, and
+     `/api/v1/items?type=translation`.
+
+If the upgrade has already stopped: do steps 1 and 2, run `trovato migrate` again,
+start the new release, then do the others.
+
+### A comment without an item
+
+A site on 0.107.0 or older has nothing to check: its comments are in a table of
+their own, which holds this already. On a build where comments are items
+already, or where the upgrade stopped at an item, this lists what a statement
+written by hand left behind:
 
 ```sql
 SELECT id, kind, title, host_id FROM item
 WHERE (kind = 1) <> (host_id IS NOT NULL);
 ```
 
-This prints nothing on a site that only Trovato wrote to. Delete such a comment,
-or give it its item; set `host_id` of the others to NULL.
+Delete such a comment, or set `host_id` to the item it is on; set `host_id` of an
+item of another kind to NULL. Then run `trovato migrate` again.
+
+### Disk space, and plugins that query `item`
 
 The new indexes need about as much free disk space as the largest of the ones
 they replace, `idx_item_fields`, because each old one is dropped when its
 replacement is ready.
+
+**For plugin authors:** a raw query over `item` that does not say which kind it
+wants still answers the same, but no longer uses the indexes that serve listings
+(by date, title, fields, search text or author), because those leave translations
+out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
 
 ## A config import refuses the translations the screen refuses
 

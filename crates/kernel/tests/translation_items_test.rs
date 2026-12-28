@@ -835,12 +835,74 @@ fn the_upgrade_stops_at_what_it_cannot_take() {
             let e = migrate(pool, None).await.expect_err("the upgrade stops");
             let told = format!("{:#}", anyhow::Error::from(e));
             assert!(told.contains(&tells), "{label}: {told}");
+            assert!(told.contains("UPGRADING.md"), "{label}: {told}");
             let kinds: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM item_kind WHERE name = 'translation'")
                     .fetch_one(pool)
                     .await
                     .unwrap();
             assert_eq!(kinds, 0, "nothing of the migration is there");
+            if label == "bg167_mig_stray" {
+                continue;
+            }
+
+            // The cure `UPGRADING.md` gives, as it is written there, and then
+            // the upgrade goes on. The items keep all they had but the name of
+            // their type.
+            let item = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO item (id, type, title, status, author_id, created, changed, \
+                 stage_id, fields, tenant_id) SELECT $1, 'translation', 'Kept', 1, $2, 1, 1, $3, \
+                 '{\"body\": \"every word\"}', id FROM tenant LIMIT 1",
+            )
+            .bind(item)
+            .bind(Uuid::nil())
+            .bind(LIVE_STAGE_ID)
+            .execute(pool)
+            .await
+            .expect("an item of the type");
+            let row = async || -> Value {
+                sqlx::query_scalar("SELECT to_jsonb(i) - 'type' FROM item i WHERE id = $1")
+                    .bind(item)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+            };
+            let before = row().await;
+            let mut cure = rename_of_the_upgrade_notes();
+            if label == "bg167_mig_site" {
+                let site: String = sqlx::query_scalar("SELECT machine_name FROM tenant LIMIT 1")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let network = "SET LOCAL rename.site = '';";
+                assert!(cure.contains(network));
+                cure = cure.replace(network, &format!("SET LOCAL rename.site = '{site}';"));
+            }
+            sqlx::raw_sql(sqlx::AssertSqlSafe(cure))
+                .execute(pool)
+                .await
+                .expect("rename the type");
+            migrate(pool, None).await.expect("the upgrade goes on");
+            assert_eq!(row().await, before, "{label}");
+            let of: String = sqlx::query_scalar("SELECT type FROM item WHERE id = $1")
+                .bind(item)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(of, "article_translation");
         }
     });
+}
+
+/// The statements of `UPGRADING.md` that rename an item type `translation`.
+/// They run on the schema before the migration, which later ones do not change.
+fn rename_of_the_upgrade_notes() -> String {
+    let notes = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+    notes
+        .split("```sql\n")
+        .filter_map(|rest| rest.split_once("```").map(|(sql, _)| sql))
+        .find(|sql| sql.contains("SET LOCAL rename.new"))
+        .expect("the statements")
+        .to_string()
 }
