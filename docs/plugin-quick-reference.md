@@ -136,7 +136,8 @@ FieldType::Float                            // Decimal numbers
 FieldType::Boolean                          // True/false
 FieldType::Date                             // Date
 FieldType::Email                            // Email address
-FieldType::File                             // File upload
+FieldType::Media                            // media item ids; media_types, image_style in settings
+FieldType::File                             // File upload (deprecated: use Media)
 FieldType::RecordReference("speaker".into())       // Reference to an item type
 FieldType::CategoryReference("topics".into())      // Tags of one category
 FieldType::Link                             // {"uri" or "target_item", "title"?, "new_tab"?}
