@@ -33,6 +33,7 @@ mod form;
 pub mod headings;
 pub mod item_checks;
 pub(crate) mod item_service;
+pub mod item_taps;
 pub mod item_write;
 pub mod kind;
 pub mod media;

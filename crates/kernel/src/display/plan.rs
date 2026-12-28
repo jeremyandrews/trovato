@@ -137,7 +137,7 @@ pub struct ItemData {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ItemMeta {
     /// Its address, its alias when the page resolved one; `None` is
-    /// `/item/<id>`.
+    /// `/item/<id>`; empty for an item with no page of its own.
     pub url: Option<String>,
     /// When it was created, Unix seconds.
     pub created: Option<i64>,

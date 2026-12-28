@@ -43,8 +43,9 @@
   }
 
   /**
-   * The field context a category term search needs: which field of which
-   * type is being edited, the item when there is one, and the current value
+   * The field context a search needs: which field of which type is being
+   * edited (what lets a field that targets a media or a tag type be answered)
+   * and, for category terms, the item when there is one and the current value
    * of the owner field when the field is limited to the item's owner. The
    * server decides from these whether this editor may be offered terms, and
    * which.
@@ -85,7 +86,7 @@
       encodeURIComponent(targetType) +
       '&q=' + encodeURIComponent(query) +
       '&limit=10';
-    if (targetType === 'category_term') url += context(input);
+    url += context(input);
 
     Trovato.fetchJson(url)
       .then(function (page) {
