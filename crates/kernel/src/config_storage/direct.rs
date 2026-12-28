@@ -664,6 +664,11 @@ impl DirectConfigStorage {
                 }
             }
         }
+        if let Some(problem) =
+            ItemType::kernels_own_problem(&self.pool, &item_type.type_name, &item_type.kind).await?
+        {
+            anyhow::bail!(problem);
+        }
         let input = crate::models::item_type::CreateItemType {
             type_name: item_type.type_name.clone(),
             label: item_type.label.clone(),
@@ -698,14 +703,11 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        // The comment and menu link types are the kernel's own, seeded on every
-        // site.
+        // The comment, menu link and translation types are the kernel's own,
+        // seeded on every site.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
-            .filter(|t| {
-                t.kind != crate::content::kind::COMMENT_KIND
-                    && t.kind != crate::content::kind::MENU_LINK_KIND
-            })
+            .filter(|t| !crate::content::kind::is_kernels_own(&t.kind))
             .map(ConfigEntity::ItemType)
             .collect();
 

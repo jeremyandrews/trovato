@@ -131,14 +131,14 @@ fn relationship_gathers_keep_their_indexes() {
                 let required: &[&str] = if name.starts_with("Q1") {
                     // The keyed page: one probe per followed author of an
                     // index that reads that author's items already in feed
-                    // order, never the backward walk of the plain created
-                    // index that EXISTS invites.
+                    // order, never the walk of an index by date alone that
+                    // EXISTS invites.
                     assert!(
-                        !uses("idx_item_created"),
-                        "{cohort} {name}: walks idx_item_created backwards"
+                        !uses("idx_item_content_created") && !uses("idx_item_listed_created"),
+                        "{cohort} {name}: walks an index by date alone"
                     );
                     // Which such index is the planner's: two of the migrated
-                    // ones have that key (`idx_item_author_published_created`
+                    // ones have that key (`idx_item_listed_author_published`
                     // and its content only successor), every seeded item is
                     // in both, and the planner picks either on cost alone.
                     // Asserting one by name asserted that pick.
@@ -164,7 +164,7 @@ fn relationship_gathers_keep_their_indexes() {
                     // index the planner prefers above.
                     let mut tx = pool.begin().await.unwrap();
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                        "DROP INDEX {schema}.idx_item_author_published_created"
+                        "DROP INDEX {schema}.idx_item_listed_author_published"
                     )))
                     .execute(&mut *tx)
                     .await
@@ -184,14 +184,14 @@ fn relationship_gathers_keep_their_indexes() {
                                 && index.as_deref()
                                     == Some("idx_item_author_content_published_created")
                         }),
-                        "{cohort} {name}: without idx_item_author_published_created, item \
+                        "{cohort} {name}: without idx_item_listed_author_published, item \
                          is not read through idx_item_author_content_published_created: \
                          {alone_scans:?}"
                     );
                     &["bench_follow_key"]
                 } else {
                     &[
-                        "idx_item_created",
+                        "idx_item_content_created",
                         "bench_follow_key",
                         "bench_follow_term_key",
                         "bench_item_term_by_term",

@@ -157,7 +157,7 @@ shape was not run for it. What it costs to set up, at 1M items of the type:
   the whole copy. Per type with any marked field: a B-tree on `created
   WHERE type = 'T'`. A tag, an `OR` or a field that is not marked has no
   index ordered by `created`. A listing on one of those, newest first, used
-  to walk `idx_item_created`, which holds every type's items. At a million
+  to walk `idx_item_content_created`, which holds every type's items. At a million
   items of the type and a million of others, a common tag (5.6% of items)
   visited 63,000 index entries for its 1,000-row access window; now it
   visits 21,000, in 35 ms instead of 58.
