@@ -5159,6 +5159,38 @@ impl ItemService {
         self.check_access_inner(item, operation, user, None).await
     }
 
+    /// Whether group rules let `user` do `operation` to `item`: false where
+    /// they deny it or cannot be read, true where they allow it or do not
+    /// govern it. No other step of the access rule is asked, so the answer
+    /// asks no plugin and may be had while one decides access.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the group types.
+    pub async fn groups_allow(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<bool> {
+        use crate::access::{AccessFacts, ItemFacts, StageFacts, ViewerFacts, decide};
+        let facts = AccessFacts {
+            operation: operation.to_string(),
+            viewer: ViewerFacts::of(user),
+            item: ItemFacts::of(item),
+            stage: StageFacts::live(),
+            groups: self
+                .inner
+                .groups
+                .access_facts(item, operation, user)
+                .await?,
+            plugins: Vec::new(),
+        };
+        Ok(decide::step_bypass(&facts)
+            .or_else(|| decide::step_groups(&facts))
+            .is_none_or(|d| d.allowed))
+    }
+
     /// The group access rule source (B298a) this service checks with.
     pub fn group_rules(&self) -> &crate::group::GroupRules {
         &self.inner.groups
