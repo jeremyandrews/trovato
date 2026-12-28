@@ -3352,6 +3352,27 @@ who may edit the field.
 
 ---
 
+### Tags of the site's own vocabularies
+
+The same interface finds and adds tags, in the site's own vocabularies and in
+those of the owners the plugin declares. No plugin reads the tag tables.
+
+```rust
+use trovato_sdk::types::{AddTagRequest, FindTagsRequest};
+
+// By id, slug or label; a label matches whatever its case.
+let tags = host::find_tags(&FindTagsRequest::new("topics").slugs(["rust"]))?;
+// As the acting user. The tag there is, or a new one.
+let added = host::add_tag(&AddTagRequest::new("topics", "Garbage collection"))?;
+let (id, new) = (&added.tag.id, added.created);
+```
+
+Finding needs no permission, as a term's page needs none. Adding is decided as
+the add-term screen decides it: the user holds `administer categories`, or, for
+a vocabulary of the site's own, `create category terms`; else `-93`. The new tag
+is audited, clears the caches and runs `tap_categories_term_insert` as one added on
+the screen does. The workflow stages are never reached.
+
 ## Page builder components
 
 A plugin can add components to the page builder (the `trovato_page_builder`

@@ -306,6 +306,19 @@
 //!   - `-90`: the owner type is not one this plugin declared
 //!   - `≥ 0`: bytes written (a JSON array of vocabularies)
 //!
+//! - **`find-tags(req_ptr, req_len, out_ptr, out_max_len) → i32`** (BG172)
+//!   - `-1`, `-2`, `-3`, `-10`, `-12`, `-14` as for `create-owned`
+//!   - `-90`: the vocabulary is another owner type's
+//!   - `-91`: more than 1,000 ids, slugs and labels
+//!   - `-94`: no such vocabulary on this site ([`ERR_VOCABULARY_NOT_FOUND`])
+//!   - `≥ 0`: bytes written (a JSON array of tags)
+//!
+//! - **`add-tag(req_ptr, req_len, out_ptr, out_max_len) → i32`** (BG172)
+//!   - as `find-tags`, but `-91`: the label or the slug is not valid
+//!   - `-93`: the acting user may not add a tag here ([`ERR_VOCABULARY_DENIED`])
+//!   - `-115`: another tag has this slug ([`ERR_VOCABULARY_TAG_EXISTS`])
+//!   - `≥ 0`: bytes written (the tag as JSON, with `created`)
+//!
 //! ## Crypto API JWT signing (`trovato:kernel/crypto-api` `sign-jwt-es256`)
 //!
 //! Added by B273 in 0.106.0: a new function in the existing `crypto-api`
@@ -674,6 +687,24 @@ pub const ERR_VOCABULARY_INVALID: i32 = -91;
 ///
 /// Added by B108 in 0.105.0.
 pub const ERR_VOCABULARY_EXISTS: i32 = -92;
+
+/// The acting user may not add a tag to this vocabulary: they hold neither
+/// `administer categories` nor, for one of the site's own, `create category
+/// terms`.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOCABULARY_DENIED: i32 = -93;
+
+/// This site has no vocabulary with this id, or it is the workflow stages',
+/// whose tags are not a plugin's to read or add.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOCABULARY_NOT_FOUND: i32 = -94;
+
+/// Another tag of the vocabulary has the slug asked for.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOCABULARY_TAG_EXISTS: i32 = -115;
 
 // =============================================================================
 // Crypto API JWT signing errors (`trovato:kernel/crypto-api` `sign-jwt-es256`)
