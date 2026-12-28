@@ -72,8 +72,15 @@ const SORTS: [(&str, &str, &str, &str); 5] = [
 // The sites
 // =============================================================================
 
-/// The site every test but the plans' shares.
+/// The site the tests share, but those with one of their own.
 fn site() -> &'static TestApp {
+    static SITE: OnceLock<TestApp> = OnceLock::new();
+    on(&SITE)
+}
+
+/// The site whose media nobody else adds or removes while its pages are walked:
+/// the library is live, so another test's media item leaving moves its pages.
+fn walked_site() -> &'static TestApp {
     static SITE: OnceLock<TestApp> = OnceLock::new();
     on(&SITE)
 }
@@ -309,7 +316,7 @@ async fn walk(app: &TestApp, path: String, rel: &str, cookies: &str) -> (Vec<Vec
 #[test]
 fn every_sort_pages_through_every_row_once() {
     run_test(async {
-        let app = site();
+        let app = walked_site();
         let (author, cookies) = holder(app, &[OVERVIEW]).await;
         let mut mine: HashSet<Uuid> = HashSet::new();
         for n in 0..120_i64 {
