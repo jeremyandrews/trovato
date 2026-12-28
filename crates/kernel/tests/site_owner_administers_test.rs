@@ -1087,12 +1087,13 @@ fn an_owner_gains_nothing_beyond_their_site() {
         let a = seed_site("b656f").await;
         let b = seed_site("b656g").await;
         let app = app();
-        // An account of A's own name, so B has none of it.
-        person(&a, "alice", &["owner"]).await;
+        // An account of A's own name, so B has none of it. A name of this run's
+        // own: each run fails to sign in with it on the network host, which
+        // locks a name after enough failures.
+        let alice = format!("alice-{}", suffix());
+        person(&a, &alice, &["owner"]).await;
         for host in [NETWORK_HOST, b.host.as_str()] {
-            let (status, _) = Browser::anonymous(host)
-                .try_sign_in("alice", PASSWORD)
-                .await;
+            let (status, _) = Browser::anonymous(host).try_sign_in(&alice, PASSWORD).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}");
         }
         // A's session and A's token are worth nothing on another host.
@@ -1346,6 +1347,19 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
     });
 }
 
+/// A connection waiting for a lock that `pid` holds. `watch` is a connection
+/// the test took before anything waited: the sites other tests make meanwhile
+/// queue behind the delete, and may hold every other one of the pool.
+async fn blocked_by(watch: &mut sqlx::PgConnection, pid: i32) -> Option<i32> {
+    sqlx::query_scalar(
+        "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+    )
+    .bind(pid)
+    .fetch_optional(watch)
+    .await
+    .unwrap()
+}
+
 /// A network type deleted while a site is being made leaves the new site's
 /// roles no grant: the delete waits for the site, and takes the grants with
 /// the type.
@@ -1359,6 +1373,7 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
 
         // The new site's host name, held so its making stops at it: after its
         // `system` role is granted, before it commits.
+        let mut watch = app.db.acquire().await.unwrap();
         let mut held_name = app.db.begin().await.unwrap();
         sqlx::query(
             "INSERT INTO tenant_domain (id, tenant_id, hostname, is_primary, created) \
@@ -1373,15 +1388,6 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
             .fetch_one(&mut *held_name)
             .await
             .unwrap();
-        let blocked_by = async |pid: i32| -> Option<i32> {
-            sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
-            )
-            .bind(pid)
-            .fetch_optional(&app.db)
-            .await
-            .unwrap()
-        };
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(20));
 
         let (db, name) = (app.db.clone(), machine.clone());
@@ -1399,7 +1405,7 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
             .await
         });
         let maker = loop {
-            if let Some(pid) = blocked_by(holder).await {
+            if let Some(pid) = blocked_by(&mut watch, holder).await {
                 break pid;
             }
             assert!(!making.is_finished(), "the site waits for its host name");
@@ -1409,7 +1415,7 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
         let (db, kind) = (app.db.clone(), network.clone());
         let deleting =
             tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
-        while !deleting.is_finished() && blocked_by(maker).await.is_none() {
+        while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }
         held_name.rollback().await.unwrap();
@@ -1442,12 +1448,15 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
     run_test(async {
         let app = app();
         let a = seed_site("b660q").await;
+        let named = seed_site("b660s").await;
         let machine = format!("b660r-{}", suffix());
 
         // The type, and the new site's machine name, on a transaction of their
         // own: the making stops at the name after it has locked the types it can
         // see, which this one is not among. The type goes in first, before
-        // anything waits, so it queues behind no other test's lock.
+        // anything waits, so it queues behind no other test's lock. The name is
+        // held by renaming a site there is: a site's row put in by hand would
+        // be granted the types there are without the lock that making one takes.
         let network = format!("b660_brief_{}", suffix());
         let kind = network.clone();
         defer_cleanup(move || async move {
@@ -1457,8 +1466,7 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
                 .await
                 .expect("remove the network type");
         });
-        let holding = Uuid::new_v4();
-        remove_site_on_exit(holding);
+        let mut watch = app.db.acquire().await.unwrap();
         let mut held_machine = app.db.begin().await.unwrap();
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
@@ -1468,15 +1476,13 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         .execute(&mut *held_machine)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO tenant (id, name, machine_name, status, created) \
-             VALUES ($1, 'b660r', $2, TRUE, 0)",
-        )
-        .bind(holding)
-        .bind(&machine)
-        .execute(&mut *held_machine)
-        .await
-        .unwrap();
+        let rename = "UPDATE tenant SET machine_name = $2 WHERE id = $1";
+        sqlx::query(rename)
+            .bind(named.tenant)
+            .bind(&machine)
+            .execute(&mut *held_machine)
+            .await
+            .unwrap();
         // The host name, held apart: the making stops there again, once its
         // `system` role is granted and before it commits.
         let mut held_host = app.db.begin().await.unwrap();
@@ -1498,15 +1504,6 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
             .fetch_one(&mut *held_host)
             .await
             .unwrap();
-        let blocked_by = async |pid: i32| -> Option<i32> {
-            sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
-            )
-            .bind(pid)
-            .fetch_optional(&app.db)
-            .await
-            .unwrap()
-        };
         let pause = || tokio::time::sleep(std::time::Duration::from_millis(20));
 
         let (db, name) = (app.db.clone(), machine.clone());
@@ -1523,21 +1520,21 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
             )
             .await
         });
-        while blocked_by(machine_holder).await.is_none() {
+        while blocked_by(&mut watch, machine_holder).await.is_none() {
             assert!(!making.is_finished(), "the site waits for its machine name");
             pause().await;
         }
         // One commit frees the name and shows the type, so the making goes on to
         // grant a type it never locked.
-        sqlx::query("UPDATE tenant SET machine_name = $2 WHERE id = $1")
-            .bind(holding)
-            .bind(format!("{machine}-held"))
+        sqlx::query(rename)
+            .bind(named.tenant)
+            .bind(&named.machine)
             .execute(&mut *held_machine)
             .await
             .unwrap();
         held_machine.commit().await.unwrap();
         let maker = loop {
-            if let Some(pid) = blocked_by(host_holder).await {
+            if let Some(pid) = blocked_by(&mut watch, host_holder).await {
                 break pid;
             }
             assert!(!making.is_finished(), "the site waits for its host name");
@@ -1547,7 +1544,7 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         let (db, kind) = (app.db.clone(), network.clone());
         let deleting =
             tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
-        while !deleting.is_finished() && blocked_by(maker).await.is_none() {
+        while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }
         held_host.rollback().await.unwrap();
@@ -1557,9 +1554,10 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
 
         let left: Vec<String> = sqlx::query_scalar(
             "SELECT r.machine_name FROM role_permissions p JOIN roles r ON r.id = p.role_id \
-             WHERE p.permission = $1",
+             WHERE p.permission = $1 AND r.tenant_id = $2",
         )
         .bind(format!("create {network} content"))
+        .bind(created.tenant.id)
         .fetch_all(&app.db)
         .await
         .unwrap();
