@@ -142,11 +142,14 @@ fn check_rules(
     )
 }
 
-/// When the items a write's `Link` fields name are looked up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinkTargets {
-    /// With the rest of the check: the item must be there.
-    Now,
+/// When the items a write's `Link` and `Media` fields name are looked up, and
+/// for whom.
+#[derive(Clone, Copy)]
+pub(crate) enum LinkTargets<'a> {
+    /// With the rest of the check: the item must be there, and a media item
+    /// must be one this writer may view (`ItemService` decides that part). `None`
+    /// for a comment written from a subject and a body, which name no media.
+    Now(Option<&'a crate::tap::UserContext>),
     /// By the caller, once everything it writes is stored: an import, whose
     /// record may name an item a later one brings.
     Later,
@@ -164,7 +167,7 @@ async fn check_values_in(
     previous: Option<&Value>,
     titles: Titles<'_>,
     kinds: &FieldKinds,
-    links: LinkTargets,
+    links: LinkTargets<'_>,
 ) -> Result<HashMap<Uuid, String>> {
     let ids = field_values::category_tag_ids(fields, definitions, previous);
     let categories = field_values::tag_categories(conn, &ids).await?;
@@ -177,7 +180,7 @@ async fn check_values_in(
         &categories,
         kinds,
     );
-    if links == LinkTargets::Now {
+    if matches!(links, LinkTargets::Now(_)) {
         let targets = field_values::link_targets(fields, definitions, previous);
         errors.extend(field_values::check_link_targets(conn, &targets, &Default::default()).await?);
     }
@@ -215,7 +218,7 @@ pub(crate) async fn check_item(
     fields: &mut Value,
     previous: Option<&Value>,
     titles: Titles<'_>,
-    links: LinkTargets,
+    links: LinkTargets<'_>,
 ) -> Result<LockedCheck> {
     let mut conn = if kinds.is_empty() {
         conn

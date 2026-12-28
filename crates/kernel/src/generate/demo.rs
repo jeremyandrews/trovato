@@ -234,12 +234,15 @@ pub fn fields() -> Vec<FieldDefinition> {
         field.settings = serde_json::json!({ "constraints": constraints });
         field
     };
+    // The demo's pictures are files (`generate`), as sites of 1.x have them.
+    #[allow(deprecated)]
+    let image = FieldType::File;
     vec![
         FieldDefinition::new("field_body", FieldType::TextLong)
             .required()
             .label("Body"),
         FieldDefinition::new("field_blocks", FieldType::Blocks).label("Blocks"),
-        FieldDefinition::new("field_image", FieldType::File).label("Image"),
+        FieldDefinition::new("field_image", image).label("Image"),
         text("field_place", "Place", 120, serde_json::json!({})),
         text("field_conditions", "Conditions", 60, serde_json::json!({})),
         text(

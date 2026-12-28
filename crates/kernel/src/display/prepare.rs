@@ -9,7 +9,7 @@
 //! plugin.
 
 use serde_json::{Map, Value, json};
-use trovato_sdk::types::{FieldDefinition, FieldType};
+use trovato_sdk::types::FieldDefinition;
 
 use super::format::{self, Unit};
 use super::plan::{DisplayInput, ItemData};
@@ -276,6 +276,49 @@ fn images(
         .collect()
 }
 
+/// The media items of `values` the viewer may see, for the `media` look, each
+/// by its `kind`: an `image` as [`images`] prepares it, `audio`, `video`, or
+/// `link` for a document and a remote video.
+fn media(
+    input: &DisplayInput<'_>,
+    field: &str,
+    settings: &Map<String, Value>,
+    values: &[Value],
+) -> Vec<Value> {
+    values
+        .iter()
+        .flat_map(|v| crate::content::file_refs::uuid_values(Some(v)))
+        .filter_map(|id| Some((id, input.support.files.get(&id)?)))
+        .filter_map(|(id, media)| {
+            let text = |key: &str| media.get(key).and_then(Value::as_str).filter(|t| !t.is_empty());
+            let mime = text("mime").unwrap_or_default();
+            if mime.starts_with("image/") {
+                let id = Value::String(id.to_string());
+                let mut image = images(input, &[id], settings, input.context.image_sizes()).pop()?;
+                image["kind"] = "image".into();
+                return Some(image);
+            }
+            let kind = match mime.split('/').next() {
+                Some("audio") => "audio",
+                Some("video") => "video",
+                _ => "link",
+            };
+            let transcript = media.get("transcript").and_then(caption);
+            // Unique on a page that shows the media item on several items.
+            let place = input.item.id.unwrap_or_default();
+            Some(json!({
+                "kind": kind,
+                "url": text("url")?,
+                "mime": mime,
+                "name": text("name").or_else(|| text("filename"))?,
+                "size_text": media.get("size").and_then(Value::as_i64).map(super::looks::human_size),
+                "transcript_id": transcript.as_ref().map(|_| format!("transcript-{place}-{field}-{id}")),
+                "html": transcript,
+            }))
+        })
+        .collect()
+}
+
 /// The values `look` draws for one field of `input.item`, `values` being
 /// the stored values after the field's `values` setting cut them, `value`
 /// the whole stored value. `None` for a look this module does not prepare.
@@ -286,6 +329,22 @@ pub fn prepare(
     definition: Option<&FieldDefinition>,
     values: &[Value],
 ) -> Option<Prepared> {
+    // An image look on a `Media` field draws through the field's image style
+    // unless the look chooses for itself.
+    let styled = definition
+        .and_then(crate::content::media_field::image_style)
+        .filter(|_| definition.is_some_and(crate::content::media_field::is_media_field))
+        .filter(|_| {
+            text_setting(settings, "image_style", "").is_empty()
+                && text_setting(settings, "image_set", "").is_empty()
+        })
+        .map(|style| {
+            let mut settings = settings.clone();
+            settings.insert("image_style".into(), style.into());
+            settings
+        });
+    let settings = styled.as_ref().unwrap_or(settings);
+    let field = definition.map_or("", |d| d.field_name.as_str());
     let locale = input.locale;
     let item = input.item;
     let support = input.support;
@@ -500,6 +559,8 @@ pub fn prepare(
                 .iter()
                 .flat_map(|v| crate::content::file_refs::file_field_values(Some(v)))
                 .filter_map(|id| support.files.get(&id))
+                // A remote media item has an address and no file.
+                .filter(|file| file.get("filename").is_some_and(Value::is_string))
                 .map(|file| {
                     let mut file = file.clone();
                     if let Some(size) = file.get("size").and_then(Value::as_i64) {
@@ -538,6 +599,7 @@ pub fn prepare(
                 })
                 .collect()
         }
+        "media" => media(input, field, settings, values),
         "image" | "image_background" | "image_url" => {
             let caption = sibling(input, settings, "caption_field").and_then(stored_text);
             images(input, values, settings, input.context.image_sizes())
@@ -662,11 +724,6 @@ pub fn pseudo_label(name: &str) -> String {
         _ => "Excerpt",
     };
     crate::i18n::text(source, &[])
-}
-
-/// Whether `definition` is a field the image looks may draw.
-pub fn is_file_field(definition: Option<&FieldDefinition>) -> bool {
-    matches!(definition.map(|d| &d.field_type), Some(FieldType::File))
 }
 
 /// Stored values of one field, one per value: a list's entries, or the

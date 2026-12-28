@@ -178,6 +178,7 @@ impl MediaSource {
     }
 
     /// Whether a field of type `field_type` can be this source's field.
+    #[allow(deprecated)] // A media type names its file by a `File` field, for all of 1.x.
     fn takes(&self, field_type: &FieldType) -> bool {
         match self.field {
             SourceField::File => matches!(field_type, FieldType::File),

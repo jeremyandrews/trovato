@@ -137,6 +137,14 @@ pub(crate) fn uuid_values(value: Option<&serde_json::Value>) -> Vec<Uuid> {
         .collect()
 }
 
+/// Whether `field` is a `File` field. The one place the kernel asks: `File` is
+/// deprecated for new fields (use `Media`), and its values are read, served and
+/// drawn as ever for all of 1.x.
+#[allow(deprecated)]
+pub(crate) fn is_file_field(field: &FieldDefinition) -> bool {
+    matches!(field.field_type, FieldType::File)
+}
+
 /// Every file id the File fields of `fields` name, sorted and without
 /// repeats, given the item type's field definitions. Only File fields are
 /// read: unlike [`extract_file_references`], no string is scanned for file
@@ -147,7 +155,7 @@ pub(crate) fn file_field_ids_in(
 ) -> Vec<Uuid> {
     let ids: BTreeSet<Uuid> = definitions
         .iter()
-        .filter(|d| matches!(d.field_type, FieldType::File))
+        .filter(|d| is_file_field(d))
         .flat_map(|d| file_field_values(fields.get(&d.field_name)))
         .collect();
     ids.into_iter().collect()
@@ -356,10 +364,7 @@ pub(crate) fn remove_erased_references(
     let Some(map) = fields.as_object_mut() else {
         return;
     };
-    for definition in definitions
-        .iter()
-        .filter(|d| matches!(d.field_type, FieldType::File))
-    {
+    for definition in definitions.iter().filter(|d| is_file_field(d)) {
         let Some(value) = map.get_mut(&definition.field_name) else {
             continue;
         };
@@ -377,6 +382,8 @@ pub(crate) fn remove_erased_references(
 }
 
 #[cfg(test)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x.
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

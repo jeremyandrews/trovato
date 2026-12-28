@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! Performance tests: what each page costs, in exact counts (BG14).
 //!
 //! Each test loads one page of a generated site (see `common::perf`) as each

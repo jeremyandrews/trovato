@@ -1696,7 +1696,7 @@ impl ItemService {
                     status: Some(input.status.unwrap_or(1)),
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
         // A comment is placed on its host and a menu link in its menu, which
@@ -2739,6 +2739,14 @@ impl ItemService {
                     &Default::default(),
                 )
                 .await?;
+                drop(conn);
+                self.authorize_new_media(
+                    &checked,
+                    &definitions,
+                    stored.as_ref().or(Some(&item.fields)),
+                    user,
+                )
+                .await?;
                 Some(checked)
             }
             None => None,
@@ -3667,7 +3675,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
-                        LinkTargets::Now,
+                        LinkTargets::Now(Some(user)),
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -4013,14 +4021,16 @@ impl ItemService {
     /// read gives the type's media settings when it is a media type.
     /// ([`crate::content::media`]), returned third, and the name of its kind,
     /// fourth (`None` for a type that is not there, or a write of no fields).
-    /// `links` says whether the items its `Link` fields name are looked up now.
+    /// `links` says whether the items its `Link` and `Media` fields name are
+    /// looked up now, and who writes: a media item the write adds to a `Media`
+    /// field must be one that writer may view ([`Self::authorize_new_media`]).
     pub(super) async fn checked_file_references(
         &self,
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
-        links: LinkTargets,
+        links: LinkTargets<'_>,
     ) -> Result<(
         FileReferences,
         LockedCheck,
@@ -4054,12 +4064,66 @@ impl ItemService {
             links,
         )
         .await?;
+        if let LinkTargets::Now(Some(writer)) = links {
+            self.authorize_new_media(fields, locked.definitions(), previous, writer)
+                .await?;
+        }
         Ok((
             file_refs::extract_file_references(fields, locked.definitions()),
             locked,
             media,
             kind,
         ))
+    }
+
+    /// Refuse a write that adds to a `Media` field a media item `writer` may not
+    /// view, in the words of one that is not there: whether it exists is not
+    /// theirs to learn. One the field names already in `previous` is not decided
+    /// again ([`super::field_values::link_targets`]): losing sight of a picture
+    /// does not make its page unsaveable.
+    ///
+    /// No statement for a write that adds none, or for a writer who sees every
+    /// media item of the site; else one for the items and those
+    /// [`Self::access_batch`] decides them with.
+    ///
+    /// # Errors
+    ///
+    /// [`super::InvalidFieldValues`] naming each, or the lookup's failure.
+    pub(super) async fn authorize_new_media(
+        &self,
+        fields: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+        previous: Option<&serde_json::Value>,
+        writer: &UserContext,
+    ) -> Result<()> {
+        let added: Vec<_> = super::field_values::link_targets(fields, definitions, previous)
+            .into_iter()
+            .filter(|target| target.media.is_some())
+            .collect();
+        if added.is_empty()
+            || writer.is_admin()
+            || crate::access::media::sees_all_media(&crate::access::ViewerFacts::of(writer))
+        {
+            return Ok(());
+        }
+        let ids: Vec<Uuid> = added.iter().map(|target| target.item).collect();
+        let items = Item::find_by_ids(&self.inner.pool, &ids).await?;
+        let allowed = self.access_batch(&items, "view", writer).await;
+        let viewable: HashSet<Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| allowed.then_some(item.id))
+            .collect();
+        let refused: Vec<_> = added
+            .iter()
+            .filter(|target| !viewable.contains(&target.item))
+            .map(super::field_values::LinkTarget::refusal)
+            .collect();
+        if refused.is_empty() {
+            return Ok(());
+        }
+        warn!(user_id = %writer.id, "write refused: it names media the user may not view");
+        Err(super::InvalidFieldValues(refused).into())
     }
 
     /// Refuse a write that adds a reference to a file `user` may not be served

@@ -138,6 +138,9 @@ pub fn field_definition_problem(field: &FieldDefinition) -> Option<String> {
     if let Err(problem) = crate::content::field_limits::FieldLimits::check(&field.settings) {
         return Some(problem.to_string());
     }
+    if let Some(problem) = crate::content::media_field::settings_problem(field) {
+        return Some(problem);
+    }
     crate::content::constraints::definition_problem(field)
 }
 
@@ -318,7 +321,7 @@ pub fn check_field_values(
     errors
 }
 
-/// An item a `Link` field of a write names, with the field that does.
+/// An item a `Link` or `Media` field of a write names, with the field that does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkTarget {
     /// The field's machine name.
@@ -327,72 +330,158 @@ pub struct LinkTarget {
     pub label: String,
     /// The item it names.
     pub item: Uuid,
+    /// For a `Media` field, the media types it takes, none for every type;
+    /// `None` for a link.
+    pub media: Option<Vec<String>>,
+}
+
+/// An item of the site a write names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedItem {
+    /// Its kind's code ([`crate::content::kind`]).
+    pub kind: i16,
+    /// Its type's machine name.
+    pub item_type: String,
 }
 
 impl LinkTarget {
-    /// The refusal of a link whose item is none a link of the site may name.
+    /// Why the field may not name `found`, what the site has under this id
+    /// (`None`: nothing), or `None` when it may.
+    ///
+    /// A link leads to any item but a comment or a menu link, which have no
+    /// page of their own. A media field names a media item of a type it takes.
+    pub fn problem(&self, found: Option<&NamedItem>) -> Option<FieldValueError> {
+        use crate::content::kind::{COMMENT_CODE, MEDIA_CODE, MENU_LINK_CODE};
+        match (&self.media, found) {
+            (None, Some(item)) if ![COMMENT_CODE, MENU_LINK_CODE].contains(&item.kind) => None,
+            (Some(types), Some(item)) if item.kind == MEDIA_CODE => {
+                self.type_problem(types, &item.item_type)
+            }
+            _ => Some(self.refusal()),
+        }
+    }
+
+    /// The refusal of an item that the field may not name because the site has
+    /// no such item, or has one the writer may not see: the two answers are
+    /// the same.
     pub fn refusal(&self) -> FieldValueError {
+        let what = match &self.media {
+            None => "is not an item of this site that a link can lead to",
+            Some(_) => "is not a media item of this site that you can use",
+        };
         FieldValueError::on_field(
             &self.field,
-            format!(
-                "{}: {} is not an item of this site that a link can lead to.",
-                self.label, self.item
-            ),
+            format!("{}: {} {what}.", self.label, self.item),
         )
+    }
+
+    /// The refusal of a media item of the type `found`, when the field takes
+    /// `types` and that is none of them.
+    fn type_problem(&self, types: &[String], found: &str) -> Option<FieldValueError> {
+        (!types.is_empty() && !types.iter().any(|t| t == found)).then(|| {
+            FieldValueError::on_field(
+                &self.field,
+                format!(
+                    "{}: {} is a media item of the type '{found}'; this field takes: {}.",
+                    self.label,
+                    self.item,
+                    types.join(", ")
+                ),
+            )
+        })
+    }
+
+    /// [`Self::problem`] of an item the caller vouches for, one a config set
+    /// brings, of the type `item_type`: only a media item's type is judged.
+    pub fn known_problem(&self, item_type: &str) -> Option<FieldValueError> {
+        self.type_problem(self.media.as_deref()?, item_type)
+    }
+
+    /// Take the item out of the values `fields` holds: a link is its field's
+    /// value and goes with it, a media item leaves the others the field names.
+    pub fn take_out(&self, fields: &mut serde_json::Map<String, Value>) {
+        if self.media.is_some()
+            && let Some(Value::Array(values)) = fields.get_mut(&self.field)
+        {
+            values.retain(|v| crate::content::media_field::ids(Some(v)) != [self.item]);
+        } else {
+            fields.remove(&self.field);
+        }
     }
 }
 
 /// The items the `Link` fields of `fields` name (`target_item`), of the fields
-/// the write changes, for one lookup ([`linkable_items`]).
+/// the write changes, and the media items its `Media` fields name that the
+/// field did not name before, for one lookup ([`named_items`]).
+///
+/// A media item the field already names is not judged again, whatever else the
+/// write does to the field: a page whose picture is gone stays editable.
 pub fn link_targets(
     fields: &Value,
     definitions: &[FieldDefinition],
     previous: Option<&Value>,
 ) -> Vec<LinkTarget> {
-    definitions
-        .iter()
-        .filter(|d| matches!(d.field_type, FieldType::Link))
-        .filter(|d| is_written(&d.field_name, fields, previous))
-        .flat_map(|d| {
-            crate::content::field_value::form_values(fields.get(&d.field_name))
-                .into_iter()
-                .filter_map(crate::content::field_value::link_target)
-                .map(|item| LinkTarget {
-                    field: d.field_name.clone(),
-                    label: d.label.clone(),
-                    item,
-                })
-        })
-        .collect()
+    let mut targets = Vec::new();
+    for d in definitions {
+        if !is_written(&d.field_name, fields, previous) {
+            continue;
+        }
+        let (items, media): (Vec<Uuid>, _) = match d.field_type {
+            FieldType::Link => (
+                crate::content::field_value::form_values(fields.get(&d.field_name))
+                    .into_iter()
+                    .filter_map(crate::content::field_value::link_target)
+                    .collect(),
+                None,
+            ),
+            FieldType::Media => {
+                let had = previous.map_or_else(Default::default, |p| {
+                    crate::content::media_field::ids(p.get(&d.field_name))
+                });
+                (
+                    crate::content::media_field::ids(fields.get(&d.field_name))
+                        .into_iter()
+                        .filter(|id| !had.contains(id))
+                        .collect(),
+                    Some(crate::content::media_field::allowed_types(d)),
+                )
+            }
+            _ => continue,
+        };
+        targets.extend(items.into_iter().map(|item| LinkTarget {
+            field: d.field_name.clone(),
+            label: d.label.clone(),
+            item,
+            media: media.clone(),
+        }));
+    }
+    targets
 }
 
-/// Which of `ids` a `Link` of the site written now may name, in one query: the
-/// items of that site, except comments and menu links, which have no page of
-/// their own to lead to.
-pub async fn linkable_items(
+/// Those of `ids` that are items of the site written now, in one query.
+pub async fn named_items(
     conn: &mut PgConnection,
     ids: &[Uuid],
-) -> Result<std::collections::HashSet<Uuid>> {
+) -> Result<HashMap<Uuid, NamedItem>> {
     if ids.is_empty() {
         return Ok(Default::default());
     }
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM item WHERE id = ANY($1) AND tenant_id = $2 AND kind NOT IN ($3, $4)",
-    )
-    .bind(ids)
-    // The site a write stores its rows on, also outside a request's scope.
-    .bind(crate::tenant_scope::write_tenant())
-    .bind(crate::content::kind::COMMENT_CODE)
-    .bind(crate::content::kind::MENU_LINK_CODE)
-    .fetch_all(conn)
-    .await
-    .context("failed to look up the items the links name")?;
-    Ok(ids.into_iter().collect())
+    let rows: Vec<(Uuid, i16, String)> = sqlx::query_as("SELECT id, kind, type FROM item WHERE id = ANY($1) AND tenant_id = $2")
+            .bind(ids)
+            // The site a write stores its rows on, also outside a request's scope.
+            .bind(crate::tenant_scope::write_tenant())
+            .fetch_all(conn)
+            .await
+            .context("failed to look up the items a write names")?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, item_type)| (id, NamedItem { kind, item_type }))
+        .collect())
 }
 
-/// The refusals of the `targets` that no link may name, `known` being items
-/// the caller vouches for (those a config set brings). One query, and none
-/// when every target is known.
+/// The refusals of the `targets` that their fields may not name, `known` being
+/// items the caller vouches for (those a config set brings). One query, and
+/// none when every target is known.
 pub async fn check_link_targets(
     conn: &mut PgConnection,
     targets: &[LinkTarget],
@@ -403,16 +492,16 @@ pub async fn check_link_targets(
         .map(|t| t.item)
         .filter(|id| !known.contains(id))
         .collect();
-    let found = linkable_items(conn, &ids).await?;
+    let found = named_items(conn, &ids).await?;
     Ok(targets
         .iter()
-        .filter(|t| !known.contains(&t.item) && !found.contains(&t.item))
-        .map(LinkTarget::refusal)
+        .filter(|t| !known.contains(&t.item))
+        .filter_map(|t| t.problem(found.get(&t.item)))
         .collect())
 }
 
 /// Put the `Link` values of `fields` that name an item, or lead nowhere at all,
-/// in their stored shape and judge them, for a write that checks no field: an
+/// in their stored shape and judge them, with the values of `Media` fields, for a write that checks no field: an
 /// item stored on its own by a config storage, and a translation. A field of
 /// addresses alone is left as it is, whatever it holds, as these writes always
 /// left it: it is judged when it is shown. `previous` and `known` are as for
@@ -432,15 +521,16 @@ pub async fn check_links(
 ) -> Result<Vec<LinkTarget>> {
     let links: Vec<FieldDefinition> = definitions
         .iter()
-        .filter(|d| matches!(d.field_type, FieldType::Link))
-        .filter(|d| {
-            crate::content::field_value::form_values(fields.get(&d.field_name))
+        .filter(|d| match d.field_type {
+            FieldType::Media => fields.get(&d.field_name).is_some_and(|v| !v.is_null()),
+            FieldType::Link => crate::content::field_value::form_values(fields.get(&d.field_name))
                 .into_iter()
                 .filter_map(Value::as_object)
                 .any(|link| {
                     link.get("target_item").is_some_and(|id| !id.is_null())
                         || !link.contains_key("uri")
-                })
+                }),
+            _ => false,
         })
         .cloned()
         .collect();

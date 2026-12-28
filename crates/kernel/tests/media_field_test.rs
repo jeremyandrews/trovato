@@ -121,6 +121,22 @@ async fn build_site() -> TestApp {
         .unwrap_or_else(|e| panic!("create {name}: {e:#}"));
     }
     app.state.content_types().reload_from_db().await.unwrap();
+
+    // A listing's lens shows no media field unless a site builder puts it there.
+    let fields = app
+        .state
+        .content_types()
+        .get(CARD)
+        .expect("the cards")
+        .fields;
+    let lens = serde_json::from_value(json!({
+        "fields": [{ "field": "title", "look": "title" }, { "field": "field_lead", "look": "media" }]
+    }))
+    .unwrap();
+    trovato_kernel::display::store::save(&app.db, CARD, "summary", &lens, &fields)
+        .await
+        .unwrap()
+        .expect("a lens with a media look");
     app
 }
 
