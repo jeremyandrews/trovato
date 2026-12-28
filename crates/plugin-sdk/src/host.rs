@@ -306,6 +306,10 @@ unsafe extern "C" {
         out_ptr: i32,
         out_max_len: i32,
     ) -> i32;
+    #[link_name = "find-tags"]
+    fn __find_tags(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+    #[link_name = "add-tag"]
+    fn __add_tag(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1994,6 +1998,59 @@ pub fn list_owned_vocabularies(
     serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
 }
 
+/// The tags of one vocabulary with the ids, slugs or labels `request` names,
+/// by label. Needs the `vocabulary` host interface.
+///
+/// It reaches the site's own vocabularies and those of the owners this plugin
+/// declares: any other owner's is
+/// [`ERR_VOCABULARY_OWNER_UNDECLARED`](crate::host_errors::ERR_VOCABULARY_OWNER_UNDECLARED),
+/// none at all
+/// [`ERR_VOCABULARY_NOT_FOUND`](crate::host_errors::ERR_VOCABULARY_NOT_FOUND).
+#[cfg(target_arch = "wasm32")]
+pub fn find_tags(request: &crate::types::FindTagsRequest) -> Result<Vec<crate::types::Tag>, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __find_tags(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Add a tag to a vocabulary, as the acting user, or find the one it has under
+/// this label. Needs the `vocabulary` host interface.
+///
+/// The user needs what the add-term screen needs, else
+/// [`ERR_VOCABULARY_DENIED`](crate::host_errors::ERR_VOCABULARY_DENIED); a slug
+/// another tag has is
+/// [`ERR_VOCABULARY_TAG_EXISTS`](crate::host_errors::ERR_VOCABULARY_TAG_EXISTS).
+#[cfg(target_arch = "wasm32")]
+pub fn add_tag(request: &crate::types::AddTagRequest) -> Result<crate::types::AddedTag, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __add_tag(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
 /// Set one of this plugin's precise timers (B278), replacing any of the same
 /// name. Needs the `timer` host interface. When it is due the kernel calls
 /// this plugin's `tap_timer`, once across every server.
@@ -2349,6 +2406,19 @@ pub fn list_owned_vocabularies(
     _owner_id: &str,
 ) -> Result<Vec<crate::types::Vocabulary>, i32> {
     Ok(Vec::new())
+}
+
+/// Find tags (stub for native testing): none.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_tags(_request: &crate::types::FindTagsRequest) -> Result<Vec<crate::types::Tag>, i32> {
+    Ok(Vec::new())
+}
+
+/// Add a tag (stub for native testing): there is no kernel, so nothing is
+/// added.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn add_tag(_request: &crate::types::AddTagRequest) -> Result<crate::types::AddedTag, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
 /// Set a timer (stub for native testing): there is no kernel, so nothing is

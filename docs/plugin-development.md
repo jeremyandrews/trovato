@@ -1669,6 +1669,14 @@ From cron or a queue worker an item query needs `item_background`. Every error
 code is in [plugin-error-codes.md](plugin-error-codes.md#query-errors), and
 the design is [plugin-query-surface.md](design/plugin-query-surface.md).
 
+Two columns of an item query are not in the `item` table. `comment_count` is
+how many comments a visitor of the item sees. `last_activity` is when the item
+was last changed or, if later, when the newest of those comments was made, so a
+"recent posts" list sorts by it instead of reading comments:
+`"sorts": [{"field": "last_activity", "direction": "desc"}]`. Either can be a
+field, a sort or a filter; `last_activity` is returned only when `fields` names
+it.
+
 `filter_groups` add `or` (and nested `and`) to a definition, at most three deep.
 Every grouped filter counts toward the 32. Over the plugin's own table,
 `group_by`, `aggregates` (`count`, `sum`, `min`, `max`, `avg`), `having` and
@@ -3343,6 +3351,27 @@ terms from site-wide vocabularies only. Either way, suggestions go only to a use
 who may edit the field.
 
 ---
+
+### Tags of the site's own vocabularies
+
+The same interface finds and adds tags, in the site's own vocabularies and in
+those of the owners the plugin declares. No plugin reads the tag tables.
+
+```rust
+use trovato_sdk::types::{AddTagRequest, FindTagsRequest};
+
+// By id, slug or label; a label matches whatever its case.
+let tags = host::find_tags(&FindTagsRequest::new("topics").slugs(["rust"]))?;
+// As the acting user. The tag there is, or a new one.
+let added = host::add_tag(&AddTagRequest::new("topics", "Garbage collection"))?;
+let (id, new) = (&added.tag.id, added.created);
+```
+
+Finding needs no permission, as a term's page needs none. Adding is decided as
+the add-term screen decides it: the user holds `administer categories`, or, for
+a vocabulary of the site's own, `create category terms`; else `-93`. The new tag
+is audited, clears the caches and runs `tap_categories_term_insert` as one added on
+the screen does. The workflow stages are never reached.
 
 ## Page builder components
 
