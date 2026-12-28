@@ -44,6 +44,11 @@ interface item-api {
     /// returned it): it is written only while that is still the item's latest
     /// revision, compared under the save's own row lock, else -69
     /// (ERR_ITEM_CHANGED) with nothing written. Added by BG11p9.
+    /// Either may name the item's web address in `address`, a path of the site
+    /// (`/my-topic`), set on the item's stage and in its language as the item
+    /// form's address field sets it. A kernel path and another page's address
+    /// are -78 (ERR_ITEM_ADDRESS_TAKEN), and what is no path -65, checked before
+    /// the write, with nothing written. Added by BG172.
     save-item: func(item-json: string) -> result<string, string>;
 
     /// Delete an item by ID. An id that names no item is -62

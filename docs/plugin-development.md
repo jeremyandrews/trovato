@@ -1563,6 +1563,12 @@ let moved = host::save_item(&json!({ "id": id, "stage": "curated" }))?;
 let judged = item.current_revision_id;
 let verdict = host::save_item(&json!({ "id": id, "status": 1, "expected_revision_id": judged }))?;
 
+// Give an item its web address, on a create or an update, as the item form's
+// address field does: a path on the item's stage and in its language. A kernel
+// path or another page's address is `ERR_ITEM_ADDRESS_TAKEN`, and what is no
+// path `ERR_ITEM_INVALID_FIELDS`, both before anything is written.
+let named = host::save_item(&json!({ "id": id, "address": "/my-topic" }))?;
+
 // Delete: `Err(ERR_ITEM_NOT_FOUND)` when no item has that id.
 host::delete_item(&id)?;
 
