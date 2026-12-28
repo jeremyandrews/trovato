@@ -912,9 +912,12 @@ fn empty_object() -> serde_json::Value {
 fn translation_error_code(e: &anyhow::Error) -> i32 {
     match e.downcast_ref::<TranslationRefused>() {
         Some(TranslationRefused::NoItem) => host_errors::ERR_ITEM_NOT_FOUND,
-        Some(TranslationRefused::Denied | TranslationRefused::Comment) => {
-            host_errors::ERR_ITEM_ACCESS_DENIED
-        }
+        Some(
+            TranslationRefused::Denied
+            | TranslationRefused::Comment
+            | TranslationRefused::Kind
+            | TranslationRefused::OfNoItem,
+        ) => host_errors::ERR_ITEM_ACCESS_DENIED,
         Some(
             TranslationRefused::Language
             | TranslationRefused::OwnLanguage

@@ -435,7 +435,7 @@ pub fn type_created_index_name(item_type: &str) -> String {
 }
 
 /// `CREATE INDEX CONCURRENTLY` for `item_type`'s index on `created`, partial
-/// on the type. `idx_item_created` covers every type, so a listing of one
+/// on the type. `idx_item_content_created` covers every type, so a listing of one
 /// type, newest first, with a condition no field index orders (a tag, an
 /// `OR`, a field not marked) visits every other type's items too; at half a
 /// million items of other types around a common tag, most of its work.

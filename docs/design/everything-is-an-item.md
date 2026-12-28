@@ -1216,7 +1216,7 @@ observe them on the scale fixture.
 | Per user limit within a window | `(tenant_id, author_id, type, created) WHERE kind = 3` | Index Only Scan on `created >= now - window`, Limit the limit: expired history and other sites are outside the range and never visited |
 | Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
-| Every content listing | its existing indexes, rebuilt with `WHERE kind = 0` where they serve listings (`idx_item_author_published_created`, the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
+| Every content listing | its existing indexes, rebuilt without translations where they serve listings (`idx_item_content_created` with `kind = 0`, the `idx_item_listed_*` with `kind <> 8`; done in BG167), the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
 | Comment search | GIN `(search_vector) WHERE kind = 1 AND status = 1` beside the existing one, made `WHERE kind = 0` | two Bitmap Index Scans, then the join on `host_id` |
 
 No statement uses `OFFSET`. Every pager that showed a total over a non-content
@@ -1667,8 +1667,9 @@ every kind is an item.
      subject, the body and the status that were judged.
    - The view `comment` is the gather base of that name, under the old columns,
      so a stored gather and the one `trovato_comments` seeds needed no rewrite.
-     An item gather of `kinds: ["comment"]` still lists nothing: the site rule in
-     SQL admits no comment.
+     An item gather of `kinds: ["comment"]` listed nothing then: the site rule in
+     SQL admits no comment. It lists them since BG172, each decided by the comment
+     rule after it is read, with the items they are on read once a batch.
    - A thread is paged by number up to 200 pages, and by first and next links
      past them. The moderation screen shows up to 200 pages.
    - 100,000 comments, half of them replies, moved in 28 seconds.
