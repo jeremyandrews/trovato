@@ -627,6 +627,27 @@ pub(crate) fn alt_sql(alias: &str) -> String {
     )
 }
 
+/// What a media item with the values `fields` says its picture shows, as
+/// [`alt_sql`] reads it from the row.
+pub(crate) fn alt_in(fields: &Value) -> Option<String> {
+    ALT_FIELDS
+        .iter()
+        .filter_map(|field| {
+            let value = &fields[*field];
+            value.get("value").unwrap_or(value).as_str()
+        })
+        .map(|words| words.trim_matches(' '))
+        .find(|words| !words.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let decorative = match &fields["decorative"] {
+                Value::String(said) => matches!(said.as_str(), "true" | "1"),
+                said => matches!(said.to_string().as_str(), "true" | "1"),
+            };
+            decorative.then(String::new)
+        })
+}
+
 /// What the media item of the file `file` says it shows ([`alt_sql`]), for a
 /// config export; `None` for a file with no media item.
 ///

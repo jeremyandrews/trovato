@@ -113,6 +113,8 @@ struct CachedType {
     def: ContentTypeDefinition,
     rules: Arc<TypeRules>,
     comments: CommentMode,
+    /// A media type's source and source field; `None` for any other type.
+    media: Option<crate::content::media::MediaTypeSettings>,
 }
 
 /// One edit of a field from the admin field form, applied in one write by
@@ -798,6 +800,27 @@ impl ContentTypeRegistry {
             .unwrap_or_default()
     }
 
+    /// Every media type the request sees, by label, with its source and source
+    /// field when its settings name them.
+    pub fn media_types(
+        &self,
+    ) -> Vec<(
+        ContentTypeDefinition,
+        Option<crate::content::media::MediaTypeSettings>,
+    )> {
+        let mut types: Vec<_> = self
+            .list()
+            .into_iter()
+            .filter(|t| self.kind_of(&t.machine_name) == crate::content::kind::MEDIA_KIND)
+            .map(|t| {
+                let media = self.cached_type(&t.machine_name).and_then(|c| c.media);
+                (t, media)
+            })
+            .collect();
+        types.sort_by_cached_key(|(t, _)| (t.label.to_lowercase(), t.machine_name.clone()));
+        types
+    }
+
     /// The fields of a type whose `operation` is limited, read from the loaded
     /// definition without counting a cache lookup: the field access decision
     /// asks on every read, and a page must not gain a lookup for it (B531).
@@ -926,6 +949,7 @@ impl ContentTypeRegistry {
             def,
             rules,
             comments: CommentSettings::of(Some(&row.settings)).mode,
+            media: crate::content::media::MediaTypeSettings::of(&row.settings),
         };
         match owner {
             Some(site) => self
