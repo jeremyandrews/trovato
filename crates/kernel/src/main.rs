@@ -1609,6 +1609,13 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
         "Applied {} kernel and {} plugin migration(s).",
         applied.kernel, applied.plugins
     );
+    if applied.plugins > 0 {
+        // Running servers read again which functions the database has.
+        println!(
+            "{}",
+            bump_from_cli(&config, &[CacheKind::SitePlugins]).await
+        );
+    }
     Ok(())
 }
 
@@ -2745,7 +2752,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             .into_iter()
             .collect();
         storage.set_field_kinds(
-            content::field_kinds::load_for_cli(&config.plugins_dirs, &enabled).await,
+            content::field_kinds::load_for_cli(&pool, &config.plugins_dirs, &enabled).await,
         );
     }
 

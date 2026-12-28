@@ -103,14 +103,29 @@ kind is refused, and so is changing a type's kind once it has items (a
 always `content`; a site's own type is content. `item_search_vector` returns an
 empty vector for a kind whose `item_kind.searchable` is false (all but `content` and `comment` as seeded).
 
-Every gather, feed and item listing in `models::Item` returns content only
-unless it asks for another kind. The predicate is the literal SQL text
+Every listing of the site's content (gathers, feeds, search, the sitemap, the
+static index, autocomplete, the dashboard, the listings in `models::Item`)
+returns content only unless it asks for another kind. The predicate is the literal SQL text
 `kind = 0` (`content::kind::listable_predicate()`), never a bound parameter, so
 a generic plan can still prove a partial index; it is added beside the site
 filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
 not listings and stay unfiltered. The design is in
-[everything-is-an-item.md](everything-is-an-item.md#item-kinds).
+[everything-is-an-item.md](everything-is-an-item.md#item-kinds), with
+[every statement over `item`](everything-is-an-item.md#every-statement-over-item)
+and why it is a listing or not.
+
+Three more things are content's alone:
+
+- **The address.** `/item/{id}` answers 404 for another kind, or 301 to the
+  address of a comment, a tag or a profile when the viewer may open it.
+- **The item taps.** A plugin hears of content, and of another kind only when
+  its manifest names it in `item_tap_kinds`
+  ([plugin-development.md](../plugin-development.md#items-of-other-kinds)).
+- **Stages.** A save in a stage, or a move to one, of an item of another kind
+  is refused with a message that names the kind (`content::kind::LiveOnly`):
+  on the form, 409 from the API, a conflict from MCP and
+  `ERR_ITEM_INVALID_FIELDS` from a plugin's `save-item`.
 
 ### Comment items
 
@@ -678,7 +693,7 @@ media`, and their own for anyone else signed in.
 | Gather | `GatherQueryBuilder::add_access_predicate`, `add_select_fields` | over approximation (group predicate; `status = 1` for an anonymous viewer whose role grants, read from `ROLE_GRANTS`, give nothing beyond the published fast path), then `check_access` |
 | `GET /api/v1/items`, MCP `list_items` | `ItemService::list_filtered` | over approximation of the published items (group predicate), then `check_access` |
 | `GET /api/v1/items/{type}` | `Item::list_of_type` | over approximation (group predicate), then `check_access` |
-| `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates` | over approximation of the published items (group predicate), then `check_access` |
+| `/api/v1/items/autocomplete` | `ItemService::title_prefix_candidates`; `reference_candidates` for a field whose declared target is a type of another kind | over approximation of the published items (content only, or the target's kind; group predicate), then `check_access`, and for media what the viewer may browse |
 | Front page | `Item::list_promoted` | over approximation (published, promoted, Live), then `check_access` |
 | Plugin `query-items` | `Item::list_filtered_on_stages` | over approximation (requested stages), then `check_access` for a user |
 | Series and book listings (plugins) | `trovato_series` `tap_item_view`, `trovato_book` `load_book`, `load_books`: plugin `query-raw` | over approximation (type, status, a JSON field, a plugin table), then `visible-items`, which decides each id with `ItemService::access_batch` |

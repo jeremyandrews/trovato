@@ -254,7 +254,12 @@ async fn compiled_from(
         return Ok(loaded);
     }
     let dir = dir.ok_or_else(|| LifecycleError::NotFound(plugin.to_string()))?;
-    Ok(state.plugin_runtime().compile_detached(dir).await?)
+    let compiled = state.plugin_runtime().compile_detached(dir).await?;
+    if !compiled.info.item_tap_kinds.is_empty() {
+        let kinds = crate::content::kind::all_names(state.db()).await?;
+        compiled.info.check_item_tap_kinds(&kinds)?;
+    }
+    Ok(compiled)
 }
 
 /// [`compiled_from`], finding the plugin's directory first.
@@ -366,6 +371,11 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
     // The tables its taps write exist before any of them runs, as at boot.
     if !info.migrations.files.is_empty() {
         migration::run_plugin_migrations(pool, plugin, &info, &dir).await?;
+        crate::host::sql_functions::learn(pool)
+            .await
+            .context("could not read the database's functions")?;
+        // The other servers read them again too.
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::SitePlugins);
     }
     if !status::set_status(pool, plugin, status::STATUS_ENABLED).await? {
         return Err(LifecycleError::NotInstalled(plugin.to_string()));

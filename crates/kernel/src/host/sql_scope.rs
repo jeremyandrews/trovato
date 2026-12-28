@@ -61,6 +61,8 @@ pub enum ScopeRefusal {
     Unsupported(&'static str),
     /// The statement changes `tenant_id` of a scoped table.
     SetsTenant,
+    /// The rewritten statement, printed, does not read as itself.
+    PrintsDifferently,
     /// A scoped table the rewriter saw but could not place a predicate on.
     Uncovered {
         /// Scoped relation instances the statement names.
@@ -76,6 +78,13 @@ impl std::fmt::Display for ScopeRefusal {
             Self::Unparseable(e) => write!(f, "raw SQL does not parse: {e}"),
             Self::Unsupported(why) => write!(f, "a shape that cannot be scoped to a site: {why}"),
             Self::SetsTenant => write!(f, "an UPDATE may not set tenant_id"),
+            Self::PrintsDifferently => {
+                write!(
+                    f,
+                    "a string, type or expression that cannot be written back as it was read; \
+                     try a simpler form or a parameter"
+                )
+            }
             Self::Uncovered { named, scoped } => write!(
                 f,
                 "{named} scoped table instances named, only {scoped} could be scoped"
@@ -203,8 +212,14 @@ pub fn scope(sql: &str, site: Uuid) -> Result<Scoped, ScopeRefusal> {
     }
     rewriter.stamped.sort_unstable();
     rewriter.stamped.dedup();
+    // The parser leaves the quotes out of some strings it prints, and what was
+    // text is then code that nobody judged.
+    let printed = statement.to_string();
+    if !super::sql_guard::reads_as(&printed, &statement) {
+        return Err(ScopeRefusal::PrintsDifferently);
+    }
     Ok(Scoped::Rewritten {
-        sql: statement.to_string(),
+        sql: printed,
         stamped: rewriter.stamped,
     })
 }
@@ -710,9 +725,9 @@ fn nullable_side(join: &Join) -> Nullable {
 
 /// Put `predicates` in the `ON` of an outer `join`.
 fn place_in_on(join: &mut Join, predicates: Vec<Expr>) -> Result<(), ScopeRefusal> {
-    let Some(extra) = predicates.into_iter().reduce(and) else {
+    if predicates.is_empty() {
         return Ok(());
-    };
+    }
     let (JoinOperator::Left(constraint)
     | JoinOperator::LeftOuter(constraint)
     | JoinOperator::Right(constraint)
@@ -725,7 +740,11 @@ fn place_in_on(join: &mut Join, predicates: Vec<Expr>) -> Result<(), ScopeRefusa
     match constraint {
         JoinConstraint::On(on) => {
             let existing = std::mem::replace(on, Expr::Value(sqlparser::ast::Value::Null.into()));
-            *on = and(Expr::Nested(Box::new(existing)), extra);
+            // One at a time: `a AND (b AND c)` prints without the brackets it
+            // has no node for, and would not read back as itself.
+            *on = predicates
+                .into_iter()
+                .fold(Expr::Nested(Box::new(existing)), and);
             Ok(())
         }
         _ => Err(ScopeRefusal::Unsupported(

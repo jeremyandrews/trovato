@@ -3,6 +3,9 @@ description = "Schedule items for future publish and unpublish"
 version = "0.108.0"
 api_version = "0.108"
 dependencies = []
+# Media items are edited, uploaded to and saved as content is, and this plugin
+# serves them too: its item taps hear of them.
+item_tap_kinds = ["media"]
 
 [taps]
 implements = [

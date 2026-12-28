@@ -18,7 +18,7 @@ The authoritative source is `crates/plugin-sdk/src/host_errors.rs`.
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
-| -11 | `ERR_DDL_REJECTED` | SQL statement rejected (CREATE, DROP, ALTER, etc.) | Use `execute_raw()` for DML; `query_raw()` for SELECT only |
+| -11 | `ERR_DDL_REJECTED` | SQL statement rejected (CREATE, DROP, ALTER, etc., or a function raw SQL may not call) | Use `execute_raw()` for DML; `query_raw()` for SELECT only; call only the [listed functions](plugin-capabilities.md#functions-raw-sql-may-call) |
 | -12 | `ERR_SQL_FAILED` | SQL execution failed (syntax, constraint, timeout) | Review query; check statement timeout (5s for plugins) |
 | -13 | `ERR_SERIALIZE_FAILED` | Result serialization to JSON failed | Kernel bug — file issue |
 | -14 | `ERR_PARAM_DESERIALIZE` | JSON parameter deserialization failed | Check parameter JSON format |
@@ -91,7 +91,7 @@ returns `-14` for a language the site does not have, or the item's own, and
 | -62 | `ERR_ITEM_NOT_FOUND` | `delete-item` was given an id that names no item | Treat as already deleted if that is what you meant |
 | -63 | `ERR_ITEM_WRITE_DEPTH` | A write made from inside item write taps nested 4 deep | A tap that writes items should not depend on a chain of other plugins' taps writing in turn |
 | -64 | `ERR_ITEM_SERVICE_UNAVAILABLE` | The dispatch path carries no item service, so nothing was decided or written; the server log names the plugin and the call | A kernel wiring fault or a test harness that never bound one, not a plugin error: report it |
-| -65 | `ERR_ITEM_INVALID_FIELDS` | `save-item` was refused by the field value check every item write runs: a field holds more values than its `cardinality` allows, or a `CategoryReference` field holds something that is not a tag of its category. Nothing was written | Send no more values than the field's cardinality, and only tag ids of the field's category, as a list |
+| -65 | `ERR_ITEM_INVALID_FIELDS` | `save-item` was refused by the field value check every item write runs: a field holds more values than its `cardinality` allows, or a `CategoryReference` field holds something that is not a tag of its category. Also the answer for an item that is not content saved in a stage or moved to one. Nothing was written | Send no more values than the field's cardinality, and only tag ids of the field's category, as a list |
 | -67 | `ERR_ITEM_SEARCH_IDS_TOO_MANY` | `search-items` was given more than 10,000 `item_ids` to restrict the search to. Nothing was searched; the list is refused, never truncated | Search in slices, or restrict by something the search itself can narrow (`types`) |
 | -68 | `ERR_ITEM_VISIBLE_IDS_TOO_MANY` | `visible-items` was given more than 1,000 item ids. Nothing was decided; the list is refused, never truncated | Ask in slices of at most 1,000 ids |
 | -69 | `ERR_ITEM_CHANGED` | `save-item` named an `expected_revision_id` that is no longer the item's latest revision: somebody saved the item after the plugin read it. Nothing was written | Read the item again and decide again on what it says now, a few times at most: an item with a draft ahead of its published revision answers this until the draft is published or discarded |

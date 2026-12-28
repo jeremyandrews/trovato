@@ -120,8 +120,8 @@ interface item-api {
 /// and judged as a tree: query-raw takes a read and nothing else and runs in a
 /// transaction the server opens READ ONLY, execute-raw takes exactly one
 /// INSERT, UPDATE or DELETE, neither may name a table closed to the plugin or call a
-/// function that changes session state, reaches the server's files or takes a
-/// table by name, and a statement that does not parse is refused.
+/// function that is not listed (docs/plugin-capabilities.md, "Functions raw SQL may
+/// call"), and a statement that does not parse is refused.
 ///
 /// Raw SQL is still a declared trust grant rather than a closed door: a plugin
 /// holding `raw_sql` can read and write other plugins' tables. The

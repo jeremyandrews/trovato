@@ -946,10 +946,13 @@ async fn render_content_form_page(
                 Some(&item_id.to_string()),
                 {
                     let mut tabs = vec![
-                        serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}),
                         serde_json::json!({"title": "Edit", "path": &path, "active": true}),
                         serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
                     ];
+                    // Only content has a page to view.
+                    if item.kind == crate::content::kind::CONTENT_CODE {
+                        tabs.insert(0, serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}));
+                    }
                     if may_clone(user_ctx, &item.item_type)
                         && allowed(state, item, "view", user_ctx).await
                     {
@@ -1091,7 +1094,8 @@ async fn add_content_submit(
             super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
 
             // On the new item, as Drupal lands an editor on the post they made.
-            Redirect::to(&super::helpers::item_path(&state, item.id).await).into_response()
+            Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item.id).await)
+                .into_response()
         }
         Err(e) => {
             // A write the field or publish gate or the field value check
@@ -1123,7 +1127,7 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
     if let Some(denied) = e.downcast_ref::<crate::content::WriteDenied>() {
         return Some(vec![crate::form::ValidationError::form(denied.to_string())]);
     }
-    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+    if let Some(refused) = e.downcast_ref::<crate::content::kind::LiveOnly>() {
         return Some(vec![crate::form::ValidationError::form(
             refused.to_string(),
         )]);
@@ -1453,7 +1457,8 @@ async fn edit_content_submit(
             super::stage_ui::flash_saved_in_stage(&state, &session, updated.stage_id).await;
 
             // On the item, as Drupal lands an editor on the post they saved.
-            Redirect::to(&super::helpers::item_path(&state, item_id).await).into_response()
+            Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item_id).await)
+                .into_response()
         }
         Err(e) => {
             // As on the add path: a refusal belongs on the form, not in a 500.

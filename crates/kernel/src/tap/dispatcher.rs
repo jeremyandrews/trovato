@@ -111,24 +111,30 @@ impl TapDispatcher {
         input_json: &str,
         state: RequestState,
     ) -> Vec<TapResult> {
-        self.dispatch_each(tap_name, |_| std::borrow::Cow::Borrowed(input_json), state)
-            .await
-            .into_iter()
-            .filter_map(HandlerOutcome::ok)
-            .collect()
+        self.dispatch_each(
+            tap_name,
+            |_| Some(std::borrow::Cow::Borrowed(input_json)),
+            state,
+        )
+        .await
+        .into_iter()
+        .filter_map(HandlerOutcome::ok)
+        .collect()
     }
 
     /// Dispatch a tap to all implementing plugins, each with its own input:
     /// `input_for` is called with each handler's plugin, in weight order,
-    /// and its answer is what that plugin receives. Every handler's outcome
+    /// and its answer is what that plugin receives; a plugin it answers `None`
+    /// for is not called and has no outcome. Every other handler's outcome
     /// is returned, a failed one (already logged) included, so a caller can
     /// decide what a failure means for its tap. For a tap whose input
     /// carries what each plugin declared it reads (`tap_item_access` and its
-    /// `[access]` fields, B411).
+    /// `[access]` fields, B411), or whose plugins hear of different items
+    /// ([`crate::content::item_taps`]).
     pub async fn dispatch_each<'a>(
         &self,
         tap_name: &str,
-        mut input_for: impl FnMut(&crate::plugin::PluginInfo) -> std::borrow::Cow<'a, str>,
+        mut input_for: impl FnMut(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>,
         state: RequestState,
     ) -> Vec<HandlerOutcome> {
         let handlers = self.registry.get_handlers(tap_name);
@@ -139,7 +145,9 @@ impl TapDispatcher {
 
         let mut outcomes = Vec::with_capacity(handlers.len());
         for handler in handlers.iter() {
-            let input = input_for(&handler.plugin.info);
+            let Some(input) = input_for(&handler.plugin.info) else {
+                continue;
+            };
             let output = match self
                 .invoke_handler(tap_name, &input, handler, state.clone())
                 .await
@@ -578,7 +586,7 @@ async fn call_export_in_store(
     //
     // The extension is bounded in turn. Crediting host-call time without a
     // ceiling means a guest that loops over slow host calls — `query-raw` with
-    // a `pg_sleep`, say, each one bounded only by the statement timeout — buys
+    // a slow statement, say, each one bounded only by the statement timeout — buys
     // itself another second of deadline for every second it waits, and is
     // never interrupted. Request-scoped dispatch has no other clock, so one
     // plugin could hold a request open for as long as it liked. Past the

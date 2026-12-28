@@ -120,6 +120,9 @@ pub fn form_errors(error: &ToolError) -> Option<Vec<ValidationError>> {
         ToolError::Forbidden { permission } => {
             Some(vec![ValidationError::form(permission.clone())])
         }
+        // What stands in the way is said by the message alone: an item that
+        // is Live only saved in a stage, a write another one came before.
+        ToolError::Conflict { message, .. } => Some(vec![ValidationError::form(message.clone())]),
         ToolError::InvalidInput { pointer, message } => {
             let segments = segments(message);
             if segments.is_empty() {
@@ -280,5 +283,10 @@ mod tests {
         let errors = form_errors(&error).unwrap();
         assert_eq!(errors[0].field.as_deref(), Some("retention_days"));
         assert!(form_errors(&ToolError::Internal).is_none());
+        let errors = form_errors(&ToolError::conflict("Live only.", None)).unwrap();
+        assert_eq!(
+            (errors[0].field.as_deref(), errors[0].message.as_str()),
+            (None, "Live only.")
+        );
     }
 }

@@ -264,6 +264,21 @@ item.changed              // i64 (unix timestamp)
 
 ---
 
+## Item Taps and Kinds
+
+The item taps are about content. To hear of another kind too, name it above
+the first table of the manifest:
+
+```toml
+item_tap_kinds = ["media"]   # any of: comment, tag, form, profile, media
+```
+
+Every item payload the plugin gets then has `"kind": "media"` or
+`"kind": "content"`. An unknown name refuses the plugin when it loads.
+`tap_item_access` is asked about content only, whatever the key says.
+
+---
+
 ## Access Results
 
 ```rust
@@ -459,7 +474,8 @@ only, and raw SQL naming it is refused (-16), except over the four tables
 stamped with their item's site ([plugin-capabilities.md](plugin-capabilities.md#site_tables)).
 `raw_sql = true` opens `host::query_raw`/`execute_raw` with no viewer, stage or
 language; the admin listing and the boot log name every holder. Before asking
-for it, read [plugin-capabilities.md](plugin-capabilities.md#raw_sql).
+for it, read [plugin-capabilities.md](plugin-capabilities.md#raw_sql). A raw statement calls only
+[listed functions](plugin-capabilities.md#functions-raw-sql-may-call); any other is refused (-11).
 
 Writes to items, comments and URL aliases, raw SQL included, are queued for the
 static search index by the database. After changing anything else that decides

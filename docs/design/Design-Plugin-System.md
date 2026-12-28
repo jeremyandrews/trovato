@@ -53,6 +53,7 @@ The manifest is `<name>.info.toml`. The parser is `PluginInfo` in `crates/kernel
 | `[taps]` | `implements` lists the taps the plugin exports. `weight` orders it among other implementers. `options` is reserved and has no fields. |
 | `[migrations]` | `files` lists SQL files, and `depends_on` orders them against other plugins. |
 | `[capabilities]` | What the plugin may reach. See below. |
+| `item_tap_kinds` | Item kinds besides content the plugin's item taps hear of, such as `["media"]`. A name that is not a registered kind refuses the plugin when it loads. |
 | `record_types`, `config`, `vocabulary_owners` | Declarations the kernel reads for lightweight record types, configuration export and import, and owned vocabularies. |
 
 The parser rejects an unknown tap name, an unknown host interface name and a malformed `api_version`. At install and enable time the kernel requires the plugin's API major version to equal the kernel's and the minor version to be no greater than the kernel's.
