@@ -264,6 +264,10 @@ pub(crate) struct ListedKinds {
     pub(crate) media: bool,
     /// Menu link items (BG15 part 18).
     pub(crate) links: bool,
+    /// Comment items and nothing else: the comment rule reads the item each is
+    /// on, which no SQL here does. A gather that lists another kind too keeps
+    /// the SQL of that kind, which admits no comment.
+    pub(crate) comments: bool,
 }
 
 impl ListedKinds {
@@ -273,6 +277,11 @@ impl ListedKinds {
         Self {
             media: lists(crate::content::kind::MEDIA_KIND),
             links: lists(crate::content::kind::MENU_LINK_KIND),
+            comments: lists(crate::content::kind::COMMENT_KIND)
+                && definition
+                    .kinds
+                    .iter()
+                    .all(|k| k == crate::content::kind::COMMENT_KIND),
         }
     }
 
@@ -282,6 +291,9 @@ impl ListedKinds {
     fn exact_for(self, viewer: &UserContext) -> bool {
         if self == Self::default() {
             return true;
+        }
+        if self.comments {
+            return false;
         }
         let facts = ViewerFacts::of(viewer);
         (!self.media || crate::access::media::sees_all_media(&facts))
@@ -306,7 +318,8 @@ impl PagePath {
     /// a media listing is read by the scan unless the viewer sees every media
     /// item, where the media part is the kind alone. A listing of menu links is
     /// likewise read by the scan unless the viewer may change the site's menus
-    /// ([`crate::access::sql::SiteRule::link_sql`]).
+    /// ([`crate::access::sql::SiteRule::link_sql`]), and one of comments alone by
+    /// the scan for everyone but an administrator.
     ///
     /// The gather's item type cannot narrow `plugins_vote`: a manifest's
     /// `[access]` table names the fields a plugin reads per type, not the
@@ -367,11 +380,13 @@ pub(crate) struct ViewAccess<'a> {
     items: &'a crate::content::ItemService,
     viewer: &'a UserContext,
     groups: Option<crate::content::item_service::GroupPrefetch>,
+    through: crate::content::item_service::ViewedThrough,
 }
 
 impl<'a> ViewAccess<'a> {
     /// Prepare the decisions for `candidates`. When group rules can apply to
-    /// the viewer (`group_aware`) their facts are read once, here, on `conn`.
+    /// the viewer (`group_aware`) their facts are read once, here, on `conn`,
+    /// and so are the items the comments among them are on.
     pub(crate) async fn prepare(
         items: &'a crate::content::ItemService,
         viewer: &'a UserContext,
@@ -384,10 +399,12 @@ impl<'a> ViewAccess<'a> {
         } else {
             None
         };
+        let through = items.comments_viewed_through(candidates, viewer).await;
         Self {
             items,
             viewer,
             groups,
+            through,
         }
     }
 
@@ -396,12 +413,12 @@ impl<'a> ViewAccess<'a> {
         match (item, &self.groups) {
             (Some(item), Some(groups)) => self
                 .items
-                .check_access_prefetched(item, "view", self.viewer, groups)
+                .check_access_prefetched(item, "view", self.viewer, groups, Some(&self.through))
                 .await
                 .unwrap_or(false),
             (Some(item), None) => self
                 .items
-                .check_access(item, "view", self.viewer)
+                .check_access_through(item, "view", self.viewer, &self.through)
                 .await
                 .unwrap_or(false),
             (None, _) => false,
@@ -786,7 +803,8 @@ mod tests {
                     stage_aware,
                     ListedKinds {
                         media,
-                        links: false
+                        links: false,
+                        comments: false,
                     },
                     &visitor(),
                     &[LIVE_STAGE_ID],
@@ -865,6 +883,7 @@ mod tests {
             let lists = ListedKinds {
                 media: false,
                 links: true,
+                comments: false,
             };
             PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
         };
@@ -881,6 +900,41 @@ mod tests {
         assert!(!rule.as_sql().contains("item.kind = 7"), "{rule:?}");
     }
 
+    /// Only a gather of comments alone is one: beside content, comments leave
+    /// the count to the SQL of content, which admits none.
+    #[test]
+    fn a_listing_of_content_and_comments_is_no_comment_listing() {
+        let lists = |kinds: serde_json::Value| {
+            let definition: crate::gather::types::QueryDefinition =
+                serde_json::from_value(serde_json::json!({ "base_table": "item", "kinds": kinds }))
+                    .unwrap();
+            ListedKinds::of(&definition).comments
+        };
+        assert!(lists(serde_json::json!(["comment"])));
+        assert!(!lists(serde_json::json!(["content", "comment"])));
+        assert!(!lists(serde_json::json!([])));
+    }
+
+    /// A gather that lists comments is read by the scan: whether a comment may
+    /// be seen is decided by the item it is on.
+    #[test]
+    fn a_comment_listing_is_scanned_for_all_but_an_administrator() {
+        let comments = |viewer: &UserContext| {
+            let lists = ListedKinds {
+                comments: true,
+                ..ListedKinds::default()
+            };
+            PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
+        };
+        let moderator =
+            UserContext::authenticated(Uuid::now_v7(), vec!["administer comments".to_string()]);
+        for viewer in [reader(), UserContext::anonymous(), moderator] {
+            assert_eq!(comments(&viewer), PagePath::Scan);
+        }
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        assert_eq!(comments(&admin), PagePath::Sql(None));
+    }
+
     /// A gather that lists media is exact in SQL only for a viewer who sees
     /// every media item; anyone else's media rows are decided by the item
     /// check, which counts a using item a group or another stage opens.
@@ -890,6 +944,7 @@ mod tests {
             let lists = ListedKinds {
                 media: true,
                 links: false,
+                comments: false,
             };
             PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
         };

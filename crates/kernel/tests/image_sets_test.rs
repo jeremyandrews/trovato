@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! B478h: image sets and the four image style defects, at the route.
 //!
 //! - Defect 1: every address the `responsive_image` filter emits, in every

@@ -2304,6 +2304,7 @@ fn a_summary_only_feed_draws_only_the_summary() {
             }),
             meta: trovato_kernel::display::plan::ItemMeta::default(),
             files: std::collections::HashMap::new(),
+            media_read: false,
             comments: None,
             comment_mode: None,
         };

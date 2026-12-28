@@ -188,6 +188,8 @@ pub struct TrailStep {
 pub struct Support {
     /// Every file the page may show the viewer, by id, each
     /// `{id, url, filename, mime, size, alt}`.
+    /// A media item of a `Media` field is here by its own id, with its current
+    /// file's address, type and size (`content::media_load`).
     pub files: HashMap<Uuid, Value>,
     /// For the `record_reference_template` look: each RecordReference field
     /// of the page's item, its viewable targets as the template reads them.
@@ -215,6 +217,9 @@ pub struct Support {
     /// Whether the image styles plugin serves derivatives: without it an
     /// image look draws the original file whatever style it names.
     pub image_styles: bool,
+    /// The media the page has read, so nested items' media not read yet are
+    /// read once.
+    pub(crate) media: crate::content::media_load::PageMedia,
 }
 
 /// What the response is drawn for, beyond the item: the parts of a

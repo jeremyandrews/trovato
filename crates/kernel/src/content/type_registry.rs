@@ -356,6 +356,7 @@ fn parse_field_type(
         "blocks" => FieldType::Blocks,
         "page_builder" => FieldType::PageBuilder,
         "link" => FieldType::Link,
+        "media" => FieldType::Media,
         "list" => FieldType::List,
         "telephone" => FieldType::Telephone,
         "datetime" => FieldType::DateTime,

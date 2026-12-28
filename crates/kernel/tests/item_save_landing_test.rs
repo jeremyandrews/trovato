@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! Where a browser lands after saving an item, and the alias on the add form
 //! (B157b: K-item-save-json, B154, K-admin-save-landing, K-item-form-alias,
 //! K-upload-csrf).

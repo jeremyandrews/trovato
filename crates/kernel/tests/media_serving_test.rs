@@ -1481,7 +1481,7 @@ fn a_file_is_never_served_on_another_site() {
 ///
 /// The first is written through the item triggers, and the others are copies
 /// of it but for their ids and times, written with the triggers off
-/// (`session_replication_role = replica`, as `gather_batch_test` seeds). The
+/// ([`common::triggers`], as `gather_batch_test` seeds). The
 /// triggers derive a row from its type, title and values, which the copies
 /// share, so each column holds what the triggers would have written; the
 /// assertion below holds every copy to the first. Through the triggers, whose
@@ -1489,7 +1489,6 @@ fn a_file_is_never_served_on_another_site() {
 /// file seeds were a fifth of its work.
 async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> String {
     let marker = Uuid::now_v7().simple().to_string();
-    let mut seed = app.db.begin().await.expect("begin the seed");
     sqlx::query(
         "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
                            sticky, fields, language, item_group_id) \
@@ -1499,13 +1498,10 @@ async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> S
     .bind(&marker)
     .bind(item_type)
     .bind(Uuid::nil())
-    .execute(&mut *seed)
+    .execute(&app.db)
     .await
     .expect("seed the first item");
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *seed)
-        .await
-        .expect("a replica session for the copies");
+    let mut seed = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
     // The first insert's values, and what its triggers set.
     sqlx::query(
         "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
@@ -1521,11 +1517,7 @@ async fn many_uses(app: &TestApp, media: Uuid, item_type: &str, count: i32) -> S
     .execute(&mut *seed)
     .await
     .expect("seed the copies");
-    sqlx::query("SET LOCAL session_replication_role = origin")
-        .execute(&mut *seed)
-        .await
-        .expect("the triggers back on");
-    seed.commit().await.expect("commit the seed");
+    common::triggers::commit_with_triggers(seed, &["item"]).await;
     // Each row against the first with the first's id and times swapped for its
     // own: every other column, those added later too, must be equal. Compared
     // as records, row by row, rather than as distinct JSONB values, which
@@ -1572,9 +1564,9 @@ async fn maintain(app: &TestApp, sql: &'static str) {
     }
 }
 
-/// 10,000 drafts and one published page use a media item, in a table the
-/// planner believes holds ten million rows: the published use is found by the
-/// index of published uses.
+/// 10,000 drafts and one published page use a media item: the published use is
+/// found by the index of published uses, and no table is read whole. Larger
+/// tables only make that dearer beside an index.
 #[test]
 fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
     run_test(async {
@@ -1586,22 +1578,27 @@ fn one_published_use_among_ten_thousand_drafts_is_found_by_its_index() {
         let media = old_media(app, uploader, &file).await;
         many_uses(app, media, PAGE, 10_000).await;
         create(app, PAGE, uploader, true, LIVE_STAGE_ID, shows_media(media)).await;
+        // Files enough that reading them all costs more than their index. They go
+        // with the site's own database.
+        sqlx::query(
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+                                       created, changed) \
+             SELECT gen_random_uuid(), $1, 'seed.txt', 'local://seed-' || n || '.txt', \
+                    'text/plain', 1, 1, n, n FROM generate_series(1, 10000) n",
+        )
+        .bind(uploader)
+        .execute(&app.db)
+        .await
+        .expect("seed the files");
         for sql in [
             "ALTER TABLE item_reference SET (autovacuum_enabled = false)",
             "ALTER TABLE item SET (autovacuum_enabled = false)",
+            "ALTER TABLE file_managed SET (autovacuum_enabled = false)",
             // Of a site whose media items are used five times each on average.
             "ALTER TABLE item_reference ALTER COLUMN target_id SET (n_distinct = -0.2)",
             "ANALYZE item_reference",
             "ANALYZE item",
-            "UPDATE pg_class SET reltuples = reltuples * 1000 WHERE oid IN \
-             ('item_reference'::regclass, 'item_reference_pkey'::regclass, \
-              'item_reference_source'::regclass, 'item_reference_published'::regclass)",
-            "UPDATE pg_class SET reltuples = reltuples * 100 WHERE oid IN \
-             ('item'::regclass, 'item_pkey'::regclass)",
-            "UPDATE pg_class SET reltuples = 100000, relpages = 1 \
-             WHERE oid = 'file_managed'::regclass",
-            "UPDATE pg_class SET reltuples = 100000, relpages = 1 \
-             WHERE oid = 'file_managed_pkey'::regclass",
+            "ANALYZE file_managed",
         ] {
             maintain(app, sql).await;
         }

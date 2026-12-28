@@ -137,7 +137,8 @@ the plan item that fixes them.
   (`crates/plugin-sdk/src/types.rs:243`): Text, TextLong, Integer, Float,
   Boolean, RecordReference, File, Date, Email, Compound, Blocks, PageBuilder,
   CategoryReference, Link, List, Telephone, DateTime. There is no image type: an image is
-  a File value whose file is `image/*`.
+  a File value whose file is `image/*`. (BG15k added Media, whose images are
+  media items.)
 - Teasers are built four separate ways today:
   - the promoted listing on the front page, `render_promoted_listing`
     (`crates/kernel/src/routes/front.rs:359`), cutting plain text at 200
@@ -427,6 +428,7 @@ look implements them:
 | File | `file_link`, `file_table`, `media_player` | Link with size and type; a table of files; an `<audio>` or `<video>` player with controls, autoplay only when muted, captions from a sibling file when present. |
 | File (image), several values | `image_carousel`, `image_gallery` | The `carousel` and `gallery` spreads drawn over one field's values, with their settings and behaviours. |
 | File (media) | `media_figure` | An image as a `<figure>` whose `<figcaption>` holds a caption field (through its text format) and a credit field, with an alt text field for the `alt`; any other file as a link with its size. |
+| Media | `media`, `image` and the other image looks, `file_table`, `media_player` | Each media item by what it holds: an image with its own alt text, through the look's image style or else the field's; a document as a link with its size; audio and video as a player, with a link to the transcript under it; a remote video as a link. `media` has `image_style` and `link`. A media item that is gone, or that the viewer may not see there, is skipped. |
 | File (image) | `image`, `image_background`, `image_url` | Image set; link to the item, the file or a lightbox; with a lightbox, the `sequence` (this image, or the page) and `group_label` (none, or the group heading the image sits under); `loading` lazy or eager; `fetchpriority`; caption from a chosen field; as a background (with the image's alt text as a visually hidden caption when not decorative); the URL only. |
 | A place: a plugin kind with `lat` and `lon` parts, or a Float latitude beside a Float longitude | `open_in_maps`, `map` | A disclosure button (the place name, or a number from the row) opening plain links to the place in Apple Maps and Google Maps (each can be switched off) and optionally OpenStreetMap, each with driving directions from an optional start (`origin_latitude`, `origin_longitude`, `origin_label`); `latitude_field`, `longitude_field` and `label_field` name the fields. B547. `map` draws the places on a movable map whose markers open the same menu, with `height`, `zoom`, `menu` and `numbered` ("Maps", B627). |
 | RecordReference | `reference_label`, `reference_lens`, `reference_id`, `reference_chips` | Linked or plain label; rendered through a chosen lens; the id; chips. |

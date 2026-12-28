@@ -69,6 +69,7 @@ pub const TYPE_NAMES: &[&str] = &[
     "record_reference",
     "category_reference",
     "file",
+    "media",
     "date",
     "datetime",
     "email",
@@ -265,6 +266,7 @@ pub const KERNEL_LOOK_FILES: &[(&str, &str)] = kernel_looks![
     "list_key",
     "list_label",
     "map",
+    "media",
     "media_figure",
     "media_player",
     "number",
@@ -509,6 +511,8 @@ pub fn accepted_types() -> BTreeMap<String, Vec<String>> {
 /// The catalogue's default look for a field of `field_type`: the first of
 /// its row in `docs/design/display.md`, section 2. What every lens but
 /// `full` draws a field with when its configuration names no look.
+// `File` is deprecated for new fields; its values are drawn for all of 1.x.
+#[allow(deprecated)]
 pub fn default_look_for_type(field_type: &FieldType) -> &'static str {
     match field_type {
         FieldType::Text { .. } => "text_plain",
@@ -521,6 +525,7 @@ pub fn default_look_for_type(field_type: &FieldType) -> &'static str {
         FieldType::Link => "link",
         FieldType::List => "list_label",
         FieldType::File => "file_link",
+        FieldType::Media => "media",
         FieldType::RecordReference(_) => "reference_label",
         FieldType::CategoryReference(_) => "category_label",
         FieldType::Plugin { .. } => "plugin_kind",
@@ -535,12 +540,15 @@ pub fn default_look_for_type(field_type: &FieldType) -> &'static str {
 /// configuration names none: the look the item page drew it with before the
 /// display plan, so `full` stays byte identical. For the types the item
 /// page drew by value shape, [`look_for_value`] decides.
+// `File` is deprecated for new fields; its values are drawn for all of 1.x.
+#[allow(deprecated)]
 pub fn full_look_for_type(field_type: &FieldType) -> &'static str {
     match field_type {
         FieldType::DateTime => "datetime",
         FieldType::Link => "link",
         FieldType::List => "list_label",
         FieldType::File => "file_link",
+        FieldType::Media => "media",
         FieldType::RecordReference(_) => "record_reference_template",
         FieldType::Telephone => "contact_link",
         FieldType::Plugin { .. } => "plugin_kind",
@@ -566,12 +574,15 @@ pub fn default_look(lens: &str, field_type: &FieldType) -> &'static str {
 /// own rule, by field type and then by the value's shape. `None` draws
 /// nothing (a value of no shape the page draws, or a Blocks field whose
 /// value is not a list).
+// `File` is deprecated for new fields; its values are drawn for all of 1.x.
+#[allow(deprecated)]
 pub fn look_for_value(field_type: Option<&FieldType>, value: &Value) -> Option<&'static str> {
     match field_type {
         Some(FieldType::DateTime) => return Some("datetime"),
         Some(FieldType::Link) => return Some("link"),
         Some(FieldType::List) => return Some("list_label"),
         Some(FieldType::File) => return Some("file_link"),
+        Some(FieldType::Media) => return Some("media"),
         Some(FieldType::RecordReference(_)) => return Some("record_reference_template"),
         Some(FieldType::Telephone) => return Some("contact_link"),
         Some(FieldType::Plugin { .. }) => return Some("plugin_kind"),
@@ -1090,6 +1101,8 @@ pub fn draw_pure(node: &FieldNode) -> Option<String> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x.
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

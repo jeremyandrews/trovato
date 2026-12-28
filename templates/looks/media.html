@@ -1,0 +1,18 @@
+{#- `media` look (docs/design/display.md, section 2): one media item, by what its type holds. An image through the field's image style, with its own alt text; a document as a link with its size; audio and video as a player, with a link to the transcript under it when it has one; a remote video as a link to its address. Context: `display.values` (prepared by the plan), `display.settings`. -#}
+{%- for value in display.values -%}
+{%- if value.kind == "image" -%}
+{%- set image = value -%}{%- set img_class = "" -%}{%- set img_eager = false -%}{%- set img_hidden_alt = false -%}
+{%- if value.href -%}<a href="{{ value.href }}">{%- endif -%}
+{% include "looks/_picture.html" %}
+{%- if value.item_title -%}<span class="visually-hidden">{% if value.alt %}: {% endif %}{{ value.item_title }}</span>{%- endif -%}
+{%- if value.href -%}</a>{%- endif -%}
+{%- elif value.kind == "audio" or value.kind == "video" -%}
+<div class="look-media look-media--{{ value.kind }}">
+{%- if value.kind == "audio" -%}<audio src="{{ value.url }}" controls preload="metadata" aria-label="{{ value.name }}"><a href="{{ value.url }}">{{ value.name }}</a></audio>
+{%- else -%}<video src="{{ value.url }}" controls preload="metadata" aria-label="{{ value.name }}"><a href="{{ value.url }}">{{ value.name }}</a></video>
+{%- endif -%}
+{%- if value.html -%}<p><a href="#{{ value.transcript_id }}">{{ t(s="Transcript of {name}", name=value.name) }}</a></p><details><summary>{{ t(s="Transcript") }}</summary><div id="{{ value.transcript_id }}">{# SAFE: `html` is the transcript through its own text format (display::prepare) #}{{ value.html | safe }}</div></details>{%- endif -%}
+</div>
+{%- else -%}<a href="{{ value.url }}"{% if value.mime %} type="{{ value.mime }}"{% endif %}>{{ value.name }}</a>{% if value.size_text %} <span class="field__file-size">({{ value.size_text }})</span>{% endif %}
+{%- endif -%}
+{%- endfor -%}

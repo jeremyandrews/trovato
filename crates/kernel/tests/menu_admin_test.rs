@@ -863,18 +863,14 @@ fn a_loop_already_stored_is_kept_and_can_be_ended() {
         let a = raw_link(app, &menu, live, None).await.unwrap();
         let b = raw_link(app, &menu, live, Some(a)).await.unwrap();
         // As data from before the rule: written with triggers off.
-        let mut tx = app.db.begin().await.unwrap();
-        sqlx::query("SET LOCAL session_replication_role = replica")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        let mut tx = common::triggers::begin_without_triggers(&app.db, &["menu_link"]).await;
         sqlx::query("UPDATE menu_link SET parent_id = $1 WHERE id = $2")
             .bind(b)
             .bind(a)
             .execute(&mut *tx)
             .await
             .unwrap();
-        tx.commit().await.unwrap();
+        common::triggers::commit_with_triggers(tx, &["menu_link"]).await;
 
         let save = |id: Uuid, title: Option<&str>, parent: Option<Option<Uuid>>| {
             trovato_kernel::models::MenuLink::update(

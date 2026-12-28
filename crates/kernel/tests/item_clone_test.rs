@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! Clone an item into a new unpublished draft (B306).
 //!
 //! `ItemService::clone_item` loads the source, then creates the copy through

@@ -567,13 +567,14 @@ fn a_theme_save_stores_both_keys_together() {
         // Wait until the save is blocked on the locked admin row: by then it
         // has written the default theme, in whatever transaction it uses.
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut watch = trovato_test_utils::login_role::activity_watcher(&app.db).await;
             loop {
                 let waiting: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM pg_stat_activity \
                      WHERE datname = current_database() AND wait_event_type = 'Lock' \
                        AND query LIKE '%INSERT INTO site_config%'",
                 )
-                .fetch_one(&app.db)
+                .fetch_one(&mut watch)
                 .await
                 .unwrap();
                 if waiting > 0 || save.is_finished() {

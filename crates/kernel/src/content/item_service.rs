@@ -208,6 +208,18 @@ pub(crate) enum GroupPrefetch {
     Failed,
 }
 
+/// What a batch of items is viewed through, read once for the batch: a media
+/// item through the items that use it, a comment through the item it is on.
+#[derive(Default)]
+pub(crate) struct ViewedThrough {
+    /// The media items an item the viewer may view uses; `None` when each is
+    /// to be read on its own.
+    media: Option<HashSet<Uuid>>,
+    /// The comments on an item the viewer may view, with every comment above
+    /// them there; `None` when each is to be read on its own.
+    comments: Option<HashSet<Uuid>>,
+}
+
 /// A translation record for an item in a specific language.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct ItemTranslation {
@@ -1730,7 +1742,7 @@ impl ItemService {
                     status: Some(input.status.unwrap_or(1)),
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
         // A comment is placed on its host and a menu link in its menu, which
@@ -2710,6 +2722,9 @@ impl ItemService {
     /// ([`Self::store_translation`]). The links of the words are judged here as
     /// an item's are, but for one the stored translation has, or the item
     /// itself, and for copied words.
+    /// `unseen` are the media items the writer may not view
+    /// ([`Self::unseen_new_media`]), refused as ids that name nothing; none for a
+    /// write without a writer.
     ///
     /// Replace rather than merge, on `(item_id, language)`: a translation is
     /// one language's version of the whole item, so a save that merged would
@@ -2723,6 +2738,7 @@ impl ItemService {
     pub(crate) async fn write_translation(
         conn: &mut sqlx::PgConnection,
         write: &TranslationWrite<'_>,
+        unseen: &HashSet<Uuid>,
     ) -> Result<TranslationWritten> {
         let TranslationChange::Save {
             title,
@@ -2776,6 +2792,7 @@ impl ItemService {
                 // A first translation starts from the item's own values.
                 before.as_ref().map(|(_, stored)| stored).or(Some(&own)),
                 &Default::default(),
+                unseen,
             )
             .await?;
         }
@@ -2880,6 +2897,7 @@ impl ItemService {
         // to it like to any other write ([`Self::gate_field_writes`] has the
         // rules), keyed on the item's type.
         let mut gated = None;
+        let mut unseen = HashSet::new();
         if let TranslationChange::Save { fields, .. } = write.change {
             let Some(item) = self.load(write.item_id).await? else {
                 return Err(TranslationRefused::NoItem.into());
@@ -2912,6 +2930,20 @@ impl ItemService {
                 user,
             )
             .await?;
+            if !write.copied {
+                let mut conn = self.inner.pool.acquire().await?;
+                let (definitions, _, _, _) =
+                    file_refs::load_type_checks(&mut conn, &item.item_type).await?;
+                drop(conn);
+                unseen = self
+                    .unseen_new_media(
+                        gated.as_ref().unwrap_or(fields),
+                        &definitions,
+                        stored.as_ref().or(Some(&item.fields)),
+                        user,
+                    )
+                    .await?;
+            }
         }
         let mut write = write;
         if let (TranslationChange::Save { fields, .. }, Some(gated)) = (&mut write.change, &gated) {
@@ -2919,7 +2951,7 @@ impl ItemService {
         }
 
         let mut tx = self.inner.pool.begin().await?;
-        let written = Self::write_translation(&mut tx, &write).await?;
+        let written = Self::write_translation(&mut tx, &write, &unseen).await?;
         tx.commit()
             .await
             .context("failed to save item translation")?;
@@ -2991,7 +3023,9 @@ impl ItemService {
             at: None,
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let removed = Self::write_translation(&mut conn, &write).await?.changed;
+        let removed = Self::write_translation(&mut conn, &write, &HashSet::new())
+            .await?
+            .changed;
         drop(conn);
         crate::menu::invalidate_config_menus();
         if removed {
@@ -3882,7 +3916,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
-                        LinkTargets::Now,
+                        LinkTargets::Now(Some(user)),
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -4228,14 +4262,16 @@ impl ItemService {
     /// read gives the type's media settings when it is a media type.
     /// ([`crate::content::media`]), returned third, and the name of its kind,
     /// fourth (`None` for a type that is not there, or a write of no fields).
-    /// `links` says whether the items its `Link` fields name are looked up now.
+    /// `links` says whether the items its `Link` and `Media` fields name are
+    /// looked up now, and who writes: a media item the write adds to a `Media`
+    /// field must be one that writer may view ([`Self::unseen_new_media`]).
     pub(super) async fn checked_file_references(
         &self,
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
-        links: LinkTargets,
+        links: LinkTargets<'_>,
     ) -> Result<(
         FileReferences,
         LockedCheck,
@@ -4255,6 +4291,24 @@ impl ItemService {
             file_refs::load_type_checks(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
+        // Decided before the check, which then answers for them as for ids that
+        // name nothing, with whatever else it refuses.
+        let (conn, unseen) = match links {
+            LinkTargets::Now(Some(writer))
+                if crate::content::media_field::ids_in(fields, &definitions)
+                    .next()
+                    .is_some() =>
+            {
+                // Not held while the decision takes one of its own.
+                drop(conn);
+                let unseen = self
+                    .unseen_new_media(fields, &definitions, previous, writer)
+                    .await?;
+                (self.inner.pool.acquire().await?, Some(unseen))
+            }
+            LinkTargets::Now(_) => (conn, Some(HashSet::new())),
+            LinkTargets::Later => (conn, None),
+        };
         let locked = crate::content::item_checks::check_item(
             &self.inner.pool,
             conn,
@@ -4266,7 +4320,7 @@ impl ItemService {
             fields,
             previous,
             titles,
-            links,
+            unseen.as_ref(),
         )
         .await?;
         Ok((
@@ -4275,6 +4329,50 @@ impl ItemService {
             media,
             kind,
         ))
+    }
+
+    /// The items a write adds to its `Media` fields that `writer` may not view.
+    /// The check refuses them as ids that name nothing: whether one exists, and
+    /// what it is, is not theirs to learn. One the field names already in
+    /// `previous` is not decided again ([`super::field_values::link_targets`]):
+    /// losing sight of a picture does not make its page unsaveable.
+    ///
+    /// No statement for a write that adds none, or for a writer who sees every
+    /// media item of the site; else one for the items and those
+    /// [`Self::access_batch`] decides them with.
+    ///
+    /// # Errors
+    ///
+    /// The lookup's failure.
+    async fn unseen_new_media(
+        &self,
+        fields: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+        previous: Option<&serde_json::Value>,
+        writer: &UserContext,
+    ) -> Result<HashSet<Uuid>> {
+        let added: Vec<Uuid> = super::field_values::link_targets(fields, definitions, previous)
+            .into_iter()
+            .filter(|target| target.media.is_some())
+            .map(|target| target.item)
+            .collect();
+        if added.is_empty()
+            || writer.is_admin()
+            || crate::access::media::sees_all_media(&crate::access::ViewerFacts::of(writer))
+        {
+            return Ok(HashSet::new());
+        }
+        let items = Item::find_by_ids(&self.inner.pool, &added).await?;
+        let allowed = self.access_batch(&items, "view", writer).await;
+        let unseen: HashSet<Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| (!allowed).then_some(item.id))
+            .collect();
+        if !unseen.is_empty() {
+            warn!(user_id = %writer.id, "write refused: it names media the user may not view");
+        }
+        Ok(unseen)
     }
 
     /// Refuse a write that adds a reference to a file `user` may not be served
@@ -5050,7 +5148,42 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<bool> {
-        self.check_access_inner(item, operation, user, None).await
+        let facts = self
+            .gather_access_facts(item, operation, user, None, None, None)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
+    }
+
+    /// Whether group rules let `user` do `operation` to `item`: false where
+    /// they deny it or cannot be read, true where they allow it or do not
+    /// govern it. No other step of the access rule is asked, so the answer
+    /// asks no plugin and may be had while one decides access.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the group types.
+    pub async fn groups_allow(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<bool> {
+        use crate::access::{AccessFacts, ItemFacts, StageFacts, ViewerFacts, decide};
+        let facts = AccessFacts {
+            operation: operation.to_string(),
+            viewer: ViewerFacts::of(user),
+            item: ItemFacts::of(item),
+            stage: StageFacts::live(),
+            groups: self
+                .inner
+                .groups
+                .access_facts(item, operation, user)
+                .await?,
+            plugins: Vec::new(),
+        };
+        Ok(decide::step_bypass(&facts)
+            .or_else(|| decide::step_groups(&facts))
+            .is_none_or(|d| d.allowed))
     }
 
     /// The group access rule source (B298a) this service checks with.
@@ -5282,28 +5415,93 @@ impl ItemService {
         Some(self.media_used_by_viewable(&media, user).await)
     }
 
+    /// What the media items and the comments of `items` are viewed through.
+    async fn viewed_through(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> ViewedThrough {
+        let refs: Vec<&Item> = items.iter().collect();
+        ViewedThrough {
+            media: self.media_used_prefetch(items, operation, user).await,
+            comments: self.comments_prefetch(&refs, operation, user).await,
+        }
+    }
+
+    /// What the comments among a gather's candidates are viewed through: the
+    /// items they are on, read and decided once for the batch.
+    pub(crate) async fn comments_viewed_through(
+        &self,
+        items: &[Option<Item>],
+        user: &UserContext,
+    ) -> ViewedThrough {
+        let refs: Vec<&Item> = items.iter().flatten().collect();
+        ViewedThrough {
+            media: None,
+            comments: self.comments_prefetch(&refs, "view", user).await,
+        }
+    }
+
+    /// The comments among `items` that `user` may view as far as the item each
+    /// is on and the comments above it say, for a batch that views. `None` when
+    /// there is at most one, when the viewer sees them all, or when it could not
+    /// be read: each is then read on its own.
+    ///
+    /// Boxed: the items they are on are a batch of their own, and no comment.
+    fn comments_prefetch<'a>(
+        &'a self,
+        items: &[&Item],
+        operation: &str,
+        user: &'a UserContext,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<HashSet<Uuid>>> + Send + 'a>> {
+        let ids: Vec<Uuid> = items
+            .iter()
+            .filter(|i| i.kind == crate::content::kind::COMMENT_CODE)
+            .map(|i| i.id)
+            .collect();
+        if operation != "view" || user.is_admin() || ids.len() < 2 {
+            return Box::pin(std::future::ready(None));
+        }
+        Box::pin(async move {
+            match self.comments_on_viewable(&ids, user).await {
+                Ok(seen) => Some(seen),
+                Err(e) => {
+                    warn!(error = %e, "the items of a batch of comments could not be read");
+                    None
+                }
+            }
+        })
+    }
+
     /// [`Self::check_access`] with the group facts of the batch `item` came
-    /// in already fetched by [`Self::group_prefetch`].
+    /// in already fetched by [`Self::group_prefetch`], and what its comments
+    /// are viewed through by [`Self::comments_viewed_through`].
     pub(crate) async fn check_access_prefetched(
         &self,
         item: &Item,
         operation: &str,
         user: &UserContext,
         groups: &GroupPrefetch,
+        through: Option<&ViewedThrough>,
     ) -> Result<bool> {
-        self.check_access_inner(item, operation, user, Some(groups))
-            .await
+        let facts = self
+            .gather_access_facts(item, operation, user, Some(groups), None, through)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
     }
 
-    async fn check_access_inner(
+    /// [`Self::check_access`] with what the comments of the batch `item` came in
+    /// are viewed through already read.
+    pub(crate) async fn check_access_through(
         &self,
         item: &Item,
         operation: &str,
         user: &UserContext,
-        groups: Option<&GroupPrefetch>,
+        through: &ViewedThrough,
     ) -> Result<bool> {
         let facts = self
-            .gather_access_facts(item, operation, user, groups, None, None)
+            .gather_access_facts(item, operation, user, None, None, Some(through))
             .await?;
         Ok(crate::access::decide_item_access(&facts).allowed)
     }
@@ -5344,7 +5542,7 @@ impl ItemService {
             .group_prefetch_of(&mut conn, &refs, operation, user)
             .await;
         drop(conn);
-        let used = self.media_used_prefetch(items, operation, user).await;
+        let through = self.viewed_through(items, operation, user).await;
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
@@ -5354,7 +5552,7 @@ impl ItemService {
                     user,
                     Some(&groups),
                     Some(&stages),
-                    used.as_ref(),
+                    Some(&through),
                 )
                 .await?,
             );
@@ -5369,7 +5567,7 @@ impl ItemService {
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
         stages: Option<&StageView>,
-        media_used: Option<&HashSet<Uuid>>,
+        through: Option<&ViewedThrough>,
     ) -> Result<crate::access::AccessFacts> {
         use crate::access::{
             AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
@@ -5437,7 +5635,7 @@ impl ItemService {
         }
         if media {
             if operation == "view" && !crate::access::media::step_media(&facts).allowed {
-                facts.item.used_by_viewable = match media_used {
+                facts.item.used_by_viewable = match through.and_then(|t| t.media.as_ref()) {
                     Some(used) => used.contains(&item.id),
                     None => {
                         let used = self.media_used_by_viewable(&[item.id], user).await;
@@ -5456,7 +5654,12 @@ impl ItemService {
         if comment {
             // The stage alone may close it, before anything else is asked.
             if decide::step_stage(&facts).is_none() {
-                self.comment_access_facts(item, user, &mut facts).await?;
+                match through.and_then(|t| t.comments.as_ref()) {
+                    Some(seen) if operation == "view" => {
+                        facts.item.host_viewable = seen.contains(&item.id);
+                    }
+                    _ => self.comment_access_facts(item, user, &mut facts).await?,
+                }
             }
             return Ok(facts);
         }
@@ -7005,7 +7208,7 @@ impl ItemService {
                 GroupPrefetch::Failed
             }
         };
-        let used = self.media_used_prefetch(items, operation, user).await;
+        let through = self.viewed_through(items, operation, user).await;
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
@@ -7015,7 +7218,7 @@ impl ItemService {
                     user,
                     Some(&groups),
                     stages.as_deref(),
-                    used.as_ref(),
+                    Some(&through),
                 )
                 .await
                 .map(|facts| crate::access::decide_item_access(&facts).allowed);

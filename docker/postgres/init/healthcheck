@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# The health check of the postgres service. The image runs only *.sql and *.sh
+# of this directory when a volume is new, so not this file.
+#
+# Healthy: the server answers over TCP (while the init files run it answers on
+# its socket only), and they finished. When one fails the container stops, and
+# started again it comes up without them, with a superuser anybody with the
+# password in .env can log in as. The last file takes that password away.
+set -euo pipefail
+
+ask() { psql -X -At -U "$1" -d postgres -c "$2" 2> /dev/null || true; }
+
+pg_isready -q -h 127.0.0.1 -U "$APP_ROLE"
+# A volume from before the roles were split has no such superuser.
+[ "$(ask "$APP_ROLE" "SELECT count(*) FROM pg_roles WHERE rolname = '$POSTGRES_USER'")" != 0 ] || exit 0
+if [ "$(ask "$POSTGRES_USER" "SELECT rolpassword IS NOT NULL FROM pg_authid WHERE rolname = current_user")" = t ]; then
+    echo "The files in docker/postgres/init did not finish: docker compose logs postgres" >&2
+    exit 1
+fi

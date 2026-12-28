@@ -239,7 +239,7 @@ The `fields` object is keyed by field name. A field's `FieldType` decides the
 stored shape, and the one place that knows each shape is
 `content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
 `Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
-`Link`, `List`, `Telephone`, `DateTime`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
+`Link`, `List`, `Telephone`, `DateTime`, `Media`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
 `FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
 | Kind | Stored as |
@@ -248,6 +248,8 @@ stored shape, and the one place that knows each shape is
 | `TextLong` | A JSON string, or `{"value": "...", "format": "filtered_html"}` when a text format was chosen. |
 | `Integer`, `Float`, `Boolean` | A JSON number or boolean. |
 | `RecordReference` | A UUID string, or an object holding `target_id`. |
+| `Media` | A media item's UUID string, or an array of them when the field's cardinality is not 1, as `RecordReference`. |
+| `File` | A file's UUID string, or an array of them. Deprecated for new fields: use `Media`. |
 | `CategoryReference(category)` | A JSON array of tag UUID strings, whatever the field's cardinality. |
 | `Link` | `{"uri": "...", "title": "...", "new_tab": true}`, the last two left out when empty. In place of `uri` it may name an item of the site, `{"target_item": "<uuid>"}`, and then prints that item's address as it is now, in the language of the page, to who may see the item. A value with both is refused. |
 | `Telephone` | `{"value": "as entered", "e164": "+..."}`, `e164` left out when no country prefix is recognisable. |
@@ -450,8 +452,8 @@ removing the field, deletes the field's claims in the same statement.
 columns reference `item(id)` `ON DELETE CASCADE`, so deleting either side
 deletes its rows. It is a lookup index, rebuildable from the fields, never a
 second source of truth (`content::references`). Its rows come
-from `RecordReference` fields, and from `File` fields and `/files/` paths
-embedded in any text (through the media item that owns the file); `Media` and
+from `RecordReference` and `Media` fields, and from `File` fields and `/files/`
+paths embedded in any text (through the media item that owns the file).
 A `Link` value that names an item (`target_item`) is indexed too. Its row
 does not open a media item to the people who see the page, as the row of a
 `File` field does: a link shows nothing of what it leads to.

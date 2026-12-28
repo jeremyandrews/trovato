@@ -1283,7 +1283,7 @@ async fn drop_missing_links(
         let mut item = item.clone();
         if let Some(fields) = item.fields.as_object_mut() {
             for link in links {
-                fields.remove(&link.field);
+                link.take_out(fields);
             }
         }
         let why: Vec<String> = links.iter().map(|link| link.refusal().message).collect();
@@ -2643,9 +2643,12 @@ async fn validate_item_field_values(
         }
     }
 
-    // The items the links name: one the set brings counts, and one query says
-    // which of the others the site has.
-    let brought: HashSet<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    // The items the links and media fields name: one the set brings counts, and
+    // one query says which of the others the site has.
+    let brought: HashMap<Uuid, String> = items
+        .iter()
+        .map(|(_, item)| (item.id, type_of(item)))
+        .collect();
     let targets_of = |item: &ConfigItem| -> Vec<field_values::LinkTarget> {
         let Some((defs, _)) = definitions.get(&type_of(item)) else {
             return Vec::new();
@@ -2657,15 +2660,15 @@ async fn validate_item_field_values(
         .iter()
         .flat_map(|(_, item)| targets_of(item))
         .map(|target| target.item)
-        .filter(|id| !brought.contains(id))
+        .filter(|id| !brought.contains_key(id))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let linkable = if elsewhere.is_empty() {
-        HashSet::new()
+    let named = if elsewhere.is_empty() {
+        HashMap::new()
     } else {
         let found = match pool.acquire().await {
-            Ok(mut conn) => field_values::linkable_items(&mut conn, &elsewhere).await,
+            Ok(mut conn) => field_values::named_items(&mut conn, &elsewhere).await,
             Err(e) => Err(e.into()),
         };
         match found {
@@ -2703,12 +2706,10 @@ async fn validate_item_field_values(
             &categories,
             kinds,
         );
-        errors.extend(
-            links
-                .iter()
-                .filter(|l| !brought.contains(&l.item) && !linkable.contains(&l.item))
-                .map(field_values::LinkTarget::refusal),
-        );
+        errors.extend(links.iter().filter_map(|l| match brought.get(&l.item) {
+            Some(item_type) => l.known_problem(item_type),
+            None => l.problem(named.get(&l.item)),
+        }));
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),

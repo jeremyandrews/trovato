@@ -62,12 +62,9 @@ async fn existing_accounts_get_one_tenant_each() {
         .expect("create the scratch database");
     let name = database.clone();
     let outcome = tokio::spawn(async move { run(&name).await }).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await
-    .ok();
+    trovato_test_utils::login_role::drop_database(&admin, &database)
+        .await
+        .expect("drop the scratch database");
     if let Err(error) = outcome {
         std::panic::resume_unwind(error.into_panic());
     }
