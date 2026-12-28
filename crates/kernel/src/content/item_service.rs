@@ -1301,33 +1301,114 @@ impl ItemService {
         input: &str,
         user: &UserContext,
     ) -> Vec<TapResult> {
+        self.dispatch_write_tap_for(
+            Self::written(input),
+            tap,
+            |_| Some(std::borrow::Cow::Borrowed(input)),
+            user,
+        )
+        .await
+    }
+
+    /// The id of the item or comment `input` says was written. Only asked where
+    /// it is needed: a request already says its site.
+    fn written(input: &str) -> Option<Uuid> {
         #[derive(serde::Deserialize)]
         struct Written {
             #[serde(default)]
             id: Option<Uuid>,
         }
-        // Only asked where it is needed: a request already says its site.
-        let written = if crate::tenant_scope::current().is_none() {
-            serde_json::from_str::<Written>(input)
-                .ok()
-                .and_then(|w| w.id)
-        } else {
-            None
-        };
-        self.dispatch_write_tap_for(written, tap, input, user).await
+        if crate::tenant_scope::current().is_some() {
+            return None;
+        }
+        serde_json::from_str::<Written>(input)
+            .ok()
+            .and_then(|w| w.id)
     }
 
-    /// [`Self::dispatch_write_tap`] for a write to the stored item `written`.
+    /// Dispatch an item write tap about an item of kind `kind` to the plugins
+    /// that hear of that kind, each with its own payload
+    /// ([`super::item_taps`]).
+    pub(super) async fn dispatch_item_tap(
+        &self,
+        tap: &str,
+        kind: i16,
+        json: &str,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
+        self.dispatch_item_tap_for(Self::written(json), tap, kind, json, user)
+            .await
+    }
+
+    /// [`Self::dispatch_item_tap`] for a write to the stored item `written`,
+    /// where the payload does not name it.
+    async fn dispatch_item_tap_for(
+        &self,
+        written: Option<Uuid>,
+        tap: &str,
+        kind: i16,
+        json: &str,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
+        let Some(kind) = self.kind_heard(tap, kind).await else {
+            return Vec::new();
+        };
+        self.dispatch_write_tap_for(
+            written,
+            tap,
+            |plugin| super::item_taps::payload_for(plugin, &kind, json),
+            user,
+        )
+        .await
+    }
+
+    /// The name of the kind `kind` when a plugin hears `tap` about an item of
+    /// it, `None` when none does. A kind the kernel knows by name needs no
+    /// statement; another's name is read only when a plugin with the tap names
+    /// a kind at all.
+    pub(super) async fn kind_heard(
+        &self,
+        tap: &str,
+        kind: i16,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        let handlers = self.inner.dispatcher.registry().get_handlers(tap);
+        if kind == crate::content::kind::CONTENT_CODE {
+            return (!handlers.is_empty()).then_some(crate::content::kind::CONTENT_KIND.into());
+        }
+        if handlers
+            .iter()
+            .all(|h| h.plugin.info.item_tap_kinds.is_empty())
+        {
+            return None;
+        }
+        let name = match crate::content::kind::name_of(&self.inner.pool, kind).await {
+            Ok(name) => name?,
+            Err(e) => {
+                warn!(tap, kind, error = %e, "the item's kind was not read; no plugin hears the tap");
+                return None;
+            }
+        };
+        handlers
+            .iter()
+            .any(|h| super::item_taps::hears(&h.plugin.info, &name))
+            .then_some(name)
+    }
+
+    /// [`Self::dispatch_write_tap`] for a write to the stored item `written`,
+    /// each plugin with its own input; a plugin whose input is `None` is not
+    /// called.
     ///
     /// Work that runs in no site's scope (a network wide job, a command run
     /// without `--site`) may write a hosted site's item. Its handlers run in
     /// that item's own site, as they do for a save made there: what they
     /// queue, store and ask of AI is the site's and never the network's.
-    async fn dispatch_write_tap_for(
+    async fn dispatch_write_tap_for<'a>(
         &self,
         written: Option<Uuid>,
         tap: &str,
-        input: &str,
+        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
+        + Send
+        + Sync,
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1350,7 +1431,7 @@ impl ItemService {
         };
         // Boxed: every item write waits on this, and a scope around the handlers
         // held inline makes each of those futures too large for a worker's stack.
-        crate::tenant_scope::for_job(site, Box::pin(self.run_write_tap(tap, input, user))).await
+        crate::tenant_scope::for_job(site, Box::pin(self.run_write_tap(tap, input_for, user))).await
     }
 
     /// The hosted site item `id` belongs to; `None` for the network's own and
@@ -1365,7 +1446,14 @@ impl ItemService {
     }
 
     /// Run every handler of a write tap in the current scope.
-    async fn run_write_tap(&self, tap: &str, input: &str, user: &UserContext) -> Vec<TapResult> {
+    async fn run_write_tap<'a>(
+        &self,
+        tap: &str,
+        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
+        + Send
+        + Sync,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
         let mut results = Vec::new();
         for handler in dispatcher.registry().get_handlers(tap).iter() {
@@ -1373,7 +1461,10 @@ impl ItemService {
             if reentry::is_handling_write(plugin) {
                 continue;
             }
-            let call = dispatcher.dispatch_to_plugin(tap, input, plugin, self.tap_state(user));
+            let Some(input) = input_for(&handler.plugin.info) else {
+                continue;
+            };
+            let call = dispatcher.dispatch_to_plugin(tap, &input, plugin, self.tap_state(user));
             if let Some(result) = reentry::handling_write(plugin, call).await {
                 results.push(result);
             }
@@ -1540,9 +1631,20 @@ impl ItemService {
             "status": input.status,
         });
         let presave_input = serde_json::to_string(&presave_json).context("serialize presave")?;
-        let presave_results = self
-            .dispatch_write_tap("tap_item_presave", &presave_input, user)
-            .await;
+        // The item is not there yet, so its kind is its type's.
+        let presave_results = if self.inner.dispatcher.registry().has_tap("tap_item_presave") {
+            let kind =
+                crate::content::kind::name_of_type(&self.inner.pool, &input.item_type).await?;
+            self.dispatch_write_tap_for(
+                None,
+                "tap_item_presave",
+                |plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
+                user,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
 
         // Apply presave modifications — if any plugin returned modified fields,
         // merge them into the input. Last plugin wins for each field.
@@ -1630,38 +1732,41 @@ impl ItemService {
             warn!(user_id = %user.id, item_type = %input.item_type, "create refused: no media create permission");
             anyhow::bail!("access denied");
         }
-        // A media item is made on Live, and its source writes its metadata.
-        if let Some(media) = &media {
+        // An item of any kind but content is made on Live.
+        if let Some(kind) = kind.filter(|k| k != crate::content::kind::CONTENT_KIND) {
             match input.stage_id {
                 Some(stage) if stage != LIVE_STAGE_ID => {
-                    warn!(user_id = %user.id, stage = %stage, "create refused: media items are Live only");
-                    return Err(crate::content::media::MediaLiveOnly.into());
+                    warn!(user_id = %user.id, stage = %stage, %kind, "create refused: items of this kind are Live only");
+                    return Err(crate::content::kind::LiveOnly { kind }.into());
                 }
                 Some(_) => {}
-                // Naming no stage puts a media item on Live, not on the
-                // default stage: a move from the default, decided as an
-                // explicit one is above.
+                // Naming no stage puts the item on Live, not on the default
+                // stage: a move from the default, decided as an explicit one
+                // is above.
                 None => {
                     let view = self.stage_view().await?;
                     let from = view.default_stage();
                     if from != LIVE_STAGE_ID && !Self::may_move(&view, from, LIVE_STAGE_ID, user) {
-                        warn!(user_id = %user.id, "create refused: no transition to Live for a media item");
+                        warn!(user_id = %user.id, %kind, "create refused: no transition to Live for an item of this kind");
                         anyhow::bail!("access denied");
                     }
                     input.stage_id = Some(LIVE_STAGE_ID);
                 }
             }
-            if let Some(fields) = input.fields.as_mut() {
-                let mut conn = self.inner.pool.acquire().await?;
-                crate::content::media::fill_metadata(
-                    &mut conn,
-                    self.file_storage(),
-                    media,
-                    fields,
-                    None,
-                )
-                .await?;
-            }
+        }
+        // A media item's source writes its metadata.
+        if let Some(media) = &media
+            && let Some(fields) = input.fields.as_mut()
+        {
+            let mut conn = self.inner.pool.acquire().await?;
+            crate::content::media::fill_metadata(
+                &mut conn,
+                self.file_storage(),
+                media,
+                fields,
+                None,
+            )
+            .await?;
         }
 
         // The types are this server's copy, so an ordinary item asks the
@@ -1710,7 +1815,7 @@ impl ItemService {
         // tap_item_insert is a notification: the row exists, and what a handler
         // returns is not read (BL-88). Failures are logged by the dispatcher.
         let item_json = serde_json::to_string(&item).context("serialize item")?;
-        self.dispatch_write_tap("tap_item_insert", &item_json, user)
+        self.dispatch_item_tap("tap_item_insert", item.kind, &item_json, user)
             .await;
 
         // Fire tap_item_update_index so plugins can index the new item.
@@ -2810,7 +2915,7 @@ impl ItemService {
     async fn translation_written(&self, item: &Item, user: &UserContext) -> Result<()> {
         self.invalidate(item.id);
         let item_json = serde_json::to_string(item).context("serialize item")?;
-        self.dispatch_write_tap("tap_item_update", &item_json, user)
+        self.dispatch_item_tap("tap_item_update", item.kind, &item_json, user)
             .await;
         Ok(())
     }
@@ -3021,10 +3126,20 @@ impl ItemService {
         user: &UserContext,
         stage: Option<Uuid>,
     ) -> Result<Option<(Item, Vec<String>)>> {
-        let Some(mut item) = self.load_in_stage(id, stage).await? else {
-            return Ok(None);
-        };
+        match self.load_in_stage(id, stage).await? {
+            Some(item) => self.view_loaded(item, user).await,
+            None => Ok(None),
+        }
+    }
 
+    /// The rest of [`Self::load_for_view_in`] for an item the caller has just
+    /// read: the access check, the field filter and `tap_item_view`. `None`
+    /// when `user` may not see it.
+    pub(crate) async fn view_loaded(
+        &self,
+        mut item: Item,
+        user: &UserContext,
+    ) -> Result<Option<(Item, Vec<String>)>> {
         // Check access
         if !self.check_access(&item, "view", user).await? {
             return Ok(None); // Return None for access denied (shows as 404)
@@ -3035,18 +3150,25 @@ impl ItemService {
 
         // Invoke tap_item_view for rendering transformations
         let item_json = serde_json::to_string(&item).context("serialize item")?;
-        let state = self.tap_state(user);
-
-        let results = self
-            .inner
-            .dispatcher
-            .dispatch("tap_item_view", &item_json, state)
-            .await;
+        let results = match self.kind_heard("tap_item_view", item.kind).await {
+            Some(kind) => {
+                self.inner
+                    .dispatcher
+                    .dispatch_each(
+                        "tap_item_view",
+                        |plugin| super::item_taps::payload_for(plugin, &kind, &item_json),
+                        self.tap_state(user),
+                    )
+                    .await
+            }
+            None => Vec::new(),
+        };
 
         // Collect render outputs, decoding the tap-macro's JSON envelope
         // (G-VIEW-OUTPUT-JSON-ENCODED — see `decode_view_output`).
         let render_outputs: Vec<String> = results
             .into_iter()
+            .filter_map(crate::tap::HandlerOutcome::ok)
             .map(|r| decode_view_output(&r.output))
             .filter(|html| !html.is_empty())
             .collect();
@@ -3175,6 +3297,50 @@ impl ItemService {
             .await
     }
 
+    /// Refuse a save of `item` in `stage`, or a move to `to`, when it is not
+    /// content: an item of any other kind is Live only, neither saved in a
+    /// stage nor moved to one.
+    pub(super) async fn refuse_stage(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+        to: Option<Uuid>,
+    ) -> Result<()> {
+        let to = to.filter(|to| *to != item.stage_id);
+        if item.kind == crate::content::kind::CONTENT_CODE
+            || (Self::revision_stage(item, stage, to.is_some()).is_none()
+                && to.is_none_or(|to| to == LIVE_STAGE_ID))
+        {
+            return Ok(());
+        }
+        let kind = crate::content::kind::name_of(&self.inner.pool, item.kind)
+            .await?
+            .context("the item's kind is not registered")?
+            .into_owned();
+        warn!(item_id = %item.id, %kind, "save refused: items of this kind are Live only");
+        Err(crate::content::kind::LiveOnly { kind }.into())
+    }
+
+    /// [`Self::refuse_stage`] for a caller that writes something of its own
+    /// before the save: decided first, so a refused save leaves nothing
+    /// behind. The edit access comes before it, as in the save, so the refusal
+    /// never tells of an item the user may not edit.
+    pub(crate) async fn refuse_stage_before(
+        &self,
+        item: &Item,
+        stage: Option<Uuid>,
+        to: Option<Uuid>,
+        user: &UserContext,
+    ) -> Result<()> {
+        if item.kind == crate::content::kind::CONTENT_CODE {
+            return Ok(());
+        }
+        if !self.check_access(item, "edit", user).await? {
+            anyhow::bail!("access denied");
+        }
+        self.refuse_stage(item, stage, to).await
+    }
+
     /// Every update: [`Self::update_moderated_in`] and
     /// [`Self::update_expecting`].
     async fn update_checked(
@@ -3284,18 +3450,8 @@ impl ItemService {
         let base = existing.current_revision_id;
         let row_status = existing.status;
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
-        // Media items are Live only (BG15 part 2a): neither saved in a stage
-        // nor moved to one.
-        let to_a_stage = in_stage.is_some() || input.stage_id.is_some_and(|to| to != LIVE_STAGE_ID);
+        self.refuse_stage(&existing, stage, input.stage_id).await?;
         let link = existing.kind == crate::content::kind::MENU_LINK_CODE;
-        if link && to_a_stage {
-            warn!(user_id = %user.id, item_id = %id, "save refused: menu links are Live only");
-            return Err(super::menu_link_kind::MenuLinkRefused::LiveOnly.into());
-        }
-        if to_a_stage && self.is_media_type(&existing.item_type).await? {
-            warn!(user_id = %user.id, item_id = %id, "save refused: media items are Live only");
-            return Err(crate::content::media::MediaLiveOnly.into());
-        }
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
         }
@@ -3435,9 +3591,10 @@ impl ItemService {
         let presave_results = match presaved.take() {
             Some((given, results)) if given == presave_input => results,
             _ => {
-                self.dispatch_write_tap_for(
+                self.dispatch_item_tap_for(
                     Some(existing.id),
                     "tap_item_presave",
+                    existing.kind,
                     &presave_input,
                     user,
                 )
@@ -3607,7 +3764,7 @@ impl ItemService {
             staged.stage_id = stage;
             info!(item_id = %id, revision_id = %revision_id, stage = %stage, "revision saved in a stage");
             let item_json = serde_json::to_string(&staged).context("serialize item")?;
-            self.dispatch_write_tap("tap_item_update", &item_json, user)
+            self.dispatch_item_tap("tap_item_update", staged.kind, &item_json, user)
                 .await;
             let mut details = Self::audit_details(&staged);
             details["revision_id"] = serde_json::Value::from(revision_id.to_string());
@@ -3675,7 +3832,7 @@ impl ItemService {
 
             // tap_item_update is a notification, as tap_item_insert is.
             let item_json = serde_json::to_string(i).context("serialize item")?;
-            self.dispatch_write_tap("tap_item_update", &item_json, user)
+            self.dispatch_item_tap("tap_item_update", i.kind, &item_json, user)
                 .await;
 
             // Fire tap_item_update_index so
@@ -3716,7 +3873,7 @@ impl ItemService {
                 return;
             }
         };
-        self.dispatch_write_tap("tap_item_update_index", &item_json, user)
+        self.dispatch_item_tap("tap_item_update_index", item.kind, &item_json, user)
             .await;
 
         self.update_accessibility_scan(item).await;
@@ -3771,16 +3928,14 @@ impl ItemService {
         let mut owners = Vec::new();
         let mut names = Vec::new();
         for item in items {
-            // No item tap hears of a comment or a tag.
-            if item.kind == crate::content::kind::COMMENT_CODE
-                || item.kind == crate::content::kind::TAG_CODE
-            {
+            // No item tap hears of a tag: its writers send the term taps.
+            if item.kind == crate::content::kind::TAG_CODE {
                 continue;
             }
             let mut input = serde_json::to_value(item)?;
             input["account_erasure"] = serde_json::Value::Bool(true);
             for result in self
-                .dispatch_write_tap("tap_item_delete", &input.to_string(), actor)
+                .dispatch_item_tap("tap_item_delete", item.kind, &input.to_string(), actor)
                 .await
             {
                 let authorized = handlers.iter().any(|handler| {
@@ -3836,7 +3991,7 @@ impl ItemService {
         // tap_item_delete is a notification: it cannot abort the delete, and
         // what a handler returns is not read (BL-88).
         let item_json = serde_json::to_string(&item).context("serialize item")?;
-        self.dispatch_write_tap("tap_item_delete", &item_json, user)
+        self.dispatch_item_tap("tap_item_delete", item.kind, &item_json, user)
             .await;
 
         // Read first: the delete takes a file from its media item.
@@ -5259,16 +5414,19 @@ impl ItemService {
         // input; one that did gets its own, with those fields alone.
         let item_type = facts.item.item_type.as_str();
         let input_for = |info: &crate::plugin::PluginInfo| {
+            use std::borrow::Cow;
+            // Only content reaches the plugins: every other kind is decided
+            // by its own rule before them, whatever the manifest names.
+            let kind = crate::content::kind::CONTENT_KIND;
             if info.access.fields_for(item_type).is_empty() {
-                return std::borrow::Cow::Borrowed(input_json.as_str());
+                return super::item_taps::payload_for(info, kind, &input_json);
             }
             let mut own = input.clone();
             own.fields = declared_input_fields(&info.access, item_type, subject.fields);
             // A map of strings to JSON values always serializes; were it
             // not to, the plugin gets no field rather than another's.
-            std::borrow::Cow::Owned(
-                serde_json::to_string(&own).unwrap_or_else(|_| input_json.clone()),
-            )
+            let own = serde_json::to_string(&own).unwrap_or_else(|_| input_json.clone());
+            super::item_taps::payload_for(info, kind, &own).map(|j| Cow::Owned(j.into_owned()))
         };
 
         // Invoke tap_item_access, with the re-entrancy marker set: a handler
@@ -6478,9 +6636,20 @@ impl ItemService {
         operation: &str,
         stage: Option<Uuid>,
     ) -> Result<Option<Item>> {
-        let Some(mut item) = self.load_in_stage(id, stage).await? else {
-            return Ok(None);
-        };
+        match self.load_in_stage(id, stage).await? {
+            Some(item) => self.filter_loaded(item, user, operation).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The rest of [`Self::load_for_view_filtered_in`] for an item the caller
+    /// has just read: the access check and the field filter.
+    pub(crate) async fn filter_loaded(
+        &self,
+        mut item: Item,
+        user: &UserContext,
+        operation: &str,
+    ) -> Result<Option<Item>> {
         if !self.check_access(&item, operation, user).await? {
             return Ok(None);
         }
@@ -6820,7 +6989,8 @@ impl ItemService {
     /// (case-insensitive, `%` and `_` taken literally), by title, at most
     /// `limit`, restricted by `group` (see [`Self::listing_group_predicate`]): the
     /// candidates an autocomplete shows, before the caller's access decides
-    /// which of them it may (see [`Self::filter_page_for_view`]).
+    /// which of them it may (see [`Self::filter_page_for_view`]). Content
+    /// alone: a type of another kind has none.
     pub async fn title_prefix_candidates(
         &self,
         item_type: &str,
@@ -6828,6 +6998,58 @@ impl ItemService {
         group: Option<&crate::group::GroupPredicate>,
         limit: i64,
     ) -> Result<Vec<Item>> {
+        self.title_prefix_rows(item_type, prefix, group, limit, true)
+            .await
+    }
+
+    /// [`Self::title_prefix_candidates`] for a reference field that declares
+    /// `item_type` its target, whatever that type's kind: the caller has
+    /// checked the declaration, and cuts the rows of another kind to what the
+    /// viewer may browse ([`Self::browsable`]).
+    pub(crate) async fn reference_candidates(
+        &self,
+        item_type: &str,
+        prefix: &str,
+        group: Option<&crate::group::GroupPredicate>,
+        limit: i64,
+    ) -> Result<Vec<Item>> {
+        self.title_prefix_rows(item_type, prefix, group, limit, false)
+            .await
+    }
+
+    /// Those of `items` that `user` may browse: every content item (its access
+    /// is the caller's to check), and the media the library and the picker
+    /// would offer them ([`crate::content::media::may_use_among`]), not one
+    /// they only see where content uses it. Any other kind is left to the item
+    /// check. Reads nothing when no item is media.
+    pub(crate) async fn browsable(
+        &self,
+        mut items: Vec<Item>,
+        user: &UserContext,
+    ) -> Result<Vec<Item>> {
+        let is_media = |i: &Item| i.kind == crate::content::kind::MEDIA_CODE;
+        let media: Vec<Uuid> = items.iter().filter(|i| is_media(i)).map(|i| i.id).collect();
+        if !media.is_empty() {
+            let usable =
+                crate::content::media::may_use_among(&self.inner.pool, user, &media).await?;
+            items.retain(|i| !is_media(i) || usable.contains(&i.id));
+        }
+        Ok(items)
+    }
+
+    async fn title_prefix_rows(
+        &self,
+        item_type: &str,
+        prefix: &str,
+        group: Option<&crate::group::GroupPredicate>,
+        limit: i64,
+        content_only: bool,
+    ) -> Result<Vec<Item>> {
+        let kind = if content_only {
+            format!(" AND {}", crate::content::kind::listable_predicate())
+        } else {
+            format!(" AND kind <> {}", crate::content::kind::MENU_LINK_CODE)
+        };
         let pattern = format!(
             "{}%",
             prefix
@@ -6841,9 +7063,8 @@ impl ItemService {
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1 AND kind <> {links}{tenant}{group} \
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{kind}{tenant}{group} \
              ORDER BY title LIMIT $3",
-            links = crate::content::kind::MENU_LINK_CODE,
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_type)
@@ -7092,7 +7313,7 @@ impl ItemService {
         match self.load(item_id).await {
             Ok(Some(item)) => match serde_json::to_string(&item) {
                 Ok(json) => {
-                    self.dispatch_write_tap("tap_item_update_index", &json, &background)
+                    self.dispatch_item_tap("tap_item_update_index", item.kind, &json, &background)
                         .await;
                 }
                 Err(e) => warn!(item_id = %item_id, error = %e, "serialize item for index tap"),

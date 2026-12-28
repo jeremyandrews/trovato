@@ -447,12 +447,13 @@ impl Item {
         Ok(items)
     }
 
-    /// List items by author: neither their comments nor their menu links, which
-    /// are the site's and stay when an account goes (`user_erasure`).
+    /// The content an author wrote, newest first, at any status and on any
+    /// stage. What the author made of any other kind is
+    /// [`Self::list_owned_by`]'s.
     pub async fn list_by_author(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
         let items = sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1 AND kind NOT IN (1, {links}){tenant} ORDER BY created DESC",
-            links = crate::content::kind::MENU_LINK_CODE,
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1 AND {kind}{tenant} ORDER BY created DESC",
+            kind = crate::content::kind::listable_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(author_id)
@@ -463,7 +464,23 @@ impl Item {
         Ok(items)
     }
 
-    /// How much content an author has, at any status and on any stage.
+    /// Every item an account owns, of every kind but comments (which have
+    /// writes of their own, [`super::Comment::list_by_author`]) and menu links
+    /// (which are the site's and stay when an account goes): what cancelling the
+    /// account unpublishes, media included. Not a listing.
+    pub async fn list_owned_by(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
+        sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1 AND kind NOT IN (1, {links}){tenant} ORDER BY created DESC",
+            links = crate::content::kind::MENU_LINK_CODE,
+            tenant = crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(author_id)
+        .fetch_all(pool)
+        .await
+        .context("failed to list the items an account owns")
+    }
+
+    /// How many content items an author has, at any status and on any stage.
     pub async fn count_by_author(pool: &PgPool, author_id: Uuid) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM item WHERE author_id = $1 AND {kind}{tenant}",

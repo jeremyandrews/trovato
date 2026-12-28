@@ -642,6 +642,7 @@ pub async fn load(dispatcher: &crate::tap::TapDispatcher) -> FieldKinds {
 /// has no running server: loads only the enabled plugins whose manifest
 /// implements `tap_field_kinds` (none, usually, which costs nothing).
 pub async fn load_for_cli(
+    pool: &sqlx::PgPool,
     plugins_dirs: &[std::path::PathBuf],
     enabled: &std::collections::HashSet<String>,
 ) -> FieldKinds {
@@ -668,6 +669,11 @@ pub async fn load_for_cli(
     };
     if let Err(e) = runtime.load_enabled(plugins_dirs, &wanted).await {
         tracing::error!(error = %e, "could not load the plugins that declare field kinds");
+        return FieldKinds::default();
+    }
+    // The refusal a server makes: no tap of such a plugin runs here either.
+    if let Err(e) = runtime.refuse_unknown_item_kinds(pool).await {
+        tracing::error!(error = %e, "could not check the plugins that declare field kinds");
         return FieldKinds::default();
     }
     let runtime = Arc::new(runtime);

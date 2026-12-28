@@ -1972,10 +1972,7 @@ impl ItemService {
         let Some(item) = self.comment_to_write(id, Some("edit"), user).await? else {
             return Ok(None);
         };
-        let elsewhere = |to: Option<Uuid>| to.is_some_and(|to| to != LIVE_STAGE_ID);
-        if elsewhere(stage) || elsewhere(input.stage_id) {
-            return Err(CommentRefused::LiveOnly.into());
-        }
+        self.refuse_stage(&item, stage, input.stage_id).await?;
         if input.author_id.is_some_and(|a| a != item.author_id)
             || input.created.is_some_and(|c| c != item.created)
         {
@@ -2376,7 +2373,9 @@ impl ItemService {
     }
 
     /// Send a comment to one of the comment taps, as a comment of the
-    /// `comment` table is sent.
+    /// `comment` table is sent, and to the item tap of the same moment for
+    /// the plugins that hear of comment items ([`super::item_taps`]), as the
+    /// item it is.
     async fn dispatch_comment_tap(
         &self,
         tap: &str,
@@ -2385,6 +2384,20 @@ impl ItemService {
     ) -> Result<()> {
         let json = serde_json::to_string(comment).context("serialize comment")?;
         self.dispatch_write_tap(tap, &json, user).await;
+        let item_tap = match tap {
+            "tap_comment_insert" => "tap_item_insert",
+            "tap_comment_update" => "tap_item_update",
+            "tap_comment_delete" => "tap_item_delete",
+            _ => return Ok(()),
+        };
+        // The item is read only when a plugin hears of comments.
+        if self.kind_heard(item_tap, COMMENT_CODE).await.is_some()
+            && let Some(item) = self.load(comment.id).await?
+        {
+            let json = serde_json::to_string(&item).context("serialize a comment's item")?;
+            self.dispatch_item_tap(item_tap, COMMENT_CODE, &json, user)
+                .await;
+        }
         Ok(())
     }
 

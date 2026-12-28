@@ -19,6 +19,8 @@
 //! names rows of the registry, and only names of the shape [`is_kind_name`]
 //! accepts reach the SQL text.
 
+use std::borrow::Cow;
+
 use anyhow::Result;
 use sqlx::PgPool;
 
@@ -56,6 +58,10 @@ pub const TAG_KIND: &str = "tag";
 /// The code of the tag kind, as `item.kind` stores it: a row
 /// `20261231003300_item_kinds.sql` registers.
 pub const TAG_CODE: i16 = 2;
+
+/// The name of the profile kind: an account's profile, shown at `/user/{id}`.
+pub const PROFILE_KIND: &str = "profile";
+
 /// The name of the menu link kind (BG15 part 18), whose items are each in one
 /// menu of their site ([`crate::content::menu_link_kind`]) and are decided by a
 /// rule of their own ([`crate::access::menu_link`]).
@@ -97,20 +103,6 @@ pub const fn listable_predicate_qualified() -> &'static str {
 /// `item.kind = 5`, never a bound parameter.
 pub const fn media_predicate_qualified() -> &'static str {
     "item.kind = 5"
-}
-
-/// Content and media, for a statement over `item` alone: the literal
-/// `kind IN (0, 5)`. For the listings of what an author made or what waits
-/// for review (the dashboard, the admin menu's counts, the static search
-/// export), which list media items beside content and no other kind.
-pub const fn content_or_media_predicate() -> &'static str {
-    "kind IN (0, 5)"
-}
-
-/// [`content_or_media_predicate`] for a statement that names its tables:
-/// the literal `item.kind IN (0, 5)`.
-pub const fn content_or_media_predicate_qualified() -> &'static str {
-    "item.kind IN (0, 5)"
 }
 
 /// Menu links only, for a statement that names its tables: the literal
@@ -166,6 +158,68 @@ pub fn kinds_predicate(names: &[String]) -> String {
     )
 }
 
+/// The refusal of a save in a stage, or a move to one, of an item that is not
+/// content: a stage holds content only (BG11 part 5b; the stage work for the
+/// other kinds is part 20). The form, the API, MCP and a plugin's `save-item`
+/// all show this message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveOnly {
+    /// The name of the item's kind.
+    pub kind: String,
+}
+
+impl std::fmt::Display for LiveOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = &self.kind;
+        write!(
+            f,
+            "{kind} items are Live only: a {kind} item cannot be saved in a stage or moved to one"
+        )
+    }
+}
+
+impl std::error::Error for LiveOnly {}
+
+/// The name of the kind with this code; `None` when none is registered.
+/// Content, comments, media and menu links, whose codes the kernel knows, are answered
+/// without a statement.
+pub async fn name_of(pool: &PgPool, code: i16) -> Result<Option<Cow<'static, str>>> {
+    let known = match code {
+        CONTENT_CODE => Some(CONTENT_KIND),
+        COMMENT_CODE => Some(COMMENT_KIND),
+        MEDIA_CODE => Some(MEDIA_KIND),
+        MENU_LINK_CODE => Some(MENU_LINK_KIND),
+        _ => None,
+    };
+    if let Some(known) = known {
+        return Ok(Some(Cow::Borrowed(known)));
+    }
+    let name = sqlx::query_scalar::<_, String>("SELECT name FROM item_kind WHERE code = $1")
+        .bind(code)
+        .fetch_optional(pool)
+        .await?;
+    Ok(name.map(Cow::Owned))
+}
+
+/// The name of the kind of the type `item_type`: content for a type a site
+/// owns, which is never of another kind, and for a type that is not there.
+pub async fn name_of_type(pool: &PgPool, item_type: &str) -> Result<Cow<'static, str>> {
+    let name = sqlx::query_scalar::<_, String>("SELECT kind FROM item_type WHERE type = $1")
+        .bind(item_type)
+        .fetch_optional(pool)
+        .await?;
+    Ok(name.map_or(Cow::Borrowed(CONTENT_KIND), Cow::Owned))
+}
+
+/// Every registered kind's name.
+pub async fn all_names(pool: &PgPool) -> Result<std::collections::HashSet<String>> {
+    Ok(sqlx::query_scalar("SELECT name FROM item_kind")
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect())
+}
+
 /// Whether a kind of this name is registered.
 pub async fn kind_exists(pool: &PgPool, name: &str) -> Result<bool> {
     Ok(
@@ -191,12 +245,21 @@ mod tests {
     }
 
     #[test]
+    fn the_stage_refusal_names_the_kind() {
+        let refused = |kind: &str| LiveOnly { kind: kind.into() }.to_string();
+        assert_eq!(
+            refused(MEDIA_KIND),
+            "media items are Live only: a media item cannot be saved in a stage or moved to one"
+        );
+        assert!(refused("tag").starts_with("tag items are Live only: a tag item"));
+    }
+
+    #[test]
     fn no_predicate_binds_a_parameter() {
         let names = vec!["form".to_string(), "tag".to_string()];
         let texts = [
             listable_predicate().to_string(),
             listable_predicate_qualified().to_string(),
-            content_or_media_predicate().to_string(),
             listable_predicate_on("i"),
             menu_link_predicate_qualified().to_string(),
             menu_link_predicate_on("l"),

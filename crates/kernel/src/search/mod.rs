@@ -12,6 +12,7 @@ pub mod index_queue;
 pub mod prompts;
 pub mod sentiment;
 pub mod settings;
+pub(crate) mod site_limits;
 pub(crate) mod snippet;
 
 pub use settings::{PriorityPage, SearchSettings};
@@ -531,6 +532,7 @@ impl SearchVisibility {
         pool: &PgPool,
         ts_query: &str,
         filter: &SearchFilter,
+        limited: &site_limits::LimitedTypes,
     ) -> Result<PluginCorrection> {
         let Some(plugins) = self.plugins.as_ref().filter(|_| !self.admin_bypass) else {
             return Ok(PluginCorrection::default());
@@ -547,7 +549,7 @@ impl SearchVisibility {
             // raw input.
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
-                 WHERE search_vector @@ to_tsquery('english', $1) \
+                 WHERE {matches} \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  AND {restriction} LIMIT $3",
                 // The statement without fields is the one search ran
@@ -559,6 +561,7 @@ impl SearchVisibility {
                     .as_deref()
                     .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
                     .unwrap_or_default(),
+                matches = limited.vector_in("search_vector @@ to_tsquery('english', $1)"),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
                 restriction = filter_sql(4, 5),
@@ -587,12 +590,13 @@ impl SearchVisibility {
     }
 
     /// The statement's `WHERE` without group rules: one of three fixed
-    /// strings. A viewer the bypass does not admit sees content alone (the
-    /// Kind step), through the literal `kind = 0`.
+    /// strings. Search finds content alone, whoever asks, through the literal
+    /// `kind = 0`: the administrator may open an item of another kind, but it
+    /// is not the site's content.
     fn site_predicate(&self) -> &'static str {
         if self.admin_bypass {
             "search_vector @@ to_tsquery('english', $1) \
-             AND stage_id = ANY($2)"
+             AND kind = 0 AND stage_id = ANY($2)"
         } else if self.own_unpublished_author.is_some() {
             "search_vector @@ to_tsquery('english', $1) \
              AND kind = 0 AND (status = 1 OR author_id = $3) AND stage_id = ANY($2)"
@@ -985,10 +989,11 @@ impl SearchService {
         }
         let built_query = build_prefix_tsquery(&crate::content::page_meta::text_of(query_clean));
         let ts_query = built_query.as_str();
+        let limited = site_limits::limited_types(&self.pool).await?;
         let correction = visibility
-            .plugin_correction(&self.pool, ts_query, &SearchFilter::default())
+            .plugin_correction(&self.pool, ts_query, &SearchFilter::default(), &limited)
             .await?;
-        let predicate = visibility.predicate_with(&correction, 4, 5);
+        let predicate = limited.vector_in(&visibility.predicate_with(&correction, 4, 5));
         let mut types = sqlx::query_scalar::<_, String>(
             // Built from the access predicate, whose names and ids the query
             // builder escaped: no raw input.
@@ -1076,8 +1081,9 @@ impl SearchService {
         // The plugins' answers on the rows they may decide go into both
         // statements alike, so the total still counts exactly the rows the
         // pages show.
+        let limited = site_limits::limited_types(&self.pool).await?;
         let correction = visibility
-            .plugin_correction(&self.pool, ts_query, filter)
+            .plugin_correction(&self.pool, ts_query, filter, &limited)
             .await?;
         let corrected = !correction.is_empty();
         // The filter binds sit before the plugins' lists, so each statement
@@ -1088,7 +1094,7 @@ impl SearchService {
             visibility.predicate_with(&correction, 6, 7),
             filter_sql(4, 5)
         );
-        let predicate = predicate.as_str();
+        let predicate = limited.vector_in(&predicate);
 
         let mut count = sqlx::query_as(
             // Built from compile-time constants and the group predicate,
@@ -1118,7 +1124,7 @@ impl SearchService {
             visibility.predicate_with(&correction, 10, 11),
             filter_sql(8, 9)
         );
-        let predicate = predicate.as_str();
+        let predicate = limited.vector_in(&predicate);
 
         // The ranked page, over the same predicate. The snippet is
         // `ts_headline` over the title and body with tags stripped,
@@ -1133,7 +1139,7 @@ impl SearchService {
                     id,
                     type,
                     title,
-                    ts_rank(search_vector, to_tsquery('english', $1))
+                    ts_rank({vector}, to_tsquery('english', $1))
                         * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
@@ -1152,7 +1158,8 @@ impl SearchService {
                 LIMIT $4 OFFSET $5
                 "#,
                 order = filter.sort.order_by(),
-                source = snippet::SOURCE_SQL,
+                vector = limited.vector_in("search_vector"),
+                source = limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL),
                 options = snippet::HEADLINE_OPTIONS,
             )),
         )
@@ -1374,8 +1381,7 @@ mod tests {
 
     /// Without group rules the three statements are fixed strings (B298b):
     /// a site with no group types, or a viewer who bypasses them, runs one
-    /// statement text per shape. A viewer the bypass does not admit is
-    /// shown content alone, as the Kind step decides.
+    /// statement text per shape. Every viewer is shown content alone.
     #[test]
     fn without_group_rules_the_search_predicate_is_fixed_and_content_only() {
         let mut v = SearchVisibility::public(vec![Uuid::nil()]);
@@ -1394,7 +1400,7 @@ mod tests {
         assert_eq!(
             v.predicate(),
             "search_vector @@ to_tsquery('english', $1) \
-             AND stage_id = ANY($2)"
+             AND kind = 0 AND stage_id = ANY($2)"
         );
     }
 

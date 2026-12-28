@@ -333,10 +333,18 @@ applying it in one helper and testing every path.
   `query-items`. The predicate is the literal `item.kind = 0`, never a bound
   parameter, so a generic plan still proves the partial indexes. `item_search_vector` returns an
   empty vector for every kind but `content` and `comment` (comments, below).
-- `GET /item/{id}` for a non-content kind answers 301 to the kind's own URL
-  (`/comment/{id}`, the tag's route, `/user/{id}`) and 404 for a submission,
-  whatever the viewer's permissions; submissions are read on their admin
-  screen only.
+- `GET /item/{id}` is content's address. For a comment, a tag or a profile it
+  answers 301 to the kind's own URL (`/comment/{id}`, the tag's page,
+  `/user/{id}`), but only when that page exists and the viewer may see the
+  item. In every other case it answers 404, so the address never says that
+  something is there: a submission, a media item, a tile and a menu link
+  always do, whatever the viewer's permissions, and submissions are read on
+  their admin screen only. `GET /api/v1/item/{id}` does the same, with a
+  comment's 301 to its JSON resource, `/api/v1/comment/{id}`; it returns a
+  media item to whoever may see it. The edit, delete and revision addresses
+  under `/item/{id}` keep working for whoever may use them. `/item/{id}/latest`
+  shows the current version itself when no draft is ahead, as there is no page
+  to send the reader to.
 - Until part 20 lands, non-content kinds are written on Live only: a save in
   a stage of a comment, tag or profile is refused, as comments and categories
   are not stageable today, so their moves keep today's behaviour exactly.
@@ -344,10 +352,64 @@ applying it in one helper and testing every path.
   stage revisions as content (principle 1). Submissions are never staged: a
   visitor's submission is a record of what was sent, and it is written on
   Live whatever stage the visitor could read.
+- What is a listing: a statement that says what "the site's content" is to a
+  person or a feed. Each names content only, with the literal `kind = 0`. A
+  statement that maintains, counts for maintenance or exports what is stored
+  keeps every kind. [Every statement over `item`](#every-statement-over-item)
+  lists them all.
 - A test holds the helper to every path: one item of each kind, every
   listing of the access table in
   [Design-Content-Model.md](Design-Content-Model.md#the-sql-predicates) plus
   feeds and the admin list, each asserted to return the content item only.
+
+### Every statement over `item`
+
+Every statement of the kernel and the in tree plugins that reads or writes
+`item` without naming the ids it is about, as of part 5b, by the function or
+file it is in. "Listing" is content only; a new listing goes through
+`content::kind::listable_predicate`.
+
+| Statement | Listing | Why |
+|---|---|---|
+| Gathers, feeds and facets (`gather::query_builder`, `gather::gather_service`, `gather::facet`) | yes | the site's lists; a definition may name other `kinds`, and its facets follow it |
+| `aggregate::tag_index` (the items under a tag) | yes | it feeds tag pages; the row is kept for content only, the rebuild walks every item |
+| `Item::list_by_type`, `list_of_type`, `list_published`, `list_promoted`, `list_all`, `list_filtered`, `count_filtered`, `count_published`, `count_all`, `list_moderated`, `admin_page` | yes | the front page, `/api/v1/items`, `/api/v1/items/{type}`, MCP `list_items` and recent items, plugin `query-items`, the admin content and moderation lists |
+| `Item::list_by_author`, `count_by_author` | yes | what an author wrote as content; no page calls them today (the dashboard's panel has its own statement, below) |
+| `Item::find_referencing` | yes | "referenced by" on an item page |
+| `search::mod` (count, page and candidate statements) | yes | the server search; the administrator's bypass names content too |
+| `search::index_queue::enqueue_type`, `group_type_items`, and the triggers `item_search_index_queue_insert`, `_update` and `_delete` | yes | the static index holds content; the triggers fire for `kind = 0` alone |
+| `cron::pagefind` | yes | the static index's documents |
+| `routes::sitemap_items` | yes | the sitemap's chunks and their boundaries |
+| `routes::admin_dashboard` (your content, its two counts) | yes | what the viewer wrote as content |
+| `routes::admin_nav` (unpublished badge) | yes | it links to the admin content list |
+| `routes::admin_reports` (missing alternative text in content) | yes | the report's section is about content; images are its other section |
+| `routes::admin_audit` (whether a row links to an item's page) | yes | only content has a page |
+| `middleware::not_found_log` | yes | an address under `/item/` resolves again only for content |
+| `ItemService::title_prefix_candidates` | yes | autocomplete with no field of another kind behind it |
+| `ItemService::reference_candidates` | no | autocomplete for a field that declares a target of another kind, cut to what the viewer may browse |
+| `content::media` (library, `file_tags`, adoption), `access::files`, `access::sql` (media rule), `aggregate::media_uses`, `theme::uploads`, `routes::admin` and `admin_reports` (files without alternative text), `file::service` | no | about media: the library, a file's access, its uses |
+| `content::comment_kind`, `models::comment`, `import::comment` | no | comments only, each with `kind = 1` |
+| `menu::item_links`, `content::menu_link_kind`, `models::menu` (a menu in use) | no | menu links only, each with `kind = 7`; the items they lead to are named |
+| `group::rules`, `group::service`, `group::flows`, `import::group`, `import::export` | no | who may do what in a group, its members and its export; group listings are gathers |
+| `content::references`, `content::item_write`, `content::file_refs`, `aggregate::mod`, `gather::field_index` | no | reference rows, unique claims, counts and field indexes are kept for every kind |
+| `Item::expired_ids`, `expired_revisions` | no | retention: every kind ages out |
+| `Item::list_owned_by` | no | cancelling an account handles all the account holds, comments apart; its menu links are the site's and stay |
+| `services::user_erasure`, `services::anonymous_release` | no | erasure reaches everything a person wrote; menu links are the site's and stay |
+| `services::data_export`, `routes::user_data_export` | no | a personal data export holds every kind the person wrote |
+| `user_erasure` (the delete account preview) | no | it counts what will be deleted |
+| `services::domain_rewrite` | no | an old host name is rewritten wherever it is stored |
+| `cron::tasks` (accessibility backfill) | no | it fills a count for every item; the report filters |
+| `Item::keyset_page` (`trovato item`), `count_by_type`, `models::language`, `models::stage`, `stage::mod` | no | operator work, and "is anything of this still here" before a delete |
+| `stage::execute`, `stage::service`, `stage::status`, `stage::undo`, `stage::review` | no | a publish moves what the stage holds; only content can be in one |
+| `config_storage::direct`, `config_storage::site`, `services::tenant_service`, `services::user`, `generate`, `import::item`, `import::book` | no | copying, exporting and loading a site; whether an account may go |
+| `host::db` (embeddings) | no | a row is written for the item named |
+| `trovato_series` | yes | its items are of the type `blog`, which is content |
+| `trovato_book` | no | pages the book's own table names, each decided by `visible-items` |
+| `trovato_scheduled_publishing` | no | an item with a due date is published whatever its kind; it hears of media |
+| `trovato_doc_ingest` | no | the items of one type its administrator mapped |
+
+A statement that names the ids it is about (`WHERE id = $1`, `id = ANY($1)`)
+is a load, not a listing, and stays unfiltered.
 
 ## Generic field validation
 
@@ -1184,12 +1246,21 @@ only in a 2.0.
   with the same payload, so a plugin written against today's taps keeps
   working, and may add the tag's `fields` by addition.
 - `tap_vocabulary_owner_access` keeps its payload.
-- `tap_item_insert`, `_update`, `_delete`, `_presave`, `_view`, `_access` fire for
-  kind `content` only, exactly as today, so a plugin that mails on every new
+- `tap_item_presave`, `_insert`, `_update`, `_update_index`, `_delete`, `_view`
+  and `_access` fire for kind `content` only, so a plugin that mails on every new
   item does not start mailing on every comment. A plugin that wants items of
-  another kind declares it in a new optional manifest key,
-  `item_tap_kinds = ["comment", "tag", ...]` (an addition); the payload then
-  carries `kind` (an addition).
+  another kind declares it in the optional manifest key
+  `item_tap_kinds = ["media", ...]` (an addition). It then hears of content as
+  well, and every item payload it gets carries `"kind": "<name>"` (an
+  addition); a plugin without the key gets the bytes it always got. A name the
+  registry does not hold refuses the plugin when it loads, naming the plugin
+  and the kind. The rule is one function, `content::item_taps::payload_for`,
+  and every item tap is sent through it.
+- `tap_item_access` is never asked about another kind, whatever the key says:
+  each kind is decided by its own rule, before the plugins.
+- A comment item fires `tap_item_insert`, `_update` and `_delete` to a plugin
+  that names `comment`, beside the comment taps. It is not indexed, shown or
+  altered before its save through an item tap.
 - `tap_user_register`, `_update`, `_delete` are unchanged; a profile edit fires
   `tap_user_update` as an edit on `/user/profile` does today, and
   `tap_item_update` only for plugins that list `profile`.
@@ -1456,8 +1527,10 @@ every kind is an item.
    `idx_item_author_published_created` does not cover `kind = 0` and the
    planner abandoned it; the old index stays until 5c), 5b (BG11p5b, the raw SQL
    listings: server search, Pagefind, the sitemap, autocomplete and the
-   dashboard counts; `/item/{id}` for a non-content kind; non-content kinds
-   refused in a stage) and 5c (BG11p5c, the partial indexes `WHERE kind = 0` and
+   dashboard counts; `/item/{id}` for a non-content kind; the item taps by
+   kind, `item_tap_kinds`; non-content kinds refused in a stage; **built**, with
+   the inventory in [Every statement over `item`](#every-statement-over-item))
+   and 5c (BG11p5c, the partial indexes `WHERE kind = 0` and
    the `EXPLAIN` tests). Each concurrent index needs a `-- no-transaction`
    file of its own, and no `(promote, sticky, created)` index exists on `main`
    to rebuild.
