@@ -1,7 +1,8 @@
 A new site starts with its own copy of each ordinary network role, the ones
 plugins seed (`category_admin`, `comment_moderator`, `media_admin`,
 `redirect_admin`) and the ones an operator wrote, holding only the permissions
-a site role may hold. Until now those roles existed only network wide, so a
+a site role may hold, and never the ones that spend or show the site's own AI,
+which only its owner gives. Until now those roles existed only network wide, so a
 site's owner had nothing to give a moderator but a role of their own making.
 The copy is the site's: changing or deleting the network's role changes no
 site, and nobody holds a copy until the site's owner gives it. Each copy
