@@ -3296,7 +3296,7 @@ impl GatherService {
                 // A row we cannot reconstruct cannot be access-checked: deny.
                 let allowed = match (items, item, &groups) {
                     (Some(items), Some(item), Some(groups)) => items
-                        .check_access_prefetched(item, "view", viewer, groups)
+                        .check_access_prefetched(item, "view", viewer, groups, None)
                         .await
                         .unwrap_or(false),
                     (Some(items), Some(item), None) => items
@@ -3445,23 +3445,18 @@ impl GatherService {
         // not one per row. Otherwise each candidate is checked as it is
         // read, holding one reconstructed row at a time, as before groups.
         let group_aware = items.groups_may_apply(viewer).await;
+        // Comments are a batch too: the items they are on are read once.
+        let comments = access::ListedKinds::of(builder.definition()).comments;
         let mut scanned_candidates: Vec<paging::Candidate> = Vec::with_capacity(candidates.len());
-        if group_aware {
+        if group_aware || comments {
             let candidate_items: Vec<Option<crate::models::Item>> = candidates
                 .iter()
                 .map(access::access_item_from_row)
                 .collect();
-            let groups = items
-                .group_prefetch(tx, &candidate_items, "view", viewer)
-                .await;
+            let access =
+                access::ViewAccess::prepare(items, viewer, tx, &candidate_items, group_aware).await;
             for item in &candidate_items {
-                let visible = match item {
-                    Some(item) => items
-                        .check_access_prefetched(item, "view", viewer, &groups)
-                        .await
-                        .unwrap_or(false),
-                    None => false,
-                };
+                let visible = access.allows(item.as_ref()).await;
                 scanned_candidates.push(paging::Candidate {
                     id: item.as_ref().map(|i| i.id).unwrap_or_default(),
                     visible,
