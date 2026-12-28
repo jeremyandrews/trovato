@@ -31,7 +31,7 @@
 //!   ([`shared_files`]); it never fails.
 //!
 //! And one that is only a unit test, on the repository's own files:
-//! [`database_role`], that no CI job or Compose file connects as a superuser.
+//! `database_role`, that no CI job or Compose file connects as a superuser.
 //!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
