@@ -81,6 +81,13 @@ def canonicalUuid (s : String) : Except String String := do
 def getUuid (j : Json) (key : String) : Except String String := do
   canonicalUuid (← j.getObjValAs? String key)
 
+/-- Read the field `key`, or `default` when the object has none: serde's
+`#[serde(default)]`. -/
+def getOptD [FromJson α] (j : Json) (key : String) (default : α) : Except String α :=
+  match j.getObjVal? key with
+  | .ok v => fromJson? v
+  | .error _ => pure default
+
 instance : FromJson ViewerFacts where
   fromJson? j := return {
     id := ← getUuid j "id"
@@ -97,28 +104,14 @@ instance : FromJson ItemFacts where
     author_id := ← getUuid j "author_id"
     published := ← j.getObjValAs? Bool "published"
     -- serde's `#[serde(default)]`: a fact file without `kind` is content.
-    kind := ← match j.getObjVal? "kind" with
-      | .ok k => fromJson? k
-      | .error _ => pure CONTENT_CODE
+    kind := ← getOptD j "kind" CONTENT_CODE
     -- `#[serde(default)]` too: a fact file without it reads as false.
-    used_by_viewable := ← match j.getObjVal? "used_by_viewable" with
-      | .ok b => fromJson? b
-      | .error _ => pure false
-    host_viewable := ← match j.getObjVal? "host_viewable" with
-      | .ok b => fromJson? b
-      | .error _ => pure false
-    tag_owned := ← match j.getObjVal? "tag_owned" with
-      | .ok b => fromJson? b
-      | .error _ => pure false
-    owner_permission := ← match j.getObjVal? "owner_permission" with
-      | .ok b => fromJson? b
-      | .error _ => pure false
-    menu_permission := ← match j.getObjVal? "menu_permission" with
-      | .ok p => fromJson? p
-      | .error _ => pure none
-    target_viewable := ← match j.getObjVal? "target_viewable" with
-      | .ok b => fromJson? b
-      | .error _ => pure false }
+    used_by_viewable := ← getOptD j "used_by_viewable" false
+    host_viewable := ← getOptD j "host_viewable" false
+    tag_owned := ← getOptD j "tag_owned" false
+    owner_permission := ← getOptD j "owner_permission" false
+    menu_permission := ← getOptD j "menu_permission" none
+    target_viewable := ← getOptD j "target_viewable" false }
 
 instance : FromJson StageFacts where
   fromJson? j := do

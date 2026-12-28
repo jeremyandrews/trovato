@@ -1690,7 +1690,7 @@ theorem MoreGrants.tag_view_mono (h : (tag_view f).allowed = true) :
   rw [m.item, m.plugins]
   by_cases a : has_permission f.viewer ADMINISTER_CATEGORIES = true
   · have a' := m.has_mono a
-    cases hp : f.item.published <;> cases ho : f.item.tag_owned <;> simp_all [allow, deny]
+    cases hp : f.item.published <;> cases ho : f.item.tag_owned <;> simp_all [allow]
   · by_cases a' : has_permission f'.viewer ADMINISTER_CATEGORIES = true
     · cases hp : f.item.published <;> cases ho : f.item.tag_owned <;> simp_all [allow, deny]
     · have a0 : has_permission f.viewer ADMINISTER_CATEGORIES = false := by simpa using a
