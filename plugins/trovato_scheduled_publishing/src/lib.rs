@@ -468,8 +468,8 @@ fn item_id_from_action(action: &str) -> Option<String> {
 /// `get_item` wrongly answering "no such item" for the very item being
 /// edited, would hide an already-stored schedule from the reopened form,
 /// mis-score "already published" in validation, and silently drop a write in
-/// `tap_form_submit`. `item` is not a protected table (`db_policy.rs`), so
-/// `query_raw` carries it.
+/// `tap_form_submit`. `item` is open to this plugin by an exception
+/// (`EXCEPTIONS` in `db_policy.rs`), so `query_raw` carries it.
 fn read_item(item_id: &str) -> Option<(std::collections::HashMap<String, serde_json::Value>, i64)> {
     let json = host::query_raw(
         "SELECT fields, status FROM item WHERE id = $1::uuid",

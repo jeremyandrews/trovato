@@ -484,7 +484,7 @@ pub fn viewer_may_follow(state: &AppState, viewer: &UserContext, path: &str) -> 
 }
 
 /// A link path without its query string or fragment.
-fn strip_query(path: &str) -> &str {
+pub(crate) fn strip_query(path: &str) -> &str {
     path.split(['?', '#']).next().unwrap_or(path)
 }
 
@@ -497,7 +497,11 @@ fn strip_query(path: &str) -> &str {
 /// ([`is_served_per_language`](crate::middleware::language::is_served_per_language)),
 /// and for a path already in a language. `/` becomes `/{language}`, the address
 /// the front page route reads a language back from.
-fn path_in_language(path: &str, language: &str, known_languages: &[String]) -> Option<String> {
+pub(super) fn path_in_language(
+    path: &str,
+    language: &str,
+    known_languages: &[String],
+) -> Option<String> {
     if !path.starts_with('/') || path.starts_with("//") {
         return None;
     }
@@ -518,7 +522,7 @@ fn without_language(path: &str, known_languages: &[String]) -> String {
 }
 
 /// The item a source path names, or `None` if it names something else.
-fn item_id_from_source(path: &str) -> Option<Uuid> {
+pub(super) fn item_id_from_source(path: &str) -> Option<Uuid> {
     path.strip_prefix("/item/")
         .and_then(|id| Uuid::parse_str(id).ok())
 }
@@ -546,7 +550,7 @@ pub fn is_active(link_path: &str, requested: &str) -> bool {
 }
 
 /// The page a tree is built for, as its links are matched against it.
-trait Requested {
+pub(super) trait Requested {
     /// Whether a link to `link_path` is active on this page.
     fn is_active(&self, link_path: &str) -> bool;
 }
@@ -566,7 +570,7 @@ impl Requested for str {
 /// on `/it/plain`, or `/it/recipes` on `/recipes` read in Italian by session.
 /// A link that names another language explicitly is a different page, and is
 /// never active: `/it/recipes` is not the current page on English `/recipes`.
-struct RequestedPage<'a> {
+pub(super) struct RequestedPage<'a> {
     /// The address asked for, without its language prefix.
     path: String,
     /// The language the page is rendered in.
@@ -578,7 +582,7 @@ struct RequestedPage<'a> {
 }
 
 impl<'a> RequestedPage<'a> {
-    fn new(
+    pub(super) fn new(
         requested: &str,
         language: &'a str,
         known_languages: &'a [String],
@@ -605,11 +609,11 @@ impl Requested for RequestedPage<'_> {
 
 /// One node handed to [`build_tree`]: a key, the key of its parent, and what
 /// the template draws.
-struct TreeNode {
-    key: String,
-    parent: Option<String>,
-    title: String,
-    path: String,
+pub(super) struct TreeNode {
+    pub(super) key: String,
+    pub(super) parent: Option<String>,
+    pub(super) title: String,
+    pub(super) path: String,
 }
 
 /// The one tree builder: the links under `root` (`None` for the top level),
@@ -617,14 +621,14 @@ struct TreeNode {
 ///
 /// Depth is bounded, which keeps a parent cycle written straight into the
 /// table from recursing forever.
-fn build_tree<R: Requested + ?Sized>(
+pub(super) fn build_tree<R: Requested + ?Sized>(
     nodes: &[TreeNode],
     root: Option<&str>,
     requested: &R,
 ) -> Vec<MenuTreeLink> {
-    fn level<R: Requested + ?Sized>(
-        nodes: &[TreeNode],
-        parent: Option<&str>,
+    fn level<'a, R: Requested + ?Sized>(
+        under: &HashMap<Option<&'a str>, Vec<&'a TreeNode>>,
+        parent: Option<&'a str>,
         requested: &R,
         depth: usize,
     ) -> Vec<MenuTreeLink> {
@@ -632,18 +636,24 @@ fn build_tree<R: Requested + ?Sized>(
         if depth > MAX_DEPTH {
             return Vec::new();
         }
-        nodes
-            .iter()
-            .filter(|node| node.parent.as_deref() == parent)
+        under
+            .get(&parent)
+            .into_iter()
+            .flatten()
             .map(|node| MenuTreeLink {
                 title: node.title.clone(),
                 path: node.path.clone(),
                 active: requested.is_active(&node.path),
-                children: level(nodes, Some(&node.key), requested, depth + 1),
+                children: level(under, Some(&node.key), requested, depth + 1),
             })
             .collect()
     }
-    level(nodes, root, requested, 0)
+    // Grouped once, so a menu costs what it holds and not its square.
+    let mut under: HashMap<Option<&str>, Vec<&TreeNode>> = HashMap::new();
+    for node in nodes {
+        under.entry(node.parent.as_deref()).or_default().push(node);
+    }
+    level(&under, root, requested, 0)
 }
 
 /// Config links as trees, one per menu name, leaving out hidden links and

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::field_value;
 use super::file_refs::{self, FileReferences};
-use super::item_checks::{LockedCheck, Titles};
+use super::item_checks::{LinkTargets, LockedCheck, Titles};
 use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
@@ -136,6 +136,10 @@ impl StageView {
     }
 }
 
+/// Whether a path is open to a viewer, as far as the kernel can tell without
+/// making the request ([`ItemService::set_path_gate`]).
+pub type PathGate = Arc<dyn Fn(&UserContext, &str) -> bool + Send + Sync>;
+
 /// Service for item CRUD operations with tap integration.
 #[derive(Clone)]
 pub struct ItemService {
@@ -172,6 +176,8 @@ pub(super) struct ItemServiceInner {
     /// set (B531). Set once by `AppState`; a service built without it knows no
     /// limit.
     content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
+    /// Whether a path is open to a viewer ([`ItemService::set_path_gate`]).
+    path_gate: std::sync::OnceLock<PathGate>,
     /// The file store, which a media item's source reads an image's
     /// dimensions from ([`crate::content::media`]). Set once at startup; a
     /// service built without it leaves them empty.
@@ -809,13 +815,15 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
     let public = crate::aggregate::media_uses::has_public_use("f.media_id");
     let live = crate::models::stage::LIVE_STAGE_ID;
     let alt = crate::content::media::alt_sql("m");
+    let by_value = crate::content::references::not_by_link("s", "r");
     format!(
         "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, {alt} AS alt, f.width, f.height, f.tenant_id, \
      f.media_id, f.media_stage_id, m.author_id AS media_author, \
      f.media_stage_id IS NULL OR EXISTS (SELECT 1 FROM stage_config sc \
          JOIN category_tag ct ON ct.id = sc.tag_id AND ct.category_id = 'stages' \
          WHERE sc.tag_id = f.media_stage_id) AS stage_exists, \
-     EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id) AS used, \
+     EXISTS (SELECT 1 FROM item_reference r WHERE r.target_id = f.media_id \
+         AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
           THEN {public} END, FALSE) AS public \
@@ -952,6 +960,7 @@ impl ItemService {
                 audit: std::sync::OnceLock::new(),
                 field_kinds: std::sync::OnceLock::new(),
                 content_types: std::sync::OnceLock::new(),
+                path_gate: std::sync::OnceLock::new(),
                 file_storage: std::sync::OnceLock::new(),
                 theme: std::sync::OnceLock::new(),
                 view_counter: crate::content::view_counter::ViewCounter::default(),
@@ -1003,6 +1012,29 @@ impl ItemService {
     /// Read media from `storage` (an image's dimensions). Set once, at startup.
     pub fn set_file_storage(&self, storage: Arc<dyn crate::file::FileStorage>) {
         let _ = self.inner.file_storage.set(storage);
+    }
+
+    /// Ask `gate` whether a path is open to a viewer, as far as the kernel can
+    /// tell ([`crate::menu::navigation::viewer_may_follow`], which reads the
+    /// routes and gathers this service does not hold). Set once, at startup.
+    pub fn set_path_gate(&self, gate: PathGate) {
+        let _ = self.inner.path_gate.set(gate);
+    }
+
+    /// Whether `user` may follow a link to `path`; `false` until a gate is set,
+    /// but for an address off the site, which is hidden from nobody.
+    pub(super) fn path_is_open(&self, path: &str, user: &UserContext) -> bool {
+        crate::menu::link_path::leaves_site(path)
+            || self
+                .inner
+                .path_gate
+                .get()
+                .is_some_and(|gate| gate(user, path))
+    }
+
+    /// The database this service reads and writes.
+    pub(super) fn pool(&self) -> &PgPool {
+        &self.inner.pool
     }
 
     /// Serve the uploaded images of the themes `theme` draws sites with. Set
@@ -1393,6 +1425,7 @@ impl ItemService {
             None,
             None,
             crate::content::item_alias::AliasWrite::Keep,
+            None,
         )
         .await
     }
@@ -1414,6 +1447,28 @@ impl ItemService {
             Some(group),
             None,
             crate::content::item_alias::AliasWrite::Keep,
+            None,
+        )
+        .await
+    }
+
+    /// Create the menu link `input` in `menu`
+    /// ([`Self::create_menu_link`], which decides who may).
+    pub(super) async fn create_in_menu(
+        &self,
+        input: CreateItem,
+        user: &UserContext,
+        menu: &str,
+    ) -> Result<Item> {
+        self.create_inner(
+            input,
+            None,
+            None,
+            user,
+            None,
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+            Some(menu),
         )
         .await
     }
@@ -1422,6 +1477,12 @@ impl ItemService {
     /// this site sees is a new group: when the caller passed no `group` seed,
     /// it gets the seed of one `user` creates, so whoever creates a group by
     /// any route becomes its first member (BG128).
+    ///
+    /// `menu` is the menu a menu link is made in, whose caller has decided that
+    /// `user` may change the site's menus: that alone is what putting it on Live
+    /// and enabling it ask for, so the stage move and publish gates, which are
+    /// content's, and a moderation workflow do not apply to it.
+    #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     async fn create_inner(
         &self,
         mut input: CreateItem,
@@ -1431,6 +1492,7 @@ impl ItemService {
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
         alias: crate::content::item_alias::AliasWrite,
+        menu: Option<&str>,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
         Self::gate_retention(user, retention_days, None)?;
@@ -1444,7 +1506,7 @@ impl ItemService {
         // A create that names a stage other than the default is a move from the
         // default stage, and is decided as one. Naming none lands on the
         // default, which `Item::create` resolves in its one INSERT.
-        if let Some(stage_id) = input.stage_id {
+        if let Some(stage_id) = input.stage_id.filter(|_| menu.is_none()) {
             let view = self.stage_view().await?;
             let from = view.default_stage();
             if stage_id != from && !Self::may_move(&view, from, stage_id, user) {
@@ -1455,17 +1517,18 @@ impl ItemService {
         // The two write gates, on the client's own submission and before the
         // presave tap: a plugin's presave edits are trusted code, not user
         // input. Both return `WriteDenied`, which every caller maps to 403.
-        let moderated_state =
-            if let Some(workflow) = self.workflow_for_write(&input.item_type).await? {
-                let request = Self::moderation_request(moderation_state, input.status);
-                let saved = moderation::apply_create(&workflow, request, user, ())
-                    .map_err(WriteDenied::from)?;
-                input.status = Some(saved.row.status);
-                Some(saved.state)
-            } else {
-                input.status = Self::gate_publish(user, input.status, None)?;
-                None
-            };
+        let moderated_state = if menu.is_some() {
+            None
+        } else if let Some(workflow) = self.workflow_for_write(&input.item_type).await? {
+            let request = Self::moderation_request(moderation_state, input.status);
+            let saved = moderation::apply_create(&workflow, request, user, ())
+                .map_err(WriteDenied::from)?;
+            input.status = Some(saved.row.status);
+            Some(saved.state)
+        } else {
+            input.status = Self::gate_publish(user, input.status, None)?;
+            None
+        };
         Self::gate_promotion(user, input.promote, input.sticky, None)?;
         // A new item's author is its creator unless they hold the authority to
         // say otherwise, as is its authored on time.
@@ -1559,11 +1622,25 @@ impl ItemService {
                     status: Some(input.status.unwrap_or(1)),
                     stored_status: None,
                 },
+                LinkTargets::Now,
             )
             .await?;
-        // A comment is placed on its host, which this input cannot name.
-        if kind.as_deref() == Some(crate::content::kind::COMMENT_KIND) {
-            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
+        // A comment is placed on its host and a menu link in its menu, which
+        // this input cannot name.
+        match menu {
+            None => super::menu_link_kind::refuse_unplaced(kind.as_deref())?,
+            Some(menu) => {
+                if kind.as_deref() != Some(crate::content::kind::MENU_LINK_KIND) {
+                    return Err(super::menu_link_kind::MenuLinkRefused::NoMenuLinkType.into());
+                }
+                self.check_menu_link(
+                    super::menu_link_kind::LinkIn::New(menu),
+                    &input.title,
+                    input.fields.as_ref(),
+                    None,
+                )
+                .await?;
+            }
         }
         Self::gate_status(input.status)?;
         self.authorize_new_file_references(None, &refs, user)
@@ -1624,8 +1701,13 @@ impl ItemService {
         };
         let group = group.or(new_group.as_ref());
 
-        // The address: the one asked for, or the type's automatic one.
-        let alias = self.address_of_new(&input, created, alias).await?;
+        // The address: the one asked for, or the type's automatic one. A menu
+        // link takes no automatic address.
+        let alias = if menu.is_some() {
+            alias
+        } else {
+            self.address_of_new(&input, created, alias).await?
+        };
 
         // Create the item in the database
         let item = Item::create_with_file_refs(
@@ -1638,6 +1720,7 @@ impl ItemService {
             group,
             retention_days,
             Some(self.adoption(media.as_ref())),
+            menu.map(crate::models::item::Place::Menu),
         )
         .await?;
 
@@ -1873,7 +1956,9 @@ impl ItemService {
     /// change, as on an update: a value the write leaves as it was is not
     /// judged again. `titles` are the title written and the stored one, for
     /// the type's rules and title constraints. With the references, the
-    /// type's media settings when it is a media type.
+    /// type's media settings when it is a media type, and the items the changed
+    /// `Link` fields name, which are not looked up here: a later record may
+    /// bring one, so the import checks them once all are stored.
     pub(crate) async fn check_imported_fields(
         &self,
         item_type: &str,
@@ -1883,6 +1968,7 @@ impl ItemService {
     ) -> Result<(
         FileReferences,
         Option<crate::content::media::MediaTypeSettings>,
+        Vec<super::field_values::LinkTarget>,
     )> {
         self.validate_page_builder_fields(
             item_type,
@@ -1894,14 +1980,20 @@ impl ItemService {
         .await?;
         self.validate_owned_terms(item_type, Some(fields), previous)
             .await?;
-        let (refs, _, media, kind) = self
-            .checked_file_references(item_type, Some(fields), previous, titles)
+        let (refs, locked, media, kind) = self
+            .checked_file_references(
+                item_type,
+                Some(fields),
+                previous,
+                titles,
+                LinkTargets::Later,
+            )
             .await?;
-        // An import names no host, so it writes no comment.
-        if kind.as_deref() == Some(crate::content::kind::COMMENT_KIND) {
-            return Err(crate::content::comment_kind::CommentRefused::NoHost.into());
-        }
-        Ok((refs, media))
+        // An import names no host and no menu, so it writes no comment and no
+        // menu link.
+        super::menu_link_kind::refuse_unplaced(kind.as_deref())?;
+        let targets = super::field_values::link_targets(fields, locked.definitions(), previous);
+        Ok((refs, media, targets))
     }
 
     /// Change a stored item from type `from` to type `to` inside the
@@ -2308,6 +2400,10 @@ impl ItemService {
         if *alias != AliasWrite::Keep {
             return Ok(alias.clone());
         }
+        // A menu link has no page, so an address of its own would lead nowhere.
+        if existing.kind == crate::content::kind::MENU_LINK_CODE {
+            return Ok(AliasWrite::Keep);
+        }
         let Some(pattern) =
             crate::services::pathauto::get_pattern(&self.inner.pool, &existing.item_type).await?
         else {
@@ -2476,14 +2572,28 @@ impl ItemService {
     /// stage's pending revision of it over it (B441). `None`, Live, or the
     /// item's own stage is [`Self::load`] alone, with no query more: a Live
     /// read never pays for stages.
+    ///
+    /// A menu link item is not found here: it has no page and no screen of
+    /// its own ([`Self::load_shown`]).
     pub async fn load_in_stage(&self, id: Uuid, stage: Option<Uuid>) -> Result<Option<Item>> {
-        let Some(mut item) = self.load(id).await? else {
+        let Some(mut item) = self.load_shown(id).await? else {
             return Ok(None);
         };
         if let Some(stage) = Self::revision_stage(&item, stage, false) {
             self.overlay_pending(&mut item, stage).await?;
         }
         Ok(Some(item))
+    }
+
+    /// Load an item for something that shows or changes any item it is given
+    /// the id of: a page, the item form, the content screens, a tool.
+    ///
+    /// None of them knows what a menu link is, and none may offer one to an
+    /// editor before the checks named in [`super::menu_link_kind`] exist, so a
+    /// link item is not found here, for an administrator too.
+    pub async fn load_shown(&self, id: Uuid) -> Result<Option<Item>> {
+        let item = self.load(id).await?;
+        Ok(item.filter(|item| item.kind != super::kind::MENU_LINK_CODE))
     }
 
     /// Load an item by ID with stage hierarchy overlay.
@@ -2603,6 +2713,13 @@ impl ItemService {
             Some(item) if item.kind == crate::content::kind::COMMENT_CODE => {
                 return Err(TranslationRefused::Denied.into());
             }
+            // Another site's menu, or a caller that did not ask first.
+            Some(item)
+                if item.kind == crate::content::kind::MENU_LINK_CODE
+                    && !self.check_access(&item, "edit", user).await? =>
+            {
+                return Err(TranslationRefused::Denied.into());
+            }
             Some(item) => {
                 let stored = self
                     .load_translation(item_id, language)
@@ -2628,7 +2745,21 @@ impl ItemService {
                     user,
                 )
                 .await?;
-                gated
+                // Its links are judged as the item's own are.
+                let mut checked = gated.unwrap_or_else(|| fields.clone());
+                let mut conn = self.inner.pool.acquire().await?;
+                let (definitions, _, _, _) =
+                    file_refs::load_type_checks(&mut conn, &item.item_type).await?;
+                super::field_values::check_links(
+                    &mut conn,
+                    &mut checked,
+                    &definitions,
+                    // A first translation starts from the item's own values.
+                    stored.as_ref().or(Some(&item.fields)),
+                    &Default::default(),
+                )
+                .await?;
+                Some(checked)
             }
             None => None,
         };
@@ -2930,7 +3061,8 @@ impl ItemService {
     /// Menus render on every page, so this is one query for a whole menu rather
     /// than two per link.
     ///
-    /// Holds only the items that have a translation in `language`.
+    /// Holds only the items of the request's site that have a translation in
+    /// `language`: an id may come from a path somebody typed.
     pub async fn translated_titles_for(
         &self,
         item_ids: &[Uuid],
@@ -2940,12 +3072,13 @@ impl ItemService {
             return Ok(HashMap::new());
         }
 
-        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        let rows: Vec<(Uuid, String, String)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT t.item_id, t.title, i.title \
              FROM item_translation t \
              JOIN item i ON i.id = t.item_id \
-             WHERE t.item_id = ANY($1) AND t.language = $2",
-        )
+             WHERE t.item_id = ANY($1) AND t.language = $2{}",
+            crate::tenant_scope::sql_filter("i.tenant_id")
+        )))
         .bind(item_ids)
         .bind(language)
         .fetch_all(&self.inner.pool)
@@ -3308,9 +3441,13 @@ impl ItemService {
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
         // Media items are Live only (BG15 part 2a): neither saved in a stage
         // nor moved to one.
-        if (in_stage.is_some() || input.stage_id.is_some_and(|to| to != LIVE_STAGE_ID))
-            && self.is_media_type(&existing.item_type).await?
-        {
+        let to_a_stage = in_stage.is_some() || input.stage_id.is_some_and(|to| to != LIVE_STAGE_ID);
+        let link = existing.kind == crate::content::kind::MENU_LINK_CODE;
+        if link && to_a_stage {
+            warn!(user_id = %user.id, item_id = %id, "save refused: menu links are Live only");
+            return Err(super::menu_link_kind::MenuLinkRefused::LiveOnly.into());
+        }
+        if to_a_stage && self.is_media_type(&existing.item_type).await? {
             warn!(user_id = %user.id, item_id = %id, "save refused: media items are Live only");
             return Err(crate::content::media::MediaLiveOnly.into());
         }
@@ -3341,7 +3478,11 @@ impl ItemService {
         // lock.
         let mut decided_on = None;
         let mut forward = false;
-        if let Some(workflow) = self.workflow_for_write(&existing.item_type).await? {
+        if link {
+            // Whoever may change the menus enables and disables their links: the
+            // edit access just checked is that right, and content's publish gate
+            // and moderation have no part in it.
+        } else if let Some(workflow) = self.workflow_for_write(&existing.item_type).await? {
             // In a stage the edit continues the stage's own revision (none
             // yet: the Live item as it is), never a draft on Live.
             let latest = match in_stage {
@@ -3521,6 +3662,15 @@ impl ItemService {
             status: Some(input.status.unwrap_or(existing.status)),
             stored_status: Some(existing.status),
         };
+        if link {
+            self.check_menu_link(
+                super::menu_link_kind::LinkIn::Stored(id),
+                titles.input,
+                input.fields.as_ref(),
+                Some(stored),
+            )
+            .await?;
+        }
         let (refs, locked, media) = match input.fields.as_mut() {
             Some(fields) => {
                 let (refs, locked, media, _) = self
@@ -3529,6 +3679,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
+                        LinkTargets::Now,
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -3721,6 +3872,10 @@ impl ItemService {
     /// for the ranked-index partitioning that closes the inference channel.
     ///
     async fn index_item(&self, item: &Item, user: &UserContext) {
+        // A menu link is in no search and no report of content.
+        if item.kind == crate::content::kind::MENU_LINK_CODE {
+            return;
+        }
         // Fire the indexing tap (plugins may react to reindex).
         let item_json = match serde_json::to_string(item) {
             Ok(j) => j,
@@ -3887,12 +4042,14 @@ impl ItemService {
     /// read gives the type's media settings when it is a media type.
     /// ([`crate::content::media`]), returned third, and the name of its kind,
     /// fourth (`None` for a type that is not there, or a write of no fields).
+    /// `links` says whether the items its `Link` fields name are looked up now.
     pub(super) async fn checked_file_references(
         &self,
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
+        links: LinkTargets,
     ) -> Result<(
         FileReferences,
         LockedCheck,
@@ -3923,6 +4080,7 @@ impl ItemService {
             fields,
             previous,
             titles,
+            links,
         )
         .await?;
         Ok((
@@ -4076,15 +4234,7 @@ impl ItemService {
 
         let group = self.source_group_predicate(viewer).await;
         let plugins_vote = self.plugins_vote_on_access();
-        let declared = plugins_vote
-            .then(|| {
-                crate::access::sql::declared_fields_sql(
-                    "item.type",
-                    "item.fields",
-                    &self.access_field_declarations(),
-                )
-            })
-            .flatten();
+        let declared = self.access_fields_sql("item.type", "item.fields");
         // Built from the viewer's grants and the group rules, whose names the
         // query builder escaped, and constants: no raw input.
         let decided: Vec<FileDecision> =
@@ -4815,58 +4965,135 @@ impl ItemService {
     }
 
     /// The media rule's fact "used by an item the viewer may view"
-    /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4): whether
-    /// a content item of the media item's own site, whose own row's values
-    /// use it (an `item_reference` row on the source's stage), is one `user`
-    /// may view, by the item check. Read in pages of sources, stopping at the
-    /// first page with a visible one. Each page is one statement that reads
-    /// the reference rows and the source rows together, so a source is
-    /// decided as it was when it used the media item, and one batch of item
-    /// checks ([`Self::access_batch`]: the group facts and stages read once
-    /// for the page). A page that cannot be read counts as no visible source.
-    async fn media_used_by_viewable(&self, media: &Item, user: &UserContext) -> bool {
-        const PAGE: i64 = 100;
-        let mut after = Uuid::nil();
-        loop {
-            let sources: Vec<Item> = match sqlx::query_as::<_, Item>(
-                "SELECT DISTINCT ON (s.id) s.id, s.current_revision_id, s.type, s.title, \
+    /// ([`crate::access::ItemFacts::used_by_viewable`], BG15 part 4), for each
+    /// of the media items `media`: those of them that a content item of their
+    /// own site, whose own row's values use them (an `item_reference` row on the
+    /// source's stage), shows `user`, by the item check. A `Link` to a media
+    /// item is no use of it ([`crate::content::references::not_by_link`]).
+    ///
+    /// Read in pages of sources, each page for every media item not decided
+    /// yet, so the statements do not grow with `media`. Each page is one
+    /// statement that reads the reference rows and the source rows together, so
+    /// a source is decided as it was when it used the media item, and one batch
+    /// of item checks ([`Self::access_batch`]: the group facts and stages read
+    /// once for the page). A page that cannot be read counts as no visible
+    /// source.
+    async fn media_used_by_viewable(&self, media: &[Uuid], user: &UserContext) -> HashSet<Uuid> {
+        // Sources read of one media item at a time, and of all of them, about.
+        const PAGE: usize = 100;
+        const ROWS: usize = 1_000;
+        const LEAST: usize = 4;
+        #[derive(sqlx::FromRow)]
+        struct Use {
+            used: Uuid,
+            #[sqlx(flatten)]
+            source: Item,
+        }
+        let mut found = HashSet::new();
+        // Each media item not decided yet, and the last source read of it.
+        let mut left: Vec<(Uuid, Uuid)> = media.iter().map(|id| (*id, Uuid::nil())).collect();
+        while !left.is_empty() {
+            let page = (ROWS / left.len()).clamp(LEAST, PAGE);
+            let (ids, after): (Vec<Uuid>, Vec<Uuid>) = left.iter().copied().unzip();
+            let uses: Vec<Use> = match sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT m.used, s.* FROM unnest($1::uuid[], $2::uuid[]) AS m(used, after) \
+                 JOIN item t ON t.id = m.used \
+                 CROSS JOIN LATERAL ( \
+                 SELECT DISTINCT ON (s.id) s.id, s.current_revision_id, s.type, s.title, \
                  s.author_id, s.status, s.created, s.changed, s.promote, s.sticky, s.fields, \
                  s.stage_id, s.language, s.item_group_id, s.retention_days, s.comment_mode, \
                  s.kind \
                  FROM item_reference r \
-                 JOIN item t ON t.id = r.target_id \
                  JOIN item s ON s.id = r.source_id AND s.stage_id = r.stage_id \
-                 WHERE r.target_id = $1 AND r.tenant_id = t.tenant_id \
-                   AND s.tenant_id = t.tenant_id AND s.kind = 0 AND r.source_id > $2 \
-                 ORDER BY s.id LIMIT $3",
-            )
-            .bind(media.id)
-            .bind(after)
-            .bind(PAGE)
+                 WHERE r.target_id = m.used AND r.tenant_id = t.tenant_id \
+                   AND s.tenant_id = t.tenant_id AND s.kind = 0 AND r.source_id > m.after \
+                   AND {} \
+                 ORDER BY s.id LIMIT $3) s",
+                crate::content::references::not_by_link("s", "r")
+            )))
+            .bind(&ids)
+            .bind(&after)
+            .bind(i64::try_from(page).unwrap_or(i64::MAX))
             .fetch_all(&self.inner.pool)
             .await
             {
-                Ok(rows) => rows,
+                Ok(uses) => uses,
                 Err(e) => {
-                    warn!(item_id = %media.id, error = %e, "media usage could not be read; denying");
-                    return false;
+                    warn!(error = %e, "media usage could not be read; denying");
+                    return found;
                 }
             };
-            // A source is content, so these checks never come back here.
-            if Box::pin(self.access_batch(&sources, "view", user))
-                .await
-                .into_iter()
-                .any(|allowed| allowed)
-            {
-                return true;
-            }
-            match sources.last() {
-                Some(last) if i64::try_from(sources.len()).is_ok_and(|n| n == PAGE) => {
-                    after = last.id;
+            let mut read: HashMap<Uuid, (usize, Uuid)> = HashMap::new();
+            let mut of_source: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+            let mut sources: Vec<Item> = Vec::new();
+            for Use { used, source } in uses {
+                let (rows, last) = read.entry(used).or_insert((0, Uuid::nil()));
+                *rows += 1;
+                *last = source.id.max(*last);
+                let uses = of_source.entry(source.id).or_default();
+                if uses.is_empty() {
+                    sources.push(source);
                 }
-                _ => return false,
+                uses.push(used);
+            }
+            // A source is content, so these checks never come back here.
+            let allowed = Box::pin(self.access_batch(&sources, "view", user)).await;
+            for (source, allowed) in sources.iter().zip(allowed) {
+                if allowed && let Some(uses) = of_source.get(&source.id) {
+                    found.extend(uses);
+                }
+            }
+            left = read
+                .into_iter()
+                .filter(|(id, (rows, _))| *rows == page && !found.contains(id))
+                .map(|(id, (_, last))| (id, last))
+                .collect();
+        }
+        found
+    }
+
+    /// [`Self::media_used_by_viewable`] for the media items of a batch whose
+    /// view turns on it. `None` when no more than one's does, which its own
+    /// check then reads.
+    async fn media_used_prefetch(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Option<HashSet<Uuid>> {
+        use crate::access::{
+            AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
+        };
+        if operation != "view" {
+            return None;
+        }
+        let mut facts: Option<AccessFacts> = None;
+        let mut media = Vec::new();
+        for item in items {
+            if item.kind != crate::content::kind::MEDIA_CODE {
+                continue;
+            }
+            let facts = facts.get_or_insert_with(|| AccessFacts {
+                operation: operation.to_string(),
+                viewer: ViewerFacts::of(user),
+                item: ItemFacts::of(item),
+                stage: StageFacts::live(),
+                groups: GroupAccessFacts::none(),
+                plugins: Vec::new(),
+            });
+            facts.item = ItemFacts::of(item);
+            if decide::step_bypass(facts).is_none()
+                && !crate::access::media::step_media(facts).allowed
+            {
+                media.push(item.id);
             }
         }
+        media.sort_unstable();
+        media.dedup();
+        if media.len() < 2 {
+            return None;
+        }
+        Some(self.media_used_by_viewable(&media, user).await)
     }
 
     /// [`Self::check_access`] with the group facts of the batch `item` came
@@ -4890,7 +5117,7 @@ impl ItemService {
         groups: Option<&GroupPrefetch>,
     ) -> Result<bool> {
         let facts = self
-            .gather_access_facts(item, operation, user, groups, None)
+            .gather_access_facts(item, operation, user, groups, None, None)
             .await?;
         Ok(crate::access::decide_item_access(&facts).allowed)
     }
@@ -4911,7 +5138,7 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<crate::access::AccessFacts> {
-        self.gather_access_facts(item, operation, user, None, None)
+        self.gather_access_facts(item, operation, user, None, None, None)
             .await
     }
 
@@ -4931,11 +5158,19 @@ impl ItemService {
             .group_prefetch_of(&mut conn, &refs, operation, user)
             .await;
         drop(conn);
+        let used = self.media_used_prefetch(items, operation, user).await;
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
-                self.gather_access_facts(item, operation, user, Some(&groups), Some(&stages))
-                    .await?,
+                self.gather_access_facts(
+                    item,
+                    operation,
+                    user,
+                    Some(&groups),
+                    Some(&stages),
+                    used.as_ref(),
+                )
+                .await?,
             );
         }
         Ok(all)
@@ -4948,6 +5183,7 @@ impl ItemService {
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
         stages: Option<&StageView>,
+        media_used: Option<&HashSet<Uuid>>,
     ) -> Result<crate::access::AccessFacts> {
         use crate::access::{
             AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
@@ -4977,7 +5213,9 @@ impl ItemService {
         // A comment item reads its stage first too, and then what the comment
         // rule reads: its host's own answer, or the comment plugins'.
         let comment = item.kind == crate::content::kind::COMMENT_CODE;
-        if !media && !comment && decide::step_kind(&facts).is_some() {
+        // And a menu link item, then its site and where it leads.
+        let link = item.kind == crate::content::kind::MENU_LINK_CODE;
+        if !media && !comment && !link && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -5013,7 +5251,19 @@ impl ItemService {
         }
         if media {
             if operation == "view" && !crate::access::media::step_media(&facts).allowed {
-                facts.item.used_by_viewable = self.media_used_by_viewable(item, user).await;
+                facts.item.used_by_viewable = match media_used {
+                    Some(used) => used.contains(&item.id),
+                    None => {
+                        let used = self.media_used_by_viewable(&[item.id], user).await;
+                        used.contains(&item.id)
+                    }
+                };
+            }
+            return Ok(facts);
+        }
+        if link {
+            if decide::step_stage(&facts).is_none() {
+                self.menu_link_facts(item, user, &mut facts).await;
             }
             return Ok(facts);
         }
@@ -5080,6 +5330,22 @@ impl ItemService {
     /// `tap_item_access`, read from the tap registry in memory.
     pub(crate) fn plugins_vote_on_access(&self) -> bool {
         self.inner.dispatcher.registry().has_tap("tap_item_access")
+    }
+
+    /// What of the fields at `fields_expr` a statement reads for the access rule
+    /// to decide the row of type `type_expr`: what the plugins that decide access
+    /// declared ([`crate::access::sql::declared_fields_sql`]), `None` when none
+    /// does.
+    pub(crate) fn access_fields_sql(&self, type_expr: &str, fields_expr: &str) -> Option<String> {
+        self.plugins_vote_on_access()
+            .then(|| {
+                crate::access::sql::declared_fields_sql(
+                    type_expr,
+                    fields_expr,
+                    &self.access_field_declarations(),
+                )
+            })
+            .flatten()
     }
 
     /// The item fields the `tap_item_access` plugins declared in their
@@ -5283,6 +5549,8 @@ impl ItemService {
                 kind: row.kind,
                 used_by_viewable: false,
                 host_viewable: false,
+                menu_permission: None,
+                target_viewable: false,
             },
             stage,
             groups: GroupAccessFacts::none(),
@@ -6081,6 +6349,7 @@ impl ItemService {
             None,
             retention_days,
             crate::content::item_alias::AliasWrite::Keep,
+            None,
         )
         .await
     }
@@ -6110,6 +6379,7 @@ impl ItemService {
             None,
             retention_days,
             alias,
+            None,
         )
         .await
     }
@@ -6469,7 +6739,9 @@ impl ItemService {
     /// decision [`Self::check_access`] makes, with the facts that cost reads
     /// read once for the batch. The stages are read once when more than one
     /// item is off Live (one item off Live reads its own stage, as a single
-    /// check does), and the group facts of every item in at most one query.
+    /// check does), the group facts of every item in at most one query,
+    /// and which media items are used by an item `user` may view a page of uses
+    /// at a time for all of them.
     /// A decision that cannot be made denies, as `check_access`'s callers do.
     pub async fn access_batch(
         &self,
@@ -6507,10 +6779,18 @@ impl ItemService {
                 GroupPrefetch::Failed
             }
         };
+        let used = self.media_used_prefetch(items, operation, user).await;
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
-                .gather_access_facts(item, operation, user, Some(&groups), stages.as_deref())
+                .gather_access_facts(
+                    item,
+                    operation,
+                    user,
+                    Some(&groups),
+                    stages.as_deref(),
+                    used.as_ref(),
+                )
                 .await
                 .map(|facts| crate::access::decide_item_access(&facts).allowed);
             allowed.push(decision.unwrap_or_else(|e| {
@@ -6744,8 +7024,9 @@ impl ItemService {
         sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(format!(
             "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
              promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1{tenant}{group} \
+             FROM item WHERE type = $1 AND title ILIKE $2 AND status = 1 AND kind <> {links}{tenant}{group} \
              ORDER BY title LIMIT $3",
+            links = crate::content::kind::MENU_LINK_CODE,
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(item_type)
@@ -7836,6 +8117,8 @@ mod tests {
                     kind: 0,
                     used_by_viewable: false,
                     host_viewable: false,
+                    menu_permission: None,
+                    target_viewable: false,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

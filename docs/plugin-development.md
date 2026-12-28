@@ -931,11 +931,50 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | File | `FieldType::File` | File upload |
 | Reference | `FieldType::RecordReference(target_type)` | Reference to another item, of one content type |
 | Category reference | `FieldType::CategoryReference(category_id)` | Tags of one category: a JSON array of tag uuid strings, whatever the cardinality. Every write refuses a value that is not a tag of that category. Added in B72 (0.105.0). `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
-| Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Since 0.108 a value may name an item in place of an address: `{"target_item": "<uuid>"}`, with the same `title` and `new_tab`. See [Links that name an item](#links-that-name-an-item). Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | List | `FieldType::List` | One choice from a fixed set, stored as the chosen key (a JSON string). The allowed keys and labels live in `FieldDefinition::settings.allowed_values` (`FieldDefinition::allowed_values`); a written value must be one of the keys. Single or multiple is the field's ordinary `cardinality`. An exposed gather filter on a `List` field renders a select of **Any** plus its allowed values (labels shown, keys submitted) with no widget of its own, and a multiple `List` field filters with `jsonb_array_contains` rather than `equals`. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Telephone | `FieldType::Telephone` | A telephone number: `{"value": "<as entered>", "e164": "+<digits>"}`, `e164` filled in on write when the number has a recognisable country prefix (a leading `+` or `00`), omitted otherwise. Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Date and time | `FieldType::DateTime` | A wall clock time in an IANA zone: `{"value": "2026-12-01T22:00", "zone": "America/New_York", "utc": "2026-12-02T03:00:00Z"}`. A writer sends `value` and `zone`; the kernel computes `utc` on every write and ignores one it is sent. A missing or unknown zone, an unparseable time and a time inside a spring forward gap are refused, naming the field; a time inside a fall back overlap is the earlier instant. Single valued. The field's `settings.default_zone` names the zone its form selects first. Gather sorts and compares by `utc`. Not indexed by search. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Plugin kind | `FieldType::Plugin { kind }` | A kind of field a plugin declares with `tap_field_kinds`: one JSON object of named parts. See [Field kinds a plugin declares](#field-kinds-a-plugin-declares). Added in the next release. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+
+### Links that name an item
+
+A `Link` value holds an address (`uri`) or an item (`target_item`), never both:
+
+```json
+{"target_item": "0193a5a0-0000-7000-8000-000000000001", "title": "Read more"}
+```
+
+The address is not stored. Each time the value is shown, the kernel prints the
+item's address as it is then, in the language of the page, so the link follows
+the item when its address changes. With no `title` the text is the item's title.
+A viewer who may not see the item gets nothing: no link, no title.
+
+What a plugin sees of it:
+
+- `item.fields` in a tap payload and in `get-item` holds the value as it is
+  stored, with `target_item`. A plugin that reads `uri` finds none in such a
+  value, and treats it as it treats an empty one.
+- The title in that value is for the people who may see the item. Ask `get-item`
+  for the item before printing either.
+- A template that draws an item, and a listing that draws its rows with a
+  display, get the value with its `uri` filled in, and no value when the viewer
+  may not see the item. The raw rows of a gather (its JSON, and a query a plugin
+  runs) have no value then either, and hold any other as it is stored, with
+  `target_item`.
+- The JSON API answers with the `uri` filled in, and leaves the field out when
+  the caller may not see the item. The tools leave it out too, and give the
+  others as they are stored, so that a caller can write back what it read.
+- `save-item` accepts it wherever it accepts a `uri`. A value with both keys, or
+  naming an item that is not on the site, is refused with an error for the field.
+- The item is in the item reference index, as the target of a `Reference` field
+  is. A link to a media item does not count as showing it: the media item stays
+  as visible as it was.
+- Search does not index the title of such a link, because one index serves
+  every visitor. The title of a link with a `uri` is indexed as before.
+- A list holding one such link is stored as the link.
+
+This is an addition: every value with a `uri` works as before.
 
 ### Field kinds a plugin declares
 
@@ -2488,8 +2527,9 @@ each plugin carried its own copy.
 
 The `db` calls work on the plugin's own tables: the ones its migrations
 create, and any it lists in `db_tables`. Each call is checked against that
-allowlist, and the kernel's protected tables are refused whatever the
-manifest says (`-16`). Content does not go through `db`. Read it with
+allowlist. The kernel's tables are closed to plugins (`-16`), and a manifest that
+lists one does not load
+([plugin-capabilities.md](plugin-capabilities.md#kernel-tables)). Content does not go through `db`. Read it with
 [Queries](#queries), and write it with `host::save_item` and
 `host::save_translation`, which decide access, fire the item taps and keep the
 item cache right. A `db` write to `item` or `item_translation` would do none
@@ -2594,8 +2634,9 @@ keep returned rows small. There is no raw SQL in a batch.
 
 ### Raw SQL (Requires `raw_sql`)
 
-`raw_sql = true` under `[capabilities]` lets a plugin read any table outside
-the protected floor, with no viewer, stage or language. Keep it for what the
+`raw_sql = true` under `[capabilities]` lets a plugin send its own SQL over its
+own tables and other plugins', with no viewer, stage or language. The kernel's
+tables are closed to it as they are to the structured calls. Keep it for what the
 structured calls and `host::query` cannot express: recursive CTEs, window
 functions, extension operators, locking reads.
 

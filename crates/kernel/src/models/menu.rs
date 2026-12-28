@@ -248,10 +248,15 @@ impl Menu {
     {
         sqlx::query_as(
             "SELECT (SELECT count(*) FROM menu_link WHERE tenant_id = $1 AND menu_name = $2) \
-                 AS links, \
-             ARRAY(SELECT DISTINCT s.label::text FROM menu_link l \
+                 + (SELECT count(*) FROM item \
+                    WHERE tenant_id = $1 AND menu_name = $2 AND kind = 7) AS links, \
+             ARRAY(SELECT s.label::text FROM menu_link l \
                    JOIN category_tag s ON s.id = l.stage_id \
-                   WHERE l.tenant_id = $1 AND l.menu_name = $2 ORDER BY 1) AS stages, \
+                   WHERE l.tenant_id = $1 AND l.menu_name = $2 \
+                   UNION SELECT s.label::text FROM item i \
+                   JOIN category_tag s ON s.id = i.stage_id \
+                   WHERE i.tenant_id = $1 AND i.menu_name = $2 AND i.kind = 7 \
+                   ORDER BY 1) AS stages, \
              ARRAY(SELECT label::text FROM tile WHERE tenant_id = $1 AND tile_type = 'menu' \
                    AND COALESCE(NULLIF(config->>'menu_name', ''), 'main') = $2 \
                    ORDER BY label, id) AS tiles",
@@ -267,7 +272,8 @@ impl Menu {
 /// What uses a menu ([`Menu::uses`]).
 #[derive(Debug, sqlx::FromRow)]
 pub struct MenuUses {
-    /// How many links it has.
+    /// How many links it has, in the `menu_link` table and as items
+    /// ([`crate::content::menu_link_kind`]) together.
     pub links: i64,
     /// The labels of the stages those links are on.
     pub stages: Vec<String>,
