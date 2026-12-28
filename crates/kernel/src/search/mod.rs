@@ -959,7 +959,12 @@ impl SearchService {
         // The site's own types are few; intersecting in memory keeps the
         // statement independent of how long the request's list is.
         let site: std::collections::HashSet<String> =
-            sqlx::query_scalar("SELECT type FROM item_type")
+            // The network's types, and on a site's own host that site's own.
+            sqlx::query_scalar(
+                "SELECT type FROM item_type \
+                 UNION ALL SELECT type FROM site_item_type WHERE tenant_id = $1",
+            )
+            .bind(crate::tenant_scope::site_host_tenant())
                 .fetch_all(&self.pool)
                 .await
                 .context("failed to list content types")?
