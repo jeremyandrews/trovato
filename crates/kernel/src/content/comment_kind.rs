@@ -61,7 +61,7 @@ use uuid::Uuid;
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
 use super::item_checks::{LinkTargets, Titles};
 use super::item_service::ItemService;
-use super::kind::{COMMENT_CODE, COMMENT_KIND};
+use super::kind::{COMMENT_CODE, COMMENT_KIND, stands_alone};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
 use crate::models::comment::{CommentStatus, normalize_subject};
 use crate::models::stage::LIVE_STAGE_ID;
@@ -500,9 +500,8 @@ struct Held {
 /// off Live keeps its comments.
 async fn hold_host(conn: &mut PgConnection, host: Uuid) -> Result<Option<Held>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT stage_id, tenant_id FROM item WHERE id = $1 AND kind NOT IN (1, {}){} \
-         FOR KEY SHARE",
-        super::kind::MENU_LINK_CODE,
+        "SELECT stage_id, tenant_id FROM item WHERE id = $1 AND {}{} FOR KEY SHARE",
+        super::kind::standalone_predicate(),
         crate::tenant_scope::sql_filter("tenant_id")
     )))
     .bind(host)
@@ -1126,6 +1125,29 @@ pub(crate) async fn recount(conn: &mut PgConnection, hosts: &[Uuid]) -> Result<(
 // Reading a thread
 // ---------------------------------------------------------------------------
 
+/// When the item row named `item` was last active: the later of its own change
+/// and the newest comment a visitor of it sees (published, with every comment
+/// above it there and published). An expression for the select list, a condition
+/// or the order of a statement over items. `item` is an identifier of the
+/// caller's own, quoted where it has to be.
+///
+/// It reads an item's comments newest first by `idx_item_comment_flat` and stops
+/// at the first a visitor sees; a reply's parents are a range of
+/// `idx_item_comment_thread`.
+pub fn last_activity_sql(item: &str) -> String {
+    format!(
+        "GREATEST({item}.changed, COALESCE((SELECT _c.created FROM item _c \
+         WHERE _c.host_id = {item}.id AND _c.kind = {COMMENT_CODE} AND _c.status = {published} \
+         AND (strpos(_c.thread, '.') = 0 OR \
+         (SELECT count(*) FROM item _a WHERE _a.host_id = _c.host_id AND _a.kind = {COMMENT_CODE} \
+         AND _a.status = {published} AND _a.thread >= split_part(_c.thread, '.', 1) \
+         AND _a.thread < _c.thread AND starts_with(_c.thread, _a.thread || '.')) \
+         = length(_c.thread) - length(replace(_c.thread, '.', ''))) \
+         ORDER BY _c.created DESC, _c.id DESC LIMIT 1), 0))",
+        published = CommentStatus::Published.as_i16()
+    )
+}
+
 /// The statement of one page's read, on the request's site.
 ///
 /// Its parameters are the host (`$1`), the cursor's values in the order
@@ -1557,7 +1579,7 @@ impl ItemService {
         let pool = &self.inner.pool;
         let host = match self.load_shown(new.host_id).await? {
             Some(host)
-                if host.kind != COMMENT_CODE && self.check_access(&host, "view", user).await? =>
+                if stands_alone(host.kind) && self.check_access(&host, "view", user).await? =>
             {
                 host
             }
@@ -1615,7 +1637,7 @@ impl ItemService {
         let Some(host) = self
             .load_shown(new.host_id)
             .await?
-            .filter(|h| h.kind != COMMENT_CODE)
+            .filter(|h| stands_alone(h.kind))
         else {
             return Err(CommentRefused::HostNotFound.into());
         };
@@ -2336,7 +2358,7 @@ impl ItemService {
                 None => None,
             };
             // A comment on a comment is none: a host is never decided here.
-            if let Some(host) = host.filter(|h| h.kind != COMMENT_CODE) {
+            if let Some(host) = host.filter(|h| stands_alone(h.kind)) {
                 facts.item.host_viewable = Box::pin(self.check_access(&host, "view", user)).await?
                     && self.still_there(item.id).await?;
             }

@@ -340,7 +340,7 @@ pub(crate) const EXCEPTIONS: &[(&str, &str, TableAccess)] = &[
 /// What a plugin does instead of using a closed table.
 pub(crate) const INSTEAD: &str = "use the host interface for that data instead (`item-api` or \
      `query` for content, `user-api` for accounts, `variables` for settings, `queue`, `mail`, \
-     `timer`, `group-api`, `vocabulary`), as docs/plugin-capabilities.md describes";
+     `timer`, `group-api`, `vocabulary`, `vote`), as docs/plugin-capabilities.md describes";
 
 /// Whether `table` is closed to a plugin with no exception for it: the
 /// kernel's, a name the server keeps for itself, or on the protected floor.

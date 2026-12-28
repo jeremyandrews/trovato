@@ -740,6 +740,7 @@ async fn every_known_host_interface_except_pending_is_registered() {
         "message",
         "geo",
         "doc-convert",
+        "vote",
     ]
     .into_iter()
     .collect();

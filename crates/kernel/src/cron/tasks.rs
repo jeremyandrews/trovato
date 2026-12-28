@@ -450,16 +450,18 @@ impl CronTasks {
     /// a few cron runs rather than one query that parses every item's HTML at
     /// once (B251). Returns how many it scanned.
     pub async fn backfill_accessibility_scan(&self) -> Result<u64> {
-        let rows: Vec<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
-            "SELECT item.id, item.fields FROM item \
+        let rows: Vec<(uuid::Uuid, serde_json::Value)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT item.id, item.fields FROM item \
              LEFT JOIN item_accessibility ON item_accessibility.item_id = item.id \
-             WHERE item_accessibility.item_id IS NULL AND item.kind <> 1 \
+             WHERE item_accessibility.item_id IS NULL AND {} \
              LIMIT $1",
-        )
-        .bind(ACCESSIBILITY_BACKFILL_BATCH)
-        .fetch_all(&self.pool)
-        .await
-        .context("accessibility backfill: find items with no scan yet")?;
+                crate::content::kind::standalone_predicate_on("item"),
+            )))
+            .bind(ACCESSIBILITY_BACKFILL_BATCH)
+            .fetch_all(&self.pool)
+            .await
+            .context("accessibility backfill: find items with no scan yet")?;
 
         let scanned = rows.len() as u64;
         for (item_id, fields) in rows {

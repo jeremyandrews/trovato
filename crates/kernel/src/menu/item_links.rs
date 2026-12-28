@@ -142,7 +142,7 @@ pub fn links_sql(items: &ItemService) -> String {
         .access_fields_sql("t.type", "t.fields")
         .unwrap_or_else(|| "NULL::jsonb".to_string());
     let links = menu_link_predicate_on("l");
-    let linkable = crate::content::menu_link_kind::linkable_predicate("t");
+    let linkable = crate::content::kind::standalone_predicate_on("t");
     format!(
         "WITH links AS MATERIALIZED ( \
              SELECT l.id, l.menu_name, l.title, l.status, l.fields -> 'link' AS link, \

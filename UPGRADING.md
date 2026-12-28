@@ -42,6 +42,48 @@ administrator roles.
 A role you would not want on new sites can be deleted from the network before
 you create them; deleting it later changes no site that already has a copy.
 
+## A config import refuses the translations the screen refuses
+
+**Who this affects:** a site that keeps translations as config files
+(`item_translation.<item id>.<language>.yml`) and imports them with `trovato
+config import`. Nothing stored changes and there is no downtime.
+
+**What changed:** an import is refused a translation of a comment, one into the
+item's own language, one without a title, and one whose fields are not given by
+name. Nothing of the set is written while it holds such a file. A file that says
+exactly what the site has stored is never refused, and writes nothing, so a
+site's own export still goes back in. The import also fires `tap_item_update` for
+each translation it changes, so a plugin that reacts to a changed item now hears
+of these. When it cannot load the plugins, it writes no translation and says so.
+
+**Before you upgrade,** list the stored translations whose file another site
+would refuse, or this one once the file is changed:
+
+```sql
+SELECT t.item_id, t.language, t.title FROM item_translation t
+JOIN item i ON i.id = t.item_id
+WHERE i.kind = 1 OR i.language = t.language OR btrim(t.title) = ''
+   OR jsonb_typeof(t.fields) NOT IN ('object', 'null');
+```
+
+A translation without a title: open the item's **Translate** screen, choose the
+language, give it a title and save.
+
+A title does not cure a translation of a comment, or one into the language the
+item is written in now, and the screen refuses both. Where the site's default is
+another language, a page in the item's language shows such a row in place of the
+item's own words, so copy what you want to keep into the item first. Then remove
+the stored row, with the two values the query printed. Deleting only the file
+does not help, because the next export writes it again:
+
+```sql
+DELETE FROM item_translation
+WHERE item_id = '<item id>' AND language = '<language>';
+```
+
+Run `trovato cache clear`, then export again. `trovato config import <dir>
+--dry-run` names every file that is still refused, and writes nothing.
+
 ## A plugin's calls have limits on rows, bytes, locks and instructions
 
 **Who this affects:** a site that runs a plugin of its own, or one from another

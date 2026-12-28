@@ -1804,6 +1804,112 @@ async fn save_item_with_an_expected_revision_writes_only_over_that_revision() {
     forget(&pool, id, &made_as).await;
 }
 
+/// `address` gives an item its web address, on a create and on an update, and
+/// replaces the one it had. A kernel path, another page's address and what is no
+/// path are refused with nothing written.
+#[tokio::test]
+async fn save_item_gives_an_item_its_address_or_writes_nothing() {
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    let items = items_for(&pool);
+    let title = unique("address");
+    let path = title.replace(' ', "-");
+    let save = |body: serde_json::Value| {
+        let (pool, items) = (pool.clone(), Arc::clone(&items));
+        async move {
+            run(
+                &pool,
+                admin(),
+                &items,
+                "save-item",
+                &body.to_string(),
+                true,
+                false,
+            )
+            .await
+        }
+    };
+    let addresses = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            trovato_kernel::models::UrlAlias::find_by_source(&pool, &format!("/item/{id}"))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|a| a.alias)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let made = save(json!({"type": "page", "title": title, "status": 1, "address": path})).await;
+    assert!(made.code > 0, "{}", made.code);
+    let made: serde_json::Value = serde_json::from_str(&made.body).unwrap();
+    let id: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(addresses(id).await, [format!("/{path}")]);
+
+    let count = |title: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item WHERE title = $1")
+                .bind(title)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let second = unique("address");
+    for (address, code) in [
+        (json!(path), host_errors::ERR_ITEM_ADDRESS_TAKEN),
+        (json!("/admin/x"), host_errors::ERR_ITEM_ADDRESS_TAKEN),
+        (json!("/user/7"), host_errors::ERR_ITEM_ADDRESS_TAKEN),
+        (json!(""), host_errors::ERR_ITEM_INVALID_FIELDS),
+        (json!("two words"), host_errors::ERR_ITEM_INVALID_FIELDS),
+        (json!("a?b"), host_errors::ERR_ITEM_INVALID_FIELDS),
+        (json!(7), host_errors::ERR_PARAM_DESERIALIZE),
+    ] {
+        let body = json!({"type": "page", "title": second, "address": address});
+        assert_eq!(save(body).await.code, code, "{address}");
+    }
+    assert_eq!(count(second.clone()).await, 0, "nothing was written");
+
+    // An update keeps its own address, and may change it.
+    assert!(save(json!({"id": id, "address": path})).await.code > 0);
+    let moved = format!("{path}-moved");
+    assert!(save(json!({"id": id, "address": moved})).await.code > 0);
+    assert_eq!(addresses(id).await, [format!("/{moved}")]);
+
+    // The one it gave up is free, and an update that asks for a taken one
+    // changes nothing.
+    let other = save(json!({"type": "page", "title": second, "address": path})).await;
+    let other: serde_json::Value = serde_json::from_str(&other.body).unwrap();
+    let other: Uuid = other["id"].as_str().unwrap().parse().unwrap();
+    let refused = save(json!({"id": other, "title": "changed", "address": moved})).await;
+    assert_eq!(refused.code, host_errors::ERR_ITEM_ADDRESS_TAKEN);
+    assert_eq!(count(second.clone()).await, 1, "the title is as it was");
+
+    // Without a right to edit the item there is no right to its address.
+    let denied = json!({"id": other, "address": format!("{path}-stranger")}).to_string();
+    let denied = run(
+        &pool,
+        UserContext::anonymous(),
+        &items,
+        "save-item",
+        &denied,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(denied.code, host_errors::ERR_ITEM_ACCESS_DENIED);
+    assert_eq!(addresses(other).await, [format!("/{path}")]);
+
+    for (item, title) in [(id, &title), (other, &second)] {
+        trovato_kernel::models::UrlAlias::delete_by_source(&pool, &format!("/item/{item}"))
+            .await
+            .unwrap();
+        forget(&pool, item, title).await;
+    }
+}
+
 /// Of ten saves decided on one revision at once, one is written: the
 /// comparison is made under the row's lock, not before it.
 #[tokio::test]
