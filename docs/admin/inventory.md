@@ -7,7 +7,7 @@ Every `/admin` route the kernel registers, each in exactly one group: the group 
 Columns: the path as registered; its methods; its group; the handler and where it is; the template it renders (or what it returns); the gate it checks before anything else. Every gate below is the route's own and is unchanged by B199: the sidebar, landing pages, dashboard and search only show a link, they never admit anyone.
 
 - Dashboard: 20 routes
-- Content: 24 routes
+- Content: 25 routes
 - Structure: 44 routes
 - Appearance: 3 routes
 - People: 18 routes
@@ -71,7 +71,8 @@ Columns: the path as registered; its methods; its group; the handler and where i
 | `/admin/content/stages/{stage}/publishes/{id}` | GET | Content | `result_page` (crates/kernel/src/routes/admin_stage_publish.rs) | admin/stage-publish-result.html | install only: a single site or the network host, else 404; require_permission("publish stages") |
 | `/admin/content/stages/{stage}/publishes/{id}/compare/{item}` | GET | Content | `result_compare_page` (crates/kernel/src/routes/admin_stage_publish.rs) | admin/stage-publish-compare.html | install only: a single site or the network host, else 404; require_permission("publish stages"); item view and revision access |
 | `/admin/content/stages/{stage}/publishes/{id}/undo` | GET,POST | Content | `GET: undo_page \| POST: undo_submit` (crates/kernel/src/routes/admin_stage_publish.rs) | GET: admin/stage-undo.html (admin/stage-undo-done.html once undone) \| POST: redirect to the undo's result page (to the confirm page when Live changed) | install only: a single site or the network host, else 404; require_permission("publish stages"); CSRF on POST |
-| `/admin/media` | GET | Content | `media_library` (crates/kernel/src/routes/admin.rs:395) | admin/media-library.html | require_permission("access files") |
+| `/admin/content/media` | GET | Content | `admin_library` (crates/kernel/src/routes/media_library.rs) | admin/media-library.html | require_permission("access media overview") |
+| `/admin/media` | GET | Content | `old_library` (crates/kernel/src/routes/media_library.rs) | 301 to `/admin/content/media` | none: the media library checks its own gate |
 | `/admin/config/pathauto` | GET,POST | Structure | `GET: pathauto_config_page \| POST: save_pathauto_config` (GET: crates/kernel/src/routes/admin_pathauto.rs:70 \| POST: crates/kernel/src/routes/admin_pathauto.rs:133) | GET: admin/pathauto.html \| POST: redirect | require_permission("administer site") |
 | `/admin/config/pathauto/regenerate` | POST | Structure | `regenerate_aliases` (crates/kernel/src/routes/admin_pathauto.rs:221) | redirect | require_permission("administer site") |
 | `/admin/gather` | GET | Structure | `list_queries` (crates/kernel/src/routes/gather_admin.rs:66) | admin/gather-list.html | require_permission("administer site") |
@@ -277,7 +278,7 @@ Plugins name admin pages two ways. A `tap_page` route (the plugin serves the pag
 | `/admin/config/image-styles` | nav only | Configuration | - (plugins/trovato_image_styles/src/lib.rs:19) | served by kernel admin_image_style::list (B478h) | administer image styles | trovato_image_styles |
 | `/admin/config/locale` | nav only | Configuration | - (plugins/trovato_locale/src/lib.rs:18) | NOT ROUTED (404) | administer locale | trovato_locale |
 | `/admin/config/locale/import` | nav only | Configuration | - (plugins/trovato_locale/src/lib.rs:21) | NOT ROUTED (404) | translate interface | trovato_locale |
-| `/admin/media` | nav only | Content | - (plugins/trovato_media/src/lib.rs:49) | served by kernel admin::media_library (kernel gate is "access files", not plugin-gated) | access files | trovato_media |
+| `/admin/content/media` | nav only | Content | - (plugins/trovato_media/src/lib.rs) | served by kernel media_library::admin_library (the kernel asks the same permission, plugin or not) | access media overview | trovato_media |
 | `/admin/config/oauth` | nav only | Configuration | - (plugins/trovato_oauth2/src/lib.rs) | served by kernel oauth_pages::list | administer oauth clients | trovato_oauth2 |
 | `/admin/config/redirects` | nav only | Configuration | - (plugins/trovato_redirects/src/lib.rs:18) | served by kernel admin_redirect::list_redirects (since B164-2) | administer redirects | trovato_redirects |
 | `/admin/content/scheduled` | nav only entry, page served by the `scheduled_items` gather route (`display.routes`, migration 002) | Content | plugins/trovato_scheduled_publishing/migrations/002_scheduled_items_listing.sql | 200 (403 without the permission, 401 anonymous) | schedule publishing | trovato_scheduled_publishing |
