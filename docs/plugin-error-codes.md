@@ -96,6 +96,7 @@ returns `-14` for a language the site does not have, or the item's own, and
 | -67 | `ERR_ITEM_SEARCH_IDS_TOO_MANY` | `search-items` was given more than 10,000 `item_ids` to restrict the search to. Nothing was searched; the list is refused, never truncated | Search in slices, or restrict by something the search itself can narrow (`types`) |
 | -68 | `ERR_ITEM_VISIBLE_IDS_TOO_MANY` | `visible-items` was given more than 1,000 item ids. Nothing was decided; the list is refused, never truncated | Ask in slices of at most 1,000 ids |
 | -69 | `ERR_ITEM_CHANGED` | `save-item` named an `expected_revision_id` that is no longer the item's latest revision: somebody saved the item after the plugin read it. Nothing was written | Read the item again and decide again on what it says now, a few times at most: an item with a draft ahead of its published revision answers this until the draft is published or discarded |
+| -78 | `ERR_ITEM_ADDRESS_TAKEN` | `save-item` asked for an `address` that is one of the kernel's own paths or another page's address on the item's stage. Nothing was written, unless another request took it between the check and the write: then the item is saved without it | Ask for another address |
 
 ## Text Format Errors
 
@@ -118,6 +119,19 @@ read from cron or the queue without `item_background`.
 |------|----------|---------|----------|
 | -80 | `ERR_QUERY_INVALID` | The definition is refused: `stage_aware = false` on content, an include, `semantic_similarity`, a plugin-table base joining content, a `url` filter other than `equals` or `in`, or anything the gather validator rejects | The host log names the reason; see `docs/design/plugin-query-surface.md` |
 | -81 | `ERR_QUERY_BOUND` | More than 100 rows per call, 32 filters (grouped ones and `having` included), 8 sorts, 3 relationships, filter groups nested past 3, or more than 8 `group_by` columns or aggregates | Page with `page`, or split the query |
+
+## Vote Errors
+
+Returned by `host::cast_vote` and `host::retract_vote` (`trovato:kernel/vote`,
+added by BG172). They also return `-12` when the write fails and `-14` for a
+request that is not valid JSON.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -116 | `ERR_VOTE_NOT_FOUND` | No such vote kind or target, or the user may not view the target | Answer as for a missing page |
+| -117 | `ERR_VOTE_DENIED` | Not signed in, no `vote <kind>`, the user's own content, or a call from cron, a queue worker or a `tap_vote` handler | Offer the vote only where it is allowed |
+| -118 | `ERR_VOTE_INVALID` | The value or reaction does not fit the kind, or the kind takes no votes on this target | Fix the request or the kind |
+| -119 | `ERR_VOTE_RATE_LIMITED` | Over 60 casts, changes and retracts a minute | Ask the user to wait |
 
 ## Vocabulary Errors
 

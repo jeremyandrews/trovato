@@ -1526,3 +1526,116 @@ fn a_user_who_leaves_after_voting_on_shared_targets_does_not_deadlock_with_voter
         assert_no_leftovers(app, &[&kind.name]).await;
     });
 }
+
+/// A plugin's vote is the acting user's own and is decided as the REST routes
+/// decide it: the same answer, the same refusals, each with its code.
+#[test]
+fn a_plugin_casts_and_retracts_the_acting_user_s_vote_by_the_same_rules() {
+    use trovato_kernel::host::vote::vote_for;
+    use trovato_sdk::host_errors as codes;
+
+    run_test(async {
+        let app = shared_app().await;
+        ensure_item_type(app).await;
+        let kind = make_kind(
+            app,
+            "vt_plugin",
+            json!({"type": "updown", "item_types": [], "comment_types": [*ITEM_TYPE]}),
+        )
+        .await;
+        let author = new_user(app, "author").await;
+        let commenter = new_user(app, "commenter").await;
+        let fan = new_user(app, "fan").await;
+        let item = new_item(app, "Thread", author, 1).await;
+        let comment = app
+            .state
+            .comments()
+            .create(
+                CreateComment {
+                    item_id: item,
+                    parent_id: None,
+                    author_id: commenter,
+                    subject: None,
+                    body: "hello".into(),
+                    body_format: Some("plain_text".into()),
+                    status: Some(1),
+                },
+                &admin(),
+            )
+            .await
+            .expect("comment")
+            .id;
+        let services = app.state.tap_services();
+        let on = |value: f64| json!({"kind": kind.name, "target_type": "comment", "target_id": comment, "value": value});
+        let vote = |user: UserContext, body: Value, cast: bool| async move {
+            vote_for(services, "some_plugin", &user, &body.to_string(), cast)
+                .await
+                .map(|s| serde_json::from_str::<Value>(&s).unwrap())
+        };
+
+        // Without `view <kind> results`: the voter's own ballot, no totals.
+        let quiet =
+            UserContext::authenticated(fan, vec!["access content".into(), kind.vote_permission()]);
+        let answer = vote(quiet, on(1.0), true).await.unwrap();
+        assert_eq!(answer["mine"]["value"], 1.0, "{answer}");
+        assert!(answer["aggregate"].is_null(), "{answer}");
+        // With it, both; and a second vote replaces the first.
+        let reader = voter(fan, &kind);
+        let answer = vote(reader.clone(), on(-1.0), true).await.unwrap();
+        assert_eq!(answer["aggregate"]["count"], 1, "{answer}");
+        assert_eq!(answer["aggregate"]["sum"], -1.0, "{answer}");
+
+        // Refused.
+        let no_permission = UserContext::authenticated(fan, vec!["access content".into()]);
+        let blind = UserContext::authenticated(fan, vec![kind.vote_permission()]);
+        let mut missing = on(1.0);
+        missing["target_id"] = json!(Uuid::now_v7());
+        let mut on_item = on(1.0);
+        on_item["target_type"] = json!("item");
+        on_item["target_id"] = json!(item);
+        let mut no_kind = on(1.0);
+        no_kind["kind"] = json!("no_such_kind");
+        let mut for_another = on(1.0);
+        for_another["user_id"] = json!(author);
+        for (user, body, code) in [
+            (UserContext::anonymous(), on(1.0), codes::ERR_VOTE_DENIED),
+            (no_permission, on(1.0), codes::ERR_VOTE_DENIED),
+            // Their own comment.
+            (voter(commenter, &kind), on(1.0), codes::ERR_VOTE_DENIED),
+            // Cron and the queue act for no person.
+            (
+                UserContext::system(fan, vec![kind.vote_permission()]),
+                on(1.0),
+                codes::ERR_VOTE_DENIED,
+            ),
+            // May not view the item the comment is on.
+            (blind, on(1.0), codes::ERR_VOTE_NOT_FOUND),
+            (voter(fan, &kind), missing, codes::ERR_VOTE_NOT_FOUND),
+            (voter(fan, &kind), no_kind, codes::ERR_VOTE_NOT_FOUND),
+            (voter(fan, &kind), on(3.0), codes::ERR_VOTE_INVALID),
+            (voter(fan, &kind), on_item, codes::ERR_VOTE_INVALID),
+            // No call names another voter.
+            (voter(fan, &kind), for_another, codes::ERR_PARAM_DESERIALIZE),
+        ] {
+            let got = vote(user, body.clone(), true).await;
+            assert_eq!(got, Err(code), "{body}");
+        }
+        // A `tap_vote` handler that voted would hear of its own vote.
+        let nested = service::telling_for_test(vote(voter(fan, &kind), on(1.0), true)).await;
+        assert_eq!(nested, Err(codes::ERR_VOTE_DENIED));
+        let tally = store::tally(&app.db, &kind.name, "comment", comment)
+            .await
+            .unwrap();
+        assert_eq!(tally.aggregate.unwrap().sum, -1.0, "none of them counted");
+
+        // Retracting leaves nothing, and asks for no ballot.
+        let mut gone = on(1.0);
+        gone.as_object_mut().unwrap().remove("value");
+        let answer = vote(reader, gone, false).await.unwrap();
+        assert!(
+            answer["mine"].is_null() && answer["aggregate"].is_null(),
+            "{answer}"
+        );
+        assert_no_leftovers(app, &[&kind.name]).await;
+    });
+}
