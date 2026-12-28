@@ -40,7 +40,7 @@ account; the content importer keeps each record's own author.
 | `trovato user unlock <user> [--site <name>]` | Clear the lock too many wrong passwords put on an account's sign in, typed as its username or its email address, from every address; says whether there was one. The password is not changed. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` (alias `grant-role`) / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. `role-add <user> <role>` with a role that has the every permission setting (`administrator` unless an ordinary role already held the name) is the way back in when no active user holds an administrator role; it needs shell access. `role-remove` refuses to take the last administrator role from the last active holder. |
-| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, and create the owner as an account of the site (no password) holding `owner`. |
+| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, give it a copy of each ordinary network role, and create the owner as an account of the site (no password) holding `owner`. |
 | `trovato site domain add <machine_name> <hostname>` | Route a further host name to an existing site; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
 | `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. The plugin's `tap_enable` or `tap_disable` runs on that site alone. |
@@ -48,6 +48,8 @@ account; the content importer keeps each record's own author.
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
+| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the only kind is `role`. Run again it changes nothing; `--replace` gives the copy the template's permissions and prints what it added and removed. |
+| `trovato site catalogue [--json]` | List what the kernel and the enabled plugins ship (item types, gathers, text formats): owner, kind, id and `shipped`, `edited` or `missing`. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
 | `trovato site static import <machine_name> <directory>` | Make a site's own static files, served under `/static/` on its addresses only, match a directory. |
@@ -410,6 +412,36 @@ type maps to them by name there.
 
 The default tenant is the network itself and is refused by all of these;
 its roles are the network's (`trovato user role-add`).
+
+## `trovato site adopt-template` and `trovato site catalogue`
+
+```
+trovato site adopt-template <machine_name> <kind> <id> [--replace]
+trovato site catalogue [--json]
+```
+
+Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
+
+- `adopt-template` gives an existing site its own copy of a network template.
+  The only kind is `role`, and `<id>` is the network role's machine name. A new
+  site gets a copy of every ordinary network role when it is created; this is
+  for a site made before the role existed. The copy holds the permissions a
+  site role may hold of the network role's, is given to nobody, and records the
+  role and a hash of what it held in `template_origin`. A site that has a role
+  of that name already keeps it as it is and the command says nothing changed.
+  With `--replace`, that role is given the network role's permissions: the
+  command prints `added: ` and `removed: ` lines naming them, and writes the
+  events every role change writes. An unknown site, kind or role, an implicit
+  or administrator role, a name every site has (`owner`, `author`,
+  `moderator`, `system`) and a role holding no permission a site role may hold
+  are refused, and nothing changes.
+- `catalogue` lists every item type, gather and text format the kernel and
+  the enabled plugins ship, as `owner`, `kind`, `id` and `state`, tab
+  separated: `shipped` when the stored definition is what the code shipped,
+  `edited` when it has changed since, `missing` when it is not stored.
+  `--json` adds the shipped and the stored hash. The hashes ship with the code
+  (`crates/kernel/catalogue/`) and every start writes them to
+  `catalogue_definition`.
 
 ## `trovato site item list`
 

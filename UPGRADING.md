@@ -7,6 +7,44 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Sites get their own copies of the network's roles
+
+**Who this affects:** a hosted network (`TENANT_RESOLUTION_METHOD=host` or
+`header`) with sites. A single site install is not affected. There is no
+downtime: the migration only adds two tables (`catalogue_definition` and
+`template_origin`), which the previous release never reads, so it may keep
+running beside this one while the upgrade rolls out.
+
+**What changed:** a site created from this release on gets its own copy of
+each ordinary network role: the roles plugins seed (`category_admin`,
+`comment_moderator`, `media_admin`, `redirect_admin`, ...) and the roles you
+wrote, each with the permissions a site role may hold of it. Nobody is given
+a copy; the site's owner gives it. Existing sites keep exactly the roles they
+have. To give an existing site one of the network's roles:
+
+```sh
+trovato site adopt-template <site> role <role>
+```
+
+Run again, it changes nothing. With `--replace`, a role the site already has of
+that name is given the network role's permissions, and the command prints what
+it added and what it took away.
+
+Every start now also records what the kernel and the enabled plugins ship (item
+types, gathers, text formats) with a hash of each. `trovato site catalogue`
+lists them and marks the ones edited on the network; nothing is overwritten.
+
+**Find out before you upgrade.** List the network roles a new site will get a
+copy of (every role that is not `anonymous`, `authenticated` or an
+administrator role):
+
+```sh
+psql "$DATABASE_URL" -c "SELECT machine_name FROM roles WHERE tenant_id IS NULL AND NOT is_admin AND machine_name NOT IN ('anonymous', 'authenticated') ORDER BY 1"
+```
+
+A role you would not want on new sites can be deleted from the network before
+you create them; deleting it later changes no site that already has a copy.
+
 ## A plugin's raw SQL calls only listed functions
 
 **Who this affects:** a site that runs a plugin of its own, or one from another

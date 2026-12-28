@@ -141,10 +141,10 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 132 tables: 91 site, 22 both, 19 operator (ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 134 tables: 92 site, 22 both, 20 operator (template_origin and catalogue_definition, S4; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
-so 29 are open.
+and S4 closed V6, so 28 are open.
 
 ### Tables
 
@@ -165,6 +165,7 @@ so 29 are open.
 | `site_theme_live` | site | `tenant_id` | `tenant_id` | - | themes part (o1): the live revision of a site's theme; only the kernel writes it |
 | `site_theme_revision` | site | `tenant_id` | `tenant_id` | - | themes part (o1): a site theme's immutable revisions; only the kernel writes it |
 | `book_page` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_book`; raw SQL open |
+| `catalogue_definition` | operator | none | - | - | what the kernel and each plugin ship: owner, kind, id and shipped SHA-256 (S4) |
 | `category` | both | `tenant_id`; network rows shared | `tenant_id` | V11 | `id` is the install wide primary key |
 | `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
 | `category_tag_hierarchy` | site | `tenant_id` | `tenant_id` | - | part 2 |
@@ -259,6 +260,7 @@ so 29 are open.
 | `stage_published_revision` | site | item, stage | via item | V12 | no `tenant_id` |
 | `stage_retired_copy_translation` | site | item | via item | V12 | no `tenant_id` |
 | `system_log` | operator | none | - | - | operator log; kept on the source |
+| `template_origin` | site | `tenant_id` | `tenant_id` | - | which network template each of a site's copies came from, with its hash (S4) |
 | `tenant` | site | `id` | `id` | - | the site itself |
 | `tenant_domain` | site | `tenant_id` | `tenant_id` | - | domains travel; DNS moves |
 | `text_format` | operator | none (catalogue) | catalogue hash | V8 | read live by every site |
@@ -465,9 +467,14 @@ within each group by what breaks a move.
   user` roles' network only grants (`NETWORK_ONLY_PERMISSIONS`) on
   every site, read live. Part S2. The three AI permissions no longer do
   (B607): only a site's own roles give them there.
-- **V6. Network roles seeded by plugins** (`category_admin`,
-  `comment_moderator`, `media_admin`, `oauth_admin`, `redirect_admin`) exist
-  only network wide; a site has no copy to assign. Part S4.
+- **V6. Network roles seeded by plugins. Closed by S4:** a new site gets its
+  own copy of every ordinary network role, the plugin seeded ones
+  (`category_admin`, `comment_moderator`, `media_admin`, `redirect_admin`, and
+  `goose_operator` and `goose_viewer` where `goose` is enabled) and those an
+  operator wrote, and `trovato site adopt-template` gives one to an existing
+  site. `oauth_admin` holds only a network only permission and is not copied.
+  What `main` did before: those roles existed only network wide, and a site had
+  no copy to assign.
 
 **Definitions a site reads from the network**
 
@@ -1176,7 +1183,7 @@ written work it continues, replaces or must merge beside.
 | S1 | Every account belongs to one tenant: names unique per tenant, sessions per tenant, operators on the network, `import --site` takes `user` records, existing installs split shared accounts (V1, V2, V3) | `models/user.rs`, `import/user.rs`, `session.rs`, migrations | - | landed | is BG56, merged as `8a094275` |
 | S2 | The network's implicit roles grant nothing on a site: a network only permission the operator allows a site is granted by the operator to the site's own role (`use ai` is the site owner's to grant since B607), and a test asserts that no network assignment or `is_admin` reaches a site host (V5) | `models/role.rs` (`site_anonymous_permissions`, `implicit_grant_holds_on_site`), `permissions.rs`, a migration seeding the operator allowed grants into each site's implicit roles | S1 | 1 h | builds on BG52b; BG56 decision 5 |
 | S3 | The Inventory as code: `tenant_scope` lists every table as site, both or operator with its export key, and a test fails when a migration creates a table no list names; `NETWORK_ONLY_TABLES` and the per site lists derive from it | `tenant_scope.rs`, new test | - | 1 h | - |
-| S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_site` copies the plugin seeded network roles (whose site storage names are already per site) and operator written templates of kinds already keyed per site; `trovato site adopt-template` (V6). Copies of other kinds land with the part that keys them per site | `services/tenant_service.rs` `create_site`, gather, type and format seeding paths, new `trovato site adopt-template`, migration | S3 | under 2 h | BG52c (role grants) |
+| S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_site` copies the plugin seeded network roles (whose site storage names are already per site) and operator written templates of kinds already keyed per site; `trovato site adopt-template` (V6). Copies of other kinds land with the part that keys them per site | `services/tenant_service.rs` `create_site`, gather, type and format seeding paths, new `trovato site adopt-template`, migration | S3 | landed | BG52c (role grants) |
 | S5 | Item types: a site may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for sites; copy on write on a site's first edit; `narrow_to_site` stores the site's own instead of skipping "inherited"; network written types become templates; the main site's edit of a catalogue type writes the main site's own copy (V7) | migration replacing `site_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | under 2 h | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
 | S6 | Text formats, the same way, with the main site's edit writing its own copy (V8) | migration replacing `site_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
 | S7 | Gathers and tiles keyed per site: `gather_query` and `tile` keys gain `tenant_id`; a site's gather may take a catalogue gather's id; operator written shared gathers serve only on the main site; the registry keyed `(site, id)`; the main site's edit of a catalogue gather writes its own copy (V9, V10) | migrations, `gather/gather_service.rs` (`owner_admits`, `queries`), `routes/live.rs`, tile model, `config_storage` | S4 | under 2 h | builds on BG55; beside BG66a's router rebuild |
@@ -1212,7 +1219,7 @@ BG54b, BG66b, BG66a and BG62. BG52a, BG52b, BG53, BG54a, BG55 and BG68 are
 merged and each part above that builds on one says so. BG58 as written is one prompt for
 S28 to S31, more than two hours; it is replaced by those four parts.
 
-**Order.** S1 has landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
+**Order.** S1 and S4 have landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
 definitions (S5 to S15). S16 opens files and the look (S17 to S19). The move
 (S28 to S30) can be built as soon as S3, S16, S27 and S28 land: until the
 other parts land, the export names the site data it cannot yet read and
@@ -1245,6 +1252,14 @@ On a `host` mode install every file a site writes is under the site's prefix, th
 - **Config export and import.** A `file` entity carries `uri` and `public_path`. `config import --site` stores a new file at the carried URI, its site prefix replaced by the importing site's, unless a row, a queued erasure or any object already holds that URI; then it gets a new URI, as before. The URI is reserved (an advisory lock) from the check to the row, so two imports never share one object and a failed import removes only what it wrote. The file answers at the address the exported content names it by: its public path, or else its exported key's, so a restore into another site keeps every `/files/...` URL its pages hold, unless another file of the site answers there. A file already stored keeps its own. Outside a site scope the import generates paths as before.
 
 **Where this differs from the text above.** The prefix is a `host` mode rule. Imports follow it (`file::prefix::site_prefix`), but uploads already prefixed every site but the network in any mode, and a config import's kept URI follows the upload's rule, so a `header` mode site's config files are under its prefix as its uploads always were. Derivatives are placed under a prefix in `host` mode only, so a single site's directory named like a site id is an ordinary directory. S3's registry is per table, not per column, so "registering the column" is the entry's comment and its violation, and a unit test that the migration adding `public_path` exists.
+
+## What S4 built
+
+V6 is closed: a new site starts with its own copies of the network's ordinary roles, an operator gives an existing site any of them, and the install records which definitions came with the code and which of them an operator edited. Copying item types, text formats, gathers, categories and group types waits for the parts that key each per site (S5 to S10).
+
+- **The catalogue.** `catalogue_definition` (operator) holds one row for each item type, gather and text format the kernel or a plugin ships: its owner (`kernel` or the plugin's name), kind, id and the SHA-256 of its canonical JSON (`crate::canonical`, the helper the stage review's fingerprint already used, now shared). The hashes ship with the code, one generated file per owner under `crates/kernel/catalogue/`, never taken from the database: `catalogue_shipped_test` installs a scratch database with every plugin `ci-build-plugins.sh` builds but the fixtures, hashes each network definition (every column but its timestamps) and fails naming `UPDATE_CATALOGUE=1 cargo test -p trovato-kernel --test catalogue_shipped_test` when a file is out of date. Every start writes the kernel's and the enabled plugins' hashes in one statement; a page request reads none of it. `trovato site catalogue` reports each as `shipped`, `edited` or `missing`. An edit is reported, never overwritten here.
+- **Templates.** `create_site` copies, in its transaction and through `site_roles::create_role_counted_in` and `refuse_grants`, every network role that is not implicit and not an administrator role, holding the permissions a site role may hold of it; a role left with none is not copied, and a name the site already has keeps the site's own role. Each copy is given to nobody and records its origin in `template_origin` (site): the kind, the template's id (the role's machine name), its hash then and the copy's role id. Deleting the site or the copy deletes the row. `trovato site adopt-template <site> role <id> [--replace]` does the same for an existing site; a second run changes nothing, and `--replace` puts the template's permissions on the site's role, printing what it added and removed, with the usual role events and a permissions cache bump. `services::site_templates::TemplateKind` is the one place a later part adds a kind.
+- **Measured against the text above.** Four plugin seeded roles are copied, not five: `oauth_admin` holds only `administer oauth clients`, which no site role may hold. `goose` seeds `goose_operator` and `goose_viewer`, copied where it is enabled; it is not built in CI, so it ships no catalogue file, nor does `trovato_block_editor`. The kernel ships 15 definitions (8 gathers, the `page`, `comment` and `menu_link` types, 4 text formats). A plugin's item type has its label, description and declared fields written again from its declaration at every start, as before this part: the catalogue then reports it `shipped` again.
 
 ## Design decisions
 

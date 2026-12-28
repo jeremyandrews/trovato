@@ -684,6 +684,51 @@ nothing there.
 address exists, and a site's member list shows its own members only. Group
 types inside a site map to its roles by name ([groups](../groups.md)).
 
+### Copies of the network's roles
+
+A new site also gets its own copy of each ordinary role of the network: the
+roles plugins seed (`category_admin`, `comment_moderator`, `media_admin`,
+`redirect_admin` and the others an enabled plugin adds) and the roles an
+operator wrote. The copy is the site's own role from then on: changing or
+deleting the network's role changes nothing on any site, and the site's owner
+changes its copy as they change any role of theirs, which reaches neither the
+network nor another site. A copy holds only what a site role may hold of the
+network role's permissions; a role left with none (`oauth_admin`, which holds
+only `administer oauth clients`) is not copied. The `anonymous`,
+`authenticated` and administrator roles are never copied, and a name the site
+has already (`owner`, `author`, `moderator`, `system`) keeps the site's own
+role. Nobody is given a copy: the site's owner gives it on the account form.
+
+A site created before a role existed, or before this release, does not get
+it by itself. Give it one:
+
+```sh
+trovato site adopt-template jibnotes role comment_moderator
+trovato site adopt-template jibnotes role comment_moderator --replace
+```
+
+The first prints the permissions the copy holds; run again, it says nothing
+changed and leaves the site's role as it is. With `--replace` the site's role
+of that name is given the network role's permissions as they are now, and the
+command prints what it added and what it took away. `role` is the only kind
+there is so far; any other kind, an unknown site or an unknown role is refused
+and nothing changes. Each copy records the role it came from and a hash of
+what it held, so a later release can tell a copy from a role the site wrote.
+
+### What the code ships
+
+`trovato site catalogue` lists every item type, gather and text format the
+kernel and the enabled plugins ship, one a line: owner, kind, id and
+`shipped` (stored as the code shipped it), `edited` (changed since, on the
+network) or `missing` (not stored). The catalogue reports an edit and changes
+nothing. A start leaves an edited gather or text format as it is; a plugin's
+item type has its label, description and declared fields written again from
+the plugin at every start, as before. `--json` adds both hashes.
+
+```sh
+trovato site catalogue
+```
+
 ## A site's own settings
 
 A site's owner changes the site's settings at `/admin/config/site` on the
