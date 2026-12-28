@@ -23,11 +23,12 @@
 //! 5. A step that decides does not read the facts of the steps after it:
 //!    changing the plugins' answers never changes a decision taken before
 //!    step 5.
-//! 6. An item of any kind but content and media is denied at the Kind step
-//!    to every viewer but the administrator, whatever they hold: no role
-//!    grant for content (`view any content`, `edit any content`, `{op} any
-//!    {type}`), no plugin, no group and no stage reaches it. Properties 1 to
-//!    5 are about content, the kind `item()` draws.
+//! 6. An item of any kind without a rule of its own (all but content,
+//!    comment, media and menu link) is denied at the Kind step to every
+//!    viewer but the administrator, whatever they hold: no role grant for
+//!    content (`view any content`, `edit any content`, `{op} any {type}`),
+//!    no plugin, no group and no stage reaches it. Properties 1 to 5 are
+//!    about content, the kind `item()` draws.
 //! 7. A media item (kind 5) is decided by the media rule alone (BG15 part
 //!    4): every grant that opens content, every plugin grant and group
 //!    standing together open no media item to a viewer who is not the
@@ -43,6 +44,7 @@ use trovato_kernel::access::{
     ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact, Standing, ViewerFacts,
     decide_item_access,
 };
+use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE};
 use trovato_kernel::group::RoleScope;
 use uuid::Uuid;
 
@@ -310,6 +312,20 @@ fn in_private_governing_group(f: &AccessFacts) -> bool {
     }
 }
 
+/// The kinds the Kind step decides by a rule of their own, or passes on.
+const KINDS_WITH_A_RULE: [i16; 4] = [CONTENT_CODE, COMMENT_CODE, MEDIA_CODE, MENU_LINK_CODE];
+
+/// A kind the Kind step has no rule for. Three draws in four are from the small
+/// codes, where the registry's next kinds are, so that a kind that gains a rule
+/// and is missing from [`KINDS_WITH_A_RULE`] fails at once and not one run in
+/// hundreds.
+fn kind_without_a_rule() -> impl Strategy<Value = i16> {
+    prop_oneof![3 => 0_i16..=31, 1 => any::<i16>()]
+        .prop_filter("a kind with a rule of its own", |kind| {
+            !KINDS_WITH_A_RULE.contains(kind)
+        })
+}
+
 proptest! {
     /// 1. The anonymous visitor never sees an Internal stage item.
     #[test]
@@ -455,13 +471,13 @@ proptest! {
         }
     }
 
-    /// 6. Every kind but content, media and comment is denied at the Kind step,
-    ///    unless the administrator asks. The background principal is no
-    ///    exception.
+    /// 6. Every kind but content, comment, media and menu link is denied at the
+    ///    Kind step, unless the administrator asks. The background principal is
+    ///    no exception.
     #[test]
     fn every_kind_but_content_is_denied_at_the_kind_step(
         mut f in facts(),
-        kind in prop_oneof![2_i16..=4, 6_i16..=i16::MAX, i16::MIN..=-1],
+        kind in kind_without_a_rule(),
         every_grant in any::<bool>(),
     ) {
         f.item.kind = kind;
