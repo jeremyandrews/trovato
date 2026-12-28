@@ -64,6 +64,7 @@
 use std::collections::{HashMap, HashSet};
 
 use trovato_sdk::host;
+use trovato_sdk::host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED;
 use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
 use trovato_sdk::types::{ApiRequest, ApiResponse, MenuRoute};
@@ -869,12 +870,24 @@ fn load_page(item_id: &str) -> Option<Page> {
 /// a page hidden from the viewer still counts as a descendant when it looks
 /// for a cycle, and it never reaches the viewer.
 fn load_book_all(book_id: &str) -> Vec<Page> {
-    match raw_rows(
+    // Each page of rows starts after the row the one before ended at.
+    let rows = raw_pages(
         "SELECT bp.item_id, bp.book_id, bp.parent_item_id, bp.weight, i.title \
          FROM book_page bp JOIN item i ON i.id = bp.item_id \
-         WHERE bp.book_id = $1::uuid ORDER BY bp.weight, i.title",
-        &[serde_json::json!(book_id)],
-    ) {
+         WHERE bp.book_id = $1::uuid \
+           AND (bp.weight::bigint, i.title, bp.item_id) > ($2, $3, $4::uuid) \
+         ORDER BY bp.weight, i.title, bp.item_id LIMIT $5",
+        |last, limit| {
+            vec![
+                serde_json::json!(book_id),
+                last.map_or(serde_json::json!(i64::MIN), |row| row["weight"].clone()),
+                last.map_or(serde_json::json!(""), |row| row["title"].clone()),
+                last.map_or(serde_json::json!(Uuid::nil()), |row| row["item_id"].clone()),
+                serde_json::json!(limit),
+            ]
+        },
+    );
+    match rows {
         Some(rows) => rows.iter().filter_map(page_from_row).collect(),
         None => {
             let mut pages: Vec<Page> = select(serde_json::json!({
@@ -959,35 +972,47 @@ fn load_book(book_id: &str) -> Vec<Page> {
 
 /// Every book the viewer may open, with the count of its pages they may open.
 fn load_books() -> Vec<BookSummary> {
-    // One row per book: its root's title and its page ids. A row per page would
-    // overrun the raw read's output buffer on a large site. Counting happens
-    // here, after the access filter, not in SQL.
-    let books_pages: Vec<(String, String, Vec<String>)> = match raw_rows(
-        "SELECT bp.book_id::text AS book_id, i.title, \
-                json_agg(bp.item_id::text) AS pages \
+    // One row per page, a page of rows at a time. Counting happens here, after
+    // the access filter, not in SQL.
+    let rows = raw_pages(
+        "SELECT bp.book_id::text AS book_id, i.title, bp.item_id::text AS item_id \
          FROM book_page bp JOIN item i ON i.id = bp.book_id \
-         GROUP BY bp.book_id, i.title ORDER BY i.title, bp.book_id",
-        &[],
-    ) {
-        Some(rows) => rows
-            .iter()
-            .filter_map(|row| {
-                let pages = row
-                    .get("pages")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-                Some((
-                    row.get("book_id")?.as_str()?.to_string(),
-                    row.get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("(untitled)")
-                        .to_string(),
-                    pages,
-                ))
-            })
-            .collect(),
+         WHERE (i.title, bp.book_id, bp.item_id) > ($1, $2::uuid, $3::uuid) \
+         ORDER BY i.title, bp.book_id, bp.item_id LIMIT $4",
+        |last, limit| {
+            vec![
+                last.map_or(serde_json::json!(""), |row| row["title"].clone()),
+                last.map_or(serde_json::json!(Uuid::nil()), |row| row["book_id"].clone()),
+                last.map_or(serde_json::json!(Uuid::nil()), |row| row["item_id"].clone()),
+                serde_json::json!(limit),
+            ]
+        },
+    );
+    let books_pages: Vec<(String, String, Vec<String>)> = match rows {
+        Some(rows) => {
+            let mut books: Vec<(String, String, Vec<String>)> = Vec::new();
+            for row in &rows {
+                let (Some(book), Some(page)) = (
+                    row.get("book_id").and_then(|v| v.as_str()),
+                    row.get("item_id").and_then(|v| v.as_str()),
+                ) else {
+                    continue;
+                };
+                // A book's rows come together.
+                match books.last_mut() {
+                    Some((last, _, pages)) if last == book => pages.push(page.to_string()),
+                    _ => {
+                        let title = row.get("title").and_then(|v| v.as_str());
+                        books.push((
+                            book.to_string(),
+                            title.unwrap_or("(untitled)").to_string(),
+                            vec![page.to_string()],
+                        ));
+                    }
+                }
+            }
+            books
+        }
         None => {
             // Group first, so a root's title is read once per book, not once
             // per page.
@@ -1064,12 +1089,56 @@ const PAGE_COLUMNS: [&str; 4] = ["item_id", "book_id", "parent_item_id", "weight
 /// table that holds site rows on a site's own host, which a structured read
 /// answers instead. Any other failure is logged and reads as no rows.
 fn raw_rows(sql: &str, params: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
-    match host::query_raw(sql, params) {
-        Ok(json) => Some(serde_json::from_str(&json).unwrap_or_default()),
+    match read_raw(sql, params) {
+        Ok(rows) => Some(rows),
         Err(code) if code == trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED => None,
-        Err(code) => {
-            host::log(PLUGIN_NAME, "error", &format!("query failed: {code}"));
-            Some(Vec::new())
+        Err(_) => Some(Vec::new()),
+    }
+}
+
+/// The rows of a raw read, or the host's code; a failure other than the
+/// refusal [`raw_rows`] tells of is logged.
+fn read_raw(sql: &str, params: &[serde_json::Value]) -> Result<Vec<serde_json::Value>, i32> {
+    host::query_raw(sql, params)
+        .map(|json| serde_json::from_str(&json).unwrap_or_default())
+        .inspect_err(|code| {
+            if *code != trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED
+                && *code != ERR_SDK_OUTPUT_BUFFER_EXCEEDED
+            {
+                host::log(PLUGIN_NAME, "error", &format!("query failed: {code}"));
+            }
+        })
+}
+
+/// How many rows one read of a long outline asks for. Titles long enough that
+/// so many do not fit the answer are read in smaller pages.
+const ROWS_PER_READ: usize = 500;
+
+/// Every row of `sql`, [`ROWS_PER_READ`] at a time or fewer. `params` are the
+/// values of the page after the row it is given, or of the first page, and of a
+/// page of so many rows. As [`raw_rows`],
+/// `None` for a refusal and no rows at all for a failure, on whichever page: an
+/// outline is whole or not shown.
+fn raw_pages(
+    sql: &str,
+    params: impl Fn(Option<&serde_json::Value>, usize) -> Vec<serde_json::Value>,
+) -> Option<Vec<serde_json::Value>> {
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut limit = ROWS_PER_READ;
+    loop {
+        let page = match read_raw(sql, &params(rows.last(), limit)) {
+            Ok(page) => page,
+            Err(code) if code == ERR_SDK_OUTPUT_BUFFER_EXCEEDED && limit > 1 => {
+                limit /= 2;
+                continue;
+            }
+            Err(code) if code == trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED => return None,
+            Err(_) => return Some(Vec::new()),
+        };
+        let last = page.len() < limit;
+        rows.extend(page);
+        if last {
+            return Some(rows);
         }
     }
 }

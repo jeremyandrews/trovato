@@ -48,6 +48,19 @@ GRANT :"owner" TO :"app" WITH INHERIT TRUE, SET TRUE;
 ALTER ROLE :"app" SET role = :'owner';
 -- Statement timeouts are Trovato's own; a runaway transaction is not.
 ALTER ROLE :"app" SET idle_in_transaction_session_timeout = '60s';
+-- The temporary files of one session: a plugin's query that sorts or joins more
+-- than this fails instead of filling the disk. PostgreSQL lets only a superuser,
+-- or a role granted SET on the parameter, set it. The RDS master user is neither,
+-- so there it comes from the parameter group (modules/database), and this says so
+-- and goes on.
+SET trovato.app = :'app';
+DO $$
+BEGIN
+  EXECUTE format('ALTER ROLE %I SET temp_file_limit = %L', current_setting('trovato.app'), '4GB');
+EXCEPTION WHEN insufficient_privilege THEN
+  RAISE NOTICE 'temp_file_limit was not set on the app role: only a superuser may. Set it for the whole server, on RDS in the parameter group.';
+END $$;
+RESET trovato.app;
 
 SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'owner')
 WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db') \gexec

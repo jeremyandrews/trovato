@@ -59,6 +59,14 @@ resource "aws_db_parameter_group" "this" {
     name  = "statement_timeout"
     value = "0"
   }
+  # The temporary files of one session, in kB (4 GB): a query that sorts or
+  # joins more fails instead of filling the disk. Set here because only a
+  # superuser may set it on a role, and RDS gives nobody one
+  # (kubernetes/dba/create-site.sql). It bounds the building of an index too.
+  parameter {
+    name  = "temp_file_limit"
+    value = "4194304"
+  }
   parameter {
     name  = "log_connections"
     value = "1"
