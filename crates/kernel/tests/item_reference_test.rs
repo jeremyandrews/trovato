@@ -1041,10 +1041,9 @@ fn uses_index(plan: &Value, index: &str) -> bool {
 }
 
 /// The per item read uses `item_reference_source` and the published usage
-/// probe `item_reference_published`, at production scale: 20,000 items and
-/// 40,000 rows seeded on a scratch database, then the table's and its
-/// indexes' `reltuples` scaled to 10,000,000 rows after `ANALYZE`, with
-/// autovacuum off for the table so nothing writes them back.
+/// probe `item_reference_published`, with the statistics of 20,000 items and
+/// 40,000 rows seeded on a scratch database. A larger table only makes the
+/// sequential scan refused here dearer beside an index.
 #[test]
 fn the_per_item_read_and_the_published_probe_use_their_indexes() {
     run_test(async {
@@ -1079,11 +1078,6 @@ fn the_per_item_read_and_the_published_probe_use_their_indexes() {
         for sql in [
             "ALTER TABLE item_reference SET (autovacuum_enabled = false)",
             "ANALYZE item_reference",
-            // Ten million rows in the pages the table has: the planner scales
-            // its estimates by `reltuples / relpages`.
-            "UPDATE pg_class SET reltuples = reltuples * 250 WHERE oid IN \
-             ('item_reference'::regclass, 'item_reference_pkey'::regclass, \
-              'item_reference_source'::regclass, 'item_reference_published'::regclass)",
         ] {
             sqlx::query(sql).execute(pool).await.expect(sql);
         }

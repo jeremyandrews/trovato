@@ -131,14 +131,24 @@ flush_redis() {
 }
 # The hunt drops only the database it created: the first CREATE fails on a
 # name that exists, and nothing is dropped before it succeeded.
+# Only the role that logged in may end the sessions a killed test left open, and
+# DATABASE_URL's role acts as another, the databases' owner: SET ROLE NONE.
+# WITH (FORCE) is refused while autovacuum is at work in the database, because its
+# worker is no session of the role's. A drop without it ends the worker by itself.
 CREATED=""
+force_drop() {
+  pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "SET ROLE NONE" -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 ||
+    pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "SET ROLE NONE" \
+      -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$HUNT_DB' AND usename = session_user" \
+      -c "DROP DATABASE IF EXISTS \"$HUNT_DB\"" > /dev/null
+}
 drop_db() {
   [ -n "$CREATED" ] || return 0
-  pg "$DATABASE_URL" -qX -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 && CREATED=""
+  force_drop 2> /dev/null && CREATED=""
 }
 fresh_db() {
   if [ -n "$CREATED" ]; then
-    pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "DROP DATABASE \"$HUNT_DB\" WITH (FORCE)" > /dev/null || return 1
+    force_drop || return 1
     CREATED=""
   fi
   pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$HUNT_DB\"" > /dev/null || return 1
