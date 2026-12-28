@@ -7288,10 +7288,7 @@ impl ItemService {
         let kind = if content_only {
             format!(" AND {}", crate::content::kind::listable_predicate())
         } else {
-            format!(
-                " AND kind NOT IN ({MENU_LINK_CODE}, {})",
-                crate::content::kind::TRANSLATION_CODE
-            )
+            format!(" AND {}", crate::content::kind::referable_predicate())
         };
         let pattern = format!(
             "{}%",

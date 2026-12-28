@@ -162,6 +162,13 @@ pub fn not_comment_predicate_on(alias: &str) -> String {
     format!("{alias}.{}", not_comment_predicate())
 }
 
+/// What a reference field can suggest by title: every item but a menu link and
+/// a translation, which no field refers to. The field's target type says which
+/// of the others.
+pub const fn referable_predicate() -> &'static str {
+    "kind NOT IN (7, 8)"
+}
+
 /// Translations only, for a statement that names its tables: the literal
 /// `item.kind = 8`, so the partial index on an item's translations applies.
 pub const fn translation_predicate_qualified() -> &'static str {

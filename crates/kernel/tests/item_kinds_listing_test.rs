@@ -71,6 +71,15 @@ impl Seed {
     fn draft(&self, kind: &str) -> String {
         format!("DRAFT {kind} {}", self.stamp)
     }
+    /// Where one more item of `kind` is, and in which language: a comment is on
+    /// an item, a translation of one that has none in the language yet.
+    fn another_on(&self, kind: &str) -> (Option<Uuid>, &'static str) {
+        match kind {
+            "comment" => (Some(self.ids_of("content").1), "en"),
+            "translation" => (Some(self.ids_of("tag").0), "he"),
+            _ => (None, "en"),
+        }
+    }
     fn non_content(&self) -> impl Iterator<Item = &'static str> {
         KINDS.into_iter().filter(|k| *k != "content")
     }
@@ -872,17 +881,22 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
             ("form", 3),
             ("profile", 4),
             ("media", 5),
+            ("translation", 8),
         ];
         for (kind, code) in codes {
             let id = Uuid::now_v7();
+            let (host, language) = seed.another_on(kind);
             sqlx::query(
                 "INSERT INTO item (id, type, title, status, author_id, created, changed, \
-                 stage_id, fields, kind) VALUES ($1, $2, 'raw', 1, $3, 1, 1, $4, '{}', 0)",
+                 stage_id, fields, kind, host_id, language) \
+                 VALUES ($1, $2, 'raw', 1, $3, 1, 1, $4, '{}', 0, $5, $6)",
             )
             .bind(id)
             .bind(seed.type_of(kind))
             .bind(Uuid::nil())
             .bind(LIVE_STAGE_ID)
+            .bind(host)
+            .bind(language)
             .execute(&app.db)
             .await
             .expect("raw insert naming kind 0");
@@ -1578,14 +1592,18 @@ fn the_static_index_queue_takes_content_only() {
             clear(&mut tx).await;
             // A new row, then the row's delete.
             let new = Uuid::now_v7();
+            let (host, language) = seed.another_on(kind);
             sqlx::query(
                 "INSERT INTO item (id, type, title, status, author_id, created, changed, \
-                 stage_id, fields) VALUES ($1, $2, 'k5b new', 1, $3, 1, 1, $4, '{}'::jsonb)",
+                 stage_id, fields, host_id, language) \
+                 VALUES ($1, $2, 'k5b new', 1, $3, 1, 1, $4, '{}'::jsonb, $5, $6)",
             )
             .bind(new)
             .bind(seed.type_of(kind))
             .bind(Uuid::nil())
             .bind(LIVE_STAGE_ID)
+            .bind(host)
+            .bind(language)
             .execute(&mut *tx)
             .await
             .unwrap();

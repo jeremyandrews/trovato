@@ -175,8 +175,8 @@ Every listing that says `kind = 0` is already safe. These say "not a comment"
 | `stage/execute.rs` | no change in this one, which only maps a comment's status; its snapshot of a stage's items takes translations with their original |
 | triggers `item_search_index_queue_*`, `vote_purge_target` | leave them out until T9 |
 
-`aggregate/mod.rs` reads every row with a `host_id` as a comment, and must say
-`kind = 1`.
+`aggregate/mod.rs` read every row with a `host_id` as a comment. It says
+`kind = 1` since the first part of T3.
 
 To keep this from being found one at a time again, T2 added
 `content::kind::standalone_predicate()` (`kind NOT IN (1, 7, 8)`, "an item that
@@ -187,8 +187,9 @@ source of a crate or a plugin, or in a new migration.
 
 One place is outside the test's reach, because it compares the name of a kind
 and not its code: the filter of the exported types in
-`config_storage/direct.rs` (`COMMENT_KIND`, `MENU_LINK_KIND`), which T3 must extend to the type
-of a translation.
+`config_storage/direct.rs`. Since the first part of T3 it asks
+`content::kind::is_kernels_own`, which names the types of a comment, a menu link
+and a translation.
 
 ## Survey
 
@@ -266,13 +267,21 @@ CREATE UNIQUE INDEX idx_item_translation_language
 ALTER TABLE item_revision ADD COLUMN source_revision_id UUID;
 ```
 
+The check also holds that a comment has a host, which no constraint said
+before. The migration stops, and names the row, when a statement written by hand
+left a comment without one or gave a host to an item of another kind.
+
 A trigger keeps what a constraint cannot say: the host is not a comment, a
 submission or another translation; the language is not the host's own; stage
 and site are the host's. The stage and site are checked at commit (a deferred
 constraint trigger), because a publish moves an item and its translations in
 one statement, in no fixed order. Whatever moves an item (a publish, a stage
 move of one item, an undo) moves its translations in the same function that
-moves its address and menu links, `move_dependents`. Changing an item's
+moves its address and menu links, `move_dependents`. Until it does (the second
+pull request of T3), a stage move of an item that has a translation item fails
+at commit, and nothing makes one. A migration that writes translations and then
+alters `item` in the same transaction runs `SET CONSTRAINTS ALL IMMEDIATE` between the
+two, because PostgreSQL alters no table that has checks waiting. Changing an item's
 language to one it already has a translation in is refused with a message that says so.
 
 `source_revision_id` is the original's version that was on the translator's
@@ -662,7 +671,16 @@ shortened. C has the plan of A.
 
 **A listing index must leave translations out.** With `idx_item_created` as it
 is, a listing walks four translations for each item it returns. With an index
-`(created DESC, id DESC) WHERE kind = 0` it does not. T3 brings that index.
+`(created DESC, id DESC) WHERE kind = 0` it does not. The first part of T3 brought
+that index, and `idx_item_listed_created` (`kind <> 8`) in place of
+`idx_item_created` for the listings that show other kinds too. Both are needed:
+beside 800,000 comments, the newest 20 of 200,000 pages are 8 database pages
+through the first and 54 through the second.
+
+**A listing must say the condition itself.** PostgreSQL uses a partial index only
+when the statement implies its condition. A gather that names its kinds asked
+for them with a subquery on `item_kind`, which implies nothing, so it now says
+`item.kind <> 8` beside it.
 
 ## Cost at scale
 
@@ -673,17 +691,26 @@ measured above, for text that hardly compresses (real prose takes less):
 |---|---|---|---|
 | Today: a row of `item_translation` | 3,445 | 81 | 1.41 TB |
 | A translation item, `item`'s indexes as they are | 3,486 | 552 | 1.62 TB |
-| **A translation item, listing indexes without translations (T3)** | 3,486 | 118 | **1.44 TB** |
+| **A translation item, listing indexes without translations (T3)** | 3,486 | 213 | **1.48 TB** |
 | Each version kept (`item_revision`) | 3,433 | 215 | 1.46 TB for one version of each |
 
-So the item itself costs 2 percent more than today's row. The history costs one
+The 213 bytes were measured on the migrated schema: 200,000 pages with 4
+translations each, every index rebuilt, with the translations and without. An
+earlier figure here, 118, was too low. What a translation still enters serves
+more than listings: `idx_item_site_page` (50 bytes), which walks every item of a
+site; the unique index on original and language (41); the primary key (32);
+`idx_item_group` (32); `idx_item_comment_thread` (17), through which deleting an
+original finds what goes with it; and six narrow ones, 7 bytes each.
+
+So the item itself costs 5 percent more than today's row. The history costs one
 more copy of the words for each version, as it does for every item: with one
 version each, translations take about 2.9 TB where they take 1.4 TB today.
 Content retention (`retention_days`) is what limits it.
 
 Each row more is a row in the one table every item is in, so the indexes of
 `item` matter. As they are, a translation enters all of the ones that are not
-partial. T3 rebuilds those that only serve listings with `WHERE kind <> 8`.
+partial. The first part of T3 rebuilt those that only serve listings with
+`WHERE kind <> 8`: they are named `idx_item_listed_*`.
 PostgreSQL proves that condition from `kind = 0`, from `kind = 1` and from
 `kind NOT IN (1, 7, 8)`, so every listing still uses them; it does not from
 `kind <> 1`, which is one more reason for the standalone predicate.
@@ -829,7 +856,9 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
 3. **T3. Translations move into items.** Three pull requests, all in one
    release: the kind, the access step with its Lean model and the indexes;
    deletion, stage moves and undo for hosted items; then the move, the readers
-   and the view.
+   and the view. The first of the three is done (BG167c1): no translation is
+   stored as an item yet, and the check `ItemService::check_access` already
+   answers for one.
    Scope: [the translation item](#the-translation-item) and
    [Upgrades](#upgrades); `settings.translatable` and the rule about shared
    fields; `_words`, for links; Remove as a version with status 0; `source_revision_id`; `domain rewrite-links`;

@@ -704,15 +704,14 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
             "an index over every item holds every translation: give it a condition"
         );
 
-        let mut conn = pool.acquire().await.unwrap();
         // The tables are empty, so the planner is asked which indexes it may
-        // use, not which it finds cheapest.
-        sqlx::raw_sql(
-            "SET enable_seqscan = off; SET enable_sort = off; SET enable_bitmapscan = on",
-        )
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+        // use, not which it finds cheapest: each index is asked for alone, in a
+        // transaction that drops the others and is rolled back.
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::raw_sql("SET enable_seqscan = off")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
         let content = trovato_kernel::content::kind::listable_predicate();
         let alone = trovato_kernel::content::kind::standalone_predicate();
         let media = trovato_kernel::content::kind::media_predicate_qualified();
@@ -730,18 +729,33 @@ fn a_listing_index_holds_no_translation_and_serves_every_listing() {
                 "AND search_vector @@ to_tsquery('english', 'word')",
             ),
         ] {
+            sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
+            leave_only(&mut conn, index).await;
             for kind in [content, alone, media, &named] {
-                if index == "idx_item_listed_created" && kind == content {
-                    continue;
-                }
                 let plan = plan(&mut conn, &format!("{kind} {rest}")).await;
                 assert!(plan.contains(index), "{kind} {rest}:\n{plan}");
             }
+            sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
         }
+        leave_only(&mut conn, "idx_item_content_created").await;
         let newest = "ORDER BY created DESC, id DESC";
         let plan_of = plan(&mut conn, &format!("{content} {newest}")).await;
         assert!(plan_of.contains("idx_item_content_created"), "{plan_of}");
     });
+}
+
+/// Drops every index of `item` but `keep`, on a scratch database.
+async fn leave_only(conn: &mut sqlx::PgConnection, keep: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DO $$ DECLARE i text; BEGIN \
+         ALTER TABLE item DROP CONSTRAINT item_pkey CASCADE; \
+         FOR i IN SELECT c.relname FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid \
+             WHERE x.indrelid = 'item'::regclass AND c.relname <> '{keep}' \
+         LOOP EXECUTE format('DROP INDEX %I', i); END LOOP; END $$"
+    )))
+    .execute(conn)
+    .await
+    .expect("leave one index");
 }
 
 async fn plan(conn: &mut sqlx::PgConnection, condition: &str) -> String {

@@ -105,7 +105,7 @@ $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER item_language_is_not_a_translations
     AFTER UPDATE OF language ON item
-    FOR EACH ROW WHEN (NEW.kind NOT IN (1, 3, 8) AND OLD.language IS DISTINCT FROM NEW.language)
+    FOR EACH ROW WHEN (OLD.language IS DISTINCT FROM NEW.language)
     EXECUTE FUNCTION item_language_is_not_a_translations();
 
 -- A translation is on its original's stage and site. Checked at commit, from
@@ -116,10 +116,17 @@ CREATE FUNCTION item_translation_is_beside() RETURNS TRIGGER AS $$
 DECLARE
     apart RECORD;
 BEGIN
-    SELECT t.id, t.host_id INTO apart FROM item t JOIN item o ON o.id = t.host_id
-    WHERE t.kind = 8 AND CASE WHEN NEW.kind = 8 THEN t.id = NEW.id ELSE t.host_id = NEW.id END
-      AND (t.stage_id, t.tenant_id) IS DISTINCT FROM (o.stage_id, o.tenant_id)
-    LIMIT 1;
+    -- Two statements, so that each reads its rows by an index.
+    IF NEW.kind = 8 THEN
+        SELECT t.id, t.host_id INTO apart FROM item t JOIN item o ON o.id = t.host_id
+        WHERE t.kind = 8 AND t.id = NEW.id
+          AND (t.stage_id, t.tenant_id) IS DISTINCT FROM (o.stage_id, o.tenant_id);
+    ELSE
+        SELECT t.id, t.host_id INTO apart FROM item t JOIN item o ON o.id = t.host_id
+        WHERE t.kind = 8 AND t.host_id = NEW.id
+          AND (t.stage_id, t.tenant_id) IS DISTINCT FROM (o.stage_id, o.tenant_id)
+        LIMIT 1;
+    END IF;
     IF FOUND THEN
         RAISE EXCEPTION 'translation % is not on the stage and site of its original, item %',
             apart.id, apart.host_id
@@ -136,9 +143,8 @@ CREATE CONSTRAINT TRIGGER item_translation_is_beside_insert
 
 CREATE CONSTRAINT TRIGGER item_translation_is_beside_update
     AFTER UPDATE OF host_id, stage_id, tenant_id ON item DEFERRABLE INITIALLY DEFERRED
-    FOR EACH ROW WHEN (NEW.kind NOT IN (1, 3)
-        AND (OLD.host_id, OLD.stage_id, OLD.tenant_id)
-            IS DISTINCT FROM (NEW.host_id, NEW.stage_id, NEW.tenant_id))
+    FOR EACH ROW WHEN ((OLD.host_id, OLD.stage_id, OLD.tenant_id)
+        IS DISTINCT FROM (NEW.host_id, NEW.stage_id, NEW.tenant_id))
     EXECUTE FUNCTION item_translation_is_beside();
 
 -- Making a type gives the `system` role `create <type> content`. No such grant
