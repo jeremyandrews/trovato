@@ -1554,12 +1554,17 @@ async fn raw_probe_state(plugin: &str) -> PluginState {
 /// Run one raw-SQL probe through the real `host::register_all` linker against a
 /// live pool, returning the host function's code.
 async fn run_raw_probe(wat: &str) -> i32 {
+    run_raw_probe_as("rawsql_probe", wat).await
+}
+
+/// [`run_raw_probe`] as the plugin `name`, with the tables open to it.
+async fn run_raw_probe_as(name: &str, wat: &str) -> i32 {
     let engine = Engine::new(&wasmtime::Config::new()).unwrap();
     let mut linker: Linker<PluginState> = Linker::new(&engine);
     host::register_all(&mut linker).expect("register host functions");
 
     let module = Module::new(&engine, wat).expect("compile raw-SQL probe WAT");
-    let mut store = Store::new(&engine, raw_probe_state("rawsql_probe").await);
+    let mut store = Store::new(&engine, raw_probe_state(name).await);
     let instance = linker
         .instantiate_async(&mut store, &module)
         .await
@@ -1735,8 +1740,11 @@ async fn a_read_that_writes_is_stopped_by_the_read_only_transaction() {
     // The parser is happy with this one: it is a SELECT of a function call, and
     // the function is not on the denylist.
     assert!(
-        trovato_kernel::host::sql_guard::check_query_raw(&format!("SELECT nextval('{seq}')"))
-            .is_ok(),
+        trovato_kernel::host::sql_guard::check_query_raw(
+            &format!("SELECT nextval('{seq}')"),
+            &raw_probe_state("rawsql_probe").await.db_policy
+        )
+        .is_ok(),
         "the parser must accept this, or the test is not testing the transaction"
     );
 
@@ -1795,7 +1803,7 @@ async fn the_scheduled_publishing_update_still_publishes_an_item() {
          AND (fields->>'field_publish_on') ~ '^[0-9]+$' \
          AND (fields->>'field_publish_on')::bigint <= {now}"
     );
-    let affected = run_raw_probe(&execute_raw_wat(&sql)).await;
+    let affected = run_raw_probe_as("trovato_scheduled_publishing", &execute_raw_wat(&sql)).await;
     assert_eq!(affected, 1, "the publish UPDATE must still affect its row");
 
     let status: i16 = sqlx::query_scalar("SELECT status FROM item WHERE id = $1")
