@@ -1683,7 +1683,7 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(None),
             )
             .await;
         match checked {
@@ -1723,7 +1723,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(None),
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -1755,7 +1755,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(None),
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -2110,7 +2110,7 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
         let refs = input.fields.is_some().then_some(&refs);

@@ -19,6 +19,45 @@ nowhere else. A published image needs the text or the decorative mark.
 - A config set's `file` entry may carry an `alt_text`. It becomes the media
   item's text when that has none, and never replaces words an editor gave it.
 
+## The Media field
+
+A **Media** field on an item type holds media items: the photos of a post, the
+programme of an event. Add one under **Structure**, the type, **Fields**, on
+any type. File is no longer offered for a new field; the File fields a site has
+keep working.
+
+The field's own page has two settings:
+
+- **Media types**: the types it takes. None checked means every type.
+- **Image style**: the style its images are shown through, when the image
+  styles plugin is enabled. None means the sizes the theme chooses.
+
+**Number of values** says how many media items it holds.
+
+On an item's form the field is a list to choose from: what the item holds
+already comes first and stays chosen, then the newest 50 media items of those
+types that you may use. A media item older than those is not offered yet.
+
+On the page, an image is shown with the alternative text of its media item
+(empty when it is marked decorative), a document as a link with its size, audio
+and video in a player with a link to the transcript when there is one, and a
+remote video as a link to its address.
+
+A translated item shows the media of its original: the field is the same in every
+language, and the translation form does not offer it.
+
+A listing draws what its lens names: add the field to the type's `summary` lens,
+with the `media` look, to show it there.
+
+### Media visitors are not shown
+
+A media item that is not published, or that is in a group, is not shown to
+visitors by a Media field, and its file is not served to them for it. The form
+marks each such choice "not shown to visitors", and saving a published item
+that holds one shows a warning naming it. The save is never refused for it.
+Publish the media item and it appears. The people who see every media item, and
+the one who uploaded it, see it on the page meanwhile.
+
 ## The `media` type of an older site
 
 Before media items, the plugin declared a content type named `media`. A site

@@ -2365,7 +2365,8 @@ impl GatherService {
                         .await;
                     self.resolve_row_authors(&mut rows, &row_items, &viewer)
                         .await;
-                    self.resolve_row_files(&mut rows, &row_items, &viewer).await;
+                    self.resolve_row_files(&mut rows, &row_items, &viewer, stage_ids)
+                        .await;
                     self.drop_hidden_links(&mut rows, &row_items, &viewer).await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
@@ -2532,6 +2533,7 @@ impl GatherService {
         rows: &mut [serde_json::Value],
         row_items: &[access::RowItem],
         viewer: &UserContext,
+        stage_ids: &[Uuid],
     ) {
         let (Some(items), Some(files), Some(types)) = (
             self.item_access.get(),
@@ -2541,8 +2543,9 @@ impl GatherService {
             return;
         };
 
-        // Each row's item, and the file ids each of its File fields names.
-        let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
+        // Each row's item, and what each of its File and Media fields names:
+        // files, or media items.
+        let mut file_fields: HashMap<String, Vec<(String, bool)>> = HashMap::new();
         let mut wanted: Vec<(usize, Uuid, NamedFiles)> = Vec::new();
         for (index, (row, item)) in rows.iter().zip(row_items).enumerate() {
             if row_id(row).is_none() {
@@ -2558,22 +2561,25 @@ impl GatherService {
                     .map(|def| {
                         def.fields
                             .iter()
-                            .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::File))
-                            .map(|f| f.field_name.clone())
+                            .filter_map(|f| {
+                                let media = crate::content::media_field::is_media_field(f);
+                                (media || crate::content::file_refs::is_file_field(f))
+                                    .then(|| (f.field_name.clone(), media))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
                 file_fields.insert(row_type.to_string(), names);
             }
-            let named: Vec<(String, Vec<Uuid>)> = file_fields[row_type]
+            let named: NamedFiles = file_fields[row_type]
                 .iter()
-                .filter_map(|name| {
+                .filter_map(|(name, media)| {
                     let value = row
                         .get("fields")
                         .and_then(|fields| fields.get(name))
                         .or_else(|| row.get(name));
                     let ids = crate::content::file_refs::file_field_ids(value);
-                    (!ids.is_empty()).then(|| (name.clone(), ids))
+                    (!ids.is_empty()).then(|| (name.clone(), *media, ids))
                 })
                 .collect();
             if !named.is_empty() {
@@ -2584,14 +2590,31 @@ impl GatherService {
             return;
         }
 
-        let mut ids: Vec<Uuid> = wanted
-            .iter()
-            .flat_map(|(_, _, named)| named.iter().flat_map(|(_, ids)| ids.iter().copied()))
-            .collect();
-        ids.sort();
-        ids.dedup();
+        let ids_of = |of_media: bool| {
+            let mut ids: Vec<Uuid> = wanted
+                .iter()
+                .flat_map(|(_, _, named)| named)
+                .filter(|(_, media, _)| *media == of_media)
+                .flat_map(|(_, _, ids)| ids.iter().copied())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        let ids = ids_of(false);
         let shown: Vec<Uuid> = wanted.iter().map(|(_, id, _)| *id).collect();
         let storage = files.storage();
+        // Every row's media in one statement, under the rule their files are
+        // served by (`content::media_load`), none when no row names one.
+        let media = items
+            .media_for_rows(&ids_of(true), &shown, stage_ids, viewer, |uri| {
+                storage.public_url(uri)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "reading gather rows' media failed");
+                HashMap::new()
+            });
         let found = match items
             .files_for_rows(&ids, &shown, |uri| storage.public_url(uri))
             .await
@@ -2599,13 +2622,21 @@ impl GatherService {
             Ok(found) => found,
             Err(e) => {
                 tracing::warn!(error = %e, "resolving gather row files failed");
-                return;
+                HashMap::new()
             }
         };
 
         for (index, item_id, named) in wanted {
             let mut by_field = serde_json::Map::new();
-            for (name, ids) in named {
+            for (name, is_media, ids) in named {
+                if is_media {
+                    let entries: Vec<serde_json::Value> =
+                        ids.iter().filter_map(|id| media.get(id).cloned()).collect();
+                    if !entries.is_empty() {
+                        by_field.insert(name, serde_json::Value::Array(entries));
+                    }
+                    continue;
+                }
                 let entries: Vec<serde_json::Value> = ids
                     .iter()
                     .filter_map(|id| found.get(id))
@@ -5990,8 +6021,9 @@ fn shows_author(row: &serde_json::Value) -> bool {
     row.get("author_id").is_some_and(|v| !v.is_null())
 }
 
-/// Each File field of a row that names files, with the file ids it names.
-type NamedFiles = Vec<(String, Vec<Uuid>)>;
+/// Each File or Media field of a row that names something: its name, whether it
+/// is a Media field, and the files or the media items it names.
+type NamedFiles = Vec<(String, bool, Vec<Uuid>)>;
 
 /// Whether `query` is served on the current request's host: everywhere,
 /// except a network wide gather on a site's own host in `host` mode (see

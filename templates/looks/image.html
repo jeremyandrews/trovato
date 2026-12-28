@@ -4,7 +4,7 @@
 <figure class="look-image">
 {%- if value.href -%}<a href="{{ value.href }}"{% if value.lightbox %} data-behaviour="lightbox" data-sequence="{{ display.settings.sequence | default(value="self") }}" data-group-label="{{ display.settings.group_label | default(value="none") }}"{% if value.caption %} data-caption="{{ value.caption }}"{% endif %} data-label-dialog="{{ t(s="Image {index} of {total}", index="{index}", total="{total}") }}" data-label-position="{{ t(s="{index} of {total}", index="{index}", total="{total}") }}" data-label-close="{{ t(s="Close") }}" data-label-previous="{{ t(s="Previous image") }}" data-label-next="{{ t(s="Next image") }}"{% endif %}>{%- endif -%}
 {% include "looks/_picture.html" %}
-{%- if value.item_title -%}<span class="visually-hidden">: {{ value.item_title }}</span>{%- endif -%}
+{%- if value.item_title -%}<span class="visually-hidden">{% if value.alt %}: {% endif %}{{ value.item_title }}</span>{%- endif -%}
 {%- if value.href -%}</a>{%- endif -%}
 {%- if value.caption -%}<figcaption>{{ value.caption }}</figcaption>{%- endif -%}
 </figure>

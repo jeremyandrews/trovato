@@ -356,11 +356,11 @@ pub fn build_item_fields_with_kinds(
             continue;
         }
 
-        // A multi value List is a single checkboxes group, not the repeating
-        // container: every selection is posted as `name[]` at once, so the
+        // A multi value List is a single checkboxes group, and a multi value
+        // Media one select, not the repeating container: every selection is posted as `name[]` at once, so the
         // array is rebuilt from the current selection rather than from
         // per-delta deltas.
-        if matches!(field.field_type, FieldType::List)
+        if matches!(field.field_type, FieldType::List | FieldType::Media)
             && crate::content::field_values::stores_a_list(field)
         {
             let raws = posted.checkbox_values(name);

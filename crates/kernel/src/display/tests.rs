@@ -1,6 +1,9 @@
 //! The display plan, tested with plain data: no database, no theme.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 
 use serde_json::json;
 use trovato_sdk::types::{FieldDefinition, FieldType};

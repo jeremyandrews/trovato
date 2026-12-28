@@ -1,6 +1,6 @@
 # The `image_background` look (docs/design/display.md, section 2).
 label = "Background"
-accepts = ["file"]
+accepts = ["file", "media"]
 
 [[settings]]
 name = "image_style"
