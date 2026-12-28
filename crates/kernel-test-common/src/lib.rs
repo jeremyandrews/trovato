@@ -30,6 +30,7 @@ pub mod search_index;
 pub mod semantic;
 pub mod site_lock;
 pub mod smtp_sink;
+pub mod triggers;
 
 pub use site_lock::SiteLock;
 
