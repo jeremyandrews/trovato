@@ -1912,13 +1912,14 @@ fn a_publish_takes_the_item_before_the_pointer() {
         // lock: only this test's writer holds that item, so the backend it
         // blocks is this publish, and it is waiting before the pointer.
         let mut waiting = false;
+        let mut watch = trovato_test_utils::login_role::activity_watcher(&app.db).await;
         for _ in 0..200 {
             let n: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM pg_stat_activity \
                  WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FROM item%FOR SHARE%'",
             )
             .bind(writer_pid)
-            .fetch_one(&app.db)
+            .fetch_one(&mut watch)
             .await
             .unwrap();
             if n > 0 {

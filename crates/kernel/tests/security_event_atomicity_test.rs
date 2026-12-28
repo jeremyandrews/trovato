@@ -711,13 +711,14 @@ fn account_deleted_counts_only_the_sessions_it_ended() {
 /// Wait until a statement starting with `prefix` is blocked on a lock: the
 /// second writer is then queued behind the first.
 async fn wait_for_blocked(app: &TestApp, prefix: &str) {
+    let mut watch = trovato_test_utils::login_role::activity_watcher(&app.db).await;
     for _ in 0..200 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE wait_event_type = 'Lock' AND starts_with(query, $1)",
         )
         .bind(prefix)
-        .fetch_one(&app.db)
+        .fetch_one(&mut watch)
         .await
         .unwrap();
         if waiting > 0 {

@@ -617,15 +617,12 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     // tenant: it stands for a vocabulary every site uses, B's tag in it is
     // still B's alone.
     // `item_revision` rows are immutable to a normal session (a trigger
-    // refuses every update), so the move runs as a replica session, which
-    // skips that trigger, in one transaction of its own.
+    // refuses every update), so the move runs with the triggers off, in one
+    // transaction of its own.
     // The rows are written as `author` and move to B as B's own account.
     let b_author = app.account_on(tenant, author).await;
-    let mut tx = app.db.begin().await.expect("begin move onto B");
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *tx)
-        .await
-        .expect("replica session");
+    let mut tx =
+        common::triggers::begin_without_triggers(&app.db, &["item", "item_revision"]).await;
     for sql in [
         "UPDATE item SET tenant_id = $1, created = $3, changed = $3 WHERE id = $2",
         "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2 AND $3 > 0",
@@ -661,7 +658,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .execute(&mut *tx)
         .await
         .expect("second revision current");
-    tx.commit().await.expect("commit move onto B");
+    common::triggers::commit_with_triggers(tx, &["item", "item_revision"]).await;
     sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
         .bind(tenant)
         .bind(&category)

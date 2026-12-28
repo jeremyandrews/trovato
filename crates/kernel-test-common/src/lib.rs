@@ -31,6 +31,7 @@ pub mod search_index;
 pub mod semantic;
 pub mod site_lock;
 pub mod smtp_sink;
+pub mod triggers;
 
 pub use site_lock::SiteLock;
 
@@ -1229,6 +1230,8 @@ impl TestApp {
             return;
         }
 
+        // The conference type keeps its File fields, which work for all of 1.x.
+        #[allow(deprecated)]
         let fields = vec![
             FieldDefinition::new("field_url", FieldType::Text { max_length: None })
                 .label("Website URL"),

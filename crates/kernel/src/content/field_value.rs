@@ -75,7 +75,9 @@ pub fn form_text(field_type: &FieldType, value: Option<&Value>) -> String {
         FieldType::Blocks | FieldType::PageBuilder | FieldType::Compound { .. } => {
             serde_json::to_string(value).unwrap_or_default()
         }
-        FieldType::RecordReference(_) | FieldType::CategoryReference(_) => reference_id(value),
+        FieldType::RecordReference(_) | FieldType::CategoryReference(_) | FieldType::Media => {
+            reference_id(value)
+        }
         FieldType::Boolean => {
             if is_checked(value) {
                 "1".to_string()
@@ -98,6 +100,8 @@ pub fn form_text(field_type: &FieldType, value: Option<&Value>) -> String {
             other => scalar_text(other).unwrap_or_default(),
         },
         FieldType::Date => date_text(scalar_of(value)),
+        // `File` is deprecated for new fields; its values are read as ever.
+        #[allow(deprecated)]
         FieldType::Text { .. }
         | FieldType::TextLong
         | FieldType::Email
@@ -348,7 +352,7 @@ pub fn telephone_e164(entered: &str) -> Option<String> {
 }
 
 /// The value-shape rule for a field whose stored value has a shape of its
-/// own to keep (Link, List, Telephone): the one place it is judged, and the
+/// own to keep (Link, List, Media, Telephone): the one place it is judged, and the
 /// one place that decides which kinds have such a rule; every other kind is
 /// valid here, and checked for its own shape by `check_one`. Called from the
 /// form parser ([`parse`] builds its own value, but uses the same
@@ -411,6 +415,13 @@ pub fn check_value_shape(field: &FieldDefinition, value: &Value) -> Option<Strin
             }
             None
         }
+        // Whether the site has such a media item, and the writer may use it, is
+        // asked of the database (`content::field_values::link_targets`).
+        FieldType::Media => value
+            .as_str()
+            .and_then(|id| id.trim().parse::<Uuid>().ok())
+            .is_none()
+            .then(|| "must be the id of a media item.".to_string()),
         FieldType::Telephone => {
             let (entered, e164) = match value {
                 Value::String(s) => (Some(s.as_str()), None),
@@ -468,7 +479,11 @@ pub fn canonicalize_field_values(
     for field in definitions.iter().filter(|f| {
         matches!(
             f.field_type,
-            FieldType::Telephone | FieldType::Link | FieldType::DateTime | FieldType::Plugin { .. }
+            FieldType::Telephone
+                | FieldType::Link
+                | FieldType::Media
+                | FieldType::DateTime
+                | FieldType::Plugin { .. }
         )
     }) {
         let name = &field.field_name;
@@ -489,6 +504,9 @@ pub fn canonicalize_field_values(
             if field.cardinality == 1 {
                 unwrap_item_link(value);
             }
+        } else if matches!(field.field_type, FieldType::Media) {
+            canonicalize_media_value(value);
+            shape_media_value(value, crate::content::field_values::stores_a_list(field));
         } else if matches!(field.field_type, FieldType::DateTime) {
             canonicalize_datetime_value(value);
         } else {
@@ -549,6 +567,36 @@ fn unwrap_item_link(value: &mut Value) {
         && link_target(one).is_some()
     {
         *value = one.take();
+    }
+}
+
+/// Canonicalise one Media value (or array of values) in place: an id is written
+/// the one way ids are stored, which is how a gather compares it. Anything that
+/// is no id is left for [`check_value_shape`] to refuse.
+fn canonicalize_media_value(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(canonicalize_media_value),
+        Value::String(id) => {
+            if let Ok(parsed) = id.trim().parse::<Uuid>() {
+                *id = parsed.to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Give a Media value the container its field stores: a list when the field may
+/// hold several (`list`), the one id when it holds one. More than one in a field
+/// of one stays a list, for the check to refuse.
+fn shape_media_value(value: &mut Value, list: bool) {
+    match value {
+        Value::Null => {}
+        Value::Array(values) if !list && values.len() < 2 => {
+            *value = values.pop().unwrap_or(Value::Null);
+        }
+        Value::Array(_) => {}
+        one if list => *one = Value::Array(vec![one.take()]),
+        _ => {}
     }
 }
 
@@ -784,6 +832,9 @@ pub fn parse(
             }
             Ok(Some(Value::String(trimmed.to_string())))
         }
+        // None chosen is no value; whether one is a media item is asked with the
+        // rest of the item (`content::field_values::link_targets`).
+        FieldType::Media => Ok((!trimmed.is_empty()).then(|| Value::String(trimmed.to_string()))),
         FieldType::Telephone => {
             if trimmed.is_empty() {
                 return Ok(None);
@@ -803,6 +854,8 @@ pub fn parse(
             }
             Ok(Some(value))
         }
+        // `File` is deprecated for new fields; its values are written as ever.
+        #[allow(deprecated)]
         FieldType::Text { .. }
         | FieldType::Date
         | FieldType::File
@@ -898,12 +951,18 @@ fn check_one(
             }
             wrapped_scalar
         }
+        // `File` is deprecated for new fields; its values are judged as ever.
+        #[allow(deprecated)]
         FieldType::Text { .. } | FieldType::Date | FieldType::File => wrapped_scalar,
         // The parts are judged by the one write check, which has the kind's
         // declaration (`content::field_kinds::check_value`); a value that is
         // not an object is refused here as the other kinds are.
         FieldType::Plugin { .. } => value.is_object(),
-        FieldType::List | FieldType::Link | FieldType::Telephone | FieldType::DateTime => {
+        FieldType::List
+        | FieldType::Link
+        | FieldType::Media
+        | FieldType::Telephone
+        | FieldType::DateTime => {
             return check_value_shape(field, value)
                 .map_or(Ok(()), |message| Err(format!("{label}: {message}")));
         }
@@ -929,6 +988,9 @@ fn type_name(field_type: &FieldType) -> &'static str {
         FieldType::Boolean => "Boolean",
         FieldType::RecordReference(_) => "reference",
         FieldType::CategoryReference(_) => "tag reference",
+        FieldType::Media => "media item",
+        // Deprecated for new fields, and still a kind of value to name.
+        #[allow(deprecated)]
         FieldType::File => "file reference",
         FieldType::Date => "date",
         FieldType::Email => "email address",

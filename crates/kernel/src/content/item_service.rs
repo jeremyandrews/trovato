@@ -1730,7 +1730,7 @@ impl ItemService {
                     status: Some(input.status.unwrap_or(1)),
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
         // A comment is placed on its host and a menu link in its menu, which
@@ -2710,6 +2710,9 @@ impl ItemService {
     /// ([`Self::store_translation`]). The links of the words are judged here as
     /// an item's are, but for one the stored translation has, or the item
     /// itself, and for copied words.
+    /// `unseen` are the media items the writer may not view
+    /// ([`Self::unseen_new_media`]), refused as ids that name nothing; none for a
+    /// write without a writer.
     ///
     /// Replace rather than merge, on `(item_id, language)`: a translation is
     /// one language's version of the whole item, so a save that merged would
@@ -2723,6 +2726,7 @@ impl ItemService {
     pub(crate) async fn write_translation(
         conn: &mut sqlx::PgConnection,
         write: &TranslationWrite<'_>,
+        unseen: &HashSet<Uuid>,
     ) -> Result<TranslationWritten> {
         let TranslationChange::Save {
             title,
@@ -2776,6 +2780,7 @@ impl ItemService {
                 // A first translation starts from the item's own values.
                 before.as_ref().map(|(_, stored)| stored).or(Some(&own)),
                 &Default::default(),
+                unseen,
             )
             .await?;
         }
@@ -2880,6 +2885,7 @@ impl ItemService {
         // to it like to any other write ([`Self::gate_field_writes`] has the
         // rules), keyed on the item's type.
         let mut gated = None;
+        let mut unseen = HashSet::new();
         if let TranslationChange::Save { fields, .. } = write.change {
             let Some(item) = self.load(write.item_id).await? else {
                 return Err(TranslationRefused::NoItem.into());
@@ -2912,6 +2918,20 @@ impl ItemService {
                 user,
             )
             .await?;
+            if !write.copied {
+                let mut conn = self.inner.pool.acquire().await?;
+                let (definitions, _, _, _) =
+                    file_refs::load_type_checks(&mut conn, &item.item_type).await?;
+                drop(conn);
+                unseen = self
+                    .unseen_new_media(
+                        gated.as_ref().unwrap_or(fields),
+                        &definitions,
+                        stored.as_ref().or(Some(&item.fields)),
+                        user,
+                    )
+                    .await?;
+            }
         }
         let mut write = write;
         if let (TranslationChange::Save { fields, .. }, Some(gated)) = (&mut write.change, &gated) {
@@ -2919,7 +2939,7 @@ impl ItemService {
         }
 
         let mut tx = self.inner.pool.begin().await?;
-        let written = Self::write_translation(&mut tx, &write).await?;
+        let written = Self::write_translation(&mut tx, &write, &unseen).await?;
         tx.commit()
             .await
             .context("failed to save item translation")?;
@@ -2991,7 +3011,9 @@ impl ItemService {
             at: None,
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let removed = Self::write_translation(&mut conn, &write).await?.changed;
+        let removed = Self::write_translation(&mut conn, &write, &HashSet::new())
+            .await?
+            .changed;
         drop(conn);
         crate::menu::invalidate_config_menus();
         if removed {
@@ -3882,7 +3904,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
-                        LinkTargets::Now,
+                        LinkTargets::Now(Some(user)),
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -4228,14 +4250,16 @@ impl ItemService {
     /// read gives the type's media settings when it is a media type.
     /// ([`crate::content::media`]), returned third, and the name of its kind,
     /// fourth (`None` for a type that is not there, or a write of no fields).
-    /// `links` says whether the items its `Link` fields name are looked up now.
+    /// `links` says whether the items its `Link` and `Media` fields name are
+    /// looked up now, and who writes: a media item the write adds to a `Media`
+    /// field must be one that writer may view ([`Self::unseen_new_media`]).
     pub(super) async fn checked_file_references(
         &self,
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
-        links: LinkTargets,
+        links: LinkTargets<'_>,
     ) -> Result<(
         FileReferences,
         LockedCheck,
@@ -4255,6 +4279,24 @@ impl ItemService {
             file_refs::load_type_checks(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
+        // Decided before the check, which then answers for them as for ids that
+        // name nothing, with whatever else it refuses.
+        let (conn, unseen) = match links {
+            LinkTargets::Now(Some(writer))
+                if crate::content::media_field::ids_in(fields, &definitions)
+                    .next()
+                    .is_some() =>
+            {
+                // Not held while the decision takes one of its own.
+                drop(conn);
+                let unseen = self
+                    .unseen_new_media(fields, &definitions, previous, writer)
+                    .await?;
+                (self.inner.pool.acquire().await?, Some(unseen))
+            }
+            LinkTargets::Now(_) => (conn, Some(HashSet::new())),
+            LinkTargets::Later => (conn, None),
+        };
         let locked = crate::content::item_checks::check_item(
             &self.inner.pool,
             conn,
@@ -4266,7 +4308,7 @@ impl ItemService {
             fields,
             previous,
             titles,
-            links,
+            unseen.as_ref(),
         )
         .await?;
         Ok((
@@ -4275,6 +4317,50 @@ impl ItemService {
             media,
             kind,
         ))
+    }
+
+    /// The items a write adds to its `Media` fields that `writer` may not view.
+    /// The check refuses them as ids that name nothing: whether one exists, and
+    /// what it is, is not theirs to learn. One the field names already in
+    /// `previous` is not decided again ([`super::field_values::link_targets`]):
+    /// losing sight of a picture does not make its page unsaveable.
+    ///
+    /// No statement for a write that adds none, or for a writer who sees every
+    /// media item of the site; else one for the items and those
+    /// [`Self::access_batch`] decides them with.
+    ///
+    /// # Errors
+    ///
+    /// The lookup's failure.
+    async fn unseen_new_media(
+        &self,
+        fields: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+        previous: Option<&serde_json::Value>,
+        writer: &UserContext,
+    ) -> Result<HashSet<Uuid>> {
+        let added: Vec<Uuid> = super::field_values::link_targets(fields, definitions, previous)
+            .into_iter()
+            .filter(|target| target.media.is_some())
+            .map(|target| target.item)
+            .collect();
+        if added.is_empty()
+            || writer.is_admin()
+            || crate::access::media::sees_all_media(&crate::access::ViewerFacts::of(writer))
+        {
+            return Ok(HashSet::new());
+        }
+        let items = Item::find_by_ids(&self.inner.pool, &added).await?;
+        let allowed = self.access_batch(&items, "view", writer).await;
+        let unseen: HashSet<Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| (!allowed).then_some(item.id))
+            .collect();
+        if !unseen.is_empty() {
+            warn!(user_id = %writer.id, "write refused: it names media the user may not view");
+        }
+        Ok(unseen)
     }
 
     /// Refuse a write that adds a reference to a file `user` may not be served
@@ -5051,6 +5137,38 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<bool> {
         self.check_access_inner(item, operation, user, None).await
+    }
+
+    /// Whether group rules let `user` do `operation` to `item`: false where
+    /// they deny it or cannot be read, true where they allow it or do not
+    /// govern it. No other step of the access rule is asked, so the answer
+    /// asks no plugin and may be had while one decides access.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the group types.
+    pub async fn groups_allow(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<bool> {
+        use crate::access::{AccessFacts, ItemFacts, StageFacts, ViewerFacts, decide};
+        let facts = AccessFacts {
+            operation: operation.to_string(),
+            viewer: ViewerFacts::of(user),
+            item: ItemFacts::of(item),
+            stage: StageFacts::live(),
+            groups: self
+                .inner
+                .groups
+                .access_facts(item, operation, user)
+                .await?,
+            plugins: Vec::new(),
+        };
+        Ok(decide::step_bypass(&facts)
+            .or_else(|| decide::step_groups(&facts))
+            .is_none_or(|d| d.allowed))
     }
 
     /// The group access rule source (B298a) this service checks with.

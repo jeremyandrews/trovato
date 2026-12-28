@@ -652,6 +652,7 @@ async fn search_page(
                     excerpt: r.snippet.clone(),
                 },
                 files: HashMap::new(),
+                media_read: false,
                 comments: None,
                 comment_mode: None,
             }

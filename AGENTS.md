@@ -50,7 +50,10 @@ Run `./scripts/ci-build-plugins.sh` once per checkout first:
 CI's Flake gate runs on the pull request; run `./scripts/flake-gate.sh --test <target> <test>` locally only to reproduce a failure CI reported, for that test alone.
 
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
-`createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
+`docker compose exec postgres createdb -U trovato trovato_test`, point
+`DATABASE_URL` at it, then `cargo test --all`. The tests connect as a role that is
+not a superuser and must not need one
+([docs/docker-development.md](docs/docker-development.md#the-database-roles)).
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
 CI runs the integration targets in six shards with a database each, twice;
 [docs/testing-ci.md](docs/testing-ci.md) says how.
@@ -207,7 +210,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `db`: `batch`, `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `similarity-search`, `store-embedding`, `update`, `upsert`
   - `doc-convert`: `convert-file`
   - `geo`: `geocode`
-  - `group-api`: `add-relationship`, `group-directory`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
+  - `group-api`: `add-relationship`, `allows`, `group-directory`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
   - `http`: `http-close`, `http-open`, `http-read`, `request`
   - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`, `search-items`, `visible-items`
   - `logging`: `log`

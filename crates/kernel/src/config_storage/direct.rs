@@ -1522,7 +1522,7 @@ impl DirectConfigStorage {
             .begin()
             .await
             .context("failed to start the translation's import")?;
-        let written = ItemService::write_translation(&mut tx, write).await?;
+        let written = ItemService::write_translation(&mut tx, write, &Default::default()).await?;
         tx.commit()
             .await
             .context("failed to commit the translation's import")?;
@@ -1733,6 +1733,7 @@ impl DirectConfigStorage {
             &definitions,
             stored.as_ref().map(|(_, f)| f),
             &coming,
+            &Default::default(),
         )
         .await?;
         if let Some(media) = &media {
@@ -2728,8 +2729,8 @@ impl ConfigStorage for DirectConfigStorage {
         }
         let targets: Vec<Uuid> = links.iter().map(|(_, link)| link.item).collect();
         let mut conn = self.pool.acquire().await?;
-        let there = crate::content::field_values::linkable_items(&mut conn, &targets).await?;
-        links.retain(|(_, link)| !there.contains(&link.item));
+        let there = crate::content::field_values::named_items(&mut conn, &targets).await?;
+        links.retain(|(_, link)| link.problem(there.get(&link.item)).is_some());
         Ok(links)
     }
 

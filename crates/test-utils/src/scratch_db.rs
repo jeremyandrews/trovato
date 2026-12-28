@@ -16,6 +16,8 @@
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::login_role::{act_as_login_role, force_drop};
+
 /// The first key of the advisory lock that marks a kept template in use; the
 /// second is `hashtext(<database name>)`.
 const TEMPLATE_LOCK_CLASS: i32 = 0x7E57_DB01;
@@ -140,13 +142,10 @@ fn drop_database_blocking(server_url: &str, name: &str) {
         return;
     };
     rt.block_on(async move {
-        if let Ok(mut admin) = PgConnection::connect(&format!("{server_url}/postgres")).await {
-            let _ = admin
-                .execute(AssertSqlSafe(format!(
-                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                    quote_ident(name)
-                )))
-                .await;
+        if let Ok(mut admin) = PgConnection::connect(&format!("{server_url}/postgres")).await
+            && act_as_login_role(&mut admin).await.is_ok()
+        {
+            let _ = force_drop(&mut admin, name).await;
         }
     });
 }
@@ -210,14 +209,12 @@ impl ScratchRun {
         .fetch_all(&mut admin)
         .await
         .expect("list the databases of ended runs");
+        act_as_login_role(&mut admin)
+            .await
+            .expect("act as the login role");
         for name in ownerless {
             // `IF EXISTS`: another process may be clearing the same ones.
-            let _ = admin
-                .execute(AssertSqlSafe(format!(
-                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                    quote_ident(&name)
-                )))
-                .await;
+            let _ = force_drop(&mut admin, &name).await;
         }
         Self { tag }
     }
