@@ -5435,7 +5435,9 @@ impl ItemService {
         // A tile item reads the permission that opens its site's tile screens
         // here, before the Kind step decides it.
         if item.kind == crate::content::kind::TILE_CODE {
-            self.tile_facts(item, &mut facts).await;
+            // Boxed: this future is part of every access check's, and so of
+            // every write's and page's, whatever the kind.
+            Box::pin(self.tile_facts(item, &mut facts)).await;
         }
         if !media && !comment && !link && decide::step_kind(&facts).is_some() {
             return Ok(facts);

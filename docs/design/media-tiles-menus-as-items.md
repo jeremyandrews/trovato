@@ -1090,9 +1090,11 @@ a theorem that a media item is never visible to a viewer without
 using it is visible to that viewer or the viewer is its author
 (`media_visible_only_if`, built in BG15e), and a theorem that a tile
 is never visible outside rendering without `administer tiles`
-(`tile_visible_only_if`, built in BG15n, where `administer tiles` is
-`administer site tiles` or `administer site`: the permissions that open a
-site's tile screens on `main`); the differential test covers them.
+(`tile_visible_only_if`, built in BG15n, where `administer tiles` is the one
+permission that opens the site's tile screens where the request is on `main`:
+`administer site tiles` on a hosted site's own host, `administer site`
+elsewhere, `tile_visible_only_with_the_permission_here`); the differential
+test covers them.
 
 Per read path:
 
@@ -1722,9 +1724,13 @@ store), BG11u (stages for non content kinds).
     as `custom_html`); the machine name, id and region are the placement's
     and are passed in. There is no `administer tiles`: outside rendering a
     tile item is seen and changed by whoever may open the site's tile screens
-    today, a holder of `administer site tiles` or `administer site`
-    (`access::tile`, the SQL site rule, and the Lean theorem
-    `tile_visible_only_if`). Values no constraint can judge (a text format
+    where the request is, today: a holder of `administer site tiles` on a
+    hosted site's own host, of `administer site` elsewhere, read into the
+    access facts as `tile_permission` the way a menu link reads
+    `menu_permission` (`access::tile`, the SQL site rule, and the Lean
+    theorems `tile_visible_only_if` and
+    `tile_visible_only_with_the_permission_here`). A tile item's
+    translations are held to the same field checks as its own values. Values no constraint can judge (a text format
     that exists, a spread that parses, a language code) are a field's
     `settings.tile_value`, judged with the other field checks on every write
     path. Tile items are Live only for now (`LiveOnly`, as every kind but

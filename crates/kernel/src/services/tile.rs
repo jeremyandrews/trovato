@@ -345,8 +345,15 @@ pub fn viewer_roles(viewer: &UserContext) -> Vec<String> {
 ///
 /// `None` when the tile has nothing it may show this viewer, and so is left
 /// off the page entirely rather than drawn as an empty box.
-async fn render_tile_html(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
-    render_as(tile, TileRenderer::of_tile_type(&tile.tile_type), render).await
+///
+/// The future [`render_as`] gives, not one of its own around it: a page
+/// draws every tile through here, and a layer more would add its frame to
+/// every poll of the page.
+fn render_tile_html<'a>(
+    tile: &'a Tile,
+    render: &'a TileRenderContext<'a>,
+) -> impl std::future::Future<Output = Option<String>> + 'a {
+    render_as(tile, TileRenderer::of_tile_type(&tile.tile_type), render)
 }
 
 /// Where a tile item is drawn (BG15 part 13): what a row of `tile` holds

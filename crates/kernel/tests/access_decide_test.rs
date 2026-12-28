@@ -44,7 +44,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 87, "the fixture holds 89 cases");
+    assert_eq!(cases.len(), 89, "the fixture holds 89 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -479,16 +479,24 @@ fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
 
 /// A tile item (kind 6) is decided by the tile rule alone (BG15 part 13):
 /// every case's facts, as a tile item, are allowed only to the administrator
-/// and to a holder of `administer site tiles` or `administer site`, for view,
-/// create, update and delete; no content grant, group, plugin answer or
+/// and to a holder of the permission the facts name as the one that opens
+/// the tile screens here (`administer site tiles` or `administer site`; none
+/// for a tile of another site), for view, create, update and delete; no content grant, group, plugin answer or
 /// authorship reaches it. The stage step holds for it as for content.
 #[test]
 fn a_tile_item_is_decided_by_the_tile_rule_alone() {
     let (_, cases) = cases();
     for case in cases.iter().filter(|c| c.facts.item.kind != 6) {
-        for extra in [None, Some("administer site tiles"), Some("administer site")] {
+        for (here, extra) in [None, Some("administer site tiles"), Some("administer site")]
+            .into_iter()
+            .flat_map(|here| {
+                [None, Some("administer site tiles"), Some("administer site")]
+                    .map(move |extra| (here, extra))
+            })
+        {
             let mut facts = case.facts.clone();
             facts.item.kind = 6;
+            facts.item.tile_permission = here.map(str::to_string);
             facts
                 .viewer
                 .permissions
@@ -514,7 +522,7 @@ fn a_tile_item_is_decided_by_the_tile_rule_alone() {
                     allowed: true,
                     step: AccessStep::Bypass,
                 }
-            } else if stage_open && operation && extra.is_some() {
+            } else if stage_open && operation && extra.is_some() && extra == here {
                 AccessDecision {
                     allowed: true,
                     step: AccessStep::TileAdminister,
@@ -525,7 +533,11 @@ fn a_tile_item_is_decided_by_the_tile_rule_alone() {
                     step: AccessStep::TileDeny,
                 }
             };
-            assert_eq!(got, expected, "{} as a tile with {extra:?}", case.name);
+            assert_eq!(
+                got, expected,
+                "{} as a tile with {extra:?} where {here:?} opens the tile screens",
+                case.name
+            );
         }
     }
 }

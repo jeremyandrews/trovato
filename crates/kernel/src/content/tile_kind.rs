@@ -434,6 +434,24 @@ pub fn check_values(
     fields: &Value,
     previous: Option<&Value>,
 ) -> Vec<FieldValueError> {
+    // Every write of every kind comes here: one without a tile value to judge
+    // never enters the checks, nor their stack frame.
+    if !definitions
+        .iter()
+        .any(|d| d.settings.get(TILE_VALUE_KEY).is_some())
+    {
+        return Vec::new();
+    }
+    check_tile_values(definitions, fields, previous)
+}
+
+/// [`check_values`] for a type with a field that names a tile value check.
+#[inline(never)]
+fn check_tile_values(
+    definitions: &[FieldDefinition],
+    fields: &Value,
+    previous: Option<&Value>,
+) -> Vec<FieldValueError> {
     let mut errors = Vec::new();
     for definition in definitions {
         let Some(check) = definition

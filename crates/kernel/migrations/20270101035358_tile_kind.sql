@@ -31,10 +31,26 @@
 -- --tiles`; pages still draw from `tile`.
 --
 -- Compatible: a new kind row and new type rows, which the previous release
--- lists nowhere (every listing it runs reads `kind = 0` or names its type).
+-- lists nowhere (every listing it runs reads `kind = 0` or names its type),
+-- and a type of kind `tile`, which the previous release cannot make, giving no
+-- grant.
 
 INSERT INTO item_kind (name, code, searchable) VALUES ('tile', 6, false)
 ON CONFLICT (name) DO NOTHING;
+
+-- Making a type gives the `system` role `create <type> content`
+-- (20270101002830_menu_link_items.sql). No such grant makes a tile: a tile item
+-- is made by who may open the tile screens (`access::tile`), so a type of kind
+-- `tile` gives none, as one of kind `comment` or `menu_link` gives none.
+CREATE OR REPLACE FUNCTION item_type_grant_system_create() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.kind NOT IN ('comment', 'menu_link', 'tile') THEN
+        PERFORM grant_system_create(NEW.type);
+    END IF;
+    RETURN NULL;
+END;
+$$;
 
 DO $$
 DECLARE

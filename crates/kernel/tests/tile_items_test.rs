@@ -539,7 +539,8 @@ fn a_tile_item_draws_what_the_same_tile_draws() {
                     case.tile_type,
                     case.config
                 );
-                if !case.label.is_empty() && !viewer.authenticated {
+                // The member, who holds `access content`, sees the listed row.
+                if !case.label.is_empty() && viewer.authenticated {
                     labelled.insert(case.label, today);
                 }
             }
@@ -550,7 +551,11 @@ fn a_tile_item_draws_what_the_same_tile_draws() {
         // would see a tile item that dropped it.
         let html = |label: &str| labelled[label].clone().unwrap_or_default();
         let title = ">Tile ";
-        assert!(html("listed").contains(&format!("Listed {marker}")));
+        assert!(
+            html("listed").contains(&format!("Listed {marker}")),
+            "{}",
+            html("listed")
+        );
         assert!(!html("skipped, title hidden").contains(&format!("Listed {marker}")));
         assert!(
             !html("skipped, title hidden").contains(title),
@@ -835,6 +840,8 @@ fn a_tile_item_has_no_page() {
 fn a_bad_tile_value_is_refused_on_every_write_path() {
     run_test(async {
         let app = shared_app().await;
+        // The translations below need the translation plugin's table.
+        common::ensure_translation_table(app);
         let marker = stamp();
         let bad: [(&str, Value, &str); 6] = [
             ("gather_query", json!({ "items": 51 }), "items"),

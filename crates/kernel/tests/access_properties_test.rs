@@ -684,7 +684,8 @@ proptest! {
     /// 11. A tile item is decided by the tile rule alone: every content
     ///    grant, plugin grant, group standing and authorship together open
     ///    nothing to a viewer who holds neither `administer site tiles` nor
-    ///    `administer site`; either of those opens it on a stage they may see.
+    ///    `administer site`; the one of those the facts name as opening the tile
+    ///    screens here opens it on a stage they may see, and the other does not.
     #[test]
     fn no_content_grant_reaches_a_tile_item(mut f in facts(), op in prop::sample::select(vec!["view", "update", "edit", "delete", "create"])) {
         f.item.kind = 6;
@@ -716,6 +717,11 @@ proptest! {
             machine_name: "live".to_string(),
             visibility: StageVisibilityFact::Public,
         };
+        // Where `administer site` opens the tile screens, the other does not.
+        f.item.tile_permission = Some("administer site".to_string());
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+        f.item.tile_permission = Some("administer site tiles".to_string());
         let d = decide_item_access(&f);
         prop_assert!(d.allowed, "{f:?} -> {d:?}");
         prop_assert_eq!(d.step, AccessStep::TileAdminister);

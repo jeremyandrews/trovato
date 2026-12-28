@@ -269,9 +269,9 @@ const TILE_ROTATION: [&str; 8] = [
 /// each published on Live with its one revision, of type
 /// `TILE_ROTATION[(n - 1) % 8]`, by member `1 + (n * 3) % users`. A basic
 /// tile's body is two words in `filtered_html`; a menu tile shows `main`; a
-/// gather tile the blog's listing, 1 to 10 rows; a section menu needs 2 to 4
-/// sections; a login tile's title is an `h3`; a search form has its own
-/// words. Every value comes from the seed and `n`.
+/// gather tile the generated posts' listing, 1 to 10 rows; a section menu
+/// needs 2 to 4 sections; a login tile's title is an `h3`; a search form has
+/// its own words. Every value comes from the seed and `n`.
 fn tiles_sql(seed: u64, users: u64, words: &str) -> String {
     let rotation = sql_array(&TILE_ROTATION);
     format!(
