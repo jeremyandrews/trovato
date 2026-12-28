@@ -140,8 +140,7 @@ impl SiteRule {
     }
 
     /// The content part alone: what the rule admits of content rows. A
-    /// listing whose rows are content only (search: the media kind is not
-    /// searchable) may read this instead.
+    /// listing whose rows are content only (search) may read this instead.
     pub fn content_sql(&self) -> &str {
         &self.content
     }

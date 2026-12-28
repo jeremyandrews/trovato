@@ -1,0 +1,11 @@
+-- no-transaction
+-- The words of a media item, 2 of 2: the vectors of those that are there
+-- (BG15 part 7).
+--
+-- Runs the procedure of the file before this one, 10,000 items a batch, each
+-- batch committed on its own. A procedure may commit only when nothing holds a
+-- transaction around it, so this `CALL` is alone in a file that sqlx runs
+-- outside one. Interrupted, it is run again when the upgrade is started again,
+-- and writes only what is not written yet. Before the library's indexes, so
+-- that none of them is rewritten with the rows.
+CALL media_library_words(10000);
