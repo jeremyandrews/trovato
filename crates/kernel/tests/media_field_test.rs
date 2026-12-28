@@ -93,6 +93,14 @@ async fn build_site() -> TestApp {
     let _ = std::fs::remove_dir_all(plugins);
     assert!(app.state.image_styles().is_some());
     common::ensure_plugin_tables(&app, "trovato_media");
+    common::ensure_translation_table(&app);
+    sqlx::query(
+        "INSERT INTO language (id, label, weight, is_default, direction) \
+         VALUES ('it', 'Italian', 1, false, 'ltr') ON CONFLICT (id) DO NOTHING",
+    )
+    .execute(&app.db)
+    .await
+    .expect("a language to translate into");
 
     let photos = json!({
         "field_name": "field_photos", "label": "Photos", "field_type": "Media",
@@ -756,6 +764,36 @@ fn a_refusal_does_not_say_that_hidden_media_exists() {
         assert!(format!("{answers:?}").contains("ID"), "{answers:?}");
         assert_eq!(answers[0], answers[2], "a hidden document");
         assert_eq!(answers[1], answers[2], "a hidden image");
+    });
+}
+
+/// The words of a translation name media as its item does: what the writer may
+/// not view is refused as an id that names nothing, and what they may is kept.
+#[test]
+fn a_translation_refuses_media_its_writer_may_not_view() {
+    run_test(async {
+        let app = site();
+        let (owner, _) = common::user_holding(app, "bg15k", &[]).await;
+        let (writer, _) = common::user_holding(app, "bg15k", &["edit own content"]).await;
+        let hidden = image(app, owner, true, Some("Used nowhere")).await.id;
+        let mine = image(app, writer, true, Some("My own")).await.id;
+        let page_id = create(app, PAGE, &own("bg15k"), writer, true, json!({}))
+            .await
+            .unwrap();
+        let context = UserContext::authenticated(writer, vec!["edit own content".to_string()]);
+        let translate = async |id: Uuid| {
+            let fields = json!({ "field_photos": [id.to_string()] });
+            app.state
+                .items()
+                .save_translation(page_id, "it", "Tradotto", &fields, &context)
+                .await
+                .map(|saved| saved.fields["field_photos"].clone())
+                .map_err(|e| format!("{e:#}").replace(&id.to_string(), "ID"))
+        };
+        let missing = translate(Uuid::now_v7()).await.expect_err("no such media");
+        assert!(missing.contains("Photos: ID"), "{missing}");
+        assert_eq!(translate(hidden).await, Err(missing), "hidden media");
+        assert_eq!(translate(mine).await, Ok(json!([mine.to_string()])));
     });
 }
 
