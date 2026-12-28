@@ -2683,6 +2683,12 @@ tables are closed to it as they are to the structured calls. Keep it for what th
 structured calls and `host::query` cannot express: recursive CTEs, window
 functions, extension operators, locking reads.
 
+A statement may call only the functions
+[plugin-capabilities.md](plugin-capabilities.md#functions-raw-sql-may-call) lists:
+the aggregates, the text, number, date, array and JSON functions, text search,
+`generate_series`, `unnest` and the `_xact_` advisory locks among them. Any other
+call is refused with -11, and the log names the function.
+
 The admin plugin listing marks every plugin holding it and boot logs one line
 naming them all; [plugin-capabilities.md](plugin-capabilities.md#raw_sql) is
 what to tell an administrator the grant means.

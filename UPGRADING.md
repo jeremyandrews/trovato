@@ -49,6 +49,77 @@ WHERE item_id = '<item id>' AND language = '<language>';
 Run `trovato cache clear`, then export again. `trovato config import <dir>
 --dry-run` names every file that is still refused, and writes nothing.
 
+## A plugin's raw SQL calls only listed functions
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that holds `raw_sql` and calls a PostgreSQL function that is not on
+the list, or one that a migration or an extension created. The plugins shipped
+with Trovato and the Ritrovo importer are not affected. There is no downtime and
+no data changes.
+
+**What changed:** raw SQL could call any function outside a short forbidden
+list, and some of those run SQL text or change the session. Now it calls the
+functions in
+[docs/plugin-capabilities.md](docs/plugin-capabilities.md#functions-raw-sql-may-call)
+and no others. A statement that calls another is refused with -11
+(`ERR_DDL_REJECTED`), and the log line `plugin raw SQL rejected` names the plugin,
+the function and the statement. Refused as well:
+
+- `pg_sleep`, which was allowed.
+- A function in a schema other than `pg_catalog`, `public.lower(x)` included, and
+  so every function your own migrations or an extension created. Triggers, column
+  defaults and an extension's operators work as before.
+- A listed name, when your database has a function of that name in `public` that
+  takes other types: write `pg_catalog.lower(x)`.
+- `OPERATOR(schema.+)`, casts to `regclass`, `regproc`, `aclitem` and the other
+  types that look a name up in the server's catalog, any other name that begins
+  `pg_`, `x ISNULL` (write `IS NULL`), and `current_user` and its like as a table
+  in `FROM`.
+- `(value).name`, except for the columns `key`, `value` and a few more, and
+  `alias.name` after a function in `FROM` whose columns are not named. Write
+  `FROM unnest($1::text[]) AS t(slug)` and then `t.slug`, and use the alias `t`
+  for nothing else in the statement; read a field of a composite column in the
+  plugin instead of in SQL.
+
+**Find out before you upgrade.** List the plugins that hold raw SQL, where
+`plugins` is each directory in your `PLUGINS_DIR`:
+
+```sh
+grep -nE '^[[:space:]]*(capabilities\.)?raw_sql[[:space:]]*=[[:space:]]*true' plugins/*/*.info.toml
+```
+
+Leave out the plugins that came with Trovato. For each one that is left, this
+lists every name before a parenthesis in its source, most of them Rust. Compare
+those in its SQL with the list:
+
+```sh
+grep -rhoE '[A-Za-z_][A-Za-z0-9_."]*[[:space:]]*\(' path/to/the/plugin/src | sort -u
+```
+
+And this shows the lines that may hold one of the other shapes, Rust again among
+them:
+
+```sh
+grep -rniE '::[[:space:]]*"?_?reg[a-z]+|\)[[:space:]]*\.[[:space:]]*[a-z_"]+[^a-z_"(]|from[[:space:]]+(current|session|system)_|operator[[:space:]]*\(' path/to/the/plugin/src
+```
+
+This lists the functions in your database that are not PostgreSQL's own. Raw SQL
+can no longer call one whose name is not on the list:
+
+```sql
+SELECT oid::regprocedure FROM pg_proc
+ WHERE pronamespace = 'public'::regnamespace AND prorettype <> 'trigger'::regtype
+ ORDER BY 1;
+```
+
+Last, look at each function in a `FROM`: does the statement name its columns?
+
+**What to do instead:** compute the value in the plugin, or let a trigger or a
+column default of your own table call the function. Instead of
+`to_regclass('my_table')`, query the table: the call fails when it is not there.
+Change and rebuild the plugin
+before you upgrade: the listed functions work in the release you run now too.
+
 ## Item taps and listings are about content
 
 **Who this affects:** authors and operators of plugins that implement an item
