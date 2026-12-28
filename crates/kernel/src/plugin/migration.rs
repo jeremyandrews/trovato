@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
@@ -66,25 +67,61 @@ async fn run_plugin_retrying(
     let mut attempt = 1;
     loop {
         let watch = lock.watch();
-        match watch
+        let timeout = lock.plugin_statement_timeout();
+        let done = watch
             .run(run_plugin_migrations_on(
                 lock.conn(),
+                timeout,
                 plugin_name,
                 info,
                 plugin_dir,
             ))
-            .await
-        {
-            Ok(applied) => return Ok(applied),
+            .await;
+        // After a failure too: a file may have committed what it set.
+        let restored = lock.restore_session().await;
+        match done {
+            Ok(applied) => {
+                restored?;
+                return Ok(applied);
+            }
             Err(e) => lock.retry_after(e, attempt).await?,
         }
+        restored?;
         attempt += 1;
     }
 }
 
-/// [`run_plugin_migrations`] on a connection that already holds the lock.
+/// Give each statement of `tx` from here on `timeout` to run, whatever a file
+/// before set. For the session, not the transaction, so that it holds after a
+/// file that commits; `MigrationLock::restore_session` ends it.
+async fn limit_statements(tx: &mut PgConnection, timeout: Duration) -> Result<()> {
+    // PostgreSQL's own ceiling.
+    let ms = timeout.as_millis().clamp(1, i32::MAX as u128);
+    sqlx::query(AssertSqlSafe(format!("SET statement_timeout = {ms}")))
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// What a migration failed with. A statement that ran out of time says which
+/// setting gives it more.
+fn describe(error: &sqlx::Error, timeout: Duration) -> String {
+    let code = error.as_database_error().and_then(|e| e.code());
+    if code.as_deref() == Some("57014") {
+        return format!(
+            "{error}: one statement of a plugin's migration may run for {} seconds; \
+             PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS gives it more",
+            timeout.as_secs()
+        );
+    }
+    error.to_string()
+}
+
+/// [`run_plugin_migrations`] on a connection that already holds the lock, with
+/// `timeout` for each statement.
 async fn run_plugin_migrations_on(
     conn: &mut PgConnection,
+    timeout: Duration,
     plugin_name: &str,
     info: &PluginInfo,
     plugin_dir: &Path,
@@ -112,6 +149,7 @@ async fn run_plugin_migrations_on(
         // its tables made per site.
         if !super::site_tables::declared(info).is_empty() {
             let mut tx = conn.begin().await?;
+            limit_statements(&mut tx, timeout).await?;
             let changed =
                 super::site_tables::make_per_site(&mut tx, plugin_name, info, plugin_dir).await?;
             tx.commit().await?;
@@ -156,6 +194,7 @@ async fn run_plugin_migrations_on(
             "executing migration"
         );
 
+        limit_statements(&mut tx, timeout).await?;
         // Use raw_sql instead of query() because migration files contain
         // multiple SQL statements. query() uses prepared statements which
         // only support a single statement per call.
@@ -166,7 +205,7 @@ async fn run_plugin_migrations_on(
                 let failed = PluginError::MigrationFailed {
                     plugin: plugin_name.to_string(),
                     migration: migration_file.to_string(),
-                    details: e.to_string(),
+                    details: describe(&e, timeout),
                 };
                 // Keep the database error as the source: a retry looks for a lock timeout in it.
                 anyhow::Error::new(e).context(failed)
@@ -187,6 +226,7 @@ async fn run_plugin_migrations_on(
 
     // After the plugin's own migrations, in their transaction: the tables it
     // declares per site get `tenant_id` and per site unique keys (BG54a).
+    limit_statements(&mut tx, timeout).await?;
     super::site_tables::make_per_site(&mut tx, plugin_name, info, plugin_dir).await?;
 
     tx.commit().await?;

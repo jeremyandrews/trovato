@@ -1,0 +1,1 @@
+`search_analytics_test` no longer fails now and then on a machine that has run many tests. The test fixture named each test process's search index directory by process id alone and left it behind, so a process given a used id found an earlier run's published index, and `/search` left the counting to the browser. The name is now never used twice.

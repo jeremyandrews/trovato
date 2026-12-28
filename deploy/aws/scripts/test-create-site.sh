@@ -88,6 +88,16 @@ succeeds "the app adds statistics" as site_a_app_a site_a -c "CREATE STATISTICS 
 succeeds "the app analyzes a migrated table" as site_a_app_a site_a -c "ANALYZE made_by_migrate"
 expect "the index the app built is there and valid" "t" as site_a_app_a site_a -c "SELECT indisvalid FROM pg_index WHERE indexrelid = 'made_by_migrate_id'::regclass"
 
+# RDS gives the master no way to set temp_file_limit on a role: the script says
+# so and finishes. A master that may set it does.
+expect "a master that may not set temp_file_limit says so" "temp_file_limit was not set on the app role" \
+    master_sql site_a_owner site_a_app_a -v db=site_a -v owner=site_a_owner -v app=site_a_app_a -f /create-site.sql
+expect "and leaves the server's own" "-1" as site_a_app_a site_a -c "SHOW temp_file_limit"
+docker exec -e PGPASSWORD=super "$NAME" psql -h 127.0.0.1 -U postgres -X -q \
+    -c "GRANT SET ON PARAMETER temp_file_limit TO master" >/dev/null
+site site_a site_a_owner site_a_app_a
+expect "a master that may sets it on the app" "4GB" as site_a_app_a site_a -c "SHOW temp_file_limit"
+
 # Rotation: the _b login takes over everything _a made.
 site site_a site_a_owner site_a_app_b
 succeeds "_b alters a table _a created" as site_a_app_b site_a -c "ALTER TABLE item ADD COLUMN w text"

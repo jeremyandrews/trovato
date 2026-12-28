@@ -27,6 +27,11 @@
 //! `db_tables`. The raw calls (`query-raw`/`execute-raw`) require the declared
 //! `raw_sql` capability: `-17` ([`ERR_RAW_SQL_NOT_DECLARED`]) otherwise.
 //!
+//! Every call that reads rows, a write's `RETURNING` included, is held to a
+//! number of rows and of bytes: past either, `-89` ([`ERR_DB_RESULT_TOO_LARGE`]),
+//! no rows, and a write rolled back. A call that waits longer than the lock
+//! timeout for a lock is `-12` ([`ERR_SQL_FAILED`]).
+//!
 //! - **`select(query_ptr, query_len, out_ptr, out_max_len) → i32`**
 //!   - `-1`: memory missing, `-2`: query read failed, `-3`: output write failed
 //!   - `-16`: target table not in the plugin's effective allowlist
@@ -395,6 +400,13 @@ pub const ERR_DB_GUARD_UNMATCHED: i32 = -87;
 ///
 /// Added by B491 in 0.107.0.
 pub const ERR_DB_CONSTRAINT: i32 = -88;
+
+/// A statement of a `db` call returned more rows or more bytes than a plugin's
+/// may (10,000 rows and 16 MB unless the operator says otherwise). No rows are
+/// handed over, and a write is rolled back: read a page at a time.
+///
+/// Added by B365 in 0.107.0.
+pub const ERR_DB_RESULT_TOO_LARGE: i32 = -89;
 
 // =============================================================================
 // AI API errors (`trovato:kernel/ai-api`)

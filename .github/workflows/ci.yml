@@ -646,6 +646,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
       # every test (B623).
@@ -911,6 +913,8 @@ jobs:
         run: echo "count=$TOTAL_SHARDS" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
       # every test (B623).
@@ -1387,6 +1391,8 @@ jobs:
       TOTAL_SHARDS: 4
     steps:
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # As in the Test job, for the same 50-odd linked binaries.
       - name: Free up runner disk space
         run: |
@@ -1537,6 +1543,8 @@ jobs:
           echo "the job started ${age} s before this step"
           echo "WATCHDOG_JOB_STARTED=$(( $(date +%s) - age ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
       # every test (B623).
@@ -1962,17 +1970,28 @@ jobs:
   # AA) on every GET page in docs/admin/inventory.md, in four modes (light,
   # dark, 320 px wide, and the right-to-left pseudo locale), plus keyboard
   # checks and accessibility-tree snapshots. A fresh site is generated for it
-  # (tests/admin-a11y/scripts/seed-site.sh) and served by the kernel built
-  # here; docs/admin/accessibility.md says how to run the same locally.
+  # (tests/admin-a11y/scripts/seed-site.sh); docs/admin/accessibility.md says
+  # how to run the same locally. The checks run in parts, each with a
+  # database, Redis and server of its own, since the right-to-left mode
+  # changes the administrator's language for every page the server serves
+  # them. `a11y-kernel` below builds the kernel and the plugins once and
+  # holds the number of parts, and `admin-a11y-all` says whether they all
+  # passed and ran every test between them.
   admin-a11y:
-    name: Admin accessibility
+    name: Admin accessibility (${{ matrix.part }}/${{ needs.a11y-kernel.outputs.admin-count }})
+    needs: [a11y-kernel]
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
       contents: read
       actions: read
       packages: read
+    # A limit to catch a hang, not a budget: a part takes under 20 minutes.
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.a11y-kernel.outputs.admin-parts) }}
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
@@ -2014,25 +2033,23 @@ jobs:
       ADMIN_A11Y_USER: gen_admin
       # A throwaway site on the runner; not a secret.
       ADMIN_A11Y_PASSWORD: a11y-check-only
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      PART: ${{ matrix.part }}/${{ needs.a11y-kernel.outputs.admin-count }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
+      - uses: actions/download-artifact@v4
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: wasm32-wasip1
-      - uses: Swatinem/rust-cache@v2
+          name: prebuilt-a11y-kernel
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the kernel
-        run: cargo build -p trovato-kernel --bin trovato
-      - name: Build the plugins whose admin pages are checked
+          name: prebuilt-admin-a11y-plugins
+          path: ${{ runner.temp }}
+      - name: Unpack the kernel and the plugins
         run: |
-          PLUGINS=$(cat tests/admin-a11y/scripts/seed-plugins.txt)
-          cargo build $(printf -- '-p %s ' $PLUGINS) --target wasm32-wasip1 --release
-          for p in $PLUGINS; do
-            cp "target/wasm32-wasip1/release/$p.wasm" "plugins/$p/"
-          done
+          tests/theme-a11y/scripts/unpack-kernel.sh "$RUNNER_TEMP/a11y-kernel.tar.zst"
+          tar -xf "$RUNNER_TEMP/admin-a11y-plugins.tar"
       - name: Generate the site
         run: TROVATO=target/debug/trovato tests/admin-a11y/scripts/seed-site.sh
       - name: Start the site
@@ -2056,22 +2073,151 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Run the browser checks
         working-directory: tests/admin-a11y
-        run: npm test
-      - name: Keep the failures
-        if: failure()
+        run: node scripts/parts.mjs run "$PART"
+      # The report alone, always: the last job counts the tests in it.
+      - name: Keep the report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: admin-a11y-results
+          name: admin-a11y-report-${{ matrix.part }}
+          overwrite: true
+          path: tests/admin-a11y/test-results/results.json
+          retention-days: 7
+      # Traces and the server's log, for reading what went wrong; a part cut
+      # off at its limit is cancelled, not failed.
+      - name: Keep the failures
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-a11y-failures-${{ matrix.part }}
+          overwrite: true
           path: |
             tests/admin-a11y/test-results/
             ${{ runner.temp }}/trovato.log
           retention-days: 7
 
+  # The one result to look for, or to require: every part passed, and between
+  # them they ran each test once. The list they are held to is read here
+  # afresh, not from the parts. It runs even when the run is cancelled, and is
+  # red then: a skipped job counts as passed where a check is required.
+  admin-a11y-all:
+    name: Admin accessibility
+    needs: [a11y-kernel, admin-a11y]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    timeout-minutes: 15
+    steps:
+      - name: Every part passed
+        if: ${{ always() }}
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "kernel, parts: $RESULTS"
+          [ "$RESULTS" = "success success" ] || { echo "::error::an Admin accessibility part or its kernel did not pass"; exit 1; }
+      - uses: actions/checkout@v5
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+      - uses: actions/setup-node@v5
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/admin-a11y/package-lock.json
+      - uses: actions/download-artifact@v4
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+        with:
+          pattern: admin-a11y-report-*
+          path: ${{ runner.temp }}/parts
+      - name: The parts ran every test once
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+        working-directory: tests/admin-a11y
+        env:
+          PARTS: ${{ needs.a11y-kernel.outputs.admin-count }}
+        run: |
+          set -o pipefail
+          npm ci
+          node scripts/parts.mjs verify "$RUNNER_TEMP/parts" "$PARTS" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The kernel every part of the Theme and the Admin accessibility checks
+  # runs, and the plugins the administration's site installs. Not Build
+  # tests' binary: that one is inside a 1.2 GB archive of test programs, and
+  # Build tests skips the nightly run, which these checks do not.
+  a11y-kernel:
+    name: Accessibility kernel
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    outputs:
+      admin-parts: ${{ steps.parts.outputs.parts }}
+      admin-count: ${{ env.ADMIN_PARTS }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # The fewest that keep each part of the administration's checks under
+      # 20 minutes on a slow runner (docs/admin/accessibility.md).
+      ADMIN_PARTS: 2
+    steps:
+      - uses: actions/checkout@v5
+      - name: Number the administration's parts
+        id: parts
+        run: echo "parts=$(jq -nc --argjson n "$ADMIN_PARTS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
+      - name: Test how the administration's parts are dealt and checked
+        run: node --test tests/admin-a11y/scripts/parts.test.mjs
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: a11y-kernel
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the kernel
+        run: cargo build -p trovato-kernel --bin trovato
+      - name: Build the plugins the administration's site installs
+        run: |
+          set -euo pipefail
+          PLUGINS=$(cat tests/admin-a11y/scripts/seed-plugins.txt tests/admin-a11y/scripts/fixture-plugins.txt)
+          cargo build $(printf -- '-p %s ' $PLUGINS) --target wasm32-wasip1 --release
+          for p in $PLUGINS; do
+            cp "target/wasm32-wasip1/release/$p.wasm" "plugins/$p/"
+            echo "plugins/$p/$p.wasm"
+          done > "$RUNNER_TEMP/plugin-files"
+          tar -cf "$RUNNER_TEMP/admin-a11y-plugins.tar" -T "$RUNNER_TEMP/plugin-files"
+      # One file, so the binary keeps its mode, with the commit it was built
+      # from, which each part compares with its own checkout
+      # (tests/theme-a11y/scripts/unpack-kernel.sh).
+      - name: Pack the kernel
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > target/debug/trovato.commit
+          tar -C target/debug -cf - trovato trovato.commit | zstd -T0 -3 -q -o "$RUNNER_TEMP/a11y-kernel.tar.zst"
+          ls -lh target/debug/trovato "$RUNNER_TEMP/a11y-kernel.tar.zst" "$RUNNER_TEMP/admin-a11y-plugins.tar"
+      - name: Keep the kernel for the parts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-a11y-kernel
+          path: ${{ runner.temp }}/a11y-kernel.tar.zst
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+      # Apart from the kernel: the theme sites install no plugins.
+      - name: Keep the plugins for the administration's parts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-admin-a11y-plugins
+          path: ${{ runner.temp }}/admin-a11y-plugins.tar
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
   # The Theme accessibility checks are four jobs (docs/design/themes.md, "The
-  # parts of a theme's checks"): this one finds the themes, the next builds
-  # the kernel once, each theme's checks run in PARTS jobs with a database,
-  # Redis and server each, and the last says whether they all passed and ran
-  # every test between them.
+  # parts of a theme's checks"): this one finds the themes, `a11y-kernel`
+  # above builds the kernel once, each theme's checks run in PARTS jobs with a
+  # database, Redis and server each, and the last says whether they all passed
+  # and ran every test between them.
   #
   # Every directory under themes/ with a theme.toml, as a JSON array, so a
   # new theme gets its own jobs without an edit here. The demo site each is
@@ -2118,50 +2264,9 @@ jobs:
       - name: Test how the parts are dealt and checked
         run: node --test tests/theme-a11y/scripts/parts.test.mjs
 
-  # The kernel every part runs. Not Build tests' binary: that one is inside
-  # a 1.2 GB archive of test programs, and Build tests skips the nightly run,
-  # which these checks do not.
-  theme-a11y-kernel:
-    name: Theme accessibility kernel
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # The cache the theme jobs kept when each built its own kernel.
-          shared-key: theme-a11y
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build the kernel
-        run: cargo build -p trovato-kernel --bin trovato
-      # One file, so the binary keeps its mode, with the commit it was built
-      # from, which each part compares with its own checkout.
-      - name: Pack the kernel
-        run: |
-          set -euo pipefail
-          git rev-parse HEAD > target/debug/trovato.commit
-          tar -C target/debug -cf - trovato trovato.commit | zstd -T0 -3 -q -o "$RUNNER_TEMP/theme-a11y-kernel.tar.zst"
-          ls -lh target/debug/trovato "$RUNNER_TEMP/theme-a11y-kernel.tar.zst"
-      - name: Keep the kernel for the parts
-        uses: actions/upload-artifact@v4
-        with:
-          name: prebuilt-theme-kernel
-          path: ${{ runner.temp }}/theme-a11y-kernel.tar.zst
-          compression-level: 0
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 1
-
   theme-a11y:
     name: Theme accessibility (${{ matrix.theme }}, ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }})
-    needs: [theme-a11y-themes, theme-a11y-kernel]
+    needs: [theme-a11y-themes, a11y-kernel]
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
@@ -2221,22 +2326,14 @@ jobs:
       PART: ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }}
     steps:
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       - uses: actions/download-artifact@v4
         with:
-          name: prebuilt-theme-kernel
+          name: prebuilt-a11y-kernel
           path: ${{ runner.temp }}
       - name: Unpack the kernel
-        run: |
-          set -euo pipefail
-          mkdir -p target/debug
-          zstd -d -q -c "$RUNNER_TEMP/theme-a11y-kernel.tar.zst" | tar -C target/debug -xf -
-          rm "$RUNNER_TEMP/theme-a11y-kernel.tar.zst"
-          built=$(cat target/debug/trovato.commit)
-          here=$(git rev-parse HEAD)
-          if [ ! -x target/debug/trovato ] || [ "$built" != "$here" ]; then
-            echo "::error::the kernel to check is missing or was built from $built, not $here: re-run all jobs"
-            exit 1
-          fi
+        run: tests/theme-a11y/scripts/unpack-kernel.sh "$RUNNER_TEMP/a11y-kernel.tar.zst"
       - name: Seed the theme demo
         run: tests/theme-a11y/scripts/seed-site.sh
       - name: Start the site
@@ -2280,7 +2377,7 @@ jobs:
   # list they are held to is read here afresh, not from the parts.
   theme-a11y-all:
     name: Theme accessibility
-    needs: [theme-a11y-themes, theme-a11y-kernel, theme-a11y]
+    needs: [theme-a11y-themes, a11y-kernel, theme-a11y]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
@@ -2648,6 +2745,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
