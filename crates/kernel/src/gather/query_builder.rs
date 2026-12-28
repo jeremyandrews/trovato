@@ -510,7 +510,7 @@ impl GatherQueryBuilder {
             // and no status reaches (an unpublished media item a published
             // post uses is visible): the narrowing below is for content rows,
             // and a media row is left to the post fetch `check_access` pass, as
-            // a menu link is.
+            // a menu link and a translation are.
             let content_only = |expr: SimpleExpr| {
                 let others = [
                     (
@@ -520,6 +520,10 @@ impl GatherQueryBuilder {
                     (
                         lists.links,
                         crate::content::kind::menu_link_predicate_qualified(),
+                    ),
+                    (
+                        lists.translations,
+                        crate::content::kind::translation_predicate_qualified(),
                     ),
                 ];
                 others

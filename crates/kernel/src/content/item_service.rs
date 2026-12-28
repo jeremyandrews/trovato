@@ -690,6 +690,12 @@ pub enum TranslationRefused {
     Denied,
     /// The item is a comment, which is in the words of whoever wrote it.
     Comment,
+    /// The item is a form submission or a translation
+    /// ([`crate::content::kind::translatable`]).
+    Kind,
+    /// A translation item written as an item of its own: its words are written
+    /// through the item it is a translation of.
+    OfNoItem,
     /// The language is not one of the site's.
     Language,
     /// The language is the one the item is written in.
@@ -706,6 +712,10 @@ impl std::fmt::Display for TranslationRefused {
             Self::NoItem => "no such item",
             Self::Denied => "access denied",
             Self::Comment => "a comment is not translated",
+            Self::Kind => "a form submission or a translation is not translated",
+            Self::OfNoItem => {
+                "a translation is written on the item it translates, not as an item of its own"
+            }
             Self::Language => "the site does not have this language",
             Self::OwnLanguage => "this is the item's own language, not one to translate it into",
             Self::Title => "a translation needs a title",
@@ -717,7 +727,7 @@ impl std::fmt::Display for TranslationRefused {
 impl std::error::Error for TranslationRefused {}
 
 /// The permission that lets a user translate an item they may view.
-pub const TRANSLATE_CONTENT: &str = "translate content";
+pub use crate::access::translation::TRANSLATE_CONTENT;
 
 /// Whether a file may be streamed to a viewer: [`ItemService::file_access`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1713,8 +1723,8 @@ impl ItemService {
                 LinkTargets::Now,
             )
             .await?;
-        // A comment is placed on its host and a menu link in its menu, which
-        // this input cannot name.
+        // A comment is placed on its host, a menu link in its menu and a
+        // translation on its original, which this input cannot name.
         match menu {
             None => super::menu_link_kind::refuse_unplaced(kind.as_deref())?,
             Some(menu) => {
@@ -2594,10 +2604,16 @@ impl ItemService {
     ///
     /// None of them knows what a menu link is, and none may offer one to an
     /// editor before the checks named in [`super::menu_link_kind`] exist, so a
-    /// link item is not found here, for an administrator too.
+    /// link item is not found here, for an administrator too. Nor is a
+    /// translation, whose words are shown and changed with its original.
     pub async fn load_shown(&self, id: Uuid) -> Result<Option<Item>> {
         let item = self.load(id).await?;
-        Ok(item.filter(|item| item.kind != MENU_LINK_CODE))
+        Ok(item.filter(|item| {
+            !matches!(
+                item.kind,
+                MENU_LINK_CODE | crate::content::kind::TRANSLATION_CODE
+            )
+        }))
     }
 
     /// Load an item by ID with stage hierarchy overlay.
@@ -2835,9 +2851,11 @@ impl ItemService {
                 .await
                 .context("failed to look up the translation's language")?;
         match translation::refusal(original.as_ref(), known, write.language, title, fields) {
-            Some(refused @ (TranslationRefused::NoItem | TranslationRefused::Comment)) => {
-                Err(refused.into())
-            }
+            Some(
+                refused @ (TranslationRefused::NoItem
+                | TranslationRefused::Comment
+                | TranslationRefused::Kind),
+            ) => Err(refused.into()),
             Some(refused) if !write.copied => Err(refused.into()),
             _ => Ok(()),
         }
@@ -3023,9 +3041,11 @@ impl ItemService {
     /// it and nothing else: `translate content` is a content grant, which the
     /// media rule never lets reach a media item (BG15 part 4). A comment is not
     /// translated: it is in the words of whoever wrote it, and a translation
-    /// would be text no comment tap heard of.
+    /// would be text no comment tap heard of; nor is a form submission, nor a
+    /// translation. The access rule of a translation item says the same
+    /// ([`crate::access::translation::translation_write`]).
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
-        if item.kind == crate::content::kind::COMMENT_CODE {
+        if !crate::content::kind::translatable(item.kind) {
             return false;
         }
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
@@ -5342,6 +5362,54 @@ impl ItemService {
         Ok(all)
     }
 
+    /// What the translation rule reads of translation `item` beyond the item
+    /// itself: what `user` may do with its original, by the item check. Only what
+    /// the operation needs is asked; nothing is read for an original that is gone
+    /// or of a kind that is not translated.
+    async fn translation_facts(
+        &self,
+        item: &Item,
+        user: &UserContext,
+        facts: &mut crate::access::AccessFacts,
+    ) -> Result<()> {
+        let original: Option<Uuid> = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
+            .bind(item.id)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .context("failed to read a translation's original")?
+            .flatten();
+        let original = match original {
+            Some(id) => self.load(id).await?,
+            None => None,
+        };
+        let Some(original) = original.filter(|o| crate::content::kind::translatable(o.kind)) else {
+            return Ok(());
+        };
+        let may = async |operation| Box::pin(self.check_access(&original, operation, user)).await;
+        let mut found = crate::access::OriginalFacts {
+            content: original.kind == crate::content::kind::CONTENT_CODE,
+            ..Default::default()
+        };
+        match facts.operation.as_str() {
+            "view" => {
+                found.viewable = may("view").await?;
+                if !(found.viewable && facts.item.published) {
+                    found.editable = may("edit").await?;
+                }
+            }
+            "delete" => found.deletable = may("delete").await?,
+            write if crate::access::translation::TRANSLATION_WRITES.contains(&write) => {
+                found.editable = may("edit").await?;
+                if !found.editable && found.content && user.can(TRANSLATE_CONTENT) {
+                    found.viewable = may("view").await?;
+                }
+            }
+            _ => {}
+        }
+        facts.item.original = Some(found);
+        Ok(())
+    }
+
     async fn gather_access_facts(
         &self,
         item: &Item,
@@ -5381,7 +5449,9 @@ impl ItemService {
         let comment = item.kind == crate::content::kind::COMMENT_CODE;
         // And a menu link item, then its site and where it leads.
         let link = item.kind == MENU_LINK_CODE;
-        if !media && !comment && !link && decide::step_kind(&facts).is_some() {
+        // And a translation item, then what the viewer may do with its original.
+        let translation = item.kind == crate::content::kind::TRANSLATION_CODE;
+        if !media && !comment && !link && !translation && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -5430,6 +5500,12 @@ impl ItemService {
         if link {
             if decide::step_stage(&facts).is_none() {
                 self.menu_link_facts(item, user, &mut facts).await;
+            }
+            return Ok(facts);
+        }
+        if translation {
+            if decide::step_stage(&facts).is_none() {
+                self.translation_facts(item, user, &mut facts).await?;
             }
             return Ok(facts);
         }
@@ -5720,6 +5796,7 @@ impl ItemService {
                 host_viewable: false,
                 menu_permission: None,
                 target_viewable: false,
+                original: None,
             },
             stage,
             groups: GroupAccessFacts::none(),
@@ -7211,7 +7288,10 @@ impl ItemService {
         let kind = if content_only {
             format!(" AND {}", crate::content::kind::listable_predicate())
         } else {
-            format!(" AND kind <> {MENU_LINK_CODE}")
+            format!(
+                " AND kind NOT IN ({MENU_LINK_CODE}, {})",
+                crate::content::kind::TRANSLATION_CODE
+            )
         };
         let pattern = format!(
             "{}%",
@@ -8300,6 +8380,7 @@ mod tests {
                     host_viewable: false,
                     menu_permission: None,
                     target_viewable: false,
+                    original: None,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

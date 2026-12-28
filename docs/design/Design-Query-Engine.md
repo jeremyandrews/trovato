@@ -760,7 +760,7 @@ one owner's gets it. A deeper page, a count, an `exists` named by a filter
 users and 500 follows each: [Relationship gathers at
 scale](../benchmarks/gather-relationships.md). A relationship gather that sorts
 and filters on `item.author_id` is served by the migration's
-`idx_item_author_published_created`; a plugin's own base table needs the matching index.
+`idx_item_listed_author_published`; a plugin's own base table needs the matching index.
 
 **Page two and the count** of the follow feed: page two is the same keyed page
 (`LIMIT 40` per key, `LIMIT 20 OFFSET 20`), and the count is:

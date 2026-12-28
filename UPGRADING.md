@@ -7,14 +7,52 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Translations get an item type named `translation`, and a comment must have an item
+
+**Who this affects:** a site that has an item type with the machine name
+`translation`, and a site where a statement run by hand left a comment without
+the item it is on. The upgrade stops at either, with a message that names it, and
+changes nothing. Every site: the indexes of `item` that serve listings are built
+again, without translations. Writes go on while they are built.
+
+**What changed:** the kernel adds the item kind and the item type `translation`,
+where the words of an item in another language will be kept. No translation has
+moved yet. The database now holds that a comment is on an item, and that no other
+item is. A form submission is no longer translated, for an administrator either:
+like a comment, it is what one person said.
+
+**Before you upgrade,** look for a type of the name, the network's or a site's:
+
+```sql
+SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
+UNION ALL
+SELECT t.machine_name, s.type, s.label FROM site_item_type s
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation';
+```
+
+Rename or delete it. Then look for a comment without an item, and for an item of
+another kind that says it is on one:
+
+```sql
+SELECT id, kind, title, host_id FROM item
+WHERE (kind = 1) <> (host_id IS NOT NULL);
+```
+
+This prints nothing on a site that only Trovato wrote to. Delete such a comment,
+or give it its item; set `host_id` of the others to NULL.
+
+The new indexes need about as much free disk space as the largest of the ones
+they replace, `idx_item_fields`, because each old one is dropped when its
+replacement is ready.
+
 ## A config import refuses the translations the screen refuses
 
 **Who this affects:** a site that keeps translations as config files
 (`item_translation.<item id>.<language>.yml`) and imports them with `trovato
 config import`. Nothing stored changes and there is no downtime.
 
-**What changed:** an import is refused a translation of a comment, one into the
-item's own language, one without a title, and one whose fields are not given by
+**What changed:** an import is refused a translation of a comment or of a form
+submission, one into the item's own language, one without a title, and one whose fields are not given by
 name. Nothing of the set is written while it holds such a file. A file that says
 exactly what the site has stored is never refused, and writes nothing, so a
 site's own export still goes back in. The import also fires `tap_item_update` for
@@ -27,15 +65,15 @@ would refuse, or this one once the file is changed:
 ```sql
 SELECT t.item_id, t.language, t.title FROM item_translation t
 JOIN item i ON i.id = t.item_id
-WHERE i.kind = 1 OR i.language = t.language OR btrim(t.title) = ''
+WHERE i.kind IN (1, 3) OR i.language = t.language OR btrim(t.title) = ''
    OR jsonb_typeof(t.fields) NOT IN ('object', 'null');
 ```
 
 A translation without a title: open the item's **Translate** screen, choose the
 language, give it a title and save.
 
-A title does not cure a translation of a comment, or one into the language the
-item is written in now, and the screen refuses both. Where the site's default is
+A title does not cure a translation of a comment or of a form submission, or one
+into the language the item is written in now, and the screen refuses both. Where the site's default is
 another language, a page in the item's language shows such a row in place of the
 item's own words, so copy what you want to keep into the item first. Then remove
 the stored row, with the two values the query printed. Deleting only the file

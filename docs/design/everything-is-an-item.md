@@ -1216,7 +1216,7 @@ observe them on the scale fixture.
 | Per user limit within a window | `(tenant_id, author_id, type, created) WHERE kind = 3` | Index Only Scan on `created >= now - window`, Limit the limit: expired history and other sites are outside the range and never visited |
 | Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
-| Every content listing | its existing indexes, rebuilt with `WHERE kind = 0` where they serve listings (`idx_item_author_published_created`, the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
+| Every content listing | its existing indexes, rebuilt without translations where they serve listings (`idx_item_content_created` with `kind = 0`, the `idx_item_listed_*` with `kind <> 8`; done in BG167), the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
 | Comment search | GIN `(search_vector) WHERE kind = 1 AND status = 1` beside the existing one, made `WHERE kind = 0` | two Bitmap Index Scans, then the join on `host_id` |
 
 No statement uses `OFFSET`. Every pager that showed a total over a non-content

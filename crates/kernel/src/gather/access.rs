@@ -264,6 +264,8 @@ pub(crate) struct ListedKinds {
     pub(crate) media: bool,
     /// Menu link items (BG15 part 18).
     pub(crate) links: bool,
+    /// Translation items (BG167).
+    pub(crate) translations: bool,
 }
 
 impl ListedKinds {
@@ -273,18 +275,20 @@ impl ListedKinds {
         Self {
             media: lists(crate::content::kind::MEDIA_KIND),
             links: lists(crate::content::kind::MENU_LINK_KIND),
+            translations: lists(crate::content::kind::TRANSLATION_KIND),
         }
     }
 
     /// Whether the SQL rule admits every row of these kinds the item check
     /// allows `viewer`: they see every media item, and they may change the
-    /// site's menus.
+    /// site's menus. It admits no translation, which follows its original.
     fn exact_for(self, viewer: &UserContext) -> bool {
         if self == Self::default() {
             return true;
         }
         let facts = ViewerFacts::of(viewer);
-        (!self.media || crate::access::media::sees_all_media(&facts))
+        !self.translations
+            && (!self.media || crate::access::media::sees_all_media(&facts))
             && (!self.links
                 || crate::access::decide::has_permission(
                     &facts,
@@ -306,7 +310,9 @@ impl PagePath {
     /// a media listing is read by the scan unless the viewer sees every media
     /// item, where the media part is the kind alone. A listing of menu links is
     /// likewise read by the scan unless the viewer may change the site's menus
-    /// ([`crate::access::sql::SiteRule::link_sql`]).
+    /// ([`crate::access::sql::SiteRule::link_sql`]). A listing of translations
+    /// is always read by the scan: what the viewer may do with each original is
+    /// the item check's to say.
     ///
     /// The gather's item type cannot narrow `plugins_vote`: a manifest's
     /// `[access]` table names the fields a plugin reads per type, not the
@@ -786,7 +792,7 @@ mod tests {
                     stage_aware,
                     ListedKinds {
                         media,
-                        links: false
+                        ..Default::default()
                     },
                     &visitor(),
                     &[LIVE_STAGE_ID],
@@ -863,8 +869,8 @@ mod tests {
     fn a_link_listing_is_scanned_unless_the_viewer_edits_menus() {
         let links = |viewer: &UserContext| {
             let lists = ListedKinds {
-                media: false,
                 links: true,
+                ..Default::default()
             };
             PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
         };
@@ -881,6 +887,27 @@ mod tests {
         assert!(!rule.as_sql().contains("item.kind = 7"), "{rule:?}");
     }
 
+    /// The SQL rule admits no translation, so whoever reads a listing of them,
+    /// but the administrator, reads it through the item check.
+    #[test]
+    fn a_translation_listing_is_scanned_for_everyone_but_the_administrator() {
+        let translations = |viewer: &UserContext| {
+            let lists = ListedKinds {
+                translations: true,
+                ..Default::default()
+            };
+            PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
+        };
+        let translator = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec![crate::access::translation::TRANSLATE_CONTENT.to_string()],
+        );
+        assert_eq!(translations(&translator), PagePath::Scan);
+        assert_eq!(translations(&UserContext::anonymous()), PagePath::Scan);
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        assert_eq!(translations(&admin), PagePath::Sql(None));
+    }
+
     /// A gather that lists media is exact in SQL only for a viewer who sees
     /// every media item; anyone else's media rows are decided by the item
     /// check, which counts a using item a group or another stage opens.
@@ -889,7 +916,7 @@ mod tests {
         let media = |viewer: &UserContext| {
             let lists = ListedKinds {
                 media: true,
-                links: false,
+                ..Default::default()
             };
             PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
         };
