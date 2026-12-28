@@ -28,7 +28,6 @@
             <tr>
                 <th scope="col">{{ t(s="Plugin") }}</th>
                 <th scope="col">{{ t(s="Reason") }}</th>
-                <th scope="col">{{ t(s="Directory") }}</th>
             </tr>
         </thead>
         <tbody>
@@ -36,7 +35,6 @@
             <tr>
                 <th scope="row"><code>{{ refusal.plugin }}</code></th>
                 <td>{{ refusal.reason }}</td>
-                <td>{% for path in refusal.paths %}<code>{{ path }}</code>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
             </tr>
             {% endfor %}
         </tbody>

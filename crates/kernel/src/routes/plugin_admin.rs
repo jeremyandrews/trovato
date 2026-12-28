@@ -90,7 +90,6 @@ struct DroppedDeclaration {
 #[derive(Debug, Serialize)]
 struct RefusedPlugin {
     plugin: String,
-    paths: Vec<String>,
     reason: String,
 }
 
@@ -102,25 +101,22 @@ fn refused_plugins(state: &AppState, discovery: &Discovery) -> Vec<RefusedPlugin
         .iter()
         .map(|refusal| RefusedPlugin {
             plugin: refusal.plugin.clone(),
-            paths: refusal
-                .paths
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
             reason: refusal.error.clone(),
         })
         .collect();
     for failed in state.plugin_runtime().load_errors() {
         if refused.iter().all(|r| r.plugin != failed.plugin) {
+            // A refusal names its directories; a module that fails need not.
+            let mut reason = failed.error.clone();
+            if let Some((_, dir)) = discovery.found.get(&failed.plugin) {
+                let dir = dir.display().to_string();
+                if !reason.contains(&dir) {
+                    reason = format!("{dir}: {reason}");
+                }
+            }
             refused.push(RefusedPlugin {
                 plugin: failed.plugin.clone(),
-                paths: discovery
-                    .found
-                    .get(&failed.plugin)
-                    .map(|(_, dir)| dir.display().to_string())
-                    .into_iter()
-                    .collect(),
-                reason: failed.error.clone(),
+                reason,
             });
         }
     }
