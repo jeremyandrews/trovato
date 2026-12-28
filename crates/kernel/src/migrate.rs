@@ -220,8 +220,11 @@ impl MigrationLock {
 
     /// Put the session back as it was before a plugin's migrations ran, so that
     /// a setting or a role one plugin left behind is not the next one's.
+    ///
+    /// `RESET ALL` leaves the role and the session's user alone, and each of
+    /// them may have been changed by a plugin.
     pub(crate) async fn restore_session(&mut self) -> Result<()> {
-        sqlx::raw_sql("RESET ROLE; RESET ALL")
+        sqlx::raw_sql("RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL")
             .execute(&mut self.conn)
             .await
             .context("failed to reset the session after a plugin's migrations")?;

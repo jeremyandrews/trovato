@@ -1176,6 +1176,41 @@ mod tests {
         );
     }
 
+    /// Out of fuel is out of CPU to whoever asked for an outcome: a queue job
+    /// that burned it all is not tried again.
+    #[tokio::test]
+    async fn a_tap_out_of_fuel_is_out_of_cpu() {
+        let limits = ResourceLimits {
+            enable_fuel: true,
+            background_fuel_limit: 10_000,
+            ..ResourceLimits::default()
+        };
+        let mut runtime = PluginRuntime::new(&config_with_limits(limits)).unwrap();
+        let wat = r#"(module (memory (export "memory") 1)
+            (func (export "tap_queue_worker") (param i32 i32) (result i64)
+                (loop $l (br $l)) (i64.const 0)))"#;
+        load_wat_plugin_with(
+            &mut runtime,
+            "fuel_outcome",
+            wat,
+            "[taps]\nimplements = [\"tap_queue_worker\"]\n",
+        );
+        let runtime = Arc::new(runtime);
+        let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+        let outcome = TapDispatcher::new(runtime, registry)
+            .dispatch_to_plugin_outcome(
+                "tap_queue_worker",
+                "{}",
+                "fuel_outcome",
+                RequestState::default(),
+            )
+            .await;
+        assert!(
+            matches!(outcome, DispatchOutcome::CpuExhausted),
+            "{outcome:?}"
+        );
+    }
+
     /// A background tap has a budget of its own, a request's stays the smaller,
     /// and each call has the whole of it again.
     #[tokio::test]
