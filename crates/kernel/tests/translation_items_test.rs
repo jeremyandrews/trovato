@@ -786,7 +786,15 @@ async fn migrate(pool: &PgPool, limit: Option<i64>) -> Result<(), sqlx::migrate:
                 .collect(),
         );
     }
-    migrator.run(pool).await
+    // A connection of its own, closed after, as one `trovato migrate` has: a
+    // run that fails leaves its connection holding the lock of migrations.
+    let own = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let done = migrator.run(&own).await;
+    own.close().await;
+    done
 }
 
 /// What the upgrade cannot take is told in its own words, and nothing of it is
