@@ -472,6 +472,49 @@ fn the_display_is_remembered_per_user() {
     });
 }
 
+/// The type filter shows that type alone and stays on the pager's links; a
+/// type with nothing says so and links to the whole list; a cursor that names
+/// no row's place, or a place past the last row, opens the first page.
+#[test]
+fn the_type_filter_and_a_broken_cursor() {
+    run_test(async {
+        let app = site();
+        let (author, cookies) = holder(app, &[OVERVIEW]).await;
+        // Newer than every other test's, so they lead the first page.
+        let future = chrono::Utc::now().timestamp() + 2_000_000;
+        let mut videos = Vec::new();
+        for n in 0..52 {
+            let at = future - n;
+            videos.push(media(app, author, "video", "Tide", 1, (at, at), json!({})).await);
+        }
+        for path in [ADMIN, FRONT] {
+            let page = library(app, &format!("{path}?type=video"), &cookies).await;
+            assert_eq!(listed(&page), videos[..50], "{path}: that type alone");
+            assert!(page.contains(r#"<option value="video" selected>"#));
+            let next = pager_link(&page, "next").expect("a second page");
+            assert!(next.starts_with(&format!("{path}?type=video&after=")));
+            let page = library(app, &next, &cookies).await;
+            assert_eq!(listed(&page), videos[50..], "{path}: its second page");
+
+            let page = library(app, &format!("{path}?type=remote_video"), &cookies).await;
+            assert!(listed(&page).is_empty(), "{path}");
+            assert!(page.contains("No media matches this filter."), "{path}");
+            let clear = format!("href=\"{path}\"");
+            assert!(page.replace("&#x2F;", "/").contains(&clear), "{path}");
+
+            let nowhere = format!("{}.-1", Uuid::nil());
+            for cursor in ["after=x", "before=", &format!("after={nowhere}")] {
+                let page = library(app, &format!("{path}?type=video&{cursor}"), &cookies).await;
+                assert_eq!(listed(&page), videos[..50], "{path}: {cursor}");
+            }
+            // Fewer rows than a page before this one: the first page, whole.
+            let second = format!("before={}.{}", videos[3], future - 3);
+            let page = library(app, &format!("{path}?type=video&{second}"), &cookies).await;
+            assert_eq!(listed(&page), videos[..50], "{path}: a short page before");
+        }
+    });
+}
+
 /// A media item of another site is on no page here.
 #[test]
 fn another_sites_media_never_appear() {
