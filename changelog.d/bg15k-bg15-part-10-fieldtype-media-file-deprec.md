@@ -1,0 +1,1 @@
+**API change.** Any item type can have a Media field (`FieldType::Media`), which names media items of the types it allows, is checked on every write and is drawn with alt text from one statement for the whole page; `FieldType::File` is deprecated, keeps working for all of 1.x and goes in 2.0.
