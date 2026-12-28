@@ -43,10 +43,10 @@ fn batch_wat(ops: &str) -> String {
 }
 
 fn policy() -> DbPolicy {
-    let manifest = "name = \"batch_probe\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
+    let manifest = "name = \"test_db_batch\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n\
          [capabilities]\nhost_interfaces = [\"db\"]\n\
          db_tables = [\"b491_ledger\", \"b491_balance\", \"b491_grant\", \"b491_unique\", \"lens_config\"]\n";
-    let info = PluginInfo::parse_str(manifest, std::path::Path::new("batch_probe.info.toml"))
+    let info = PluginInfo::parse_str(manifest, std::path::Path::new("test_db_batch.info.toml"))
         .expect("probe manifest parses");
     DbPolicy::derive(&info, std::path::Path::new("."))
 }
@@ -65,7 +65,7 @@ async fn batch(app: &TestApp, ops: &Value) -> Answer {
     let request = RequestState::new(UserContext::anonymous(), app.state.tap_services().clone());
     let state = PluginState::with_db_policy(
         request,
-        "batch_probe".to_string(),
+        "test_db_batch".to_string(),
         Arc::new(policy()),
         ResourceLimits::default(),
     );

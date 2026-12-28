@@ -652,5 +652,17 @@ fn the_admin_plugin_listing_marks_raw_sql() {
             html.contains("id=\"plugin-raw-sql-note\""),
             "and the listing says what the grant means"
         );
+        // The tables a manifest declares stand beside that mark.
+        let declares = row("trovato_doc_ingest");
+        assert!(
+            declares.contains("data-plugin-tables=\"trovato_doc_ingest\"")
+                && declares.contains("<code>item</code>")
+                && declares.contains("<code>item_type</code>"),
+            "{declares}"
+        );
+        assert!(
+            !row(PLUGIN).contains("data-plugin-tables"),
+            "a plugin that declares none lists none"
+        );
     });
 }

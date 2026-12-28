@@ -110,19 +110,21 @@ interface item-api {
 /// kind, passkeys, the security audit log, plugin status and migrations, the
 /// form-state cache, site_config, oauth_client, webhook). A call to one of
 /// those is rejected with the same -16 code; the host log distinguishes it as
-/// `table-protected`.
+/// `table-protected`. The kernel's own tables are closed in the same way, in
+/// structured and raw calls alike, apart from single tables the kernel lists
+/// for a single shipped plugin (docs/plugin-capabilities.md, "Kernel tables").
 ///
 /// The raw calls (query-raw/execute-raw) are gated on the declared
 /// `raw_sql = true` capability (host error code -17, `raw-sql-not-declared`),
 /// and they ARE parsed. Each statement is parsed with the PostgreSQL dialect
 /// and judged as a tree: query-raw takes a read and nothing else and runs in a
 /// transaction the server opens READ ONLY, execute-raw takes exactly one
-/// INSERT, UPDATE or DELETE, neither may name a protected table or call a
+/// INSERT, UPDATE or DELETE, neither may name a table closed to the plugin or call a
 /// function that changes session state, reaches the server's files or takes a
 /// table by name, and a statement that does not parse is refused.
 ///
 /// Raw SQL is still a declared trust grant rather than a closed door: a plugin
-/// holding `raw_sql` can read any table the protected floor does not cover. The
+/// holding `raw_sql` can read and write other plugins' tables. The
 /// parser and the read-only transaction close the paths that ran past that
 /// grant. A per-plugin database role remains the stronger post-1.0 option.
 interface db {

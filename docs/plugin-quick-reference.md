@@ -139,7 +139,7 @@ FieldType::Email                            // Email address
 FieldType::File                             // File upload
 FieldType::RecordReference("speaker".into())       // Reference to an item type
 FieldType::CategoryReference("topics".into())      // Tags of one category
-FieldType::Link                             // {"uri", "title"?, "new_tab"?}
+FieldType::Link                             // {"uri" or "target_item", "title"?, "new_tab"?}
 FieldType::List                              // chosen key; allowed_values in settings
 FieldType::Telephone                         // {"value", "e164"?}
 FieldType::DateTime                          // {"value", "zone", "utc"} (utc computed by the kernel)
@@ -439,7 +439,8 @@ The WIT declares `cache-api`, but the SDK has no binding for it yet, so a
 plugin cannot call the cache through `trovato_sdk::host`.
 
 ### Database
-Your own tables only (migration-created or `db_tables`); content goes through
+Your own tables only (migration-created or `db_tables`); a kernel table is refused
+(-16), in raw SQL too, and in `db_tables` keeps the plugin from loading. Content goes through
 `host::query`, `save_item` and `save_translation`.
 ```rust
 use trovato_sdk::host::db;
