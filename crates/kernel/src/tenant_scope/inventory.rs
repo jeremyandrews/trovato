@@ -1028,6 +1028,14 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // Where a site's copy of a network template came from (S4).
+    TableEntry {
+        name: "template_origin",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "tenant",
         kind: TableKind::Site,
@@ -1037,14 +1045,6 @@ pub const TABLES: &[TableEntry] = &[
     },
     TableEntry {
         name: "tenant_domain",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: None,
-        lists: Lists::NONE,
-    },
-    // Where a site's copy of a network template came from (S4).
-    TableEntry {
-        name: "template_origin",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
         violation: None,
@@ -1756,9 +1756,10 @@ mod tests {
         // beside `menu_link`; `write_probe` is an operator
         // table; `ai_provider_key` (B607) is a both table. `file_reference`
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9.
-        assert_eq!(count(TableKind::Site), 90);
+        // S4 added `template_origin` (site) and `catalogue_definition` (operator).
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 19);
+        assert_eq!(count(TableKind::Operator), 20);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }
