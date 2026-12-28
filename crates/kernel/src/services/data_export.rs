@@ -285,7 +285,7 @@ pub(crate) async fn write_document(
     for (field, query) in [
         (
             "items",
-            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,COALESCE((SELECT t.has_title FROM item_type t WHERE t.type=item.type),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND kind<>1 AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
+            "SELECT to_jsonb(entry) FROM (SELECT id,current_revision_id,type,title,status,created,changed,language,fields,COALESCE((SELECT t.has_title FROM item_type t WHERE t.type=item.type),true) AS has_title,COALESCE((SELECT jsonb_agg(f.id) /*FILES*/),'[]'::jsonb) AS file_ids FROM item WHERE author_id=$1 AND /*WORDS*/ AND ($2::uuid IS NULL OR tenant_id=$2) ORDER BY created DESC,id) entry",
         ),
         ("comments", crate::models::comment::EXPORT_SQL),
         (
@@ -300,6 +300,7 @@ pub(crate) async fn write_document(
         write!(out, ",\"{field}\":[")?;
         let query = query
             .replace("/*FILES*/", &crate::content::references::files_of("item"))
+            .replace("/*WORDS*/", crate::content::kind::not_comment_predicate())
             .replace(
                 "/*ON_SITE_COMMENT*/",
                 crate::models::comment::VOTE_IS_ON_SITE_SQL,

@@ -53,6 +53,7 @@ pub mod rules;
 pub mod submission;
 pub mod tag_kind;
 pub mod text_format;
+pub mod translation;
 pub mod type_permissions;
 mod type_registry;
 pub mod unique;

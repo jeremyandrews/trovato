@@ -1,6 +1,6 @@
 # Translations as items
 
-Status: design and part plan (BG167). T1 is done; each other part in
+Status: design and part plan (BG167). T1 and T2 are done; each other part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (kinds, row effects, the
 Kind access step), [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md)
@@ -178,10 +178,17 @@ Every listing that says `kind = 0` is already safe. These say "not a comment"
 `aggregate/mod.rs` reads every row with a `host_id` as a comment, and must say
 `kind = 1`.
 
-To keep this from being found one at a time again, T2 adds
-`content::kind::standalone_predicate()` (`kind NOT IN (1, 8)`, "an item that
-stands on its own") beside `listable_predicate()`, and a test that fails on
-any `kind <> 1` written by hand in `crates/kernel/src`.
+To keep this from being found one at a time again, T2 added
+`content::kind::standalone_predicate()` (`kind NOT IN (1, 7, 8)`, "an item that
+stands on its own", which a menu link does not either) beside `listable_predicate()`, and
+`not_comment_predicate()` (`kind <> 1`) for the rows above that include
+translations. `translation_guard_test.rs` fails on either written by hand in the
+source of a crate or a plugin, or in a new migration.
+
+One place is outside the test's reach, because it compares the name of a kind
+and not its code: the filter of the exported types in
+`config_storage/direct.rs` (`COMMENT_KIND`, `MENU_LINK_KIND`), which T3 must extend to the type
+of a translation.
 
 ## Survey
 
@@ -678,7 +685,7 @@ Each row more is a row in the one table every item is in, so the indexes of
 `item` matter. As they are, a translation enters all of the ones that are not
 partial. T3 rebuilds those that only serve listings with `WHERE kind <> 8`.
 PostgreSQL proves that condition from `kind = 0`, from `kind = 1` and from
-`kind NOT IN (1, 8)`, so every listing still uses them; it does not from
+`kind NOT IN (1, 7, 8)`, so every listing still uses them; it does not from
 `kind <> 1`, which is one more reason for the standalone predicate.
 
 | Page | Statements today | After |
@@ -805,16 +812,19 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    words an old import left without a version survive the next save, and a
    stage's publish over them is a conflict.
 
-2. **T2. One door for translations.**
-   Scope: every write goes through one function of `ItemService` (screens,
-   host functions, config import, demo generator, clone); one overlay function
-   for every reader; `standalone_predicate()` and its guard test. What is
-   stored and what is shown do not change.
+2. **T2. One door for translations.** Done (BG167b).
+   Scope: every write goes through one function of `ItemService`,
+   `write_translation` (screens, host functions, config import, demo generator,
+   clone); one overlay for every reader, `content::translation::overlay`, with
+   its title and its fields as parts for a reader that has only one of them;
+   `standalone_predicate()` and its guard test. What is stored and what is shown
+   do not change.
    Migration: none. Waits on: T1. Used by: all later parts.
    Tests that fail today, `translation_one_door_test.rs`: a config import of a
    translation is refused what the screen is refused (a comment's, the item's
-   own language) and fires `tap_item_update`; the guard finds no handwritten
-   `kind <> 1` and no second writer of the table.
+   own language, words without a title) and fires `tap_item_update` for one it
+   changed; `translation_guard_test.rs`: no handwritten `kind <> 1` and no
+   second writer of the table.
 
 3. **T3. Translations move into items.** Three pull requests, all in one
    release: the kind, the access step with its Lean model and the indexes;
@@ -978,7 +988,7 @@ What a part builds, and what the later parts do with it.
 | Part | Builds | What later parts do with it |
 |---|---|---|
 | T1 | a version for every import | T3 relies on it for history, T6 for conflicts |
-| T2 | the one write function, the overlay function, the predicate | T3 changes where the function writes and adds the rule about shared fields; T5 and T6 add a state and a stage to it; T8 adds blocks to the overlay; T9 uses the predicate |
+| T2 | the one write function, the overlay function, the two predicates | T3 changes where the function writes and adds the rule about shared fields; T5 and T6 add a state and a stage to it; T8 adds blocks to the overlay; T9 uses the predicate |
 | T3 | the kind, the unique index, the access step, `settings.translatable`, `_words`, `source_revision_id`, the view | T4 to T11 use them as they are; T6 gives a language an entry of its own beside its original's; T8 adds blocks to `_words` |
 | T4 | the version screens | T5 adds states to them, T6 the stage's versions, T7 the address, T11 shows them on more kinds |
 | T5 | drafts and states | T6 carries them on a stage, T11 on more kinds |
