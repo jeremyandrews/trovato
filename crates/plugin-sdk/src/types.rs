@@ -3958,6 +3958,123 @@ pub struct Vocabulary {
     pub owner_id: Option<String>,
 }
 
+/// What a plugin sends `vocabulary::find-tags`: which tags of one vocabulary.
+/// A tag that has any of the ids, slugs or labels is found.
+///
+/// `#[non_exhaustive]`: build it with [`FindTagsRequest::new`] and the setters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FindTagsRequest {
+    /// The vocabulary's machine name.
+    pub vocabulary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slugs: Vec<String>,
+    /// Matched whatever their case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+}
+
+impl FindTagsRequest {
+    /// Nothing yet, of `vocabulary`.
+    pub fn new(vocabulary: impl Into<String>) -> Self {
+        Self {
+            vocabulary: vocabulary.into(),
+            ids: Vec::new(),
+            slugs: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    /// Find the tags with these ids.
+    #[must_use]
+    pub fn ids(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.ids = ids.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Find the tags with these slugs.
+    #[must_use]
+    pub fn slugs(mut self, slugs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.slugs = slugs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Find the tags with these labels, whatever their case.
+    #[must_use]
+    pub fn labels(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.labels = labels.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// What a plugin sends `vocabulary::add-tag`.
+///
+/// `#[non_exhaustive]`: build it with [`AddTagRequest::new`] and the setters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AddTagRequest {
+    /// The vocabulary's machine name.
+    pub vocabulary: String,
+    pub label: String,
+    /// Lowercase letters, digits and hyphens. The kernel makes one from the
+    /// label when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl AddTagRequest {
+    /// A tag labelled `label` in `vocabulary`.
+    pub fn new(vocabulary: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            vocabulary: vocabulary.into(),
+            label: label.into(),
+            slug: None,
+            description: None,
+        }
+    }
+
+    /// Choose the slug.
+    #[must_use]
+    pub fn slug(mut self, slug: impl Into<String>) -> Self {
+        self.slug = Some(slug.into());
+        self
+    }
+
+    /// Set the description.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+/// A tag as `vocabulary::find-tags` returns it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Tag {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// What `vocabulary::add-tag` returns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AddedTag {
+    #[serde(flatten)]
+    pub tag: Tag,
+    /// Whether this call added it: false when the vocabulary had one under the
+    /// label.
+    pub created: bool,
+}
+
 /// What the kernel sends `tap_vocabulary_owner_access` when a request reaches
 /// an owner route the plugin declared, or a category read route reaches one of
 /// its owners' vocabularies.

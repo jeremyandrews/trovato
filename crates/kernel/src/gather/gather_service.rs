@@ -474,6 +474,12 @@ impl GatherService {
         })
     }
 
+    /// The categories and tags these queries read, as the term screens write
+    /// them.
+    pub fn categories(&self) -> &CategoryService {
+        &self.categories
+    }
+
     /// Call `hook` whenever this server's registry changes: after every
     /// write and every reload (`routes::live` rebuilds its routers there).
     /// The first call wins.
