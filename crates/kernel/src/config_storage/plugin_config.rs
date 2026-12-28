@@ -71,9 +71,9 @@ pub struct PluginConfigSet {
 }
 
 impl PluginConfigSet {
-    /// The plugins in `dirs`, as the server discovers them at boot.
-    pub async fn discover(dirs: &[PathBuf]) -> Self {
-        Self::from_discovered(crate::plugin::PluginRuntime::discover_plugins(dirs).await)
+    /// The plugins on `path`, as the server discovers them at boot.
+    pub async fn discover(path: impl Into<crate::plugin::PluginPath>) -> Self {
+        Self::from_discovered(crate::plugin::PluginRuntime::discover_plugins(path).await)
     }
 
     /// Wrap an already discovered set of plugins.

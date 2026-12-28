@@ -1284,7 +1284,7 @@ async fn render_field_list(
             values,
             category_options(state).await,
             state.field_kinds(),
-            state.is_plugin_enabled("trovato_page_builder"),
+            state.is_plugin_enabled(crate::plugin::names::PAGE_BUILDER),
         ),
         errors,
     )

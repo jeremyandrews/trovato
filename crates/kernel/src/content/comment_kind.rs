@@ -106,7 +106,7 @@ const MAX_MOVED_KEY: usize = 2_600;
 const MAX_ROUNDS: usize = 10;
 
 /// The reserved queue owner of the deletes a request leaves behind.
-pub const QUEUE_PLUGIN: &str = "__kernel_comment_delete";
+pub const QUEUE_PLUGIN: &str = crate::plugin::names::KERNEL_COMMENT_DELETE;
 /// The one queue of [`QUEUE_PLUGIN`].
 pub const QUEUE_NAME: &str = "comment_delete";
 

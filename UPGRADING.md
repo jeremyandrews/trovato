@@ -7,6 +7,73 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A plugin whose name is not its own does not load
+
+**Who this affects:** a site that runs plugins of its own, or a changed copy of a
+plugin that ships with Trovato. A site with only the shipped plugins changes
+nothing.
+
+**What changed:** a plugin's name is checked where it is found, and a plugin is
+refused when
+
+- its name is not 2 to 40 lowercase letters, digits and underscores starting with
+  a letter, or its directory, its manifest file and the `name` in the manifest are
+  not one name;
+- its name is one the kernel uses for itself (`kernel`, `core`, `system`, `admin`,
+  `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
+  `oauth`, `search`, `static`, `user`, or anything starting with `_` or
+  `kernel_`);
+- its name starts with `trovato_` or `test_`, or is `ritrovo_importer`, and it is
+  not in the **first** directory of `PLUGINS_DIR`;
+- another directory of `PLUGINS_DIR` has a plugin of the same name. Then **both**
+  are refused, also when one of them shipped with Trovato. The later one used to
+  win.
+
+A refused plugin does not run: its pages and taps are gone. The server starts, the
+other plugins run, and the plugin stays installed and enabled with its data, so it
+works again once the cause is gone. `/admin/plugins`, `trovato plugin list` and the
+log say why each one was refused. When the refused plugin fills a provider slot
+(`SLOT_...`), that slot does not work until then.
+
+**Find out before you upgrade.** The new release can check your plugins without a
+database and without changing anything. Give it your own `PLUGINS_DIR`:
+
+```sh
+PLUGINS_DIR=/path/to/plugins:/path/to/site-plugins trovato plugin check
+```
+
+With the container image, mount your plugins where your install does:
+
+```sh
+docker run --rm -v /path/to/site-plugins:/plugins-extra:ro \
+  -e PLUGINS_DIR=/app/plugins:/plugins-extra \
+  ghcr.io/jeremyandrews/trovato:<new version> ./trovato plugin check
+```
+
+It prints each plugin that would not load with its directory and what to do, and
+fails when there is one.
+
+**What to do:**
+
+- **You replace a shipped plugin on purpose,** or run one with a `trovato_`,
+  `test_` or `ritrovo_importer` name from your own directory: list the names in
+  the new setting, comma separated. The later directory then wins, as before.
+  Give the command above the setting too, to see that it is enough. The release
+  you run now ignores it, so you can set it before the upgrade.
+
+  ```sh
+  PLUGIN_OVERRIDES=trovato_blog,ritrovo_importer
+  ```
+
+- **`PLUGINS_DIR` lists your directory first:** put the directory of the shipped
+  plugins first. The first one counts as the shipped one.
+- **Only the directory or the file has another name:** rename it to the `name` in
+  the manifest. Nothing stored changes.
+- **The name itself is refused:** the plugin needs another one, and what it stored
+  is kept under the old one. Its status, migrations, settings, permissions and
+  waiting queue jobs do not move by themselves, so rename it on a copy of the
+  site first.
+
 ## The development database role is not a superuser
 
 **Who this affects:** you develop or test Trovato on the PostgreSQL of

@@ -255,11 +255,14 @@ const RESERVED_PATH: &str = "the path is under a kernel reserved prefix and not 
 /// prefix)`. Each plugin keeps these and nothing else; every other plugin
 /// path under a reserved prefix has to sit under a segment naming its plugin
 /// ([`names_plugin`]). The inventory is in the B364 pull request.
-const RESERVED_GRANTS: &[(&str, &str)] = &[
-    ("trovato_book", "/admin/structure/books"),
-    ("trovato_groups", "/admin/structure/group-types"),
-    ("trovato_oidc_login", "/admin/config/external-login"),
-    ("test_plugin_api", "/admin/tpa"),
+pub(crate) const RESERVED_GRANTS: &[(&str, &str)] = &[
+    (crate::plugin::names::BOOK, "/admin/structure/books"),
+    (crate::plugin::names::GROUPS, "/admin/structure/group-types"),
+    (
+        crate::plugin::names::OIDC_LOGIN,
+        "/admin/config/external-login",
+    ),
+    (crate::plugin::names::TEST_PLUGIN_API, "/admin/tpa"),
 ];
 
 /// Whether `path` (declared or axum syntax) is `prefix` or below it.

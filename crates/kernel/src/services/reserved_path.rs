@@ -41,6 +41,16 @@ const RESERVED_PREFIXES: &[&str] = &[
     "/.well-known/oauth-authorization-server",
 ];
 
+/// The first segment of each path in [`RESERVED_PREFIXES`]: names no plugin
+/// may have ([`crate::plugin::names`]).
+#[cfg(test)]
+pub(crate) fn first_segments() -> Vec<&'static str> {
+    RESERVED_PREFIXES
+        .iter()
+        .filter_map(|prefix| prefix.split('/').nth(1))
+        .collect()
+}
+
 /// Whether `path` itself, taken literally, is a kernel system path.
 ///
 /// No language prefix is stripped here; [`is_reserved`] does that, against

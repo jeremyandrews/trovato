@@ -90,9 +90,17 @@ fn plain_name(machine: &str) -> String {
     }
 }
 
+/// The plugins a site can be offered: enabled network wide, without the ones
+/// that did not load, which run nowhere.
+fn catalogue(state: &AppState) -> std::collections::HashSet<String> {
+    let mut plugins = state.network_enabled_plugins();
+    plugins.retain(|plugin| !state.plugin_did_not_load(plugin));
+    plugins
+}
+
 fn rows(state: &AppState, site: uuid::Uuid) -> Vec<Row> {
     let loaded = state.plugin_runtime().plugins();
-    site_plugins::offered_to(site, &state.network_enabled_plugins())
+    site_plugins::offered_to(site, &catalogue(state))
         .into_iter()
         .map(|offered| Row {
             label: plain_name(&offered.plugin),
@@ -205,7 +213,7 @@ async fn switch(
     let result = crate::plugin::lifecycle::switch_by_member(
         state,
         &viewer,
-        &state.network_enabled_plugins(),
+        &catalogue(state),
         &plugin,
         enabled,
     )

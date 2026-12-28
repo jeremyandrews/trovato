@@ -174,6 +174,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e COOKIE_SECURE=never \
   -e CRON_INTERVAL_SECS=30 \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -e TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates \
   -e STATIC_DIR=/var/lib/ritrovo/index:/app/static:/ritrovo/docs/tutorial/static \
   -e UPLOADS_DIR=/var/lib/ritrovo/uploads \
@@ -189,6 +190,10 @@ The new settings:
   read-only, at `/ritrovo`.
 - `PLUGINS_DIR` and `TEMPLATES_DIR` add Ritrovo's plugins and templates after
   the kernel's.
+- `PLUGIN_OVERRIDES=ritrovo_importer` lets the importer load from Ritrovo's
+  directory. The kernel gives that name access to content tables other plugins
+  do not have, so by itself it loads only from the kernel's own directory. A
+  release from before the setting ignores it.
 - `STATIC_DIR` is the one list whose order is not "kernel first, Ritrovo last".
   Its first entry is where the kernel writes the search index it builds, so it
   has to be a writable volume. The other two entries are read-only.

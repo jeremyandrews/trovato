@@ -482,7 +482,7 @@ machine and connects to the site's Postgres and Redis directly.
    A token can do anything its account can, so never make one as `admin`, and
    revoke it when you are done.
 
-The server takes four variables, and the token file as `--token-file
+The server takes five variables, and the token file as `--token-file
 ~/.ritrovo-mcp/token`. In a shell, type them unquoted, so `~` expands:
 
 | Variable | Value |
@@ -491,6 +491,7 @@ The server takes four variables, and the token file as `--token-file
 | `REDIS_URL` | `redis://127.0.0.1:56380/0` |
 | `TEMPLATES_DIR` | `~/.ritrovo-mcp/kernel-templates:<your checkout>/docs/tutorial/templates` |
 | `PLUGINS_DIR` | `~/.ritrovo-mcp/kernel-plugins:~/.ritrovo-mcp/ritrovo-plugins` |
+| `PLUGIN_OVERRIDES` | `ritrovo_importer` |
 
 Check that it starts, from inside your `ritrovo/` checkout. The server talks to
 its client on standard input; this gives it an empty one, so it stops at once:
@@ -500,6 +501,7 @@ DATABASE_URL=postgres://trovato:trovato@127.0.0.1:55433/ritrovo \
   REDIS_URL=redis://127.0.0.1:56380/0 \
   TEMPLATES_DIR=~/.ritrovo-mcp/kernel-templates:$PWD/docs/tutorial/templates \
   PLUGINS_DIR=~/.ritrovo-mcp/kernel-plugins:~/.ritrovo-mcp/ritrovo-plugins \
+  PLUGIN_OVERRIDES=ritrovo_importer \
   trovato-mcp --token-file ~/.ritrovo-mcp/token < /dev/null
 ```
 

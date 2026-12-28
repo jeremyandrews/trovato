@@ -26,7 +26,7 @@ use super::record::BookPageRecord;
 use super::{ImportFailed, Outcome, Run, SiteTable, refuse_other_site, require_id};
 
 /// The plugin whose table this is.
-const PLUGIN: &str = "trovato_book";
+const PLUGIN: &str = crate::plugin::names::BOOK;
 
 /// Refuse a run on a site where the plugin does not run: its table holds one
 /// site's outline only where the plugin is enabled, and a record would put a

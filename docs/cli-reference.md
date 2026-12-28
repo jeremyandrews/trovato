@@ -27,7 +27,8 @@ account; the content importer keeps each record's own author.
 | `trovato` / `trovato serve` | Start the HTTP server. |
 | `trovato migrate` | Apply pending kernel and plugin migrations. |
 | `trovato plugin new <name>` | Scaffold a plugin under `plugins/`. |
-| `trovato plugin list` | List discovered plugins and their status. |
+| `trovato plugin list` | List discovered plugins and their status, then the plugins that do not load and why. |
+| `trovato plugin check` | Say which plugins on the search path would not load, and why, from `PLUGINS_DIR` and `PLUGIN_OVERRIDES` alone: it needs no database or Redis and writes nothing. Fails when one would not load, so it can run with a new release before an upgrade. |
 | `trovato plugin install <name>` | Run a plugin's migrations and enable it: its `tap_install`, then `tap_enable`, run. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart), calling its `tap_enable` (after its pending migrations, and `tap_install` on a first enable) or `tap_disable`. A failed `tap_enable` leaves it disabled and is the command's error; a failed `tap_disable` is printed and the plugin is disabled anyway. When the plugins cannot be loaded, `disable` still stores the plugin disabled, without its `tap_disable`, and says so. |

@@ -3,6 +3,8 @@
 //! Determines which plugins should be auto-enabled on first install and which
 //! kernel routes should be conditionally registered based on plugin status.
 
+use super::names;
+
 /// Compute whether a newly-discovered plugin should be auto-enabled.
 ///
 /// A plugin is enabled on first install only if:
@@ -29,47 +31,47 @@ pub fn should_auto_enable(
 /// single source of truth for route registration.
 pub const GATED_ROUTE_PLUGINS: &[GatedPlugin] = &[
     GatedPlugin {
-        name: "trovato_categories",
+        name: names::CATEGORIES,
         description: "Category and tag admin UI + API routes",
     },
     GatedPlugin {
-        name: "trovato_comments",
+        name: names::COMMENTS,
         description: "Comment moderation admin UI + API routes",
     },
     GatedPlugin {
-        name: "trovato_content_locking",
+        name: names::CONTENT_LOCKING,
         description: "Content lock API routes",
     },
     GatedPlugin {
-        name: "trovato_content_translation",
+        name: names::CONTENT_TRANSLATION,
         description: "Content translation admin UI routes",
     },
     GatedPlugin {
-        name: "trovato_image_styles",
+        name: names::IMAGE_STYLES,
         description: "Image style derivative routes",
     },
     GatedPlugin {
-        name: "trovato_oidc_login",
+        name: names::OIDC_LOGIN,
         description: "External identity login",
     },
     GatedPlugin {
-        name: "trovato_oauth2",
+        name: names::OAUTH2,
         description: "OAuth2 authorization routes",
     },
     GatedPlugin {
-        name: "trovato_block_editor",
+        name: names::BLOCK_EDITOR,
         description: "Block editor upload and preview API routes",
     },
     GatedPlugin {
-        name: "trovato_audit_log",
+        name: names::AUDIT_LOG,
         description: "Audit log report",
     },
     GatedPlugin {
-        name: "trovato_redirects",
+        name: names::REDIRECTS,
         description: "Redirect admin UI + API routes",
     },
     GatedPlugin {
-        name: "trovato_webhooks",
+        name: names::WEBHOOKS,
         description: "Webhook endpoint admin UI routes",
     },
 ];
