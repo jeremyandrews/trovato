@@ -121,7 +121,7 @@ pub struct FieldIndexStatus {
 }
 
 /// The index state of every field of `item_type` that has one, with build
-/// progress: the fill's slices, then PostgreSQL's own ([`build_progress`]).
+/// progress: the fill's slices, then PostgreSQL's own.
 pub async fn statuses(pool: &PgPool, item_type: &str) -> Result<Vec<FieldIndexStatus>> {
     #[derive(sqlx::FromRow)]
     struct Row {
