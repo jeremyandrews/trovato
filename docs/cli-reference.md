@@ -102,6 +102,10 @@ exits 0, or exits nonzero on any failure.
   transaction rolls back. It does not apply to the wait for another run, which polls
   the lock. A `-- no-transaction` kernel migration (a concurrent index build)
   runs without it, and it is put back for every other migration.
+- One statement of a plugin's migration may run for 30 minutes
+  (`PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`); past that the plugin's migrations
+  roll back and the command fails. The kernel's own migrations have no such
+  limit.
 - `--lock-attempts <N>` (default 20) and `--retry-backoff-ms <MS>` (default
   100): a statement cancelled on the lock timeout is tried again in a fresh
   transaction, after a random wait up to the backoff, which doubles each try

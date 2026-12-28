@@ -7,6 +7,67 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A plugin's calls have limits on rows, bytes, locks and instructions
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that reads a very long table in one call, holds or waits for locks, or
+computes for a long time. The plugins shipped with Trovato are not affected.
+There is no downtime and no data changes.
+
+**What changed:**
+
+| Setting | Default | A plugin past it |
+|---|---|---|
+| `PLUGIN_LIMIT_QUERY_ROWS` | 10,000 rows from one SQL statement | gets -89 (`ERR_DB_RESULT_TOO_LARGE`) and no rows; a write is rolled back |
+| `PLUGIN_LIMIT_QUERY_BYTES` | 16 MB from one SQL statement | the same |
+| `PLUGIN_LOCK_TIMEOUT_MS` | 2,000 ms waiting for a lock | gets -12 (`ERR_SQL_FAILED`); before, it waited as long as the statement may run, 5 or 30 seconds |
+| `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` | 1,800 s for one statement of its migration | the migration rolls back; before, it had no limit |
+| `PLUGIN_ENABLE_FUEL` | on, was off | see the next two |
+| `PLUGIN_FUEL_LIMIT` | 10,000,000,000 instructions in one call | the call ends with an error |
+| `PLUGIN_BACKGROUND_FUEL_LIMIT` | 150,000,000,000 for cron, queue jobs and timers | the same, and a queue job is not tried again |
+
+`PLUGIN_BACKGROUND_FUEL_LIMIT` follows your other settings when it is not set: it is
+1,000,000,000 for each second of `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS`, and never
+less than `PLUGIN_FUEL_LIMIT`. A zero for either fuel limit is the default now, not
+no fuel.
+
+A semantic search still returns as many candidates as
+`GATHER_SEMANTIC_SEARCH_MAX` allows, also above the row limit.
+
+A setting that a plugin's migration changes with `SET` no longer reaches the
+plugins after it.
+
+**Find out before you upgrade.** Turn fuel on in the release you run now
+(`PLUGIN_ENABLE_FUEL=true`), use the site for a while, and look for
+`all fuel consumed` in the log. For rows, look at each `query_raw` and
+`db::select` of the plugin that has no `LIMIT`, and count the rows of its table. If
+a plugin's upgrade rewrites a table that takes longer than 30 minutes, raise the
+migration setting first.
+
+**After the upgrade** the log line `plugin query refused` names the plugin, the
+limit and the statement.
+
+**What to do instead:** read a page at a time
+([docs/plugin-development.md](docs/plugin-development.md#limits-on-what-a-call-reads-and-waits)).
+Until the plugin does, raise the setting.
+
+**Your database server:** the temporary files of one session should have a limit
+as well, so that one query cannot fill the disk. Only a superuser can set it. A new
+volume of `docker-compose.yml` has it. For one that exists:
+
+```sh
+docker compose up -d postgres
+docker compose exec postgres psql -U trovato -d trovato \
+  -f /docker-entrypoint-initdb.d/10-role-limits.sql
+```
+
+Then restart the kernel. On a server of your own, a superuser that runs
+`docker/postgres/init/10-role-limits.sql` sets the limit for itself: name the role of
+your `DATABASE_URL` in place of `CURRENT_USER`. Building an index on
+a very large table uses temporary files too: raise the limit for that. On Amazon
+RDS nobody is a superuser, so set `temp_file_limit` (in kB, `4194304`) in the
+instance's parameter group; `deploy/aws` does.
+
 ## A plugin's raw SQL calls only listed functions
 
 **Who this affects:** a site that runs a plugin of its own, or one from another

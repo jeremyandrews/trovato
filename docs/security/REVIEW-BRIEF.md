@@ -70,7 +70,12 @@ variable with a documented fallback (`config.rs:120-192`):
 | Tap epoch deadline | 10 s | **none** |
 | Invoke epoch deadline | 10 s | **none** |
 | Background tap deadline | 150 s | `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` |
-| Fuel | **off** | `PLUGIN_ENABLE_FUEL`, `PLUGIN_FUEL_LIMIT` |
+| Fuel | 10,000,000,000 a call | `PLUGIN_ENABLE_FUEL`, `PLUGIN_FUEL_LIMIT` |
+| Fuel, background tap | 150,000,000,000 a call | `PLUGIN_BACKGROUND_FUEL_LIMIT` |
+| Rows one SQL statement returns | 10,000 | `PLUGIN_LIMIT_QUERY_ROWS` |
+| Bytes one SQL statement returns | 16 MB | `PLUGIN_LIMIT_QUERY_BYTES` |
+| Wait of an SQL statement for a lock | 2 s | `PLUGIN_LOCK_TIMEOUT_MS` |
+| One statement of a plugin's migration | 30 min | `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` |
 
 *Invariant:* a plugin cannot exhaust host memory or CPU, and a breach is
 attributed to the plugin rather than failing anonymously. Growth breaches raise
@@ -80,9 +85,20 @@ a trap carrying the plugin name (`limits.rs:165-198`).
 only**. Time parked in a host call is credited back
 (`tap/dispatcher.rs:364-377`), by design, labelled F-WALLCLOCK. Per host call
 bounds exist separately (database 5 s, HTTP transfer budget 60 s), but a plugin
-looping over slow host calls has no single overall deadline. Fuel being off by
-default means epoch interruption is the only CPU bound in the shipped
-configuration.
+looping over slow host calls has no single overall deadline. Fuel is on by
+default (B365), so a call has two CPU bounds: a time, checked once a second, and
+a number of instructions, which does not depend on how busy the machine is.
+
+*Invariant:* a statement of a plugin's `db` call that returns more rows or bytes
+than its limit is refused, and a write rolled back, before the rest is read; its
+connection is closed, not returned to the pool with rows still to come
+(`host/db.rs`, `Reader`). The row that passes the limit is held once, by the
+database driver, before it is counted, so one value of up to PostgreSQL's 1 GB
+can be in memory for a moment, once for each call that asks for one. A JSON
+value over 64 KB is copied as text, never taken apart. The `query` interface has
+a reader of its own, bounded by its page of at most 100 rows and a statement
+timeout of 5 seconds, and not by bytes. A callee of `invoke` has a budget of its
+own, so what bounds a chain of them is the request's wall clock.
 
 **Capability model.** A plugin ships `{name}.info.toml` with a `[capabilities]`
 table parsed into six fields (`info_parser.rs:158-251`), every one deny by
@@ -880,8 +896,8 @@ and never a `Component`. RUSTSEC-2026-0325: not reachable, the host linker
 defines no tags and rejects imports outside the declared kernel interfaces and
 `wasi_snapshot_preview1`. RUSTSEC-2026-0326: not reachable, there is no
 `try_call` anywhere. RUSTSEC-2026-0315: reachable only with
-`PLUGIN_ENABLE_FUEL=true`, which is off by default, and epoch interruption
-bounds CPU regardless. RUSTSEC-2026-0316: not reachable, component model only.
+`PLUGIN_ENABLE_FUEL=true`, which was off by default then and is on since B365,
+and epoch interruption bounds CPU regardless. RUSTSEC-2026-0316: not reachable, component model only.
 Each is a claim to check rather than a result to trust, like everything else in
 this brief.
 
