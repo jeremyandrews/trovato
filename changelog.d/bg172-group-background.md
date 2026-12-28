@@ -1,0 +1,1 @@
+A plugin's cron job or queue worker can use the `group-api` host calls: it can list the members of a group, for example to mail them. Until now every one of these calls answered -10 there. As in any other background work, it may read and change no membership.
