@@ -27,13 +27,13 @@ use uuid::Uuid;
 const TOO_LARGE: i64 = ERR_DB_RESULT_TOO_LARGE as i64;
 const FAILED: i64 = ERR_SQL_FAILED as i64;
 
-/// The policy of a plugin with raw SQL whose one table is `table`.
-fn policy(table: &str) -> DbPolicy {
+/// The policy of the plugin `name`, with raw SQL whose one table is `table`.
+fn policy(name: &str, table: &str) -> DbPolicy {
     let manifest = format!(
-        "name = \"b365_limits\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n[capabilities]\n\
+        "name = \"{name}\"\ndescription = \"probe\"\nversion = \"0.1.0\"\n[capabilities]\n\
          host_interfaces = [\"db\"]\nraw_sql = true\ndb_tables = [\"{table}\"]\n"
     );
-    let info = PluginInfo::parse_str(&manifest, Path::new("b365_limits.info.toml"))
+    let info = PluginInfo::parse_str(&manifest, Path::new(&format!("{name}.info.toml")))
         .expect("the manifest parses");
     DbPolicy::derive(&info, Path::new("/nonexistent"))
 }
@@ -71,7 +71,7 @@ impl Plugin {
             .await
             .expect("a pool of one");
         Self {
-            policy: policy(&table),
+            policy: policy("b365_limits", &table),
             pool,
             table,
             limits,
@@ -482,5 +482,137 @@ fn a_write_whose_commit_fails_is_an_error() {
             FAILED
         );
         assert_eq!(plugin.stored().await, 1);
+    });
+}
+
+/// A long JSON value reaches the plugin whole and as it was written: taking it
+/// apart would hold many times its size.
+#[test]
+fn a_long_json_value_is_handed_over_as_written() {
+    run_test(async {
+        let plugin = Plugin::new(ResourceLimits::default()).await;
+        let long = |ty: &str| {
+            format!("SELECT ('[' || repeat('{{\"a\":  1.50}},', 10000) || '0]')::{ty} AS j, 7 AS n")
+        };
+        let mut expected = vec![json!({"a": 1.5}); 10_000];
+        expected.push(json!(0));
+        for ty in ["json", "jsonb"] {
+            let answer = plugin.query(&long(ty)).await;
+            assert!(answer.0 > 0, "{ty}: {}", answer.0);
+            assert_eq!(answer.1, json!([{"j": expected.clone(), "n": 7}]), "{ty}");
+        }
+        let (_, body) = plugin.call("query-raw", &[&long("json"), "[]"], true).await;
+        assert!(body.contains("{\"a\":  1.50}"), "{}", &body[..80]);
+        // A short one, and a name given twice, are as ever.
+        assert_eq!(
+            plugin
+                .query("SELECT '{\"a\":  [1, null]}'::json AS j, 1 AS n, 2 AS n")
+                .await
+                .1,
+            json!([{"j": {"a": [1, null]}, "n": 2}])
+        );
+    });
+}
+
+/// What a trigger of the plugin's sets neither stays on the connection nor
+/// lifts the limits of the batch's later ops.
+#[test]
+fn a_trigger_that_changes_settings_changes_them_for_nobody_else() {
+    run_test(async {
+        let app = shared_app().await;
+        let plugin = Plugin::new(ResourceLimits {
+            query_lock_timeout_ms: 200,
+            ..ResourceLimits::default()
+        })
+        .await;
+        let table = plugin.table.as_str();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "CREATE FUNCTION {table}_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               PERFORM set_config('lock_timeout', '0', false); \
+               PERFORM set_config('statement_timeout', '0', false); \
+               PERFORM set_config('work_mem', '1234kB', false); \
+               RETURN NEW; END $$; \
+             CREATE TRIGGER t BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_f()"
+        )))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let (db, function) = (app.db.clone(), format!("{table}_f"));
+        common::defer_cleanup(move || async move {
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP FUNCTION IF EXISTS {function} CASCADE"
+            )))
+            .execute(&db)
+            .await
+            .ok();
+        });
+        let settings = || async {
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT current_setting('lock_timeout'), current_setting('statement_timeout'), \
+                 current_setting('work_mem')",
+            )
+            .fetch_one(&plugin.pool)
+            .await
+            .unwrap()
+        };
+        let before = settings().await;
+        let insert = format!("INSERT INTO {table} (id) VALUES (1)");
+        assert_eq!(plugin.execute(&insert).await, 1);
+        assert_eq!(settings().await, before);
+
+        let mut holder = app.db.begin().await.unwrap();
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT id FROM {table} WHERE id = 1 FOR UPDATE"
+        )))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+        let ops = json!([
+            {"op": "insert", "table": table, "data": {"id": 2}},
+            {"op": "delete", "table": table, "where": {"id": 1}},
+        ])
+        .to_string();
+        let started = Instant::now();
+        assert_eq!(plugin.call("batch", &[&ops], true).await.0, FAILED);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the second op waited {:?}",
+            started.elapsed()
+        );
+        holder.rollback().await.unwrap();
+        assert_eq!(settings().await, before);
+        assert_eq!(plugin.stored().await, 1);
+    });
+}
+
+/// A candidate pool the operator made larger than the row limit is answered in
+/// full: the kernel wrote that statement and bounds it itself.
+#[test]
+fn a_similarity_search_may_return_what_it_asked_for() {
+    run_test(async {
+        let app = shared_app().await;
+        if !common::semantic::pgvector_available(&app.db).await {
+            println!("pgvector unavailable: skipping the similarity search test");
+            return;
+        }
+        let mut plugin = Plugin::new(within(2, 16 * MIB)).await;
+        let table = plugin.table.clone();
+        plugin.policy = policy("trovato_semantic", &table);
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD item_id uuid, ADD model text, ADD embedding vector(2), \
+             ADD tenant_id uuid; \
+             INSERT INTO {table} (id, item_id, model, embedding) \
+             SELECT n, gen_random_uuid(), 'm', '[1,2]' FROM generate_series(1, 5) AS n"
+        )))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let ask = json!({"table": table, "vector": [1.0, 2.0], "model": "m", "limit": 5});
+        let found = rows(
+            plugin
+                .call("similarity-search", &[&ask.to_string()], true)
+                .await,
+        );
+        assert_eq!(found.1.as_array().map(Vec::len), Some(5), "{}", found.0);
     });
 }

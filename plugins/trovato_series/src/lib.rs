@@ -6,6 +6,7 @@
 
 use serde::Deserialize;
 use trovato_sdk::host;
+use trovato_sdk::host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED;
 use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
 
@@ -17,14 +18,15 @@ struct SeriesSibling {
     created: i64,
 }
 
-/// How many parts of a series one query reads: few enough that long titles fit
-/// the answer, so that a series of any length is read whole.
+/// How many parts of a series one query reads. Titles long enough that so many
+/// do not fit the answer are read in smaller pages.
 const PAGE: usize = 500;
 
 /// Every published part of the series `title`, oldest first, read a page at a
 /// time. `None` when a query fails, which is logged.
 fn series_parts(title: &str) -> Option<Vec<SeriesSibling>> {
     let mut parts: Vec<SeriesSibling> = Vec::new();
+    let mut limit = PAGE;
     loop {
         // The part the page before ended at; before the first, none is.
         let (created, id) = parts
@@ -47,11 +49,15 @@ fn series_parts(title: &str) -> Option<Vec<SeriesSibling>> {
                 serde_json::json!(title),
                 serde_json::json!(created),
                 serde_json::json!(id),
-                serde_json::json!(PAGE),
+                serde_json::json!(limit),
             ],
         );
         let page: Vec<SeriesSibling> = match answer {
             Ok(json) => serde_json::from_str(&json).ok()?,
+            Err(code) if code == ERR_SDK_OUTPUT_BUFFER_EXCEEDED && limit > 1 => {
+                limit /= 2;
+                continue;
+            }
             Err(code) => {
                 host::log(
                     "warn",
@@ -61,7 +67,7 @@ fn series_parts(title: &str) -> Option<Vec<SeriesSibling>> {
                 return None;
             }
         };
-        let last = page.len() < PAGE;
+        let last = page.len() < limit;
         parts.extend(page);
         if last {
             return Some(parts);

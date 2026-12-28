@@ -128,9 +128,11 @@ plugin and the limit.
 | `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` | `1800` | How long one statement of a plugin's migration may run, in seconds. Raise it before you upgrade a plugin that rewrites a very large table. |
 | `PLUGIN_ENABLE_FUEL` | `true` | Whether the instructions a plugin runs are counted. Off, only the time limit stops a plugin that never ends. |
 | `PLUGIN_FUEL_LIMIT` | `10000000000` | The instructions one call may run. |
-| `PLUGIN_BACKGROUND_FUEL_LIMIT` | `150000000000` | The same for background work: cron, queue jobs, timers and installing. |
+| `PLUGIN_BACKGROUND_FUEL_LIMIT` | `150000000000` | The same for background work: cron, queue jobs, timers and installing. Unset, it is 1,000,000,000 for each second of `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` (150), and never less than `PLUGIN_FUEL_LIMIT`. |
 
-A zero for one of the first four reads as the default. The memory and time limits
+A zero for any of these numbers reads as the default. A value is in memory once
+before it is counted, so one row of 1 GB, the most PostgreSQL sends, takes 1 GB for a
+moment in each call that asks for it. The memory and time limits
 are in `crates/kernel/src/config.rs` (`PluginConfig::from_env`).
 
 `.env.example` is the fuller reference, including the `POSTGRES_*` and

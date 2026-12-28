@@ -169,8 +169,10 @@ impl crate::plugin::PluginConfig {
     /// - `PLUGIN_LIMIT_INSTANCES` (default 1) — instances per `Store`.
     /// - `PLUGIN_ENABLE_FUEL` (default true): fuel metering.
     /// - `PLUGIN_FUEL_LIMIT` (default 10_000_000_000) — per-`Store` fuel budget.
-    /// - `PLUGIN_BACKGROUND_FUEL_LIMIT` (default 150_000_000_000): the budget of a
-    ///   background tap.
+    ///   Zero reads as the default.
+    /// - `PLUGIN_BACKGROUND_FUEL_LIMIT`: the budget of a background tap. The
+    ///   default is 1_000_000_000 for each second of its deadline (so
+    ///   150_000_000_000), and never less than `PLUGIN_FUEL_LIMIT`.
     /// - `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` (default 150) — epoch budget for
     ///   a background tap, and so the longest a single queue job may burn CPU.
     ///
@@ -203,6 +205,17 @@ impl crate::plugin::PluginConfig {
         let cfg_defaults = Self::default();
         let lim_defaults = ResourceLimits::default();
         let lookup: Lookup<'_> = &lookup;
+        let fuel_limit =
+            parse_positive_u64_or(lookup, "PLUGIN_FUEL_LIMIT", lim_defaults.fuel_limit);
+        // A site that gave its background taps more time, or every call more
+        // fuel, gets the fuel that goes with it.
+        let background_fuel = parse_or(
+            lookup,
+            "PLUGIN_BACKGROUND_TAP_DEADLINE_SECS",
+            lim_defaults.background_tap_epoch_deadline_secs,
+        )
+        .saturating_mul(1_000_000_000)
+        .max(fuel_limit);
         Self {
             max_instances: parse_or(lookup, "PLUGIN_MAX_INSTANCES", cfg_defaults.max_instances),
             max_memory_pages: parse_or(
@@ -229,11 +242,11 @@ impl crate::plugin::PluginConfig {
                     lim_defaults.max_instances,
                 ),
                 enable_fuel: parse_bool_or(lookup, "PLUGIN_ENABLE_FUEL", lim_defaults.enable_fuel),
-                fuel_limit: parse_or(lookup, "PLUGIN_FUEL_LIMIT", lim_defaults.fuel_limit),
-                background_fuel_limit: parse_or(
+                fuel_limit,
+                background_fuel_limit: parse_positive_u64_or(
                     lookup,
                     "PLUGIN_BACKGROUND_FUEL_LIMIT",
-                    lim_defaults.background_fuel_limit,
+                    background_fuel,
                 ),
                 query_max_rows: parse_positive_u64_or(
                     lookup,
@@ -350,6 +363,20 @@ mod tests {
         assert_eq!(config.limits.migration_statement_timeout_secs, 1_800);
     }
 
+    /// Background taps that were given more time, or a site that gave every
+    /// call more fuel, need no second setting.
+    #[test]
+    fn background_fuel_follows_the_deadline_and_the_fuel_of_a_call() {
+        let fuel = |vars: &[(&str, &str)]| from_map(vars).limits.background_fuel_limit;
+        let time = ("PLUGIN_BACKGROUND_TAP_DEADLINE_SECS", "1800");
+        assert_eq!(fuel(&[time]), 1_800_000_000_000);
+        assert_eq!(
+            fuel(&[("PLUGIN_FUEL_LIMIT", "500000000000")]),
+            500_000_000_000
+        );
+        assert_eq!(fuel(&[time, ("PLUGIN_BACKGROUND_FUEL_LIMIT", "7")]), 7);
+    }
+
     /// PostgreSQL reads a timeout of zero as none, and zero rows would refuse
     /// every answer: neither is a limit anyone meant.
     #[test]
@@ -359,7 +386,11 @@ mod tests {
             ("PLUGIN_LIMIT_QUERY_BYTES", "0"),
             ("PLUGIN_LOCK_TIMEOUT_MS", "0"),
             ("PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS", "0"),
+            ("PLUGIN_FUEL_LIMIT", "0"),
+            ("PLUGIN_BACKGROUND_FUEL_LIMIT", "0"),
         ]);
+        assert_eq!(zero.limits.fuel_limit, 10_000_000_000);
+        assert_eq!(zero.limits.background_fuel_limit, 150_000_000_000);
         assert_eq!(zero.limits.query_max_rows, 10_000);
         assert_eq!(zero.limits.query_max_bytes, 16 * 1024 * 1024);
         assert_eq!(zero.limits.query_lock_timeout_ms, 2_000);

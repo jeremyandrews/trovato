@@ -64,6 +64,7 @@
 use std::collections::{HashMap, HashSet};
 
 use trovato_sdk::host;
+use trovato_sdk::host_errors::ERR_SDK_OUTPUT_BUFFER_EXCEEDED;
 use trovato_sdk::prelude::*;
 use trovato_sdk::render::escape_html;
 use trovato_sdk::types::{ApiRequest, ApiResponse, MenuRoute};
@@ -876,13 +877,13 @@ fn load_book_all(book_id: &str) -> Vec<Page> {
          WHERE bp.book_id = $1::uuid \
            AND (bp.weight::bigint, i.title, bp.item_id) > ($2, $3, $4::uuid) \
          ORDER BY bp.weight, i.title, bp.item_id LIMIT $5",
-        |last| {
+        |last, limit| {
             vec![
                 serde_json::json!(book_id),
                 last.map_or(serde_json::json!(i64::MIN), |row| row["weight"].clone()),
                 last.map_or(serde_json::json!(""), |row| row["title"].clone()),
                 last.map_or(serde_json::json!(Uuid::nil()), |row| row["item_id"].clone()),
-                serde_json::json!(ROWS_PER_READ),
+                serde_json::json!(limit),
             ]
         },
     );
@@ -978,12 +979,12 @@ fn load_books() -> Vec<BookSummary> {
          FROM book_page bp JOIN item i ON i.id = bp.book_id \
          WHERE (i.title, bp.book_id, bp.item_id) > ($1, $2::uuid, $3::uuid) \
          ORDER BY i.title, bp.book_id, bp.item_id LIMIT $4",
-        |last| {
+        |last, limit| {
             vec![
                 last.map_or(serde_json::json!(""), |row| row["title"].clone()),
                 last.map_or(serde_json::json!(Uuid::nil()), |row| row["book_id"].clone()),
                 last.map_or(serde_json::json!(Uuid::nil()), |row| row["item_id"].clone()),
-                serde_json::json!(ROWS_PER_READ),
+                serde_json::json!(limit),
             ]
         },
     );
@@ -1101,32 +1102,40 @@ fn read_raw(sql: &str, params: &[serde_json::Value]) -> Result<Vec<serde_json::V
     host::query_raw(sql, params)
         .map(|json| serde_json::from_str(&json).unwrap_or_default())
         .inspect_err(|code| {
-            if *code != trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED {
+            if *code != trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED
+                && *code != ERR_SDK_OUTPUT_BUFFER_EXCEEDED
+            {
                 host::log(PLUGIN_NAME, "error", &format!("query failed: {code}"));
             }
         })
 }
 
-/// How many rows one read of a long outline asks for: few enough that long
-/// titles fit the answer, so that a book of any length is read whole.
+/// How many rows one read of a long outline asks for. Titles long enough that
+/// so many do not fit the answer are read in smaller pages.
 const ROWS_PER_READ: usize = 500;
 
-/// Every row of `sql`, [`ROWS_PER_READ`] at a time. `params` are the values of
-/// the page after the row it is given, or of the first page. As [`raw_rows`],
+/// Every row of `sql`, [`ROWS_PER_READ`] at a time or fewer. `params` are the
+/// values of the page after the row it is given, or of the first page, and of a
+/// page of so many rows. As [`raw_rows`],
 /// `None` for a refusal and no rows at all for a failure, on whichever page: an
 /// outline is whole or not shown.
 fn raw_pages(
     sql: &str,
-    params: impl Fn(Option<&serde_json::Value>) -> Vec<serde_json::Value>,
+    params: impl Fn(Option<&serde_json::Value>, usize) -> Vec<serde_json::Value>,
 ) -> Option<Vec<serde_json::Value>> {
     let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut limit = ROWS_PER_READ;
     loop {
-        let page = match read_raw(sql, &params(rows.last())) {
+        let page = match read_raw(sql, &params(rows.last(), limit)) {
             Ok(page) => page,
+            Err(code) if code == ERR_SDK_OUTPUT_BUFFER_EXCEEDED && limit > 1 => {
+                limit /= 2;
+                continue;
+            }
             Err(code) if code == trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED => return None,
             Err(_) => return Some(Vec::new()),
         };
-        let last = page.len() < ROWS_PER_READ;
+        let last = page.len() < limit;
         rows.extend(page);
         if last {
             return Some(rows);

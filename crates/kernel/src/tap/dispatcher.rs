@@ -262,7 +262,9 @@ impl TapDispatcher {
                     plugin = %plugin_name,
                     tap = %tap_name,
                     error = %cause,
-                    "tap invocation cut off: guest used its whole fuel budget"
+                    "tap invocation cut off: guest used its whole fuel budget; make it do less \
+                     in one call, or raise {}",
+                    fuel_setting(tap_name)
                 );
                 DispatchOutcome::CpuExhausted
             }
@@ -410,6 +412,15 @@ impl TapDispatcher {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct QueueGuestFailure(String);
+
+/// The setting that gives a call of `export` more fuel.
+fn fuel_setting(export: &str) -> &'static str {
+    if BACKGROUND_TAPS.contains(&export) {
+        "PLUGIN_BACKGROUND_FUEL_LIMIT"
+    } else {
+        "PLUGIN_FUEL_LIMIT"
+    }
+}
 
 /// A call that ran out of fuel, with wasmtime's own words for it.
 #[derive(Debug, thiserror::Error)]
@@ -685,7 +696,10 @@ async fn call_export_in_store(
         } else if cpu_exhausted.load(Ordering::Relaxed) {
             ExportCallError::CpuExhausted
         } else if fuel_left == Some(0) {
-            ExportCallError::Failed(FuelExhausted(format!("{e:#}")).into())
+            let setting = fuel_setting(export);
+            ExportCallError::Failed(
+                FuelExhausted(format!("{e:#} ({setting} is what one call may use)")).into(),
+            )
         } else {
             ExportCallError::Failed(e)
         }

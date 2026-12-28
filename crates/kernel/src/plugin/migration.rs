@@ -77,24 +77,27 @@ async fn run_plugin_retrying(
                 plugin_dir,
             ))
             .await;
+        // After a failure too: a file may have committed what it set.
+        let restored = lock.restore_session().await;
         match done {
             Ok(applied) => {
-                lock.restore_session().await?;
+                restored?;
                 return Ok(applied);
             }
-            // Rolled back, and every setting it made with it.
             Err(e) => lock.retry_after(e, attempt).await?,
         }
+        restored?;
         attempt += 1;
     }
 }
 
 /// Give each statement of `tx` from here on `timeout` to run, whatever a file
-/// before set.
+/// before set. For the session, not the transaction, so that it holds after a
+/// file that commits; `MigrationLock::restore_session` ends it.
 async fn limit_statements(tx: &mut PgConnection, timeout: Duration) -> Result<()> {
     // PostgreSQL's own ceiling.
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128);
-    sqlx::query(AssertSqlSafe(format!("SET LOCAL statement_timeout = {ms}")))
+    sqlx::query(AssertSqlSafe(format!("SET statement_timeout = {ms}")))
         .execute(tx)
         .await?;
     Ok(())

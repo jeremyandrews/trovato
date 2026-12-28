@@ -1044,7 +1044,7 @@ fn a_book_longer_than_one_read_is_shown_whole() {
             "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
              sticky, fields, language) \
              SELECT gen_random_uuid(), 'conference', \
-                    lpad(n::text, 5, '0') || ' ' || $1 || ' ' || repeat('t', 200), $2, 1, $3, $3, \
+                    lpad(n::text, 5, '0') || ' ' || $1 || ' ' || repeat('界', 210), $2, 1, $3, $3, \
                     0, 0, '{}'::jsonb, 'en' \
              FROM generate_series(1, 1201) AS n RETURNING id",
         )

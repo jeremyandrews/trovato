@@ -2,7 +2,7 @@
 
 **Breaking change:** a plugin's SQL statement waits at most 2 seconds for a lock (`PLUGIN_LOCK_TIMEOUT_MS`), and one statement of a plugin's migration runs for at most 30 minutes (`PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`).
 
-**Breaking change:** the instructions a plugin runs are counted by default (`PLUGIN_ENABLE_FUEL`). A call has 10,000,000,000 and a background tap 150,000,000,000 (`PLUGIN_BACKGROUND_FUEL_LIMIT`).
+**Breaking change:** the instructions a plugin runs are counted by default (`PLUGIN_ENABLE_FUEL`). A call has 10,000,000,000 and a background tap 150,000,000,000 (`PLUGIN_BACKGROUND_FUEL_LIMIT`, which follows `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` when it is not set).
 
 A setting that one plugin's migration changes with `SET` no longer stays for the plugins migrated after it.
 

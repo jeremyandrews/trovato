@@ -258,3 +258,16 @@ async fn a_plugin_migration_past_its_timeout_is_rolled_back() {
         .unwrap();
     assert!(!left, "the migration was rolled back");
 }
+
+/// A file that ends the transaction itself takes neither the timeout from the
+/// files after it nor its settings to the next plugin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_commits_does_not_end_the_timeout() {
+    let db = scratch("b365_mig_commit").await;
+    let plugins = fixtures(true);
+    let file = plugins.path().join(FIRST).join("migrations/001.sql");
+    let sql = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{sql}; COMMIT; SET work_mem = '1234kB';")).unwrap();
+    succeeds(command(&db, plugins.path(), &["migrate"])).await;
+    assert_timed(db.pool(), "30min").await;
+}

@@ -43,6 +43,32 @@ impl Db {
         Self::new(pool.clone(), &state.plugin_name, state.limiter.limits())
     }
 
+    /// This database for a statement that may return `rows` rows, or the
+    /// plugin's limit where that is more.
+    pub(super) fn allowing_rows(&self, rows: u64) -> Self {
+        let mut limits = self.limits;
+        limits.query_max_rows = limits.query_max_rows.max(rows);
+        Self::new(self.pool.clone(), &self.plugin, limits)
+    }
+
+    /// Log a statement of the plugin's that the database refused. One that gave
+    /// up waiting for a lock says which setting gives it longer.
+    pub(super) fn log_failure(&self, what: &str, sql: &str, error: &sqlx::Error) {
+        let code = error.as_database_error().and_then(|e| e.code());
+        if code.as_deref() == Some("55P03") {
+            warn!(
+                plugin = %self.plugin,
+                error = %error,
+                sql,
+                "{what}: it waited {} ms for a lock another transaction holds; try again later, \
+                 or raise PLUGIN_LOCK_TIMEOUT_MS",
+                self.limits.query_lock_timeout_ms
+            );
+        } else {
+            warn!(plugin = %self.plugin, error = %error, sql, "{what}");
+        }
+    }
+
     /// The pool, for a read of the catalog: that waits for no table's lock and
     /// returns the kernel's own rows.
     pub(super) fn pool(&self) -> &PgPool {
@@ -52,6 +78,13 @@ impl Db {
     /// The most rows a statement needs to read to know that it returns too many.
     pub(super) fn rows_to_read(&self) -> i64 {
         i64::try_from(self.limits.query_max_rows.saturating_add(1)).unwrap_or(i64::MAX)
+    }
+
+    /// The statements that give the rest of a transaction `timeout_ms` for each
+    /// of its statements and the plugin's wait for a lock.
+    fn timeouts(&self, timeout_ms: u32) -> String {
+        let lock_ms = self.limits.query_lock_timeout_ms.clamp(1, MAX_TIMEOUT_MS);
+        format!("SET LOCAL statement_timeout = {timeout_ms}; SET LOCAL lock_timeout = {lock_ms}")
     }
 
     /// The most bytes one statement, or one batch, may answer.
@@ -156,23 +189,28 @@ impl Session<'_> {
             Access::ReadOnly => "BEGIN READ ONLY",
             Access::ReadWrite => "BEGIN",
         };
-        let lock_ms = self
-            .db
-            .limits
-            .query_lock_timeout_ms
-            .clamp(1, MAX_TIMEOUT_MS);
         self.open = true;
+        let limits = self.db.timeouts(timeout_ms);
         self.conn
-            .execute(AssertSqlSafe(format!(
-                "{begin}; SET LOCAL statement_timeout = {timeout_ms}; \
-                 SET LOCAL lock_timeout = {lock_ms}"
-            )))
+            .execute(AssertSqlSafe(format!("{begin}; {limits}")))
             .await
             .map_err(|e| {
                 warn!(plugin = %self.db.plugin, error = %e, "failed to begin transaction for plugin statement");
                 host_errors::ERR_SQL_FAILED
             })?;
         Ok(())
+    }
+
+    /// Set both timeouts again, in the transaction that is open.
+    pub(super) async fn limit(&mut self, timeout_ms: u32) -> Result<(), sqlx::Error> {
+        let limits = self.db.timeouts(timeout_ms);
+        self.conn.execute(AssertSqlSafe(limits)).await?;
+        Ok(())
+    }
+
+    /// The database this is a connection to.
+    pub(super) fn db(&self) -> &Db {
+        self.db
     }
 
     /// The connection, for a statement of the kernel's own in the transaction.
@@ -246,8 +284,26 @@ impl Session<'_> {
 
     /// Commit the transaction. An error here is the write's own: a constraint
     /// checked at the commit, a lock it waited for.
+    ///
+    /// The session's settings go back to its own in the same message. A view or
+    /// a trigger of the plugin's can call `set_config`, whose value would
+    /// otherwise stay for whoever has the connection next. (A rollback undoes
+    /// that by itself.) If only that part fails, the write is stored and the
+    /// connection is closed.
     pub(super) async fn commit(&mut self) -> Result<(), sqlx::Error> {
-        self.conn.execute("COMMIT").await?;
+        let mut committed = false;
+        let mut steps = self.conn.fetch_many("COMMIT; RESET ROLE; RESET ALL");
+        while let Some(step) = steps.next().await {
+            match step {
+                Ok(_) => committed = true,
+                Err(error) if committed => {
+                    warn!(plugin = %self.db.plugin, error = %error, "a connection kept a plugin's settings and is closed");
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        drop(steps);
         self.open = false;
         Ok(())
     }
@@ -287,7 +343,10 @@ impl Reader {
     }
 
     fn too_many_bytes(&self) -> Refusal {
-        Refusal::TooMuch(format!("{} bytes", self.max_bytes))
+        Refusal::TooMuch(format!(
+            "{} bytes (PLUGIN_LIMIT_QUERY_BYTES)",
+            self.max_bytes
+        ))
     }
 
     /// Count `row`, and keep it if it is one to keep. The values are measured
@@ -295,7 +354,10 @@ impl Reader {
     fn take(&mut self, row: &PgRow) -> Result<(), Refusal> {
         self.rows += 1;
         if self.rows > self.max_rows {
-            return Err(Refusal::TooMuch(format!("{} rows", self.max_rows)));
+            return Err(Refusal::TooMuch(format!(
+                "{} rows (PLUGIN_LIMIT_QUERY_ROWS)",
+                self.max_rows
+            )));
         }
         for i in 0..row.len() {
             let sent = row
@@ -322,7 +384,7 @@ impl Reader {
             (Keep::All, 2..) => out.write_all(b",").map_err(serde_json::Error::io),
             _ => Ok(()),
         }
-        .and_then(|()| serde_json::to_writer(&mut out, &super::db::row_to_json(row)));
+        .and_then(|()| serde_json::to_writer(&mut out, &super::db::RowJson(row)));
         written.map_err(|e| {
             if e.is_io() {
                 self.too_many_bytes()

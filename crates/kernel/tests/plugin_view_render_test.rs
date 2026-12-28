@@ -369,7 +369,7 @@ fn a_series_longer_than_one_read_is_counted_whole() {
         let mut ids: Vec<Uuid> = sqlx::query_scalar(
             "INSERT INTO item (id, type, title, fields, status, author_id, stage_id, \
                                created, changed, language) \
-             SELECT gen_random_uuid(), 'blog', repeat('t', 240) || n, $1, 1, $2, $3, $4, $4, 'en' \
+             SELECT gen_random_uuid(), 'blog', repeat('界', 240) || n, $1, 1, $2, $3, $4, $4, 'en' \
              FROM generate_series(1, 1001) AS n RETURNING id",
         )
         .bind(serde_json::json!({"field_series_title": series}))

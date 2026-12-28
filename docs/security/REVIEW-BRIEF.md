@@ -94,8 +94,11 @@ than its limit is refused, and a write rolled back, before the rest is read; its
 connection is closed, not returned to the pool with rows still to come
 (`host/db.rs`, `Reader`). The row that passes the limit is held once, by the
 database driver, before it is counted, so one value of up to PostgreSQL's 1 GB
-can be in memory for a moment. The `query` interface has a reader of its own,
-bounded by its page of at most 100 rows.
+can be in memory for a moment, once for each call that asks for one. A JSON
+value over 64 KB is copied as text, never taken apart. The `query` interface has
+a reader of its own, bounded by its page of at most 100 rows and a statement
+timeout of 5 seconds, and not by bytes. A callee of `invoke` has a budget of its
+own, so what bounds a chain of them is the request's wall clock.
 
 **Capability model.** A plugin ships `{name}.info.toml` with a `[capabilities]`
 table parsed into six fields (`info_parser.rs:158-251`), every one deny by

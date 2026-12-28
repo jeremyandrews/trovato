@@ -175,7 +175,9 @@ async fn run_statement(
             _ => false,
         };
         if !retry || started.elapsed() >= budget {
-            warn!(error = %error, sql = sql, "plugin statement failed");
+            session
+                .db()
+                .log_failure("plugin statement failed", sql, &error);
             return Err(host_errors::ERR_SQL_FAILED);
         }
     }
@@ -188,64 +190,104 @@ fn parameter_named(message: &str) -> Option<usize> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
-/// Serialize a sqlx Row to a JSON object using column metadata.
-pub(super) fn row_to_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for col in row.columns() {
-        let name = col.name();
-        let type_name = col.type_info().name();
-        let value = match type_name {
-            "BOOL" => row
-                .try_get::<bool, _>(name)
-                .ok()
-                .map(serde_json::Value::Bool)
-                .unwrap_or(serde_json::Value::Null),
-            "INT2" => row
-                .try_get::<i16, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::Number(v.into()))
-                .unwrap_or(serde_json::Value::Null),
-            "INT4" => row
-                .try_get::<i32, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::Number(v.into()))
-                .unwrap_or(serde_json::Value::Null),
-            "INT8" => row
-                .try_get::<i64, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::Number(v.into()))
-                .unwrap_or(serde_json::Value::Null),
-            "FLOAT4" => row
-                .try_get::<f32, _>(name)
-                .ok()
-                .and_then(|v| serde_json::Number::from_f64(f64::from(v)))
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
-            "FLOAT8" => row
-                .try_get::<f64, _>(name)
-                .ok()
-                .and_then(serde_json::Number::from_f64)
-                .map(serde_json::Value::Number)
-                .unwrap_or(serde_json::Value::Null),
-            "UUID" => row
-                .try_get::<uuid::Uuid, _>(name)
-                .ok()
-                .map(|v| serde_json::Value::String(v.to_string()))
-                .unwrap_or(serde_json::Value::Null),
-            "JSON" | "JSONB" => row
-                .try_get::<serde_json::Value, _>(name)
-                .ok()
-                .unwrap_or(serde_json::Value::Null),
-            // TEXT, VARCHAR, CHAR, and everything else → string
-            _ => row
-                .try_get::<String, _>(name)
-                .ok()
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null),
-        };
-        map.insert(name.to_string(), value);
+/// A JSON value longer than this is given to the plugin as PostgreSQL wrote it.
+/// Taken apart, a value of many small parts holds 80 times its own size.
+const JSON_COPIED_FROM: usize = 64 * 1024;
+
+/// A row as a JSON object, by its columns' types. One column at a time is
+/// decoded, written and let go.
+pub(super) struct RowJson<'a>(pub(super) &'a sqlx::postgres::PgRow);
+
+impl serde::Serialize for RowJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = to.serialize_map(None)?;
+        for col in self.0.columns() {
+            // A name twice is one key, with the last column's value.
+            if self.0.try_column(col.name()).map(Column::ordinal).ok() != Some(col.ordinal()) {
+                continue;
+            }
+            match long_json(self.0, col) {
+                Some(json) => map.serialize_entry(col.name(), json)?,
+                None => map.serialize_entry(col.name(), &column_to_json(self.0, col))?,
+            }
+        }
+        map.end()
     }
-    serde_json::Value::Object(map)
+}
+
+/// The text of a JSON column longer than [`JSON_COPIED_FROM`].
+fn long_json<'a>(
+    row: &'a sqlx::postgres::PgRow,
+    col: &sqlx::postgres::PgColumn,
+) -> Option<&'a serde_json::value::RawValue> {
+    if !matches!(col.type_info().name(), "JSON" | "JSONB") {
+        return None;
+    }
+    let bytes = row.try_get_raw(col.name()).ok()?.as_bytes().ok()?;
+    if bytes.len() <= JSON_COPIED_FROM {
+        return None;
+    }
+    // Binary jsonb begins with its version.
+    let text = bytes.strip_prefix(&[1]).unwrap_or(bytes);
+    serde_json::from_slice(text).ok()
+}
+
+/// The value of one column.
+fn column_to_json(
+    row: &sqlx::postgres::PgRow,
+    col: &sqlx::postgres::PgColumn,
+) -> serde_json::Value {
+    let name = col.name();
+    match col.type_info().name() {
+        "BOOL" => row
+            .try_get::<bool, _>(name)
+            .ok()
+            .map(serde_json::Value::Bool)
+            .unwrap_or(serde_json::Value::Null),
+        "INT2" => row
+            .try_get::<i16, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::Number(v.into()))
+            .unwrap_or(serde_json::Value::Null),
+        "INT4" => row
+            .try_get::<i32, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::Number(v.into()))
+            .unwrap_or(serde_json::Value::Null),
+        "INT8" => row
+            .try_get::<i64, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::Number(v.into()))
+            .unwrap_or(serde_json::Value::Null),
+        "FLOAT4" => row
+            .try_get::<f32, _>(name)
+            .ok()
+            .and_then(|v| serde_json::Number::from_f64(f64::from(v)))
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        "FLOAT8" => row
+            .try_get::<f64, _>(name)
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        "UUID" => row
+            .try_get::<uuid::Uuid, _>(name)
+            .ok()
+            .map(|v| serde_json::Value::String(v.to_string()))
+            .unwrap_or(serde_json::Value::Null),
+        "JSON" | "JSONB" => row
+            .try_get::<serde_json::Value, _>(name)
+            .ok()
+            .unwrap_or(serde_json::Value::Null),
+        // TEXT, VARCHAR, CHAR, and everything else → string
+        _ => row
+            .try_get::<String, _>(name)
+            .ok()
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null),
+    }
 }
 
 /// Execute a SELECT query and return JSON results, writing to the WASM output buffer.
@@ -355,14 +397,17 @@ async fn fetch_rows_within(
     let mut session = db.session().await?;
     let keep = (Keep::All, db.max_bytes());
     let answer = run_statement(&mut session, sql, params, access, timeout_ms, keep).await?;
-    session.commit().await.map_err(|e| commit_failed(sql, &e))?;
+    session
+        .commit()
+        .await
+        .map_err(|e| commit_failed(db, sql, &e))?;
     Ok(answer.json)
 }
 
 /// The code of a statement whose transaction did not commit: nothing it wrote
 /// was stored.
-fn commit_failed(sql: &str, error: &sqlx::Error) -> i32 {
-    warn!(error = %error, sql, "plugin statement failed at its commit");
+fn commit_failed(db: &Db, sql: &str, error: &sqlx::Error) -> i32 {
+    db.log_failure("plugin statement failed at its commit", sql, error);
     host_errors::ERR_SQL_FAILED
 }
 
@@ -465,7 +510,10 @@ async fn run_execute_checked(
         }
     }
 
-    session.commit().await.map_err(|e| commit_failed(sql, &e))?;
+    session
+        .commit()
+        .await
+        .map_err(|e| commit_failed(db, sql, &e))?;
     // Hand the connection back first: a reload the clear starts needs one.
     drop(session);
     clear_and_bump_tables(sql_guard::relations(sql).iter().map(String::as_str)).await;
@@ -774,7 +822,10 @@ async fn do_similarity_search(
          FROM {table} WHERE model = $2{filter} \
          ORDER BY embedding <=> $1::vector LIMIT ${limit_slot}"
     );
-    fetch_rows_within(db, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
+    // The kernel wrote this statement and has bounded `limit` above, so an
+    // operator's larger candidate pool is not a plugin reading too much.
+    let db = db.allowing_rows(u64::from(request.limit));
+    fetch_rows_within(&db, &sql, &params, Access::ReadOnly, SIMILARITY_TIMEOUT_MS).await
 }
 
 /// Allow `table` for a vector call: it passes the plugin's allowlist and the
@@ -1120,7 +1171,7 @@ async fn check_item_site(
     }
     let wanted: Vec<String> = items.into_iter().collect();
     let failed = |e: sqlx::Error| {
-        warn!(error = %e, table, "plugin db write could not check its items' site");
+        db.log_failure("plugin db write could not check its items' site", table, &e);
         host_errors::ERR_SQL_FAILED
     };
     let mut session = db.session().await?;
@@ -1697,8 +1748,8 @@ async fn plan_op(
 
 /// The code a failed batch statement answers with: a unique or exclusion
 /// violation is told apart from a broken database.
-fn batch_error(op: usize, error: &sqlx::Error) -> i32 {
-    warn!(op, error = %error, "plugin batch op failed");
+fn batch_error(db: &Db, sql: &str, error: &sqlx::Error) -> i32 {
+    db.log_failure("plugin batch op failed", sql, error);
     let code = error.as_database_error().and_then(|e| e.code());
     match code.as_deref() {
         Some("23505" | "23P01") => host_errors::ERR_DB_CONSTRAINT,
@@ -1710,9 +1761,9 @@ fn batch_error(op: usize, error: &sqlx::Error) -> i32 {
 /// answer per op. The first failure, or a guarded op that matched no row, ends
 /// it. The whole answer is held to the bytes of one statement.
 async fn run_batch(
+    db: &Db,
     session: &mut Session<'_>,
     plan: &[Planned],
-    max_bytes: usize,
 ) -> std::result::Result<String, i32> {
     let mut answers = String::from("[");
     for (i, Planned { stmt, answer }) in plan.iter().enumerate() {
@@ -1722,15 +1773,21 @@ async fn run_batch(
             OpAnswer::Rows { guard } => (Keep::Nothing, *guard),
         };
         if i > 0 {
+            // Again for each op: what the one before set off, a trigger of the
+            // plugin's own, may have changed them.
+            session
+                .limit(PLUGIN_QUERY_TIMEOUT_MS)
+                .await
+                .map_err(|e| batch_error(db, &stmt.sql, &e))?;
             answers.push(',');
         }
         // What is left, less the closing bracket.
-        let left = max_bytes.saturating_sub(answers.len() + 1);
+        let left = db.max_bytes().saturating_sub(answers.len() + 1);
         let done = session
             .read(&stmt.sql, args, keep, left)
             .await
             .map_err(|stop| match stop {
-                Stop::Failed(e) => batch_error(i, &e),
+                Stop::Failed(e) => batch_error(db, &stmt.sql, &e),
                 Stop::Refused(code) => code,
             })?;
         if guard && done.affected == 0 {
@@ -1781,7 +1838,7 @@ async fn do_batch(
         .begin(Access::ReadWrite, PLUGIN_QUERY_TIMEOUT_MS)
         .await?;
     let budget = std::time::Duration::from_millis(u64::from(PLUGIN_QUERY_TIMEOUT_MS) * 3);
-    let run = run_batch(&mut session, &plan, db.max_bytes());
+    let run = run_batch(db, &mut session, &plan);
     let answers = match tokio::time::timeout(budget, run).await {
         Ok(Ok(answers)) if answers.len() < out_max => answers,
         Ok(Ok(_)) => {
@@ -1795,14 +1852,15 @@ async fn do_batch(
         }
         Err(_) => {
             warn!("plugin batch rolled back: it ran past its time budget");
-            session.rollback().await;
+            // Dropped with its statement still running, which closes it: a
+            // ROLLBACK would wait for that statement to end.
             return Err(host_errors::ERR_SQL_FAILED);
         }
     };
     session
         .commit()
         .await
-        .map_err(|e| batch_error(plan.len(), &e))?;
+        .map_err(|e| batch_error(db, "COMMIT", &e))?;
     // Hand the connection back first: a reload the clear starts needs one.
     drop(session);
     clear_and_bump_tables(plan.iter().map(|p| p.stmt.table.as_str())).await;
