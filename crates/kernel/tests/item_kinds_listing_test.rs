@@ -1915,8 +1915,10 @@ fn an_item_of_another_kind_has_no_page() {
     });
 }
 
-/// The JSON address returns a media item to whoever may see it, as before,
-/// and nobody a form item, nor a tag or profile with no page to go to.
+/// The JSON address returns a media item to whoever may see it, as before, a
+/// tile item to who may open the tile screens (here the administrator alone,
+/// BG15 part 13), and nobody a form item, nor a tag or profile with no page to
+/// go to.
 #[test]
 fn the_json_address_returns_media_and_no_other_kind() {
     run_test(async {
@@ -1935,7 +1937,10 @@ fn the_json_address_returns_media_and_no_other_kind() {
                 for id in [live, draft] {
                     let (status, _, body) =
                         answer(app, cookies, &format!("/api/v1/item/{id}")).await;
-                    let expect = if kind == "media" && !cookies.is_empty() {
+                    let manages_tiles = who == "an administrator";
+                    let expect = if (kind == "media" && !cookies.is_empty())
+                        || (kind == "tile" && manages_tiles)
+                    {
                         StatusCode::OK
                     } else {
                         StatusCode::NOT_FOUND

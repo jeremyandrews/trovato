@@ -719,7 +719,6 @@ fn a_tile_item_is_in_no_pagefind_document_sitemap_or_dashboard() {
                 "administer site tiles",
                 "publish content",
                 "access administration pages",
-                "create content",
             ],
         )
         .await;
@@ -856,12 +855,9 @@ fn a_bad_tile_value_is_refused_on_every_write_path() {
         }
 
         // The MCP tools, as a tile manager.
-        let (user, _) = common::user_holding(
-            app,
-            "bg15n-w",
-            &["access content", "administer site tiles", "create content"],
-        )
-        .await;
+        let (user, _) =
+            common::user_holding(app, "bg15n-w", &["access content", "administer site tiles"])
+                .await;
         let token = common::tool_token(app, user).await;
         let (status, body) = common::call_tool(
             app,
