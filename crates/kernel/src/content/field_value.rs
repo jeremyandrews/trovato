@@ -506,6 +506,7 @@ pub fn canonicalize_field_values(
             }
         } else if matches!(field.field_type, FieldType::Media) {
             canonicalize_media_value(value);
+            shape_media_value(value, crate::content::field_values::stores_a_list(field));
         } else if matches!(field.field_type, FieldType::DateTime) {
             canonicalize_datetime_value(value);
         } else {
@@ -580,6 +581,21 @@ fn canonicalize_media_value(value: &mut Value) {
                 *id = parsed.to_string();
             }
         }
+        _ => {}
+    }
+}
+
+/// Give a Media value the container its field stores: a list when the field may
+/// hold several (`list`), the one id when it holds one. More than one in a field
+/// of one stays a list, for the check to refuse.
+fn shape_media_value(value: &mut Value, list: bool) {
+    match value {
+        Value::Null => {}
+        Value::Array(values) if !list && values.len() < 2 => {
+            *value = values.pop().unwrap_or(Value::Null);
+        }
+        Value::Array(_) => {}
+        one if list => *one = Value::Array(vec![one.take()]),
         _ => {}
     }
 }

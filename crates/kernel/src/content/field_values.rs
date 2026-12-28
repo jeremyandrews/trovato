@@ -18,7 +18,7 @@
 //! is one query for the whole set ([`tag_categories`]); config import answers
 //! it from the set it is importing plus that one query.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -403,7 +403,7 @@ impl LinkTarget {
         if self.media.is_some()
             && let Some(Value::Array(values)) = fields.get_mut(&self.field)
         {
-            values.retain(|v| crate::content::media_field::ids(Some(v)) != [self.item]);
+            values.retain(|v| crate::content::file_refs::distinct_uuids(Some(v)) != [self.item]);
         } else {
             fields.remove(&self.field);
         }
@@ -435,11 +435,13 @@ pub fn link_targets(
                 None,
             ),
             FieldType::Media => {
-                let had = previous.map_or_else(Default::default, |p| {
-                    crate::content::media_field::ids(p.get(&d.field_name))
-                });
+                let had: HashSet<Uuid> = previous
+                    .map(|p| crate::content::file_refs::distinct_uuids(p.get(&d.field_name)))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
                 (
-                    crate::content::media_field::ids(fields.get(&d.field_name))
+                    crate::content::file_refs::distinct_uuids(fields.get(&d.field_name))
                         .into_iter()
                         .filter(|id| !had.contains(id))
                         .collect(),
@@ -480,19 +482,23 @@ pub async fn named_items(
 }
 
 /// The refusals of the `targets` that their fields may not name, `known` being
-/// items the caller vouches for (those a config set brings). One query, and
-/// none when every target is known.
+/// items the caller vouches for (those a config set brings), and `unseen` those
+/// the writer may not view, which are refused as if they were not there: the
+/// answer must not say what they are. One query, and none when every target is
+/// known.
 pub async fn check_link_targets(
     conn: &mut PgConnection,
     targets: &[LinkTarget],
-    known: &std::collections::HashSet<Uuid>,
+    known: &HashSet<Uuid>,
+    unseen: &HashSet<Uuid>,
 ) -> Result<Vec<FieldValueError>> {
     let ids: Vec<Uuid> = targets
         .iter()
         .map(|t| t.item)
         .filter(|id| !known.contains(id))
         .collect();
-    let found = named_items(conn, &ids).await?;
+    let mut found = named_items(conn, &ids).await?;
+    found.retain(|id, _| !unseen.contains(id));
     Ok(targets
         .iter()
         .filter(|t| !known.contains(&t.item))
@@ -501,11 +507,12 @@ pub async fn check_link_targets(
 }
 
 /// Put the `Link` values of `fields` that name an item, or lead nowhere at all,
-/// in their stored shape and judge them, with the values of `Media` fields, for a write that checks no field: an
-/// item stored on its own by a config storage, and a translation. A field of
+/// in their stored shape and judge them, with the values of `Media` fields, for a
+/// write that checks no field: an item stored on its own by a config storage, and
+/// a translation. A field of
 /// addresses alone is left as it is, whatever it holds, as these writes always
-/// left it: it is judged when it is shown. `previous` and `known` are as for
-/// [`check_field_values`] and [`check_link_targets`]. Returns the links that
+/// left it: it is judged when it is shown. `previous`, `known` and `unseen` are
+/// as for [`check_field_values`] and [`check_link_targets`]. Returns the links that
 /// passed as `known` alone, not looked up: the caller checks them once the items
 /// are there.
 ///
@@ -517,7 +524,8 @@ pub async fn check_links(
     fields: &mut Value,
     definitions: &[FieldDefinition],
     previous: Option<&Value>,
-    known: &std::collections::HashSet<Uuid>,
+    known: &HashSet<Uuid>,
+    unseen: &HashSet<Uuid>,
 ) -> Result<Vec<LinkTarget>> {
     let links: Vec<FieldDefinition> = definitions
         .iter()
@@ -541,7 +549,7 @@ pub async fn check_links(
     crate::content::field_value::canonicalize_field_values(fields, &links, previous, &kinds);
     let mut errors = check_field_values(fields, &links, previous, &HashMap::new(), &kinds);
     let targets = link_targets(fields, &links, previous);
-    errors.extend(check_link_targets(conn, &targets, known).await?);
+    errors.extend(check_link_targets(conn, &targets, known, unseen).await?);
     if errors.is_empty() {
         Ok(targets
             .into_iter()

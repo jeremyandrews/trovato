@@ -1607,6 +1607,7 @@ impl DirectConfigStorage {
             &definitions,
             stored.as_ref().or(Some(&item_fields)),
             &Default::default(),
+            &Default::default(),
         )
         .await?;
         drop(conn);
@@ -1749,6 +1750,7 @@ impl DirectConfigStorage {
             &definitions,
             stored.as_ref().map(|(_, f)| f),
             &coming,
+            &Default::default(),
         )
         .await?;
         if let Some(media) = &media {

@@ -706,6 +706,94 @@ fn media_the_writer_may_not_view_is_refused() {
     });
 }
 
+/// Media the writer may not view is refused in the words of an id that names
+/// nothing, whatever its type and whatever else is refused with it, through the
+/// form and the JSON API.
+#[test]
+fn a_refusal_does_not_say_that_hidden_media_exists() {
+    run_test(async {
+        let app = site();
+        let create_pages = format!("create {PAGE} content");
+        let grants = ["access content", create_pages.as_str(), "edit own content"];
+        let (writer, cookies) = common::user_holding(app, "bg15k", &grants).await;
+        let hidden = [
+            document(app).await.id,
+            image(app, Uuid::nil(), true, Some("Used nowhere")).await.id,
+        ];
+        let page_id = create(app, PAGE, &own("bg15kjson"), writer, true, json!({}))
+            .await
+            .unwrap();
+        let add = format!("/item/add/{PAGE}");
+        let mut answers = Vec::new();
+        for id in hidden.into_iter().chain([Uuid::now_v7()]) {
+            // Beside an id that names nothing, each is named too.
+            let ids = [Uuid::now_v7().to_string(), id.to_string()];
+            let plain = |text: String| {
+                let text = unescape(&text)
+                    .replace(&ids[0], "NONE")
+                    .replace(&ids[1], "ID");
+                let said: Vec<String> = text
+                    .split(['<', '>', '"', '\n'])
+                    .filter(|part| part.contains("Photos: "))
+                    .map(|part| part.trim().to_string())
+                    .collect();
+                assert!(!said.is_empty(), "no refusal: {text}");
+                said
+            };
+            let html = page(app, &add, &cookies).await;
+            let title = own("bg15kform");
+            let pairs = [
+                ("title", title.as_str()),
+                ("status", "1"),
+                ("field_photos[]", ids[0].as_str()),
+                ("field_photos[]", ids[1].as_str()),
+            ];
+            let (_, _, form) = submit(app, &add, &cookies, &html, &pairs).await;
+            let (status, json) =
+                write_json(app, page_id, &cookies, json!({ "field_photos": ids })).await;
+            answers.push((plain(form), status, plain(json)));
+        }
+        assert!(format!("{answers:?}").contains("ID"), "{answers:?}");
+        assert_eq!(answers[0], answers[2], "a hidden document");
+        assert_eq!(answers[1], answers[2], "a hidden image");
+    });
+}
+
+/// A value is stored as the one id or as a list, as its field holds one or
+/// several, whichever it was sent as.
+#[test]
+fn a_value_is_stored_in_its_fields_own_shape() {
+    run_test(async {
+        let app = site();
+        let photo = image(app, Uuid::nil(), true, Some("One"))
+            .await
+            .id
+            .to_string();
+        let sent = json!({ "field_photos": photo, "field_any": [photo] });
+        let stored = json!({ "field_photos": [photo], "field_any": photo });
+
+        let made = create(app, PAGE, &own("bg15k"), Uuid::nil(), true, sent.clone())
+            .await
+            .unwrap();
+        let edited = create(app, PAGE, &own("bg15k"), Uuid::nil(), true, json!({}))
+            .await
+            .unwrap();
+        let (_, cookies) = common::owned_login(app, "bg15k", true).await;
+        // The API takes no list for a field of one.
+        let (status, body) = write_json(app, edited, &cookies, sent).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let sent = json!({ "field_photos": photo, "field_any": photo });
+        let (status, body) = write_json(app, edited, &cookies, sent).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for id in [made, edited] {
+            let fields = stored_fields(app, id).await;
+            for name in ["field_photos", "field_any"] {
+                assert_eq!(fields[name], stored[name], "{name}: {fields}");
+            }
+        }
+    });
+}
+
 /// A page that names media its editor may not view stays editable: a value
 /// the save leaves as it was is not judged again.
 #[test]
@@ -994,13 +1082,14 @@ fn an_old_choice_survives_a_save_that_changes_only_the_title() {
         let chosen = image(app, Uuid::nil(), true, Some("Old and chosen")).await;
         let old = image(app, Uuid::nil(), true, Some("Old and not chosen")).await;
         let paper = document(app).await;
-        // Fifty newer ones: rows alone, which the form lists by their names.
+        // Fifty newer ones, of the year 9999, so newer than any other test's
+        // whatever the clock says: rows alone, which the form lists by name.
         let batch = own("newer");
         sqlx::query(
             "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, fields, \
                                item_group_id) \
              SELECT t.id, 'image', (SELECT kind FROM item WHERE id = $1), $2 || ' ' || t.n, $3, 1, \
-                    2000000000 + t.n, 2000000000 + t.n, '{\"decorative\": true}', t.id \
+                    253370764800 + t.n, 253370764800 + t.n, '{\"decorative\": true}', t.id \
              FROM (SELECT gen_random_uuid() AS id, n FROM generate_series(1, 50) AS n) t",
         )
         .bind(chosen.id)
@@ -1186,6 +1275,256 @@ fn an_unpublished_picture_stays_hidden_until_it_is_published() {
             Some("Hidden for now")
         );
         assert_eq!(file_status(app, &hidden.path, "").await, StatusCode::OK);
+    });
+}
+
+/// A page showing the media item `media` in the field of every type.
+async fn page_showing(app: &TestApp, media: Uuid) -> String {
+    let fields = json!({ "field_any": media.to_string() });
+    let id = create(app, PAGE, &own("bg15kshows"), Uuid::nil(), true, fields)
+        .await
+        .unwrap();
+    format!("/item/{id}")
+}
+
+/// Who administers files is served every file, and so sees an unpublished
+/// picture; a remote video has no file, and only who sees every media item, or
+/// its author, sees one that is not published.
+#[test]
+fn administering_files_does_not_show_an_unpublished_remote_video() {
+    run_test(async {
+        let app = site();
+        let far = own("far");
+        let address = format!("https://video.example.com/{far}");
+        let fields = json!({ "url": { "uri": address } });
+        let remote = create(app, "remote_video", &far, Uuid::nil(), false, fields)
+            .await
+            .unwrap();
+        let video = page_showing(app, remote).await;
+        let photo = image(app, Uuid::nil(), false, Some("Not yet")).await;
+        let picture = page_showing(app, photo.id).await;
+        for (grant, sees_video) in [
+            ("access files", false),
+            ("administer files", false),
+            ("access media overview", true),
+        ] {
+            let grants = ["access content", grant];
+            let (_, cookies) = common::user_holding(app, "bg15k", &grants).await;
+            let html = page(app, &video, &cookies).await;
+            assert_eq!(html.contains(&address), sees_video, "{grant}: {html}");
+            assert_eq!(html.contains(&far), sees_video, "{grant}: {html}");
+            let html = page(app, &picture, &cookies).await;
+            assert!(html.contains(photo.file_name()), "{grant}: {html}");
+        }
+    });
+}
+
+/// What a media type limits the sight of, a page showing its media items does
+/// not give away: not a remote video's address, not a picture's words.
+#[test]
+fn a_media_items_own_field_limits_hold_on_the_page() {
+    run_test(async {
+        let app = site();
+        let limited = json!({ "access": { "view": true } });
+        let clip = own("bg15kclip")[..24].to_string();
+        let shot = own("bg15kshot")[..24].to_string();
+        for (name, source, source_field, fields) in [
+            (
+                &clip,
+                "oembed",
+                "url",
+                json!([{ "field_name": "url", "label": "Address", "field_type": "Link",
+                         "settings": limited }]),
+            ),
+            (
+                &shot,
+                "image",
+                "file",
+                json!([{ "field_name": "file", "label": "File", "field_type": "File" },
+                       { "field_name": "alt", "label": "Alt",
+                         "field_type": { "Text": { "max_length": null } }, "settings": limited }]),
+            ),
+        ] {
+            ItemType::create(
+                &app.db,
+                CreateItemType {
+                    type_name: name.clone(),
+                    label: name.clone(),
+                    description: None,
+                    has_title: Some(true),
+                    title_label: None,
+                    plugin: "core".to_string(),
+                    settings: Some(json!({
+                        "fields": fields,
+                        "media": { "source": source, "source_field": source_field }
+                    })),
+                    kind: "media".to_string(),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("create {name}: {e:#}"));
+        }
+        app.state.content_types().reload_from_db().await.unwrap();
+
+        let far = own("far");
+        let address = format!("https://video.example.com/{far}");
+        let fields = json!({ "url": { "uri": address } });
+        let video = create(app, &clip, &far, Uuid::nil(), true, fields)
+            .await
+            .unwrap();
+        let (file, path) = upload(app, Uuid::nil(), "shot.png", "image/png", &png()).await;
+        let words = own("words");
+        let fields = json!({ "file": file.to_string(), "alt": words });
+        let photo = create(app, &shot, &own("shot"), Uuid::nil(), true, fields)
+            .await
+            .unwrap();
+        let file_name = path.rsplit('/').next().unwrap();
+
+        let may = [
+            "access content",
+            &format!("view field {clip} url"),
+            &format!("view field {shot} alt"),
+        ]
+        .map(str::to_string);
+        let may: Vec<&str> = may.iter().map(String::as_str).collect();
+        let (_, cookies) = common::user_holding(app, "bg15k", &may).await;
+        let (video, photo) = (
+            page_showing(app, video).await,
+            page_showing(app, photo).await,
+        );
+        for (cookies, sees) in [("", false), (cookies.as_str(), true)] {
+            let html = page(app, &video, cookies).await;
+            assert_eq!(html.contains(&address), sees, "{html}");
+            let html = page(app, &photo, cookies).await;
+            assert_eq!(images_of(&html, file_name).len(), 1, "{html}");
+            assert_eq!(html.contains(&words), sees, "{html}");
+        }
+    });
+}
+
+/// A media item shows the file its source names now, however the id is written,
+/// and none it held before; a reader of a stage gets that stage's file and
+/// words, and everyone else Live's.
+#[test]
+fn a_replaced_source_shows_its_own_file_and_words() {
+    run_test(async {
+        let app = site();
+        let photo = image(app, Uuid::nil(), true, Some("The first")).await;
+        let title = own("bg15kreplaced");
+        let fields = json!({ "field_photos": [photo.id.to_string()] });
+        let id = create(app, PAGE, &title, Uuid::nil(), true, fields.clone())
+            .await
+            .unwrap();
+        let name = |path: &str| path.rsplit('/').next().unwrap().to_string();
+        let url = format!("/item/{id}");
+        let stage = common::create_test_stage(app, "bg15k").await;
+        let grants = ["access content", "use stages"];
+        let (_, reader) = common::user_holding(app, "bg15k", &grants).await;
+
+        // Replaced on Live: the first file is still there, and still the
+        // media item's.
+        let (second, path) = upload(app, Uuid::nil(), "second.png", "image/png", &png()).await;
+        let second_name = name(&path);
+        app.state
+            .items()
+            .update(
+                photo.id,
+                UpdateItem {
+                    fields: Some(json!({ "file": second.to_string(), "alt": "The second" })),
+                    ..no_change()
+                },
+                &admin(),
+            )
+            .await
+            .unwrap()
+            .expect("the picture");
+        sqlx::query("UPDATE file_managed SET media_id = $1 WHERE uri = $2 OR id = $3")
+            .bind(photo.id)
+            .bind(format!("local://{}", photo.path))
+            .bind(second)
+            .execute(&app.db)
+            .await
+            .unwrap();
+
+        // Replaced again in the stage, where the page names it too.
+        let (third, path) = upload(app, Uuid::nil(), "third.png", "image/png", &png()).await;
+        let third_name = name(&path);
+        sqlx::query("UPDATE file_managed SET media_id = $1, media_stage_id = $2 WHERE id = $3")
+            .bind(photo.id)
+            .bind(stage)
+            .bind(third)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // No save puts a media item in a stage yet; the reader is ready for one.
+        sqlx::query(
+            "WITH r AS (INSERT INTO item_revision \
+                 (id, item_id, author_id, title, status, fields, created, stage_id) \
+               SELECT gen_random_uuid(), id, author_id, title, 1, $2, created, $3 \
+               FROM item WHERE id = $1 RETURNING id, item_id) \
+             INSERT INTO stage_item_revision (stage_id, item_id, revision_id, staged_at) \
+             SELECT $3, item_id, id, 1 FROM r",
+        )
+        .bind(photo.id)
+        .bind(json!({ "file": third.to_string(), "alt": "The third" }))
+        .bind(stage)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state
+            .items()
+            .update_in_stage(
+                id,
+                UpdateItem {
+                    fields: Some(fields),
+                    log: Some("In the stage".to_string()),
+                    ..no_change()
+                },
+                stage,
+                &admin(),
+            )
+            .await
+            .expect("save in the stage")
+            .expect("the page");
+
+        let shows = |url: String, cookies: String, want: (String, &'static str)| {
+            let first = photo.file_name().to_string();
+            let files = [first, second_name.clone(), third_name.clone()];
+            async move {
+                let html = page(app, &url, &cookies).await;
+                for file in files {
+                    let images = images_of(&html, &file);
+                    assert_eq!(images.len(), usize::from(file == want.0), "{file}: {html}");
+                    for image in images {
+                        assert_eq!(attribute(image, "alt").as_deref(), Some(want.1));
+                    }
+                }
+            }
+        };
+        let live = (second_name.clone(), "The second");
+        shows(url.clone(), String::new(), live.clone()).await;
+        shows(url.clone(), reader.clone(), live.clone()).await;
+        let staged = format!("{url}?stage={stage}");
+        shows(staged.clone(), String::new(), live.clone()).await;
+        shows(staged, reader, (third_name.clone(), "The third")).await;
+
+        // An id as an import may have written it.
+        for written in [
+            second.simple().to_string(),
+            format!(" {second}\n"),
+            second.urn().to_string(),
+        ] {
+            sqlx::query(
+                "UPDATE item SET fields = jsonb_set(fields, '{file}', to_jsonb($2::text)) \
+                 WHERE id = $1",
+            )
+            .bind(photo.id)
+            .bind(&written)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            shows(url.clone(), String::new(), live.clone()).await;
+        }
     });
 }
 

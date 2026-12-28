@@ -734,7 +734,7 @@ impl FormBuilder {
             // The media chosen and the newest others, in one plain select. BG15l
             // replaces it with the media picker.
             FieldType::Media => {
-                let chosen: Vec<String> = crate::content::media_field::ids(value)
+                let chosen: Vec<String> = crate::content::file_refs::distinct_uuids(value)
                     .iter()
                     .map(ToString::to_string)
                     .collect();
@@ -744,15 +744,18 @@ impl FormBuilder {
                     .cloned()
                     .unwrap_or_default();
                 // A form no route gave choices still keeps what is stored.
-                for id in chosen.iter().rev() {
-                    if !choices.iter().any(|(choice, _)| choice == id) {
-                        choices.insert(0, (id.clone(), id.clone()));
-                    }
-                }
+                let listed: std::collections::HashSet<&str> =
+                    choices.iter().map(|(choice, _)| choice.as_str()).collect();
+                let mut options: Vec<(String, String)> = chosen
+                    .iter()
+                    .filter(|id| !listed.contains(id.as_str()))
+                    .map(|id| (id.clone(), id.clone()))
+                    .collect();
+                options.append(&mut choices);
                 let select = if crate::content::field_values::stores_a_list(field) {
-                    FormElement::multi_select(choices).default_value(serde_json::json!(chosen))
+                    FormElement::multi_select(options).default_value(serde_json::json!(chosen))
                 } else {
-                    FormElement::select(choices).default_value(text)
+                    FormElement::select(options).default_value(text)
                 };
                 select.data_options().description(MEDIA_HELP)
             }

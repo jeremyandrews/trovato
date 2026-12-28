@@ -608,7 +608,7 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
 
 /// The fields that hold a media item's alternative text, in the order they are
 /// read: `alt`, and what the old type `media` calls it.
-const ALT_FIELDS: [&str; 2] = ["alt", "field_alt_text"];
+pub(crate) const ALT_FIELDS: [&str; 2] = ["alt", "field_alt_text"];
 
 /// What the media item row `alias` says its picture shows, as SQL: its words;
 /// `''` when it is marked decorative; NULL when nobody has said. An empty text

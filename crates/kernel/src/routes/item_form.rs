@@ -336,7 +336,7 @@ async fn media_choices(
                 .iter()
                 .filter_map(|id| id.trim().parse().ok())
                 .collect();
-            ids.extend(crate::content::media_field::ids(
+            ids.extend(crate::content::file_refs::distinct_uuids(
                 item.and_then(|i| i.fields.get(name)),
             ));
             let mut seen = std::collections::HashSet::new();
@@ -772,9 +772,12 @@ pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
                     ref mut options,
                 } => {
                     let sent = posted.checkbox_values(name);
-                    options.sort_by_key(|(value, _)| {
-                        sent.iter().position(|v| v == value).unwrap_or(sent.len())
-                    });
+                    let mut place = HashMap::new();
+                    for (at, value) in sent.iter().enumerate() {
+                        place.entry(value.to_string()).or_insert(at);
+                    }
+                    options
+                        .sort_by_key(|(value, _)| place.get(value).copied().unwrap_or(sent.len()));
                     element.default_value = Some(serde_json::json!(sent));
                 }
                 _ => {

@@ -502,7 +502,7 @@ pub async fn render(
                 .iter()
                 .any(|d| d.field_name == name && crate::content::media_field::is_media_field(d));
             if is_media {
-                let ids = crate::content::media_field::ids(value);
+                let ids = crate::content::file_refs::distinct_uuids(value);
                 if row.media_read {
                     support.media.mark(ids);
                 } else {

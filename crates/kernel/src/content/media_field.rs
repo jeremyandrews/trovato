@@ -16,6 +16,8 @@ use serde_json::Value;
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
+use super::file_refs::distinct_uuids;
+
 /// The setting naming the media types a field takes.
 pub const MEDIA_TYPES_SETTING: &str = "media_types";
 /// The setting naming the image style a field's images are drawn through.
@@ -26,17 +28,6 @@ pub fn is_media_field(field: &FieldDefinition) -> bool {
     matches!(field.field_type, FieldType::Media)
 }
 
-/// The media items the stored `value` names, in order, each once.
-pub fn ids(value: Option<&Value>) -> Vec<Uuid> {
-    let mut ids = Vec::new();
-    for id in crate::content::file_refs::uuid_values(value) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
-    ids
-}
-
 /// The media items every `Media` field of `fields` names.
 pub fn ids_in<'a>(
     fields: &'a Value,
@@ -45,7 +36,7 @@ pub fn ids_in<'a>(
     definitions
         .iter()
         .filter(|d| is_media_field(d))
-        .flat_map(|d| ids(fields.get(&d.field_name)))
+        .flat_map(|d| distinct_uuids(fields.get(&d.field_name)))
 }
 
 /// The media types `field` takes, by machine name; none for every type.
@@ -96,6 +87,7 @@ pub fn settings_problem(field: &FieldDefinition) -> Option<String> {
 }
 
 #[cfg(test)]
+// Test code: an unwrap or expect that fails is the failure report.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
@@ -105,15 +97,6 @@ mod tests {
         let mut field = FieldDefinition::new("m", FieldType::Media).label("Media");
         field.settings = settings;
         field
-    }
-
-    #[test]
-    fn a_value_names_each_media_item_once_in_order() {
-        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        assert_eq!(ids(Some(&json!([b, a, b, "x", 3]))), [b, a]);
-        assert_eq!(ids(Some(&json!(a.to_string()))), [a]);
-        assert!(ids(Some(&Value::Null)).is_empty());
-        assert!(ids(None).is_empty());
     }
 
     #[test]

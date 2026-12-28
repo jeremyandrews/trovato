@@ -103,15 +103,18 @@ pub(crate) fn extract_file_references(
 }
 
 /// The file ids one File field's value holds, in the field's order and
-/// without repeats: a uuid string, or an array of them. Anything else names
-/// no file. What the reference index and a file lookup read.
+/// without repeats ([`distinct_uuids`]). What the reference index and a file
+/// lookup read.
 pub(crate) fn file_field_ids(value: Option<&serde_json::Value>) -> Vec<Uuid> {
-    let mut ids: Vec<Uuid> = Vec::new();
-    for id in file_field_values(value) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
+    distinct_uuids(value)
+}
+
+/// The uuids a reference field's value holds ([`uuid_values`]), each once, in
+/// order. A field may hold any number of them, so the time taken grows with it.
+pub(crate) fn distinct_uuids(value: Option<&serde_json::Value>) -> Vec<Uuid> {
+    let mut ids = uuid_values(value);
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    ids.retain(|id| seen.insert(*id));
     ids
 }
 
@@ -386,6 +389,18 @@ pub(crate) fn remove_erased_references(
 #[allow(deprecated)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_uuids_keeps_the_first_of_each_in_order() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        assert_eq!(
+            distinct_uuids(Some(&serde_json::json!([b, a, b, "x", 3]))),
+            [b, a]
+        );
+        assert_eq!(distinct_uuids(Some(&serde_json::json!(a.to_string()))), [a]);
+        assert!(distinct_uuids(Some(&serde_json::json!(null))).is_empty());
+        assert!(distinct_uuids(None).is_empty());
+    }
 
     #[test]
     fn extracts_local_uri_from_file_field() {

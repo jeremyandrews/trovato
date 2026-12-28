@@ -4,7 +4,7 @@
 {%- set image = value -%}{%- set img_class = "" -%}{%- set img_eager = false -%}{%- set img_hidden_alt = false -%}
 {%- if value.href -%}<a href="{{ value.href }}">{%- endif -%}
 {% include "looks/_picture.html" %}
-{%- if value.item_title -%}<span class="visually-hidden">: {{ value.item_title }}</span>{%- endif -%}
+{%- if value.item_title -%}<span class="visually-hidden">{% if value.alt %}: {% endif %}{{ value.item_title }}</span>{%- endif -%}
 {%- if value.href -%}</a>{%- endif -%}
 {%- elif value.kind == "audio" or value.kind == "video" -%}
 <div class="look-media look-media--{{ value.kind }}">

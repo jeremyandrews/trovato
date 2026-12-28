@@ -96,6 +96,8 @@ struct MediaRow {
     item_type: String,
     /// The media source of its type (`content::media::SOURCES`).
     source: Option<String>,
+    /// Its type's source field, by machine name.
+    source_field: Option<String>,
     /// What its source field holds.
     held: Option<Value>,
     alt: Option<String>,
@@ -151,8 +153,10 @@ impl MediaRow {
 
 /// The media statement: `$1` the media items, `$2` the items that show them,
 /// `$3` the site, `$4` whether the viewer sees every media item, `$5` the
-/// viewer when they are a signed in person. `staged` when the reader reads
-/// stages, which `$6` then holds: a media item is read as its open revision
+/// viewer when they are a signed in person, `$6` whether they administer files,
+/// which opens a media item that has a file and no other, as the file route
+/// serves it to them. `staged` when the reader reads
+/// stages, which `$7` then holds: a media item is read as its open revision
 /// there, when it has one. A use counts on the stage the file waits on, else on
 /// the stage of the item that has it, as the file route counts it: an item's
 /// version in a stage does not open a Live file. Constant SQL.
@@ -163,38 +167,38 @@ fn media_sql(staged: bool) -> String {
             format!(
                 " LEFT JOIN LATERAL (SELECT r.title, r.status, r.fields \
                  FROM stage_item_revision p JOIN item_revision r ON r.id = p.revision_id \
-                 WHERE p.item_id = i.id AND p.stage_id = ANY($6) AND i.stage_id = '{live}' \
+                 WHERE p.item_id = i.id AND p.stage_id = ANY($7) AND i.stage_id = '{live}' \
                  ORDER BY r.created DESC, r.id DESC LIMIT 1) v ON TRUE"
             ),
             "COALESCE(v.title, i.title)",
             "COALESCE(v.status, i.status)",
             "COALESCE(v.fields, i.fields)",
-            " OR f.media_stage_id = ANY($6)",
+            " OR f.media_stage_id = ANY($7)",
         )
     } else {
         (String::new(), "i.title", "i.status", "i.fields", "")
     };
     format!(
-        "SELECT m.id, m.title, m.item_type, m.source, m.held, {alt} AS alt, \
+        "SELECT m.id, m.title, m.item_type, m.source, m.source_field, m.held, {alt} AS alt, \
          NULLIF(m.fields -> '{TRANSCRIPT}', 'null'::jsonb) AS transcript, \
          f.id AS file_id, f.uri, f.filename, f.filemime, f.filesize, f.width, f.height \
          FROM (SELECT i.id, i.tenant_id, i.author_id, i.stage_id, i.type AS item_type, \
                  {title} AS title, {status} AS status, {fields} AS fields, \
                  t.settings #>> '{{media,source}}' AS source, \
+                 t.settings #>> '{{media,source_field}}' AS source_field, \
                  {fields} -> (t.settings #>> '{{media,source_field}}') AS held \
                FROM item i LEFT JOIN item_type t ON t.type = i.type{version} \
                WHERE i.id = ANY($1) AND i.kind = {MEDIA_CODE} AND i.tenant_id = $3) m \
          LEFT JOIN file_managed f ON f.id = (CASE \
-               WHEN COALESCE(m.held ->> 0, m.held #>> '{{}}') ~* \
-                    '^[0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}}$' \
-               THEN COALESCE(m.held ->> 0, m.held #>> '{{}}')::uuid END) \
+               WHEN {named} ~ '^[0-9a-f]{{32}}$' THEN {named}::uuid END) \
            AND f.tenant_id = m.tenant_id AND (f.media_stage_id IS NULL{file_stage}) \
-         WHERE $4 OR m.author_id = $5 OR ({shown} AND EXISTS ( \
+         WHERE $4 OR ($6 AND f.id IS NOT NULL) OR m.author_id = $5 OR ({shown} AND EXISTS ( \
                SELECT 1 FROM item_reference r JOIN item s ON s.id = r.source_id \
                WHERE r.target_id = m.id AND r.source_id = ANY($2) \
                AND r.tenant_id = m.tenant_id AND s.tenant_id = m.tenant_id \
                AND r.stage_id = COALESCE(f.media_stage_id, s.stage_id) AND {by_value}))",
         alt = crate::content::media::alt_sql("m"),
+        named = crate::access::files::uuid_text("COALESCE(m.held ->> 0, m.held #>> '{}')"),
         shown = crate::access::files::shown_to_readers("m"),
         by_value = crate::content::references::not_by_link("s", "r"),
     )
@@ -244,11 +248,9 @@ impl ItemService {
             .bind(&ids)
             .bind(rows)
             .bind(crate::tenant_scope::write_tenant())
-            .bind(
-                crate::file::administers_files(viewer)
-                    || crate::access::media::sees_all_media(&facts),
-            )
-            .bind(facts.signed_in_person().then_some(viewer.id));
+            .bind(crate::access::media::sees_all_media(&facts))
+            .bind(facts.signed_in_person().then_some(viewer.id))
+            .bind(crate::file::administers_files(viewer));
         let query = if stages.is_empty() {
             query
         } else {
@@ -258,19 +260,27 @@ impl ItemService {
             .fetch_all(&self.inner.pool)
             .await
             .context("failed to read the media a page shows")?;
-        self.drop_hidden_transcripts(&mut found, viewer).await;
+        self.drop_hidden_fields(&mut found, viewer).await;
         Ok(found
             .into_iter()
             .filter_map(|row| Some((row.id, row.entry(&public_url)?)))
             .collect())
     }
 
-    /// Drop the transcript of each of `media` whose field `viewer` may not see.
-    async fn drop_hidden_transcripts(&self, media: &mut [MediaRow], viewer: &UserContext) {
+    /// Take from `media` what its own fields hold that `viewer` may not see: a
+    /// media item whose source field is hidden is left out, and one whose
+    /// alternative text or transcript is, has none.
+    async fn drop_hidden_fields(&self, media: &mut Vec<MediaRow>, viewer: &UserContext) {
+        use crate::content::media::ALT_FIELDS;
         let asked: Vec<(Uuid, String, Vec<String>)> = media
             .iter()
-            .filter(|m| m.transcript.is_some())
-            .map(|m| (m.id, m.item_type.clone(), vec![TRANSCRIPT.to_string()]))
+            .map(|m| {
+                let alt = ALT_FIELDS.iter().filter(|_| m.alt.is_some()).copied();
+                let transcript = m.transcript.is_some().then_some(TRANSCRIPT);
+                let names = m.source_field.as_deref().into_iter().chain(alt);
+                let names = names.chain(transcript).map(str::to_string).collect();
+                (m.id, m.item_type.clone(), names)
+            })
             .collect();
         if asked.is_empty() {
             return;
@@ -278,19 +288,23 @@ impl ItemService {
         let decisions = self
             .field_access_decisions_page(viewer, &asked, "view")
             .await;
-        for (row, decision) in media
-            .iter_mut()
-            .filter(|m| m.transcript.is_some())
-            .zip(decisions)
-        {
-            if !decision.get(TRANSCRIPT).copied().unwrap_or(true) {
+        let mut decisions = decisions.into_iter();
+        media.retain_mut(|row| {
+            let decided = decisions.next().unwrap_or_default();
+            let hidden = |name: &str| decided.get(name) == Some(&false);
+            if ALT_FIELDS.iter().any(|name| hidden(name)) {
+                row.alt = None;
+            }
+            if hidden(TRANSCRIPT) {
                 row.transcript = None;
             }
-        }
+            !row.source_field.as_deref().is_some_and(hidden)
+        });
     }
 }
 
 #[cfg(test)]
+// Test code: an unwrap or expect that fails is the failure report.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
@@ -301,6 +315,7 @@ mod tests {
             title: "Talk".into(),
             item_type: "remote_video".into(),
             source: Some("oembed".into()),
+            source_field: Some("url".into()),
             held: Some(held),
             alt: None,
             transcript: None,
@@ -332,7 +347,7 @@ mod tests {
     #[test]
     fn only_a_stage_reader_reads_stage_revisions() {
         assert!(!media_sql(false).contains("stage_item_revision"));
-        assert!(!media_sql(false).contains("$6"));
+        assert!(!media_sql(false).contains("$7"));
         assert!(media_sql(true).contains("stage_item_revision"));
         assert!(!media_sql(true).contains("f.media_id"));
     }

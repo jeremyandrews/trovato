@@ -23,7 +23,7 @@
 //! locked row, so two concurrent saves, one clearing `title` and one clearing
 //! `body`, cannot both pass "at least one of title, body".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -167,7 +167,7 @@ async fn check_values_in(
     previous: Option<&Value>,
     titles: Titles<'_>,
     kinds: &FieldKinds,
-    links: LinkTargets<'_>,
+    unseen: Option<&HashSet<Uuid>>,
 ) -> Result<HashMap<Uuid, String>> {
     let ids = field_values::category_tag_ids(fields, definitions, previous);
     let categories = field_values::tag_categories(conn, &ids).await?;
@@ -180,9 +180,11 @@ async fn check_values_in(
         &categories,
         kinds,
     );
-    if matches!(links, LinkTargets::Now(_)) {
+    if let Some(unseen) = unseen {
         let targets = field_values::link_targets(fields, definitions, previous);
-        errors.extend(field_values::check_link_targets(conn, &targets, &Default::default()).await?);
+        errors.extend(
+            field_values::check_link_targets(conn, &targets, &Default::default(), unseen).await?,
+        );
     }
     if errors.is_empty() {
         Ok(categories)
@@ -199,6 +201,10 @@ async fn check_values_in(
 /// tag lookup when no plugin declares a kind, let go across the plugin calls
 /// otherwise (a validate tap may itself need a pooled connection, and one
 /// held while waiting for it starves the pool).
+///
+/// `unseen` are the media items the write adds that its writer may not view
+/// (`ItemService::unseen_new_media`), refused as if they were not there; `None`
+/// when the caller looks up what the write names later.
 ///
 /// Returns what [`LockedCheck`] needs to judge the write again under the row
 /// lock.
@@ -218,7 +224,7 @@ pub(crate) async fn check_item(
     fields: &mut Value,
     previous: Option<&Value>,
     titles: Titles<'_>,
-    links: LinkTargets<'_>,
+    unseen: Option<&HashSet<Uuid>>,
 ) -> Result<LockedCheck> {
     let mut conn = if kinds.is_empty() {
         conn
@@ -243,7 +249,7 @@ pub(crate) async fn check_item(
         previous,
         titles,
         kinds,
-        links,
+        unseen,
     )
     .await?;
     Ok(LockedCheck {

@@ -198,15 +198,15 @@ fn images(
             };
             // A file without alt text is decorative (`alt=""`), except when
             // the image is a link's only content: the link then needs a
-            // name, and the item's title is the best one there is.
-            let alt = file
-                .get("alt")
-                .and_then(Value::as_str)
-                .map(str::trim)
+            // name, and the item's title is the best one there is. A media item
+            // marked decorative stays so: the title names the link beside it.
+            let words = file.get("alt").and_then(Value::as_str).map(str::trim);
+            let decorative = file.get("source").is_some() && words == Some("");
+            let alt = words
                 .filter(|a| !a.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| {
-                    if href.is_null() {
+                    if href.is_null() || decorative {
                         String::new()
                     } else {
                         input.item.title.clone()
@@ -214,8 +214,9 @@ fn images(
                 });
             // Two items may show one photo: a link to the item is named by
             // its title too, after what the photo shows.
-            let item_title = (link == "item" && !href.is_null() && alt != input.item.title)
-                .then(|| input.item.title.clone());
+            let item_title =
+                ((link == "item" || decorative) && !href.is_null() && alt != input.item.title)
+                    .then(|| input.item.title.clone());
             // The image set's picture, or the named style's derivative,
             // only when there is something to serve them; otherwise the
             // original file alone (`docs/design/display.md`, "Without the

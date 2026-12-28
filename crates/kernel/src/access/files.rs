@@ -219,9 +219,15 @@ pub(crate) fn names_uuid(value: &str, id: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM jsonb_path_query({value}, '$.** ? (@.type() == \"string\")') v \
          WHERE CASE WHEN length(btrim(v #>> '{{}}', E' \\t\\n\\r')) <= {UUID_TEXT_MAX} \
-           THEN lower(regexp_replace(v #>> '{{}}', '[{{}}[:space:]-]|urn:uuid:', '', 'gi')) \
-                = replace({id}::text, '-', '') ELSE FALSE END)"
+           THEN {bare} = replace({id}::text, '-', '') ELSE FALSE END)",
+        bare = uuid_text("v #>> '{}'"),
     )
+}
+
+/// The text `text` with all but the digits of a uuid left out, whatever form it
+/// is written in ([`names_uuid`]): 32 hexadecimal digits when it is one.
+pub(crate) fn uuid_text(text: &str) -> String {
+    format!("lower(regexp_replace({text}, '[{{}}[:space:]-]|urn:uuid:', '', 'gi'))")
 }
 
 /// The items whose values use the media item `media` as the file row `file`
