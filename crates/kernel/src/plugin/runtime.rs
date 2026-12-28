@@ -770,6 +770,45 @@ impl PluginRuntime {
         Ok(compiled)
     }
 
+    /// Drop every loaded plugin whose `item_tap_kinds` names a kind this site
+    /// does not have, recording why ([`Self::load_errors`]): called by every
+    /// process that loads plugins, before the taps are registered. Reads the
+    /// `item_kind` registry only when a loaded plugin names a kind.
+    ///
+    /// # Errors
+    ///
+    /// When the registry cannot be read.
+    pub async fn refuse_unknown_item_kinds(&mut self, pool: &sqlx::PgPool) -> Result<()> {
+        if self
+            .plugins
+            .values()
+            .all(|p| p.info.item_tap_kinds.is_empty())
+        {
+            return Ok(());
+        }
+        let registered = crate::content::kind::all_names(pool)
+            .await
+            .context("failed to read the item kinds")?;
+        let mut refused: Vec<PluginLoadError> = self
+            .plugins
+            .iter()
+            .filter_map(|(name, plugin)| {
+                let error = plugin.info.check_item_tap_kinds(&registered).err()?;
+                Some(PluginLoadError {
+                    plugin: name.clone(),
+                    error: format!("{error:#}"),
+                })
+            })
+            .collect();
+        refused.sort_by(|a, b| a.plugin.cmp(&b.plugin));
+        for refusal in refused {
+            warn!(plugin = %refusal.plugin, error = %refusal.error, "failed to load plugin, skipping");
+            self.plugins.remove(&refusal.plugin);
+            self.load_errors.push(refusal);
+        }
+        Ok(())
+    }
+
     /// Load only plugins whose names are in the enabled set.
     ///
     /// Similar to `load_all` but skips plugins not in the provided set.

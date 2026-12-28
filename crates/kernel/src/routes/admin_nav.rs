@@ -1425,7 +1425,7 @@ pub async fn status_line_at(
             if !viewer.can(super::admin_content::EDIT_ANY_CONTENT) {
                 return None;
             }
-            // This request's site's items (hosted tenancy part 2).
+            // This request's site's content (hosted tenancy part 2).
             let n = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM item WHERE status = 0 AND {}{}",
                 crate::content::kind::listable_predicate(),
