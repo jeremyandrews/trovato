@@ -545,10 +545,12 @@ fn a_sites_own_owner_is_never_a_copy() {
         // so one runs at a time across processes: the lock goes with the
         // transaction, when the test ends or fails.
         let mut one_at_a_time = app.db.begin().await.unwrap();
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('site_templates_test: reserved names'))")
-            .execute(&mut *one_at_a_time)
-            .await
-            .unwrap();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtext('site_templates_test: reserved names'))",
+        )
+        .execute(&mut *one_at_a_time)
+        .await
+        .unwrap();
         let mut made = Vec::new();
         for name in ["owner", "author", "moderator"] {
             assert!(
@@ -1244,14 +1246,18 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
             label, "Everything we have",
             "a start keeps the operator's edit"
         );
-        let kept: Vec<(String, String)> =
-            sqlx::query_as("SELECT owner::text, id::text FROM catalogue_definition WHERE recorded = 0")
-                .fetch_all(&second.db)
-                .await
-                .unwrap();
+        let kept: Vec<(String, String)> = sqlx::query_as(
+            "SELECT owner::text, id::text FROM catalogue_definition WHERE recorded = 0",
+        )
+        .fetch_all(&second.db)
+        .await
+        .unwrap();
         assert_eq!(
             kept,
-            [("trovato_media".to_string(), "media.disabled_listing".to_string())],
+            [(
+                "trovato_media".to_string(),
+                "media.disabled_listing".to_string()
+            )],
             "the retired owner's row went, the disabled plugin's stayed"
         );
         let after: Vec<(String, String, String, String)> = sqlx::query_as(
