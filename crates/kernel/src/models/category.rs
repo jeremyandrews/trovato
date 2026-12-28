@@ -403,6 +403,35 @@ impl Tag {
         .context("failed to fetch tags")
     }
 
+    /// The tags of `category_id` with one of these ids, slugs or labels, by
+    /// label. A label matches whatever its case. One query.
+    pub async fn find_named(
+        pool: &PgPool,
+        category_id: &str,
+        ids: &[Uuid],
+        slugs: &[String],
+        labels: &[String],
+    ) -> Result<Vec<Self>> {
+        if ids.is_empty() && slugs.is_empty() && labels.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
+            "SELECT id, category_id, label, description, slug, weight, created, changed \
+             FROM category_tag WHERE category_id = $1 \
+               AND (id = ANY($2) OR slug = ANY($3) \
+                    OR lower(label) IN (SELECT lower(l) FROM unnest($4::text[]) AS l)){} \
+             ORDER BY label, id",
+            Self::sql_filter("")
+        )))
+        .bind(category_id)
+        .bind(ids)
+        .bind(slugs)
+        .bind(labels)
+        .fetch_all(pool)
+        .await
+        .context("failed to find tags by name")
+    }
+
     /// Find a tag by slug within a category.
     ///
     /// Uses the partial unique index `idx_category_tag_category_slug` for lookups.
