@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! `item-api` and `query` from `tap_cron` and `tap_queue_worker`, on a real
+//! `item-api`, `query` and `group-api` from `tap_cron` and `tap_queue_worker`, on a real
 //! `AppState`.
 //!
 //! Every other item-api suite builds its `RequestServices` by hand and binds
@@ -29,7 +29,9 @@ use common::{TestApp, run_test};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::cron::CronResult;
+use trovato_kernel::group::{GroupType, GroupVisibility};
 use trovato_kernel::models::SiteConfig;
+use trovato_kernel::tap::UserContext;
 use trovato_sdk::host_errors;
 use uuid::Uuid;
 
@@ -41,6 +43,8 @@ const NOCAP: &str = "test_item_background_nocap";
 /// the same time.
 const QUERY: &str = "test_item_background_query";
 const QUERY_NOCAP: &str = "test_item_background_query_nocap";
+/// And under a fifth, for the `group-api` test.
+const GROUPS: &str = "test_item_background_groups";
 
 /// Serializes enabling a fixture, building an app and disabling it again, so
 /// one test's restore cannot land between another's enable and its build.
@@ -540,6 +544,79 @@ fn without_item_background_query_is_still_refused() {
             denied,
             "tap_queue_worker query: {from_queue}"
         );
+    });
+}
+
+/// `group-api` from `tap_cron` and `tap_queue_worker` reads a group's members,
+/// and may end no membership.
+///
+/// The services both paths dispatch with bound no group service, so every
+/// `group-api` call answered `ERR_NO_SERVICES` (-10): a plugin could not mail a
+/// group's members from its queue.
+#[test]
+fn group_members_are_read_from_both_background_paths() {
+    const QUEUE: &str = "bg172_groups";
+    run_test(async {
+        let app = app_with(GROUPS, true).await;
+        let suffix = Uuid::now_v7().simple().to_string();
+        let name = format!("bg172bg{}", &suffix[suffix.len() - 10..]);
+        clean_up_after(
+            &app.db,
+            GROUPS,
+            &["step", "cron_result", "queue_result"],
+            Some(QUEUE),
+            name.clone(),
+        );
+        let mail = format!("{name}@example.com");
+        app.create_test_user(&name, "test-password-123", &mail)
+            .await;
+        let user = common::user_id_of(&app, &name).await;
+        let mut kind = GroupType::new(&name, "Team", GroupVisibility::Public);
+        kind.creator_membership = true;
+        let groups = app.state.groups();
+        groups.save_type(&kind).await.expect("the group type");
+        let creator = UserContext::authenticated(user, vec!["publish content".to_string()]);
+        let group = groups
+            .create_group(&name, &format!("{name} group"), 1, &creator)
+            .await
+            .expect("the group")
+            .id;
+
+        for (path, answer) in [
+            (
+                "tap_cron",
+                through_cron(&app, GROUPS, "members", Some(group), "").await,
+            ),
+            (
+                "tap_queue_worker",
+                through_queue(&app, GROUPS, QUEUE, "members", Some(group), "").await,
+            ),
+        ] {
+            assert_eq!(code(&answer), 0, "{path}: {answer}");
+            assert_eq!(answer["total"], json!(1), "{path}: {answer}");
+            assert_eq!(answer["member"], json!(user.to_string()), "{path}");
+        }
+
+        let refused = i64::from(host_errors::ERR_GROUP_DENIED);
+        let leave = through_cron(&app, GROUPS, "leave", Some(group), &user.to_string()).await;
+        assert_eq!(code(&leave), refused, "{leave}");
+        let still = through_cron(&app, GROUPS, "members", Some(group), "").await;
+        assert_eq!(still["total"], json!(1), "{still}");
+
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(group)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        groups.delete_type(&name).await.ok();
+        trovato_kernel::models::ItemType::delete(&app.db, &name)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user)
+            .execute(&app.db)
+            .await
+            .ok();
     });
 }
 

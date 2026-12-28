@@ -8,10 +8,12 @@
 //! `item` table.
 //!
 //! A step is a JSON object: `{ "nonce", "op", "type", "title", "id" }`, where
-//! `op` is `create`, `update`, `get`, `delete` or `query` (a
+//! `op` is `create`, `update`, `get`, `delete`, `query`, `members` or `leave` (a
 //! `get` of no item answers an empty title). A `query` runs a Gather
 //! definition over items of `type` titled `title` and answers the first row's
-//! id and title, plus `total`, the rows the viewer may see. `tap_cron` takes
+//! id and title, plus `total`, the rows the viewer may see. `members` lists the
+//! members of the group `id` and answers their `total` and the first one's id;
+//! `leave` asks to end the membership of the account `title` there. `tap_cron` takes
 //! its step from the `step` variable and clears it, so a later cycle does
 //! nothing; the queue worker takes its step as the job payload. Each reports
 //! what the host said to the `cron_result` or `queue_result` variable, tagged
@@ -71,6 +73,23 @@ fn perform(step: &Value) -> Value {
                     reply
                 }
                 Err(code) => answer(code, "", ""),
+            }
+        }
+        "members" => match host::group_members(text("id"), 0, 10) {
+            Ok(page) => {
+                let page: Value = serde_json::from_str(&page).unwrap_or(Value::Null);
+                let mut reply = answer(0, text("id"), "");
+                reply["total"] = page["total"].clone();
+                reply["member"] = page["members"][0]["user_id"].clone();
+                reply
+            }
+            Err(code) => answer(code, text("id"), ""),
+        },
+        "leave" => {
+            let request = json!({ "kind": "member", "target_id": text("title") });
+            match host::group_remove_relationship(text("id"), &request.to_string()) {
+                Ok(_) => answer(0, text("id"), ""),
+                Err(code) => answer(code, text("id"), ""),
             }
         }
         _ => answer(0, "", ""),
