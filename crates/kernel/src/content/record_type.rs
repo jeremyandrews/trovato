@@ -277,7 +277,7 @@ impl RecordTypeRegistry {
         }
         // Effective-allowlist cross-check (WASM-2 / D-19): a plugin may only
         // expose a table it is itself allowed to touch.
-        if let Err(e) = policy.check_table(&decl.table) {
+        if let Err(e) = policy.check_record_table(&decl.table) {
             return Err(format!(
                 "backing table '{}' is not in the plugin's effective DB allowlist ({e})",
                 decl.table

@@ -48,6 +48,56 @@ decide for each whether it is about media.
 grep -ln 'tap_item_' plugins/*/*.info.toml
 ```
 
+## The kernel's tables are closed to plugins
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that reads or writes a kernel table such as `item`, `url_alias` or
+`plugin_queue`. The plugins shipped with Trovato and the Ritrovo importer are
+not affected. There is no downtime and no data changes.
+
+**What changed:** a plugin could name most kernel tables in `db_tables`, and raw
+SQL could reach every table outside a short protected list. Now every kernel
+table is refused, to read as well as to write:
+
+- A plugin whose manifest names a kernel table in `db_tables`, or under
+  `[config] tables`, **does not load**. Its pages and taps are gone until it is
+  changed. The log names the plugin and the table.
+- Raw SQL that names a kernel table, a `pg_` table or `information_schema` is
+  refused with -16 (`ERR_TABLE_NOT_DECLARED`), and the log line
+  `plugin raw SQL rejected` names the plugin and the statement.
+- A few SQL shapes the kernel's parser cannot follow are refused with -11
+  (`ERR_DDL_REJECTED`), for the plugin's own tables too: `ONLY` before a table's
+  name, the `TABLE name` command, a reserved word as a name or label without
+  quotes or `AS`, a comment directly after an operator, a string continued on
+  the next line, and a name with Unicode escapes.
+- A refused plugin can still be disabled and uninstalled. Until its manifest is
+  corrected, `trovato config export` leaves out its `[config] tables`.
+
+**Find out before you upgrade.** List the plugins that declare tables or hold
+raw SQL, where `plugins` is each directory in your `PLUGINS_DIR`:
+
+```sh
+grep -nE '^(db_tables|raw_sql|tables) *=' plugins/*/*.info.toml
+```
+
+Leave out the plugins that came with Trovato. For each one that is left, compare
+its `db_tables`, its `[config] tables` and the SQL in its source with the
+kernel's tables. This lists every table and view that no plugin's migration
+made, once you remove your plugins' own tables from it:
+
+```sql
+SELECT relname FROM pg_class
+ WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p', 'v', 'm')
+ ORDER BY relname;
+```
+
+**What to use instead:** `query` to list content, `item-api` to load and save
+it, `user-api` for accounts, `variables` for settings, `queue` and `timer` for
+background work, `group-api` for groups and `vocabulary` for vocabularies. The
+table is in [docs/plugin-capabilities.md](docs/plugin-capabilities.md#kernel-tables).
+Change and rebuild the plugin before you upgrade: these interfaces are in the
+release you run now, so the changed plugin works on both.
+
 ## A menu link's parent is checked wherever a link is written
 
 **Who this affects:** sites with a config set, a script or a plugin that writes

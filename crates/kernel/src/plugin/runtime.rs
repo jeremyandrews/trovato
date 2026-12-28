@@ -659,6 +659,26 @@ impl PluginRuntime {
     /// `(PluginInfo, plugin_dir_path)`. Useful for CLI commands and startup
     /// status sync.
     pub async fn discover_plugins_in(plugins_dir: &Path) -> HashMap<String, (PluginInfo, PathBuf)> {
+        Self::discover_parsed_by(plugins_dir, PluginInfo::parse).await
+    }
+
+    /// The plugins in `plugins_dirs` as an uninstall sees them: also the ones
+    /// that do not load because their manifest names a table closed to plugins.
+    pub(crate) async fn discover_to_uninstall(
+        plugins_dirs: &[PathBuf],
+    ) -> HashMap<String, (PluginInfo, PathBuf)> {
+        let mut discovered = HashMap::new();
+        for dir in plugins_dirs {
+            discovered.extend(Self::discover_parsed_by(dir, PluginInfo::parse_to_uninstall).await);
+        }
+        discovered
+    }
+
+    /// The plugins in one directory whose manifest `parse` accepts.
+    async fn discover_parsed_by(
+        plugins_dir: &Path,
+        parse: fn(&Path) -> Result<PluginInfo>,
+    ) -> HashMap<String, (PluginInfo, PathBuf)> {
         let mut discovered = HashMap::new();
 
         if !plugins_dir.exists() {
@@ -723,7 +743,7 @@ impl PluginRuntime {
                 }
             };
 
-            match PluginInfo::parse(&info_path) {
+            match parse(&info_path) {
                 Ok(info) => {
                     let name = info.name.clone();
                     discovered.insert(name, (info, plugin_dir));
