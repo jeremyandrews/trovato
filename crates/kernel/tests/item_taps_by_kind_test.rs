@@ -100,6 +100,17 @@ async fn type_of(app: &TestApp, kind: &str) -> String {
             "fields": [{ "field_name": "file", "field_type": "File", "label": "File" }],
             "media": { "source": "file", "source_field": "file" }
         })
+    } else if kind == "tag" {
+        // The fields the tag writer fills, as the seeded `tag` type has them.
+        json!({
+            "fields": [
+                { "field_name": "description", "field_type": "TextLong", "label": "Description" },
+                { "field_name": "weight", "field_type": "Integer", "label": "Weight" },
+                { "field_name": "slug", "field_type": { "Text": { "max_length": 128 } }, "label": "Slug" },
+                { "field_name": "parent", "field_type": { "RecordReference": "tag" },
+                  "label": "Parents", "cardinality": -1, "settings": { "system": true } }
+            ]
+        })
     } else {
         json!({ "fields": [] })
     };
@@ -299,6 +310,8 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
             let item_type = type_of(app, kind).await;
             if kind == "media" {
                 live_a_life(&items, &item_type).await;
+            } else if kind == "tag" {
+                make_and_drop_tag(app, &items, &item_type).await;
             } else {
                 // The other kinds take no translation.
                 make_and_drop(&items, &item_type).await;
@@ -331,6 +344,47 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
             }
         }
     });
+}
+
+/// Create and delete one tag of `item_type`, a type of kind tag, in a category
+/// of the test's own whose tags are of that type: a tag item is made in its
+/// category, never by a generic create.
+async fn make_and_drop_tag(app: &TestApp, items: &ItemService, item_type: &str) {
+    let category = format!("k5bt_tags_{}", suffix());
+    let (pool, owned) = (app.db.clone(), category.clone());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item WHERE category_id = $1",
+            "DELETE FROM category WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+        }
+    });
+    sqlx::query(
+        "INSERT INTO category (id, label, hierarchy, weight, tag_type) \
+         VALUES ($1, 'Tags', 0, 0, $2)",
+    )
+    .bind(&category)
+    .bind(item_type)
+    .execute(&app.db)
+    .await
+    .expect("create the category");
+    app.state.categories().invalidate_cache(&category);
+    let tag = items
+        .create_tag(
+            trovato_kernel::content::tag_kind::NewTag {
+                category_id: category,
+                label: "Born".to_string(),
+                description: None,
+                slug: None,
+                weight: None,
+                parent_ids: Vec::new(),
+            },
+            &admin(),
+        )
+        .await
+        .expect("create the tag");
+    assert!(items.delete_tag(tag.id, &admin()).await.expect("delete it"));
 }
 
 /// Create, update and delete one item of `item_type`.
@@ -393,7 +447,7 @@ fn a_plugin_that_names_media_hears_each_tap_once_with_the_kind() {
         }
 
         let tag = type_of(app, "tag").await;
-        make_and_drop(&items, &tag).await;
+        make_and_drop_tag(app, &items, &tag).await;
         let of_tag = heard(&app.db, &tag).await;
         assert!(of_tag.is_empty(), "a kind not named: {:?}", taps(&of_tag));
     });
