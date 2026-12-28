@@ -66,6 +66,7 @@ pub mod text_translate;
 pub mod tile;
 pub mod tile_edit;
 pub mod totp;
+pub mod type_admin;
 pub mod url_alias;
 pub mod user;
 pub mod user_erasure;

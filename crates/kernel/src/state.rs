@@ -781,9 +781,23 @@ impl AppState {
         if writes && config.migrate_on_start {
             let mut lock = crate::migrate::MigrationLock::acquire(&db).await?;
             lock.set_policy(crate::migrate::Policy::default()).await?;
-            crate::migrate::run_plugins(&mut lock, &enabled_discovered).await?;
+            let applied = crate::migrate::run_plugins(&mut lock, &enabled_discovered).await?;
             lock.release().await?;
+            if !applied.is_empty() {
+                // The servers already running read the functions again too.
+                let kinds = [crate::cache::generation::CacheKind::SitePlugins];
+                if let Err(e) = crate::cache::generation::bump_now(&redis, &kinds).await {
+                    warn!(error = %e, "running servers were not told of the plugin migrations");
+                }
+            }
         }
+
+        // What plugins and administrators added to the database's functions,
+        // the migrations above included, so that raw SQL calls none of them by
+        // the name of a listed one.
+        crate::host::sql_functions::learn(&db)
+            .await
+            .context("failed to read the database's functions")?;
 
         let plugin_runtime = Arc::new(plugin_runtime);
 
@@ -2404,6 +2418,11 @@ impl AppState {
                 }
             }
             CacheKind::SitePlugins => {
+                // A plugin's migrations, run elsewhere, may have made functions.
+                if let Err(e) = crate::host::sql_functions::learn(self.db()).await {
+                    warn!(error = %e, "failed to read the database's functions after a bump");
+                    return false;
+                }
                 // As at startup: only a site's own host reads it, which only
                 // host resolution has.
                 if matches!(

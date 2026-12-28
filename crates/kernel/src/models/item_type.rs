@@ -506,6 +506,16 @@ impl ItemType {
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
         let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
+        // A site being made grants its roles each network type it finds, which
+        // this cannot see until it commits. Wait for every one under way, and
+        // hold off the next, so no grant outlives its type (B660). First of the
+        // locks here, as it is there, so the two never deadlock.
+        if site.is_none() {
+            sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
+                .execute(&mut *tx)
+                .await
+                .context("failed to wait for the sites being made")?;
+        }
         // The side of the lock a type's deletion takes before it touches a
         // grant: a statement deleting sites waits for this, or this for it
         // (`item_type_revoke_system_create`).

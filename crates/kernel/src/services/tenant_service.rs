@@ -316,9 +316,12 @@ async fn create_site_inner(
 
     // The site's `system` and `author` roles are granted `create {type}
     // content` for each network type below. Hold the types until this commits,
-    // so one deleted meanwhile waits and takes those grants with it. The grants
-    // lock comes first, as in `ItemType::delete`, so the two never deadlock.
+    // so one deleted meanwhile waits and takes those grants with it. The rows
+    // cover the types there are now; the first lock, which `ItemType::delete`
+    // takes alone, covers one made after this and deleted before it commits.
+    // The locks come in the order they do there, so the two never deadlock.
     for lock in [
+        "SELECT pg_advisory_xact_lock_shared(96, 2)",
         "SELECT pg_advisory_xact_lock_shared(96, 1)",
         "SELECT 1 FROM item_type ORDER BY type FOR KEY SHARE",
     ] {

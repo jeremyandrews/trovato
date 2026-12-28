@@ -41,6 +41,12 @@ const QUEUE_NAME: &str = "test_queue";
 /// narrow queue used to be drained at the wide queue's width.
 const SERIAL_QUEUE_NAME: &str = "test_serial_queue";
 
+/// A query that takes `$1` seconds by the server's clock, on a machine of any
+/// speed: it counts, keeping nothing, until that long after it began. Raw SQL
+/// may not call `pg_sleep`.
+const SLOW_QUERY: &str = "SELECT 1 AS n FROM (SELECT generate_series(1, 1000000000000)) s \
+     WHERE clock_timestamp() >= statement_timestamp() + make_interval(secs => $1::float8) LIMIT 1";
+
 /// Declare both queues this fixture owns: one at concurrency 8 (clamped to the
 /// kernel cap of 4 by the drain — D-47) and one at concurrency 1.
 #[plugin_tap]
@@ -94,7 +100,7 @@ fn tap_queue_worker(input: serde_json::Value) -> serde_json::Value {
                 .and_then(serde_json::Value::as_i64)
                 .unwrap_or(4);
             for _ in 0..calls {
-                let _ = trovato_sdk::host::query_raw(&format!("SELECT pg_sleep({seconds})"), &[]);
+                let _ = trovato_sdk::host::query_raw(SLOW_QUERY, &[json!(seconds)]);
             }
             json!({ "status": "ok", "waited": calls * seconds })
         }
