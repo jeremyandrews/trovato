@@ -29,7 +29,11 @@
 //! one. A name that is one of the statement's own CTEs is not a table, by
 //! PostgreSQL's rules for where a CTE's name is visible, so a CTE called
 //! `item` neither trips the check nor hides a real `item` beside it.
-
+//!
+//! # Functions
+//!
+//! A statement may call the functions on one list and no others
+//! ([`super::sql_functions`]).
 //!
 //! # Where the parser and PostgreSQL disagree
 //!
@@ -43,14 +47,14 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    AccessExpr, Expr, FromTable, Ident, ObjectName, Query, Select, SetExpr, Statement, TableFactor,
-    TableObject, TableWithJoins, Visit, Visitor,
+    Expr, FromTable, FunctionArguments, Ident, ObjectName, Query, Select, SetExpr, Statement,
+    TableFactor, TableObject, TableWithJoins, Visit, Visitor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use super::sql_text;
+use super::{sql_functions, sql_text};
 use crate::plugin::DbPolicy;
 use crate::plugin::db_policy::{TableAccess, is_protected_table};
 
@@ -80,8 +84,16 @@ pub enum RawSqlReject {
     /// The statement has a shape the parser reads differently from PostgreSQL,
     /// so what it names cannot be known.
     Ambiguous(String),
-    /// The statement calls a function on the denylist.
+    /// The statement calls a function that is not one raw SQL may call.
     DeniedFunction(String),
+    /// The statement has a name after a value and a dot, which PostgreSQL can
+    /// read as the call of a function.
+    FieldCall(String),
+    /// The same after the alias of a function in `FROM`: the alias, the name.
+    AliasFieldCall(String, String),
+    /// The statement has a name for which PostgreSQL would call a function
+    /// that is not its own.
+    OtherFunction(String),
 }
 
 impl std::fmt::Display for RawSqlReject {
@@ -106,7 +118,31 @@ impl std::fmt::Display for RawSqlReject {
                 )
             }
             Self::Ambiguous(what) => write!(f, "raw SQL may not use {what}"),
-            Self::DeniedFunction(n) => write!(f, "raw SQL calls the denied function {n}"),
+            Self::DeniedFunction(n) => write!(
+                f,
+                "raw SQL calls the function {n}, which is not one a plugin may call; \
+                 docs/plugin-capabilities.md lists those"
+            ),
+            Self::FieldCall(n) => write!(
+                f,
+                "raw SQL has {n} after a value in brackets, where PostgreSQL can read it as a \
+                 call of a function of that name; select a table's column as table.{n}, or \
+                 the whole value and read {n} in the plugin; see docs/plugin-capabilities.md"
+            ),
+            Self::OtherFunction(n) => write!(
+                f,
+                "raw SQL has {n}, and this database has a function of that name that is not \
+                 PostgreSQL's own and could be called for it; write pg_catalog.{n}(...) for \
+                 PostgreSQL's, or give the column another name; see \
+                 docs/plugin-capabilities.md"
+            ),
+            Self::AliasFieldCall(alias, n) => write!(
+                f,
+                "raw SQL has {alias}.{n}, which PostgreSQL can read as a call of the function \
+                 {n}, because {alias} is a function in FROM; name its columns, as in \
+                 AS {alias}({n}), and use the alias {alias} nowhere else in the statement; \
+                 see docs/plugin-capabilities.md"
+            ),
         }
     }
 }
@@ -248,6 +284,11 @@ fn parse_one(sql: &str) -> Result<Statement, RawSqlReject> {
     }
 }
 
+/// Whether `sql` reads as exactly `statement`.
+pub(super) fn reads_as(sql: &str, statement: &Statement) -> bool {
+    parse_one(sql).is_ok_and(|read| read == *statement)
+}
+
 /// What `query-raw` will carry: one read, with no write anywhere inside it,
 /// of tables `policy` opens to its plugin.
 pub fn check_query_raw(sql: &str, policy: &DbPolicy) -> Result<(), RawSqlReject> {
@@ -255,7 +296,7 @@ pub fn check_query_raw(sql: &str, policy: &DbPolicy) -> Result<(), RawSqlReject>
     if !matches!(statement, Statement::Query(_)) {
         return Err(RawSqlReject::NotAQuery);
     }
-    walk(&statement, Mode::Read, &[], policy)
+    walk(sql, &statement, Mode::Read, &[], policy)
 }
 
 /// Every table `sql` names, bare and lowercased (as the guard sees them), or
@@ -281,7 +322,7 @@ pub fn relations(sql: &str) -> Vec<String> {
 pub fn check_execute_raw(sql: &str, policy: &DbPolicy) -> Result<(), RawSqlReject> {
     let statement = parse_one(sql)?;
     let targets = write_targets(&statement).ok_or(RawSqlReject::NotARowChange)?;
-    walk(&statement, Mode::Write, &targets, policy)
+    walk(sql, &statement, Mode::Write, &targets, policy)
 }
 
 /// The tables an INSERT, UPDATE or DELETE writes; `None` for any other
@@ -318,9 +359,11 @@ enum Mode {
     Write,
 }
 
-/// Walk the parsed statement for tables closed to the plugin, denied functions
-/// and, on the read path, anything that writes.
+/// Walk the parsed statement for tables closed to the plugin, functions that
+/// are not listed and, on the read path, anything that writes; then its text,
+/// for the calls the tree does not show.
 fn walk(
+    sql: &str,
     statement: &Statement,
     mode: Mode,
     targets: &[&ObjectName],
@@ -333,11 +376,35 @@ fn walk(
         policy,
         ctes: Vec::new(),
         function: None,
+        written: sql_functions::Written::default(),
     };
-    match statement.visit(&mut guard) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(reject) => Err(reject),
+    if let Statement::Insert(insert) = statement
+        && let TableObject::TableName(name) = &insert.table
+    {
+        let alias = insert.table_alias.as_ref().map(|alias| &alias.alias);
+        if let Some(name) = alias.or_else(|| name.0.last()?.as_ident()) {
+            guard.written.add_columns_behind(name);
+        }
     }
+    if let ControlFlow::Break(reject) = statement.visit(&mut guard) {
+        return Err(reject);
+    }
+    sql_functions::check(sql, &guard.written, &sql_functions::others()).map_err(|refused| {
+        match refused {
+            sql_functions::Refused::Call(name) => RawSqlReject::DeniedFunction(name),
+            sql_functions::Refused::Field(name) => RawSqlReject::FieldCall(name),
+            sql_functions::Refused::AliasField { alias, name } => {
+                RawSqlReject::AliasFieldCall(alias, name)
+            }
+            sql_functions::Refused::Other(name) => RawSqlReject::OtherFunction(name),
+            sql_functions::Refused::Operator => {
+                RawSqlReject::Ambiguous("OPERATOR(...); write the operator by itself".to_string())
+            }
+            sql_functions::Refused::CatalogType(name) => RawSqlReject::Ambiguous(format!(
+                "the name {name}, which can be a type that reads the server's catalog"
+            )),
+        }
+    })
 }
 
 struct Guard<'a> {
@@ -354,6 +421,8 @@ struct Guard<'a> {
     /// The name, in the statement itself, of the function the walk last found
     /// called where a table can stand (`FROM generate_series(1, 3)`).
     function: Option<*const ObjectName>,
+    /// What the search for calls in the text needs to know of the tree.
+    written: sql_functions::Written,
 }
 
 /// The CTEs of one query, and which of them can be named at this point of the
@@ -412,6 +481,15 @@ impl Guard<'_> {
             return ControlFlow::Break(RawSqlReject::ClosedTable(name, access));
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Refuse a call of `name` unless it is one raw SQL may make. `bare` is a
+/// function with no parentheses.
+fn check_function(name: &ObjectName, bare: bool) -> ControlFlow<RawSqlReject> {
+    match sql_functions::is_allowed(name, bare) {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(name) => ControlFlow::Break(RawSqlReject::DeniedFunction(name)),
     }
 }
 
@@ -476,6 +554,9 @@ impl Visitor for Guard<'_> {
                 .iter()
                 .map(|cte| (folded(&cte.alias.name), std::ptr::from_ref(&*cte.query)))
                 .collect();
+            for cte in &with.cte_tables {
+                self.written.add_columns_behind(&cte.alias.name);
+            }
             own.recursive = with.recursive;
             if own.recursive {
                 own.visible = own.named.len();
@@ -486,20 +567,54 @@ impl Visitor for Guard<'_> {
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
-        if let TableFactor::Table {
-            name,
-            args: Some(_),
-            ..
-        } = factor
-        {
-            self.function = Some(std::ptr::from_ref(name));
+        let (function, alias, numbered) = match factor {
+            TableFactor::Table {
+                name,
+                args: Some(_),
+                alias,
+                with_ordinality,
+                ..
+            } => {
+                self.function = Some(std::ptr::from_ref(name));
+                (Some(name), alias, *with_ordinality)
+            }
+            // `FROM LATERAL f()`, whose name the walk does not report.
+            TableFactor::Function {
+                name,
+                alias,
+                with_ordinality,
+                ..
+            } => {
+                check_function(name, false)?;
+                (Some(name), alias, *with_ordinality)
+            }
+            TableFactor::UNNEST {
+                alias,
+                with_ordinality,
+                ..
+            } => (None, alias, *with_ordinality),
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::NestedJoin { alias, .. } => {
+                if let Some(alias) = alias {
+                    self.written.add_columns_behind(&alias.name);
+                }
+                return ControlFlow::Continue(());
+            }
+            // Every other kind begins with a word and `(`, which the list of
+            // functions does not have.
+            _ => return ControlFlow::Continue(()),
+        };
+        if let Some(alias) = alias {
+            self.written.add_columns_behind(&alias.name);
         }
-        // `FROM LATERAL f()`, whose name the walk does not report.
-        if let TableFactor::Function { name, .. } = factor
-            && let Some(name) = last_ident(name)
-            && is_denied_function(&name)
-        {
-            return ControlFlow::Break(RawSqlReject::DeniedFunction(name));
+        // With `WITH ORDINALITY` its alias is a row, as a table's is.
+        if !numbered {
+            self.written.add_function(
+                function.and_then(|name| name.0.last()?.as_ident()),
+                alias.as_ref().map(|alias| &alias.name),
+                alias.iter().flat_map(|a| a.columns.iter().map(|c| &c.name)),
+            );
         }
         ControlFlow::Continue(())
     }
@@ -539,11 +654,11 @@ impl Visitor for Guard<'_> {
             .function
             .is_some_and(|called| std::ptr::eq(called, relation))
         {
-            return if is_denied_function(&name) {
-                ControlFlow::Break(RawSqlReject::DeniedFunction(name))
-            } else {
-                ControlFlow::Continue(())
-            };
+            return check_function(relation, false);
+        }
+        // `FROM current_user` is a function there, and its alias a value.
+        if sql_functions::is_value_word(relation) {
+            return ControlFlow::Break(RawSqlReject::DeniedFunction(name));
         }
         let written = self.targets.iter().any(|t| std::ptr::eq(*t, relation));
         if !written && self.is_cte(relation) {
@@ -558,6 +673,18 @@ impl Visitor for Guard<'_> {
     }
 
     fn pre_visit_ident(&mut self, ident: &Ident) -> ControlFlow<Self::Break> {
+        // `id ISNULL` is a test to PostgreSQL. The parser takes it for `id` with
+        // a label, and would print it as that.
+        if ident.quote_style.is_none()
+            && ["isnull", "notnull"]
+                .iter()
+                .any(|word| ident.value.eq_ignore_ascii_case(word))
+        {
+            return ControlFlow::Break(RawSqlReject::Ambiguous(format!(
+                "the word {}; write IS NULL or IS NOT NULL",
+                ident.value.to_ascii_uppercase()
+            )));
+        }
         match reserved(ident) {
             Some(word) if INTRODUCES_A_TABLE.contains(&word.as_str()) => not_a_name(&word),
             _ => ControlFlow::Continue(()),
@@ -575,26 +702,6 @@ impl Visitor for Guard<'_> {
         if let Some(word) = first.and_then(reserved) {
             return not_a_name(&word);
         }
-        // PostgreSQL calls a function of one argument written as a field of its
-        // argument: `(1::int8).pg_advisory_lock`.
-        let after_a_dot: Vec<&Ident> = match expr {
-            Expr::CompoundIdentifier(parts) => parts.iter().skip(1).collect(),
-            Expr::CompoundFieldAccess { access_chain, .. } => access_chain
-                .iter()
-                .filter_map(|access| match access {
-                    AccessExpr::Dot(Expr::Identifier(ident)) => Some(ident),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        if let Some(name) = after_a_dot
-            .into_iter()
-            .map(folded)
-            .find(|name| is_denied_function(name))
-        {
-            return ControlFlow::Break(RawSqlReject::DeniedFunction(name));
-        }
         if let Expr::Function(function) = expr
             && let [part] = function.name.0.as_slice()
             && let Some(word) = part.as_ident().and_then(reserved)
@@ -602,11 +709,9 @@ impl Visitor for Guard<'_> {
         {
             return not_a_name(&word);
         }
-        if let Expr::Function(function) = expr
-            && let Some(name) = last_ident(&function.name)
-            && is_denied_function(&name)
-        {
-            return ControlFlow::Break(RawSqlReject::DeniedFunction(name));
+        if let Expr::Function(function) = expr {
+            let bare = matches!(function.args, FunctionArguments::None);
+            return check_function(&function.name, bare);
         }
         ControlFlow::Continue(())
     }
@@ -619,54 +724,6 @@ fn last_ident(name: &ObjectName) -> Option<String> {
         .last()?
         .as_ident()
         .map(|ident| ident.value.to_ascii_lowercase())
-}
-
-/// Functions a plugin may not call through raw SQL: the ones that change the
-/// session the kernel's own queries then run in, reach the server's files, run
-/// SQL text of their own, or take a table by name and read it for you.
-///
-/// `pg_sleep` is deliberately absent — a plugin is allowed to be slow, and the
-/// queue worker's timeout test depends on it.
-fn is_denied_function(name: &str) -> bool {
-    // `set_config('search_path', ..., false)` outlives the transaction on a
-    // pooled connection, which is the whole trick.
-    if name == "set_config" {
-        return true;
-    }
-
-    // Session-level advisory locks are held past the call and can wedge the
-    // pool. The `_xact_` variants end with the transaction, so they are fine.
-    if (name.starts_with("pg_advisory") || name.starts_with("pg_try_advisory"))
-        && !name.contains("_xact_")
-    {
-        return true;
-    }
-
-    // Outbound SQL (`dblink`), large objects (`lo_*`, which read and write
-    // server files), and the file and log readers.
-    if name.starts_with("dblink") || name.starts_with("lo_") || name.starts_with("pg_ls_") {
-        return true;
-    }
-
-    // The `*_to_xml` families take a table or a query by name and return its
-    // contents, which walks straight around the relation check above.
-    if name.ends_with("_to_xml")
-        || name.ends_with("_to_xmlschema")
-        || name.ends_with("_to_xml_and_xmlschema")
-    {
-        return true;
-    }
-
-    matches!(
-        name,
-        "pg_read_file"
-            | "pg_read_binary_file"
-            | "pg_stat_file"
-            | "pg_terminate_backend"
-            | "pg_cancel_backend"
-            | "pg_reload_conf"
-            | "pg_rotate_logfile"
-    )
 }
 
 #[cfg(test)]

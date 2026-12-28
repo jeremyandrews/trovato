@@ -31,7 +31,7 @@ use trovato_kernel::plugin::limits::ResourceLimits;
 use trovato_kernel::plugin::{DbPolicy, PluginInfo, PluginState};
 use trovato_kernel::tap::{RequestState, UserContext};
 use trovato_kernel::tenant_scope::{self, Scope};
-use trovato_sdk::host_errors::{ERR_ITEM_ACCESS_DENIED, ERR_TABLE_NOT_DECLARED};
+use trovato_sdk::host_errors::{ERR_DDL_REJECTED, ERR_ITEM_ACCESS_DENIED, ERR_TABLE_NOT_DECLARED};
 use uuid::Uuid;
 use wasmtime::{Engine, Linker, Module, Store};
 
@@ -846,7 +846,51 @@ fn shapes_that_cannot_be_scoped_are_refused_on_a_site_host() {
             &json!([]),
         )
         .await;
-        assert_eq!(text.code, i64::from(ERR_TABLE_NOT_DECLARED), "{text:?}");
+        assert_eq!(
+            text.code,
+            i64::from(ERR_DDL_REJECTED),
+            "no raw SQL may call it, on any host: {text:?}"
+        );
+        let full_join = raw(
+            app,
+            on_a,
+            false,
+            "SELECT i.title FROM item i FULL JOIN bg54_note n ON n.title = i.title",
+            &json!([]),
+        )
+        .await;
+        assert_eq!(
+            full_join.code,
+            i64::from(ERR_TABLE_NOT_DECLARED),
+            "{full_join:?}"
+        );
+        // The scoped statement is printed from the parser's tree, which loses
+        // the quotes of these: each would run code its string held.
+        for (write, sql) in [
+            (
+                false,
+                "SELECT 'a'::bpchar('1), pg_read_file(''/etc/hostname'') FROM item --') FROM item",
+            ),
+            (
+                false,
+                "SELECT B'1'', current_setting(''port'') FROM item --' FROM item",
+            ),
+            (
+                false,
+                "SELECT title FROM item WHERE title = 'a'::bpchar('1)) UNION ALL SELECT name FROM users --')",
+            ),
+            (
+                true,
+                "UPDATE item SET title = 'taken' WHERE title = 'a'::bpchar('1)) OR true --')",
+            ),
+        ] {
+            let printed = raw(app, on_a, write, sql, &json!([])).await;
+            assert_eq!(
+                printed.code,
+                i64::from(ERR_TABLE_NOT_DECLARED),
+                "{sql}: {printed:?}"
+            );
+        }
         let gone: i64 =
             sqlx::query_scalar("SELECT count(*) FROM url_alias WHERE alias = 'refused-alias'")
                 .fetch_one(&app.db)

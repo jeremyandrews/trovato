@@ -7450,6 +7450,7 @@ dependencies = [
  "trovato-test-utils",
  "urlencoding",
  "uuid",
+ "wasmtime",
 ]
 
 [[package]]

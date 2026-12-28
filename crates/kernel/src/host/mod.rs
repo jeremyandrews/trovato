@@ -19,6 +19,7 @@ mod plugin_api;
 pub mod query;
 mod queue;
 mod request_context;
+pub mod sql_functions;
 pub mod sql_guard;
 pub mod sql_scope;
 mod sql_text;
