@@ -50,6 +50,11 @@ const KEYS_ALIAS: &str = "gather_keys";
 /// that `item` does not have ([`GatherQueryBuilder::column_expr`]).
 const COMMENT_COUNT: &str = "comment_count";
 
+/// When an item was last changed or, if later, when the newest comment a
+/// visitor sees was made: another column of every item gather, computed for a
+/// gather that names it. `item.*` does not bring it.
+const LAST_ACTIVITY: &str = "last_activity";
+
 /// Query builder for Gather queries.
 pub struct GatherQueryBuilder {
     definition: QueryDefinition,
@@ -1925,8 +1930,16 @@ impl GatherQueryBuilder {
     }
 
     /// The plain column `field` of `table`; [`COMMENT_COUNT`] of an item is
-    /// read where it is kept, since `item` has no such column.
+    /// read where it is kept, and [`LAST_ACTIVITY`] worked out, since `item`
+    /// has no such columns.
     fn column_expr(&self, table: &str, field: &str) -> SimpleExpr {
+        if field == LAST_ACTIVITY && self.holds_items(table) && is_safe_identifier(table) {
+            // Value-free: the text holds the table name checked above and nothing
+            // of the request.
+            return Expr::cust(crate::content::comment_kind::last_activity_sql(&format!(
+                "\"{table}\""
+            )));
+        }
         if field == COMMENT_COUNT && self.holds_items(table) && is_safe_identifier(table) {
             return comment_count_of(table);
         }
@@ -1935,7 +1948,7 @@ impl GatherQueryBuilder {
 
     /// Select [`Self::column_expr`], under the column's own name.
     fn select_column(&self, query: &mut SelectStatement, table: &str, field: &str) {
-        if field == COMMENT_COUNT && self.holds_items(table) {
+        if matches!(field, COMMENT_COUNT | LAST_ACTIVITY) && self.holds_items(table) {
             query.expr_as(self.column_expr(table, field), Alias::new(field));
         } else {
             query.column((Alias::new(table), Alias::new(field)));

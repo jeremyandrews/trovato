@@ -1563,6 +1563,12 @@ let moved = host::save_item(&json!({ "id": id, "stage": "curated" }))?;
 let judged = item.current_revision_id;
 let verdict = host::save_item(&json!({ "id": id, "status": 1, "expected_revision_id": judged }))?;
 
+// Give an item its web address, on a create or an update, as the item form's
+// address field does: a path on the item's stage and in its language. A kernel
+// path or another page's address is `ERR_ITEM_ADDRESS_TAKEN`, and what is no
+// path `ERR_ITEM_INVALID_FIELDS`, both before anything is written.
+let named = host::save_item(&json!({ "id": id, "address": "/my-topic" }))?;
+
 // Delete: `Err(ERR_ITEM_NOT_FOUND)` when no item has that id.
 host::delete_item(&id)?;
 
@@ -1662,6 +1668,14 @@ and a definition carries at most 32 filters, 8 sorts and 3 relationships.
 From cron or a queue worker an item query needs `item_background`. Every error
 code is in [plugin-error-codes.md](plugin-error-codes.md#query-errors), and
 the design is [plugin-query-surface.md](design/plugin-query-surface.md).
+
+Two columns of an item query are not in the `item` table. `comment_count` is
+how many comments a visitor of the item sees. `last_activity` is when the item
+was last changed or, if later, when the newest of those comments was made, so a
+"recent posts" list sorts by it instead of reading comments:
+`"sorts": [{"field": "last_activity", "direction": "desc"}]`. Either can be a
+field, a sort or a filter; `last_activity` is returned only when `fields` names
+it.
 
 `filter_groups` add `or` (and nested `and`) to a definition, at most three deep.
 Every grouped filter counts toward the 32. Over the plugin's own table,
