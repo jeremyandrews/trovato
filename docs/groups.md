@@ -391,7 +391,9 @@ from stored Gather definitions.
 ## Plugins
 
 A plugin that declares the `group-api` host interface reads and changes
-membership as the acting user, and the group's rules decide every call:
+membership as the acting user, and the group's rules decide every call. From
+`tap_cron` and `tap_queue_worker` the acting user is the background principal,
+which reads as itself and may change no membership:
 
 | Call | What it does |
 |---|---|

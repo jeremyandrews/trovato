@@ -1475,7 +1475,8 @@ impl CronService {
     }
 
     /// Set the group service the run sweeps lapsed invitations through
-    /// (B599). Wired from `AppState`, which owns the one the site uses.
+    /// (B599), and `tap_cron` and `tap_queue_worker` reach the `group-api` host
+    /// interface with. Wired from `AppState`, which owns the one the site uses.
     pub fn set_group_service(&mut self, groups: Arc<crate::group::GroupService>) {
         self.groups = Some(groups);
     }
@@ -3375,6 +3376,14 @@ impl CronService {
         // viewer and `item_background` before it reads this.
         if let Some(gather) = &self.gather {
             services.set_gather_service(gather);
+        }
+        // The `group-api` host functions decide with this. Unbound, every one
+        // of them answered `ERR_NO_SERVICES` from `tap_cron` and
+        // `tap_queue_worker`. The background principal acts as itself there,
+        // as it does in a tap the kernel runs in the background: it reads, and
+        // may change no membership.
+        if let Some(groups) = &self.groups {
+            services.set_group_service(groups);
         }
         if let Some(doc_convert) = &self.doc_convert {
             services.set_doc_convert_service(doc_convert);
