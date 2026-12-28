@@ -36,7 +36,11 @@ changes it must meet the rule.
 Structure, Content types, Edit (`/admin/structure/types/{type}/edit`).
 
 **Title rules**: whether the title is required, its shortest and longest
-length (at most 255) and a pattern it matches.
+length (at most 255) and a pattern it matches. A pattern is kept exactly as
+typed, a space at either end included. A title rule that stored titles break
+is set all the same, and the type's form then says how many items have a
+title it refuses; as with a field, those titles stay until an edit changes
+them.
 
 **Rules across fields**: each rule is a row.
 
@@ -58,7 +62,9 @@ does not have, two fields that cannot be compared, or a field a condition on
 another field can hide is refused beside its control. A rule a plugin
 declares on one of its fields is judged too and only the plugin changes it;
 a rule the rows cannot show (one with several conditions) is kept as written
-and can be removed.
+and can be removed. The form holds at most 100 rules; a type given more (by a
+config file) is shown but saved only from its config file, so no rule is cut
+off.
 
 A site's own content types (`administer site item types`, on the site's own
 host) have the same forms. An owner edits only their site's types.

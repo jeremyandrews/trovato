@@ -353,7 +353,7 @@ every definition it reads, so no form, template or API sees it; config export
 leaves it out; a field edit and a config import keep the stored one. A config
 import replaces a type with the file's definition, lists what it would replace
 in `--dry-run` (`config_storage::preview`), and refuses to remove a field that
-any item holds a value in, an open stage revision included
+any item holds a value in, an open stage revision and a translation included
 (`content::type_import`).
 
 **What is judged.** Every write path reaches `check_item`: `ItemService`

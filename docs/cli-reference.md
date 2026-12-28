@@ -879,19 +879,26 @@ Changes to item types:
   event: field venue, constraint max_length 120 becomes 80
   event: field venue, required false becomes true
   event: rules (none) becomes [{"at_least_one":["title","body"]}]
+  event: field order venue, starts becomes starts, venue
   event: field notes removed (no item holds a value)
   event: field room added
 ```
 
 The file is the truth for what it names: an import replaces the type's label,
-description, title settings, rules and fields with the file's, so an edit made
-in the admin since the export is replaced. A field the database has and the
-file lacks is removed only when no item holds a value in it, a stage's open
-revision included. Otherwise the import (and the dry run) fails before
-writing anything, naming the type, the field and how many items hold it, and
-the exit code is 1: keep the field in the file, or empty it on those items
-first. A plugin's record of what it last declared is never in a file and is
-kept through an import.
+description, title settings, kind, rules and fields (and their order) with
+the file's, so an edit made in the admin since the export is replaced; the
+dry run lists each of these that would change. A field the database has and
+the file lacks is removed only when no item holds a value in it: a value of
+the live item, of a stage's open revision of it, or of one of its
+translations counts, and a value the kernel judges empty (blank text, an
+empty list, a long text with no text) does not. Otherwise the import (and the
+dry run) fails before writing anything, naming the type, the field and how
+many items hold it, and the exit code is 1: keep the field in the file, or
+empty it on those items first. The type's own write checks again with its
+items locked, so a value saved while the import runs keeps its field; that
+refusal names the type, which is then not written, while the files before it
+in the import stay written. A plugin's record of what it last declared is
+never in a file and is kept through an import.
 
 ## `trovato config export` and `import` with `--site`
 

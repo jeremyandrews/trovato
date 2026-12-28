@@ -22,7 +22,9 @@ plugins page lists it. The record never reaches a form, the JSON API or an
 exported file.
 
 `trovato config import --dry-run` now lists, per item type, each setting it
-would replace, each field it would add or remove and each field setting it
-would change, and a config import that would remove a field holding values
-(in a live item or an open stage revision) stops before writing anything,
-naming the type, the field and how many items hold it.
+would replace (`has_title` and the kind among them), a new order of its
+fields, each field it would add or remove and each field setting it would
+change, and a config import that would remove a field holding values (in a
+live item, an open stage revision or a translation; an empty value does not
+count) stops before writing anything, naming the type, the field and how
+many items hold it. The type's own write counts again with its items locked.

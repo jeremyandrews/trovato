@@ -1042,8 +1042,9 @@ admin afterwards; nothing is locked. Each source treats later admin edits so:
 - **Plugin** (`tap_item_info`, every boot, as today): the plugin's
   declaration is merged, not imposed. A field the plugin declares and the type
   lacks is added; a field the type has keeps every setting an administrator
-  changed (label, required, constraints, visibility, filterable; today only
-  `filterable` is kept); a field the plugin stops declaring is left in place
+  changed (label, required, constraints, visibility, filterable; before
+  part 3 a boot kept only `filterable`, `access` and `editor` and put the
+  plugin's back for the rest); a field the plugin stops declaring is left in place
   and reported on the plugin's admin page. The registry keeps, per field, the
   plugin's whole last declaration in `settings.declared` and compares setting
   by setting: a setting whose current value still equals the last declared
