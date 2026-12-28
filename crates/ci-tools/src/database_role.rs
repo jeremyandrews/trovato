@@ -53,12 +53,24 @@ fn is_postgres(image: &str) -> bool {
     name.contains("postgres") || name.contains("pgvector")
 }
 
+/// The superuser `line` gives a server, if it sets one: `POSTGRES_USER: name` or
+/// `POSTGRES_USER=name`, and not a use of the variable, `${POSTGRES_USER}`.
+fn superuser_set(line: &str) -> Option<&str> {
+    let (before, after) = line.split_once("POSTGRES_USER")?;
+    if before.ends_with(['{', '$']) {
+        return None;
+    }
+    let value = after.strip_prefix([':', '='])?.trim();
+    let value = value.split_whitespace().next().unwrap_or_default();
+    Some(value.trim_matches(['"', '\'']))
+}
+
 /// Whether `line` starts a PostgreSQL server, as a service or with `docker run`,
 /// or sets the superuser of one whose image is a variable.
 fn is_server(line: &str) -> bool {
     let line = line.trim_start_matches("- ");
     line.strip_prefix("image:").is_some_and(is_postgres)
-        || line.contains("POSTGRES_USER")
+        || superuser_set(line).is_some()
         || line
             .split_once("docker run")
             .is_some_and(|(_, args)| args.split_whitespace().any(is_postgres))
@@ -70,7 +82,7 @@ fn servers(lines: &[&str]) -> usize {
     let count = |of: &dyn Fn(&str) -> bool| lines.iter().filter(|line| of(line)).count();
     let images =
         count(&|line| is_server(line) && (line.contains("image:") || line.contains("docker run")));
-    images.max(count(&|line| line.contains("POSTGRES_USER")))
+    images.max(count(&|line| superuser_set(line).is_some()))
 }
 
 /// The lines of each step of a job, from its `- ` to the next at that depth.
@@ -97,12 +109,7 @@ fn steps<'a>(lines: &[(usize, &'a str)]) -> Vec<Vec<&'a str>> {
 fn wrong_users(block: &[&str]) -> Option<String> {
     let users: Vec<&str> = block
         .iter()
-        .filter_map(|line| line.split_once("POSTGRES_USER"))
-        .map(|(_, rest)| {
-            let value = rest.trim_start_matches([':', '=']).trim();
-            let value = value.split_whitespace().next().unwrap_or_default();
-            value.trim_matches(['"', '\''])
-        })
+        .filter_map(|line| superuser_set(line))
         .collect();
     (users.is_empty() || users.iter().any(|user| *user != SUPERUSER)).then(|| {
         format!("its PostgreSQL server must have POSTGRES_USER: {SUPERUSER}, not {users:?}: that role is a superuser")
@@ -118,11 +125,8 @@ pub fn check_workflow(name: &str, text: &str) -> Vec<String> {
     for (number, line) in text.lines().enumerate() {
         let code = code(line);
         let names_it = code.contains(SUPERUSER);
-        let as_server = code
-            .split_once("POSTGRES_USER")
-            .is_some_and(|(before, after)| {
-                !before.contains(SUPERUSER) && after.matches(SUPERUSER).count() == 1
-            });
+        let as_server =
+            superuser_set(code) == Some(SUPERUSER) && code.matches(SUPERUSER).count() == 1;
         if names_it && !as_server && !code.starts_with(SETUP_URL) {
             findings.push(format!(
                 "{name}:{}: only {SETUP_URL} of the step that makes the role may connect as {SUPERUSER}",
