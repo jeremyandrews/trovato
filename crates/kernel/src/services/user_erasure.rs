@@ -413,17 +413,18 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
 /// Count across the network because accounts are shared across sites.
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND kind NOT IN (1, {links})) AS items,
+        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND {alone}) AS items,
            {comments},
            (SELECT count(*) FROM item_revision r JOIN item i ON i.id=r.item_id
-            WHERE r.author_id=$1 AND i.author_id<>$1 AND i.kind<>1) AS revisions,
+            WHERE r.author_id=$1 AND i.author_id<>$1 AND {words}) AS revisions,
            (SELECT count(*) FROM file_managed WHERE owner_id=$1) AS files,
            (SELECT count(*) FROM file_managed f WHERE f.owner_id=$1 AND EXISTS
              (SELECT 1 FROM (SELECT f.media_id AS id UNION
                 SELECT r.source_id FROM item_reference r WHERE r.target_id=f.media_id) u
               JOIN item i ON i.id=u.id
               WHERE i.author_id<>$1 AND {names})) AS shared_files",
-        links = crate::content::kind::MENU_LINK_CODE,
+        alone = crate::content::kind::standalone_predicate(),
+        words = crate::content::kind::not_comment_predicate_on("i"),
         comments = crate::models::comment::erasure_impact_sql(),
         names = crate::content::references::names_file("i", "f"),
     )))
@@ -530,11 +531,12 @@ pub(crate) async fn erase(
         .execute(&mut **tx)
         .await?;
     loop {
-        let items: Vec<crate::models::Item> = sqlx::query_as(
-            // The account's comments are not deleted with its items: each is
-            // erased below, once, or goes with the item it is on.
-            "SELECT * FROM item WHERE author_id=$1 AND kind<>1 ORDER BY id LIMIT 128 FOR UPDATE",
-        )
+        // The account's comments are not deleted with its items: each is
+        // erased below, once, or goes with the item it is on.
+        let items: Vec<crate::models::Item> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM item WHERE author_id=$1 AND {} ORDER BY id LIMIT 128 FOR UPDATE",
+            crate::content::kind::standalone_predicate(),
+        )))
         .bind(id)
         .fetch_all(&mut **tx)
         .await?;
