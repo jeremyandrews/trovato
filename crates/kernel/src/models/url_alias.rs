@@ -926,6 +926,28 @@ impl UrlAlias {
         Ok(aliases)
     }
 
+    /// Whether `alias_path` on `stage_id` is the address of something other
+    /// than `source`, in any language.
+    pub async fn taken_by_another(
+        pool: &PgPool,
+        alias_path: &str,
+        stage_id: Uuid,
+        source: Option<&str>,
+    ) -> Result<bool> {
+        let found: Option<i32> = sqlx::query_scalar(AssertSqlSafe(scoped(
+            "SELECT 1 FROM url_alias
+             WHERE alias = $1 AND stage_id = $2 AND source IS DISTINCT FROM $3 /*TENANT*/
+             LIMIT 1",
+        )))
+        .bind(alias_path)
+        .bind(stage_id)
+        .bind(source)
+        .fetch_optional(pool)
+        .await
+        .context("failed to look for the address")?;
+        Ok(found.is_some())
+    }
+
     /// Create or update an alias for a source path.
     /// If an alias already exists for this source (same stage/language), update it.
     /// Otherwise, create a new alias.

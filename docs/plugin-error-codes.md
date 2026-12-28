@@ -96,6 +96,7 @@ returns `-14` for a language the site does not have, or the item's own, and
 | -67 | `ERR_ITEM_SEARCH_IDS_TOO_MANY` | `search-items` was given more than 10,000 `item_ids` to restrict the search to. Nothing was searched; the list is refused, never truncated | Search in slices, or restrict by something the search itself can narrow (`types`) |
 | -68 | `ERR_ITEM_VISIBLE_IDS_TOO_MANY` | `visible-items` was given more than 1,000 item ids. Nothing was decided; the list is refused, never truncated | Ask in slices of at most 1,000 ids |
 | -69 | `ERR_ITEM_CHANGED` | `save-item` named an `expected_revision_id` that is no longer the item's latest revision: somebody saved the item after the plugin read it. Nothing was written | Read the item again and decide again on what it says now, a few times at most: an item with a draft ahead of its published revision answers this until the draft is published or discarded |
+| -78 | `ERR_ITEM_ADDRESS_TAKEN` | `save-item` asked for an `address` that is one of the kernel's own paths or another page's address on the item's stage. Nothing was written, unless another request took it between the check and the write: then the item is saved without it | Ask for another address |
 
 ## Text Format Errors
 

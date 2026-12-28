@@ -106,7 +106,9 @@
 //!     `-61`: background call without `item_background`, `-63`: nested too
 //!     deep, `-64`: no item service on this dispatch path, `-65`: a field value
 //!     the field value check refused (too many values for the field's
-//!     cardinality, or not a tag of a category reference's category)
+//!     cardinality, or not a tag of a category reference's category) or an
+//!     `address` that is no path, `-78`: the `address` is taken
+//!     ([`ERR_ITEM_ADDRESS_TAKEN`])
 //!   - `≥ 0`: bytes written: the saved item's JSON, or `null` for an update of
 //!     an id that names no item
 //!
@@ -556,6 +558,14 @@ pub const ERR_ITEM_VISIBLE_IDS_TOO_MANY: i32 = -68;
 ///
 /// Added by BG11p9 in 0.108.0.
 pub const ERR_ITEM_CHANGED: i32 = -69;
+
+/// A `save-item` asked for an `address` that is one of the kernel's own paths
+/// or another page's address on the item's stage. Nothing was written, unless
+/// another request took the address between the check and the write: then the
+/// item is saved, without it.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_ITEM_ADDRESS_TAKEN: i32 = -78;
 
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
