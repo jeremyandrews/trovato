@@ -861,10 +861,8 @@ fn adopt_template_refuses_what_it_cannot_copy() {
         network_role(&admin, &["access administration pages"], true).await;
         let netonly = format!("s4_only_{}", suffix());
         network_role(&netonly, &["administer users"], false).await;
-        // The copy creation made, taken away so the site has none of these.
-        site_roles::delete_role(&app.db, &site.machine, &name)
-            .await
-            .unwrap();
+        // Made after the site, so the site holds a copy of none of them.
+        assert!(site_role(site.tenant, &name).await.is_none(), "premise");
         let roles_before: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE tenant_id = $1")
                 .bind(site.tenant)
@@ -995,7 +993,14 @@ fn a_failed_creation_leaves_no_site_role_or_origin() {
             None,
         )
         .await;
-        assert!(failed.is_err(), "the creation must fail");
+        let Err(refused) = failed else {
+            panic!("the creation must fail");
+        };
+        let refused = format!("{refused:#}");
+        assert!(
+            refused.contains("s4 refused this origin"),
+            "failed where: {refused}"
+        );
         let left: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM tenant WHERE machine_name = $1), \
                     (SELECT COUNT(*) FROM tenant_domain WHERE hostname = $2), \

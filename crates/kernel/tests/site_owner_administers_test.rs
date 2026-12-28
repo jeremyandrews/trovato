@@ -2594,9 +2594,11 @@ fn an_owners_save_changes_no_role_of_anywhere_else() {
 
         // Other tests make network roles meanwhile, so of those this test
         // does not own it compares the grants on this type: all a save names.
+        // Other tests' sites made meanwhile hold copies of `network` (S4),
+        // so it compares the network's and `b`'s, the places it owns.
         let elsewhere = async || {
             let mut grants = field_grants(&kind).await;
-            grants.retain(|(site, _, _)| *site != Some(a.tenant));
+            grants.retain(|(site, _, _)| site.is_none() || *site == Some(b.tenant));
             (grants, held(network).await, site_grants(b.tenant).await)
         };
         let before = elsewhere().await;
