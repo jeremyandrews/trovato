@@ -283,6 +283,15 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/vote")]
+unsafe extern "C" {
+    #[link_name = "cast"]
+    fn __vote_cast(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+    #[link_name = "retract"]
+    fn __vote_retract(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/vocabulary")]
 unsafe extern "C" {
     #[link_name = "create-owned"]
@@ -1885,6 +1894,52 @@ pub fn group_directory(_type_name: &str) -> Result<String, i32> {
     Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
+/// Cast or change the acting user's vote. Needs the `vote` host interface.
+///
+/// Refused with [`ERR_VOTE_NOT_FOUND`](crate::host_errors::ERR_VOTE_NOT_FOUND),
+/// [`ERR_VOTE_DENIED`](crate::host_errors::ERR_VOTE_DENIED),
+/// [`ERR_VOTE_INVALID`](crate::host_errors::ERR_VOTE_INVALID) or
+/// [`ERR_VOTE_RATE_LIMITED`](crate::host_errors::ERR_VOTE_RATE_LIMITED).
+#[cfg(target_arch = "wasm32")]
+pub fn cast_vote(request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __vote_cast(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Retract the acting user's vote; the request's ballot is not read. Needs the
+/// `vote` host interface. Refused as [`cast_vote`] is.
+#[cfg(target_arch = "wasm32")]
+pub fn retract_vote(request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __vote_retract(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
 /// Create a vocabulary owned by one owner of a type this plugin declares
 /// under `[[vocabulary_owners]]` (B108). Needs the `vocabulary` host
 /// interface.
@@ -2263,6 +2318,19 @@ pub fn http_read(_handle: u32) -> Result<Vec<u8>, i32> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn http_close(_handle: u32) -> Result<(), i32> {
     Ok(())
+}
+
+/// Cast a vote (stub for native testing): there is no kernel, so none is cast.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cast_vote(_request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
+/// Retract a vote (stub for native testing): there is no kernel, so there is
+/// none.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn retract_vote(_request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
 /// Create an owned vocabulary (stub for native testing): there is no

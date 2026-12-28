@@ -106,7 +106,9 @@
 //!     `-61`: background call without `item_background`, `-63`: nested too
 //!     deep, `-64`: no item service on this dispatch path, `-65`: a field value
 //!     the field value check refused (too many values for the field's
-//!     cardinality, or not a tag of a category reference's category)
+//!     cardinality, or not a tag of a category reference's category) or an
+//!     `address` that is no path, `-78`: the `address` is taken
+//!     ([`ERR_ITEM_ADDRESS_TAKEN`])
 //!   - `≥ 0`: bytes written: the saved item's JSON, or `null` for an update of
 //!     an id that names no item
 //!
@@ -272,6 +274,20 @@
 //!   - `-80`: the definition is refused ([`ERR_QUERY_INVALID`])
 //!   - `-81`: the definition exceeds a bound ([`ERR_QUERY_BOUND`])
 //!   - `≥ 0`: bytes written (a JSON `GatherResult`)
+//!
+//! ## Votes (`trovato:kernel/vote`)
+//!
+//! - **`cast(req_ptr, req_len, out_ptr, out_max_len) → i32`** and
+//!   **`retract(…) → i32`** (BG172)
+//!   - `-1`: memory missing, `-2`: request read failed, `-3`: output write failed
+//!   - `-10`: no services in this context
+//!   - `-12`: the write failed
+//!   - `-14`: the request is not valid JSON of its shape
+//!   - `-116`: no such kind or target ([`ERR_VOTE_NOT_FOUND`])
+//!   - `-117`: the user may not vote here ([`ERR_VOTE_DENIED`])
+//!   - `-118`: the ballot or the target does not fit the kind ([`ERR_VOTE_INVALID`])
+//!   - `-119`: over the rate limit ([`ERR_VOTE_RATE_LIMITED`])
+//!   - `≥ 0`: bytes written (the vote and the totals as JSON)
 //!
 //! ## Vocabulary (`trovato:kernel/vocabulary`)
 //!
@@ -557,6 +573,14 @@ pub const ERR_ITEM_VISIBLE_IDS_TOO_MANY: i32 = -68;
 /// Added by BG11p9 in 0.108.0.
 pub const ERR_ITEM_CHANGED: i32 = -69;
 
+/// A `save-item` asked for an `address` that is one of the kernel's own paths
+/// or another page's address on the item's stage. Nothing was written, unless
+/// another request took the address between the check and the write: then the
+/// item is saved, without it.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_ITEM_ADDRESS_TAKEN: i32 = -78;
+
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
 // =============================================================================
@@ -599,6 +623,34 @@ pub const ERR_QUERY_INVALID: i32 = -80;
 ///
 /// Added by B80 in 0.105.0.
 pub const ERR_QUERY_BOUND: i32 = -81;
+
+// =============================================================================
+// Vote errors (`trovato:kernel/vote`)
+// =============================================================================
+
+/// There is no such vote kind or target, or the user may not view the target:
+/// the two answers are one, so a vote does not tell that a target exists.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_NOT_FOUND: i32 = -116;
+
+/// The user may not cast this vote: not signed in, without `vote <kind>`, or on
+/// their own content where the kind blocks that. Also a call from cron or a
+/// queue worker, which act for no person, and one made while `tap_vote` runs.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_DENIED: i32 = -117;
+
+/// The value or the reaction does not fit the kind, or the kind takes no votes
+/// on this target.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_INVALID: i32 = -118;
+
+/// The user is over the rate limit: 60 casts, changes and retracts a minute.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_RATE_LIMITED: i32 = -119;
 
 // =============================================================================
 // Vocabulary errors (`trovato:kernel/vocabulary`)
