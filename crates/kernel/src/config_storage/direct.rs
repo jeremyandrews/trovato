@@ -1921,12 +1921,12 @@ impl DirectConfigStorage {
         // A comment is its host's, a tag its category's, and a translation has a
         // file of its own.
         let alone = crate::content::kind::standalone_predicate();
-        let tag = crate::content::kind::TAG_CODE;
+        let tag_code = crate::content::kind::TAG_CODE;
         let rows: Vec<crate::models::Item> = if let Some(item_type) = item_type_filter {
             sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 AND {alone} AND kind <> {tag} ORDER BY created",
+                 FROM item WHERE type = $1 AND {alone} AND kind <> {tag_code} ORDER BY created",
             )))
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1936,7 +1936,7 @@ impl DirectConfigStorage {
             sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE {alone} AND kind <> {tag} ORDER BY created",
+                 FROM item WHERE {alone} AND kind <> {tag_code} ORDER BY created",
             )))
             .fetch_all(&self.pool)
             .await
