@@ -4,7 +4,7 @@
 //! `query_builder.rs` merged a row's `fields` with
 //! `COALESCE(_tr.fields || item.fields, item.fields)`. On PostgreSQL JSONB,
 //! `a || b` lets `b` win on a duplicate key, and `item.fields` was `b`: every
-//! key the *original* item had overrode the translation, so a Spanish gather
+//! key the *original* item had overrode the translation, so a Italian gather
 //! row showed an English body and an English image alt text, with only the
 //! title (a separate column) actually translated. This file proves the row a
 //! gather returns in a translated language carries the translation's values —
@@ -146,9 +146,9 @@ async fn cleanup(app: &TestApp, id: Uuid) {
     app.state.items().delete(id, &admin()).await.ok();
 }
 
-/// An item and its Spanish translation differ in `body` and the image's
+/// An item and its Italian translation differ in `body` and the image's
 /// `alt` text, and share an untranslated `category` field. A gather row read
-/// in Spanish carries the Spanish body and alt text, falling back to the
+/// in Italian carries the Italian body and alt text, falling back to the
 /// shared `category` only because the translation never set it; a gather row
 /// read in the site's default language is unaffected by the translation at
 /// all.
@@ -190,29 +190,29 @@ fn a_gather_row_shows_the_translations_fields_and_falls_back_for_the_rest() {
             .items()
             .save_translation(
                 item,
-                "es",
-                &format!("{marker} original en espanol"),
+                "it",
+                &format!("{marker} originale in italiano"),
                 &serde_json::json!({
-                    "body": "el cuerpo traducido",
-                    "image": {"src": "/files/banner.png", "alt": "un amanecer sobre el puerto"},
+                    "body": "il corpo tradotto",
+                    "image": {"src": "/files/banner.png", "alt": "un'alba sul porto"},
                 }),
                 &admin(),
             )
             .await
             .expect("save translation");
 
-        let spanish = first_row_fields(app, &marker, Some("es")).await;
+        let italian = first_row_fields(app, &marker, Some("it")).await;
         assert_eq!(
-            spanish["body"], "el cuerpo traducido",
-            "translated body wins in the translated language: {spanish}"
+            italian["body"], "il corpo tradotto",
+            "translated body wins in the translated language: {italian}"
         );
         assert_eq!(
-            spanish["image"]["alt"], "un amanecer sobre el puerto",
-            "translated alt text wins in the translated language: {spanish}"
+            italian["image"]["alt"], "un'alba sul porto",
+            "translated alt text wins in the translated language: {italian}"
         );
         assert_eq!(
-            spanish["category"], "travel",
-            "a key the translation never set falls back to the original: {spanish}"
+            italian["category"], "travel",
+            "a key the translation never set falls back to the original: {italian}"
         );
 
         let original = first_row_fields(app, &marker, None).await;

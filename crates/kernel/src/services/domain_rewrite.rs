@@ -78,11 +78,12 @@ const TARGETS: &[Target] = &[
 ];
 
 /// Items are rewritten as a new revision, so they have their own queries.
-const ITEM_COUNT: &str = "SELECT COUNT(*) FROM item WHERE kind <> 1 AND fields::text ~* $1";
-const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE kind <> 1 AND fields::text ~* $1 ORDER BY id LIMIT $2";
+/// A comment has its own; `/*WORDS*/` leaves it out of these ([`item_sql`]).
+const ITEM_COUNT: &str = "SELECT COUNT(*) FROM item WHERE /*WORDS*/ AND fields::text ~* $1";
+const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE /*WORDS*/ AND fields::text ~* $1 ORDER BY id LIMIT $2";
 /// Locked, so no editor commits between an item's revision and its update.
 const ITEM_IDS: &str =
-    "SELECT id FROM item WHERE kind <> 1 AND fields::text ~* $1 ORDER BY id FOR UPDATE";
+    "SELECT id FROM item WHERE /*WORDS*/ AND fields::text ~* $1 ORDER BY id FOR UPDATE";
 const ITEM_REVISION: &str = "INSERT INTO item_revision \
      (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
      SELECT $3, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, \
@@ -90,6 +91,12 @@ const ITEM_REVISION: &str = "INSERT INTO item_revision \
      FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $6";
 const ITEM_UPDATE: &str = "UPDATE item SET fields = regexp_replace(fields::text, $1, $2, 'gi')::jsonb, \
      current_revision_id = $3, changed = $4 WHERE id = $5";
+
+/// One of the item statements above, for every item but the comments: a
+/// translation holds links too.
+fn item_sql(sql: &str) -> sqlx::AssertSqlSafe<String> {
+    sqlx::AssertSqlSafe(sql.replace("/*WORDS*/", crate::content::kind::not_comment_predicate()))
+}
 
 /// What one table and column holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,7 +245,7 @@ pub fn log_message(from: &str, to: &str) -> String {
 /// Up to [`MAX_EXAMPLES`] snippets; none to fetch when nothing matched.
 async fn fetch_examples(
     tx: &mut sqlx::PgConnection,
-    sql: &'static str,
+    sql: impl sqlx::SqlSafeStr,
     pattern: &str,
     rows: i64,
 ) -> Result<Vec<String>> {
@@ -278,11 +285,11 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
     }
     let mut targets = Vec::new();
 
-    let rows: i64 = sqlx::query_scalar(ITEM_COUNT)
+    let rows: i64 = sqlx::query_scalar(item_sql(ITEM_COUNT))
         .bind(&pattern)
         .fetch_one(&mut *tx)
         .await?;
-    let examples = fetch_examples(&mut tx, ITEM_EXAMPLES, &pattern, rows).await?;
+    let examples = fetch_examples(&mut tx, item_sql(ITEM_EXAMPLES), &pattern, rows).await?;
     targets.push(TargetReport {
         table: "item",
         column: "fields (new revision)",
@@ -323,7 +330,7 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
                 .unwrap_or(0),
         )
         .unwrap_or(0);
-        let ids: Vec<Uuid> = sqlx::query_scalar(ITEM_IDS)
+        let ids: Vec<Uuid> = sqlx::query_scalar(item_sql(ITEM_IDS))
             .bind(&pattern)
             .fetch_all(&mut *tx)
             .await?;

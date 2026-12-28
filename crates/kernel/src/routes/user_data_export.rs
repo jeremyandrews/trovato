@@ -124,10 +124,11 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
 const PAGE: &str = "/user/data-export";
 
 async fn content_counts(state: &AppState, id: Uuid) -> sqlx::Result<(i64, i64)> {
-    sqlx::query_as(
-        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND kind<>1 AND ($2::uuid IS NULL OR tenant_id=$2)),
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND {words} AND ($2::uuid IS NULL OR tenant_id=$2)),
                 (SELECT count(*) FROM file_managed WHERE owner_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2))",
-    )
+        words = crate::content::kind::not_comment_predicate(),
+    )))
     .bind(id)
     .bind(crate::tenant_scope::tenant())
     .fetch_one(state.db())

@@ -703,7 +703,7 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_item_view_alter` | | | Declared in the WIT, not called by the kernel yet |
 | `tap_item_presave` | `{item_type, title, fields, status}` | `{"fields": {...}}` or `{}` | Before a create or update is written: the one tap that can change a write. Returned fields are merged into the item, last plugin wins per field |
 | `tap_item_insert` | the created item | ignored | Notification after the row exists. It cannot refuse the write, and what it returns, an error included, is logged at most and never read |
-| `tap_item_update` | the updated item | ignored | Notification after the update, as `tap_item_insert` |
+| `tap_item_update` | the updated item | ignored | Notification after the update, as `tap_item_insert`. Also after a translation of the item was saved or removed: on the screen, by a plugin, or by a config import that changed it, which runs as the background `system` account |
 | `tap_item_update_index` | the saved item | ignored | Notification after a create or update, for a plugin that keeps its own index |
 | `tap_item_delete` | the item being deleted | ignored | Notification before the row is removed. It cannot abort the delete |
 | `tap_item_access` | `ItemAccessInput` | `AccessResult` | Control item visibility |
