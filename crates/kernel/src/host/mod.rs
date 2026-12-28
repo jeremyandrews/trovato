@@ -7,6 +7,7 @@ mod ai;
 mod cache;
 mod crypto;
 mod db;
+mod db_session;
 pub mod doc_convert;
 pub mod geo;
 pub mod group;

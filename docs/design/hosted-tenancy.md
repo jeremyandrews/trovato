@@ -1656,7 +1656,7 @@ the operator, which is why `raw_sql` and the per plugin table allowlist in
 `plugin/db_policy.rs` are acceptable for it. Code a site uploads would need
 more: no raw SQL at all; database access the host scopes to the site (every
 structured read filtered by the site, every write storing it, unique keys
-that include it); fuel metering on, so one site's plugin cannot spend
+that include it); fuel metering, on by default since B365, so one site's plugin cannot spend
 another's CPU; and its migrations namespaced per site or refused, since a
 shared table created by one site's code is a channel to every other site.
 
