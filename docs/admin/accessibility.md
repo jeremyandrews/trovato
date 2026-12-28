@@ -42,6 +42,32 @@ them. A plugin page may answer 404 only when the plugin is not one the site
 installs (`scripts/seed-plugins.txt`, read by both the seed script and the
 checks).
 
+### In CI
+
+The checks run in two parts, each a CI job with its own database, Redis,
+seeded site and server, because the right to left mode changes the
+administrator's language: two workers on one site would change it under each
+other. `a11y-kernel` in `ci.yml` builds the kernel and the plugins once, for
+these parts and for the Theme accessibility job's, and holds the number of
+parts (`ADMIN_PARTS`). A part refuses a kernel built from another commit.
+
+`tests/admin-a11y/scripts/parts.mjs` deals the tests out, with the Theme
+accessibility job's code ([themes.md](../design/themes.md), "The parts of a
+theme's checks"). It asks Playwright for the full list and keeps a spec file
+in one mode whole, so `axe.spec.mjs`, half of the time, is spread as four
+pieces. Each piece, dearest first, goes to the part with the least so far, by
+the times in `scripts/costs.json`. Those times only balance the parts: a spec
+file missing from them still runs.
+
+The last job, `Admin accessibility`, is the one result to look for. It fails
+unless every part passed and the parts' own reports hold every test of the
+full list exactly once. Each part keeps its results, traces and server log for
+seven days as `admin-a11y-<part>`.
+
+A part's limit of 40 minutes is there to catch a hang. When the slowest part
+nears 20 minutes, raise `ADMIN_PARTS` by one; nothing else changes. To run one
+part locally: `node scripts/parts.mjs run 1/2`, with the variables above.
+
 ## What a screen reader user hears
 
 From the accessibility trees in [screen-reader/](screen-reader/), recorded by
