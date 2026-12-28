@@ -135,15 +135,19 @@ request that is not valid JSON.
 
 ## Vocabulary Errors
 
-Returned by `host::create_owned_vocabulary` and `host::list_owned_vocabularies`
-(`trovato:kernel/vocabulary`, added by B108). They also return `-12` when the
+Returned by `host::create_owned_vocabulary`, `host::list_owned_vocabularies`,
+`host::find_tags` and `host::add_tag` (`trovato:kernel/vocabulary`, added by
+B108; the tag calls by BG172). They also return `-12` when the
 write or read fails and `-14` for a request that is not valid JSON.
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
 | -90 | `ERR_VOCABULARY_OWNER_UNDECLARED` | The owner type is not one this plugin declares under `[[vocabulary_owners]]` | Declare it in the manifest |
-| -91 | `ERR_VOCABULARY_INVALID` | The id is not a machine name of at most 32 characters, the label is empty, or the owner id is empty or longer than 255 | Fix the request |
+| -91 | `ERR_VOCABULARY_INVALID` | The id is not a machine name of at most 32 characters, the label is empty, or the owner id is empty or longer than 255. For the tag calls: over 1,000 names, an empty label or one over 255 characters, or a slug that is not lowercase letters, digits and hyphens | Fix the request |
 | -92 | `ERR_VOCABULARY_EXISTS` | A vocabulary with this id exists | Put the owner in the id, or list the owner's vocabularies first |
+| -93 | `ERR_VOCABULARY_DENIED` | The acting user may not add a tag to this vocabulary | Grant `create category terms` to the role, or offer only the tags there are |
+| -94 | `ERR_VOCABULARY_NOT_FOUND` | This site has no such vocabulary, or it is the workflow stages' | Create or import the vocabulary |
+| -115 | `ERR_VOCABULARY_TAG_EXISTS` | Another tag of the vocabulary has this slug | Choose another slug, or send none and the kernel makes a free one |
 
 ## Crypto API JWT Signing Errors
 
