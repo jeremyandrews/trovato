@@ -73,6 +73,9 @@ underscores, starting with a letter.
   case name, as `tap_item_view` for `tap-item-view` (`crates/wit/kernel.wit`).
 - Some taps are declared in the contract but not yet dispatched; the WIT marks
   them "dispatch pending". Check before building on one.
+- The item taps are about content. A plugin that wants the items of another
+  kind, such as media, names it in the manifest's `item_tap_kinds`, and reads
+  the payload's `kind` (`docs/plugin-development.md`, "Items of other kinds").
 - Do not panic: a panic aborts the tap, so return an error. Keep no global
   mutable state, since each request gets a fresh instance, and do not assume
   an order between plugins; tap weights set it (`docs/plugin-development.md`,

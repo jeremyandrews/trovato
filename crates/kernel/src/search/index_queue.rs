@@ -124,7 +124,7 @@ pub async fn enqueue<'e, E: PgExecutor<'e>>(
 }
 
 /// The items whose visibility a change to group type `group_type` can
-/// change (B298b): its group items and every item in one of its groups,
+/// change (B298b): its group items and every content item in one of its groups,
 /// among those the index holds or may hold (published on Live, or with a
 /// page in the ledger). A type made private, or a role mapping that stops
 /// granting outsiders `view content`, queues them, so the next drain takes
@@ -143,7 +143,7 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
                 OR EXISTS (SELECT 1 FROM group_relationship gc JOIN item g ON g.id = gc.group_id \
                            WHERE gc.kind = 'content' AND gc.target_type = 'item' \
                              AND gc.target_id = i.id AND g.type = $1)) \
-           AND ($3::uuid IS NULL OR i.tenant_id = $3) \
+           AND i.kind = 0 AND ($3::uuid IS NULL OR i.tenant_id = $3) \
            AND ((i.status = 1 AND i.stage_id = $2) \
                 OR EXISTS (SELECT 1 FROM search_page p WHERE p.item_id = i.id))",
     )
@@ -160,7 +160,8 @@ pub async fn group_type_items<'e, E: PgExecutor<'e>>(
 /// change to the type's search switches or field weights, which can change
 /// every one of its pages, or take them all out. On a site host only that
 /// site's items are queued: another site may own a type of the same name.
-/// One statement.
+/// A type of another kind has no page in the index, so it queues nothing. One
+/// statement.
 pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     executor: E,
     item_type: &str,
@@ -169,7 +170,7 @@ pub async fn enqueue_type<'e, E: PgExecutor<'e>>(
     let result = sqlx::query(
         "INSERT INTO search_index_queue (item_id, language, op, reason) \
          SELECT i.id, i.language, 1, $3 FROM item i \
-         WHERE i.type = $1 \
+         WHERE i.type = $1 AND i.kind = 0 \
            AND ($4::uuid IS NULL OR i.tenant_id = $4) \
            AND ((i.status = 1 AND i.stage_id = $2) \
                 OR EXISTS (SELECT 1 FROM search_page p WHERE p.item_id = i.id)) \

@@ -16,6 +16,7 @@ use crate::content::submission::PostedForm;
 use crate::content::{AddFieldError, CreateContentTypeError, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
+use crate::services::type_admin;
 use crate::state::AppState;
 
 use super::admin_form;
@@ -38,47 +39,18 @@ async fn require_network_type_admin(
     require_permission(state, session, "administer site").await
 }
 
-/// The permission that administers item types on this host: `administer site`
-/// on the network host and a single site, and on a site's own host
-/// `administer site item types`, which opens that site's own types only
-/// ([`administered_here`]).
-///
-/// The form routes ([`require_type_admin`]) and the scripted "Add field"
-/// button (`admin::ajax_callback`) both ask it.
-pub(crate) fn type_admin_permission() -> &'static str {
-    if crate::tenant_scope::site_host_tenant().is_some() {
-        "administer site item types"
-    } else {
-        "administer site"
-    }
-}
-
-/// Whether whoever holds [`type_admin_permission`] may administer `type_name`
-/// on this host: any type on the network host and a single site, and on a
-/// site's own host that site's own types only, never a network type or
-/// another site's. A type that cannot be looked up is not.
-async fn administered_here(state: &AppState, type_name: &str) -> bool {
-    let Some(site) = crate::tenant_scope::site_host_tenant() else {
-        return true;
-    };
-    crate::models::ItemType::find_own(state.db(), site, type_name)
-        .await
-        .ok()
-        .flatten()
-        .is_some()
-}
-
 /// Require the permission that administers item types here
-/// ([`type_admin_permission`]). A type named in the path that this host does
-/// not administer ([`administered_here`]) answers as a missing one.
-async fn require_type_admin(
+/// ([`type_admin::permission_here`]). A type named in the path that this host
+/// does not administer ([`type_admin::administered_here`]) answers as a missing
+/// one. The Field access screen (`super::admin_field_access`) asks it too.
+pub(super) async fn require_type_admin(
     state: &AppState,
     session: &Session,
     type_name: Option<&str>,
 ) -> Result<crate::models::User, axum::response::Response> {
-    let user = require_permission(state, session, type_admin_permission()).await?;
+    let user = require_permission(state, session, type_admin::permission_here()).await?;
     if let Some(name) = type_name
-        && !administered_here(state, name).await
+        && !type_admin::administered_here(state, name).await
     {
         return Err(render_not_found());
     }
@@ -2276,7 +2248,7 @@ async fn delete_field_submit(
         return render_not_found();
     };
 
-    // Its field permissions go from every role first (B531): a failed revoke
+    // Its field permissions go from the roles it concerned first (B531): a failed revoke
     // leaves the field in place, so a later field of the same name can never
     // inherit an old grant.
     if let Err(e) = state
@@ -2935,9 +2907,9 @@ async fn reindex_content_type(
 /// Handle AJAX add_field trigger for manage_fields forms.
 ///
 /// The same submission as the form's own post (`add_field`), so it is checked
-/// the same way: the caller has asked for [`type_admin_permission`], the state
+/// the same way: the caller has asked for [`type_admin::permission_here`], the state
 /// must be this user's and a field form's, its content type must be one this
-/// host administers ([`administered_here`], a JSON 404 otherwise), plugins'
+/// host administers ([`type_admin::administered_here`], a JSON 404 otherwise), plugins'
 /// `tap_form_validate` may refuse it, and `tap_form_submit` hears of it once
 /// the field is added.
 pub(crate) async fn handle_ajax_add_field(
@@ -2963,7 +2935,7 @@ pub(crate) async fn handle_ajax_add_field(
         .strip_prefix("manage_fields_")
         .unwrap_or_default();
     // The state says who opened the form, not on which host.
-    if !administered_here(state, type_name).await {
+    if !type_admin::administered_here(state, type_name).await {
         return crate::error::AppError::not_found("content type").into_response();
     }
     let values = crate::form::values_of_rendered(&request.values, &form_state.rendered_fields);

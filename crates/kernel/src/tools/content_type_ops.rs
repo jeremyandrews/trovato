@@ -24,15 +24,16 @@ use super::builtin::internal;
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
+use super::role_ops::{as_caller, changed_here};
 use crate::content::field_limits::{self, FieldLimits};
+use crate::services::people;
+use crate::services::site_roles::{self, RoleRefused};
+use crate::services::type_admin::{ADMINISTER_SITE, ADMINISTER_SITE_ITEM_TYPES, administered_here};
 use crate::state::AppState;
 use crate::tap::UserContext;
 
 /// The name of the Field access save.
 pub const FIELD_ACCESS_SET: &str = "field_access_set";
-
-/// The permission the Field access tab and its tool take.
-const ADMINISTER_SITE: &str = "administer site";
 
 /// The two operations a field limit is about.
 pub const OPERATIONS: [&str; 2] = ["view", "edit"];
@@ -57,12 +58,30 @@ pub struct RoleGrants {
     pub held: HashSet<String>,
 }
 
-/// Every role with its permissions.
+/// The roles whose field access is set here, with their permissions: the
+/// network's on the network host and a single site, and on a site's own host
+/// that site's own. Not its `owner` role, which holds everything, nor its
+/// `system` role, which is read only: neither is edited from the site.
 ///
 /// # Errors
 ///
 /// A role or its permissions could not be read.
 pub async fn roles_with_grants(state: &AppState) -> anyhow::Result<Vec<RoleGrants>> {
+    if let Some(site) = people::site() {
+        let roles = site_roles::site_roles(state.db(), site, None).await?;
+        return Ok(roles
+            .into_iter()
+            .filter(|r| {
+                !site_roles::holds_everything(&r.role.machine_name)
+                    && r.role.machine_name != site_roles::SYSTEM
+            })
+            .map(|r| RoleGrants {
+                id: r.role.id,
+                name: r.role.name,
+                held: r.permissions.into_iter().collect(),
+            })
+            .collect());
+    }
     let mut out = Vec::new();
     for role in state.roles().list().await? {
         let held = state
@@ -168,7 +187,8 @@ impl AccessProblem {
 ///
 /// A role may not change a limited field it may not see, nor may anyone change
 /// a field only some roles see. Someone who is not the network's administrator
-/// may give only the access they hold themselves, so a row they cannot grant
+/// may give only the access they hold themselves (a site's owner holds all of
+/// it on that site), so a row they cannot grant
 /// is refused, not saved with the roles ignored. Opening a limited row is
 /// such a grant, to everyone who sees the item; a row left as it is stored is
 /// not theirs to answer for.
@@ -320,13 +340,18 @@ struct Resolved {
 }
 
 async fn resolve(ctx: &ToolContext, input: &FieldAccessSetInput) -> Result<Resolved, ToolError> {
+    let not_found =
+        || ToolError::not_found(format!("content type not found: {}", input.content_type));
+    // The registry answers with a network type on a site's own host too, which
+    // is not the site's to change.
+    if !administered_here(&ctx.state, &input.content_type).await {
+        return Err(not_found());
+    }
     let content_type = ctx
         .state
         .content_types()
         .get(&input.content_type)
-        .ok_or_else(|| {
-            ToolError::not_found(format!("content type not found: {}", input.content_type))
-        })?;
+        .ok_or_else(not_found)?;
     let fields = content_type.fields.clone();
     let roles = roles_with_grants(&ctx.state).await.map_err(internal)?;
     let stored = stored_rules(&input.content_type, &fields, &roles);
@@ -392,6 +417,94 @@ async fn resolve(ctx: &ToolContext, input: &FieldAccessSetInput) -> Result<Resol
     })
 }
 
+/// Give the network's roles the grants of every limited row of `rules`, and
+/// take the others of those rows from them.
+async fn write_network_grants(
+    ctx: &ToolContext,
+    type_name: &str,
+    roles: &[RoleGrants],
+    rules: &AccessRules,
+) -> Result<(), ToolError> {
+    let mut grants_failed = false;
+    for ((field, op), rule) in rules {
+        if rule.anyone {
+            continue;
+        }
+        let permission = field_limits::permission(op, type_name, field);
+        for role in roles {
+            let want = rule.roles.contains(&role.id);
+            let held = role.held.contains(&permission);
+            let result = if want && !held {
+                ctx.state.roles().add_permission(role.id, &permission).await
+            } else if !want && held {
+                ctx.state
+                    .roles()
+                    .remove_permission(role.id, &permission)
+                    .await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result {
+                tracing::error!(error = %e, role_id = %role.id, "failed to change a field grant");
+                grants_failed = true;
+            }
+        }
+    }
+    if grants_failed {
+        return Err(ToolError::internal(
+            "some field grants could not be changed; no limit was changed",
+        ));
+    }
+    Ok(())
+}
+
+/// [`write_network_grants`] for `site`'s own roles, as its Permissions page
+/// writes them: all of them or none, with the same refusals and audit events.
+/// Only the rows the call changes are written. A row left as it was stored is
+/// not the caller's to answer for, so a grant made to it meanwhile stays.
+async fn write_site_grants(
+    ctx: &ToolContext,
+    site: Uuid,
+    type_name: &str,
+    roles: &[RoleGrants],
+    stored: &AccessRules,
+    rules: &AccessRules,
+) -> Result<(), ToolError> {
+    let changed: Vec<(String, &AccessRule)> = rules
+        .iter()
+        .filter(|(key, rule)| !rule.anyone && stored.get(*key) != Some(*rule))
+        .map(|((field, op), rule)| (field_limits::permission(op, type_name, field), rule))
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let within: HashSet<String> = changed.iter().map(|(name, _)| name.clone()).collect();
+    let desired: Vec<(Uuid, Vec<String>)> = roles
+        .iter()
+        .map(|role| {
+            let wanted = changed
+                .iter()
+                .filter(|(_, rule)| rule.roles.contains(&role.id))
+                .map(|(name, _)| name.clone())
+                .collect();
+            (role.id, wanted)
+        })
+        .collect();
+    let state = &ctx.state;
+    as_caller(
+        ctx,
+        site_roles::set_site_role_grants(state.db(), state.audit_trail(), site, &desired, &within),
+    )
+    .await
+    .map_err(|e| match e.downcast_ref::<RoleRefused>() {
+        // A role deleted since it was read.
+        Some(refused) => ToolError::invalid("/rules", refused.to_string()),
+        None => internal(e),
+    })?;
+    changed_here(state);
+    Ok(())
+}
+
 fn field_access_set() -> Tool {
     Tool::new(
         FIELD_ACCESS_SET,
@@ -425,35 +538,11 @@ fn field_access_set() -> Tool {
             // only once the roles that may pass the limit hold their grants,
             // and a failure leaves the limits as they were. An open row's
             // grants are left alone.
-            let mut grants_failed = false;
-            for ((field, op), rule) in &rules {
-                if rule.anyone {
-                    continue;
+            match people::site() {
+                Some(site) => {
+                    write_site_grants(&ctx, site, &type_name, &roles, &stored, &rules).await?;
                 }
-                let permission = field_limits::permission(op, &type_name, field);
-                for role in &roles {
-                    let want = rule.roles.contains(&role.id);
-                    let held = role.held.contains(&permission);
-                    let result = if want && !held {
-                        ctx.state.roles().add_permission(role.id, &permission).await
-                    } else if !want && held {
-                        ctx.state
-                            .roles()
-                            .remove_permission(role.id, &permission)
-                            .await
-                    } else {
-                        Ok(())
-                    };
-                    if let Err(e) = result {
-                        tracing::error!(error = %e, role_id = %role.id, "failed to change a field grant");
-                        grants_failed = true;
-                    }
-                }
-            }
-            if grants_failed {
-                return Err(ToolError::internal(
-                    "some field grants could not be changed; no limit was changed",
-                ));
+                None => write_network_grants(&ctx, &type_name, &roles, &rules).await?,
             }
 
             // The limits, one write for the type.
@@ -519,6 +608,7 @@ fn field_access_set() -> Tool {
             })
         },
     )
+    .on_a_site(ADMINISTER_SITE_ITEM_TYPES)
     .idempotent(true)
     .with_describe(|ctx: ToolContext, input: FieldAccessSetInput| async move {
         let Resolved { roles, rules, .. } = resolve(&ctx, &input).await?;
@@ -542,8 +632,13 @@ fn field_access_set() -> Tool {
             )
         } else {
             format!(
-                "On {}, only these roles (and administrators) may {}.",
+                "On {}, only these roles (and {}) may {}.",
                 input.content_type,
+                if people::site().is_some() {
+                    "owners"
+                } else {
+                    "administrators"
+                },
                 limited.join("; ")
             )
         };

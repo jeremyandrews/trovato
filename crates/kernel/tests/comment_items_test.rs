@@ -162,6 +162,15 @@ fn refusal<T: std::fmt::Debug>(result: anyhow::Result<T>) -> CommentRefused {
     }
 }
 
+/// The one refusal of a stage every kind but content shares, naming comments.
+fn live_only<T: std::fmt::Debug>(result: anyhow::Result<T>) {
+    let e = result.expect_err("refused");
+    let refused = e
+        .downcast_ref::<trovato_kernel::content::kind::LiveOnly>()
+        .unwrap_or_else(|| panic!("not the stage refusal: {e:#}"));
+    assert_eq!(refused.kind, "comment");
+}
+
 /// The `(public, all)` counts of `host`.
 async fn counts(app: &TestApp, host: Uuid) -> (i64, i64) {
     let read = |scope| {
@@ -889,28 +898,22 @@ fn a_comment_in_a_stage_is_refused() {
             author_id: None,
             created: None,
         };
-        assert_eq!(
-            refusal(
-                items
-                    .update_in_stage(comment, change.clone(), stage, &admin())
-                    .await
-            ),
-            CommentRefused::LiveOnly
+        live_only(
+            items
+                .update_in_stage(comment, change.clone(), stage, &admin())
+                .await,
         );
-        assert_eq!(
-            refusal(
-                items
-                    .update(
-                        comment,
-                        UpdateItem {
-                            stage_id: Some(stage),
-                            ..change
-                        },
-                        &admin()
-                    )
-                    .await
-            ),
-            CommentRefused::LiveOnly
+        live_only(
+            items
+                .update(
+                    comment,
+                    UpdateItem {
+                        stage_id: Some(stage),
+                        ..change
+                    },
+                    &admin(),
+                )
+                .await,
         );
         let staged = host(app).await;
         sqlx::query("UPDATE item SET stage_id = $2 WHERE id = $1")

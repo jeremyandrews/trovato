@@ -1878,6 +1878,49 @@ retries and the exactly once guarantee are in [plugin-timers.md](plugin-timers.m
 
 ## Access Control
 
+### Items of other kinds
+
+The item taps are about content. Comments, media items, category tags, form
+submissions and profiles are stored as items too, and a plugin hears nothing
+of them unless its manifest names their kind:
+
+```toml
+name = "my_plugin"
+description = "Checks uploads"
+version = "1.0.0"
+item_tap_kinds = ["media"]
+
+[taps]
+implements = ["tap_item_insert", "tap_item_update"]
+```
+
+The key goes above the first table. It covers `tap_item_presave`,
+`tap_item_insert`, `tap_item_update`, `tap_item_update_index`,
+`tap_item_delete` and `tap_item_view`. The plugin hears of content as well as of
+the kinds it names, and every item payload it gets says which it is, in `kind`:
+
+```rust
+#[plugin_tap]
+pub fn tap_item_insert(item: serde_json::Value) -> serde_json::Value {
+    if item["kind"] == "media" {
+        // A new media item: a file somebody uploaded.
+    }
+    serde_json::json!({})
+}
+```
+
+Take the item as a `serde_json::Value` to read `kind`; the SDK's `Item` leaves
+it out. A plugin without the key gets the payload it always got, with no
+`kind`.
+
+- The kinds are the rows of the `item_kind` table: `content`, `comment`, `tag`,
+  `form`, `profile`, `media`. A name that is not there refuses the plugin when
+  it loads, and the message names the plugin and the kind.
+- `tap_item_access` is never asked about an item of another kind, listed or
+  not. Media and comments have access rules of their own.
+- A comment fires `tap_item_insert`, `tap_item_update` and `tap_item_delete`,
+  beside `tap_comment_insert`, `tap_comment_update` and `tap_comment_delete`.
+
 ### Implementing Access Control
 
 ```rust

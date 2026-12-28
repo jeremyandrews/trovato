@@ -36,7 +36,7 @@
                     <td>{% if entry.user_name %}{{ entry.user_name }}{% elif entry.user_id %}{{ entry.user_id }}{% else %}-{% endif %}</td>
                     <td>{{ entry.action }}</td>
                     <td>{{ entry.entity_type }}</td>
-                    <td>{% if entry.entity_type == "item" %}<a href="/item/{{ entry.entity_id }}">{{ entry.entity_id }}</a>{% else %}{{ entry.entity_id }}{% endif %}</td>
+                    <td>{% if entry.has_page %}<a href="/item/{{ entry.entity_id }}">{{ entry.entity_id }}</a>{% else %}{{ entry.entity_id }}{% endif %}</td>
                     <td>{{ entry.ip_address }}</td>
                     <td class="log-context">
                         {% for key, value in entry.details %}<span class="log-context__pair">{{ key }}={% if value is string %}{{ value }}{% else %}{{ value | json_encode }}{% endif %}</span> {% endfor %}

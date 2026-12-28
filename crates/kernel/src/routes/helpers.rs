@@ -2459,11 +2459,36 @@ pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
         .unwrap_or_else(|| format!("/item/{item_id}"))
 }
 
+/// Where `viewer` goes from a form about `item`, once it is saved or left:
+/// the item's page ([`item_path`]) when it is content. An item of another kind
+/// has no page, so its edit form, or the front page for someone who may not
+/// edit it.
+///
+/// The item is read here, not taken: one that came back from a tool went
+/// through JSON, which does not say its kind.
+pub async fn item_landing(state: &AppState, viewer: &UserContext, id: uuid::Uuid) -> String {
+    let items = state.items();
+    match items.load(id).await {
+        Ok(Some(item)) if item.kind != crate::content::kind::CONTENT_CODE => {
+            if items
+                .check_access(&item, "edit", viewer)
+                .await
+                .unwrap_or(false)
+            {
+                format!("/item/{id}/edit")
+            } else {
+                "/".to_string()
+            }
+        }
+        _ => item_path(state, id).await,
+    }
+}
+
 /// Whether `url` is a path on this site, safe as a redirect target: one
 /// leading `/` and no second `/` or `\` after it, which a browser would read
 /// as another host. An alias stored before `normalize_path` refused them
 /// (or written straight to the table) is not followed off the site.
-fn is_local_path(url: &str) -> bool {
+pub(super) fn is_local_path(url: &str) -> bool {
     url.starts_with('/') && !url[1..].starts_with(['/', '\\'])
 }
 
