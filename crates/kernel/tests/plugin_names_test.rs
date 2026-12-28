@@ -222,7 +222,10 @@ async fn a_link_is_judged_by_where_and_what_it_is() {
         e.bundled.join("trovato_linked"),
     )
     .unwrap();
-    assert_eq!(found(&[e.bundled.clone()]).await, ["trovato_linked"]);
+    assert_eq!(
+        found(std::slice::from_ref(&e.bundled)).await,
+        ["trovato_linked"]
+    );
 }
 
 // --- The command line ---
