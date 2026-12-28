@@ -359,12 +359,12 @@ pub(super) fn content_rule(
 
 /// The tile rule ([`super::tile::step_tile`]) over the `item` row, for tile
 /// rows alone (the literal `item.kind = 6`): every tile row for a viewer who
-/// manages tiles, for view, create, update and delete. `None` when it admits
-/// no row. It never reads the author placeholder.
+/// holds the permission that opens the tile screens here
+/// ([`crate::services::tile_edit::permission_here`]), for view, create, update
+/// and delete. `None` when it admits no row. It never reads the author placeholder.
 fn tile_rule(viewer: &ViewerFacts, op: &str) -> Option<String> {
-    (matches!(op, "view" | "create" | "update" | "edit" | "delete")
-        && super::tile::manages_tiles(viewer))
-    .then(|| crate::content::kind::tile_predicate_qualified().to_string())
+    (super::tile::TILE_OPERATIONS.contains(&op) && super::tile::manages_tiles_here(viewer))
+        .then(|| crate::content::kind::tile_predicate_qualified().to_string())
 }
 
 /// The media rule ([`super::media::step_media`]) over the `item` row, for
@@ -712,12 +712,31 @@ mod tests {
     }
 
     /// The tile rule beside the others (BG15 part 13): every tile row for a
-    /// holder of `administer site tiles` or `administer site`, for view,
+    /// holder of the permission that opens the tile screens here, for view,
     /// create, update and delete, never for anyone else, and never on an
-    /// Internal stage for the anonymous visitor.
+    /// Internal stage for the anonymous visitor. On the network host that is
+    /// `administer site`; on a hosted site's own host, `administer site tiles`.
+    #[tokio::test]
+    async fn the_tile_rule_on_a_sites_own_host_asks_for_administer_site_tiles() {
+        let site = crate::tenant_scope::Scope {
+            tenant: Uuid::from_u128(5),
+            network_host: false,
+        };
+        crate::tenant_scope::scope(site, async {
+            for op in ["view", "create", "update", "edit", "delete"] {
+                let rule = site_rule_sql(&viewer(true, &["administer site tiles"]), op, &[], "$3");
+                assert_eq!(rule.tile_sql(), Some("item.kind = 6"), "{op}");
+                let rule = site_rule_sql(&viewer(true, &["administer site"]), op, &[], "$3");
+                assert_eq!(rule.tile_sql(), None, "administer site {op}");
+            }
+        })
+        .await;
+    }
+
     #[test]
     fn the_tile_rule_sits_beside_the_content_rule() {
-        for p in ["administer site tiles", "administer site"] {
+        // The network host: no scope.
+        for p in ["administer site"] {
             for op in ["view", "create", "update", "edit", "delete"] {
                 let rule = site_rule_sql(&viewer(true, &[p]), op, &[], "$3");
                 assert_eq!(rule.tile_sql(), Some("item.kind = 6"), "{p} {op}");
@@ -737,6 +756,8 @@ mod tests {
                 "delete any content",
             ],
             vec!["administer media", "administer site tiles x"],
+            // A hosted site's own tile screens' permission, on the network host.
+            vec!["administer site tiles"],
         ] {
             for op in ["view", "update", "delete"] {
                 let rule = site_rule_sql(&viewer(true, &perms), op, &[], "$3");
@@ -746,12 +767,7 @@ mod tests {
         }
         // The anonymous visitor holding it is kept off an Internal stage.
         let stage = Uuid::from_u128(77);
-        let rule = site_rule_sql(
-            &viewer(false, &["administer site tiles"]),
-            "view",
-            &[stage],
-            "$3",
-        );
+        let rule = site_rule_sql(&viewer(false, &["administer site"]), "view", &[stage], "$3");
         let tile = rule.tile_sql().unwrap_or_default();
         assert!(tile.ends_with(" AND item.kind = 6)"), "{tile}");
         assert!(tile.contains("item.stage_id"), "{tile}");

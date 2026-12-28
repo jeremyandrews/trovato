@@ -1,8 +1,10 @@
 // Test code: an unwrap or expect that fails is the failure report.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Tiles as items (BG15 part 13): the kind `tile` (code 6), the eight tile
-//! types, rendering a tile item, its access rule, its absence from every
-//! listing, its field checks and its stage refusal.
+//! types, rendering a tile item, its access rule, its field checks and its
+//! stage refusal. Its absence from every listing, feed, search, Pagefind
+//! document, sitemap and dashboard count is `item_kinds_listing_test`'s, which
+//! seeds a tile type beside the other kinds and counts content beside it.
 //!
 //! Nothing a visitor sees changes in this part: pages still draw from the
 //! `tile` table. So each rendering test compares a tile item with a row of
@@ -28,6 +30,7 @@ use trovato_kernel::services::tile::{
     TileAssets, TilePlacement, TileRenderContext, render_tile_item_html,
 };
 use trovato_kernel::tap::UserContext;
+use trovato_sdk::host_errors::ERR_ITEM_INVALID_FIELDS;
 use uuid::Uuid;
 
 /// The tile types the migration seeds, with the renderer each names.
@@ -54,6 +57,10 @@ fn admin() -> UserContext {
 fn forget_item(app: &TestApp, id: Uuid) {
     let pool = app.db.clone();
     defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
         let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
             .bind(format!("/item/{id}"))
             .execute(&pool)
@@ -150,8 +157,9 @@ async fn draw_both(
     );
     let roles = trovato_kernel::services::tile::viewer_roles(page.viewer);
     let page_root = json!({});
-    // Two menus with a link each, so a menu tile and a standard display
-    // have something to draw.
+    // Menus with links, so a menu tile, a standard display and a docs display
+    // (the docs menu links to the page the tests draw on) have something to
+    // draw.
     let link = |title: &str, path: &str| trovato_kernel::menu::MenuTreeLink {
         title: title.to_string(),
         path: path.to_string(),
@@ -166,6 +174,14 @@ async fn draw_both(
         (
             "social".to_string(),
             vec![link("Mastodon", "https://social.example/@site")],
+        ),
+        (
+            "docs".to_string(),
+            vec![
+                link("Start", "/bg15n/start"),
+                link("Guide", "/bg15n/page"),
+                link("Next", "/bg15n/next"),
+            ],
         ),
     ]
     .into_iter()
@@ -212,7 +228,10 @@ async fn draw_both(
     (today, drawn)
 }
 
-/// A conference item for a gather tile to list, and the gather.
+/// A conference item for a gather tile to list, and the gather. A second
+/// gather, the first's id with `_arg` after it, also filters on the route
+/// argument `q`, which a tile passes on only with `route_args` (an argument
+/// that is not there filters nothing).
 async fn listed_gather(app: &TestApp, marker: &str) -> String {
     app.ensure_conference_type().await;
     let item = app
@@ -229,52 +248,64 @@ async fn listed_gather(app: &TestApp, marker: &str) -> String {
         .expect("create a conference");
     forget_item(app, item.id);
     let query_id = format!("bg15n_{marker}");
-    let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(json!({
-        "query_id": query_id,
-        "label": format!("BG15n gather {marker}"),
-        "definition": {
-            "base_table": "item",
-            "item_type": "conference",
-            "filters": [{
+    for (id, by_argument) in [(query_id.clone(), false), (format!("{query_id}_arg"), true)] {
+        let mut filters = vec![json!({
+            "exposed": false,
+            "field": "title",
+            "operator": "contains",
+            "value": marker,
+        })];
+        if by_argument {
+            filters.push(json!({
                 "exposed": false,
                 "field": "title",
                 "operator": "contains",
-                "value": marker,
-            }],
-            "sorts": [{ "field": "title", "direction": "asc", "nulls": null }],
-            "stage_aware": true,
-        },
-        "display": {
-            "format": "table",
-            "items_per_page": 20,
-            "canonical_url": format!("/bg15n-gather-{marker}"),
-        },
-        "plugin": "core"
-    }))
-    .expect("a gather");
-    app.state
-        .gather()
-        .register_query(query)
-        .await
-        .expect("register the gather");
-    let state = app.state.clone();
-    let id = query_id.clone();
-    defer_cleanup(move || async move {
-        let _ = state.gather().delete_query(&id).await;
-    });
+                "value": { "url_arg": "q" },
+            }));
+        }
+        let query: trovato_kernel::gather::GatherQuery = serde_json::from_value(json!({
+            "query_id": id,
+            "label": format!("BG15n gather {id}"),
+            "definition": {
+                "base_table": "item",
+                "item_type": "conference",
+                "filters": filters,
+                "sorts": [{ "field": "title", "direction": "asc", "nulls": null }],
+                "stage_aware": true,
+            },
+            "display": {
+                "format": "table",
+                "items_per_page": 20,
+                "canonical_url": format!("/bg15n-gather-{id}"),
+            },
+            "plugin": "core"
+        }))
+        .expect("a gather");
+        app.state
+            .gather()
+            .register_query(query)
+            .await
+            .expect("register the gather");
+        let state = app.state.clone();
+        defer_cleanup(move || async move {
+            let _ = state.gather().delete_query(&id).await;
+        });
+    }
     query_id
 }
 
 /// One case: a tile type, today's config for it, the tile item's fields for
 /// the same settings, and whether it draws anything on the page it is drawn
 /// on (`true` for every case but the ones whose renderer has nothing to
-/// show, so equality is never two empty answers alone).
+/// show, so equality is never two empty answers alone), and a label for a case
+/// whose HTML another case's is compared with.
 struct Case {
     tile_type: &'static str,
     item_type: &'static str,
     config: Value,
     fields: Value,
     draws: bool,
+    label: &'static str,
 }
 
 fn cases(gather: &str) -> Vec<Case> {
@@ -284,7 +315,13 @@ fn cases(gather: &str) -> Vec<Case> {
         config,
         fields,
         draws: true,
+        label: "",
     };
+    let labelled = |label, config, fields| Case {
+        label,
+        ..case("gather_query", "gather_query", config, fields)
+    };
+    let by_argument = format!("{gather}_arg");
     vec![
         // `custom_html`: its body and format, and every title heading.
         case(
@@ -324,6 +361,26 @@ fn cases(gather: &str) -> Vec<Case> {
             json!({ "menu_name": "social", "display": "social_nav" }),
             json!({ "menu": "social", "display": "social_nav" }),
         ),
+        // The documentation displays: a tree and a pager of the menu that links
+        // to the page, and the page's own headings.
+        case(
+            "menu",
+            "menu",
+            json!({ "menu_name": "docs", "display": "docs_tree" }),
+            json!({ "menu": "docs", "display": "docs_tree" }),
+        ),
+        case(
+            "menu",
+            "menu",
+            json!({ "menu_name": "docs", "display": "docs_pager", "title_heading": "h3" }),
+            json!({ "menu": "docs", "display": "docs_pager", "title_heading": "h3" }),
+        ),
+        case(
+            "menu",
+            "menu",
+            json!({ "menu_name": "docs", "display": "page_contents" }),
+            json!({ "menu": "docs", "display": "page_contents" }),
+        ),
         // `gather_query`: its gather, count, route arguments, title rule and
         // display overrides.
         case(
@@ -345,6 +402,34 @@ fn cases(gather: &str) -> Vec<Case> {
                 "hide_title_when_empty": true, "offset": 0,
                 "spread": "{\"name\":\"list\"}", "row": "{\"lens\":\"teaser\"}",
             }),
+        ),
+        // Settings whose effect shows: a row skipped leaves the gather empty,
+        // which hides the title only when the tile says so, and the route
+        // argument `q` (which matches no row) filters only with `route_args`.
+        labelled(
+            "listed",
+            json!({ "query_id": gather, "hide_title_when_empty": true }),
+            json!({ "gather": gather, "hide_title_when_empty": true }),
+        ),
+        labelled(
+            "skipped, title hidden",
+            json!({ "query_id": gather, "offset": 1, "hide_title_when_empty": true }),
+            json!({ "gather": gather, "offset": 1, "hide_title_when_empty": true }),
+        ),
+        labelled(
+            "skipped, title shown",
+            json!({ "query_id": gather, "offset": 1 }),
+            json!({ "gather": gather, "offset": 1 }),
+        ),
+        labelled(
+            "by argument",
+            json!({ "query_id": by_argument, "route_args": true }),
+            json!({ "gather": by_argument, "route_args": true }),
+        ),
+        labelled(
+            "not by argument",
+            json!({ "query_id": by_argument }),
+            json!({ "gather": by_argument }),
         ),
         // `language_switcher`: every language, or the ones it chooses.
         case(
@@ -413,10 +498,12 @@ fn a_tile_item_draws_what_the_same_tile_draws() {
                     },
                 )
                 .collect();
-        let route_args = HashMap::new();
+        // A route argument no listed row's title holds.
+        let route_args = HashMap::from([("q".to_string(), "Elsewhere".to_string())]);
         let anonymous = UserContext::anonymous();
         let member = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
         let mut seen_types = std::collections::BTreeSet::new();
+        let mut labelled: HashMap<&str, Option<String>> = HashMap::new();
         for (n, case) in cases(&gather).into_iter().enumerate() {
             let title = format!("Tile {n} {marker}");
             let item = tile_item(app, case.item_type, &title, case.fields.clone()).await;
@@ -452,10 +539,31 @@ fn a_tile_item_draws_what_the_same_tile_draws() {
                     case.tile_type,
                     case.config
                 );
+                if !case.label.is_empty() && !viewer.authenticated {
+                    labelled.insert(case.label, today);
+                }
             }
             seen_types.insert(case.item_type);
         }
         assert_eq!(seen_types.len(), 8, "every tile type is drawn");
+        // Each of these settings changes what is drawn, so the comparisons above
+        // would see a tile item that dropped it.
+        let html = |label: &str| labelled[label].clone().unwrap_or_default();
+        let title = ">Tile ";
+        assert!(html("listed").contains(&format!("Listed {marker}")));
+        assert!(!html("skipped, title hidden").contains(&format!("Listed {marker}")));
+        assert!(
+            !html("skipped, title hidden").contains(title),
+            "{}",
+            html("skipped, title hidden")
+        );
+        assert!(
+            html("skipped, title shown").contains(title),
+            "{}",
+            html("skipped, title shown")
+        );
+        assert!(!html("by argument").contains(&format!("Listed {marker}")));
+        assert!(html("not by argument").contains(&format!("Listed {marker}")));
     });
 }
 
@@ -548,8 +656,9 @@ async fn get(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String) {
 
 /// Outside rendering, a tile item is refused through the JSON API, MCP and
 /// the item service to a holder of `access content` and of `view any
-/// content`, and returned to a holder of `administer site tiles` or
-/// `administer site`.
+/// content`, and returned to who may open the tile screens here: on the
+/// network host a holder of `administer site`, and not of `administer site
+/// tiles`, which opens a hosted site's own screens on its own host alone.
 #[test]
 fn a_tile_item_is_seen_outside_rendering_only_by_who_manages_tiles() {
     run_test(async {
@@ -562,7 +671,7 @@ fn a_tile_item_is_seen_outside_rendering_only_by_who_manages_tiles() {
             (vec!["access content"], false),
             (vec!["access content", "view any content"], false),
             (vec!["access content", "administer content"], false),
-            (vec!["access content", "administer site tiles"], true),
+            (vec!["access content", "administer site tiles"], false),
             (vec!["access content", "administer site"], true),
         ] {
             let (user, cookies) = common::user_holding(app, "bg15n", &perms).await;
@@ -600,8 +709,8 @@ fn a_tile_item_is_seen_outside_rendering_only_by_who_manages_tiles() {
 }
 
 /// The plugin call `item-api.get-item` answers `null` for a tile item to a
-/// holder of `access content` or `view any content`, and the item to a tile
-/// manager.
+/// holder of `access content` or `view any content`, and the item to who
+/// may open the tile screens here (on the network host, `administer site`).
 #[test]
 fn get_item_from_a_plugin_follows_the_tile_rule() {
     run_test(async {
@@ -611,7 +720,8 @@ fn get_item_from_a_plugin_follows_the_tile_rule() {
         for (perms, sees) in [
             (vec!["access content"], false),
             (vec!["access content", "view any content"], false),
-            (vec!["access content", "administer site tiles"], true),
+            (vec!["access content", "administer site tiles"], false),
+            (vec!["access content", "administer site"], true),
         ] {
             let user = UserContext::authenticated(
                 Uuid::now_v7(),
@@ -629,23 +739,33 @@ fn get_item_from_a_plugin_follows_the_tile_rule() {
 /// Call `item-api.get-item` for `id` from a probe module as `user`: what it
 /// wrote.
 async fn plugin_get_item(app: &TestApp, user: UserContext, id: Uuid) -> String {
+    let (code, body) = plugin_call(app, user, "get-item", &id.to_string()).await;
+    assert!(code > 0, "get-item answered {code}");
+    body
+}
+
+/// Call the `item-api` function `function` with `payload` from a probe module
+/// as `user`: the host's answer code, and what it wrote when that is a length.
+async fn plugin_call(
+    app: &TestApp,
+    user: UserContext,
+    function: &str,
+    payload: &str,
+) -> (i32, String) {
     use trovato_kernel::plugin::limits::ResourceLimits;
     use trovato_kernel::plugin::{DbPolicy, PluginState};
     use trovato_kernel::tap::{RequestServices, RequestState};
     use wasmtime::{Engine, Linker, Module, Store};
 
-    let payload = id.to_string();
     let wat = format!(
         r#"
 (module
-  (import "trovato:kernel/item-api" "get-item"
+  (import "trovato:kernel/item-api" "{function}"
     (func $call (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 8)
-  (data (i32.const 0) "{payload}")
-  (func (export "run") (result i32)
-    (call $call (i32.const 0) (i32.const {len}) (i32.const 8192) (i32.const 16384))))
-"#,
-        len = payload.len()
+  (func (export "run") (param i32) (result i32)
+    (call $call (i32.const 0) (local.get 0) (i32.const 8192) (i32.const 16384))))
+"#
     );
     let engine = Engine::new(&wasmtime::Config::new()).unwrap();
     let mut linker: Linker<PluginState> = Linker::new(&engine);
@@ -665,15 +785,18 @@ async fn plugin_get_item(app: &TestApp, user: UserContext, id: Uuid) -> String {
         .instantiate_async(&mut store, &module)
         .await
         .expect("the probe instantiates");
-    let run = instance
-        .get_typed_func::<(), i32>(&mut store, "run")
-        .expect("run");
-    let code = run.call_async(&mut store, ()).await.expect("run completes");
-    assert!(code > 0, "get-item answered {code}");
     let memory = instance.get_memory(&mut store, "memory").unwrap();
-    let mut buf = vec![0u8; usize::try_from(code).unwrap()];
+    memory.write(&mut store, 0, payload.as_bytes()).unwrap();
+    let run = instance
+        .get_typed_func::<i32, i32>(&mut store, "run")
+        .expect("run");
+    let code = run
+        .call_async(&mut store, i32::try_from(payload.len()).unwrap())
+        .await
+        .expect("run completes");
+    let mut buf = vec![0u8; usize::try_from(code.max(0)).unwrap()];
     memory.read(&store, 8192, &mut buf).unwrap();
-    String::from_utf8_lossy(&buf).into_owned()
+    (code, String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// `/item/{id}` answers 404 for a tile item, whoever asks.
@@ -687,8 +810,7 @@ fn a_tile_item_has_no_page() {
         let (_, member) =
             common::user_holding(app, "bg15n-m", &["access content", "view any content"]).await;
         let (_, manager) =
-            common::user_holding(app, "bg15n-t", &["access content", "administer site tiles"])
-                .await;
+            common::user_holding(app, "bg15n-t", &["access content", "administer site"]).await;
         let (_, admin_cookies) = common::owned_login(app, "bg15n-a", true).await;
         for cookies in [
             "",
@@ -703,102 +825,18 @@ fn a_tile_item_has_no_page() {
     });
 }
 
-/// A tile item appears in no Pagefind document, sitemap, dashboard count or
-/// unpublished count; the other listings are `item_kinds_listing_test`'s,
-/// which seeds a tile type beside the other kinds.
-#[test]
-fn a_tile_item_is_in_no_pagefind_document_sitemap_or_dashboard() {
-    run_test(async {
-        let app = shared_app().await;
-        let marker = stamp();
-        let (owner, cookies) = common::user_holding(
-            app,
-            "bg15n-d",
-            &[
-                "access content",
-                "administer site tiles",
-                "publish content",
-                "access administration pages",
-            ],
-        )
-        .await;
-        let owner_ctx = UserContext::authenticated(
-            owner,
-            vec![
-                "administer site tiles".to_string(),
-                "access content".to_string(),
-                "publish content".to_string(),
-            ],
-        );
-        let item = app
-            .state
-            .items()
-            .create(
-                CreateItem {
-                    author_id: owner,
-                    ..create_input(
-                        "basic",
-                        &format!("Dash {marker}"),
-                        json!({ "body": "<p>x</p>" }),
-                    )
-                },
-                &owner_ctx,
-            )
-            .await
-            .expect("the owner makes a tile item");
-        forget_item(app, item.id);
-        let draft = app
-            .state
-            .items()
-            .create(
-                CreateItem {
-                    author_id: owner,
-                    status: Some(0),
-                    ..create_input("basic", &format!("Draft {marker}"), json!({}))
-                },
-                &owner_ctx,
-            )
-            .await
-            .expect("an unpublished tile item");
-        forget_item(app, draft.id);
-
-        // Pagefind: the export's documents.
-        let documents = trovato_kernel::cron::indexable_documents_for(
-            &app.db,
-            app.state.items(),
-            Some(&[item.id, draft.id]),
-        )
-        .await
-        .expect("the Pagefind documents");
-        assert!(documents.is_empty(), "{documents:?}");
-
-        // The sitemap.
-        let (_, sitemap) = get(app, "", "/sitemap.xml").await;
-        for path in common::sitemap_chunk_paths(&sitemap) {
-            let (_, chunk) = get(app, "", &path).await;
-            assert!(!chunk.contains(&item.id.to_string()), "{path}");
-        }
-
-        // The dashboard's "your content" counts the owner's content alone.
-        let (status, dashboard) = get(app, &cookies, "/admin").await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            !dashboard.contains(&marker),
-            "the dashboard lists a tile item"
-        );
-    });
-}
-
 /// A value a tile type refuses (a gather count of 51, a text format that
-/// does not exist) is refused with a field error on every write path: the
-/// item service's create and update, the MCP tools, and a plugin's
-/// `save-item`.
+/// does not exist, in a list of one too, an offset no gather can skip) is
+/// refused with a field error on every write path: the item service's create
+/// and update, the MCP tools, a plugin's `save-item` and a translation. A
+/// search field label longer than 255 characters, which the tile form stores,
+/// is stored.
 #[test]
 fn a_bad_tile_value_is_refused_on_every_write_path() {
     run_test(async {
         let app = shared_app().await;
         let marker = stamp();
-        let bad: [(&str, Value, &str); 4] = [
+        let bad: [(&str, Value, &str); 6] = [
             ("gather_query", json!({ "items": 51 }), "items"),
             ("gather_query", json!({ "items": 0 }), "items"),
             (
@@ -806,7 +844,17 @@ fn a_bad_tile_value_is_refused_on_every_write_path() {
                 json!({ "body": { "value": "x", "format": "no_such_format" } }),
                 "body",
             ),
+            (
+                "basic",
+                json!({ "body": [{ "value": "x", "format": "no_such_format" }] }),
+                "body",
+            ),
             ("gather_query", json!({ "spread": "not json" }), "spread"),
+            (
+                "gather_query",
+                json!({ "offset": 4_294_967_296_i64 }),
+                "offset",
+            ),
         ];
         let field_of = |e: &anyhow::Error| {
             e.downcast_ref::<trovato_kernel::content::InvalidFieldValues>()
@@ -852,12 +900,95 @@ fn a_bad_tile_value_is_refused_on_every_write_path() {
                 Some(vec![(*field).to_string()]),
                 "{fields}: {refused:#}"
             );
+            let stored = |id: Uuid| {
+                sqlx::query_scalar::<_, Value>("SELECT fields FROM item WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&app.db)
+            };
+            let before = stored(good.id).await.unwrap();
+            // A plugin's `save-item`, creating and updating.
+            let title = format!("Plugin {marker}");
+            let (code, _) = plugin_call(
+                app,
+                admin(),
+                "save-item",
+                &json!({ "type": item_type, "title": title, "fields": fields }).to_string(),
+            )
+            .await;
+            assert_eq!(code, ERR_ITEM_INVALID_FIELDS, "save-item create {fields}");
+            let made: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE title = $1")
+                .bind(&title)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(made, 0, "{fields}");
+            let (code, _) = plugin_call(
+                app,
+                admin(),
+                "save-item",
+                &json!({ "id": good.id, "fields": fields }).to_string(),
+            )
+            .await;
+            assert_eq!(code, ERR_ITEM_INVALID_FIELDS, "save-item update {fields}");
+            // A translation.
+            let refused = app
+                .state
+                .items()
+                .translate(
+                    good.id,
+                    "it",
+                    &format!("Tradotto {marker}"),
+                    fields,
+                    &admin(),
+                )
+                .await
+                .expect_err("a bad translated value was stored");
+            assert_eq!(
+                field_of(&refused),
+                Some(vec![(*field).to_string()]),
+                "translation {fields}: {refused:#}"
+            );
+            let translated: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM item_translation WHERE item_id = $1")
+                    .bind(good.id)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(translated, 0, "{fields}");
+            assert_eq!(stored(good.id).await.unwrap(), before, "{fields}");
         }
+
+        // A good value is stored, translated too, and a search field label
+        // longer than 255 characters, which the tile form stores, is kept.
+        let good = tile_item(app, "gather_query", &marker, json!({ "items": 50 })).await;
+        app.state
+            .items()
+            .translate(
+                good.id,
+                "it",
+                &format!("Tradotto {marker}"),
+                &json!({ "items": 20 }),
+                &admin(),
+            )
+            .await
+            .expect("a good translated value is stored");
+        let long = "L".repeat(300);
+        let search = tile_item(
+            app,
+            "search_form",
+            &marker,
+            json!({ "search_label": long, "search_placeholder": long }),
+        )
+        .await;
+        assert!(
+            search.fields.to_string().contains(&long),
+            "{}",
+            search.fields
+        );
 
         // The MCP tools, as a tile manager.
         let (user, _) =
-            common::user_holding(app, "bg15n-w", &["access content", "administer site tiles"])
-                .await;
+            common::user_holding(app, "bg15n-w", &["access content", "administer site"]).await;
         let token = common::tool_token(app, user).await;
         let (status, body) = common::call_tool(
             app,
@@ -959,7 +1090,9 @@ fn a_tile_item_saved_in_a_stage_is_refused() {
 }
 
 /// A holder of content grants alone may neither create, edit nor delete a
-/// tile item; a tile manager may do all three.
+/// tile item, nor may a holder of `administer site tiles` on the network
+/// host; who may open the tile screens here (`administer site`) may do all
+/// three.
 #[test]
 fn only_who_manages_tiles_writes_a_tile_item() {
     run_test(async {
@@ -1004,16 +1137,49 @@ fn only_who_manages_tiles_writes_a_tile_item() {
         );
         assert!(app.state.items().delete(item.id, &editor).await.is_err());
 
+        // `administer site tiles` opens a hosted site's own tile screens on its
+        // own host, not the network's.
+        let elsewhere = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec![
+                "administer site tiles".to_string(),
+                "access content".to_string(),
+                "publish content".to_string(),
+            ],
+        );
+        assert!(
+            !app.state
+                .items()
+                .may_create_type("basic", &elsewhere)
+                .await
+                .unwrap()
+        );
+        assert!(
+            app.state
+                .items()
+                .create(create_input("basic", &marker, json!({})), &elsewhere)
+                .await
+                .is_err()
+        );
+        assert!(
+            app.state
+                .items()
+                .update(item.id, edit.clone(), &elsewhere)
+                .await
+                .is_err()
+        );
+        assert!(app.state.items().delete(item.id, &elsewhere).await.is_err());
+
         let (manager_id, _) = common::user_holding(
             app,
             "bg15n-mg",
-            &["administer site tiles", "access content", "publish content"],
+            &["administer site", "access content", "publish content"],
         )
         .await;
         let manager = UserContext::authenticated(
             manager_id,
             vec![
-                "administer site tiles".to_string(),
+                "administer site".to_string(),
                 "access content".to_string(),
                 "publish content".to_string(),
             ],
@@ -1055,7 +1221,9 @@ fn only_who_manages_tiles_writes_a_tile_item() {
 }
 
 /// The owner of one site never gets another site's tile item: on site B it
-/// is no item at all, whatever they hold.
+/// is no item at all, whatever they hold. On site A's own host the tile
+/// screens ask for `administer site tiles`, so its holder sees A's tile item
+/// there and a holder of `administer site` alone does not.
 #[test]
 fn a_site_owner_never_gets_another_sites_tile_item() {
     run_test(async {
@@ -1101,6 +1269,30 @@ fn a_site_owner_never_gets_another_sites_tile_item() {
             .await
             .unwrap();
         assert!(on_b.is_none(), "site B's owner got site A's tile item");
+        for (perms, sees) in [
+            (vec!["administer site tiles", "access content"], true),
+            (vec!["administer site", "access content"], false),
+            (vec!["access content", "view any content"], false),
+        ] {
+            let viewer = UserContext::authenticated(
+                Uuid::now_v7(),
+                perms.iter().map(|p| (*p).to_string()).collect(),
+            );
+            let read = a
+                .within(
+                    app.state
+                        .items()
+                        .load_for_view_filtered(item.id, &viewer, "view"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(read.is_some(), sees, "on site A's host, {perms:?}");
+            let may_create = a
+                .within(app.state.items().may_create_type("basic", &viewer))
+                .await
+                .unwrap();
+            assert_eq!(may_create, sees, "create on site A's host, {perms:?}");
+        }
     });
 }
 

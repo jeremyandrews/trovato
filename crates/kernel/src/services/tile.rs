@@ -461,7 +461,7 @@ async fn render_as(
         Some(TileRenderer::SearchForm) => render_search_form_tile(tile, render).await?,
         Some(TileRenderer::SectionMenu) => return render_section_menu_tile(tile, render),
         Some(TileRenderer::Chat) if !render.visitor_chat => return None,
-        Some(TileRenderer::Chat) => chat_widget(&tile.machine_name, render.state.theme()),
+        Some(TileRenderer::Chat) => render_chat_tile(tile, render)?,
         None => "<p>Unknown tile type</p>".to_string(),
     };
     Some(wrap_tile(tile, title, &body))
@@ -729,7 +729,19 @@ async fn render_gather_tile(
 /// call to action that a page's root field hides or replaces. `None`, and so
 /// no tile at all, when the template renders nothing but whitespace.
 fn render_custom_html_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
-    let body = custom_html_body(tile);
+    render_body_template(tile, render, custom_html_body(tile))
+}
+
+/// `body` through the first of `elements/tile--{type}--{machine_name}` and
+/// `elements/tile--{type}` on the search path, with `tile`, `body` and
+/// `page_root`; `body` itself when neither is there. `None` when the template
+/// renders nothing but whitespace; a template that fails is logged and draws
+/// an empty body.
+fn render_body_template(
+    tile: &Tile,
+    render: &TileRenderContext<'_>,
+    body: String,
+) -> Option<String> {
     let suggestions = [
         format!("elements/tile--{}--{}", tile.tile_type, tile.machine_name),
         format!("elements/tile--{}", tile.tile_type),
@@ -750,6 +762,17 @@ fn render_custom_html_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Optio
             Some(String::new())
         }
     }
+}
+
+/// A `chat` tile: the chat widget, or, when a template
+/// `elements/tile--{type}--{machine_name}` or `elements/tile--{type}` is on the
+/// search path, that template's rendering of it, with `tile` (a tile item's own
+/// fields as `tile.fields`), `body` (the widget) and `page_root`. No theme the
+/// kernel ships has one, so a chat tile draws the widget as it always has.
+/// `None`, and so no tile, when the template renders nothing but whitespace.
+fn render_chat_tile(tile: &Tile, render: &TileRenderContext<'_>) -> Option<String> {
+    let body = chat_widget(&tile.machine_name, render.state.theme());
+    render_body_template(tile, render, body)
 }
 
 /// A `custom_html` tile's body, through the text format it names.

@@ -1,6 +1,6 @@
 struct AccessFacts: operation viewer item stage groups plugins
 struct ViewerFacts: id authenticated admin background permissions site_roles
-struct ItemFacts: id item_type author_id published kind used_by_viewable host_viewable menu_permission target_viewable
+struct ItemFacts: id item_type author_id published kind used_by_viewable host_viewable menu_permission target_viewable tile_permission
 enum StageVisibilityFact: public accessible internal
 tagged StageFacts.missing:
 tagged StageFacts.found: machine_name visibility

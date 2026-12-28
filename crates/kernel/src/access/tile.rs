@@ -7,12 +7,17 @@
 //! ([`crate::services::tile::render_tile_item_html`]). Anywhere else (the JSON
 //! API, MCP, `item-api.get-item`, a gather that lists tiles) the role and
 //! audience conditions that would decide it are on the placement, not the
-//! item, so only the people who may open the site's tile screens may see it:
+//! item, so only the people who may open the site's tile screens here may see
+//! it:
 //!
 //! - **view, create, update** (`update`, `edit`) and **delete**: the site
-//!   administrator (step 1), a holder of `administer site tiles`, which opens
-//!   a hosted site's own tile screens on its own host, or of `administer
-//!   site`, which opens the network's and a single site's.
+//!   administrator (step 1), or a holder of the one permission that opens
+//!   the tile screens where the request is
+//!   ([`crate::services::tile_edit::permission_here`]): `administer site
+//!   tiles` on a hosted site's own host, `administer site` on the network's
+//!   host and a single site. The caller reads it into
+//!   [`super::ItemFacts::tile_permission`], and reads none for a tile of a
+//!   site the request is not on, which this rule then opens to nobody.
 //! - Any other operation is denied.
 //! - First of all, as for content: an item whose stage cannot be found is
 //!   denied, and one on an Internal stage is denied to the anonymous visitor.
@@ -36,14 +41,18 @@ pub const ADMINISTER_SITE_TILES: &str = crate::services::tile_edit::ADMINISTER_S
 /// The permission that opens the network's and a single site's tile screens.
 pub const ADMINISTER_SITE: &str = "administer site";
 
-/// The permissions that see and change every tile item of the site.
+/// The permissions that open a site's tile screens, one on each kind of host.
 pub const MANAGE_TILES: [&str; 2] = [ADMINISTER_SITE_TILES, ADMINISTER_SITE];
 
-/// Whether `viewer` sees and changes every tile item of the site outside
-/// rendering: the site administrator, or a holder of one of
-/// [`MANAGE_TILES`].
-pub fn manages_tiles(viewer: &ViewerFacts) -> bool {
-    viewer.admin || MANAGE_TILES.iter().any(|p| has_permission(viewer, p))
+/// The operations the tile rule can allow.
+pub const TILE_OPERATIONS: [&str; 5] = ["view", "create", "update", "edit", "delete"];
+
+/// Whether `viewer` sees and changes every tile item of the site the request
+/// is on, outside rendering: the site administrator, or a holder of the
+/// permission that opens the tile screens here
+/// ([`crate::services::tile_edit::permission_here`]).
+pub fn manages_tiles_here(viewer: &ViewerFacts) -> bool {
+    viewer.admin || has_permission(viewer, crate::services::tile_edit::permission_here())
 }
 
 /// The tile step: what the tile rule decides `facts.operation` on a tile item
@@ -58,9 +67,16 @@ pub fn step_tile(facts: &AccessFacts) -> AccessDecision {
     {
         return AccessDecision::deny(AccessStep::TileDeny);
     }
-    match facts.operation.as_str() {
-        "view" | "create" | "update" | "edit" | "delete"
-            if MANAGE_TILES.iter().any(|p| has_permission(viewer, p)) =>
+    if !TILE_OPERATIONS.contains(&facts.operation.as_str()) {
+        return AccessDecision::deny(AccessStep::TileDeny);
+    }
+    // No permission named: a tile of another site, or one whose site could
+    // not be read. It is nobody's. One named is one of the two that open
+    // tile screens, so no other fact can open a tile.
+    match &facts.item.tile_permission {
+        Some(permission)
+            if MANAGE_TILES.contains(&permission.as_str())
+                && has_permission(viewer, permission) =>
         {
             AccessDecision::allow(AccessStep::TileAdminister)
         }
@@ -69,12 +85,14 @@ pub fn step_tile(facts: &AccessFacts) -> AccessDecision {
 }
 
 #[cfg(test)]
+// Tests are allowed to use unwrap freely.
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::access::decide::{GroupAccessFacts, ItemFacts, StageVisibilityFact};
     use uuid::Uuid;
 
-    fn facts(operation: &str, perms: &[&str]) -> AccessFacts {
+    fn facts(operation: &str, perms: &[&str], here: Option<&str>) -> AccessFacts {
         AccessFacts {
             viewer: ViewerFacts {
                 id: Uuid::from_u128(7),
@@ -94,6 +112,7 @@ mod tests {
                 host_viewable: false,
                 menu_permission: None,
                 target_viewable: false,
+                tile_permission: here.map(str::to_string),
             },
             operation: operation.to_string(),
             stage: StageFacts::Found {
@@ -106,21 +125,39 @@ mod tests {
     }
 
     #[test]
-    fn only_the_tile_screens_permissions_open_a_tile() {
-        for op in ["view", "create", "update", "edit", "delete"] {
-            for p in MANAGE_TILES {
-                assert!(step_tile(&facts(op, &[p])).allowed, "{op} {p}");
+    fn only_the_tile_screens_permission_here_opens_a_tile() {
+        for op in TILE_OPERATIONS {
+            for here in MANAGE_TILES {
+                assert!(
+                    step_tile(&facts(op, &[here], Some(here))).allowed,
+                    "{op} {here}"
+                );
+                // The other host's permission does not open this host's tiles.
+                let other = MANAGE_TILES.iter().find(|p| **p != here).unwrap();
+                assert!(
+                    !step_tile(&facts(op, &[other], Some(here))).allowed,
+                    "{op} {other} where {here} opens the tile screens"
+                );
+                for p in [
+                    "access content",
+                    "view any content",
+                    "edit any content",
+                    "administer content",
+                    "administer media",
+                ] {
+                    assert!(!step_tile(&facts(op, &[p], Some(here))).allowed, "{op} {p}");
+                }
             }
-            for p in [
-                "access content",
-                "view any content",
-                "edit any content",
-                "administer content",
-                "administer media",
-            ] {
-                assert!(!step_tile(&facts(op, &[p])).allowed, "{op} {p}");
-            }
+            // A tile of a site the request is not on is nobody's.
+            assert!(!step_tile(&facts(op, &MANAGE_TILES, None)).allowed, "{op}");
         }
-        assert!(!step_tile(&facts("publish", &[ADMINISTER_SITE_TILES])).allowed);
+        assert!(
+            !step_tile(&facts(
+                "publish",
+                &[ADMINISTER_SITE_TILES],
+                Some(ADMINISTER_SITE_TILES)
+            ))
+            .allowed
+        );
     }
 }

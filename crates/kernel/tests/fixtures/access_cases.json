@@ -4125,7 +4125,8 @@
         "item_type": "basic",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": true,
-        "kind": 6
+        "kind": 6,
+        "tile_permission": "administer site"
       },
       "stage": {
         "kind": "found",
@@ -4171,7 +4172,8 @@
         "item_type": "basic",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": true,
-        "kind": 6
+        "kind": 6,
+        "tile_permission": "administer site tiles"
       },
       "stage": {
         "kind": "found",
@@ -4217,7 +4219,8 @@
         "item_type": "basic",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": true,
-        "kind": 6
+        "kind": 6,
+        "tile_permission": "administer site"
       },
       "stage": {
         "kind": "found",
@@ -4263,7 +4266,8 @@
         "item_type": "basic",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": true,
-        "kind": 6
+        "kind": 6,
+        "tile_permission": "administer site tiles"
       },
       "stage": {
         "kind": "found",
@@ -4311,7 +4315,8 @@
         "item_type": "basic",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": true,
-        "kind": 6
+        "kind": 6,
+        "tile_permission": "administer site"
       },
       "stage": {
         "kind": "found",
@@ -4358,7 +4363,8 @@
         "item_type": "basic",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": true,
-        "kind": 6
+        "kind": 6,
+        "tile_permission": "administer site tiles"
       },
       "stage": {
         "kind": "found",
@@ -4404,12 +4410,107 @@
         "item_type": "basic",
         "author_id": "00000000-0000-7000-8000-000000000009",
         "published": true,
-        "kind": 6
+        "kind": 6,
+        "tile_permission": "administer site tiles"
       },
       "stage": {
         "kind": "found",
         "machine_name": "draft",
         "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
+  },
+  {
+    "name": "tile_other_hosts_permission_denied",
+    "why": "Where the request is on the network host, administer site opens the tile screens; administer site tiles, which opens a hosted site's own, does not open these.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
+  },
+  {
+    "name": "tile_of_another_site_closed",
+    "why": "A tile of a site the request is not on names no permission, so it is nobody's, whatever the viewer holds.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles",
+          "administer site"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
       },
       "groups": {
         "kind": "read",

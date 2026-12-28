@@ -322,6 +322,12 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             ),
             prop::bool::weighted(0.7),
         ),
+        // The permission that opens the tile screens here, none for a tile of
+        // another site: read by the tile rule alone.
+        prop::option::weighted(
+            0.9,
+            prop::sample::select(TILE_PERMISSIONS[..2].to_vec()).prop_map(str::to_string),
+        ),
     )
         .prop_map(
             |(
@@ -333,6 +339,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 used_by_viewable,
                 host_viewable,
                 (menu_permission, target_viewable),
+                tile_permission,
             )| ItemFacts {
                 id,
                 item_type: t.to_string(),
@@ -343,6 +350,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 host_viewable,
                 menu_permission,
                 target_viewable,
+                tile_permission,
             },
         )
 }
@@ -599,6 +607,7 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                 } else if fitting && item.kind == TILE_CODE {
                     let (fit_op, permission) = *pick.get(&TILE_FITS);
                     op = fit_op;
+                    item.tile_permission = Some(permission.to_string());
                     viewer.permissions.push(permission.to_string());
                 } else if fitting && item.kind == CONTENT_CODE && own {
                     let permission = if op == "view" && !item.published {
@@ -1133,6 +1142,7 @@ fn own_unpublished_line(author: &str) -> String {
             host_viewable: false,
             menu_permission: None,
             target_viewable: false,
+            tile_permission: None,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1256,6 +1266,7 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 host_viewable: i == 10,
                 menu_permission: (i == 13).then(|| "menu permission".to_string()),
                 target_viewable: i == 14,
+                tile_permission: (i == 15).then(|| "tile permission".to_string()),
             },
             stage: if i == 12 {
                 StageFacts::Missing

@@ -108,7 +108,10 @@ comment rule alone, with the same default.
 `menu_permission`: the permission that changes the menus of the site a menu link
 is on, none for a link of a site the request is not on; `target_viewable`: the
 viewer may follow the link. Both are read by the menu link rule alone, and a
-missing one reads as none and false. -/
+missing one reads as none and false.
+`tile_permission`: the permission that opens the tile screens of the site a
+tile is on where the request is, none for a tile of a site the request is not
+on. Read by the tile rule alone; a missing one reads as none. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -119,6 +122,7 @@ structure ItemFacts where
   host_viewable : Bool := false
   menu_permission : Option String := none
   target_viewable : Bool := false
+  tile_permission : Option String := none
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -585,10 +589,15 @@ def step_link (facts : AccessFacts) : AccessDecision :=
       else deny .LinkDeny
 
 
-/-- Whether the viewer holds one of the tile rule's permissions
-(`MANAGE_TILES`). -/
-def manages_tiles (viewer : ViewerFacts) : Bool :=
-  has_permission viewer ADMINISTER_SITE_TILES || has_permission viewer ADMINISTER_SITE
+/-- `manages_tiles_here`, as `step_tile` reads it: the facts name the
+permission that opens the item's site's tile screens where the request is,
+one of `MANAGE_TILES` (`ADMINISTER_SITE_TILES` on a hosted site's own host,
+`ADMINISTER_SITE` elsewhere), and the viewer holds it. None named, for a
+tile of a site the request is not on, opens it to nobody. -/
+def manages_tiles (facts : AccessFacts) : Bool :=
+  match facts.item.tile_permission with
+  | some p => (p == ADMINISTER_SITE_TILES || p == ADMINISTER_SITE) && has_permission facts.viewer p
+  | none => false
 
 /-- Whether an operation is one the tile rule can allow. -/
 def tile_operation (op : String) : Bool :=
@@ -596,13 +605,13 @@ def tile_operation (op : String) : Bool :=
 
 /-- `step_tile` (`crates/kernel/src/access/tile.rs`): the tile rule outside
 rendering, which decides a tile item in place of the Kind step's deny (BG15
-part 13). The stage step holds first, as for content; then `administer site
-tiles` or `administer site` allows view, create, update, edit and delete, and
-nothing else allows anything. -/
+part 13). The stage step holds first, as for content; then the permission
+that opens the site's tile screens here (`manages_tiles`) allows view,
+create, update, edit and delete, and nothing else allows anything. -/
 def step_tile (facts : AccessFacts) : AccessDecision :=
   if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
     deny .TileDeny
-  else if tile_operation facts.operation && manages_tiles facts.viewer then
+  else if tile_operation facts.operation && manages_tiles facts then
     allow .TileAdminister
   else deny .TileDeny
 

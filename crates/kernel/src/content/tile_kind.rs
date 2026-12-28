@@ -309,7 +309,12 @@ pub fn config_of(renderer: TileRenderer, fields: &Value) -> Value {
         .collect();
     for field in wanted {
         if field == "body" {
-            match read("body") {
+            // A list of one is the value it holds, as the field checks read it.
+            let body = match read("body") {
+                Some(Value::Array(list)) if list.len() == 1 => list.first(),
+                other => other,
+            };
+            match body {
                 Some(Value::Object(map)) => {
                     if let Some(text) = map.get("value") {
                         config.insert("body".to_string(), text.clone());
@@ -449,13 +454,13 @@ pub fn check_values(
         let refuse = |message: String| FieldValueError::coded(name, TILE_VALUE, message);
         match check {
             "text_format" => {
-                let format = match value {
-                    Value::Object(map) => map.get("format").and_then(Value::as_str),
-                    _ => None,
-                };
-                if let Some(format) = format
-                    && crate::content::text_format::get(format).is_none()
-                {
+                // Each value, so a list of one (which the cardinality check
+                // admits) is judged as the value it holds.
+                let unknown = crate::content::field_value::form_values(Some(value))
+                    .into_iter()
+                    .filter_map(|v| v.get("format").and_then(Value::as_str))
+                    .find(|format| crate::content::text_format::get(format).is_none());
+                if let Some(format) = unknown {
                     errors.push(refuse(format!(
                         "{label}: there is no text format named {format}."
                     )));
@@ -500,13 +505,26 @@ pub fn check_values(
     errors
 }
 
-/// Refuse a tile type whose settings name no renderer the kernel has.
+/// Refuse a tile type whose settings name no renderer the kernel has, and a
+/// seeded type ([`TILE_TYPES`]) whose settings name another renderer than its
+/// own: a seeded type is drawn by its own renderer, read by name and not from
+/// its settings ([`seeded_renderer`]), so the two can never disagree.
 ///
 /// # Errors
 ///
 /// A message naming the type.
 pub fn check_type_settings(type_name: &str, settings: &Value) -> anyhow::Result<()> {
-    if TileRenderer::of_settings(settings).is_none() {
+    let named = TileRenderer::of_settings(settings);
+    if let (Some(own), Some(named)) = (seeded_renderer(type_name), named)
+        && own != named
+    {
+        anyhow::bail!(
+            "tile type '{type_name}': settings.tile.renderer must stay '{}', not '{}'",
+            own.name(),
+            named.name()
+        );
+    }
+    if named.is_none() {
         anyhow::bail!(
             "tile type '{type_name}': settings.tile.renderer must be one of {}",
             TileRenderer::ALL
@@ -517,6 +535,39 @@ pub fn check_type_settings(type_name: &str, settings: &Value) -> anyhow::Result<
         );
     }
     Ok(())
+}
+
+impl super::item_service::ItemService {
+    /// The fact the tile rule reads about `item`
+    /// ([`crate::access::tile::step_tile`]): the permission that opens the tile
+    /// screens of its site where the request is
+    /// ([`crate::services::tile_edit::permission_here`]), none for a tile of a
+    /// site the request is not on. One statement.
+    ///
+    /// A tile that cannot be read leaves the facts as they are, which denies.
+    pub(super) async fn tile_facts(
+        &self,
+        item: &crate::models::Item,
+        facts: &mut crate::access::AccessFacts,
+    ) {
+        let tenant: Option<uuid::Uuid> = match sqlx::query_scalar(
+            "SELECT tenant_id FROM item WHERE id = $1",
+        )
+        .bind(item.id)
+        .fetch_optional(self.pool())
+        .await
+        {
+            Ok(tenant) => tenant,
+            Err(e) => {
+                tracing::warn!(item_id = %item.id, error = %e, "a tile item could not be read; denying");
+                None
+            }
+        };
+        if tenant.is_some_and(crate::tenant_scope::admits) {
+            facts.item.tile_permission =
+                Some(crate::services::tile_edit::permission_here().to_string());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -537,6 +588,22 @@ mod tests {
         }
         assert_eq!(seeded_type_of("custom_html"), Some("basic"));
         assert_eq!(seeded_type_of("nope"), None);
+    }
+
+    #[test]
+    fn a_seeded_type_keeps_its_own_renderer() {
+        let renderer = |name: &str| json!({ "tile": { "renderer": name } });
+        assert!(check_type_settings("basic", &renderer("text")).is_ok());
+        assert!(check_type_settings("menu", &renderer("menu")).is_ok());
+        let refused = check_type_settings("basic", &renderer("search_form")).unwrap_err();
+        assert!(
+            refused.to_string().contains("must stay 'text'"),
+            "{refused}"
+        );
+        assert!(check_type_settings("gather_query", &renderer("text")).is_err());
+        // A site's own type names any renderer.
+        assert!(check_type_settings("promo", &renderer("search_form")).is_ok());
+        assert!(check_type_settings("promo", &renderer("nope")).is_err());
     }
 
     #[test]
@@ -596,6 +663,37 @@ mod tests {
         assert_eq!(
             config_of(TileRenderer::Gather, &fields),
             json!({ "query_id": "recent", "items": 7, "route_args": true, "hide_title_when_empty": false })
+        );
+    }
+
+    #[test]
+    fn a_body_in_a_list_of_one_is_read_and_judged_as_its_value() {
+        let body: FieldDefinition = serde_json::from_value(json!({
+            "field_name": "body",
+            "field_type": "TextLong",
+            "label": "Body",
+            "required": false,
+            "cardinality": 1,
+            "settings": { "tile_value": "text_format" }
+        }))
+        .unwrap();
+        let definitions = [body];
+        for value in [
+            json!({ "value": "<p>x</p>", "format": "no_such_format" }),
+            json!([{ "value": "<p>x</p>", "format": "no_such_format" }]),
+        ] {
+            let errors = check_values(&definitions, &json!({ "body": value }), None);
+            assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+        }
+        assert!(
+            check_values(&definitions, &json!({ "body": [{ "value": "x" }] }), None).is_empty()
+        );
+        assert_eq!(
+            config_of(
+                TileRenderer::Text,
+                &json!({ "body": [{ "value": "<p>Hi</p>", "format": "plain_text" }] })
+            ),
+            json!({ "body": "<p>Hi</p>", "format": "plain_text" })
         );
     }
 }

@@ -68,10 +68,10 @@ WITH field AS (
         ('hide_title_when_empty', '{"field_name": "hide_title_when_empty", "field_type": "Boolean", "label": "Hide the title when empty", "required": false, "cardinality": 1, "settings": {}}'::jsonb),
         ('spread', '{"field_name": "spread", "field_type": {"Text": {"max_length": null}}, "label": "Spread", "required": false, "cardinality": 1, "settings": {"tile_value": "spread"}}'::jsonb),
         ('row', '{"field_name": "row", "field_type": {"Text": {"max_length": null}}, "label": "Row", "required": false, "cardinality": 1, "settings": {"tile_value": "row"}}'::jsonb),
-        ('offset', '{"field_name": "offset", "field_type": "Integer", "label": "Rows skipped", "required": false, "cardinality": 1, "settings": {"constraints": {"min": 0}}}'::jsonb),
+        ('offset', '{"field_name": "offset", "field_type": "Integer", "label": "Rows skipped", "required": false, "cardinality": 1, "settings": {"constraints": {"min": 0, "max": 4294967295}}}'::jsonb),
         ('languages', '{"field_name": "languages", "field_type": {"Text": {"max_length": 32}}, "label": "Languages", "required": false, "cardinality": -1, "settings": {"tile_value": "language_code"}}'::jsonb),
-        ('search_label', '{"field_name": "search_label", "field_type": {"Text": {"max_length": 255}}, "label": "Search field label", "required": false, "cardinality": 1, "settings": {}}'::jsonb),
-        ('search_placeholder', '{"field_name": "search_placeholder", "field_type": {"Text": {"max_length": 255}}, "label": "Search field placeholder", "required": false, "cardinality": 1, "settings": {}}'::jsonb),
+        ('search_label', '{"field_name": "search_label", "field_type": {"Text": {"max_length": null}}, "label": "Search field label", "required": false, "cardinality": 1, "settings": {}}'::jsonb),
+        ('search_placeholder', '{"field_name": "search_placeholder", "field_type": {"Text": {"max_length": null}}, "label": "Search field placeholder", "required": false, "cardinality": 1, "settings": {}}'::jsonb),
         ('max_level', '{"field_name": "max_level", "field_type": "Integer", "label": "Deepest heading", "required": false, "cardinality": 1, "settings": {"constraints": {"min": 2, "max": 3}}}'::jsonb),
         ('min_sections', '{"field_name": "min_sections", "field_type": "Integer", "label": "Fewest sections", "required": false, "cardinality": 1, "settings": {"constraints": {"min": 1, "max": 50}}}'::jsonb)
     ) AS f(name, def)

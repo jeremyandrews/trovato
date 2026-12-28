@@ -132,6 +132,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             host_viewable: false,
             menu_permission: None,
             target_viewable: false,
+            tile_permission: None,
         })
 }
 

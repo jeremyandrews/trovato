@@ -144,6 +144,7 @@ fn rust_schema() -> Schema {
             host_viewable: true,
             menu_permission: Some("administer menus".to_string()),
             target_viewable: true,
+            tile_permission: Some("administer site tiles".to_string()),
         },
         stage: StageFacts::live(),
         groups: read.clone(),

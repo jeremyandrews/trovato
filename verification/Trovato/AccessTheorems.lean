@@ -95,14 +95,36 @@ theorem step_kind_other {f} (hc : f.item.kind ≠ CONTENT_CODE) (hm : f.item.kin
     step_kind f = some (deny .KindDeny) := by
   unfold step_kind; simp [hc, hm, hn, hl, ht]
 
-/-- What the tile rule needs to allow anything: `administer site tiles` or
-`administer site`. -/
+/-- What the tile rule needs to allow anything: the facts name the permission
+that opens the site's tile screens here, `administer site tiles` or
+`administer site`, and the viewer holds it. -/
+theorem step_tile_allowed_here {f : AccessFacts} (h : (step_tile f).allowed = true) :
+    ∃ p, f.item.tile_permission = some p
+      ∧ (p = ADMINISTER_SITE_TILES ∨ p = ADMINISTER_SITE)
+      ∧ has_permission f.viewer p = true := by
+  unfold step_tile at h
+  split at h
+  · simp [deny] at h
+  · split at h
+    · rename_i hg
+      have hman := (Bool.and_eq_true_iff.mp hg).2
+      unfold manages_tiles at hman
+      cases hp : f.item.tile_permission with
+      | none => simp [hp] at hman
+      | some p =>
+        simp only [hp, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hman
+        exact ⟨p, rfl, hman.1, hman.2⟩
+    · simp [deny] at h
+
+/-- What the tile rule needs to allow anything, whatever the host:
+`administer site tiles` or `administer site`. -/
 theorem step_tile_allowed {f : AccessFacts} (h : (step_tile f).allowed = true) :
     has_permission f.viewer ADMINISTER_SITE_TILES = true
     ∨ has_permission f.viewer ADMINISTER_SITE = true := by
-  unfold step_tile at h
-  repeat' split at h
-  all_goals simp_all [allow, deny, manages_tiles]
+  obtain ⟨p, _, hp, hh⟩ := step_tile_allowed_here h
+  rcases hp with rfl | rfl
+  · exact Or.inl hh
+  · exact Or.inr hh
 
 /-- The two answers of the tile rule. -/
 theorem step_tile_answers (f : AccessFacts) :
@@ -1641,9 +1663,14 @@ theorem MoreGrants.tile_mono (h : (step_tile f).allowed = true) :
     split at h
     · rename_i hg
       have ⟨hop, hman⟩ := Bool.and_eq_true_iff.mp hg
-      have hman' : manages_tiles f'.viewer = true := by
+      have hman' : manages_tiles f' = true := by
         unfold manages_tiles at hman ⊢
-        rcases Bool.or_eq_true_iff.mp hman with h1 | h1 <;> simp [m.has_mono h1]
+        rw [m.item]
+        cases hp : f.item.tile_permission with
+        | none => simp [hp] at hman
+        | some p =>
+          simp only [hp, Bool.and_eq_true] at hman ⊢
+          exact ⟨hman.1, m.has_mono hman.2⟩
       simp [hop, hman', allow]
     · simp [deny] at h
 
@@ -2002,7 +2029,7 @@ theorem group_floor (f : AccessFacts) (anon : ViewerFacts) (ha : anon.authentica
 the comment rule (BG11 part 8), the menu link rule (BG15 part 18) and the tile
 rule (BG15 part 13) -/
 
-/-- Every item of a kind but content, media, comment, menu link and menu link is denied and tile is denied, at the Kind step,
+/-- Every item of a kind but content, media, comment, menu link and tile is denied, at the Kind step,
 to every viewer but the administrator, whom the bypass lets through: whatever
 they hold, no role grant for content (`view any content`, `edit any content`,
 `{op} any {type}`), no plugin, no group and no stage reaches it, and the
@@ -2365,5 +2392,22 @@ theorem tile_visible_only_if (f : AccessFacts) (tile : f.item.kind = TILE_CODE)
   · right
     rw [tile_decided_by_its_rule f ha tile] at allowed
     exact step_tile_allowed allowed
+  · left; rfl
+
+/-- The same, where the request is: outside rendering, a tile item is never
+visible to a viewer, the administrator aside, unless the facts name the one
+permission that opens its site's tile screens here (`administer site tiles` on a
+hosted site's own host, `administer site` elsewhere) and the viewer holds
+it. A tile of a site the request is not on names none, and so is nobody's. -/
+theorem tile_visible_only_with_the_permission_here (f : AccessFacts)
+    (tile : f.item.kind = TILE_CODE) (allowed : (decide_item_access f).allowed = true) :
+    f.viewer.admin = true
+    ∨ ∃ p, f.item.tile_permission = some p
+      ∧ (p = ADMINISTER_SITE_TILES ∨ p = ADMINISTER_SITE)
+      ∧ has_permission f.viewer p = true := by
+  cases ha : f.viewer.admin
+  · right
+    rw [tile_decided_by_its_rule f ha tile] at allowed
+    exact step_tile_allowed_here allowed
   · left; rfl
 end Trovato.Access

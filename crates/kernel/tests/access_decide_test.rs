@@ -2,9 +2,9 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 87 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 89 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
-//! eleven by the menu link rule, seven by the tile rule),
+//! eleven by the menu link rule, nine by the tile rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -44,7 +44,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 87, "the fixture holds 87 cases");
+    assert_eq!(cases.len(), 87, "the fixture holds 89 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -225,6 +225,7 @@ fn every_variant_round_trips_through_json() {
                 host_viewable: false,
                 menu_permission: None,
                 target_viewable: false,
+                tile_permission: None,
             },
             stage,
             groups,

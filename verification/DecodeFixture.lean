@@ -41,6 +41,8 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   field "item.menu_permission" f.item.menu_permission
     (if i == 13 then some "menu permission" else none)
   field "item.target_viewable" f.item.target_viewable (i == 14)
+  field "item.tile_permission" f.item.tile_permission
+    (if i == 15 then some "tile permission" else none)
   field "plugins" f.plugins [.Neutral, .Deny, .GrantUnpublished, .Grant]
   field "decision.allowed" d.allowed (i == 7)
   field "decision.step" d.step steps[i]!

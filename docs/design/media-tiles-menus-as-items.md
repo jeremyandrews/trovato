@@ -681,7 +681,7 @@ per region.
   |---|---|---|
   | `basic` (today `custom_html`) | `text` | `body` (TextLong with its text format) |
   | `menu` | `menu` | `menu` (Text, a menu's machine name), `display` (List of the standard and documentation displays) |
-  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean), `hide_title_when_empty` (Boolean), `spread` and `row` (Text, the JSON of the display override), `offset` (Integer, 0 or more) |
+  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean), `hide_title_when_empty` (Boolean), `spread` and `row` (Text, the JSON of the display override), `offset` (Integer, 0 to 4294967295, the most a gather skips) |
   | `language_switcher` | `language_switcher` | `languages` (Text, one value per language code; none for every one) |
   | `user_login` | `user_login` | none |
   | `search_form` | `search_form` | `search_label`, `search_placeholder` (Text) |

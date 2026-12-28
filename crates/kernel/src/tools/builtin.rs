@@ -591,7 +591,7 @@ fn item_create() -> Tool {
         let viewer = crate::access::ViewerFacts::of(user);
         if user.can(&format!("create {kind} content"))
             || crate::access::media::may_create_media(&viewer)
-            || crate::access::tile::manages_tiles(&viewer)
+            || crate::access::tile::manages_tiles_here(&viewer)
         {
             Ok(())
         } else if user.authenticated {

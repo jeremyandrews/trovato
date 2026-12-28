@@ -704,14 +704,6 @@ async fn view_item(
     // a missing item does, so an alias to it also 404s. An administrator
     // sees the page anyway, with a warning: `has_page` is a visibility
     // setting for visitors, not a lock against the people who manage content.
-    // A tile item has no page whoever asks (BG15 part 13): it is drawn in a
-    // region, and outside one only its tile screens show it.
-    if item.kind == crate::content::kind::TILE_CODE {
-        return Err(AppError::with_status(
-            StatusCode::NOT_FOUND,
-            "Item not found",
-        ));
-    }
     let no_standalone_page = !state.content_types().has_page(&item.item_type);
     if no_standalone_page && !user.can(crate::content::ADMINISTER_CONTENT) {
         return Err(AppError::with_status(

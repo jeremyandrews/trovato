@@ -161,6 +161,13 @@ pub struct ItemFacts {
     /// left out of one when false, as `used_by_viewable` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub target_viewable: bool,
+    /// The permission that opens the tile screens of the site this tile item
+    /// is on, asked where the request is
+    /// ([`crate::services::tile_edit::permission_here`]); `None` for a tile of
+    /// a site the request is not on (BG15 part 13). Read for a tile item alone.
+    /// Absent from a fact file, and left out of one when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_permission: Option<String>,
 }
 
 /// A stage's visibility.
@@ -1145,6 +1152,7 @@ impl ItemFacts {
             host_viewable: false,
             menu_permission: None,
             target_viewable: false,
+            tile_permission: None,
         }
     }
 }
@@ -1219,6 +1227,7 @@ mod tests {
                 host_viewable: false,
                 menu_permission: None,
                 target_viewable: false,
+                tile_permission: None,
             },
             stage,
             groups: GroupAccessFacts::none(),
