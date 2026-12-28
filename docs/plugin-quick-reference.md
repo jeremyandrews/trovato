@@ -459,7 +459,8 @@ only, and raw SQL naming it is refused (-16), except over the four tables
 stamped with their item's site ([plugin-capabilities.md](plugin-capabilities.md#site_tables)).
 `raw_sql = true` opens `host::query_raw`/`execute_raw` with no viewer, stage or
 language; the admin listing and the boot log name every holder. Before asking
-for it, read [plugin-capabilities.md](plugin-capabilities.md#raw_sql).
+for it, read [plugin-capabilities.md](plugin-capabilities.md#raw_sql). A raw statement calls only
+[listed functions](plugin-capabilities.md#functions-raw-sql-may-call); any other is refused (-11).
 
 Writes to items, comments and URL aliases, raw SQL included, are queued for the
 static search index by the database. After changing anything else that decides

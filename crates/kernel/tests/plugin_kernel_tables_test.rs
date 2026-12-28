@@ -11,83 +11,14 @@
 mod common;
 
 use std::path::Path;
-use std::sync::Arc;
 
-use common::{TestApp, run_test, shared_app};
-use serde_json::{Value, json};
-use trovato_kernel::host;
-use trovato_kernel::plugin::limits::ResourceLimits;
-use trovato_kernel::plugin::{DbPolicy, PluginInfo, PluginState};
-use trovato_kernel::tap::{RequestState, UserContext};
+use common::db_probe::{call, execute_raw, query_raw};
+use common::{TestApp, run_test};
+use serde_json::json;
+use trovato_kernel::plugin::{DbPolicy, PluginInfo};
 use trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED;
-use wasmtime::{Engine, Linker, Module, Store};
 
 const REFUSED: i64 = ERR_TABLE_NOT_DECLARED as i64;
-
-/// A module that calls `trovato:kernel/db` `func` once with `args`, and with an
-/// output buffer when the call has one.
-fn probe_wat(func: &str, args: &[&str], out: bool) -> String {
-    let (mut data, mut params, mut pushes) = (String::new(), String::new(), String::new());
-    let mut offset = 0usize;
-    for arg in args {
-        let bytes: String = arg.bytes().map(|b| format!("\\{b:02x}")).collect();
-        data.push_str(&format!("  (data (i32.const {offset}) \"{bytes}\")\n"));
-        params.push_str(" i32 i32");
-        pushes.push_str(&format!(" (i32.const {offset}) (i32.const {})", arg.len()));
-        offset += arg.len();
-    }
-    let (result, widen) = if out {
-        params.push_str(" i32 i32");
-        pushes.push_str(" (i32.const 524288) (i32.const 262144)");
-        ("i32", "i64.extend_i32_s ")
-    } else {
-        ("i64", "")
-    };
-    let call = format!("(call $f{pushes})");
-    let body = if widen.is_empty() {
-        call
-    } else {
-        format!("({widen}{call})")
-    };
-    format!(
-        "(module\n  (import \"trovato:kernel/db\" \"{func}\" (func $f (param{params}) (result {result})))\n  \
-         (memory (export \"memory\") 16)\n{data}  (func (export \"run\") (result i64) {body}))"
-    )
-}
-
-/// What the host answered `func(args)` for a plugin holding `policy`.
-async fn call(policy: &DbPolicy, func: &str, args: &[&str], out: bool) -> i64 {
-    let app = shared_app().await;
-    let engine = Engine::new(&wasmtime::Config::new()).unwrap();
-    let mut linker: Linker<PluginState> = Linker::new(&engine);
-    host::register_all(&mut linker).expect("register host functions");
-    let module = Module::new(&engine, probe_wat(func, args, out)).expect("compile probe");
-    let state = PluginState::with_db_policy(
-        RequestState::new(UserContext::anonymous(), app.state.tap_services().clone()),
-        policy.plugin_name().to_string(),
-        Arc::new(policy.clone()),
-        ResourceLimits::default(),
-    );
-    let mut store = Store::new(&engine, state);
-    let instance = linker
-        .instantiate_async(&mut store, &module)
-        .await
-        .expect("the probe instantiates against the kernel linker");
-    instance
-        .get_typed_func::<(), i64>(&mut store, "run")
-        .unwrap()
-        .call_async(&mut store, ())
-        .await
-        .expect("run completes")
-}
-
-async fn query_raw(policy: &DbPolicy, sql: &str, params: &Value) -> i64 {
-    call(policy, "query-raw", &[sql, &params.to_string()], true).await
-}
-
-async fn execute_raw(policy: &DbPolicy, sql: &str) -> i64 {
-    call(policy, "execute-raw", &[sql, "[]"], false).await
-}
 
 /// A manifest of `name` that holds `db` and `raw_sql`, with `extra` lines under
 /// `[capabilities]` and `rest` after it.

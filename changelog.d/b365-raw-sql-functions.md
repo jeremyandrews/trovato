@@ -1,0 +1,3 @@
+**Breaking change:** a plugin's raw SQL may call only listed PostgreSQL functions. The list is in `docs/plugin-capabilities.md`; `pg_sleep`, functions a migration or an extension created, and any function named with a schema other than `pg_catalog` are not on it. See `UPGRADING.md` for how to check your own plugins first.
+
+**Security:** raw SQL could run SQL text, and so read `users` and its password hashes, through functions the forbidden list did not have, such as `ts_stat` and `ts_rewrite`, and could change data through functions of the kernel's own, such as `vote_purge_user_votes`. Only a plugin holding `raw_sql` could do it. Such a call is refused in every place of a statement, and when it is written as a field (`(value).function`).

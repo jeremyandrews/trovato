@@ -8,6 +8,9 @@
 //! module reads the text a second time, for those boundaries alone, and refuses
 //! a statement whose tokens have them anywhere else ([`check`]). It need not
 //! know in which ways the parser differs.
+//!
+//! [`lexemes`] gives the names of a statement and the marks around them, by the
+//! same rules, for [`super::sql_functions`].
 
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 
@@ -179,6 +182,93 @@ fn regions(sql: &[char]) -> Result<Vec<Region>, &'static str> {
     Ok(found)
 }
 
+/// One piece of a statement, as far as finding a function call needs to know it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Lexeme {
+    /// A name or a keyword. A quoted one is given without its quotes.
+    Name {
+        text: String,
+        quoted: bool,
+        /// Where it begins, as the parser counts.
+        at: Location,
+    },
+    /// `(`
+    Open,
+    /// `.` outside a number.
+    Dot,
+    /// Anything else but white space and comments.
+    Other,
+}
+
+/// The lexemes of `sql`, in order. Empty for a statement whose quotes do not
+/// close, which [`check`] refuses.
+pub(super) fn lexemes(sql: &str) -> Vec<Lexeme> {
+    let text: Vec<char> = sql.chars().collect();
+    let Ok(regions) = regions(&text) else {
+        return Vec::new();
+    };
+    let mut regions = regions.into_iter().peekable();
+    let mut found = Vec::new();
+    let (mut i, mut counted, mut at) = (0, 0, Location::new(1, 1));
+    while let Some(&c) = text.get(i) {
+        for passed in &text[counted..i] {
+            if *passed == '\n' {
+                at = Location::new(at.line + 1, 1);
+            } else {
+                at.column += 1;
+            }
+        }
+        counted = i;
+        if let Some(region) = regions.next_if(|region| region.start == i) {
+            match c {
+                '"' => found.push(Lexeme::Name {
+                    text: text[i + 1..region.end - 1]
+                        .iter()
+                        .collect::<String>()
+                        .replace("\"\"", "\""),
+                    quoted: true,
+                    at,
+                }),
+                '-' | '/' => {}
+                _ => found.push(Lexeme::Other),
+            }
+            i = region.end;
+            continue;
+        }
+        let run = |from: usize, belongs: fn(char) -> bool| {
+            from + text[from..].iter().take_while(|&&c| belongs(c)).count()
+        };
+        let end = if starts_name(c) {
+            run(i, continues_name)
+        } else if c.is_ascii_digit() {
+            // The dot of `1.5` or `1.` belongs to the number.
+            let whole = run(i, |c| c.is_ascii_digit() || c == '_');
+            if text.get(whole) == Some(&'.') {
+                run(whole + 1, |c| c.is_ascii_digit() || c == '_')
+            } else {
+                whole
+            }
+        } else if c == '$' {
+            run(i + 1, |c| c.is_ascii_digit())
+        } else {
+            i + 1
+        };
+        match c {
+            _ if is_space(c) => {}
+            _ if starts_name(c) => found.push(Lexeme::Name {
+                text: text[i..end].iter().collect(),
+                quoted: false,
+                at,
+            }),
+            '(' => found.push(Lexeme::Open),
+            '.' => found.push(Lexeme::Dot),
+            _ => found.push(Lexeme::Other),
+        }
+        i = end;
+    }
+    found
+}
+
 /// Refuse a statement whose `tokens`, the parser's, do not have every string,
 /// quoted name and comment exactly where PostgreSQL has them, and an operator
 /// that took in something else. The error says what the statement may not use.
@@ -265,6 +355,41 @@ mod tests {
             "",
         ] {
             assert_eq!(verdict(sql), Ok(()), "{sql}");
+        }
+    }
+
+    /// The lexemes of `sql`, one word each.
+    fn read(sql: &str) -> String {
+        let words: Vec<String> = lexemes(sql)
+            .into_iter()
+            .map(|lexeme| match lexeme {
+                Lexeme::Name { text, quoted, at } => {
+                    let mark = if quoted { "\"" } else { "" };
+                    format!("{mark}{text}{mark}@{}:{}", at.line, at.column)
+                }
+                Lexeme::Open => "(".to_string(),
+                Lexeme::Dot => ".".to_string(),
+                Lexeme::Other => "?".to_string(),
+            })
+            .collect();
+        words.join(" ")
+    }
+
+    #[test]
+    fn names_dots_and_parentheses_are_read_as_postgresql_reads_them() {
+        for (sql, lexemes) in [
+            ("a.b (1.5)", "a@1:1 . b@1:3 ( ? ?"),
+            ("\"a\"\"b\" /* x( */ .\n  é$1(", "\"a\"b\"@1:1 . é$1@2:3 ("),
+            ("f -- g(\n(", "f@1:1 ("),
+            ("'f(' || $$g($$ E'\\'h(' i", "? ? ? ? e@1:16 ? i@1:24"),
+            ("$1.f, $1f(", "? . f@1:4 ? ? f@1:9 ("),
+            (
+                "1.f 1.5.f a[1].f",
+                "? f@1:3 ? . f@1:9 a@1:11 ? ? ? . f@1:16",
+            ),
+            ("@f(-g(", "? f@1:2 ( ? g@1:5 ("),
+        ] {
+            assert_eq!(read(sql).to_lowercase(), lexemes, "{sql}");
         }
     }
 

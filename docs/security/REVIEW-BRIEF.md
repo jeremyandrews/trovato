@@ -115,6 +115,15 @@ of `EXCEPTIONS` in `db_policy.rs`, each one plugin, one table, read or write. A
 table of another plugin is not closed by this rule: raw SQL reaches it, and a
 structured call does once the manifest declares it.
 
+*Raw SQL calls only listed functions (B365).* `host/sql_functions.rs` holds the
+list and finds the calls: in the statement's own text, where a call is always a
+name before `(` or after a dot, as well as in the parser's tree. No listed
+function runs SQL text, reads a file, changes the session or reads a table,
+sequence or setting by name; `plugin_raw_functions_test` compares each with
+`pg_proc`. A function with a listed name and better fitting argument types in
+`public` would be called instead: only a migration or an administrator can put
+one there.
+
 **`raw_sql` and the `query-raw` read only guard.** `host/db.rs:42-75`. The
 guard is `is_read_only`, which takes the first whitespace delimited token after
 stripping leading comments and accepts `SELECT` or `WITH`. `execute-raw`
