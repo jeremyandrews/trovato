@@ -646,6 +646,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
       # every test (B623).
@@ -911,6 +913,8 @@ jobs:
         run: echo "count=$TOTAL_SHARDS" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
       # every test (B623).
@@ -1387,6 +1391,8 @@ jobs:
       TOTAL_SHARDS: 4
     steps:
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # As in the Test job, for the same 50-odd linked binaries.
       - name: Free up runner disk space
         run: |
@@ -1537,6 +1543,8 @@ jobs:
           echo "the job started ${age} s before this step"
           echo "WATCHDOG_JOB_STARTED=$(( $(date +%s) - age ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       # Before any step migrates a database: a version two migrations share
       # fails here, naming both files, not as sqlx's primary key error in
       # every test (B623).
@@ -2028,6 +2036,8 @@ jobs:
       PART: ${{ matrix.part }}/${{ needs.a11y-kernel.outputs.admin-count }}
     steps:
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       - uses: actions/download-artifact@v4
         with:
           name: prebuilt-a11y-kernel
@@ -2316,6 +2326,8 @@ jobs:
       PART: ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }}
     steps:
       - uses: actions/checkout@v5
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       - uses: actions/download-artifact@v4
         with:
           name: prebuilt-a11y-kernel
@@ -2733,6 +2745,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+      - name: Give the database role its limits
+        run: ./scripts/ci-database-role.sh
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
