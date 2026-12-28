@@ -747,6 +747,10 @@ interface group-api {
     is-member: func(group-id: string) -> result<bool, string>;
     member-roles: func(group-id: string) -> result<string, string>;
     has-permission: func(group-id: string, permission: string) -> result<bool, string>;
+    /// Whether the groups an item is in (or the group it is) let the user `view`,
+    /// `update` or `delete` it, by their rules alone: true where none governs the
+    /// operation. A `tap_item_access` handler may ask it, and no item call.
+    allows: func(item-id: string, operation: string) -> result<bool, string>;
     my-groups: func(offset: u32, limit: u32) -> result<string, string>;
     group-members: func(group-id: string, offset: u32, limit: u32) -> result<string, string>;
     add-relationship: func(group-id: string, request-json: string) -> result<string, string>;

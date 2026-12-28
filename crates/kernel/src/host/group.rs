@@ -6,6 +6,8 @@
 //! background principal acts as itself.
 //!
 //! - `is-member`, `member-roles`, `has-permission`: the user's standing.
+//! - `allows`: whether the groups an item is in let the user view, update or
+//!   delete it, for a `tap_item_access` handler, which may not read items.
 //! - `my-groups`, `group-members`: paged lists. `group-members` lists active
 //!   members, and everyone else too for a user who may administer members.
 //! - `add-relationship`, `remove-relationship`: `{"kind": "member" | "content",
@@ -162,6 +164,33 @@ pub async fn has_permission(
     let id = parse_group(group)?;
     groups
         .can(id, user, permission)
+        .await
+        .map_err(|e| code_of(&e))
+}
+
+/// `allows`: whether group rules let the user do `operation` to the item.
+/// An item that does not exist here is answered as one they may not touch.
+pub async fn allows(
+    services: &RequestServices,
+    user: &UserContext,
+    item: &str,
+    operation: &str,
+) -> Result<bool, i32> {
+    if crate::group::normalize_operation(operation).is_none() {
+        return Err(host_errors::ERR_GROUP_INVALID);
+    }
+    let id = parse_group(item)?;
+    let items = services
+        .item_service()
+        .ok_or(host_errors::ERR_NO_SERVICES)?;
+    let Some(item) = crate::models::Item::find_by_id(&services.db, id)
+        .await
+        .map_err(|e| code_of(&e))?
+    else {
+        return Ok(false);
+    };
+    items
+        .groups_allow(&item, operation, user)
         .await
         .map_err(|e| code_of(&e))
 }
@@ -479,6 +508,35 @@ pub fn register_group_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                     };
                     let user = caller.data().request.user.clone();
                     match has_permission(&services, &user, &group, &permission).await {
+                        Ok(b) => i32::from(b),
+                        Err(code) => code,
+                    }
+                })
+            },
+        )
+        .into_anyhow()?;
+
+    // allows(item, operation) -> 1, 0 or an error code
+    linker
+        .func_wrap_async_traced(
+            "trovato:kernel/group-api",
+            "allows",
+            |mut caller: wasmtime::Caller<'_, PluginState>,
+             (i_ptr, i_len, o_ptr, o_len): (i32, i32, i32, i32)| {
+                Box::new(async move {
+                    let memory = memory_or_bail!(caller);
+                    let Ok(item) = read_string_from_memory(&memory, &caller, i_ptr, i_len) else {
+                        return host_errors::ERR_PARAM1_READ;
+                    };
+                    let Ok(operation) = read_string_from_memory(&memory, &caller, o_ptr, o_len)
+                    else {
+                        return host_errors::ERR_PARAM2_OR_OUTPUT;
+                    };
+                    let Some(services) = caller.data().request.services().cloned() else {
+                        return host_errors::ERR_NO_SERVICES;
+                    };
+                    let user = caller.data().request.user.clone();
+                    match allows(&services, &user, &item, &operation).await {
                         Ok(b) => i32::from(b),
                         Err(code) => code,
                     }

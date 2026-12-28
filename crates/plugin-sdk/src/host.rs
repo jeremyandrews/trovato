@@ -256,6 +256,8 @@ unsafe extern "C" {
     fn __group_is_member(g_ptr: i32, g_len: i32) -> i32;
     #[link_name = "has-permission"]
     fn __group_has_permission(g_ptr: i32, g_len: i32, p_ptr: i32, p_len: i32) -> i32;
+    #[link_name = "allows"]
+    fn __group_allows(i_ptr: i32, i_len: i32, o_ptr: i32, o_len: i32) -> i32;
     #[link_name = "member-roles"]
     fn __group_member_roles(g_ptr: i32, g_len: i32, out_ptr: i32, out_max: i32) -> i32;
     #[link_name = "my-groups"]
@@ -1696,6 +1698,27 @@ pub fn group_has_permission(group_id: &str, permission: &str) -> Result<bool, i3
     if r < 0 { Err(r) } else { Ok(r == 1) }
 }
 
+/// Whether the groups an item is in, or the group it is, let the acting user
+/// `"view"`, `"update"` or `"delete"` it, by their rules alone: `true` where
+/// none governs the operation, `false` for an item that is not there. Needs the
+/// `group-api` host interface.
+///
+/// It asks no plugin, so a `tap_item_access` handler may call it, where every
+/// `item-api` call is refused: one that grants an edit by its own rule asks
+/// first whether the user may see the item at all.
+#[cfg(target_arch = "wasm32")]
+pub fn group_allows(item_id: &str, operation: &str) -> Result<bool, i32> {
+    let r = unsafe {
+        __group_allows(
+            item_id.as_ptr() as i32,
+            item_id.len() as i32,
+            operation.as_ptr() as i32,
+            operation.len() as i32,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn group_out(call: impl FnOnce(i32, i32) -> i32) -> Result<String, i32> {
     let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
@@ -1774,6 +1797,11 @@ pub fn group_is_member(_group_id: &str) -> Result<bool, i32> {
 /// Native stub: there is no kernel.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn group_has_permission(_group_id: &str, _permission: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_allows(_item_id: &str, _operation: &str) -> Result<bool, i32> {
     Err(crate::host_errors::ERR_NO_SERVICES)
 }
 /// Native stub: there is no kernel.
