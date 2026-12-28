@@ -61,7 +61,7 @@ use uuid::Uuid;
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
 use super::item_checks::{LinkTargets, Titles};
 use super::item_service::ItemService;
-use super::kind::{COMMENT_CODE, COMMENT_KIND};
+use super::kind::{COMMENT_CODE, COMMENT_KIND, stands_alone};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
 use crate::models::comment::{CommentStatus, normalize_subject};
 use crate::models::stage::LIVE_STAGE_ID;
@@ -500,9 +500,8 @@ struct Held {
 /// off Live keeps its comments.
 async fn hold_host(conn: &mut PgConnection, host: Uuid) -> Result<Option<Held>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT stage_id, tenant_id FROM item WHERE id = $1 AND kind NOT IN (1, {}){} \
-         FOR KEY SHARE",
-        super::kind::MENU_LINK_CODE,
+        "SELECT stage_id, tenant_id FROM item WHERE id = $1 AND {}{} FOR KEY SHARE",
+        super::kind::standalone_predicate(),
         crate::tenant_scope::sql_filter("tenant_id")
     )))
     .bind(host)
@@ -1557,7 +1556,7 @@ impl ItemService {
         let pool = &self.inner.pool;
         let host = match self.load_shown(new.host_id).await? {
             Some(host)
-                if host.kind != COMMENT_CODE && self.check_access(&host, "view", user).await? =>
+                if stands_alone(host.kind) && self.check_access(&host, "view", user).await? =>
             {
                 host
             }
@@ -1615,7 +1614,7 @@ impl ItemService {
         let Some(host) = self
             .load_shown(new.host_id)
             .await?
-            .filter(|h| h.kind != COMMENT_CODE)
+            .filter(|h| stands_alone(h.kind))
         else {
             return Err(CommentRefused::HostNotFound.into());
         };
@@ -2336,7 +2335,7 @@ impl ItemService {
                 None => None,
             };
             // A comment on a comment is none: a host is never decided here.
-            if let Some(host) = host.filter(|h| h.kind != COMMENT_CODE) {
+            if let Some(host) = host.filter(|h| stands_alone(h.kind)) {
                 facts.item.host_viewable = Box::pin(self.check_access(&host, "view", user)).await?
                     && self.still_there(item.id).await?;
             }

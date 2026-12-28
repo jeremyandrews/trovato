@@ -348,12 +348,12 @@ impl LinkTarget {
     /// Why the field may not name `found`, what the site has under this id
     /// (`None`: nothing), or `None` when it may.
     ///
-    /// A link leads to any item but a comment or a menu link, which have no
-    /// page of their own. A media field names a media item of a type it takes.
+    /// A link leads to an item that stands alone: a comment, a menu link and a
+    /// translation have no page of their own. A media field names a media item of a type it takes.
     pub fn problem(&self, found: Option<&NamedItem>) -> Option<FieldValueError> {
-        use crate::content::kind::{COMMENT_CODE, MEDIA_CODE, MENU_LINK_CODE};
+        use crate::content::kind::{MEDIA_CODE, stands_alone};
         match (&self.media, found) {
-            (None, Some(item)) if ![COMMENT_CODE, MENU_LINK_CODE].contains(&item.kind) => None,
+            (None, Some(item)) if stands_alone(item.kind) => None,
             (Some(types), Some(item)) if item.kind == MEDIA_CODE => {
                 self.type_problem(types, &item.item_type)
             }

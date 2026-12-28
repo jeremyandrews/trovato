@@ -17,7 +17,8 @@ use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
     SearchFieldConfig, entity_types, parse_tag_id,
 };
-use crate::content::{ItemService, moderation};
+use crate::content::translation::{TranslationChange, TranslationWrite, TranslationWritten};
+use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
@@ -296,16 +297,21 @@ impl DirectConfigStorage {
         }
     }
 
-    /// Whether an enabled plugin on disk declares a category tag tap.
-    async fn tag_taps_declared(&self) -> Result<bool> {
+    /// The loaded plugins when an enabled one hears of a changed item
+    /// (`tap_item_update`), loading them when they are not yet.
+    async fn item_update_taps(&self) -> Result<Option<crate::state::AppState>> {
+        if self.lifecycle.is_some() && self.taps_declared(&["tap_item_update"]).await? {
+            self.lifecycle_state().await
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether an enabled plugin on disk declares one of `taps`.
+    async fn taps_declared(&self, taps: &[&str]) -> Result<bool> {
         let Some(plugins) = self.plugins.as_ref() else {
             return Ok(false);
         };
-        const TAPS: [&str; 3] = [
-            "tap_categories_term_insert",
-            "tap_categories_term_update",
-            "tap_categories_term_delete",
-        ];
         Ok(crate::plugin::status::get_enabled_names(&self.pool)
             .await?
             .iter()
@@ -314,7 +320,7 @@ impl DirectConfigStorage {
                 info.taps
                     .implements
                     .iter()
-                    .any(|t| TAPS.contains(&t.as_str()))
+                    .any(|t| taps.contains(&t.as_str()))
             }))
     }
 
@@ -1453,23 +1459,6 @@ impl DirectConfigStorage {
         }))
     }
 
-    /// Save (upsert) an item from config.
-    ///
-    /// `promote`, `sticky` and `created` come from the file and are updated on
-    /// re-import, like the other fields the file owns. A file that omits
-    /// `created` inserts with the current time and, on re-import, keeps the
-    /// stored value: an absent timestamp is not a claim that the item was
-    /// created just now.
-    /// Upsert one language's translation of an item.
-    ///
-    /// Replace on `(item_id, language)`, the same semantics the admin form
-    /// saves with and the same every other config entity has: the file is the
-    /// complete statement of that translation.
-    ///
-    /// The item is checked to exist first. `item_translation` has no foreign
-    /// key to `item`, so a translation of a missing item would otherwise import
-    /// cleanly and then be read by nothing, which is the failure mode config
-    /// validation exists to prevent.
     /// Split an `item_translation` config id into its two parts.
     ///
     /// The id is `<item uuid>.<language>`, so it splits on the **last** dot: a
@@ -1508,14 +1497,43 @@ impl DirectConfigStorage {
 
     async fn delete_item_translation(&self, id: &str) -> Result<bool> {
         let (item_id, language) = Self::split_translation_id(id)?;
-        let result =
-            sqlx::query("DELETE FROM item_translation WHERE item_id = $1 AND language = $2")
-                .bind(item_id)
-                .bind(&language)
-                .execute(&self.pool)
-                .await
-                .context("failed to delete item translation")?;
-        Ok(result.rows_affected() > 0)
+        let write = TranslationWrite {
+            item_id,
+            language: &language,
+            change: TranslationChange::Remove,
+            copied: false,
+            at: None,
+        };
+        Ok(self.write_item_translation(&write).await?.changed)
+    }
+
+    /// Write or remove a translation through the one function that does
+    /// ([`ItemService::write_translation`]), and once it is committed tell the
+    /// plugins of one that changed (`tap_item_update`), as the translate
+    /// screen does. The plugins are loaded first: when they cannot be, nothing
+    /// is written that they would not hear of.
+    async fn write_item_translation(
+        &self,
+        write: &TranslationWrite<'_>,
+    ) -> Result<TranslationWritten> {
+        let taps = self.item_update_taps().await?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start the translation's import")?;
+        let written = ItemService::write_translation(&mut tx, write, &Default::default()).await?;
+        tx.commit()
+            .await
+            .context("failed to commit the translation's import")?;
+        if written.changed
+            && let Some(state) = taps
+            && let Err(e) = state.items().translation_imported(write.item_id).await
+        {
+            // Stored: a failure here is not one of the import.
+            tracing::warn!(error = %e, item_id = %write.item_id, "the plugins were not told of an imported translation");
+        }
+        Ok(written)
     }
 
     /// Every stored translation, for export.
@@ -1560,79 +1578,44 @@ impl DirectConfigStorage {
             .collect())
     }
 
+    /// Replace one language's words with the file's, which is the complete
+    /// statement of that translation, as every config file is. A file that is
+    /// what is stored writes nothing ([`super::same_words`]).
     async fn save_item_translation(&self, translation: &ConfigItemTranslation) -> Result<()> {
-        let item: Option<(String, serde_json::Value)> =
-            sqlx::query_as("SELECT type, fields FROM item WHERE id = $1")
-                .bind(translation.item_id)
-                .fetch_optional(&self.pool)
-                .await
-                .context("failed to check the translated item exists")?;
-        let Some((item_type, item_fields)) = item else {
-            anyhow::bail!(
-                "item_translation names item {}, which does not exist",
-                translation.item_id
-            );
-        };
-
-        let language_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM language WHERE id = $1)")
-                .bind(&translation.language)
-                .fetch_one(&self.pool)
-                .await
-                .context("failed to check the translation language exists")?;
-        if !language_exists {
-            anyhow::bail!(
-                "item_translation names language '{}', which the site does not have",
-                translation.language
-            );
+        let id = format!("{}.{}", translation.item_id, translation.language);
+        let stored = self.load_item_translation(&id).await?;
+        if super::same_words(stored.as_ref(), translation) {
+            return Ok(());
         }
-
-        // Its links are judged as an item's are; one the stored translation has,
-        // or the item itself, is not judged again.
-        let mut fields = translation.fields.clone();
-        let stored: Option<serde_json::Value> = sqlx::query_scalar(
-            "SELECT fields FROM item_translation WHERE item_id = $1 AND language = $2",
-        )
-        .bind(translation.item_id)
-        .bind(&translation.language)
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to read the stored translation")?;
-        let mut conn = self.pool.acquire().await?;
-        let (definitions, _, _, _) =
-            crate::content::file_refs::load_type_checks(&mut conn, &item_type).await?;
-        crate::content::field_values::check_links(
-            &mut conn,
-            &mut fields,
-            &definitions,
-            stored.as_ref().or(Some(&item_fields)),
-            &Default::default(),
-            &Default::default(),
-        )
-        .await?;
-        drop(conn);
-
-        sqlx::query(
-            r#"
-            INSERT INTO item_translation (item_id, language, title, fields)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (item_id, language) DO UPDATE SET
-                title = EXCLUDED.title,
-                fields = EXCLUDED.fields,
-                changed = EXTRACT(EPOCH FROM NOW())::bigint
-            "#,
-        )
-        .bind(translation.item_id)
-        .bind(&translation.language)
-        .bind(&translation.title)
-        .bind(&fields)
-        .execute(&self.pool)
-        .await
-        .context("failed to save item translation")?;
-
-        Ok(())
+        let write = TranslationWrite {
+            item_id: translation.item_id,
+            language: &translation.language,
+            change: TranslationChange::Save {
+                title: &translation.title,
+                fields: &translation.fields,
+                machine_draft: None,
+            },
+            copied: false,
+            at: None,
+        };
+        match self.write_item_translation(&write).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(match e.downcast_ref::<TranslationRefused>() {
+                Some(refused) => {
+                    anyhow::anyhow!(super::translation_refusal(translation, *refused))
+                }
+                None => e,
+            }),
+        }
     }
 
+    /// Save (upsert) an item from config.
+    ///
+    /// `promote`, `sticky` and `created` come from the file and are updated on
+    /// re-import, like the other fields the file owns. A file that omits
+    /// `created` inserts with the current time and, on re-import, keeps the
+    /// stored value: an absent timestamp is not a claim that the item was
+    /// created just now.
     async fn save_item(&self, item: &ConfigItem) -> Result<()> {
         let declared_created = (item.created > 0).then_some(item.created);
         let now = declared_created.unwrap_or_else(|| chrono::Utc::now().timestamp());
@@ -1933,22 +1916,24 @@ impl DirectConfigStorage {
             .filter(|f| *f == "type")
             .and(filter.and_then(|f| f.value.as_deref()));
 
+        // A comment is its host's, and a translation has a file of its own.
+        let alone = crate::content::kind::standalone_predicate();
         let rows: Vec<crate::models::Item> = if let Some(item_type) = item_type_filter {
-            sqlx::query_as(
+            sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 AND kind NOT IN (1, 7) ORDER BY created",
-            )
+                 FROM item WHERE type = $1 AND {alone} ORDER BY created",
+            )))
             .bind(item_type)
             .fetch_all(&self.pool)
             .await
             .context("failed to list items")?
         } else {
-            sqlx::query_as(
+            sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE kind NOT IN (1, 7) ORDER BY created",
-            )
+                 FROM item WHERE {alone} ORDER BY created",
+            )))
             .fetch_all(&self.pool)
             .await
             .context("failed to list items")?
@@ -2756,9 +2741,22 @@ impl ConfigStorage for DirectConfigStorage {
         coming.unchecked.retain(|(item, _)| !items.contains(item));
     }
 
-    async fn prepare_taps(&self) -> Result<()> {
-        if self.lifecycle.is_some() && self.tag_taps_declared().await? {
-            self.lifecycle_state().await?;
+    async fn prepare_taps(&self, entity_type: &str) -> Result<()> {
+        const OF_TAGS: [&str; 3] = [
+            "tap_categories_term_insert",
+            "tap_categories_term_update",
+            "tap_categories_term_delete",
+        ];
+        match entity_type {
+            entity_types::TAG | entity_types::STAGE => {
+                if self.lifecycle.is_some() && self.taps_declared(&OF_TAGS).await? {
+                    self.lifecycle_state().await?;
+                }
+            }
+            entity_types::ITEM_TRANSLATION => {
+                self.item_update_taps().await?;
+            }
+            _ => {}
         }
         Ok(())
     }

@@ -421,8 +421,8 @@ async fn localize_menu_links(
             };
 
             link.path = format!("/{language}{}", link.path);
-            if link.title == *default_title && !translated_title.is_empty() {
-                link.title = translated_title.clone();
+            if link.title == *default_title {
+                crate::content::translation::overlay_title(&mut link.title, translated_title);
             }
             link
         })
