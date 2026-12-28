@@ -638,12 +638,13 @@ pub const LINKS: &[Link] = &[
     Link {
         icon: Some("image"),
         synonyms: &["images", "pictures", "library"],
+        also: &["/admin/media"],
         ..page(
             Content,
             "Media",
-            "/admin/media",
-            Permission("access files"),
-            "Browse images and other media by file name.",
+            "/admin/content/media",
+            Permission("access media overview"),
+            "Every media item, published or not, as a grid or a table.",
         )
     },
     // --- Structure ---
@@ -2195,6 +2196,10 @@ pub struct Preferences {
     /// or `alt-k`.
     #[serde(default)]
     pub search_key: Option<String>,
+    /// How the media library was last shown: `grid` or `table`
+    /// (`routes::media_library`).
+    #[serde(default)]
+    pub media_display: Option<String>,
 }
 
 impl Preferences {
@@ -2232,7 +2237,7 @@ impl Preferences {
     }
 
     /// Store the fields in `changes` (a JSON object with some of `theme`,
-    /// `language`, `search_slash_off`, `search_key`) as `user`'s, leaving the
+    /// `language`, `search_slash_off`, `search_key`, `media_display`) as `user`'s, leaving the
     /// others as they are. The sidebar's opened groups are saved by
     /// [`Self::toggle_group`], never here.
     ///
