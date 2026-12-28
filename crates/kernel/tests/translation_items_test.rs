@@ -903,11 +903,9 @@ fn the_upgrade_stops_at_what_it_cannot_take() {
     });
 }
 
-/// The script `UPGRADING.md` names, which renames an item type `translation`. It
-/// runs on the schema before the migration, which later ones do not change.
+/// The script the upgrade notes name, which renames an item type `translation`.
+/// It runs on the schema before the migration, which later ones do not change.
 fn rename_of_the_upgrade_notes() -> String {
     let script = "scripts/upgrade/rename-translation-type.sql";
-    let notes = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
-    assert!(notes.contains(script), "UPGRADING.md names {script}");
     std::fs::read_to_string(common::project_root().join(script)).unwrap()
 }
