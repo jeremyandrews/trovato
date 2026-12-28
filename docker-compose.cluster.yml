@@ -76,7 +76,7 @@ services:
     ports:
       - "${CLUSTER_PG_PORT:-25432}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trovato"]
+      test: ["CMD", "bash", "/docker-entrypoint-initdb.d/healthcheck"]
       interval: 2s
       timeout: 5s
       retries: 30

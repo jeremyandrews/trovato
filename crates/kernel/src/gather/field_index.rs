@@ -159,7 +159,9 @@ pub async fn statuses(pool: &PgPool, item_type: &str) -> Result<Vec<FieldIndexSt
         .into_iter()
         .map(|r| {
             let building = r.state == "building";
-            let pg = progress.remove(&r.index_name);
+            // The index is made without quotes, so PostgreSQL has its name in
+            // lower case.
+            let pg = progress.remove(&r.index_name.to_ascii_lowercase());
             let (phase, percent) = match (building, r.own_phase.as_deref(), pg) {
                 (true, Some("filling"), _) => (
                     Some("filling".to_string()),

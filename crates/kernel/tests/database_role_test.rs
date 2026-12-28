@@ -17,10 +17,15 @@ async fn ci_connects_as_a_role_that_is_no_superuser() {
         .await
         .expect("connect as the role of DATABASE_URL");
     // The role that logged in may be another than the one it acts as
-    // (`ALTER ROLE ... SET role`), and a member of a superuser can become it.
+    // (`ALTER ROLE ... SET role`), and a member of a superuser can become it. So can
+    // a role that makes roles, or one that may run programs on the server; the others
+    // here see or do more than an owner. Every owner of a database is a member of
+    // pg_database_owner.
     let (session, current, superusers): (String, String, Vec<String>) = sqlx::query_as(
         "SELECT session_user::text, current_user::text, \
-                ARRAY(SELECT rolname::text FROM pg_roles WHERE rolsuper \
+                ARRAY(SELECT rolname::text FROM pg_roles \
+                      WHERE (rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls \
+                             OR (rolname ^@ 'pg_' AND rolname <> 'pg_database_owner')) \
                       AND (pg_has_role(session_user, oid, 'MEMBER') \
                            OR pg_has_role(current_user, oid, 'MEMBER')))",
     )
@@ -32,7 +37,7 @@ async fn ci_connects_as_a_role_that_is_no_superuser() {
         .await
         .unwrap();
     println!(
-        "logged in as {session}, acting as {current}; superusers it can act as: {superusers:?}; \
+        "logged in as {session}, acting as {current}; superusers and server roles it can act as: {superusers:?}; \
          temp_file_limit {temp_file_limit}"
     );
     if std::env::var_os("CI").is_none() {
@@ -40,7 +45,7 @@ async fn ci_connects_as_a_role_that_is_no_superuser() {
     }
     assert!(
         superusers.is_empty(),
-        "{session}, acting as {current}, can act as the superusers {superusers:?}: \
+        "{session}, acting as {current}, can act as the superusers or server roles {superusers:?}: \
          run scripts/ci-database-role.sh in this job and connect as the role it makes"
     );
     assert_ne!(

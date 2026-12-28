@@ -37,9 +37,15 @@ SELECT format('CREATE ROLE %I', :'owner')
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'owner') \gexec
 SELECT format('CREATE ROLE %I', :'app')
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app') \gexec
-ALTER ROLE :"owner" WITH NOLOGIN CREATEDB NOCREATEROLE;
-ALTER ROLE :"app" WITH LOGIN CREATEDB NOCREATEROLE PASSWORD :'app_password';
-GRANT :"owner" TO :"app" WITH INHERIT TRUE, SET TRUE;
+ALTER ROLE :"owner" WITH NOLOGIN INHERIT CREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+ALTER ROLE :"app" WITH LOGIN INHERIT CREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'app_password';
+SELECT current_setting('server_version_num')::int >= 160000 AS grant_options \gset
+\if :grant_options
+  GRANT :"owner" TO :"app" WITH INHERIT TRUE, SET TRUE;
+\else
+  -- Before PostgreSQL 16 a member always may do both.
+  GRANT :"owner" TO :"app";
+\endif
 ALTER ROLE :"app" SET role = :'owner';
 
 -- The temporary files of one session: a plugin's query that sorts or joins more

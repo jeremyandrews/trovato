@@ -31,15 +31,18 @@ if [ "${1:-}" != "--check" ]; then
 fi
 
 app() { psql "$DATABASE_URL" -X -At -v ON_ERROR_STOP=1 -c "$1"; }
-# The role it acts as, then the one that logged in, then any it can become.
+# The role it acts as, then the one that logged in, then any role it is or can
+# become that is a superuser, could make itself one, or sees or does more than an
+# owner (a server role such as pg_execute_server_program). The owner of a database
+# is a member of pg_database_owner by itself.
 for query in \
     "SELECT rolsuper FROM pg_roles WHERE rolname = current_user" \
     "SELECT rolsuper FROM pg_roles WHERE rolname = session_user" \
-    "SELECT count(*) > 0 FROM pg_roles WHERE rolsuper AND pg_has_role(session_user, oid, 'MEMBER')"; do
+    "SELECT count(*) > 0 FROM pg_roles WHERE (rolsuper OR rolcreaterole OR rolreplication OR rolbypassrls OR (rolname ^@ 'pg_' AND rolname <> 'pg_database_owner')) AND pg_has_role(session_user, oid, 'MEMBER')"; do
     answer=$(app "$query")
     echo "$query: $answer"
     if [ "$answer" != f ]; then
-        echo "::error::DATABASE_URL connects as a superuser, or as a role that can become one" >&2
+        echo "::error::DATABASE_URL connects as a superuser, or as a role that can become one or do more than an owner" >&2
         exit 1
     fi
 done

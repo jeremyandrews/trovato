@@ -16,13 +16,20 @@ set -euo pipefail
 move() {
     local app="${APP_ROLE:?run this in the container that docker-compose.yml makes}"
     local owner="${app}_owner" super="${POSTGRES_USER:?}" helper=trovato_move_helper
-    local db
+    local db had
 
     # sql <role> <database> [psql arguments]
-    sql() { psql -X -q -At -v ON_ERROR_STOP=1 -U "$1" -d "$2" "${@:3}" < /dev/null; }
+    # The database goes in by the environment: -d reads a name with a = in it as
+    # connection settings.
+    sql() { PGDATABASE="$2" psql -X -q -At -v ON_ERROR_STOP=1 -U "$1" "${@:3}" < /dev/null; }
 
     # A run that stopped half way may have renamed it already.
     if ! sql "$super" postgres -c "SELECT 1" > /dev/null 2>&1; then
+        # Before anything changes: the roles are made in this database.
+        if ! sql "$app" "${POSTGRES_DB:?}" -c "SELECT 1" > /dev/null; then
+            echo "Nothing was changed. POSTGRES_USER and POSTGRES_DB in .env must name the superuser and a database of this volume." >&2
+            return 1
+        fi
         echo "Renaming the superuser $app to $super"
         # A role cannot rename itself, so a second superuser does it.
         sql "$app" postgres -c "SET client_min_messages = warning" -c "DROP ROLE IF EXISTS $helper" -c "CREATE ROLE $helper LOGIN SUPERUSER"
@@ -32,15 +39,33 @@ move() {
     sql "$super" postgres -c "SET client_min_messages = warning" -c "DROP ROLE IF EXISTS $helper"
 
     echo "Making the roles $app and $owner"
+    had="$(psql -X -q -At -v ON_ERROR_STOP=1 -v app="$app" -U "$super" -d postgres <<'SQL'
+SELECT rolpassword FROM pg_authid WHERE rolname IN (current_user, :'app') AND rolpassword IS NOT NULL
+ORDER BY rolname <> current_user LIMIT 1
+SQL
+)"
     sql "$super" "${POSTGRES_DB:?}" -f /docker-entrypoint-initdb.d/10-roles.sql
+    # Not the password in .env, which a volume never reads again: the hash the
+    # superuser had, and on a later run, when that is gone, the role's own.
+    APP_HASH="$had" psql -X -q -v ON_ERROR_STOP=1 -v app="$app" -U "$super" -d postgres <<'SQL'
+\getenv had APP_HASH
+SELECT format('ALTER ROLE %I PASSWORD %L', :'app', :'had') WHERE :'had' <> '' \gexec
+SQL
+    # Before the long part, so that a move that stops there leaves no way in.
+    sql "$super" postgres -f /docker-entrypoint-initdb.d/90-superuser-local-only.sql
 
     # The database made last comes last; names may hold anything but a newline.
-    sql "$super" postgres -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn AND datname <> 'postgres'
-        AND (pg_get_userbyid(datdba) = '$super' OR pg_get_userbyid(datdba) = '$owner') ORDER BY oid" |
+    # "postgres" is the server's own, unless it is POSTGRES_DB: then it has its new
+    # owner already.
+    sql "$super" postgres -c "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn
+        AND (pg_get_userbyid(datdba) = '$super' AND datname <> 'postgres' OR pg_get_userbyid(datdba) = '$owner') ORDER BY oid" |
     while IFS= read -r db; do
         echo "Giving $owner the database $db"
-        psql -X -q -v ON_ERROR_STOP=1 -v owner="$owner" -v db="$db" -U "$super" -d "$db" --single-transaction <<'SQL'
+        PGDATABASE="$db" psql -X -q -v ON_ERROR_STOP=1 -v owner="$owner" -v db="$db" -U "$super" --single-transaction <<'SQL'
 SET LOCAL client_min_messages = warning;
+-- A database the kernel has not migrated yet: its owner could not make this.
+SELECT 'CREATE EXTENSION IF NOT EXISTS vector'
+FROM pg_available_extensions WHERE name = 'vector' \gexec
 SET trovato.owner = :'owner';
 DO $$
 DECLARE
@@ -63,6 +88,8 @@ BEGIN
           UNION ALL SELECT 'pg_statistic_ext'::regclass, oid, stxowner FROM pg_statistic_ext
           UNION ALL SELECT 'pg_ts_config'::regclass, oid, cfgowner FROM pg_ts_config
           UNION ALL SELECT 'pg_ts_dict'::regclass, oid, dictowner FROM pg_ts_dict
+          UNION ALL SELECT 'pg_publication'::regclass, oid, pubowner FROM pg_publication
+          UNION ALL SELECT 'pg_foreign_server'::regclass, oid, srvowner FROM pg_foreign_server
           UNION ALL SELECT 'pg_largeobject'::regclass, oid, lomowner FROM pg_largeobject_metadata) o
     CROSS JOIN LATERAL pg_identify_object(o.class, o.oid, 0) i
     WHERE o.oid >= 16384 AND o.owner = current_user::regrole
@@ -78,7 +105,6 @@ ALTER DATABASE :"db" OWNER TO :"owner";
 SQL
     done
 
-    sql "$super" postgres -f /docker-entrypoint-initdb.d/90-superuser-local-only.sql
     echo "Done. $app is a superuser: $(sql "$app" "$POSTGRES_DB" -c "SELECT rolsuper FROM pg_roles WHERE rolname = session_user")"
 }
 

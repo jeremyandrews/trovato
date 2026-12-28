@@ -10,8 +10,9 @@ is you **before** you upgrade.
 ## The development database role is not a superuser
 
 **Who this affects:** you develop or test Trovato on the PostgreSQL of
-`docker-compose.yml`. Nothing changes for a production site: its role was yours to
-choose, and `deploy/aws` already uses one that is not a superuser.
+`docker-compose.yml`. Nothing changes for a production site: its role is yours to
+choose, and `deploy/aws` already uses one that is not a superuser. The
+question below tells what yours is.
 
 **What changed:** a new volume has three roles. The kernel still connects as
 `trovato` (`POSTGRES_USER` and `POSTGRES_PASSWORD` in `.env`), which is no superuser
@@ -20,7 +21,14 @@ is `trovato_superuser`, which can log in only inside the container. So a query t
 needs a superuser fails on your machine and in CI, not first on a real site.
 
 **A volume you have keeps working as it is**, and its `trovato` stays a superuser.
-`DATABASE_URL=... ./scripts/ci-database-role.sh --check` tells which kind you have.
+This says `t` when you have that kind:
+
+```sh
+docker compose exec postgres psql -U trovato -d trovato -c 'SELECT rolsuper FROM pg_roles WHERE rolname = session_user'
+```
+
+**The containers of `docker-compose.cluster.yml`** hold nothing to keep: remove
+them once with `docker compose -f docker-compose.cluster.yml down -v`.
 
 **To move a volume to the plain role,** stop every kernel and test that uses it,
 then:
@@ -31,8 +39,10 @@ docker compose exec -T postgres bash < docker/postgres/move-to-plain-role.sh
 ```
 
 It renames the superuser, makes the two roles, and gives `trovato_owner` every
-database the old role owned with all that is in it. No row changes and
-`DATABASE_URL` stays the same. If it stops half way, run it again. It also sets the
+database the old role owned with all the kernel, its plugins and its tests keep there.
+No row changes, and the password and `DATABASE_URL` stay the same. A template database,
+one that takes no connections, an event trigger or a foreign data wrapper of your own
+stays with the superuser. If it stops half way, run the second command again. It also sets the
 limit on temporary files of the entry below. On a volume that has the new roles,
 name `trovato_superuser` in commands of your own that need a superuser. On a volume
 that is already moved, the script changes nothing.

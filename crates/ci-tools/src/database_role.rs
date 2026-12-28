@@ -7,8 +7,8 @@
 //! or `docker/postgres/init` under Compose) may connect as it.
 //!
 //! This reads the files line by line, in the block style they are written in. It
-//! runs as a unit test on the repository's own files, and what it cannot see (a
-//! server a script starts) the step's own check and `database_role_test` do.
+//! runs as a unit test on the repository's own files. It cannot see a server that
+//! a script starts: there the script's own check and `database_role_test` do.
 
 use std::path::Path;
 
@@ -21,8 +21,18 @@ const STEP: &str = "run: ./scripts/ci-database-role.sh";
 /// The only variable that may hold a URL of the superuser.
 const SETUP_URL: &str = "SUPERUSER_DATABASE_URL:";
 
-/// The Compose files a kernel runs against.
-pub const COMPOSE_FILES: [&str; 2] = ["docker-compose.yml", "docker-compose.cluster.yml"];
+/// The Compose files with a PostgreSQL server that need not have the roles, and
+/// why. Every other tracked one with such a server must.
+pub const COMPOSE_EXCEPTIONS: [(&str, &str); 2] = [
+    (
+        ".github/docker-compose.cluster.ci.yml",
+        "laid over docker-compose.cluster.yml: only the images",
+    ),
+    (
+        "deploy/hosted/studio/compose.yaml",
+        "a live installation whose volume has a superuser: moving it is its operator's decision",
+    ),
+];
 
 /// `line` without its comment, trimmed. A `#` starts a comment at the start or
 /// after a space.
@@ -35,26 +45,63 @@ fn code(line: &str) -> &str {
     line[..end].trim()
 }
 
-/// Whether `line` names a PostgreSQL image, for a service or a container.
+/// Whether `image` is a PostgreSQL server, whatever its registry and tag.
+fn is_postgres(image: &str) -> bool {
+    let name = image.trim().trim_matches(['"', '\'']);
+    let name = name.split('@').next().unwrap_or(name);
+    let name = name.rsplit('/').next().unwrap_or(name);
+    name.contains("postgres") || name.contains("pgvector")
+}
+
+/// Whether `line` starts a PostgreSQL server, as a service or with `docker run`,
+/// or sets the superuser of one whose image is a variable.
 fn is_server(line: &str) -> bool {
     let line = line.trim_start_matches("- ");
-    line.strip_prefix("image:").is_some_and(|image| {
-        let name = image.trim().trim_matches(['"', '\'']);
-        let name = name.split('@').next().unwrap_or(name);
-        let name = name.rsplit('/').next().unwrap_or(name);
-        name.contains("postgres") || name.contains("pgvector")
-    })
+    line.strip_prefix("image:").is_some_and(is_postgres)
+        || line.contains("POSTGRES_USER")
+        || line
+            .split_once("docker run")
+            .is_some_and(|(_, args)| args.split_whitespace().any(is_postgres))
+}
+
+/// How many servers `lines` start. The name of a superuser belongs to the image
+/// beside it, so it counts only where no image is seen.
+fn servers(lines: &[&str]) -> usize {
+    let count = |of: &dyn Fn(&str) -> bool| lines.iter().filter(|line| of(line)).count();
+    let images =
+        count(&|line| is_server(line) && (line.contains("image:") || line.contains("docker run")));
+    images.max(count(&|line| line.contains("POSTGRES_USER")))
+}
+
+/// The lines of each step of a job, from its `- ` to the next at that depth.
+fn steps<'a>(lines: &[(usize, &'a str)]) -> Vec<Vec<&'a str>> {
+    let mut steps: Vec<Vec<&str>> = Vec::new();
+    let mut at = None;
+    for &(indent, line) in lines {
+        if line == "steps:" {
+            at = Some(None);
+        } else if let Some(depth) = &mut at {
+            if line.starts_with("- ") && depth.is_none_or(|d| indent <= d) {
+                *depth = Some(indent);
+                steps.push(Vec::new());
+            }
+            if let Some(step) = steps.last_mut() {
+                step.push(line.trim_start_matches("- "));
+            }
+        }
+    }
+    steps
 }
 
 /// What is wrong with the lines of one server's `POSTGRES_USER`s in `block`.
 fn wrong_users(block: &[&str]) -> Option<String> {
     let users: Vec<&str> = block
         .iter()
-        .filter_map(|line| line.trim_start_matches("- ").strip_prefix("POSTGRES_USER"))
-        .map(|rest| {
-            rest.trim_start_matches([':', '='])
-                .trim()
-                .trim_matches(['"', '\''])
+        .filter_map(|line| line.split_once("POSTGRES_USER"))
+        .map(|(_, rest)| {
+            let value = rest.trim_start_matches([':', '=']).trim();
+            let value = value.split_whitespace().next().unwrap_or_default();
+            value.trim_matches(['"', '\''])
         })
         .collect();
     (users.is_empty() || users.iter().any(|user| *user != SUPERUSER)).then(|| {
@@ -65,11 +112,18 @@ fn wrong_users(block: &[&str]) -> Option<String> {
 /// The findings in a workflow's `text`, each starting with `name` and the job.
 pub fn check_workflow(name: &str, text: &str) -> Vec<String> {
     let mut findings = Vec::new();
-    let mut jobs: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut jobs: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
     let mut in_jobs = false;
+    let mut has_jobs = false;
     for (number, line) in text.lines().enumerate() {
         let code = code(line);
-        if code.contains(&format!("{SUPERUSER}:")) && !code.starts_with(SETUP_URL) {
+        let names_it = code.contains(SUPERUSER);
+        let as_server = code
+            .split_once("POSTGRES_USER")
+            .is_some_and(|(before, after)| {
+                !before.contains(SUPERUSER) && after.matches(SUPERUSER).count() == 1
+            });
+        if names_it && !as_server && !code.starts_with(SETUP_URL) {
             findings.push(format!(
                 "{name}:{}: only {SETUP_URL} of the step that makes the role may connect as {SUPERUSER}",
                 number + 1
@@ -77,6 +131,7 @@ pub fn check_workflow(name: &str, text: &str) -> Vec<String> {
         }
         if !line.starts_with([' ', '#']) && !code.is_empty() {
             in_jobs = code == "jobs:";
+            has_jobs |= in_jobs;
         } else if in_jobs
             && line.starts_with("  ")
             && !line.starts_with("   ")
@@ -86,21 +141,42 @@ pub fn check_workflow(name: &str, text: &str) -> Vec<String> {
         } else if let Some((_, lines)) = jobs.last_mut()
             && in_jobs
         {
-            lines.push(code);
+            lines.push((line.len() - line.trim_start().len(), code));
         }
     }
-    for (job, lines) in jobs {
-        if !lines.iter().any(|line| is_server(line)) {
+    if has_jobs && jobs.is_empty() {
+        findings.push(format!(
+            "{name}: no job could be read: indent the jobs with two spaces"
+        ));
+    }
+    for (job, indented) in jobs {
+        let lines: Vec<&str> = indented.iter().map(|(_, line)| *line).collect();
+        if lines.iter().any(|line| line.contains("HOST_AUTH_METHOD")) {
+            findings.push(format!(
+                "{name}: job {job}: POSTGRES_HOST_AUTH_METHOD lets anyone in as {SUPERUSER}"
+            ));
+        }
+        let servers = servers(&lines);
+        if servers == 0 {
             continue;
         }
         if let Some(wrong) = wrong_users(&lines) {
             findings.push(format!("{name}: job {job}: {wrong}"));
         }
-        if !lines
+        // A step that may not run, or may fail, proves nothing.
+        let made = steps(&indented)
             .iter()
-            .any(|line| line.trim_start_matches("- ") == STEP)
-        {
-            findings.push(format!("{name}: job {job}: no step `{STEP}`"));
+            .filter(|step| {
+                step.contains(&STEP)
+                    && !step.iter().any(|line| {
+                        line.starts_with("if:") || line.starts_with("continue-on-error:")
+                    })
+            })
+            .count();
+        if made < servers {
+            findings.push(format!(
+                "{name}: job {job}: {servers} PostgreSQL server(s), but {made} step(s) `{STEP}` that always run"
+            ));
         }
     }
     findings
@@ -118,7 +194,10 @@ pub fn check_compose(name: &str, text: &str) -> Vec<String> {
             "{name}: docker/postgres/init is not mounted, so nothing makes the plain role"
         ));
     }
-    if text.contains(&format!("{SUPERUSER}:")) {
+    if lines
+        .iter()
+        .any(|line| line.contains(&format!("//{SUPERUSER}")) || line.contains("HOST_AUTH_METHOD"))
+    {
         findings.push(format!("{name}: nothing may connect as {SUPERUSER}"));
     }
     findings
@@ -147,11 +226,22 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
     if seen == 0 {
         return Err(std::io::Error::other("no workflow found"));
     }
-    for name in COMPOSE_FILES {
-        findings.extend(check_compose(
-            name,
-            &std::fs::read_to_string(root.join(name))?,
-        ));
+    let files = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["ls-files", "--", "*compose*.yml", "*compose*.yaml"])
+        .output()?;
+    let files = String::from_utf8_lossy(&files.stdout);
+    if !files.lines().any(|name| name == "docker-compose.yml") {
+        return Err(std::io::Error::other("git lists no docker-compose.yml"));
+    }
+    for name in files.lines() {
+        if COMPOSE_EXCEPTIONS.iter().any(|(file, _)| *file == name) {
+            continue;
+        }
+        let text = std::fs::read_to_string(root.join(name))?;
+        if text.lines().any(|line| is_server(code(line))) {
+            findings.extend(check_compose(name, &text));
+        }
     }
     findings.sort();
     Ok(findings)
@@ -217,6 +307,52 @@ jobs:
             assert_ne!(bad, GOOD, "{from}");
             assert_eq!(check_workflow("w", &bad).len(), 1, "{to}: {bad}");
         }
+    }
+
+    #[test]
+    fn a_job_that_goes_round_the_step_fails() {
+        let run = "        run: ./scripts/ci-database-role.sh\n";
+        for (from, to) in [
+            (run, format!("{run}        if: false\n")),
+            (run, format!("{run}        continue-on-error: true\n")),
+            (
+                "      - run: cargo fmt",
+                "      - run: docker run -d -e POSTGRES_USER=trovato_superuser reg/postgres:16".into(),
+            ),
+            (
+                "    env:\n      DATABASE_URL",
+                "      other:\n        image: postgres:17\n    env:\n      DATABASE_URL".into(),
+            ),
+            (
+                "      - run: cargo fmt",
+                "      - run: PGUSER=trovato_superuser cargo test".into(),
+            ),
+            (
+                "postgres://trovato:trovato@",
+                "postgres://trovato_superuser@".into(),
+            ),
+            (
+                "          POSTGRES_USER: trovato_superuser\n",
+                "          POSTGRES_USER: trovato_superuser\n          POSTGRES_HOST_AUTH_METHOD: trust\n".into(),
+            ),
+        ] {
+            let bad = GOOD.replacen(from, &to, 1);
+            assert_ne!(bad, GOOD, "{from}");
+            assert_eq!(
+                check_workflow("w", &bad).len(),
+                1,
+                "{to}: {:?}",
+                check_workflow("w", &bad)
+            );
+        }
+        // An image that is a variable, and jobs this cannot read.
+        let variable = GOOD.replace("ghcr.io/x/ci-mirror/pgvector:pg16", "${{ matrix.db }}");
+        assert_eq!(check_workflow("w", &variable), Vec::<String>::new());
+        let variable =
+            variable.replace("POSTGRES_USER: trovato_superuser", "POSTGRES_USER: trovato");
+        assert_eq!(check_workflow("w", &variable).len(), 1);
+        let deep = "jobs:\n    a:\n        steps:\n            - run: true\n";
+        assert_eq!(check_workflow("w", deep).len(), 1);
     }
 
     #[test]

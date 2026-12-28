@@ -37,8 +37,7 @@ services:
       # that exists.
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      # Over TCP: while the init files run, the server answers on its socket only.
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-trovato}"]
+      test: ["CMD", "bash", "/docker-entrypoint-initdb.d/healthcheck"]
       interval: 5s
       timeout: 5s
       retries: 5

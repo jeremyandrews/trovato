@@ -48,6 +48,15 @@ when the volume is new:
 docker compose exec postgres createdb -U trovato trovato_test
 ```
 
+To load a dump into a new database, leave out the roles and comments it names,
+because the comment on pgvector belongs to a superuser:
+
+```bash
+docker compose exec postgres createdb -U trovato restored
+docker compose exec -T postgres pg_restore -U trovato -d restored \
+  --no-owner --no-acl --no-comments --exit-on-error < site.dump
+```
+
 A database that `trovato_superuser` creates is not the kernel's to write in. A
 volume from before the roles were split still has `trovato` as its superuser;
 [UPGRADING.md](../UPGRADING.md#the-development-database-role-is-not-a-superuser)
