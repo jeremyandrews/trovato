@@ -57,7 +57,7 @@ fn app_with_recovery_plugins() -> &'static TestApp {
         // avoid a nested block_on — the same shape as `common::shared_app`.
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(common::plugin_status::hold_while(
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
                 &[REF_PLUGIN, ROGUE_PLUGIN],
                 build_app_with_recovery_plugins(),
             ))
@@ -109,7 +109,7 @@ async fn build_app_with_recovery_plugins() -> TestApp {
 /// app's runtime, so flipping the database row afterwards affects only the *next*
 /// `AppState` built anywhere, which is exactly the leak we are preventing.
 async fn disable_recovery_plugins(app: &TestApp) {
-    common::plugin_status::switch_off(&app.db, &[REF_PLUGIN, ROGUE_PLUGIN]).await;
+    common::plugin_turns::switch_plugins_off(&app.db, &[REF_PLUGIN, ROGUE_PLUGIN]).await;
 }
 
 async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {

@@ -13608,49 +13608,53 @@ fn mail_fixture() -> &'static MailFixture {
     MAIL_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(common::plugin_status::hold_while(&[MAIL_PLUGIN], async {
-                trovato_test_utils::env::load_dotenv();
-                let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-                common::ensure_database_migrated(&database_url).await;
-                let pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(2)
-                    .connect(&database_url)
-                    .await
-                    .expect("connect for fixture setup");
-                trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
-                    .await
-                    .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
-                pool.close().await;
-                let sink = SmtpSink::start().await;
-                let port = sink.port;
-                let app = TestApp::with_config(move |config| {
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                    if std::env::var_os("PLUGINS_DIR").is_none() {
-                        config.plugins_dirs = vec![common::project_root().join("plugins")];
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[MAIL_PLUGIN],
+                async {
+                    trovato_test_utils::env::load_dotenv();
+                    let database_url =
+                        std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                    common::ensure_database_migrated(&database_url).await;
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(2)
+                        .connect(&database_url)
+                        .await
+                        .expect("connect for fixture setup");
+                    trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
+                        .await
+                        .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
+                    pool.close().await;
+                    let sink = SmtpSink::start().await;
+                    let port = sink.port;
+                    let app = TestApp::with_config(move |config| {
+                        config.runtime.tenant_resolution = TenantResolution::Host;
+                        config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                        config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        if std::env::var_os("PLUGINS_DIR").is_none() {
+                            config.plugins_dirs = vec![common::project_root().join("plugins")];
+                        }
+                        // Beside the other apps of this file in two processes at once,
+                        // a small pool keeps the database under its connection limit.
+                        config.database_max_connections = 3;
+                        config.smtp_host = Some("127.0.0.1".to_string());
+                        config.smtp_port = port;
+                        config.smtp_encryption = "none".to_string();
+                        config.smtp_from_email = "no-reply@bg39.example.test".to_string();
+                        // A public address, so account mail is sent on a blog's host.
+                        config.site_url = format!("http://{NETWORK_HOST}");
+                        config.runtime.site_url = format!("http://{NETWORK_HOST}");
+                    })
+                    .await;
+                    let network_name = trovato_kernel::models::SiteConfig::site_name(&app.db)
+                        .await
+                        .expect("the network's name");
+                    MailFixture {
+                        app,
+                        sink,
+                        network_name,
                     }
-                    // Beside the other apps of this file in two processes at once,
-                    // a small pool keeps the database under its connection limit.
-                    config.database_max_connections = 3;
-                    config.smtp_host = Some("127.0.0.1".to_string());
-                    config.smtp_port = port;
-                    config.smtp_encryption = "none".to_string();
-                    config.smtp_from_email = "no-reply@bg39.example.test".to_string();
-                    // A public address, so account mail is sent on a blog's host.
-                    config.site_url = format!("http://{NETWORK_HOST}");
-                    config.runtime.site_url = format!("http://{NETWORK_HOST}");
-                })
-                .await;
-                let network_name = trovato_kernel::models::SiteConfig::site_name(&app.db)
-                    .await
-                    .expect("the network's name");
-                MailFixture {
-                    app,
-                    sink,
-                    network_name,
-                }
-            }))
+                },
+            ))
         })
         .join()
         .expect("mail fixture init thread panicked")
@@ -13661,7 +13665,9 @@ fn mail_fixture() -> &'static MailFixture {
 /// whole test: install it (it may have been removed or disabled by a copy of
 /// this binary, or another target that uses the plugin, that finished first) and put the row back as found at the end.
 async fn hold_mail_plugin(db: &sqlx::PgPool) {
-    common::plugin_status::lock(MAIL_PLUGIN).hold().await;
+    common::plugin_turns::plugin_status_turn(MAIL_PLUGIN)
+        .hold()
+        .await;
     let prior: Option<(i16,)> = sqlx::query_as("SELECT status FROM plugin_status WHERE name = $1")
         .bind(MAIL_PLUGIN)
         .fetch_optional(db)

@@ -643,7 +643,7 @@ fn plugins_dir() -> PathBuf {
 /// The app with both plugins enabled, built once for this file.
 async fn plugin_app() -> &'static TestApp {
     PLUGIN_APP
-        .get_or_init(|| common::plugin_status::hold_while(PLUGINS, build_plugin_app()))
+        .get_or_init(|| common::plugin_turns::in_plugin_status_turns(PLUGINS, build_plugin_app()))
         .await
 }
 

@@ -57,7 +57,11 @@ fn app() -> &'static TestApp {
 /// switches one off in between.
 async fn build_app() -> TestApp {
     let [first, second] = FIXTURES;
-    common::plugin_status::hold_while(&[first, second, AI, PLUGIN_FORMS], build_app_in_turn()).await
+    common::plugin_turns::in_plugin_status_turns(
+        &[first, second, AI, PLUGIN_FORMS],
+        build_app_in_turn(),
+    )
+    .await
 }
 
 async fn build_app_in_turn() -> TestApp {
@@ -99,8 +103,8 @@ async fn build_app_in_turn() -> TestApp {
 /// Put the plugins' status back so they do not load in other test binaries.
 async fn restore_plugins(app: &TestApp) {
     let [first, second] = FIXTURES;
-    common::plugin_status::switch_off(&app.db, &[first, second, PLUGIN_FORMS]).await;
-    common::plugin_status::lock(AI)
+    common::plugin_turns::switch_plugins_off(&app.db, &[first, second, PLUGIN_FORMS]).await;
+    common::plugin_turns::plugin_status_turn(AI)
         .hold_shared_while(restore_ai_in_turn(app))
         .await;
 }

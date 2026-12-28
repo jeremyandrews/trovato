@@ -52,7 +52,10 @@ fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(common::plugin_status::hold_while(&[PLUGIN], build_app()))
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
         })
         .join()
         .expect("group roles fixture app init thread panicked")
@@ -345,7 +348,7 @@ impl Fixture {
                 }
             }
         }
-        common::plugin_status::switch_off(&self.db, &[PLUGIN]).await;
+        common::plugin_turns::switch_plugins_off(&self.db, &[PLUGIN]).await;
     }
 
     /// Clean up now and count what is still there.

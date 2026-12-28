@@ -49,6 +49,11 @@ const FIELDS_TYPE: &str = "test_b411_fields";
 /// A type no plugin answers about.
 const NEUTRAL_TYPE: &str = "test_b411_neutral";
 
+/// Held while the fixture is enabled for an app to load it: the lock
+/// `common::boot_with_plugins_enabled` takes, through which `gather_counted_seed`
+/// enables the same fixture and puts its status back.
+const FIXTURE_LOCK: i64 = 0x0040_0000_0001;
+
 /// Serializes seeding of the item types across binaries and shards.
 const TYPE_SEED_LOCK: i64 = 0x_B411_0000_0002;
 
@@ -57,20 +62,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || {
-            handle.block_on(common::plugin_status::hold_while(
-                &[FIXTURE_PLUGIN],
-                build_app(),
-            ))
-        })
-        .join()
-        .expect("plugin access input app init thread panicked")
+        std::thread::spawn(move || handle.block_on(build_app()))
+            .join()
+            .expect("plugin access input app init thread panicked")
     })
 }
 
 /// Enable the fixture and the blog plugin, build an app that loads them, and
-/// disable the fixture again so no app built later loads it, all of it inside
-/// the fixture's status turn. The blog plugin
+/// disable the fixture again so no app built later loads it. The blog plugin
 /// is on by default, so it is left on.
 async fn build_app() -> TestApp {
     trovato_test_utils::env::load_dotenv();
@@ -80,6 +79,12 @@ async fn build_app() -> TestApp {
         .await
         .expect("connect for fixture setup");
 
+    let mut lock = pool.begin().await.expect("begin fixture lock");
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(FIXTURE_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the fixture lock");
     trovato_kernel::plugin::status::install_plugin(&pool, FIXTURE_PLUGIN, "1.0.0")
         .await
         .unwrap_or_else(|e| panic!("failed to install '{FIXTURE_PLUGIN}': {e:#}"));
@@ -101,6 +106,7 @@ async fn build_app() -> TestApp {
         .execute(&pool)
         .await
         .expect("disable the fixture plugin");
+    lock.commit().await.expect("release the fixture lock");
     pool.close().await;
 
     seed_types(&app).await;

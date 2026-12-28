@@ -39,7 +39,10 @@ fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(common::plugin_status::hold_while(&[PLUGIN], build_app()))
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
         })
         .join()
         .expect("owned vocabulary fixture app init thread panicked")
@@ -227,7 +230,7 @@ async fn manage(app: &TestApp, club_id: &str, user: Uuid) {
 /// Leave the fixture disabled, so it does not load in other test binaries.
 /// This app read its enabled set at construction and keeps it.
 async fn disable_plugin(app: &TestApp) {
-    common::plugin_status::switch_off(&app.db, &[PLUGIN]).await;
+    common::plugin_turns::switch_plugins_off(&app.db, &[PLUGIN]).await;
 }
 
 /// A creator: a user holding `create test clubs`.

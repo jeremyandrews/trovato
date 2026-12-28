@@ -860,7 +860,9 @@ fn a_plugin_provider_needs_no_use_ai_and_no_ai_provider() {
 /// Make `plugin` enabled in the stored status for this test, and disabled after,
 /// holding its status turn throughout: other targets switch the same plugin off.
 async fn enable_for_this_test(db: &sqlx::PgPool, plugin: &'static str) {
-    common::plugin_status::lock(plugin).hold().await;
+    common::plugin_turns::plugin_status_turn(plugin)
+        .hold()
+        .await;
     status::install_plugin(db, plugin, "0.106.0").await.unwrap();
     status::set_status(db, plugin, status::STATUS_ENABLED)
         .await

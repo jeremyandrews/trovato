@@ -64,7 +64,7 @@ async fn install_fixture() {
 
 /// An app whose mail goes to `port`, or nowhere at all when `port` is `None`.
 async fn app_with_smtp(port: Option<u16>) -> TestApp {
-    common::plugin_status::hold_while(&[PLUGIN], app_with_smtp_in_turn(port)).await
+    common::plugin_turns::in_plugin_status_turns(&[PLUGIN], app_with_smtp_in_turn(port)).await
 }
 
 async fn app_with_smtp_in_turn(port: Option<u16>) -> TestApp {
@@ -129,7 +129,7 @@ fn without_smtp() -> &'static TestApp {
 
 /// Leave the fixture disabled so it does not load in other test binaries.
 async fn disable_plugin(app: &TestApp) {
-    common::plugin_status::switch_off(&app.db, &[PLUGIN]).await;
+    common::plugin_turns::switch_plugins_off(&app.db, &[PLUGIN]).await;
 }
 
 /// Call the plugin's mail tool as a signed in member (a tool needs a caller, so

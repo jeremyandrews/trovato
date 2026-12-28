@@ -42,7 +42,10 @@ fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(common::plugin_status::hold_while(&[PLUGIN], build_app()))
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
         })
         .join()
         .expect("site queries app init thread panicked")

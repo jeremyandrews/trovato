@@ -1191,30 +1191,31 @@ fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
         // database has to say "enabled" before the app exists (the pattern
         // `field_access_write_test.rs`'s `build_app` uses), and still say it
         // when the app reads it: `config_admin_coverage_test` uses this plugin too.
-        let app = common::plugin_status::hold_while(&["trovato_cdn_purge_http"], async {
-            trovato_test_utils::env::load_dotenv();
-            let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            let setup_pool = sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&database_url)
+        let app =
+            common::plugin_turns::in_plugin_status_turns(&["trovato_cdn_purge_http"], async {
+                trovato_test_utils::env::load_dotenv();
+                let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                let setup_pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("connect for fixture setup");
+                trovato_kernel::plugin::status::install_plugin(
+                    &setup_pool,
+                    "trovato_cdn_purge_http",
+                    "1.0.0",
+                )
                 .await
-                .expect("connect for fixture setup");
-            trovato_kernel::plugin::status::install_plugin(
-                &setup_pool,
-                "trovato_cdn_purge_http",
-                "1.0.0",
-            )
-            .await
-            .expect("install trovato_cdn_purge_http");
-            setup_pool.close().await;
+                .expect("install trovato_cdn_purge_http");
+                setup_pool.close().await;
 
-            build_app(|c| {
-                small_pool(c);
-                c.plugins_dirs = vec![plugins_dir()];
+                build_app(|c| {
+                    small_pool(c);
+                    c.plugins_dirs = vec![plugins_dir()];
+                })
+                .await
             })
-            .await
-        })
-        .await;
+            .await;
         trovato_kernel::models::SiteConfig::set(
             &app.db,
             "plugin.trovato_cdn_purge_http.url",
@@ -1283,7 +1284,7 @@ fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
         }
 
         // So no other test binary loads it.
-        common::plugin_status::switch_off(&app.db, &["trovato_cdn_purge_http"]).await;
+        common::plugin_turns::switch_plugins_off(&app.db, &["trovato_cdn_purge_http"]).await;
     });
 }
 

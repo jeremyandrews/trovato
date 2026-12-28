@@ -91,9 +91,12 @@ async fn build_field_app() -> TestApp {
     // Enabled for the boot and put back as it was, on a pool of its own: the
     // shared app is not built only to lend this its pool.
     let dir = plugins_dir.clone();
-    let app = common::boot_with_plugins_enabled(&[FIELD_PLUGIN], move |config| {
-        config.plugins_dirs = vec![dir];
-    })
+    let app = common::plugin_turns::in_plugin_status_turns(
+        &[FIELD_PLUGIN],
+        common::boot_with_plugins_enabled(&[FIELD_PLUGIN], move |config| {
+            config.plugins_dirs = vec![dir];
+        }),
+    )
     .await;
     std::fs::remove_dir_all(&plugins_dir).ok();
     app

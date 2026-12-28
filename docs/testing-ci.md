@@ -764,8 +764,8 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    only the rows the test made, never every row in a table.
    A plugin's `plugin_status` row is such a shared state: an app reads it as it
    is built. Enable the plugin and build the app inside
-   `common::plugin_status::hold_while(&[PLUGIN], …)`, and switch it off with
-   `common::plugin_status::switch_off`.
+   `common::plugin_turns::in_plugin_status_turns(&[PLUGIN], …)`, and switch it off with
+   `common::plugin_turns::switch_plugins_off`.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two

@@ -407,7 +407,7 @@ const FIXTURE_LOCK: i64 = 0x0040_0000_0001;
 /// An app that loads scheduled publishing, alone, from a directory of its
 /// own, enabled before boot so its taps are registered.
 async fn publisher_app() -> common::TestApp {
-    common::plugin_status::hold_while(&[PUBLISHER], publisher_app_in_turn()).await
+    common::plugin_turns::in_plugin_status_turns(&[PUBLISHER], publisher_app_in_turn()).await
 }
 
 async fn publisher_app_in_turn() -> common::TestApp {

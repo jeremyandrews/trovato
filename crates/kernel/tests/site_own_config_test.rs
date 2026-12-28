@@ -65,64 +65,67 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(common::plugin_status::hold_while(&[JOB_PLUGIN], async {
-                let source = common::project_root().join("plugins").join(JOB_FIXTURE);
-                let parent =
-                    std::env::temp_dir().join(format!("trovato-bg52a-{}", Uuid::now_v7().simple()));
-                let target = parent.join(JOB_PLUGIN);
-                std::fs::create_dir_all(&target).expect("create the fixture directory");
-                std::fs::copy(
-                    source.join(format!("{JOB_FIXTURE}.wasm")),
-                    target.join(format!("{JOB_PLUGIN}.wasm")),
-                )
-                .expect("copy the fixture module (build the plugins first)");
-                let manifest =
-                    std::fs::read_to_string(source.join(format!("{JOB_FIXTURE}.info.toml")))
-                        .expect("read the fixture manifest")
-                        .replace(
-                            &format!("name = \"{JOB_FIXTURE}\""),
-                            &format!("name = \"{JOB_PLUGIN}\""),
-                        );
-                std::fs::write(target.join(format!("{JOB_PLUGIN}.info.toml")), manifest)
-                    .expect("write the fixture manifest");
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[JOB_PLUGIN],
+                async {
+                    let source = common::project_root().join("plugins").join(JOB_FIXTURE);
+                    let parent = std::env::temp_dir()
+                        .join(format!("trovato-bg52a-{}", Uuid::now_v7().simple()));
+                    let target = parent.join(JOB_PLUGIN);
+                    std::fs::create_dir_all(&target).expect("create the fixture directory");
+                    std::fs::copy(
+                        source.join(format!("{JOB_FIXTURE}.wasm")),
+                        target.join(format!("{JOB_PLUGIN}.wasm")),
+                    )
+                    .expect("copy the fixture module (build the plugins first)");
+                    let manifest =
+                        std::fs::read_to_string(source.join(format!("{JOB_FIXTURE}.info.toml")))
+                            .expect("read the fixture manifest")
+                            .replace(
+                                &format!("name = \"{JOB_FIXTURE}\""),
+                                &format!("name = \"{JOB_PLUGIN}\""),
+                            );
+                    std::fs::write(target.join(format!("{JOB_PLUGIN}.info.toml")), manifest)
+                        .expect("write the fixture manifest");
 
-                trovato_test_utils::env::load_dotenv();
-                let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-                common::ensure_database_migrated(&url).await;
-                let pool = sqlx::PgPool::connect(&url).await.expect("connect");
-                trovato_kernel::plugin::status::install_plugin(&pool, JOB_PLUGIN, "1.0.0")
-                    .await
-                    .expect("enable the fixture");
+                    trovato_test_utils::env::load_dotenv();
+                    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                    common::ensure_database_migrated(&url).await;
+                    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+                    trovato_kernel::plugin::status::install_plugin(&pool, JOB_PLUGIN, "1.0.0")
+                        .await
+                        .expect("enable the fixture");
 
-                let sink = SmtpSink::start().await;
-                let port = sink.port;
-                let plugins = parent.clone();
-                let app = TestApp::with_config(move |config| {
-                    // A public address: account mail is refused on a public
-                    // host while `SITE_URL` is loopback.
-                    config.site_url = SITE_URL.to_string();
-                    config.runtime.site_url = SITE_URL.to_string();
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                    config.plugins_dirs = vec![plugins];
-                    config.smtp_host = Some("127.0.0.1".to_string());
-                    config.smtp_port = port;
-                    config.smtp_encryption = "none".to_string();
-                    config.smtp_from_email = FROM.to_string();
-                })
-                .await;
-                // Loaded now; its name is this file's alone, so nothing else
-                // had a row. The test that needs it enabled stores it again.
-                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                    .bind(JOB_PLUGIN)
-                    .execute(&pool)
-                    .await
-                    .expect("remove the fixture status");
-                pool.close().await;
-                std::fs::remove_dir_all(&parent).ok();
-                Fixture { sink, app }
-            }))
+                    let sink = SmtpSink::start().await;
+                    let port = sink.port;
+                    let plugins = parent.clone();
+                    let app = TestApp::with_config(move |config| {
+                        // A public address: account mail is refused on a public
+                        // host while `SITE_URL` is loopback.
+                        config.site_url = SITE_URL.to_string();
+                        config.runtime.site_url = SITE_URL.to_string();
+                        config.runtime.tenant_resolution = TenantResolution::Host;
+                        config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                        config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        config.plugins_dirs = vec![plugins];
+                        config.smtp_host = Some("127.0.0.1".to_string());
+                        config.smtp_port = port;
+                        config.smtp_encryption = "none".to_string();
+                        config.smtp_from_email = FROM.to_string();
+                    })
+                    .await;
+                    // Loaded now; its name is this file's alone, so nothing else
+                    // had a row. The test that needs it enabled stores it again.
+                    sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                        .bind(JOB_PLUGIN)
+                        .execute(&pool)
+                        .await
+                        .expect("remove the fixture status");
+                    pool.close().await;
+                    std::fs::remove_dir_all(&parent).ok();
+                    Fixture { sink, app }
+                },
+            ))
         })
         .join()
         .expect("BG52a test app init thread panicked")
@@ -436,7 +439,9 @@ fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     run_test(async {
         // The app first: its build takes the same turn.
         let app = app();
-        common::plugin_status::lock(JOB_PLUGIN).hold().await;
+        common::plugin_turns::plugin_status_turn(JOB_PLUGIN)
+            .hold()
+            .await;
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-imp1", admin).await;
@@ -565,7 +570,9 @@ fn a_plugin_variable_follows_the_sites_own_plugin_choice() {
     run_test(async {
         // The app first: its build takes the same turn.
         let app = app();
-        common::plugin_status::lock(JOB_PLUGIN).hold().await;
+        common::plugin_turns::plugin_status_turn(JOB_PLUGIN)
+            .hold()
+            .await;
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-choice1", admin).await;
         let (_, two, two_name) = seed_site(app, "bg52a-choice2", admin).await;
@@ -808,7 +815,9 @@ fn a_plugin_reads_its_sites_own_settings() {
     run_test(async {
         // The app first: its build takes the same turn.
         let app = app();
-        common::plugin_status::lock(JOB_PLUGIN).hold().await;
+        common::plugin_turns::plugin_status_turn(JOB_PLUGIN)
+            .hold()
+            .await;
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-var1", admin).await;
