@@ -326,6 +326,30 @@ async fn plugin_list_says_what_was_refused_and_overrides_allow_it() {
     assert!(out.contains(&d.site.join("folder").display().to_string()));
 }
 
+/// A configuration set that enables a refused plugin is refused with the
+/// reason, not with "not on disk".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_import_says_why_a_plugin_is_refused() {
+    let db = scratch("b366_import").await;
+    let d = one_of_each();
+    let set = tempfile::tempdir().unwrap();
+    for (name, enabled) in [("twice", true), ("absent", true), ("folder", false)] {
+        std::fs::write(
+            set.path().join(format!("plugin_status.{name}.yml")),
+            format!("name: {name}\nenabled: {enabled}\n"),
+        )
+        .unwrap();
+    }
+    let args = ["config", "import", set.path().to_str().unwrap()];
+    let (ok, out) = trovato(&db.url(), &d, None, &args).await;
+    assert!(!ok, "{out}");
+    for path in [d.bundled.join("twice"), d.site.join("twice")] {
+        assert!(out.contains(&path.display().to_string()), "{out}");
+    }
+    assert!(out.contains("plugin 'absent' is not on disk here"), "{out}");
+    assert!(!out.contains("plugin 'twice' is not on disk"), "{out}");
+}
+
 /// `plugin check` answers from the two settings alone: no database, no Redis.
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_check_needs_no_database() {
@@ -669,5 +693,13 @@ fn a_refused_slot_provider_does_not_stop_the_server() {
         assert!(state.plugin_runtime().get_plugin(&refused).is_none());
         let missing = start("b366_missing".to_string()).await;
         assert!(missing.is_err(), "a missing provider is refused");
+
+        // One whose name is its own and whose manifest cannot be used is, as
+        // before, no provider: a slot that scans files must not be left out.
+        let broken = format!("b366b_{}", uuid::Uuid::now_v7().simple());
+        write(&d.site, &broken, &broken, &broken, "1.0.0", "nonsense = \n");
+        forget(&app, vec![broken.clone()], Vec::new());
+        installed(&app, &broken, 1).await;
+        assert!(start(broken).await.is_err(), "a broken provider is refused");
     });
 }

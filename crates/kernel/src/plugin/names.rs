@@ -49,13 +49,34 @@ pub const TRANSLATE: &str = "translate";
 
 /// The names the kernel uses for itself that [`RESERVED_PREFIXES`] does not
 /// already cover. The second group is the first segment of each path the
-/// kernel keeps ([`crate::services::reserved_path`]): a plugin may serve a
-/// path under one when a segment is its own name, so a plugin named for the
+/// kernel keeps ([`crate::services::reserved_path`]), and the third the
+/// segments below them that hold other plugins' pages too: a plugin may serve
+/// a path under one when a segment is its own name, so a plugin named for the
 /// segment could serve any path there.
 pub const RESERVED_NAMES: &[&str] = &[
-    KERNEL, CORE, SYSTEM, TROVATO, TRANSLATE, // Paths.
-    ADMIN, "api", "cron", "file", "files", "health", "install", "oauth", "search", "static",
-    "user",
+    KERNEL,
+    CORE,
+    SYSTEM,
+    TROVATO,
+    TRANSLATE, // Paths.
+    ADMIN,
+    "api",
+    "cron",
+    "file",
+    "files",
+    "health",
+    "install",
+    "oauth",
+    "search",
+    "static",
+    "user", // Below `/admin` and `/api`.
+    "config",
+    "content",
+    "network",
+    "people",
+    "reports",
+    "structure",
+    "v1",
 ];
 
 /// What no plugin's name starts with: the kernel's queue owners start with
@@ -239,6 +260,10 @@ mod tests {
             let name = segment.replace(['-', '.'], "_");
             assert!(refusal(&name).is_some(), "{segment}");
         }
+        // The segments that hold the pages of several shipped plugins.
+        for name in ["config", "content", "structure", "v1"] {
+            assert!(refusal(name).is_some(), "{name}");
+        }
     }
 
     /// Whatever the kernel gives to a plugin by name, only the bundled plugin
@@ -306,7 +331,10 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let plugins: Vec<String> = std::fs::read_dir(root.join("../../plugins"))
             .unwrap()
-            .map(|e| format!("\"{}\"", e.unwrap().file_name().to_string_lossy()))
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            // A developer's own plugin may be called by any other word.
+            .filter(|name| is_bundled_only(name))
+            .map(|name| format!("\"{name}\""))
             .collect();
         assert!(plugins.len() > 50, "the plugins were found");
         let mut files = Vec::new();

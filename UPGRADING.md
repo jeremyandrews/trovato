@@ -21,15 +21,23 @@ refused when
   not one name;
 - its name is one the kernel uses for itself (`kernel`, `core`, `system`, `admin`,
   `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
-  `oauth`, `search`, `static`, `user`, or anything starting with `_` or
+  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
+  `reports`, `structure`, `v1`, or anything starting with `_` or
   `kernel_`);
 - its name starts with `trovato_` or `test_`, or is `ritrovo_importer`, and it is
   not in the **first** directory of `PLUGINS_DIR`;
 - another directory of `PLUGINS_DIR` has a plugin of the same name. Then **both**
   are refused, also when one of them shipped with Trovato. The later one used to
-  win.
+  win. A directory holds the name its manifest says, so a backup copy beside a
+  plugin (`notes.bak` with `name = "notes"`) counts: move it out of `PLUGINS_DIR`.
 
-A refused plugin does not run: its pages and taps are gone. The server starts, the
+Two more things follow a name. An admin page or API path named for a shipped
+plugin (`/admin/config/locale`) is not served by a plugin of its short name
+(`locale`) while the shipped one runs, and a tool belongs to the plugin with the
+longest name it starts with. The log names each one that is left out.
+
+A refused plugin does not run: its own pages and taps are gone. (What the kernel
+itself serves for an enabled plugin, such as comments, stays.) The server starts, the
 other plugins run, and the plugin stays installed and enabled with its data, so it
 works again once the cause is gone. `/admin/plugins`, `trovato plugin list` and the
 log say why each one was refused. When the refused plugin fills a provider slot
@@ -72,7 +80,9 @@ fails when there is one.
 - **The name itself is refused:** the plugin needs another one, and what it stored
   is kept under the old one. Its status, migrations, settings, permissions and
   waiting queue jobs do not move by themselves, so rename it on a copy of the
-  site first.
+  site first. To remove such a plugin with its tables instead, uninstall it
+  **before** the upgrade: the new release does not uninstall a plugin by a name
+  the kernel uses.
 
 ## The development database role is not a superuser
 
@@ -343,7 +353,7 @@ table is refused, to read as well as to write:
   name, the `TABLE name` command, a reserved word as a name or label without
   quotes or `AS`, a comment directly after an operator, a string continued on
   the next line, and a name with Unicode escapes.
-- A refused plugin can still be disabled and uninstalled. Until its manifest is
+- A plugin refused for its tables can still be disabled and uninstalled. Until its manifest is
   corrected, `trovato config export` leaves out its `[config] tables`.
 
 **Find out before you upgrade.** List the plugins that declare tables or hold

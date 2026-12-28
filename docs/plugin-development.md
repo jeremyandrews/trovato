@@ -181,14 +181,15 @@ stays. **Plugins** (`/admin/plugins`), `trovato plugin list` and the log say why
   manifest says `name = "<name>"`. Case counts, on every file system.
 - It is not a name the kernel uses for itself: `kernel`, `core`, `system`, `admin`,
   `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
-  `oauth`, `search`, `static`, `user`, or anything that starts with `_` or
+  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
+  `reports`, `structure`, `v1`, or anything that starts with `_` or
   `kernel_`. No setting allows one.
 - It does not start with `trovato_` or `test_`, and is not `ritrovo_importer`,
   unless the plugin is in the **first** directory of `PLUGINS_DIR`, the one with
   the plugins that ship with Trovato. The kernel gives several of those names a
   table, a path or a feature that no other plugin has.
-- No other directory on `PLUGINS_DIR` has a plugin of that name. When two do,
-  neither loads.
+- No other directory on `PLUGINS_DIR` has a manifest with that name, also not a
+  backup copy. When two do, neither loads.
 
 An operator who means to replace a shipped plugin, or to run a copy with such a
 name from another directory, lists the name in `PLUGIN_OVERRIDES`, comma

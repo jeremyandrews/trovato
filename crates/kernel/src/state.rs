@@ -745,9 +745,11 @@ impl AppState {
         // a slot but was not chosen loads as usual and its slot tap is never
         // called; say so once, so an operator sees an unchosen provider.
         // One that was refused for its name stops no start: its slot fails
-        // as it does for a provider that is down, and the log says why.
-        let refused_provider =
-            |name: &str| enabled_set.contains(name) && discovery.refusal(name).is_some();
+        // as it does for a provider that is down, and the log says why. One
+        // whose manifest cannot be used still does.
+        let refused_provider = |name: &str| {
+            enabled_set.contains(name) && discovery.refusal(name).is_some_and(|r| r.for_name)
+        };
         for (def, name) in config.slots.plugin_choices() {
             if refused_provider(&name) {
                 tracing::error!(

@@ -89,12 +89,13 @@ impl PluginTools {
         let set = Self::new();
         {
             let mut inner = set.inner.write();
+            let plugins: Vec<String> = results.iter().map(|(plugin, _)| plugin.clone()).collect();
             for (plugin, json) in results {
                 inner.live.insert(plugin.clone());
                 match parse(&json) {
                     Ok(declarations) => {
                         for declaration in declarations {
-                            register(&mut inner, &plugin, declaration, known_permission);
+                            register(&mut inner, &plugin, &plugins, declaration, known_permission);
                         }
                     }
                     Err(e) => inner.rejections.push(ToolRejection {
@@ -234,6 +235,7 @@ fn parse(json: &str) -> Result<Vec<Value>, String> {
 fn register(
     inner: &mut Inner,
     plugin: &str,
+    plugins: &[String],
     raw: Value,
     known_permission: &dyn Fn(&str, &str) -> bool,
 ) {
@@ -268,6 +270,22 @@ fn register(
             inner,
             format!(
                 "tool name {:?} must be {prefix}<action>: a plugin's tools carry its own name",
+                declaration.name
+            ),
+        );
+    }
+    // `notes_admin_purge` starts with `notes_` too, and is `notes_admin`'s.
+    if let Some(owner) = plugins.iter().find(|other| {
+        other.starts_with(&prefix)
+            && declaration
+                .name
+                .strip_prefix(other.as_str())
+                .is_some_and(|action| action.starts_with('_'))
+    }) {
+        return reject(
+            inner,
+            format!(
+                "tool name {:?} belongs to plugin '{owner}', whose name it starts with",
                 declaration.name
             ),
         );
@@ -461,6 +479,33 @@ mod tests {
         assert_eq!(tools.names(), vec!["alpha_a".to_string()]);
         assert_eq!(tools.rejections().len(), 1);
         assert_eq!(tools.rejections()[0].plugin, "beta");
+    }
+
+    /// `notes_admin_purge` starts with `notes_` too: it is `notes_admin`'s,
+    /// in whatever order the two answer.
+    #[test]
+    fn a_tool_belongs_to_the_plugin_with_the_longest_name() {
+        let short = (
+            "notes".to_string(),
+            serde_json::json!([
+                declaration("notes_admin_purge", "access content"),
+                declaration("notes_administer", "access content"),
+            ])
+            .to_string(),
+        );
+        let long = (
+            "notes_admin".to_string(),
+            serde_json::json!([declaration("notes_admin_purge", "access content")]).to_string(),
+        );
+        for results in [vec![short.clone(), long.clone()], vec![long, short.clone()]] {
+            let tools = PluginTools::from_tap_results(results);
+            assert_eq!(tools.names(), ["notes_admin_purge", "notes_administer"]);
+            assert_eq!(tools.declared_by("notes_admin").len(), 1);
+            assert_eq!(tools.rejections().len(), 1);
+            assert_eq!(tools.rejections()[0].plugin, "notes");
+        }
+        // Alone, it may use the name.
+        assert_eq!(PluginTools::from_tap_results(vec![short]).names().len(), 2);
     }
 
     #[test]

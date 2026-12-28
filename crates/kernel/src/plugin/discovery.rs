@@ -15,6 +15,8 @@
 //! 2. That name is one a plugin may have ([`names::refusal`]).
 //! 3. A name held by two directories loads from neither, unless
 //!    `PLUGIN_OVERRIDES` lists it; then the later directory on the path wins.
+//!    A directory holds the name its manifest says, also when rule 1 refuses
+//!    it: the plugin stored its data under that name.
 //! 4. A name of a bundled plugin ([`names::is_bundled_only`]) loads from the
 //!    bundled directory only, unless `PLUGIN_OVERRIDES` lists it.
 //!
@@ -96,6 +98,9 @@ pub struct Refusal {
     pub paths: Vec<PathBuf>,
     /// Why, naming the plugin, each path and what to do.
     pub error: String,
+    /// Whether it was refused for its name; otherwise its manifest cannot be
+    /// used.
+    pub for_name: bool,
 }
 
 /// What a search of the path found.
@@ -128,12 +133,17 @@ impl Discovery {
         }
     }
 
-    /// Why `plugin` does not load, when it was found and refused.
+    /// Why `plugin` does not load, when it was found and refused: of several
+    /// reasons, the one that covers the most directories.
     pub fn refusal(&self, plugin: &str) -> Option<&Refusal> {
         if self.found.contains_key(plugin) {
             return None;
         }
-        self.refused.iter().find(|r| r.plugin == plugin)
+        self.refused
+            .iter()
+            .rev()
+            .filter(|r| r.plugin == plugin)
+            .max_by_key(|r| r.paths.len())
     }
 
     /// `plugin`'s manifest and directory for an uninstall: also when it does
@@ -163,7 +173,11 @@ struct Candidate {
     /// Its place on the path.
     position: usize,
     dir: PathBuf,
-    parsed: anyhow::Result<PluginInfo>,
+    /// Its manifest, as an uninstall reads it; `None` when it cannot be read.
+    manifest: Option<PluginInfo>,
+    /// Its manifest, as a start reads it; `None` when the directory was
+    /// already refused and only holds the name.
+    parsed: Option<anyhow::Result<PluginInfo>>,
 }
 
 /// Search `path` for plugins, reading manifests and compiling nothing.
@@ -211,7 +225,23 @@ pub fn discover_blocking(path: &PluginPath) -> Discovery {
 
             let entry_name = entry.to_string_lossy().into_owned();
             let [manifest] = manifests.as_slice() else {
+                for info in manifests
+                    .iter()
+                    .filter_map(|file| PluginInfo::parse_to_uninstall(file).ok())
+                {
+                    out.manifests.push((info, dir.clone()));
+                }
+                by_name
+                    .entry(entry_name.clone())
+                    .or_default()
+                    .push(Candidate {
+                        position,
+                        dir: dir.clone(),
+                        manifest: None,
+                        parsed: None,
+                    });
                 out.refused.push(Refusal {
+                    for_name: false,
                     error: format!(
                         "plugin '{entry_name}' was not loaded: {} holds more than one .info.toml \
                          file. Keep the one named {entry_name}.info.toml",
@@ -231,8 +261,17 @@ pub fn discover_blocking(path: &PluginPath) -> Discovery {
             let declared = loose.as_ref().ok().map(|info| info.name.clone());
             let shown = declared.clone().unwrap_or_else(|| entry_name.clone());
 
-            if let Err(why) = one_name(&entry, manifest, declared.as_deref()) {
+            let wrong_name = one_name(&entry, manifest, declared.as_deref()).err();
+            if let Some(why) = wrong_name.or_else(|| names::refusal(&entry_name)) {
+                let same = shown == entry_name;
+                by_name.entry(shown.clone()).or_default().push(Candidate {
+                    position,
+                    dir: dir.clone(),
+                    manifest: loose.ok().filter(|_| same),
+                    parsed: None,
+                });
                 out.refused.push(Refusal {
+                    for_name: true,
                     error: format!(
                         "plugin '{shown}' at {} was not loaded: {why}",
                         dir.display()
@@ -242,31 +281,14 @@ pub fn discover_blocking(path: &PluginPath) -> Discovery {
                 });
                 continue;
             }
-            if let Some(why) = names::refusal(&entry_name) {
-                // Only the shape is wrong: the name was still this plugin's.
-                if let Ok(info) = loose
-                    && !names::is_reserved(&entry_name)
-                {
-                    out.removable
-                        .insert(entry_name.clone(), (info, dir.clone()));
-                }
-                out.refused.push(Refusal {
-                    error: format!(
-                        "plugin '{entry_name}' at {} was not loaded: {why}",
-                        dir.display()
-                    ),
-                    plugin: entry_name,
-                    paths: vec![dir],
-                });
-                continue;
-            }
             by_name.entry(entry_name).or_default().push(Candidate {
                 position,
                 dir,
-                parsed: loose.and_then(|info| {
+                manifest: loose.as_ref().ok().cloned(),
+                parsed: Some(loose.and_then(|info| {
                     super::db_policy::refuse_closed_declarations(&info)?;
                     Ok(info)
-                }),
+                })),
             });
         }
     }
@@ -280,6 +302,17 @@ pub fn discover_blocking(path: &PluginPath) -> Discovery {
 
 /// Decide which of the directories that hold `name` provides it, if any.
 fn settle(path: &PluginPath, name: String, mut candidates: Vec<Candidate>, out: &mut Discovery) {
+    if names::refusal(&name).is_some() {
+        // Each was refused already. When only the shape is wrong and one
+        // directory holds the name, it was still this plugin's.
+        if let [candidate] = candidates.as_mut_slice()
+            && !names::is_reserved(&name)
+            && let Some(info) = candidate.manifest.take()
+        {
+            out.removable.insert(name, (info, candidate.dir.clone()));
+        }
+        return;
+    }
     let allowed = path.allows(&name);
     let dirs: Vec<PathBuf> = candidates.iter().map(|c| c.dir.clone()).collect();
     if let [first, .., last] = dirs.as_slice() {
@@ -293,6 +326,7 @@ fn settle(path: &PluginPath, name: String, mut candidates: Vec<Candidate>, out: 
                 ),
                 plugin: name,
                 paths: dirs,
+                for_name: true,
             });
             return;
         }
@@ -305,9 +339,14 @@ fn settle(path: &PluginPath, name: String, mut candidates: Vec<Candidate>, out: 
         );
     }
 
-    // The last that can be read provides the name; one that cannot is said.
+    // The last that can be read provides the name; one that cannot is said,
+    // and one refused above was.
+    candidates.retain(|candidate| candidate.parsed.is_some());
     while let Some(candidate) = candidates.pop() {
         let dir = candidate.dir;
+        let Some(parsed) = candidate.parsed else {
+            continue;
+        };
         if !allowed && candidate.position > 0 && names::is_bundled_only(&name) {
             let bundled = path.dirs.first().map(|d| d.display().to_string());
             out.refused.push(Refusal {
@@ -321,10 +360,11 @@ fn settle(path: &PluginPath, name: String, mut candidates: Vec<Candidate>, out: 
                 ),
                 plugin: name,
                 paths: vec![dir],
+                for_name: true,
             });
             return;
         }
-        match candidate.parsed {
+        match parsed {
             Ok(info) => {
                 out.found.insert(name, (info, dir));
                 return;
@@ -340,11 +380,11 @@ fn settle(path: &PluginPath, name: String, mut candidates: Vec<Candidate>, out: 
                         dir.display()
                     ),
                     paths: vec![dir.clone()],
+                    for_name: false,
                 });
-                if candidates.is_empty()
-                    && let Some((info, _)) = out.manifests.iter().find(|(_, d)| *d == dir)
+                if dirs.len() == 1
+                    && let Some(info) = candidate.manifest
                 {
-                    let info = info.clone();
                     out.removable.insert(name.clone(), (info, dir));
                 }
             }
@@ -586,8 +626,10 @@ mod tests {
         );
         write(&d.site, "system", "1.0.0", "");
         write(&d.site, "trovato_x", "1.0.0", "");
-        write(&d.bundled, "twice", "1.0.0", "");
-        write(&d.site, "twice", "1.0.0", "");
+        for name in ["twice", "Twice_Bad"] {
+            write(&d.bundled, name, "1.0.0", "");
+            write(&d.site, name, "1.0.0", "");
+        }
         let (_, found) = d.search(&[]);
         assert!(found.found.is_empty());
         for (name, removable) in [
@@ -596,10 +638,43 @@ mod tests {
             ("system", false),
             ("trovato_x", false),
             ("twice", false),
+            ("Twice_Bad", false),
         ] {
             assert_eq!(found.to_uninstall(name).is_some(), removable, "{name}");
         }
-        assert_eq!(found.manifests().len(), 6);
+        assert_eq!(found.manifests().len(), 8);
+    }
+
+    /// A directory refused for another reason still holds its name, so no other
+    /// directory takes that name, and what is stored under it, in silence.
+    #[test]
+    fn a_refused_directory_still_holds_its_name() {
+        let d = two();
+        write(&d.bundled, "goose", "1.0.0", "");
+        std::fs::rename(d.bundled.join("goose"), d.bundled.join("goose-plugin")).unwrap();
+        write(&d.bundled, "notes", "1.0.0", "");
+        std::fs::write(
+            d.bundled.join("notes/old.info.toml"),
+            "name = \"old\"\ndescription = \"d\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        write(&d.site, "goose", "2.0.0", "");
+        write(&d.site, "notes", "2.0.0", "");
+        let (_, found) = d.search(&[]);
+        assert!(found.found.is_empty(), "{:?}", found.found.keys());
+        for (name, first) in [("goose", "goose-plugin"), ("notes", "notes")] {
+            let refusal = found.refusal(name).unwrap();
+            assert_eq!(refusal.paths, [d.bundled.join(first), d.site.join(name)]);
+            assert!(refusal.for_name);
+            assert!(found.to_uninstall(name).is_none());
+        }
+        // What the first directory of `notes` declares still counts when
+        // another plugin's tables are dropped.
+        assert_eq!(found.manifests().len(), 5);
+
+        let (_, found) = d.search(&["goose", "notes"]);
+        assert_eq!(found.found["goose"].0.version, "2.0.0");
+        assert_eq!(found.found["notes"].0.version, "2.0.0");
     }
 
     #[test]

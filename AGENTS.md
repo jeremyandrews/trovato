@@ -194,7 +194,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
   - `trovato message`: `send`
   - `trovato migrate`
-  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`, `site-tables`, `uninstall`
+  - `trovato plugin`: `check`, `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`, `site-tables`, `uninstall`
   - `trovato queue-runner`: `disable`, `enable`, `show`
   - `trovato references`: `rebuild`
   - `trovato search`: `rebuild`
