@@ -38,9 +38,11 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("owned vocabulary fixture app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_status::hold_while(&[PLUGIN], build_app()))
+        })
+        .join()
+        .expect("owned vocabulary fixture app init thread panicked")
     })
 }
 
@@ -225,11 +227,7 @@ async fn manage(app: &TestApp, club_id: &str, user: Uuid) {
 /// Leave the fixture disabled, so it does not load in other test binaries.
 /// This app read its enabled set at construction and keeps it.
 async fn disable_plugin(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-        .bind(PLUGIN)
-        .execute(&app.db)
-        .await
-        .ok();
+    common::plugin_status::switch_off(&app.db, &[PLUGIN]).await;
 }
 
 /// A creator: a user holding `create test clubs`.

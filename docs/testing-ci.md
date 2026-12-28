@@ -762,6 +762,10 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    `common::create_test_role` for a role, and `common::defer_cleanup` to
    remove what the test made (registered where it makes it). Count or list
    only the rows the test made, never every row in a table.
+   A plugin's `plugin_status` row is such a shared state: an app reads it as it
+   is built. Enable the plugin and build the app inside
+   `common::plugin_status::hold_while(&[PLUGIN], …)`, and switch it off with
+   `common::plugin_status::switch_off`.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two

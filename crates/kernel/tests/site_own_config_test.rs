@@ -65,7 +65,7 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(async {
+            handle.block_on(common::plugin_status::hold_while(&[JOB_PLUGIN], async {
                 let source = common::project_root().join("plugins").join(JOB_FIXTURE);
                 let parent =
                     std::env::temp_dir().join(format!("trovato-bg52a-{}", Uuid::now_v7().simple()));
@@ -122,7 +122,7 @@ fn fixture() -> &'static Fixture {
                 pool.close().await;
                 std::fs::remove_dir_all(&parent).ok();
                 Fixture { sink, app }
-            })
+            }))
         })
         .join()
         .expect("BG52a test app init thread panicked")
@@ -434,9 +434,9 @@ async fn enabled_plugin(app: &TestApp, name: &str) {
 #[test]
 fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
-        TURN.hold().await;
+        // The app first: its build takes the same turn.
         let app = app();
+        common::plugin_status::lock(JOB_PLUGIN).hold().await;
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-imp1", admin).await;
@@ -563,9 +563,9 @@ fn a_site_import_stores_its_name_slogan_front_page_and_plugin_settings() {
 fn a_plugin_variable_follows_the_sites_own_plugin_choice() {
     use trovato_kernel::plugin::site_plugins::{self, SitePolicy};
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
-        TURN.hold().await;
+        // The app first: its build takes the same turn.
         let app = app();
+        common::plugin_status::lock(JOB_PLUGIN).hold().await;
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-choice1", admin).await;
         let (_, two, two_name) = seed_site(app, "bg52a-choice2", admin).await;
@@ -806,9 +806,9 @@ fn each_site_serves_its_own_front_page() {
 #[test]
 fn a_plugin_reads_its_sites_own_settings() {
     run_test(async {
-        static TURN: common::SiteLock = common::SiteLock::new("plugin_status:bg52a_own_config");
-        TURN.hold().await;
+        // The app first: its build takes the same turn.
         let app = app();
+        common::plugin_status::lock(JOB_PLUGIN).hold().await;
         ensure_item_type(app).await;
         let (admin, _) = network_admin(app).await;
         let (_, one, one_name) = seed_site(app, "bg52a-var1", admin).await;

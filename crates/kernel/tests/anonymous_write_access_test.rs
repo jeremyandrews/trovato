@@ -49,9 +49,6 @@ const DENIED_TYPE: &str = "test_edit_denied";
 /// test binary that loads it (the value `edit_form_access_test` uses).
 const DENY_FIXTURE_LOCK: i64 = 0x_B690_0000_0002;
 
-/// Held while `test_item_grant` is enabled for an app to load it.
-const GRANT_FIXTURE_LOCK: i64 = 0x_B378_0000_0001;
-
 /// Held by the test that grants `edit own content` and `delete own content`
 /// to the anonymous role, from the grant until its cleanup has taken it away
 /// again, so two runs of that test in one process never overlap and one never
@@ -65,9 +62,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("anonymous write access app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_status::hold_while(
+                &[GRANT_PLUGIN],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("anonymous write access app init thread panicked")
     })
 }
 
@@ -81,16 +83,14 @@ async fn build_app() -> TestApp {
         .await
         .expect("connect for fixture setup");
 
-    // The deny lock first: other binaries take it alone, so this order cannot
-    // deadlock with them.
+    // After the grant plugin's status turn, which the caller holds: the other
+    // binaries take the deny lock alone, so this order cannot deadlock with them.
     let mut lock = pool.begin().await.expect("begin fixture lock");
-    for key in [DENY_FIXTURE_LOCK, GRANT_FIXTURE_LOCK] {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(key)
-            .execute(&mut *lock)
-            .await
-            .expect("take the fixture lock");
-    }
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(DENY_FIXTURE_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the fixture lock");
     for plugin in [DENY_PLUGIN, GRANT_PLUGIN] {
         trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
             .await

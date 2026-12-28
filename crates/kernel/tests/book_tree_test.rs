@@ -34,9 +34,11 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("book fixture app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_status::hold_while(&[PLUGIN], build_app()))
+        })
+        .join()
+        .expect("book fixture app init thread panicked")
     })
 }
 

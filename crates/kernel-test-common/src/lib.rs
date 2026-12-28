@@ -26,6 +26,7 @@ pub mod migrated_db;
 pub mod own_site;
 pub mod perf;
 pub mod plugin_copy;
+pub mod plugin_status;
 pub mod search_index;
 pub mod semantic;
 pub mod site_lock;
@@ -2294,10 +2295,22 @@ const BOOT_PLUGIN_LOCK: i64 = 0x0040_0000_0001;
 /// `AppState` loads only the plugins the database lists as enabled when it is
 /// built, so a plugin enabled afterwards (`ensure_plugin_enabled`) is on but
 /// is not in the plugin runtime. Boots take one advisory lock, so no two
-/// see each other's change.
+/// see each other's change, and each plugin's status turn ([`plugin_status`]),
+/// so no target that switches one of them off does so before the app has read it.
 pub async fn boot_with_plugins_enabled(
     plugins: &[&str],
-    customize: impl FnOnce(&mut Config),
+    customize: impl FnOnce(&mut Config) + Send,
+) -> TestApp {
+    plugin_status::hold_while(
+        plugins,
+        boot_with_plugins_enabled_in_turn(plugins, customize),
+    )
+    .await
+}
+
+async fn boot_with_plugins_enabled_in_turn(
+    plugins: &[&str],
+    customize: impl FnOnce(&mut Config) + Send,
 ) -> TestApp {
     trovato_test_utils::env::load_dotenv();
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");

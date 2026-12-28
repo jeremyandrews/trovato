@@ -56,9 +56,14 @@ fn app_with_recovery_plugins() -> &'static TestApp {
         // Initialize on the harness's shared runtime, in a separate OS thread to
         // avoid a nested block_on — the same shape as `common::shared_app`.
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app_with_recovery_plugins()))
-            .join()
-            .expect("recovery fixture app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_status::hold_while(
+                &[REF_PLUGIN, ROGUE_PLUGIN],
+                build_app_with_recovery_plugins(),
+            ))
+        })
+        .join()
+        .expect("recovery fixture app init thread panicked")
     })
 }
 
@@ -104,13 +109,7 @@ async fn build_app_with_recovery_plugins() -> TestApp {
 /// app's runtime, so flipping the database row afterwards affects only the *next*
 /// `AppState` built anywhere, which is exactly the leak we are preventing.
 async fn disable_recovery_plugins(app: &TestApp) {
-    for plugin in [REF_PLUGIN, ROGUE_PLUGIN] {
-        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-            .bind(plugin)
-            .execute(&app.db)
-            .await
-            .ok();
-    }
+    common::plugin_status::switch_off(&app.db, &[REF_PLUGIN, ROGUE_PLUGIN]).await;
 }
 
 async fn user_id_of(app: &TestApp, username: &str) -> uuid::Uuid {

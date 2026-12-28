@@ -48,7 +48,7 @@ async fn install_fixture() {
 fn build(extra_dir: Option<std::path::PathBuf>) -> TestApp {
     let handle = common::shared_runtime_handle();
     std::thread::spawn(move || {
-        handle.block_on(async move {
+        handle.block_on(common::plugin_status::hold_while(&[PLUGIN], async move {
             install_fixture().await;
             TestApp::with_config(move |config| {
                 if std::env::var_os("PLUGINS_DIR").is_none() {
@@ -59,7 +59,7 @@ fn build(extra_dir: Option<std::path::PathBuf>) -> TestApp {
                 }
             })
             .await
-        })
+        }))
     })
     .join()
     .expect("app init thread panicked")
@@ -380,10 +380,6 @@ fn zz_leaves_the_fixture_plugin_disabled() {
     common::run_test(async {
         let app = capable();
         let _ = without_capability();
-        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-            .bind(PLUGIN)
-            .execute(&app.db)
-            .await
-            .ok();
+        common::plugin_status::switch_off(&app.db, &[PLUGIN]).await;
     });
 }

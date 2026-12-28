@@ -406,9 +406,14 @@ fn uploads_dir() -> &'static std::path::Path {
 fn styles_fixture() -> &'static (TestApp, std::path::PathBuf) {
     STYLES_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_styles_app()))
-            .join()
-            .expect("image styles fixture app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_status::hold_while(
+                &[IMAGE_STYLES],
+                build_styles_app(),
+            ))
+        })
+        .join()
+        .expect("image styles fixture app init thread panicked")
     })
 }
 

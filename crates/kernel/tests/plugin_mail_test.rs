@@ -64,6 +64,10 @@ async fn install_fixture() {
 
 /// An app whose mail goes to `port`, or nowhere at all when `port` is `None`.
 async fn app_with_smtp(port: Option<u16>) -> TestApp {
+    common::plugin_status::hold_while(&[PLUGIN], app_with_smtp_in_turn(port)).await
+}
+
+async fn app_with_smtp_in_turn(port: Option<u16>) -> TestApp {
     install_fixture().await;
     TestApp::with_config(move |config| {
         if std::env::var_os("PLUGINS_DIR").is_none() {
@@ -125,11 +129,7 @@ fn without_smtp() -> &'static TestApp {
 
 /// Leave the fixture disabled so it does not load in other test binaries.
 async fn disable_plugin(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-        .bind(PLUGIN)
-        .execute(&app.db)
-        .await
-        .ok();
+    common::plugin_status::switch_off(&app.db, &[PLUGIN]).await;
 }
 
 /// Call the plugin's mail tool as a signed in member (a tool needs a caller, so

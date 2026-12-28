@@ -13608,7 +13608,7 @@ fn mail_fixture() -> &'static MailFixture {
     MAIL_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(async {
+            handle.block_on(common::plugin_status::hold_while(&[MAIL_PLUGIN], async {
                 trovato_test_utils::env::load_dotenv();
                 let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
                 common::ensure_database_migrated(&database_url).await;
@@ -13650,7 +13650,7 @@ fn mail_fixture() -> &'static MailFixture {
                     sink,
                     network_name,
                 }
-            })
+            }))
         })
         .join()
         .expect("mail fixture init thread panicked")
@@ -13659,9 +13659,9 @@ fn mail_fixture() -> &'static MailFixture {
 
 /// Hold the mail plugin's catalogue row against every other process for the
 /// whole test: install it (it may have been removed or disabled by a copy of
-/// this binary that finished first) and put the row back as found at the end.
+/// this binary, or another target that uses the plugin, that finished first) and put the row back as found at the end.
 async fn hold_mail_plugin(db: &sqlx::PgPool) {
-    common::hold_across_processes(db, "tenant_isolation_test:mail_plugin").await;
+    common::plugin_status::lock(MAIL_PLUGIN).hold().await;
     let prior: Option<(i16,)> = sqlx::query_as("SELECT status FROM plugin_status WHERE name = $1")
         .bind(MAIL_PLUGIN)
         .fetch_optional(db)

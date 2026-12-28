@@ -643,97 +643,99 @@ fn plugins_dir() -> PathBuf {
 /// The app with both plugins enabled, built once for this file.
 async fn plugin_app() -> &'static TestApp {
     PLUGIN_APP
-        .get_or_init(|| async {
-            trovato_test_utils::env::load_dotenv();
-            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            common::ensure_database_migrated(&url).await;
-            let pool = PgPool::connect(&url).await.expect("connect");
-            let mut lock = pool.acquire().await.expect("a lock connection");
-            sqlx::query("SELECT pg_advisory_lock($1)")
-                .bind(FIXTURE_LOCK)
-                .execute(&mut *lock)
-                .await
-                .expect("take the fixture lock");
-            let mut saved = Vec::new();
-            for name in PLUGINS {
-                let status: Option<(i16, String, i64, bool)> = sqlx::query_as(
-                    "SELECT status, version, updated_at, tap_install_called \
-                     FROM plugin_status WHERE name = $1",
-                )
-                .bind(name)
-                .fetch_optional(&pool)
-                .await
-                .expect("read the plugin status");
-                saved.push((*name, status));
-                trovato_kernel::plugin::status::install_plugin(&pool, name, "1.0.0")
-                    .await
-                    .expect("enable the fixture");
-            }
-
-            // The search plugin, when an earlier target left it enabled, makes the app
-            // read its own index queue: the queue rows these tests assert on are gone.
-            let search_status: Option<i16> =
-                sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-                    .bind(SEARCH_PLUGIN)
-                    .fetch_optional(&pool)
-                    .await
-                    .expect("read the search plugin status");
-            if search_status.is_some() {
-                sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-                    .bind(SEARCH_PLUGIN)
-                    .execute(&pool)
-                    .await
-                    .expect("turn the search plugin off");
-            }
-
-            let dir = plugins_dir();
-            let plugins = dir.clone();
-            let app = TestApp::with_config(move |config| config.plugins_dirs = vec![plugins]).await;
-
-            if let Some(status) = search_status {
-                sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                    .bind(status)
-                    .bind(SEARCH_PLUGIN)
-                    .execute(&pool)
-                    .await
-                    .expect("put the search plugin status back");
-            }
-            for (name, status) in saved {
-                match status {
-                    Some((status, version, updated_at, called)) => {
-                        sqlx::query(
-                            "UPDATE plugin_status SET status = $1, version = $2, \
-                             updated_at = $3, tap_install_called = $4 WHERE name = $5",
-                        )
-                        .bind(status)
-                        .bind(version)
-                        .bind(updated_at)
-                        .bind(called)
-                        .bind(name)
-                        .execute(&pool)
-                        .await
-                        .expect("restore the plugin status");
-                    }
-                    None => {
-                        sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                            .bind(name)
-                            .execute(&pool)
-                            .await
-                            .expect("remove the plugin status");
-                    }
-                }
-            }
-            sqlx::query("SELECT pg_advisory_unlock($1)")
-                .bind(FIXTURE_LOCK)
-                .execute(&mut *lock)
-                .await
-                .expect("release the fixture lock");
-            drop(lock);
-            pool.close().await;
-            std::fs::remove_dir_all(&dir).ok();
-            app
-        })
+        .get_or_init(|| common::plugin_status::hold_while(PLUGINS, build_plugin_app()))
         .await
+}
+
+async fn build_plugin_app() -> TestApp {
+    trovato_test_utils::env::load_dotenv();
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    common::ensure_database_migrated(&url).await;
+    let pool = PgPool::connect(&url).await.expect("connect");
+    let mut lock = pool.acquire().await.expect("a lock connection");
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(FIXTURE_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("take the fixture lock");
+    let mut saved = Vec::new();
+    for name in PLUGINS {
+        let status: Option<(i16, String, i64, bool)> = sqlx::query_as(
+            "SELECT status, version, updated_at, tap_install_called \
+                     FROM plugin_status WHERE name = $1",
+        )
+        .bind(name)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the plugin status");
+        saved.push((*name, status));
+        trovato_kernel::plugin::status::install_plugin(&pool, name, "1.0.0")
+            .await
+            .expect("enable the fixture");
+    }
+
+    // The search plugin, when an earlier target left it enabled, makes the app
+    // read its own index queue: the queue rows these tests assert on are gone.
+    let search_status: Option<i16> =
+        sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+            .bind(SEARCH_PLUGIN)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the search plugin status");
+    if search_status.is_some() {
+        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
+            .bind(SEARCH_PLUGIN)
+            .execute(&pool)
+            .await
+            .expect("turn the search plugin off");
+    }
+
+    let dir = plugins_dir();
+    let plugins = dir.clone();
+    let app = TestApp::with_config(move |config| config.plugins_dirs = vec![plugins]).await;
+
+    if let Some(status) = search_status {
+        sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+            .bind(status)
+            .bind(SEARCH_PLUGIN)
+            .execute(&pool)
+            .await
+            .expect("put the search plugin status back");
+    }
+    for (name, status) in saved {
+        match status {
+            Some((status, version, updated_at, called)) => {
+                sqlx::query(
+                    "UPDATE plugin_status SET status = $1, version = $2, \
+                             updated_at = $3, tap_install_called = $4 WHERE name = $5",
+                )
+                .bind(status)
+                .bind(version)
+                .bind(updated_at)
+                .bind(called)
+                .bind(name)
+                .execute(&pool)
+                .await
+                .expect("restore the plugin status");
+            }
+            None => {
+                sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(name)
+                    .execute(&pool)
+                    .await
+                    .expect("remove the plugin status");
+            }
+        }
+    }
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(FIXTURE_LOCK)
+        .execute(&mut *lock)
+        .await
+        .expect("release the fixture lock");
+    drop(lock);
+    pool.close().await;
+    std::fs::remove_dir_all(&dir).ok();
+    app
 }
 
 /// Run the cron cycle until `done` holds. The cron lock is site wide and other

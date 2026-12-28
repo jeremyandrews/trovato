@@ -29,9 +29,11 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("plugin admin nav fixture app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_status::hold_while(&[PLUGIN], build_app()))
+        })
+        .join()
+        .expect("plugin admin nav fixture app init thread panicked")
     })
 }
 
@@ -91,11 +93,7 @@ fn sidebar_links(html: &str) -> Vec<String> {
 }
 
 async fn disable_plugin(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = ANY($1)")
-        .bind(vec![PLUGIN.to_string()])
-        .execute(&app.db)
-        .await
-        .ok();
+    common::plugin_status::switch_off(&app.db, &[PLUGIN]).await;
 }
 
 /// **The finding, closed.** A plugin's own admin page, reached through

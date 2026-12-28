@@ -298,9 +298,14 @@ static PB_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn pb_app() -> &'static TestApp {
     PB_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_pb_app()))
-            .join()
-            .expect("page builder app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_status::hold_while(
+                &[PB_PLUGIN],
+                build_pb_app(),
+            ))
+        })
+        .join()
+        .expect("page builder app init thread panicked")
     })
 }
 

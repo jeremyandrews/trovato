@@ -49,7 +49,7 @@ fn fixture_cell(
     cell.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(async move {
+            handle.block_on(common::plugin_status::hold_while(&[PLUGIN], async move {
                 trovato_test_utils::env::load_dotenv();
                 let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
                 common::ensure_database_migrated(&database_url).await;
@@ -71,7 +71,7 @@ fn fixture_cell(
                 .await;
                 let served = app.serve().await;
                 Fixture { app, served }
-            })
+            }))
         })
         .join()
         .expect("fixture init thread panicked")
