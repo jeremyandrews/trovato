@@ -549,7 +549,7 @@ impl ContentTypeRegistry {
         }
         // A stock Landing page is an install default. Existing sites may
         // already use this machine name for an unrelated content model.
-        if plugin_name == "trovato_page_builder"
+        if plugin_name == crate::plugin::names::PAGE_BUILDER
             && let Some(row) = ItemType::find_by_type(&self.inner.pool, &def.machine_name).await?
             && row.plugin != plugin_name
         {
@@ -961,7 +961,7 @@ impl ContentTypeRegistry {
                 settings.get("title_label").and_then(|v| v.as_str()),
                 None,
             ),
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(settings),
             kind,
         }

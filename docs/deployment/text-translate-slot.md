@@ -28,7 +28,9 @@ With `builtin`:
 With a plugin, the plugin must be installed, enabled, offer the slot and
 implement `tap_slot_text_translate`, or the server refuses to start. The editor
 needs `translate content` only; the plugin's own vendor is responsible for its
-limits. A plugin may not declare the `db` or `mail` host interface.
+limits. A plugin may not declare the `db` or `mail` host interface. An enabled
+plugin refused for its name ([plugin names](../plugin-development.md#plugin-names))
+stops no start; the slot does not work until that is put right.
 
 ## Privacy
 

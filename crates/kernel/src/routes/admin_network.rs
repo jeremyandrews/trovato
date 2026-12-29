@@ -633,7 +633,7 @@ async fn render_site(
                 SitePolicy::SiteChoice | SitePolicy::OperatorAssigned
             )
             .then(|| SitePluginRow {
-                runs: site_plugins::active_on(site.id, &name),
+                runs: site_plugins::active_on(site.id, &name) && !state.plugin_did_not_load(&name),
                 name,
                 policy: policy_label(policy),
             })
@@ -1176,6 +1176,14 @@ async fn switch_plugin(
             .arg("plugin", &plugin)
             .arg("reason", reason)
             .error(),
+        )
+        .await;
+    }
+    if let Err(crate::plugin::lifecycle::LifecycleError::Refused(reason)) = &switched {
+        return back_to_site(
+            session,
+            &site.machine_name,
+            UiMessage::new("{reason}").arg("reason", reason).error(),
         )
         .await;
     }

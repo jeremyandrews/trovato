@@ -122,6 +122,7 @@ fn build(extra_dir: Option<std::path::PathBuf>, allow: &'static str) -> Fixture 
                 }
                 if let Some(dir) = extra_dir {
                     config.plugins_dirs.push(dir);
+                    config.plugin_overrides.push(PLUGIN.to_string());
                 }
                 config.smtp_host = Some("127.0.0.1".to_string());
                 config.smtp_port = port;

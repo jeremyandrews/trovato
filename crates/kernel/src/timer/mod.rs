@@ -65,7 +65,7 @@ use crate::cron::CronService;
 use crate::tap::DispatchOutcome;
 
 /// The owner of the kernel's own timers.
-pub const KERNEL_OWNER: &str = "kernel";
+pub const KERNEL_OWNER: &str = crate::plugin::names::KERNEL;
 
 /// The Postgres channel every timer write notifies, with the timer's `run_at`
 /// in Unix milliseconds as the payload.

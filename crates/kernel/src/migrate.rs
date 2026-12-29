@@ -28,7 +28,7 @@ use sqlx::{Connection, PgConnection, PgPool, Row};
 use tracing::info;
 
 use crate::migration_rule::{is_incompatible_description, is_incompatible_name};
-use crate::plugin::PluginInfo;
+use crate::plugin::{PluginInfo, PluginPath};
 
 /// The advisory lock key every Trovato migrator takes ("trovatoM").
 ///
@@ -659,10 +659,10 @@ fn plugin_report(name: &str, info: &PluginInfo, applied: Option<&HashSet<String>
 /// there that `serve` will auto-enable. Writes nothing.
 pub async fn plugins_to_migrate(
     conn: &mut PgConnection,
-    plugins_dirs: &[PathBuf],
+    path: impl Into<PluginPath>,
     disabled_plugins: &[String],
 ) -> Result<PluginSet> {
-    let discovered = crate::plugin::PluginRuntime::discover_plugins(plugins_dirs).await;
+    let discovered = crate::plugin::PluginRuntime::discover_plugins(path).await;
     let recorded: HashMap<String, i16> = if table_exists(conn, "plugin_status").await? {
         sqlx::query("SELECT name, status FROM plugin_status")
             .fetch_all(conn)
@@ -823,12 +823,13 @@ pub(crate) async fn refuse_plugin_problems<'a>(
 pub async fn run(
     lock: &mut MigrationLock,
     migrator: &Migrator,
-    plugins_dirs: &[PathBuf],
+    path: impl Into<PluginPath>,
     disabled_plugins: &[String],
 ) -> Result<Applied> {
     // Plugin problems first, so a refusal changes nothing, kernel half
     // included. (On a fresh database there is nothing applied to refuse.)
-    let before = plugins_to_migrate(lock.conn(), plugins_dirs, disabled_plugins).await?;
+    let path = path.into();
+    let before = plugins_to_migrate(lock.conn(), &path, disabled_plugins).await?;
     refuse_plugin_problems(
         lock.conn(),
         before.iter().map(|(name, (info, _))| (name.as_str(), info)),
@@ -837,7 +838,7 @@ pub async fn run(
     let kernel = run_kernel(lock, migrator).await?;
     // Read after the kernel half: on a fresh database `plugin_status` exists
     // only now.
-    let plugins = plugins_to_migrate(lock.conn(), plugins_dirs, disabled_plugins).await?;
+    let plugins = plugins_to_migrate(lock.conn(), &path, disabled_plugins).await?;
     let plugins = run_plugins(lock, &plugins)
         .await?
         .values()
@@ -850,13 +851,13 @@ pub async fn run(
 pub async fn read_report(
     database_url: &str,
     migrator: &Migrator,
-    plugins_dirs: &[PathBuf],
+    path: impl Into<PluginPath>,
     disabled_plugins: &[String],
 ) -> Result<Report> {
     let mut conn = PgConnection::connect(database_url)
         .await
         .context("failed to connect to PostgreSQL")?;
-    let plugins = plugins_to_migrate(&mut conn, plugins_dirs, disabled_plugins).await?;
+    let plugins = plugins_to_migrate(&mut conn, path, disabled_plugins).await?;
     let report = Report::read(&mut conn, migrator, &plugins).await;
     let _ = conn.close().await;
     report
