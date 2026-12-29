@@ -11,8 +11,9 @@
 //! `item_kind`. Only content, the default every listing shows, is known here,
 //! as the literal `kind = 0` of [`listable_predicate`], media by name
 //! ([`MEDIA_KIND`]), whose types have a source, comment ([`COMMENT_KIND`]),
-//! whose items have a host, menu link ([`MENU_LINK_KIND`]), whose items are
-//! in a menu, tile ([`TILE_KIND`]), whose types have a renderer, and translation
+//! whose items have a host, tag ([`TAG_KIND`]), whose items are in a
+//! category, menu link ([`MENU_LINK_KIND`]), whose items are in a menu, tile
+//! ([`TILE_KIND`]), whose types have a renderer, and translation
 //! ([`TRANSLATION_KIND`]), whose host is the item its words are of.
 //!
 //! The predicates are literal SQL text, never a bound parameter, so a generic
@@ -60,8 +61,15 @@ pub const TILE_KIND: &str = "tile";
 /// item by its own rule ([`crate::access::tile`]).
 pub const TILE_CODE: i16 = 6;
 
-/// The name of the tag kind: a category term, shown at its own page.
+/// The name of the tag kind (BG11 part 12), whose items are in a category
+/// (`item.category_id`) with their parents in `item_tag_parent`
+/// ([`crate::content::tag_kind`]), and are decided by a rule of their own
+/// ([`crate::access::tag`]).
 pub const TAG_KIND: &str = "tag";
+
+/// The code of the tag kind, as `item.kind` stores it: a row
+/// `20261231003300_item_kinds.sql` registers.
+pub const TAG_CODE: i16 = 2;
 
 /// The name of the profile kind: an account's profile, shown at `/user/{id}`.
 pub const PROFILE_KIND: &str = "profile";
@@ -93,10 +101,13 @@ pub const TRANSLATION_CODE: i16 = 8;
 pub const TRANSLATION_TYPE: &str = "translation";
 
 /// Whether a type of the kind `name` is the kernel's own, seeded on every site
-/// and offered to no editor: its items are made on another item or in a menu,
-/// never by themselves.
+/// and offered to no editor: its items are made on another item, in a menu or in
+/// a category, never by themselves.
 pub fn is_kernels_own(name: &str) -> bool {
-    matches!(name, COMMENT_KIND | MENU_LINK_KIND | TRANSLATION_KIND)
+    matches!(
+        name,
+        COMMENT_KIND | TAG_KIND | MENU_LINK_KIND | TRANSLATION_KIND
+    )
 }
 
 /// Whether an item of kind `kind` can be translated. A comment and a form

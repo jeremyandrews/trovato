@@ -890,16 +890,19 @@ parent lookup that a JSON array cannot give.
 - One new column, `item.category_id VARCHAR(32) REFERENCES category(id)`,
   NULL for every other kind: every tag query starts from the category, and
   the slug is unique per category.
-- Parents: a `parent` reference field to tags of the same category
-  (cardinality 1 when `hierarchy` is 1, unlimited when 2, absent when 0), and
-  the existing `category_tag_hierarchy` table, re-pointed at item ids and
-  renamed `item_tag_parent(tag_id, parent_id)` with its indexes, written by
-  `ItemService` in the same transaction from the field, as the field index is
+- Parents: a `parent` reference field to tags of the same category (the
+  type's field takes any number; the category's `hierarchy` refuses a second
+  parent when it is 1, and any parent when it is 0), and a new table,
+  `item_tag_parent(tag_id, parent_id, tenant_id)` with an index on
+  `parent_id`, written in the same transaction from the field by
+  `apply_row_effects` for every writer of a tag row, as the field index is
   written from `filter_values`. It is an index of the field, not a second
-  source of truth: a rebuild recomputes it from the fields.
+  source of truth: it can be recomputed from the fields, though no command
+  rebuilds it yet. Part 13 moves
+  the rows of `category_tag_hierarchy` into it and drops that table.
 - The slug stays unique per category: a unique partial index on
-  `(tenant_id, category_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
-  `WHERE kind = 2`, reading both stored shapes (a bare value and the older
+  `(category_id, tenant_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
+  `WHERE category_id IS NOT NULL` (only a tag has a category), reading both stored shapes (a bare value and the older
   `{"value": ...}` wrapper) as `gather/field_sql.rs` does, so a slug lookup is
   one index read with no new column.
 - Item ids are the tag ids, so every `CategoryReference` value, every gather
@@ -1146,7 +1149,7 @@ test covers it.
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
 | comment | today's rule exactly: the host is viewable, and the comment is published, or the viewer is its signed in author, or holds `administer comments`; no tap is asked for view, as today | host viewable and comments open, `post comments` | today's: `tap_comment_access` (Deny wins, then Grant), else own with `edit own comments` / `delete own comments`, or `administer comments` |
-| tag | today's category rule: `access content`; an owned category asks `tap_vocabulary_owner_access` | `administer categories` or the owner's answer | same |
+| tag | today's category rule: a published tag of a site wide category is seen by anyone, with no permission read; an owned category's by `administer categories`, the owner's declared permission or its `tap_vocabulary_owner_access` grant | `administer categories`; on a site wide category the term permission (`create category terms`); on an owned one the owner's answer or declared permission, never to the anonymous visitor | same, with `edit category terms` and `delete category terms` |
 | form submission | holders of `view <type> submissions` (on that site), and a signed in submitter for their own when the form grants `view own <type> submissions` (never the anonymous visitor, whose nil id authors every anonymous submission); nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
 | profile | the profile item: `access user profiles` or own; each field: its `visibility` | the kernel only, with the account | own, or `administer users` |
 
@@ -1215,9 +1218,9 @@ observe them on the scale fixture.
 | Moderation queue (by status, newest first) | `(tenant_id, status, created DESC, id) WHERE kind = 1` | Index Scan with keyset `(created, id) < ($c, $i)`, Limit |
 | Trust ladder: has the author 3 published comments | `(author_id, created) WHERE kind = 1 AND status = 1` | Index Only Scan, Limit 3 |
 | Tag by slug | the unique slug index above, queried with the same `COALESCE` expression | Index Scan, one row |
-| Tags of a category in order, 1,000,000 tags | `(category_id, trovato_field_numeric(COALESCE(fields->'weight'->'value', fields->'weight')), title, id) WHERE kind = 2` | Index Scan with keyset, Limit; `trovato_field_numeric` (the field index's IMMUTABLE reader) returns NULL for a value that is not a number instead of raising, so no stored value can make a write fail |
-| Tag autocomplete | `(category_id, lower(title) text_pattern_ops) WHERE kind = 2` | Index Scan on the prefix range, Limit 10 |
-| Children and descendants of a tag | `item_tag_parent (parent_id)` | Recursive CTE, one Index Scan per level; the work is proportional to the subtree, as today |
+| Tags of a category in order, 1,000,000 tags | `(category_id, tenant_id, COALESCE(trovato_field_numeric(COALESCE(fields->'weight'->'value', fields->'weight')), 0), title, id) WHERE category_id IS NOT NULL` | Index Scan with keyset, Limit; `trovato_field_numeric` (the field index's IMMUTABLE reader) returns NULL for a value that is not a number instead of raising, so no stored value can make a write fail |
+| Tag autocomplete | `(category_id, tenant_id, lower(title) text_pattern_ops) WHERE category_id IS NOT NULL` | Index Scan on the prefix range, Limit 10 |
+| Children and descendants of a tag | `item_tag_parent (parent_id)` | Recursive CTE, one index range per tag reached (asked as a subquery of each, so no plan joins the whole table); the work is proportional to the subtree, as today. Measured by `tag_items_plan_test` on 10,000 tags: 0.2 ms by slug, 0.6 to 0.8 ms for a page of 50 in order at any depth, 0.1 ms by prefix, 4 ms for a subtree of 1,111 |
 | Items holding a tag (tag page), newest first | `item_tag_index (tag_id, created DESC, item_id)` | Index Scan with keyset `(created, item_id) < ($c, $i)`, Limit 50, then the access check; the entries visited are bounded by the page for a common and a rare tag alike, and no total is counted |
 | Submissions of a form, newest first, 10,000,000 rows | `(tenant_id, type, created DESC, id) WHERE kind = 3` | Index Scan with keyset, Limit 50 |
 | Submission count, total quota | `item_aggregate` | one row |
@@ -1763,6 +1766,33 @@ every kind is an item.
     Depends on: 9.
 
 12. **Tag items: the kind in `ItemService` (BG11m).**
+    **Built (BG11p12):** `crates/kernel/src/content/tag_kind.rs`,
+    `crates/kernel/src/access/tag.rs`. Differs from the scope below in five
+    ways. `item_tag_parent(tag_id, parent_id, tenant_id)` is a new table,
+    written from the `parent` field by `apply_row_effects` for every writer of
+    a tag row; `category_tag_hierarchy` is untouched, and part 13 moves its
+    rows. A change of parents locks the category's row before it reads the
+    tree, so no cycle is stored, not by two changes at once either; a parent
+    must be a tag of the same category on the same site, and the category's
+    `hierarchy` gives how many. The three partial indexes are on
+    `category_id IS NOT NULL` (kept to tags by the check
+    `item_category_of_kind`), not `kind = 2`, and lead with
+    `(category_id, tenant_id)`: the foreign key's cascade asks for
+    `category_id = $1` alone, and every read keeps its site. The tag rule is
+    today's category rule, which reads no `access content`: a published tag
+    of a site wide category is seen by anyone, and the term permissions
+    (`create category terms` and the others) write a site wide category's
+    tags, as the categories admin admits. And the term taps already fired on
+    `main` (B611a); tag item writes send them with the same payload. A tag has
+    no author: the anonymous account stands in. A write to an owned category
+    names its owner as the owner route does, by the route's key
+    (`NewTag::owner_key`), which the owner plugin resolves; a write that names
+    none asks with the stored owner id. A tag write is otherwise judged as
+    every item write: the fields its writer may not edit are kept, no file the
+    writer may not view is attached, and the fields are checked again against
+    the locked row. Every tag write locks the category before the tag's row,
+    config import too. A tag is translatable, as the translation kind (BG167)
+    holds. The text below is the part as first planned.
     Scope: `item.category_id`, the `tag` type seeded, `category.tag_type`,
     the `parent` field and `item_tag_parent` written in the transaction,
     the slug and ordering indexes, the tag Kind rule (today's category rule,
@@ -1772,8 +1802,10 @@ every kind is an item.
     Tests first: `crates/kernel/tests/tag_items_test.rs`: tag items with
     several parents in a hierarchy 2 category; a parent from another category
     refused; a duplicate slug refused; descendants through `item_tag_parent`;
-    a recording plugin receives `tap_categories_term_insert` (never fired on
-    `main`); an owned category's access answer applies.
+    a recording plugin receives `tap_categories_term_insert` (it fired on
+    `main` already, from the tag writers of B611a; the test holds the tag
+    item writes to the same payload); an owned category's access answer
+    applies.
     Depends on: 1, 5, 6, 7.
 
 13. **Tags move (BG11n).**

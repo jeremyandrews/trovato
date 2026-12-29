@@ -323,6 +323,9 @@ pub(crate) enum Place<'a> {
     /// A menu link, in this menu of the site
     /// ([`crate::content::menu_link_kind`]).
     Menu(&'a str),
+    /// A tag, in this category of the site
+    /// ([`crate::content::tag_kind`]).
+    Category(&'a str),
 }
 
 /// The revisions of an item's Live history, as a predicate over
@@ -643,22 +646,23 @@ impl Item {
     ) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
-        let (host, thread, menu) = match place {
-            Some(Place::Host(host, thread)) => (Some(host), Some(thread), None),
-            Some(Place::Menu(menu)) => (None, None, Some(menu)),
-            None => (None, None, None),
+        let (host, thread, menu, category) = match place {
+            Some(Place::Host(host, thread)) => (Some(host), Some(thread), None, None),
+            Some(Place::Menu(menu)) => (None, None, Some(menu), None),
+            Some(Place::Category(category)) => (None, None, None, Some(category)),
+            None => (None, None, None, None),
         };
 
         // Insert item (without current_revision_id first)
         sqlx::query(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name, category_id)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
                     $12, $13, $15,
-                    CASE WHEN $17::uuid IS NULL AND $19::text IS NULL THEN
+                    CASE WHEN $17::uuid IS NULL AND $19::text IS NULL AND $20::text IS NULL THEN
                         COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))
-                    END, $17, $18, $19)
+                    END, $17, $18, $19, $20)
             "#,
         )
         .bind(item_id)
@@ -691,6 +695,9 @@ impl Item {
         // A menu link's menu. It is kept until somebody deletes it, whatever its
         // author's default is: it is the site's.
         .bind(menu)
+        // A tag's category (BG11 part 12). A tag is the site's too, so it has no
+        // retention either.
+        .bind(category)
         .execute(&mut **tx)
         .await
         .context("failed to insert item")?;
@@ -1175,21 +1182,29 @@ impl Item {
 
         // It leaves the counts first, in this transaction.
         let freed = crate::aggregate::release(tx, &[id]).await?;
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM item WHERE id = $1{}",
+        // The tags it was a parent of (BG11 part 12), read in the statement's
+        // own snapshot, before the cascade takes their edges.
+        let (deleted, children): (bool, Vec<Uuid>) = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH gone AS (DELETE FROM item WHERE id = $1{} RETURNING id) \
+             SELECT EXISTS (SELECT 1 FROM gone), \
+                    ARRAY(SELECT tag_id FROM item_tag_parent WHERE parent_id = $1)",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await
         .context("failed to delete item")?;
-        if result.rows_affected() > 0 {
+        if deleted {
             // Its comments went with it, and their counts go too.
             crate::content::comment_kind::release_hosts(tx, &[id]).await?;
+            // Its children lose it as a parent, in their field too.
+            if !children.is_empty() {
+                crate::content::tag_kind::forget_parent(tx, &children).await?;
+            }
         }
         freed.recount(tx).await?;
 
-        Ok((result.rows_affected() > 0).then_some(translations))
+        Ok(deleted.then_some(translations))
     }
 
     /// The ids of the translations of item `id`.
