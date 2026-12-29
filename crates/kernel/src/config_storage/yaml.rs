@@ -193,6 +193,9 @@ pub struct ConfigOpResult {
     /// Per entity type, the ids an import into one site replaced because
     /// another site holds them.
     pub remapped: BTreeMap<String, usize>,
+    /// On a dry run, every change the import would make to the item types
+    /// it names ([`super::preview::item_type_changes`]).
+    pub changes: Vec<super::preview::TypeChange>,
 }
 
 impl ConfigOpResult {
@@ -928,6 +931,7 @@ async fn import_set(
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
+    validate_removed_fields(pool, &parsed, &mut failures).await;
     // An `env:` value is the operator's, never resolved into a site's row.
     let no_env = |_: &str| None;
     let env: &SecretLookup = if site.is_some() { &no_env } else { env };
@@ -957,6 +961,13 @@ async fn import_set(
     }
 
     if dry_run {
+        for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+            if let Some(item_type) = pe.entity.as_item_type() {
+                result
+                    .changes
+                    .extend(super::preview::item_type_changes(pool, item_type).await?);
+            }
+        }
         for (entity_type, entities) in &parsed {
             if !entities.is_empty() {
                 result.counts.insert(entity_type.clone(), entities.len());
@@ -2376,6 +2387,71 @@ fn validate_item_comment_modes(
                     "comment_mode '{mode}' is not one of inherit, open, closed or hidden"
                 ),
             });
+        }
+    }
+}
+
+/// Fail every item type file that would drop a field holding values: an
+/// import never deletes content ([`crate::content::type_import`]). Read
+/// before the first write, so the whole set stops; the write itself checks
+/// again under the type's lock.
+async fn validate_removed_fields(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let site = crate::tenant_scope::site_host_tenant();
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(item_type) = pe.entity.as_item_type() else {
+            continue;
+        };
+        let stored = match site {
+            Some(site) => ItemType::find_own(pool, site, &item_type.type_name).await,
+            None => ItemType::find_network(pool, &item_type.type_name).await,
+        };
+        let stored = match stored {
+            Ok(Some(stored)) => stored,
+            Ok(None) => continue,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!("failed to read the stored type: {e:#}"),
+                });
+                continue;
+            }
+        };
+        let removed =
+            crate::content::type_import::removed_fields(&stored.settings, &item_type.settings);
+        if removed.is_empty() {
+            continue;
+        }
+        match crate::content::type_import::count_holding_in(
+            pool,
+            site,
+            &item_type.type_name,
+            &removed,
+        )
+        .await
+        {
+            Ok(counts) => {
+                for field in &removed {
+                    let count = counts.get(field).copied().unwrap_or(0);
+                    if count > 0 {
+                        failures.push(ConfigImportFailure {
+                            filename: pe.filename.clone(),
+                            error: crate::content::type_import::held_message(
+                                &item_type.type_name,
+                                field,
+                                count,
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!("failed to count the values of the removed fields: {e:#}"),
+            }),
         }
     }
 }

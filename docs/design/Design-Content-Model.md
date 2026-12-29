@@ -13,8 +13,8 @@ per field.
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
 > the comment and category sections below describe the current code, and that
 > document describes the target. Field constraints (part 1 of its plan), rules
-> across fields (part 2) and unique fields (part 4a) are in the field
-> validation section.
+> across fields (part 2), the admin screens and editable types (part 3) and
+> unique fields (part 4a) are in the field validation section.
 
 ---
 
@@ -74,6 +74,7 @@ them with the type.
 | `host_id` | UUID | A comment's host, the item it is on, or a translation's original. References `item(id)` and goes with it. NULL for every other kind, which a check (`item_host_by_kind`) holds. |
 | `menu_name` | VARCHAR(64) | The menu a menu link item is in, by the name of its `menu` record. NULL for every other kind, which a check holds. |
 | `thread` | TEXT | A comment's place in its host's thread: one segment per level joined by `.`, so that keys sort into thread order. NULL for every other kind. |
+| `category_id` | VARCHAR(32) | A tag's category. References `category(id)`, and goes with it. NULL for every other kind, which a check constraint keeps. |
 
 ### Item kinds
 
@@ -149,6 +150,33 @@ moderation screen, mail and votes. `comment`, the name of the table comments
 were in, is a view with its columns that refuses every write. The search vector
 of an item holds the words of the comments a visitor of it sees. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
+
+### Tag items
+
+A category tag can be stored as an item of the kernel's type `tag` (kind
+`tag`, code 2) in its category (`item.category_id`; a category names its tag
+type in `category.tag_type`, `tag` by default): its title is the label, its
+fields are `description`, `weight`, `slug` and `parent` (the tags of the same
+category it is under). `ItemService::create_tag`, `update_tag`, `delete_tag`,
+`tag_by_slug`, `tags_in_order`, `tags_by_prefix`, `tag_children` and
+`tag_and_descendant_ids` (`crate::content::tag_kind`) are its operations. A
+generic create refuses the type, because a tag needs its category; a generic
+edit or delete of a tag item is the tag's. The site still reads and writes the
+tags of `category_tag`; the tags move to items in part 13 of
+[everything-is-an-item.md](everything-is-an-item.md#tags-as-items).
+
+`item_tag_parent` holds one row per tag and parent, an index of the `parent`
+field written by every writer of an item row in the write's own transaction
+(`content::item_write::apply_row_effects`), so an import follows the same rules
+as the service: a parent is a tag of the same category on the same site, a
+flat category takes none and one of `hierarchy` 1 at most one, and no change
+makes a tag its own ancestor. A write that changes a tag's parents first locks
+its category's row, then reads the tree. A slug is unique in its category on
+its site (`idx_item_tag_slug`), refused as the `unique` code of the `slug`
+field. Deleting a tag leaves its children, without it as a parent, and the
+items holding it, as a delete of a `category_tag` row does. Tag items are Live
+only, are in no listing, and fire the category tag taps with today's payload,
+never the item taps.
 
 ### Media items
 
@@ -376,6 +404,33 @@ a rule names is refused until the rule is changed. A type whose
 `at_least_one` rule names the title, or whose title constraints are set, lets
 the item form, the JSON API and `trovato import` leave the title empty; the
 rules decide.
+
+**Set in the admin.** The field edit form offers a control for each
+constraint the field's type can hold (`constraints::applies`) and refuses what
+`constraints::definition_problems` refuses, beside the control; the content
+type edit form edits `settings.title_constraints` and `settings.rules`, one
+row per rule, checked row by row by `rules::type_problems`. A rule a plugin
+anchors on a field is judged too and is not edited there. A constraint items
+already stored break is allowed, and the form says how many items hold such a
+value; they keep it and still save while it is left alone. A site's own types
+(`administer site item types`) use the same forms.
+
+**Editable types.** Every type is editable whatever created it. A plugin's
+declaration (`tap_item_info`) is merged at every boot setting by setting
+(`content::declared`): beside each field it declared, the registry keeps the
+plugin's last declaration of it in the field's `settings.declared`, and beside
+the type the type's label, description and title label and the names of the
+fields declared, in the type's `settings.declared`. A setting (a top-level key
+of the field, one key of its `settings`, one constraint) still equal to the
+last declaration takes the plugin's new value; one that differs was changed by
+an administrator and stays. A field the plugin stops declaring stays, and the
+plugins page lists it. The record is bookkeeping: the registry strips it from
+every definition it reads, so no form, template or API sees it; config export
+leaves it out; a field edit and a config import keep the stored one. A config
+import replaces a type with the file's definition, lists what it would replace
+in `--dry-run` (`config_storage::preview`), and refuses to remove a field that
+any item holds a value in, an open stage revision and a translation included
+(`content::type_import`).
 
 **What is judged.** Every write path reaches `check_item`: `ItemService`
 create and update (the admin and item forms, the item JSON API, MCP, plugin
@@ -647,7 +702,20 @@ is the answer:
    allows), then `administer comments`, `edit any comment` or `delete any
    comment`, `edit own comments` or `delete own comments` for its signed in
    author, and `post comments` to create one. The SQL forms of the rule admit
-   no comment row, since nothing lists comment items yet. A menu link item
+   no comment row, since nothing lists comment items yet. A tag item (kind
+   `tag`, code 2) is decided by the tag rule (BG11 part 12,
+   `crate::access::tag`), today's category rule, after the same two stage
+   denials: a published tag of a site wide category is seen by anyone; a tag
+   of a category a plugin owns with `administer categories`, the permission
+   the owner's declaration names, or the owner plugin's grant
+   (`tap_vocabulary_owner_access`, `view`); an unpublished tag, which only an
+   import can store, with `administer categories` alone. To create, edit or
+   delete one, `administer categories`; otherwise, on a site wide category,
+   the operation's term permission (`create category terms`, `edit category
+   terms`, `delete category terms`), and on an owned one, for a signed in
+   viewer, the owner plugin's answer (`administer terms`: a Deny denies, a
+   Grant allows) or the owner's declared permission. The SQL forms of the rule
+   admit no tag row either. A menu link item
    (kind `menu_link`, code 7) is decided by the menu link rule (BG15 part 18,
    `crate::access::menu_link`), after the same two stage denials: to make,
    change or delete it, the viewer must hold the permission that changes the
