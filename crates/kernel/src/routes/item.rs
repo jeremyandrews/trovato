@@ -632,6 +632,26 @@ async fn own_address(
     }
 }
 
+/// Where the page of translation `id` is, for a `viewer` who may see it: its
+/// original's, in its language. `None` for anything else, a translation too that
+/// they may not see, whose original is no content and so has no page here, or
+/// whose language the site does not have now.
+async fn translation_address(state: &AppState, viewer: &UserContext, id: Uuid) -> Option<String> {
+    let shown = state.items().translation_shown_at(id, viewer).await;
+    let (original, language) = shown
+        .inspect_err(
+            |e| tracing::warn!(item_id = %id, error = %e, "a translation could not be read"),
+        )
+        .ok()??;
+    if original.kind != crate::content::kind::CONTENT_CODE
+        || original.stage_id != LIVE_STAGE_ID
+        || !state.known_languages().contains(&language)
+    {
+        return None;
+    }
+    Some(super::helpers::item_path_in(state, original.id, &language).await)
+}
+
 /// A permanent redirect to `address`.
 fn moved_to(address: String) -> Response {
     (
@@ -645,7 +665,7 @@ fn moved_to(address: String) -> Response {
 ///
 /// `/item/{id}` is content's address. An item of another kind answers 404, or
 /// redirects to its own address when it has one the viewer may open
-/// ([`own_address`]).
+/// ([`own_address`], [`translation_address`]).
 async fn view_item(
     State(state): State<AppState>,
     Extension(lang): Extension<ResolvedLanguage>,
@@ -679,8 +699,13 @@ async fn view_item(
                 )),
             };
         }
-        Ok(Some(item)) => state.items().view_loaded(item, &user).await,
-        Ok(None) => Ok(None),
+        Ok(Some(item)) => Box::pin(state.items().view_loaded(item, &user)).await,
+        // In a box: a rare answer that would otherwise take room on the stack
+        // of every page.
+        Ok(None) => match Box::pin(translation_address(&state, &user, id)).await {
+            Some(address) => return Ok(moved_to(address)),
+            None => Ok(None),
+        },
         Err(e) => Err(e),
     };
     let (mut item, render_outputs) = match viewed {
@@ -787,24 +812,25 @@ async fn view_item(
     // number of statements. The rendered fields, `referenced_files` and
     // `referenced_items` all read it.
     // Its media likewise, read once from the stage the page reads.
-    let page = resolve_page(
+    let page = Box::pin(resolve_page(
         &state,
         &user,
         Some(item.id),
         &item.fields,
         &content_type_fields,
         stage.as_slice(),
-    )
+    ))
     .await;
 
-    // Render fields through filter pipeline
+    // Render fields through filter pipeline. Boxed, as the files above: each is
+    // a large future, which held in this one takes its size from every page.
     // The item's fields through the display plan and the `full` lens.
     let crate::display::load::Rendered {
         tree: display,
         stylesheets: page_stylesheets,
         scripts: page_scripts,
         page_root,
-    } = crate::display::load::render(
+    } = Box::pin(crate::display::load::render(
         &state,
         &user,
         crate::display::load::Request {
@@ -820,7 +846,7 @@ async fn view_item(
             changed: Some(item.changed),
         },
         &page,
-    )
+    ))
     .await;
     let mut children_html = display.lens.html();
 
@@ -1126,8 +1152,14 @@ async fn view_item(
     }
     context.insert("available_translations", &translations);
 
-    super::helpers::inject_site_context_for(&state, &session, &user, &mut context, &item_path)
-        .await;
+    Box::pin(super::helpers::inject_site_context_for(
+        &state,
+        &session,
+        &user,
+        &mut context,
+        &item_path,
+    ))
+    .await;
 
     // The breadcrumb trail, walked from the address the item was asked at, or
     // from its canonical address when that was `/item/{uuid}` (so the item
@@ -1192,7 +1224,7 @@ async fn view_item(
     let item_html = format!("{launchers}{item_html}");
 
     // The comment thread, under the item. Empty when comments are disabled.
-    let comments_html = super::comment::render_thread(
+    let comments_html = Box::pin(super::comment::render_thread(
         &state,
         &session,
         &item,
@@ -1200,7 +1232,7 @@ async fn view_item(
         &canonical_path,
         query.comment.as_deref(),
         thread_place,
-    )
+    ))
     .await;
     let item_html = format!("{item_html}{comments_html}");
 

@@ -72,23 +72,33 @@ const HELD_ON_SITE: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.value
      WHERE i.type = $1 AND i.tenant_id = $3 \
         AND jsonb_typeof(r.fields) = 'object' AND jsonb_exists_any(r.fields, $2)";
 
-/// Whether `item_translation` is there: the content translation plugin's
-/// table, which a site without it lacks.
-const HAS_TRANSLATIONS: &str = "SELECT to_regclass('item_translation') IS NOT NULL";
-
-/// [`HELD`] for the translations of the type's items.
+/// [`HELD`] for the published translations of the type's items, each counted as
+/// the item it translates: the values a translation holds, and the titles it
+/// has of links ([`crate::content::translation::WORDS`]). The words of a removed
+/// translation are on no screen to be emptied, and stay stored whatever fields
+/// the type has.
 const HELD_TRANSLATED: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.value) \
-        FROM jsonb_each(t.fields) AS e WHERE e.key = ANY($2)) \
-     FROM item_translation t JOIN item i ON i.id = t.item_id \
+        FROM jsonb_each(w.held) AS e WHERE e.key = ANY($2)) \
+     FROM item i JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+        CROSS JOIN LATERAL (VALUES (t.fields), \
+            ((SELECT jsonb_object_agg(p.key, p.value -> 'title') FROM jsonb_each( \
+                CASE jsonb_typeof(t.fields -> '_words') WHEN 'object' \
+                THEN t.fields -> '_words' END) AS p))) AS w(held) \
      WHERE i.type = $1 \
-        AND jsonb_typeof(t.fields) = 'object' AND jsonb_exists_any(t.fields, $2)";
+        AND CASE WHEN jsonb_typeof(w.held) = 'object' \
+            THEN jsonb_exists_any(w.held, $2) ELSE FALSE END";
 
 /// [`HELD_TRANSLATED`] on one site (`$3`).
 const HELD_TRANSLATED_ON_SITE: &str = "SELECT i.id, (SELECT jsonb_object_agg(e.key, e.value) \
-        FROM jsonb_each(t.fields) AS e WHERE e.key = ANY($2)) \
-     FROM item_translation t JOIN item i ON i.id = t.item_id \
+        FROM jsonb_each(w.held) AS e WHERE e.key = ANY($2)) \
+     FROM item i JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+        CROSS JOIN LATERAL (VALUES (t.fields), \
+            ((SELECT jsonb_object_agg(p.key, p.value -> 'title') FROM jsonb_each( \
+                CASE jsonb_typeof(t.fields -> '_words') WHEN 'object' \
+                THEN t.fields -> '_words' END) AS p))) AS w(held) \
      WHERE i.type = $1 AND i.tenant_id = $3 \
-        AND jsonb_typeof(t.fields) = 'object' AND jsonb_exists_any(t.fields, $2)";
+        AND CASE WHEN jsonb_typeof(w.held) = 'object' \
+            THEN jsonb_exists_any(w.held, $2) ELSE FALSE END";
 
 /// Lock every item of a type (`$1`) until the transaction ends: a write to
 /// one, or a new revision of one (whose foreign key shares the item's lock),
@@ -160,13 +170,7 @@ pub async fn count_holding(
         None => (HELD, HELD_TRANSLATED),
     };
     gather_held(&mut *conn, live, site, item_type, fields, &mut held).await?;
-    let translations: bool = sqlx::query_scalar(HAS_TRANSLATIONS)
-        .fetch_one(&mut *conn)
-        .await
-        .context("failed to look for item translations")?;
-    if translations {
-        gather_held(&mut *conn, translated, site, item_type, fields, &mut held).await?;
-    }
+    gather_held(&mut *conn, translated, site, item_type, fields, &mut held).await?;
     Ok(held
         .into_iter()
         .map(|(field, items)| (field, i64::try_from(items.len()).unwrap_or(i64::MAX)))

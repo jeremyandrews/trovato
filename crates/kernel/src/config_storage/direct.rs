@@ -1491,9 +1491,11 @@ impl DirectConfigStorage {
 
     async fn load_item_translation(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let (item_id, language) = Self::split_translation_id(id)?;
-        let row: Option<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT item_id, language, title, fields FROM item_translation \
-             WHERE item_id = $1 AND language = $2",
+        let row: Option<TranslationRow> = sqlx::query_as(
+            "SELECT t.host_id AS item_id, t.language, t.title, t.fields, t.status, \
+                    o.fields AS original \
+             FROM item t JOIN item o ON o.id = t.host_id \
+             WHERE t.kind = 8 AND t.host_id = $1 AND t.language = $2",
         )
         .bind(item_id)
         .bind(&language)
@@ -1501,14 +1503,7 @@ impl DirectConfigStorage {
         .await
         .context("failed to load item translation")?;
 
-        Ok(row.map(|(item_id, language, title, fields)| {
-            ConfigEntity::ItemTranslation(ConfigItemTranslation {
-                item_id,
-                language,
-                title,
-                fields,
-            })
-        }))
+        Ok(row.map(TranslationRow::into_entity))
     }
 
     async fn delete_item_translation(&self, id: &str) -> Result<bool> {
@@ -1519,6 +1514,8 @@ impl DirectConfigStorage {
             change: TranslationChange::Remove,
             copied: false,
             at: None,
+            author: None,
+            source: None,
         };
         Ok(self.write_item_translation(&write).await?.changed)
     }
@@ -1552,46 +1549,23 @@ impl DirectConfigStorage {
         Ok(written)
     }
 
-    /// Every stored translation, for export.
-    ///
-    /// The table belongs to `trovato_content_translation`, so a site that has
-    /// never enabled it does not have the table at all. That is an empty export
-    /// rather than a failed one: config export walks every entity type, and one
-    /// absent plugin table must not stop a site exporting the rest.
+    /// Every stored translation, for export: those taken off the site too, with
+    /// a `status` of 0.
     async fn list_item_translations(
         &self,
         _filter: Option<&ConfigFilter>,
     ) -> Result<Vec<ConfigEntity>> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
-             WHERE table_schema = current_schema() AND table_name = 'item_translation')",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .context("failed to check for the item_translation table")?;
-        if !exists {
-            return Ok(Vec::new());
-        }
-
-        let rows: Vec<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT item_id, language, title, fields FROM item_translation \
-             ORDER BY item_id, language",
+        let rows: Vec<TranslationRow> = sqlx::query_as(
+            "SELECT t.host_id AS item_id, t.language, t.title, t.fields, t.status, \
+                    o.fields AS original \
+             FROM item t JOIN item o ON o.id = t.host_id \
+             WHERE t.kind = 8 ORDER BY t.host_id, t.language",
         )
         .fetch_all(&self.pool)
         .await
         .context("failed to list item translations")?;
 
-        Ok(rows
-            .into_iter()
-            .map(|(item_id, language, title, fields)| {
-                ConfigEntity::ItemTranslation(ConfigItemTranslation {
-                    item_id,
-                    language,
-                    title,
-                    fields,
-                })
-            })
-            .collect())
+        Ok(rows.into_iter().map(TranslationRow::into_entity).collect())
     }
 
     /// Replace one language's words with the file's, which is the complete
@@ -1610,9 +1584,12 @@ impl DirectConfigStorage {
                 title: &translation.title,
                 fields: &translation.fields,
                 machine_draft: None,
+                published: translation.status == 1,
             },
             copied: false,
             at: None,
+            author: None,
+            source: None,
         };
         match self.write_item_translation(&write).await {
             Ok(_) => Ok(()),
@@ -2846,6 +2823,30 @@ fn held_elsewhere(saved: sqlx::postgres::PgQueryResult, what: &str, id: &str) ->
         anyhow::bail!("{what} '{id}' is stored on another site or the network");
     }
     Ok(())
+}
+
+/// A translation with the fields of the item it translates.
+#[derive(sqlx::FromRow)]
+struct TranslationRow {
+    item_id: Uuid,
+    language: String,
+    title: String,
+    fields: serde_json::Value,
+    status: i16,
+    original: serde_json::Value,
+}
+
+impl TranslationRow {
+    /// The translation as a config file has it.
+    fn into_entity(self) -> ConfigEntity {
+        ConfigEntity::ItemTranslation(ConfigItemTranslation {
+            item_id: self.item_id,
+            language: self.language,
+            title: self.title,
+            fields: crate::content::translation::whole_links(&self.fields, &self.original),
+            status: self.status,
+        })
+    }
 }
 
 /// Row type for variable queries.

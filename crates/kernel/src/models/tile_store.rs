@@ -7,7 +7,7 @@
 //! [`TileConditions`], both written as tiles have always been written in
 //! forms, tools and files. This module reads and writes the pair, and says
 //! what such a setting or rule is stored as ([`settings_of`], [`rules_of`]).
-//! `20270101194843_incompatible_tiles_into_items.sql` said the same once, in
+//! `20270101231033_incompatible_tiles_into_items.sql` said the same once, in
 //! SQL, for the tiles there were; `tile_move_test` holds the two together.
 //!
 //! A change of the tile's words or settings is a revision of the item and
@@ -839,7 +839,11 @@ pub(crate) async fn free_name(
         }
         let suffix = format!("_{next}");
         let room = MACHINE_NAME_CHARS - suffix.len();
-        name = machine_name.chars().take(room).chain(suffix.chars()).collect();
+        name = machine_name
+            .chars()
+            .take(room)
+            .chain(suffix.chars())
+            .collect();
     }
     Ok(name)
 }

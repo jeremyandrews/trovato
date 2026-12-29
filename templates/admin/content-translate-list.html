@@ -3,7 +3,8 @@
 
 {#- The translations an item has, one row per site language, each linking to
     the screen that writes it. Context: item, languages, default_language,
-    translations (pairs of language and translated title), item_id, flash
+    translations (pairs of language and translated title), removed (the
+    languages whose translation was removed, its words kept), item_id, flash
     (rendered by the shell). -#}
 
 {% block page_title %}{{ t(s="Translations: {title}", title=item.title) }}{% endblock page_title %}
@@ -44,6 +45,10 @@
                     <td>{{ translated_title }}</td>
                     <td>{{ t(s="Translated") }}</td>
                     <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Edit the {language} translation", language=language_names[language] | default(value=language)) }}</a></td>
+                    {% elif language in removed %}
+                    <td></td>
+                    <td>{{ t(s="Removed, words kept") }}</td>
+                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Open the {language} translation", language=language_names[language] | default(value=language)) }}</a></td>
                     {% else %}
                     <td></td>
                     <td>{{ t(s="Not translated") }}</td>

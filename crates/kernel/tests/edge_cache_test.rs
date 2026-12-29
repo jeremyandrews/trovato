@@ -348,9 +348,8 @@ fn an_anonymous_item_page_is_public_with_site_and_item_tags() {
 fn a_gather_listing_carries_the_items_tag() {
     run_test(async {
         TEST_SERIAL.hold().await;
-        // `it`/`he` (non-default languages) apply a translation overlay this
-        // fixture has no `item_translation` table for (that table is owned by
-        // the `trovato_content_translation` plugin, not installed here), so
+        // `it`/`he` (non-default languages) apply a translation overlay, which
+        // needs the `trovato_content_translation` plugin, not installed here, so
         // this test reaches a `UrlPrefix` source without one: the *default*
         // language's own prefix, which needs `language_prefix_default` set
         // before the app is built (`AppState` snapshots it at construction,

@@ -605,6 +605,52 @@ const FIXTURE_LOCK: i64 = 0x0040_0000_0001;
 
 static PLUGIN_APP: tokio::sync::OnceCell<TestApp> = tokio::sync::OnceCell::const_new();
 
+/// A translation is on its original's page of the index, so a write of it
+/// queues the original and never the translation, which has no page.
+#[test]
+fn a_translation_queues_its_original() {
+    run_test(async {
+        // The index queue and the cron run that drains it are network-wide: a run in
+        // the other copy would take the rows this test asserts on.
+        QUEUE_TURN.hold().await;
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_content_translation")
+            .await;
+        let id = create_page(app, "Original", "Body", 1, LIVE_STAGE_ID).await;
+        let clear = || async {
+            sqlx::query("DELETE FROM search_index_queue WHERE item_id = $1")
+                .bind(id)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        let items = app.state.items();
+        let words: Value = json!({ "field_body": { "value": "Corpo", "format": "plain_text" } });
+        for title in ["Originale", "Cambiato", ""] {
+            clear().await;
+            if title.is_empty() {
+                assert!(items.delete_translation(id, "it").await.unwrap());
+            } else {
+                items
+                    .translate(id, "it", title, &words, &admin())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                queued_row(&app.db, id).await,
+                Some((1, "item".to_string())),
+                "the original, after {title:?}"
+            );
+            let translation: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE host_id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(queued_row(&app.db, translation).await, None, "{title:?}");
+        }
+    });
+}
+
 /// A fresh plugins directory holding a copy of each of [`PLUGINS`].
 fn plugins_dir() -> PathBuf {
     let parent = std::env::temp_dir().join(format!("trovato-b218-{}", Uuid::now_v7().simple()));

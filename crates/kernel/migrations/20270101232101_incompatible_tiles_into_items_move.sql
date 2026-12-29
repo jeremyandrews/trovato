@@ -1,7 +1,7 @@
 -- no-transaction
 -- Tiles become items, 2 of 3: the move itself (BG15 part 15).
 --
--- Runs the procedure of `20270101194843_incompatible_tiles_into_items.sql`,
+-- Runs the procedure of `20270101231033_incompatible_tiles_into_items.sql`,
 -- 10,000 tiles a batch, each batch committed on its own. A procedure may commit
 -- only when nothing holds a transaction around it, so this `CALL` is alone in a
 -- file that sqlx runs outside one.

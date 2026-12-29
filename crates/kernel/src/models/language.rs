@@ -249,14 +249,23 @@ impl Language {
         }
 
         // Check for referencing items
-        let item_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE language = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .context("failed to count items referencing language")?;
+        let (item_count, translations): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE kind <> 8), COUNT(*) FILTER (WHERE kind = 8) \
+             FROM item WHERE language = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to count items referencing language")?;
 
         if item_count > 0 {
             anyhow::bail!("cannot delete language '{id}': {item_count} item(s) still reference it");
+        }
+        // Those taken off the site too: their words are kept.
+        if translations > 0 {
+            anyhow::bail!(
+                "cannot delete language '{id}': {translations} translation(s) are written in it"
+            );
         }
 
         // Check for referencing URL aliases

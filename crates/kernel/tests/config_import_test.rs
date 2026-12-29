@@ -1765,9 +1765,6 @@ async fn a_config_file_writes_a_content_translation() {
     let storage = db.storage();
     let item_id = "0193a5a0-0002-7000-8000-0000000000f1";
 
-    // The table belongs to `trovato_content_translation`, so a database with
-    // only the kernel's migrations does not have it.
-    create_item_translation_table(&db).await;
     seed_language(&db, "it", "Italian").await;
 
     let dir = TempConfigDir::new("itemtrans");
@@ -1807,15 +1804,13 @@ async fn a_config_file_writes_a_content_translation() {
 
 /// A translation of an item that does not exist is refused.
 ///
-/// `item_translation` has no foreign key to `item`, so without this check the
-/// file would import cleanly and produce a row nothing ever reads.
+/// The check names the file and the item, before the first write.
 #[tokio::test]
 async fn a_translation_of_a_missing_item_is_refused() {
     let db = ScratchDb::new("itemtransorphan").await;
     let storage = db.storage();
     let missing = "0193a5a0-0002-7000-8000-0000000000f2";
 
-    create_item_translation_table(&db).await;
     seed_language(&db, "it", "Italian").await;
 
     let dir = TempConfigDir::new("itemtransorphan");
@@ -1828,24 +1823,6 @@ async fn a_translation_of_a_missing_item_is_refused() {
     let refused = result.is_err();
     db.cleanup().await;
     assert!(refused, "a translation of a missing item must be refused");
-}
-
-/// Create the plugin-owned `item_translation` table on a scratch database.
-async fn create_item_translation_table(db: &ScratchDb) {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS item_translation (
-            item_id UUID NOT NULL,
-            language VARCHAR(12) NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            fields JSONB NOT NULL DEFAULT '{}',
-            created BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::bigint,
-            changed BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::bigint,
-            PRIMARY KEY (item_id, language)
-        )",
-    )
-    .execute(db.pool())
-    .await
-    .expect("create item_translation");
 }
 
 async fn seed_language(db: &ScratchDb, id: &str, label: &str) {

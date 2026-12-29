@@ -198,7 +198,8 @@ pub(crate) fn same_words(
     translation: &ConfigItemTranslation,
 ) -> bool {
     matches!(stored, Some(ConfigEntity::ItemTranslation(s))
-        if s.title == translation.title && s.fields == translation.fields)
+        if s.title == translation.title && s.fields == translation.fields
+            && s.status == translation.status)
 }
 
 /// Why a file's translation is refused, naming what it names: the text for
@@ -224,6 +225,7 @@ pub(crate) fn translation_refusal(
         | Refused::OfNoItem
         | Refused::Denied
         | Refused::Title
+        | Refused::LongTitle
         | Refused::Fields => {
             format!("item_translation of item {item_id} into '{language}': {refused}")
         }
@@ -252,9 +254,19 @@ pub struct ConfigItemTranslation {
     /// The translated title.
     pub title: String,
 
-    /// The translated field values, by field name.
+    /// The translated field values, by field name. A link is whole here, as in an
+    /// item's file, though only its title is the translation's.
     #[serde(default)]
     pub fields: serde_json::Value,
+
+    /// 1 when readers get the words, 0 for a translation that was removed from
+    /// the site. A file without it is of a published one.
+    #[serde(default = "published")]
+    pub status: i16,
+}
+
+fn published() -> i16 {
+    1
 }
 
 /// A managed file shipped by a config set: `file.<uuid>.yml`.

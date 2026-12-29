@@ -56,10 +56,6 @@ fn admin() -> UserContext {
 fn forget_item(app: &TestApp, id: Uuid) {
     let pool = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
         let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
             .bind(format!("/item/{id}"))
             .execute(&pool)

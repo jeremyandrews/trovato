@@ -76,15 +76,14 @@ async fn fixture(app: &TestApp) -> (String, Uuid, String) {
     let tag = Uuid::now_v7().simple().to_string();
     let original = format!("Original {tag}");
     let item = create_item(app, &original).await;
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, 'it', $2, '{\"field_note\": \"tradotto\"}'::jsonb)",
+    common::translate(
+        &app.db,
+        item,
+        "it",
+        &format!("Tradotto {tag}"),
+        serde_json::json!({"field_note": "tradotto"}),
     )
-    .bind(item)
-    .bind(format!("Tradotto {tag}"))
-    .execute(&app.db)
-    .await
-    .expect("record translation");
+    .await;
 
     let name = format!("transadmin_{tag}");
     let cookies = app

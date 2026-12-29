@@ -142,11 +142,7 @@ async fn page_of(app: &TestApp, item_type: &str, title: &str, body: &str) -> Pag
             .execute(&db)
             .await
             .ok();
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&db)
-            .await
-            .ok();
+        common::remove_translations(&db, id).await;
         items.delete(id, &admin()).await.ok();
         trovato_kernel::menu::navigation::invalidate_config_menus();
     });
@@ -604,15 +600,7 @@ fn the_italian_page_gets_italian_titles_and_labels() {
         let menu = format!("docs_{}", &Uuid::now_v7().simple().to_string()[20..]);
         let docs = docs_menu(app, &menu).await;
         for (page, title) in [(&docs.setup, "Configurare"), (&docs.install, "Installare")] {
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title, fields) \
-                 VALUES ($1, 'it', $2, '{}'::jsonb)",
-            )
-            .bind(page.id)
-            .bind(title)
-            .execute(&app.db)
-            .await
-            .unwrap();
+            common::translate(&app.db, page.id, "it", title, serde_json::json!({})).await;
         }
         trovato_kernel::menu::navigation::invalidate_config_menus();
         tile(app, "sidebar", &menu, "docs_tree").await;
@@ -800,15 +788,7 @@ fn opening<'a>(cards: &'a [DocsCard], title: &str) -> Option<&'a str> {
 }
 
 async fn translate(app: &TestApp, id: Uuid, title: &str, fields: serde_json::Value) {
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) VALUES ($1, 'it', $2, $3)",
-    )
-    .bind(id)
-    .bind(title)
-    .bind(fields)
-    .execute(&app.db)
-    .await
-    .unwrap();
+    common::translate(&app.db, id, "it", title, fields).await;
 }
 
 fn html(text: &str) -> serde_json::Value {

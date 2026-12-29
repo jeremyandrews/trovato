@@ -227,8 +227,12 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         return host_errors::ERR_ITEM_BACKGROUND_DENIED;
                     }
 
+                    // A translation is no item of its own to a plugin: its words
+                    // are `list-translations`'s.
                     let loaded = match Item::find_by_id(&pool, id).await {
-                        Ok(found) => found,
+                        Ok(found) => {
+                            found.filter(|i| i.kind != crate::content::kind::TRANSLATION_CODE)
+                        }
                         Err(e) => {
                             warn!(item_id = %id, error = %e, "get-item host function failed");
                             return host_errors::ERR_SQL_FAILED;
@@ -922,6 +926,7 @@ fn translation_error_code(e: &anyhow::Error) -> i32 {
             TranslationRefused::Language
             | TranslationRefused::OwnLanguage
             | TranslationRefused::Title
+            | TranslationRefused::LongTitle
             | TranslationRefused::Fields,
         ) => host_errors::ERR_PARAM_DESERIALIZE,
         None => write_error_code(e),

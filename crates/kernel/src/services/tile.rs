@@ -409,7 +409,7 @@ macro_rules! placed_tiles_sql {
     };
 }
 
-/// Without the translation plugin, whose table may not exist.
+/// Without the translation plugin, no translation is shown.
 const PLACED_TILES: &str =
     placed_tiles_sql!("NULL::text AS words_title, NULL::jsonb AS words_fields", "");
 
@@ -428,7 +428,6 @@ async fn placed_tiles(
 ) -> Result<Vec<PlacedTile>> {
     let ids: std::collections::BTreeSet<uuid::Uuid> =
         placements.iter().map(|p| p.tile_id).collect();
-    // The table of translations is the translation plugin's.
     let translated = render
         .state
         .is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
@@ -453,8 +452,10 @@ async fn placed_tiles(
         if let Some(title) = tile.words_title.take() {
             crate::content::translation::overlay_title(&mut tile.item.title, &title);
         }
-        if let Some(serde_json::Value::Object(words)) = tile.words_fields.take() {
-            crate::content::translation::overlay_fields(&mut tile.item.fields, words);
+        if let Some(words) = tile.words_fields.take()
+            && let Some(own) = render.state.content_types().get(&tile.item.item_type)
+        {
+            crate::content::translation::overlay_words(&mut tile.item.fields, &words, &own.fields);
         }
     }
     Ok(tiles)

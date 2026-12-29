@@ -1075,23 +1075,13 @@ fn every_joined_row_of_an_item_is_decided_from_its_fields() {
         let ids = vec![denied, shown];
         let pool = app().db.clone();
         common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM item_translation WHERE item_id = ANY($1)")
-                .bind(&ids)
-                .execute(&pool)
-                .await
-                .expect("remove the translations");
+            for id in ids {
+                common::remove_translations(&pool, id).await;
+            }
         });
         for id in [denied, shown] {
-            for language in ["de", "fr"] {
-                sqlx::query(
-                    "INSERT INTO item_translation (item_id, language, title, fields) \
-                     VALUES ($1, $2, 'b411', '{}'::jsonb)",
-                )
-                .bind(id)
-                .bind(language)
-                .execute(&app().db)
-                .await
-                .expect("insert a translation");
+            for language in ["he", "it"] {
+                common::translate(&app().db, id, language, "b411", serde_json::json!({})).await;
             }
         }
 
@@ -1171,15 +1161,7 @@ fn a_translation_does_not_open_a_docs_card_a_plugin_refuses() {
                 fields(audience, "English."),
             )
             .await;
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title, fields) \
-                 VALUES ($1, 'it', 'Guida', $2)",
-            )
-            .bind(id)
-            .bind(fields("everyone", "Italiano."))
-            .execute(&app.db)
-            .await
-            .unwrap();
+            common::translate(&app.db, id, "it", "Guida", fields("everyone", "Italiano.")).await;
             let link = MenuLink::create(
                 &app.db,
                 CreateMenuLink {
