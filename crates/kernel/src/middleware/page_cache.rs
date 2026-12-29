@@ -209,11 +209,18 @@ pub fn hit_response(entry: page::Entry, head: bool) -> Response {
     response.extensions_mut().insert(PageCacheHit);
     // The page was stored with a map: it may load tiles again.
     if entry.map {
-        response
-            .extensions_mut()
-            .insert(crate::middleware::security_headers::MapPolicy::tiles());
+        allow_map_tiles(&mut response);
     }
     response
+}
+
+/// Let a page with a map load its tiles: the one place outside the security
+/// headers layer that grants it
+/// (`security_headers::tests::only_the_kernel_marks_a_map_page`).
+fn allow_map_tiles(response: &mut Response) {
+    response
+        .extensions_mut()
+        .insert(crate::middleware::security_headers::MapPolicy::tiles());
 }
 
 /// What [`PageCache::store`] is given for a finished response.
@@ -327,9 +334,7 @@ pub fn mark_response(response: &mut Response, sandboxed: bool, map: bool) {
             .insert(crate::middleware::security_headers::SandboxedDocument);
     }
     if map {
-        response
-            .extensions_mut()
-            .insert(crate::middleware::security_headers::MapPolicy::tiles());
+        allow_map_tiles(response);
     }
 }
 

@@ -52,6 +52,10 @@ jobs:
   lean:
     name: Lean proofs and differential test
     runs-on: ubuntu-latest
+    # Read access to the CI mirror the Redis service image comes from.
+    permissions:
+      contents: read
+      packages: read
     # BUDGET: expected time plus half, to catch a hang. A cold run spends most
     # of its time building the kernel's test target; the Lean build takes
     # under a minute. The nightly million cases add about four minutes, and
@@ -189,6 +193,10 @@ jobs:
     name: Page cache differential test, a million cases
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
+    # Read access to the CI mirror the Redis service image comes from.
+    permissions:
+      contents: read
+      packages: read
     # BUDGET: 200,000 cases took 50 minutes locally, so a million expect about
     # 250. Expected time plus half would pass the 360 minutes a hosted job may
     # run, so it gets 355, just under that cap, to catch a hang.
