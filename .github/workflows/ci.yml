@@ -70,12 +70,22 @@ on:
     - cron: "17 3 * * *"
 
 # A new push to a pull request cancels that pull request's older run (B575ar).
-# Every other event's group is its own run: a group shared by ref would keep
-# one waiting run and drop the others, so commits on `main` would lose their
-# CI. No other workflow's group starts with `ci-run-`, and the workflows this
-# one calls have none (scripts/ci-scripts-test.sh checks all of it).
+#
+# Pushes to `main` share one group (B575bv): the run that is going finishes,
+# the newest commit's run waits, and GitHub drops (cancels) a run that was
+# waiting when a newer one arrives. So some commits on `main` get no full run
+# of their own; a full run each put hours of jobs in the queue every pull
+# request waits in. The running one is never cancelled: with frequent merges
+# `main` would then never finish a run. What reads a commit's run copes with a
+# dropped one, and a release needs a green run on its own commit, dispatched
+# if it was dropped (docs/testing-ci.md, "What a new push cancels";
+# docs/RELEASING.md).
+#
+# Every other event, a dispatch or the nightly run, has a group of its own.
+# No other workflow's group starts with `ci-run-`, and the workflows this one
+# calls have none (scripts/ci-scripts-test.sh checks all of it).
 concurrency:
-  group: ci-run-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ci-run-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && 'main' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -98,6 +108,45 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Whether this run needs Coverage and the Theme accessibility checks, the
+  # two costliest groups of jobs (111 and 143 of a full run's 552 job minutes,
+  # run 52307350749). The one place that decides: the rule, its reasons and its
+  # tests are crates/ci-tools/src/changed_jobs.rs, and docs/testing-ci.md,
+  # "What a pull request may skip", has the evidence. Any event but a pull
+  # request answers yes to both, and so does a list of files that cannot be
+  # read or is cut short. The jobs skip on the answer `false` alone, so if
+  # this job fails they all run.
+  changes:
+    name: Which checks this change needs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    # Catches a hang only: a build of crates/ci-tools and one git diff.
+    timeout-minutes: 15
+    outputs:
+      coverage: ${{ steps.decide.outputs.coverage }}
+      themes: ${{ steps.decide.outputs.themes }}
+    steps:
+      # A pull request's checkout is its merge commit; the base is its first
+      # parent, one commit deeper.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      # No rust-cache step, as in the macOS job: the crate compiles faster than
+      # a cache restores.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Decide from the changed files
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          . ./scripts/ci-tools-bin.sh
+          ci_tools_build
+          "$CI_CHANGED_JOBS" "$EVENT" "$CHANGED_FILES"
+
   fmt:
     if: github.event_name != 'schedule'
     name: Format
@@ -1453,13 +1502,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # On every pull request, like every other job here (B371). The report is
-  # not a gate, but the job is: it builds and runs every test under
-  # instrumentation, and it turned main red where no pull request could see
-  # it. Run only after a merge, it failed on every push to main from 3996973c
-  # (BG16, 2026-11-28) on: the runner's disk filled up (MinIO refusing writes
-  # with "storage full", then `ld` dying with a Bus error), while every pull
-  # request in that time showed green.
+  # On every push to main, and on a pull request that changes something that
+  # can break this job itself (B575bv): a workflow, a CI script or its
+  # configuration, crates/ci-tools, the toolchain, .cargo/, a Cargo.toml, a
+  # Cargo.lock or a build.rs. The `changes` job decides
+  # (crates/ci-tools/src/changed_jobs.rs). The tests it runs are the Test
+  # shards' and Unit tests', which run on every pull request.
+  #
+  # Why such a pull request still runs it (B371): the report is not a gate,
+  # but the job is. It builds and runs every test under instrumentation, and
+  # it turned main red where no pull request could see it. Run only after a
+  # merge, it failed on every push to main from 3996973c (BG16, 2026-11-28)
+  # on: the runner's disk filled up (MinIO refusing writes with "storage
+  # full", then `ld` dying with a Bus error), while every pull request in that
+  # time showed green. From B371 to B575bv it ran on every pull request, at
+  # 111 job minutes each. A failure only instrumentation shows, a disk that
+  # fills or a test too slow under it, can now show first on main.
   #
   # As many shards as the Test job (six since B619a), split by the same
   # script (scripts/ci-test-shard.sh), and for the same reason: one runner cannot
@@ -1475,7 +1533,9 @@ jobs:
   # .config/ci-test-weights.txt). With an equal share it ended 3 to 4 minutes
   # after the median shard and was the slowest in three runs of four.
   coverage:
-    if: github.event_name != 'schedule'
+    needs: changes
+    # Skipped on the answer `false` alone, so it runs when `changes` failed.
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.coverage != 'false' }}
     name: Coverage (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
@@ -1783,12 +1843,14 @@ jobs:
     if: github.event_name != 'schedule'
     name: Plugin Build Parity Guard
     runs-on: ubuntu-latest
-    # Coverage runs only on pushes to main, so a pull request never shows it.
     # Before B235 the Test and Coverage jobs each kept a hand-written list of
     # the WASM plugins to build; B218 added two to the Test job's alone, and
-    # Coverage failed on every push to main with no pull request ever red. Both
-    # now call scripts/ci-build-plugins.sh, and this job fails a pull request
-    # whose workflow stops doing that or keeps a plugin list of its own. It
+    # Coverage, which then ran only on pushes to main, failed on every one with
+    # no pull request ever red. Both now call scripts/ci-build-plugins.sh, and
+    # this job fails a pull request whose workflow stops doing that or keeps a
+    # plugin list of its own. Coverage runs on a pull request that changes a
+    # workflow or that script (see the coverage job), and this job runs on
+    # every one. It
     # reads files and builds nothing, so it costs seconds rather than the
     # Coverage job's forty minutes.
     steps:
@@ -2238,8 +2300,17 @@ jobs:
   # new theme gets its own jobs without an edit here. The demo site each is
   # checked on is its manifest's `demo_site`, which the manifest test
   # resolves for every theme before any part starts.
+  #
+  # A pull request skips this job and the parts when every file it changes is
+  # on the list of paths proven unable to change a theme (B575bv); the
+  # `changes` job decides, any other path runs them all, and the last job
+  # says when they were skipped. `a11y-kernel` is built all the same, for the
+  # administration's checks.
   theme-a11y-themes:
     name: Theme accessibility themes
+    needs: changes
+    # Skipped on the answer `false` alone, so it runs when `changes` failed.
+    if: ${{ !cancelled() && needs.changes.outputs.themes != 'false' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -2282,6 +2353,9 @@ jobs:
   theme-a11y:
     name: Theme accessibility (${{ matrix.theme }}, ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }})
     needs: [theme-a11y-themes, a11y-kernel]
+    # Said outright: the default also asks for the success of `changes`, which
+    # theme-a11y-themes waits for, and these run when that job failed.
+    if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' && needs.a11y-kernel.result == 'success' }}
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
@@ -2392,10 +2466,12 @@ jobs:
 
   # The one result to look for, or to require: every part of every theme
   # passed, and between them a theme's parts ran each of its tests once. The
-  # list they are held to is read here afresh, not from the parts.
+  # list they are held to is read here afresh, not from the parts. Or the
+  # `changes` job said none of them was needed: then it passes and its summary
+  # says so. A part skipped for any other reason fails it.
   theme-a11y-all:
     name: Theme accessibility
-    needs: [theme-a11y-themes, a11y-kernel, theme-a11y]
+    needs: [changes, theme-a11y-themes, a11y-kernel, theme-a11y]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
@@ -2403,14 +2479,15 @@ jobs:
       actions: read
     timeout-minutes: 15
     steps:
-      - name: Every part passed
-        env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "themes, kernel, parts: $RESULTS"
-          [ "$RESULTS" = "success success success" ] || { echo "::error::a Theme accessibility job did not pass"; exit 1; }
       - uses: actions/checkout@v5
-        if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' }}
+      - name: Every part passed, or none was needed
+        env:
+          RULE: ${{ needs.changes.outputs.themes }}
+          CHANGES: ${{ needs.changes.result }}
+          THEMES: ${{ needs.theme-a11y-themes.result }}
+          KERNEL: ${{ needs.a11y-kernel.result }}
+          PARTS: ${{ needs.theme-a11y.result }}
+        run: ./scripts/ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS"
       - uses: actions/setup-node@v5
         if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' }}
         with:

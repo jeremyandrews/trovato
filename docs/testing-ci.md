@@ -67,11 +67,13 @@ drill with the same image (`deploy/aws/scripts/test-restore-drill.sh`): a site
 with files is dumped, changed, restored to the moment of the dump into a second
 database and bucket, and checked.
 
-**Coverage**, six shards like the Test job, on every pull request as on every push to `main`.
-The number it reports gates nothing, but the job runs every test again under
-instrumentation and can fail like any other. It ran only after a merge until
-B371, and so failed on every push to `main` for two days while every pull
-request showed green. Shard 1 runs the library unit tests and shard 2 the
+**Coverage**, six shards like the Test job, on every push to `main` that
+gets a run, and on a pull request that changes something that can break the
+job itself ([below](#what-a-pull-request-may-skip)). The number it reports
+gates nothing, but the job runs every test again under instrumentation and can
+fail like any other. It ran only after a merge until B371, and so failed on
+every push to `main` for two days while every pull request showed green; from
+then until B575bv it ran on every pull request. Shard 1 runs the library unit tests and shard 2 the
 binary targets' (no doc tests), and every shard its share of the integration
 targets over six shards, through `scripts/ci-test-shard.sh`, once,
 building its own binaries. Shard 1's share is smaller than the others', to
@@ -104,9 +106,84 @@ default `success()`, so the budget steps still run after a failing guard.
 
 When a push to a pull request starts a CI run, that run cancels the pull
 request's older one, by the `concurrency` block of `ci.yml` (B575ar); a push
-the path filters skip starts none and cancels none. Runs on `main`, the nightly
-run and runs started by hand are never cancelled by another run and never wait
-for one: each has a group of its own.
+the path filters skip starts none and cancels none.
+
+Pushes to `main` share one group (B575bv). The run that is going always
+finishes, the newest commit's run waits for it, and a run that was already
+waiting is dropped, which GitHub shows as *cancelled* with no jobs. So `main`
+never has more than one CI run going and one waiting, and some commits on it
+never get a full run of their own: the next run tests them together with what
+came after. Before, every merge added a full run of about 550 job minutes to
+the queue. The nightly run and runs started by hand have a group each: they are
+never cancelled by another run and never wait for one.
+
+A dropped run is not a failure. To give its commit one anyway, dispatch CI on
+it; `--ref` takes a branch or a tag, so a commit that is no longer the head of
+`main` needs a branch for the moment:
+
+```sh
+git push origin <commit>:refs/heads/ci-<commit>
+gh workflow run ci.yml --ref ci-<commit> -f runs=0
+git push origin --delete ci-<commit>             # once the run has ended
+```
+
+What reads the CI run of a commit on `main`, and what each does with a dropped
+one:
+
+| Reader | A dropped run |
+|---|---|
+| The Flake gate dispatched on `main` (`scripts/ci-wait-prebuilt.sh`) | Takes a run dispatched on the same commit if there is one; otherwise ends at once, saying that the run was dropped, that no test failed and how to start one. |
+| The Flake gate's daily run | The same wait, and then it builds the tests itself, as for a commit with no run. |
+| `refresh-weights.yml` | Reads the last eight successful push runs, so it passes over a dropped one and reaches further back. |
+| `docker-publish.yml` | Reads no CI run. It cancels its own older run for a branch, as before. |
+| A release | Needs a finished, green CI run on the exact commit to be tagged; dispatch one if it was dropped ([RELEASING.md](RELEASING.md#3-the-gates)). |
+
+### What a pull request may skip
+
+Two groups of jobs take about half of a full run's job minutes: Theme
+accessibility (143 of 552 in run 52307350749) and Coverage (111). A pull request
+runs each only when its change can affect it (B575bv). The job *Which checks
+this change needs* (`changes` in `ci.yml`) decides, from the files the pull
+request's merge commit changes, by the rule in
+`crates/ci-tools/src/changed_jobs.rs`, and its summary gives the reasons. Any
+other event, `main` and a dispatched run included, runs both. So does a list
+of files that cannot be read, is empty, or holds fewer files than the pull
+request says it changes, and so does a failure of that job. Every other job
+runs on every pull request as before, the administration's accessibility
+checks and their kernel included.
+
+**Coverage** runs when a changed path is one of these: `.github/`, `scripts/`
+(the list of plugins the job builds is there), `.config/`, `.cargo/`,
+`crates/ci-tools/`, `docker/postgres/init/` (what `scripts/ci-database-role.sh`
+applies), `rust-toolchain.toml`, or any `Cargo.toml`, `Cargo.lock` or
+`build.rs`. Its tests are the ones the Test shards and Unit tests run, so what a
+pull request can no longer show is a failure that only instrumentation brings
+out: a disk that fills, a test too slow under it, a shard over its limit. Such
+a failure shows on `main`.
+
+**Theme accessibility** is skipped only when every changed path is on this
+list. One path that is not on it runs every part.
+
+| Path | Why it cannot change a theme's demo site or its checks |
+|---|---|
+| `crates/*/tests/` | Integration tests and their fixtures. None is among the files Cargo lists as inputs of the `trovato` binary (`target/debug/trovato.d`); the sources that include a fixture do so in unit tests. |
+| `crates/kernel-test-common/src/` | A development dependency only: not in `cargo tree -p trovato-kernel -e normal,build`, and not among the binary's inputs. |
+| `plugins/*/src/` | A plugin's Rust code is used only once compiled to WebAssembly. The theme jobs build and unpack no plugin and no compiled one is committed, and the kernel links none. The rest of a plugin's directory is not on the list: the kernel reads every manifest it finds on disk, and the templates, stylesheets and migrations of those enabled by default. A unit test fails if a theme job starts to use a plugin. |
+| `verification/`, `deploy/`, `docs/`, `changelog.d/` | Not among the binary's inputs, and neither the kernel, `tests/theme-a11y/` nor the demo content (`assets/demo/`) reads them. |
+| `*.md` at the root of the repository | The same. A crate's README is not on the list: two are compiled in. |
+| `.cargo/advisory-db-pin` | Read by the security audit's scripts alone. |
+
+To add a path, bring evidence of the same kind: that it is not in
+`target/debug/trovato.d`, and that nothing a theme job runs reads it. To see
+what the rule says of a list of files, one a line:
+
+```sh
+cargo run -q -p trovato-ci-tools --bin ci-changed-jobs -- --list files.txt
+```
+
+When the checks are skipped, the job `Theme accessibility` passes and its
+summary says so (`scripts/ci-theme-a11y-result.sh`). It still fails when a part
+failed, was cancelled, or was skipped for any other reason.
 
 ### Kubernetes schemas
 
@@ -896,7 +973,9 @@ those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
 re-run after the artifacts expired still works. When the CI run
 was cancelled, the gate ends with an error, whatever that run had uploaded
-(B575ar); the daily run builds instead. Such a build starts from Build
+(B575ar), and on `main`, where a waiting run is dropped when a newer commit
+arrives, the error says so ([above](#what-a-new-push-cancels)); the daily run
+builds instead. Such a build starts from Build
 tests' `Swatinem/rust-cache` entry when `main` has one (only a Build tests run
 on a hosted runner saves it), which the gate restores and never saves.
 rust-cache hashes every `CARGO` and `RUST` variable into its key, so

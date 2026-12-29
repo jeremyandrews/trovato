@@ -78,6 +78,23 @@ scripts/security-audit.sh --live        # live fetch: a release gates on today
 scripts/semver-check.sh                 # the SDK against the newest v* tag, as CI runs it
 ```
 
+CI must also have finished green on that exact commit, not on a later one. A
+commit on `main` may have no run of its own: when a newer commit is pushed while
+its run waits, GitHub drops the run and shows it as cancelled
+([testing-ci.md](testing-ci.md#what-a-new-push-cancels)). Look first, and
+dispatch CI on the commit if no line reads `completed success`:
+
+```sh
+sha=$(git rev-parse HEAD)
+gh run list --workflow=ci.yml --commit "$sha" \
+  --json databaseId,event,status,conclusion \
+  --jq '.[] | "\(.databaseId) \(.event) \(.status) \(.conclusion)"'
+# Only if it has no green run:
+git push origin "$sha:refs/heads/ci-$sha"
+gh workflow run ci.yml --ref "ci-$sha" -f runs=0
+git push origin --delete "ci-$sha"        # once that run has ended
+```
+
 CI runs the suite in six shards against a database each, so **CI green does
 not imply `cargo test --all` green**: two tests that contend for one fixture can
 land in different shards and never meet. Run the whole suite locally before

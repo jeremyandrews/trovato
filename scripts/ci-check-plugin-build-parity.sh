@@ -8,15 +8,15 @@
 # scripts/ci-build-plugins.sh, which holds the one list of them. Coverage ran
 # only on pushes to main when B218 added two plugins to the Test job's
 # hand-written list and not to Coverage's, so Coverage failed on every push to
-# main and no pull request was red (B235). Coverage runs on pull requests now
-# too, but a job that builds a different set fails only where it runs, and a
-# job's `if:` can change again. This check costs a second and builds nothing.
+# main and no pull request was red (B235). Coverage runs on few pull requests
+# (B575bv), and a job that builds a different set fails only where it runs.
+# This check costs a second and builds nothing.
 #
 # It fails when:
 #   - one of those jobs does not run ./scripts/ci-build-plugins.sh
 #     in a step without a step-level `if:` (a condition can skip the build
-#     exactly where it is needed, as on the pushes to main Coverage once
-#     alone ran on);
+#     exactly where it is needed, as on the pushes to main where Coverage
+#     mostly runs);
 #   - one of those jobs mentions wasm32-wasip1 anywhere else but the
 #     toolchain's `targets:` line, so none can build or copy a plugin of its
 #     own, however the names are spelled;

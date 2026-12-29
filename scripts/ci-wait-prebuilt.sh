@@ -9,7 +9,8 @@
 #                                        (the Flake gate's own workflow), its latest attempt;
 #                                        EVENT may be a comma-separated list, asked in order
 #                                        on each poll (`push,workflow_dispatch` on `main`,
-#                                        whose push run a Markdown-only commit skips)
+#                                        whose push run a Markdown-only commit skips); a
+#                                        cancelled run gives way to a later event's
 #
 # Options, before either form:
 #   --artifact NAME   wait for NAME rather than prebuilt-tests
@@ -41,7 +42,10 @@
 # hold its runner for a run nobody waits for (B575ar). The run itself is asked,
 # every third poll and before the wait ends, since a run cancelled before its
 # jobs were created lists no jobs, and one cancelled after Build tests lists
-# that job as a success.
+# that job as a success. On `main` that is no accident: a push's run that is
+# waiting when a newer commit is pushed is dropped, which GitHub reports as
+# cancelled (ci.yml's `concurrency`, B575bv). The message then says so, and
+# that CI dispatched on the commit gives it a run.
 set -euo pipefail
 
 repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}
@@ -80,10 +84,16 @@ stop_if_cancelled() {
     wait $!
   done
   if [ "$run_attempt" = cancelled ]; then
-    echo "::error::CI run $run was cancelled, so nothing is run from its $artifact artifact; re-run all of that run's jobs, then this job"
+    if [ -n "$pushed" ]; then
+      echo "::error::CI run $run was cancelled, so nothing is run from its $artifact artifact. No test failed: on main, a run that is waiting when a newer commit is pushed is dropped. For this commit's own run, dispatch CI on it (gh workflow run ci.yml --ref <a branch or tag at this commit> -f runs=0), then re-run this job"
+    else
+      echo "::error::CI run $run was cancelled, so nothing is run from its $artifact artifact; re-run all of that run's jobs, then this job"
+    fi
     exit 3
   fi
 }
+# Set when the run found is a push's: on `main`, one GitHub may have dropped.
+pushed=""
 # --or-build: the gate builds these binaries itself; say why, and stop.
 build_instead() {
   stop_if_cancelled "${asks:-3}"
@@ -99,9 +109,15 @@ if [ "${1:-}" = --sha ]; then
   while :; do
     run=""
     for e in ${event//,/ }; do
-      run=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=$e&per_page=1" \
-        --jq '.workflow_runs[0].id // ""' 2> /dev/null || true)
-      [ -n "$run" ] && break
+      found=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=$e&per_page=1" \
+        --jq '.workflow_runs[0] // empty | "\(.id) \(.conclusion // "")"' 2> /dev/null || true)
+      [ -n "$found" ] || continue
+      # The first run found, unless it was cancelled and a later event's was not.
+      if [ -z "$run" ] || [ "${found#* }" != cancelled ]; then
+        run=${found%% *}
+        if [ "$e" = push ]; then pushed=1; else pushed=""; fi
+      fi
+      if [ "${found#* }" != cancelled ]; then break; fi
     done
     [ -n "$run" ] && break
     n=$((n + 1))
