@@ -64,10 +64,12 @@ jobs:
     # 20,000 cases and about 35 minutes at a million, and the stage publish
     # test (B400f) takes about 40 seconds and about 55 minutes, so the
     # scheduled run expects about 215 minutes and gets 320.
-    # The page cache test (B400s) runs here at 20,000 cases (PC20K); its
+    # The page cache test (B400s) runs here at 20,000 cases, about five minutes
+    # (300 seconds locally, one test against a local Redis), so a pull request
+    # expects about 35 minutes and gets 55; its
     # nightly million runs in the page-cache job below, which has a budget of
     # its own.
-    timeout-minutes: ${{ github.event_name == 'schedule' && 320 || 45 }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 320 || 55 }}
     # The page cache test runs against a real Redis (database 12).
     services:
       redis:
@@ -187,8 +189,10 @@ jobs:
     name: Page cache differential test, a million cases
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    # BUDGET: expected time plus half, to catch a hang (PC1M).
-    timeout-minutes: PCBUDGET
+    # BUDGET: 200,000 cases took 50 minutes locally, so a million expect about
+    # 250. Expected time plus half would pass the 360 minutes a hosted job may
+    # run, so it gets 355, just under that cap, to catch a hang.
+    timeout-minutes: 355
     services:
       redis:
         image: ghcr.io/jeremyandrews/ci-mirror/redis:7
