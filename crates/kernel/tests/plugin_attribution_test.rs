@@ -783,9 +783,13 @@ async fn every_shipped_plugin_gets_every_permission_it_declares() {
     .await
     .unwrap();
     let stored = load_all(site.db.pool()).await.unwrap();
-    let mut unmet: std::collections::BTreeSet<(&str, &str)> = SHIPPED_PERMISSIONS
+    let mut unmet: std::collections::BTreeSet<(String, String)> = SHIPPED_PERMISSIONS
         .iter()
-        .flat_map(|(plugin, names)| names.iter().map(move |name| (*plugin, *name)))
+        .flat_map(|(plugin, names)| {
+            names
+                .iter()
+                .map(move |name| (plugin.to_string(), name.to_string()))
+        })
         .collect();
     // The kernel makes these for the content types the two plugins add.
     let of_types: Vec<String> = ["blog", "landing_page"]
@@ -803,7 +807,7 @@ async fn every_shipped_plugin_gets_every_permission_it_declares() {
                 stored.iter().any(|p| p.name == name && p.plugin == plugin),
                 "{plugin} lost {name}"
             );
-            let listed = unmet.remove(&(plugin.as_str(), name));
+            let listed = unmet.remove(&(plugin.clone(), name.to_string()));
             assert!(
                 listed || of_types.iter().any(|t| t == name),
                 "{plugin} declares {name}: add it to plugin/shipped_permissions.rs"
