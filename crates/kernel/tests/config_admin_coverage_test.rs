@@ -416,11 +416,15 @@ fn every_stock_plugin_declaring_settings_has_a_working_screen() {
         let handle = common::shared_runtime_handle();
         let app = std::thread::spawn(move || {
             handle.block_on(async {
+                // `edge_cache_test` enables one of them too, and switches it off.
                 let names: Vec<&str> = boot.iter().map(String::as_str).collect();
-                common::boot_with_plugins_enabled(&names, |config| {
-                    config.templates_dirs = vec![root.join("templates")];
-                    config.plugins_dirs = vec![root.join("plugins")];
-                })
+                common::plugin_turns::in_plugin_status_turns(
+                    &names,
+                    common::boot_with_plugins_enabled(&names, |config| {
+                        config.templates_dirs = vec![root.join("templates")];
+                        config.plugins_dirs = vec![root.join("plugins")];
+                    }),
+                )
                 .await
             })
         })
