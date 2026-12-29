@@ -7,23 +7,56 @@
 //! scheduler here never claims another test's timers, and handlers are Rust
 //! closures registered for that owner. The plugin side (`tap_timer`, the
 //! `timer` host interface and its capability) is in `timer_plugin_test.rs`.
+//!
+//! No test here measures how fast the machine is. A stall between a claim and
+//! its handler is the runner's, not the scheduler's, so the tests compare what
+//! happened with the schedule and with the other events that could have caused
+//! it, and they wait for a state rather than for a number of milliseconds. A
+//! plain sleep is left only where a slow machine cannot turn it into a
+//! failure: it gives a wrong scheduler time to show itself.
 
 mod common;
 
 use std::collections::HashMap;
+use std::future::{Future, ready};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use trovato_kernel::timer::{
-    FiredTimer, KernelHandler, MAX_ATTEMPTS, NOTIFY_CHANNEL, TimerRefused, TimerRequest,
-    TimerService, TimerSettings,
+    FiredTimer, KernelHandler, MAX_ATTEMPTS, NOTIFY_CHANNEL, SAFETY_RECHECK, TimerRefused,
+    TimerRequest, TimerService, TimerSettings,
 };
+
+/// How long to wait for something that must happen before calling it a hang.
+/// Twice the safety recheck, so a loop that only its recheck woke still gets
+/// to the assertion that says so.
+const HANG: Duration = Duration::from_secs(120);
+
+/// Look every 20 ms until `check` finds something, and return it.
+async fn eventually<T, F, Fut>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let until = tokio::time::Instant::now() + HANG;
+    loop {
+        if let Some(found) = check().await {
+            return found;
+        }
+        assert!(
+            tokio::time::Instant::now() < until,
+            "still waiting after {HANG:?}: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 /// An owner no other test uses.
 fn owner() -> String {
@@ -59,14 +92,14 @@ fn service(pool: &PgPool, owner: &str) -> Arc<TimerService> {
     timers
 }
 
-/// Every fire a handler saw: name, when it was due, when it was claimed,
-/// when the handler ran, and which service ran it.
+/// Every fire a handler saw: name, when it was due, when it was claimed, and
+/// which service ran it. Not when the handler ran: that says how busy the
+/// machine was, not what the scheduler did.
 #[derive(Debug, Clone)]
 struct Fire {
     name: String,
     run_at: DateTime<Utc>,
     fired_at: DateTime<Utc>,
-    seen_at: DateTime<Utc>,
     by: usize,
     attempt: i32,
 }
@@ -83,7 +116,6 @@ fn recorder(log: &Log, by: usize) -> KernelHandler {
                 name: t.name,
                 run_at: t.run_at,
                 fired_at: t.fired_at,
-                seen_at: Utc::now(),
                 by,
                 attempt: t.attempt,
             });
@@ -101,7 +133,7 @@ fn start(timers: &Arc<TimerService>) -> (CancellationToken, tokio::task::JoinHan
 
 async fn stop(token: CancellationToken, handle: tokio::task::JoinHandle<()>) {
     token.cancel();
-    tokio::time::timeout(Duration::from_secs(30), handle)
+    tokio::time::timeout(HANG, handle)
         .await
         .expect("the scheduler stops")
         .expect("the scheduler did not panic");
@@ -121,12 +153,38 @@ fn request(name: &str, run_at: i64) -> TimerRequest {
     }
 }
 
-/// Wait until `log` has at least `n` fires, or `limit` passes.
-async fn wait_for(log: &Log, n: usize, limit: Duration) {
-    let until = tokio::time::Instant::now() + limit;
-    while log.lock().unwrap().len() < n && tokio::time::Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+/// Wait until `log` has at least `n` fires.
+async fn wait_for(log: &Log, n: usize) {
+    eventually(&format!("{n} fires"), || {
+        ready((log.lock().unwrap().len() >= n).then_some(()))
+    })
+    .await;
+}
+
+/// Wait until the loop is asleep with nothing due before its safety recheck,
+/// and return when that recheck comes. A fire claimed before then was caused
+/// by something else.
+async fn asleep_until_recheck(timers: &TimerService) -> DateTime<Utc> {
+    eventually("the loop sleeps until its safety recheck", || {
+        let most = Utc::now() + chrono::Duration::seconds(50);
+        ready(timers.sleeping_until().filter(|at| *at > most))
+    })
+    .await
+}
+
+/// Tell every server a timer is due at `at`, as a write's own transaction does.
+async fn notify(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, at: DateTime<Utc>) {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(NOTIFY_CHANNEL)
+        .bind(at.timestamp_millis().to_string())
+        .execute(&mut **tx)
+        .await
+        .unwrap();
+}
+
+/// Whole Unix seconds as a time.
+fn at_secs(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
 }
 
 async fn status(pool: &PgPool, owner: &str, name: &str) -> Option<(String, i32, Option<String>)> {
@@ -140,9 +198,11 @@ async fn status(pool: &PgPool, owner: &str, name: &str) -> Option<(String, i32, 
     .unwrap()
 }
 
-/// A timer set for two seconds from now fires within a second of its time.
+/// A timer fires once, for its own time: not before it, and not at the loop's
+/// safety recheck. How long the loop sleeps is
+/// `the_loop_sleeps_no_longer_than_until_the_next_timer`.
 #[test]
-fn a_timer_fires_within_a_second_of_its_time() {
+fn a_timer_fires_when_it_is_due() {
     common::run_test(async {
         let app = common::shared_app().await;
         let owner = owner();
@@ -151,25 +211,70 @@ fn a_timer_fires_within_a_second_of_its_time() {
         let log: Log = Arc::default();
         timers.register_handler(&owner, "soon", recorder(&log, 0));
         let (token, handle) = start(&timers);
+        let recheck = asleep_until_recheck(&timers).await;
 
         let at = in_secs(2);
         let set = timers.set(&owner, &request("soon", at)).await.expect("set");
-        assert_eq!(set.run_at.timestamp(), at, "to the second");
-        wait_for(&log, 1, Duration::from_secs(10)).await;
+        assert_eq!(set.run_at, at_secs(at), "to the second");
+        wait_for(&log, 1).await;
         stop(token, handle).await;
 
         let fires = log.lock().unwrap().clone();
         assert_eq!(fires.len(), 1, "fired once: {fires:?}");
-        let late = (fires[0].seen_at - fires[0].run_at).num_milliseconds();
+        assert_eq!(fires[0].run_at, at_secs(at), "for its own time");
         assert!(
-            (0..1000).contains(&late),
-            "fired {late} ms after its time; due {}, ran {}",
-            fires[0].run_at,
-            fires[0].seen_at
+            fires[0].fired_at >= fires[0].run_at,
+            "fired before it was due: {fires:?}"
+        );
+        assert!(
+            fires[0].fired_at < recheck,
+            "claimed at {}, not before the safety recheck at {recheck}: its due time did not wake the loop",
+            fires[0].fired_at
         );
         assert!(
             status(&app.db, &owner, "soon").await.is_none(),
             "a one-shot timer is gone once it succeeds"
+        );
+    });
+}
+
+/// The loop's sleep ends when the next timer is due, not later. Read from the
+/// sleep itself, so nothing here depends on when the runner gets to a handler.
+#[test]
+fn the_loop_sleeps_no_longer_than_until_the_next_timer() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let owner = owner();
+        cleanup(&app.db, &owner);
+        let timers = service(&app.db, &owner);
+        let (token, handle) = start(&timers);
+        let recheck = asleep_until_recheck(&timers).await;
+
+        let before: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let due = at_secs(in_secs(30));
+        timers
+            .set(&owner, &request("next", due.timestamp()))
+            .await
+            .unwrap();
+        // A sleep that ends before the recheck is one taken for the timer.
+        let wakes = eventually("the loop sleeps for the timer", || {
+            ready(timers.sleeping_until().filter(|at| *at < recheck))
+        })
+        .await;
+        let after = Utc::now();
+        stop(token, handle).await;
+
+        // The loop asks how long is left, then sleeps that long, so a stall
+        // between the two moves its wake-up by as much. Both happened between
+        // `before` and `after`: that span, and 2 ms of rounding, is the most a
+        // right scheduler can be out by, however slow the machine.
+        let most = due + (after - before) + chrono::Duration::milliseconds(2);
+        assert!(
+            wakes <= most,
+            "sleeps until {wakes} for a timer due {due}, past {most}"
         );
     });
 }
@@ -197,7 +302,7 @@ fn two_schedulers_fire_each_timer_exactly_once() {
         let (tb, hb) = start(&b);
 
         // Thirty one-shot timers due in the same second, and one repeating
-        // every second for four slots.
+        // every second.
         let at = in_secs(2);
         for i in 0..30 {
             a.set(&owner, &request(&format!("t:{i}"), at))
@@ -209,9 +314,25 @@ fn two_schedulers_fire_each_timer_exactly_once() {
             ..request("t:every", at)
         };
         b.set(&owner, &repeating).await.unwrap();
-        wait_for(&log, 34, Duration::from_secs(15)).await;
-        // Room for a double fire to show up.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Each one-shot timer is recorded as done, so none can fire again, and
+        // the repeating one has had three slots. Stopping waits for the
+        // handlers still running, so a double fire is in the log by then.
+        eventually("every one-shot timer is done", || async {
+            let left: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM scheduled_timer WHERE owner = $1 AND name <> 't:every'",
+            )
+            .bind(&owner)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            (left == 0).then_some(())
+        })
+        .await;
+        eventually("three fires of the repeating timer", || {
+            let fires = log.lock().unwrap();
+            ready((fires.iter().filter(|f| f.name == "t:every").count() >= 3).then_some(()))
+        })
+        .await;
         timers_cancel(&a, &owner, "t:every").await;
         stop(ta, ha).await;
         stop(tb, hb).await;
@@ -261,7 +382,13 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
         let owner = owner();
         cleanup(&app.db, &owner);
         let log: Log = Arc::default();
-        let sleeper = service(&app.db, &owner);
+        // Its own named connections, so the test can see its `LISTEN` one.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect_with((*app.db.connect_options()).clone().application_name(&owner))
+            .await
+            .unwrap();
+        let sleeper = service(&pool, &owner);
         sleeper.register_handler(&owner, "w", recorder(&log, 0));
         // A far timer: the loop sleeps its full minute.
         sleeper
@@ -269,21 +396,22 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
             .await
             .unwrap();
         let (token, handle) = start(&sleeper);
+        // Listening first: connecting wakes the loop as well, and must not be
+        // what finds the timer below.
+        eventually("the loop's LISTEN connection is up", || async {
+            sqlx::query_scalar::<_, i32>(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
+                 AND application_name = $1 AND state = 'idle' AND query LIKE 'LISTEN %'",
+            )
+            .bind(&owner)
+            .fetch_optional(&app.db)
+            .await
+            .unwrap()
+        })
+        .await;
         // Asleep for the far timer: the sleep runs to the safety recheck, a
         // minute away, unless something wakes it.
-        let until = tokio::time::Instant::now() + Duration::from_secs(20);
-        let recheck = loop {
-            if let Some(at) = sleeper.sleeping_until()
-                && at > Utc::now() + chrono::Duration::seconds(30)
-            {
-                break at;
-            }
-            assert!(
-                tokio::time::Instant::now() < until,
-                "the loop never went to sleep"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        let recheck = asleep_until_recheck(&sleeper).await;
 
         // Another server's write as it reaches this process: the row and its
         // NOTIFY in one transaction, with none of the in-process wake-up a
@@ -300,14 +428,9 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
         .execute(&mut *tx)
         .await
         .unwrap();
-        sqlx::query("SELECT pg_notify($1, $2)")
-            .bind(NOTIFY_CHANNEL)
-            .bind((at * 1000).to_string())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        notify(&mut tx, at_secs(at)).await;
         tx.commit().await.unwrap();
-        wait_for(&log, 1, Duration::from_secs(20)).await;
+        wait_for(&log, 1).await;
         stop(token, handle).await;
 
         let fires = log.lock().unwrap().clone();
@@ -329,8 +452,33 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
     });
 }
 
+/// The slot `owner`'s timer `name` is scheduled for once the fire for the
+/// slot `after` has been recorded.
+async fn next_slot(pool: &PgPool, owner: &str, name: &str, after: DateTime<Utc>) -> DateTime<Utc> {
+    eventually("the fire is recorded and the next slot set", || async {
+        let (run_at, slot_at): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "SELECT run_at, slot_at FROM scheduled_timer \
+             WHERE owner = $1 AND name = $2 AND status = 'scheduled'",
+        )
+        .bind(owner)
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .unwrap()?;
+        assert_eq!(run_at, slot_at, "due at its slot");
+        (slot_at != after).then_some(slot_at)
+    })
+    .await
+}
+
 /// A repeating timer keeps its cadence from its schedule, and after an
 /// outage fires once for the slots it missed, not once each.
+///
+/// The interval is an hour and the outage ends halfway through one, so which
+/// slot comes next does not depend on how long a fire takes. The test does not
+/// wait for the hour: it moves the whole schedule back until the next slot is
+/// at hand, which to the scheduler is the same as the time having passed.
+/// `a_repeating_timer_fires_slot_after_slot` leaves the schedule alone.
 #[test]
 fn a_repeating_timer_keeps_its_cadence_and_fires_once_after_an_outage() {
     common::run_test(async {
@@ -341,47 +489,107 @@ fn a_repeating_timer_keeps_its_cadence_and_fires_once_after_an_outage() {
         let timers = service(&app.db, &owner);
         timers.register_handler(&owner, "r", recorder(&log, 0));
 
-        // Start just after a second begins, so the next slot (+1 s) is ~950 ms
-        // away and the catch-up sample below cannot catch it as well.
-        let into = Utc::now().timestamp_subsec_millis();
-        tokio::time::sleep(Duration::from_millis(u64::from(1050 - into.min(1000)))).await;
-        // Scheduled every 2 s from 9 s ago: slots -9, -7, -5, -3 and -1 were
-        // missed while no scheduler ran.
-        let first = Utc::now().timestamp() - 9;
+        // Five slots missed while no scheduler ran: from four and a half hours
+        // ago to half an hour ago.
+        let hour = chrono::Duration::hours(1);
+        let first = at_secs(in_secs(-(4 * 3600 + 1800)));
         let every = TimerRequest {
-            repeat_secs: Some(2),
-            ..request("r", first)
+            repeat_secs: Some(3600),
+            ..request("r", first.timestamp())
         };
         timers.set(&owner, &every).await.unwrap();
         let (token, handle) = start(&timers);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let caught_up = log.lock().unwrap().len();
-        wait_for(&log, 4, Duration::from_secs(12)).await;
-        stop(token, handle).await;
-
-        assert_eq!(caught_up, 1, "the missed slots fire once");
-        let fires = log.lock().unwrap().clone();
-        assert!(fires.len() >= 4, "{fires:?}");
         assert_eq!(
-            fires[0].run_at.timestamp(),
-            first,
-            "the first fire is the missed slot"
+            next_slot(&app.db, &owner, "r", first).await,
+            first + hour * 5,
+            "after the outage, the first slot still ahead on the original grid"
         );
-        for pair in fires[1..].windows(2) {
+        // The loop looked again and found nothing more to catch up on.
+        asleep_until_recheck(&timers).await;
+        let mut slots = vec![first];
+        let fired = |log: &Log| -> Vec<DateTime<Utc>> {
+            log.lock().unwrap().iter().map(|f| f.run_at).collect()
+        };
+        assert_eq!(fired(&log), slots, "the missed slots fire once");
+
+        for _ in 0..3 {
+            let slot = at_secs(in_secs(1));
+            let mut tx = app.db.begin().await.unwrap();
+            sqlx::query(
+                "UPDATE scheduled_timer SET run_at = $2, slot_at = $2 \
+                 WHERE owner = $1 AND name = 'r' AND status = 'scheduled'",
+            )
+            .bind(&owner)
+            .bind(slot)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            notify(&mut tx, slot).await;
+            tx.commit().await.unwrap();
+            slots.push(slot);
+            // Exact, to the microsecond: a slot counted from the fire, which
+            // is always a little after its own, would differ.
             assert_eq!(
-                pair[1].run_at.timestamp() - pair[0].run_at.timestamp(),
-                2,
-                "every 2 s on the schedule: {fires:?}"
+                next_slot(&app.db, &owner, "r", slot).await,
+                slot + hour,
+                "the next slot on the schedule, neither skipped nor counted from the fire"
             );
         }
-        for f in &fires[1..] {
+        stop(token, handle).await;
+
+        assert_eq!(fired(&log), slots, "each slot fired once, in order");
+        let fires = log.lock().unwrap().clone();
+        assert!(
+            fires.iter().all(|f| f.fired_at >= f.run_at),
+            "none before it was due: {fires:?}"
+        );
+    });
+}
+
+/// Left alone, the loop wakes for each slot of a repeating timer in turn. A
+/// stalled machine may make it skip a slot, as after an outage, so this checks
+/// order and the grid; that no slot is skipped without a stall is in
+/// `a_repeating_timer_keeps_its_cadence_and_fires_once_after_an_outage`.
+#[test]
+fn a_repeating_timer_fires_slot_after_slot() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let owner = owner();
+        cleanup(&app.db, &owner);
+        let log: Log = Arc::default();
+        let timers = service(&app.db, &owner);
+        timers.register_handler(&owner, "r", recorder(&log, 0));
+        let first = at_secs(in_secs(1));
+        let every = TimerRequest {
+            repeat_secs: Some(2),
+            ..request("r", first.timestamp())
+        };
+        timers.set(&owner, &every).await.unwrap();
+        let (token, handle) = start(&timers);
+        wait_for(&log, 3).await;
+        stop(token, handle).await;
+
+        let fires = log.lock().unwrap().clone();
+        assert_eq!(fires[0].run_at, first, "the first slot first: {fires:?}");
+        for f in &fires {
             assert_eq!(
-                (f.run_at.timestamp() - first) % 2,
+                (f.run_at - first).num_microseconds().unwrap() % 2_000_000,
                 0,
                 "on the original grid, not counted from a fire time: {f:?}"
             );
-            let late = (f.seen_at - f.run_at).num_milliseconds();
-            assert!((0..1000).contains(&late), "{late} ms late: {f:?}");
+            assert!(f.fired_at >= f.run_at, "fired before it was due: {f:?}");
+        }
+        for pair in fires.windows(2) {
+            assert!(
+                pair[1].run_at > pair[0].run_at,
+                "each slot once, in order: {fires:?}"
+            );
+            // The loop slept again only after the earlier claim, so its safety
+            // recheck comes a full minute after that at the soonest.
+            assert!(
+                pair[1].fired_at < pair[0].fired_at + SAFETY_RECHECK,
+                "the slot's own time woke the loop, not the safety recheck: {fires:?}"
+            );
         }
     });
 }
@@ -491,12 +699,11 @@ fn each_throttle_refuses_past_its_limit() {
                 .unwrap();
         }
         let (token, handle) = start(&timers);
-        let until = tokio::time::Instant::now() + Duration::from_secs(10);
-        while done.load(Ordering::SeqCst) < 3 && tokio::time::Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        eventually("all three fired", || {
+            ready((done.load(Ordering::SeqCst) == 3).then_some(()))
+        })
+        .await;
         stop(token, handle).await;
-        assert_eq!(done.load(Ordering::SeqCst), 3, "all three fired");
         assert_eq!(
             most.load(Ordering::SeqCst),
             1,
@@ -516,15 +723,19 @@ fn shutdown_starts_no_new_timer_and_waits_for_the_one_firing() {
         let timers = service(&app.db, &owner);
         let log: Log = Arc::default();
         timers.register_handler(&owner, "later", recorder(&log, 0));
+        // "long" says when it starts, then runs until the test lets it finish.
+        let started = Arc::new(AtomicUsize::new(0));
         let finished = Arc::new(AtomicUsize::new(0));
-        let f = finished.clone();
+        let gate = Arc::new(Semaphore::new(0));
+        let (s, f, g) = (started.clone(), finished.clone(), gate.clone());
         timers.register_handler(
             &owner,
             "long",
             Arc::new(move |_t: FiredTimer| {
-                let f = f.clone();
+                let (s, f, g) = (s.clone(), f.clone(), g.clone());
                 Box::pin(async move {
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    s.fetch_add(1, Ordering::SeqCst);
+                    g.acquire().await.unwrap().forget();
                     f.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 })
@@ -534,15 +745,26 @@ fn shutdown_starts_no_new_timer_and_waits_for_the_one_firing() {
             .set(&owner, &request("long", Utc::now().timestamp()))
             .await
             .unwrap();
+        let (token, handle) = start(&timers);
+        eventually("\"long\" is firing", || {
+            ready((started.load(Ordering::SeqCst) == 1).then_some(()))
+        })
+        .await;
+        token.cancel();
+        // Due only once the signal is given, while "long" keeps the scheduler
+        // from returning. The sleep is time for a wrong loop to start it; a
+        // slow machine cannot make a right one do so.
         timers
-            .set(&owner, &request("later", in_secs(3)))
+            .set(&owner, &request("later", in_secs(-1)))
             .await
             .unwrap();
-        let (token, handle) = start(&timers);
-        // "long" is firing; the signal comes before "later" is due.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        token.cancel();
-        tokio::time::timeout(Duration::from_secs(10), handle)
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !handle.is_finished(),
+            "the scheduler waits for the timer firing"
+        );
+        gate.add_permits(1);
+        tokio::time::timeout(HANG, handle)
             .await
             .expect("stops once the timer firing is done")
             .unwrap();
@@ -555,8 +777,6 @@ fn shutdown_starts_no_new_timer_and_waits_for_the_one_firing() {
             status(&app.db, &owner, "long").await.is_none(),
             "and its success was recorded"
         );
-        // Past "later"'s time: nothing started it.
-        tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(
             log.lock().unwrap().is_empty(),
             "no timer starts after the signal"
@@ -588,7 +808,6 @@ fn a_failing_handler_retries_then_lands_in_failed() {
                         name: t.name,
                         run_at: t.run_at,
                         fired_at: t.fired_at,
-                        seen_at: Utc::now(),
                         by: 0,
                         attempt: t.attempt,
                     });
@@ -601,17 +820,13 @@ fn a_failing_handler_retries_then_lands_in_failed() {
             .await
             .unwrap();
         let (token, handle) = start(&timers);
-        let until = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let s = status(&app.db, &owner, "bad").await;
-            if s.as_ref().is_some_and(|(st, _, _)| st == "failed")
-                || tokio::time::Instant::now() > until
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        // Nothing more once it has failed.
+        eventually("the timer is left failed", || async {
+            let (status, _, _) = status(&app.db, &owner, "bad").await?;
+            (status == "failed").then_some(())
+        })
+        .await;
+        // Time for a wrong scheduler to try again: nothing more once it has
+        // failed.
         tokio::time::sleep(Duration::from_secs(2)).await;
         stop(token, handle).await;
 
@@ -689,7 +904,7 @@ fn shutdown_during_a_claim_starts_nothing_and_gives_the_claim_back() {
         let on_claim = token.clone();
         timers.set_before_claim_hook(Some(Arc::new(move || on_claim.cancel())));
         let handle = tokio::spawn(timers.clone().run_scheduler(token.clone()));
-        tokio::time::timeout(Duration::from_secs(10), handle)
+        tokio::time::timeout(HANG, handle)
             .await
             .expect("the scheduler stops")
             .expect("the scheduler did not panic");
@@ -732,7 +947,7 @@ fn a_plugin_timer_set_here_wakes_this_servers_loop_without_listen() {
             .await
             .unwrap();
         let (token, handle) = start(&timers);
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let recheck = asleep_until_recheck(&timers).await;
 
         let at = in_secs(2);
         let code = trovato_kernel::host::timer::set_for(
@@ -742,15 +957,20 @@ fn a_plugin_timer_set_here_wakes_this_servers_loop_without_listen() {
         )
         .await;
         assert_eq!(code, 0, "set");
-        wait_for(&log, 1, Duration::from_secs(20)).await;
+        wait_for(&log, 1).await;
         stop(token, handle).await;
 
         let fires = log.lock().unwrap().clone();
         assert_eq!(fires.len(), 1, "{fires:?}");
-        let late = (fires[0].seen_at - fires[0].run_at).num_milliseconds();
+        assert_eq!(fires[0].run_at, at_secs(at));
         assert!(
-            (0..1000).contains(&late),
-            "woke for it: {late} ms late, where the safety recheck would be up to a minute"
+            fires[0].fired_at >= fires[0].run_at,
+            "fired before it was due: {fires:?}"
+        );
+        assert!(
+            fires[0].fired_at < recheck,
+            "claimed at {}, not before the safety recheck at {recheck}: the write did not wake the loop",
+            fires[0].fired_at
         );
     });
 }
@@ -769,64 +989,70 @@ fn a_lowered_concurrency_applies_during_a_backlog() {
             ..test_settings()
         }));
         let active = Arc::new(AtomicUsize::new(0));
-        // Each start: when, and how many were running with it.
-        let starts: Arc<Mutex<Vec<(tokio::time::Instant, usize)>>> = Arc::default();
+        // How many were running with each start, itself included, in order.
+        // Every one then runs until the test lets one finish.
+        let starts: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let gate = Arc::new(Semaphore::new(0));
         {
-            let (active, starts) = (active.clone(), starts.clone());
+            let (active, starts, gate) = (active.clone(), starts.clone(), gate.clone());
             timers.register_handler(
                 &owner,
                 "b",
                 Arc::new(move |_t: FiredTimer| {
-                    let (active, starts) = (active.clone(), starts.clone());
+                    let (active, starts, gate) = (active.clone(), starts.clone(), gate.clone());
                     Box::pin(async move {
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        starts
-                            .lock()
-                            .unwrap()
-                            .push((tokio::time::Instant::now(), now));
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        starts.lock().unwrap().push(now);
+                        gate.acquire().await.unwrap().forget();
                         active.fetch_sub(1, Ordering::SeqCst);
                         Ok(())
                     })
                 }),
             );
         }
-        for i in 0..80 {
+        for i in 0..12 {
             timers
                 .set(&owner, &request(&format!("b:{i:02}"), in_secs(-1)))
                 .await
                 .unwrap();
         }
+        let started = |n: usize| {
+            let starts = starts.clone();
+            async move {
+                eventually(&format!("{n} timers started"), || {
+                    ready((starts.lock().unwrap().len() >= n).then_some(()))
+                })
+                .await;
+            }
+        };
         let (token, handle) = start(&timers);
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        started(4).await;
         timers.set_settings_override(Some(TimerSettings {
             max_concurrent: 1,
             ..test_settings()
         }));
-        let lowered = tokio::time::Instant::now();
-        let until = lowered + Duration::from_secs(30);
-        while starts.lock().unwrap().len() < 80 && tokio::time::Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // The loop rereads the throttle once its copy is a second old. With all
+        // four places held it can start nothing meanwhile, so a longer wait
+        // than this changes nothing.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // One finishes at a time, and the rest of the backlog stays due. The
+        // first start after the change needs all four places empty.
+        gate.add_permits(4);
+        for n in 5..=12 {
+            started(n).await;
+            gate.add_permits(1);
         }
         stop(token, handle).await;
 
         let starts = starts.lock().unwrap().clone();
-        assert_eq!(starts.len(), 80, "every timer fired");
+        assert_eq!(starts.len(), 12, "every timer fired once: {starts:?}");
         assert!(
-            starts.iter().any(|(_, running)| *running > 1),
-            "four at once before the change"
+            starts[..4].contains(&4),
+            "four at once before the change: {starts:?}"
         );
-        // Read again within a second, and the four already running finish.
-        let settled = lowered + Duration::from_millis(1500);
-        let after: Vec<usize> = starts
-            .iter()
-            .filter(|(at, _)| *at > settled)
-            .map(|(_, running)| *running)
-            .collect();
-        assert!(!after.is_empty(), "the backlog outlasted the change");
         assert!(
-            after.iter().all(|running| *running == 1),
-            "one at a time once lowered: {after:?}"
+            starts[4..].iter().all(|running| *running == 1),
+            "one at a time once lowered: {starts:?}"
         );
     });
 }
@@ -858,9 +1084,8 @@ fn running_a_repeating_timer_early_keeps_its_first_slot() {
             .await
             .unwrap();
         let (token, handle) = start(&timers);
-        wait_for(&log, 1, Duration::from_secs(10)).await;
-        // Let the run be recorded.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for(&log, 1).await;
+        // Stopping waits for the run to be recorded.
         stop(token, handle).await;
 
         assert_eq!(log.lock().unwrap().len(), 1, "ran now");
