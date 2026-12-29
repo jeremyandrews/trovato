@@ -300,8 +300,9 @@ a language the URL fixed. That is one rule in one place (`middleware/edge_cache.
 **What never is:** anything for a signed-in or token-bearing visitor, a form
 page (it sets a cookie), a feed or API response, an error, a page of a
 multilingual site reached without a language prefix, a request with no `Host`
-header, a request whose path is over 2048 bytes or query over 1024 bytes, and
-a response whose size is unknown or over 1 MiB. A request with a session
+header, a request whose path is over 2048 bytes or query over 1024 bytes, a
+response that sends `Vary` (a hit could not send it again; B400s), and a
+response whose size is unknown or over 1 MiB. A request with a session
 cookie is never served the stored copy, whatever is stored for its URL. A hit
 still passes the rate limit, the installation check and maintenance mode.
 
@@ -331,6 +332,51 @@ up to about one second after the write that changed it (the drain runs once a se
 that shows the time or a plugin that picks at random, stays as it was
 stored until `PAGE_CACHE_TTL` ends. The same goes for the writes this
 document lists as not purging (a user's display name, a plugin variable).
+
+**What is proven (B400s).** `verification/Trovato/PageCacheTheorems.lean`
+proves, over a Lean model of the key, the lookup, the store and the
+invalidation, for every request, response and interleaving of renders, writes,
+purges, stores and clears, and a differential test holds the Rust to the model
+on a real Redis ([verification/README.md](../../verification/README.md), "The
+anonymous page cache"):
+
+1. Never personal: a stored page is served only to a `GET` or `HEAD` with no
+   session cookie and no `Authorization`.
+2. Never ineligible: a page is stored only when the one shareability rule
+   passes, its body is within 1 MiB, and its path and query are within their
+   limits.
+3. Key separation: requests that differ in tenant, scheme, host (ignoring
+   case), path or query string never share an entry.
+4. Freshness: once a purge of a tag has been applied, no page stored before it
+   that carries the tag is served again.
+5. No race: a render that began before a purge applied before its store is
+   never stored.
+6. Clear everything: after `trovato cache clear` (or "Clear all caches"), no
+   page stored before it is served again.
+7. Hit equals miss: a hit serves the stored status, content type, language and
+   body, with the same `Cache-Control`, `Vary` and tag header as the miss that
+   stored it.
+
+They assume SHA 256 is collision resistant, Redis runs each transaction and
+command the page cache sends atomically, and Redis keeps the two keys that
+never expire. Theorem 4 is about purges: these writes change what an anonymous
+page shows and record none, so a page stays as stored until `PAGE_CACHE_TTL`
+ends:
+
+| Write | Where | What stays stale |
+|---|---|---|
+| A user's display name, profile or status | `services/user.rs`, `update` | author names and profiles on pages |
+| A plugin variable (`variables` host interface) or the plugin settings form | `plugin.*` site settings, skipped by `purge_for_key` | whatever the plugin renders from it |
+| Enabling, disabling or uninstalling a plugin network wide from the admin | `plugin/lifecycle.rs` | the plugin's tiles, fields and routes on stored pages |
+| A plugin's writes to its own tables | `host/db.rs` | whatever the plugin renders from them |
+| A file uploaded or stored | `file/service.rs`, `upload` and `store` | pages listing files (an unpublish or delete does purge) |
+| The runtime state settings | `installed`, `update_status`, `update_check`, `queue_runner`, `main_menu_seeded`, `file_store` | the update notice and anything read from them |
+| `trovato stage publish`, `trovato stage undo` | `main.rs`, `run_stage_command`: the purge is recorded, but no drain runs in that process and the page cache is not cleared | every page the publish changed |
+| `trovato item revision-delete` | `main.rs`, `run_item_command`: tags recorded, no drain, no clear | the item's pages |
+
+The other command line writes (`config import`, `trovato import`, `locale
+import`, `plugin enable` and the like) clear the page cache through
+`clear_everywhere` but send no CDN purge.
 
 **Redis memory.** Entries are JSON of up to about 1 MiB each, each living
 `PAGE_CACHE_TTL` seconds. Sessions share the same Redis: size `maxmemory` for

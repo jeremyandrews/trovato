@@ -5,12 +5,14 @@ Two kinds of model of Trovato live here:
 - `tla/`: TLA+ specifications of cache generations and the edge cache purge
   drain, model checked by `scripts/tla-check.sh` (B405).
 - The rest of this directory: Lean 4 models of the item access rule (B400a),
-  of the edge cache headers (B400h), of Gather paging and the field filter
-  (B400b), of the permission model and token scopes (B400c) and of stage
-  publishing (B400f), with proofs of what they guarantee. This README is about
-  those; the edge cache model, the Gather model, the permission model and the
-  publish model each have their own section,
+  of the edge cache headers (B400h), of the anonymous page cache (B400s), of
+  Gather paging and the field filter (B400b), of the permission model and token
+  scopes (B400c) and of stage publishing (B400f), with proofs of what they
+  guarantee. This README is about those; the edge cache model, the page cache
+  model, the Gather model, the permission model and the publish model each have
+  their own section,
   [The edge cache headers](#the-edge-cache-headers-b400h),
+  [The anonymous page cache](#the-anonymous-page-cache-b400s),
   [Gather paging and the field filter](#gather-paging-and-the-field-filter-b400b),
   [The permission model and token scopes](#the-permission-model-and-token-scopes-b400c) and
   [Publishing a stage](#publishing-a-stage-b400f).
@@ -349,6 +351,134 @@ runs the Rust `cache_layer_headers` (and `apply_plugin_headers` for a plugin),
 and compares its headers with the oracle's. The model is given the facts the
 generator knows it built, so the Rust's own reading of the raw headers is
 checked too. It also replays the counterexamples to B489's merge by hand.
+
+## The anonymous page cache (B400s)
+
+### What is modeled
+
+`Trovato/PageCache.lean` mirrors the shared page cache of B313 step for step:
+the request gate and the key (`lookup_key` and `entry_key`, in
+`crates/kernel/src/middleware/page_cache.rs` and `crates/kernel/src/cache/page.rs`),
+the lookup (`PageCache::lookup`: the entry, the purge counter, the versions of
+the entry's tags and the epoch, and the delete of a stale entry), the store gate
+(`storable`, which `store_after_render` calls with what the edge cache layer's
+`prepare_headers` gathered), the store (`PageCache::store`: `HSETNX` of the
+epoch, the purge counter and the versions read in one transaction, then the
+`SET`), and the invalidation (`cache::page::invalidate`, one `HINCRBY` a tag
+and one `INCR` of `page:v1:purges` in one transaction), which the purge drain
+calls and `cache::clear_everywhere` calls twice (`clearEverywhere`).
+
+The shareability rule is not restated: `Trovato/EdgeCache.lean` names its two
+halves (`requestMayBeShared`, `DecisionInput.couldBeShared`,
+`DecisionInput.pageCacheable`, as `edge_cache.rs` names them) and proves its
+`decide` answers `Public` exactly when the rule passes (`decide_public_iff`).
+The page cache model reads the response through `EdgeCache.decisionInput` and
+`EdgeCache.prepare`, the same functions the B400h theorems are about.
+
+Redis is its keys: the entries, the version hash with its epoch field, and the
+purge counter. Each Redis call the Rust makes is one atomic step, as Redis runs
+it. A request is three steps other requests may come between: its lookup (on a
+miss its render begins, holding the purge counter it read), its store and its
+commit (the `SET`). A run is any list of steps of any number of requests, with
+invalidations and expiries anywhere among them. Two ghosts, read by no Rust
+code, state the theorems: the step at which an entry's versions were read
+(`Entry.stamp`) and the step at which each tag was last invalidated
+(`State.lastBump`).
+
+### What is proven
+
+`Trovato/PageCacheTheorems.lean`, every theorem about every run from an empty
+Redis (the invariant `Inv` holds of every state a run reaches, `inv_reachable`):
+
+1. **Never personal** (`never_personal`). A lookup returns a stored entry only
+   for a `GET` or `HEAD` request with no session cookie and no `Authorization`.
+2. **Never ineligible** (`never_ineligible`, `stored_entries_eligible`). An
+   entry is stored only when the full shareability rule passes (the request
+   half and the response half, and no handler `Cache-Control`), the body's size
+   is known and within the cap, and the path and query are within their
+   limits; and every entry in the cache was stored so.
+3. **Key separation** (`key_separation`, `encodeParts_injective`). Two
+   requests that differ in tenant, resolved scheme, host (ignoring ASCII
+   case), path or raw query get different keys. SHA 256 collision resistance
+   is a hypothesis of the theorem, not an axiom; the pre hash encoding (each
+   part length prefixed with eight big endian bytes) is proven injective.
+4. **Freshness** (`freshness`, `freshness_stored_before`). Once an
+   invalidation of tag `t` has completed, no later lookup returns an entry that
+   carries `t` and was stored, or was decided and not yet written, before it.
+5. **No race** (`no_race`). For any interleaving, a render that began before an
+   invalidation which completes before its store never stores; with theorem 4,
+   no entry outlives a purge of a tag it carries.
+6. **Clear everything** (`clear_everywhere_misses`,
+   `clear_everywhere_stored_before`). After `clear_everywhere`, every entry
+   stored before it is a miss: every entry carries `site`, which it increments.
+7. **Hit equals miss** (`hit_equals_miss`, `layer_hit_eq_miss`). A hit returns
+   the stored status, content type, content language and body, and records the
+   stored tags, so the edge cache layer leaves the same `Cache-Control`, `Vary`
+   and tag header as on the miss that stored it.
+
+Theorem 7 found the one disagreement with the Rust: a page whose handler or
+plugin sent `Vary` (a plugin may set it) was stored, and a hit, which carries
+only the `Vary: Cookie` the edge layer adds, left other headers than the miss
+and served one variant for every value of the header the page named. The
+store gate now refuses such a page
+(`middleware::page_cache::tests::a_response_that_varies_on_a_request_header_is_never_stored`).
+
+The stated assumptions:
+
+- SHA 256 is collision resistant on the pre hash encodings the kernel feeds it
+  (theorem 3's hypothesis; the model keys entries by the encoding itself), and
+  every part of a key is shorter than `2^64` bytes (a Rust `usize` fits a
+  `u64`).
+- Redis runs each call the Rust makes atomically as used: a `MULTI`
+  transaction (the store's read, the invalidation) or one command (`GET`,
+  `HMGET`, `SET`, the delete script). The lookup's pipelined `GET`s and its
+  `HMGET` are one step in the model; a lookup that begins after an
+  invalidation completes reads both after it, so theorem 4 is unaffected.
+- Redis keeps `page:v1:tags` and `page:v1:purges`, which carry no time to
+  live. The epoch makes every entry miss if the version hash is lost; losing
+  the purge counter is not modeled.
+- The settings, the asset and map versions in the key and the reading of
+  `Content-Type` as HTML are the same on the miss and the hit (one server, one
+  build). The layers between the edge cache layer and the lookup add no
+  `Set-Cookie`, `Cache-Control` or `Vary` to a hit (theorem 7).
+- Theorem 4 is about invalidations. A write invalidates a page only when it
+  records a purge tag, which the drain applies about a second later; the
+  writes that change what an anonymous page shows and record no purge are
+  listed in `docs/deployment/cdn.md`, "Page cache", and stay stale until
+  `PAGE_CACHE_TTL` ends: a user's display name, profile or status
+  (`services/user.rs`, `update`); a plugin variable and the plugin settings
+  form (`plugin.*` site settings); enabling, disabling or uninstalling a
+  plugin network wide from the admin (`plugin/lifecycle.rs`); a plugin's
+  writes to its own tables (`host/db.rs`); a file uploaded or stored
+  (`file/service.rs`); the runtime state settings (`installed`,
+  `update_status`, `update_check`, `queue_runner`, `main_menu_seeded`,
+  `file_store`); and the command line writes that end without clearing the
+  page cache or draining, `trovato stage publish` and `trovato stage undo`
+  (which record a purge of everything that no drain in that process applies)
+  and `trovato item revision-delete`. Interface translations (`trovato locale
+  import`) and the other command line writes clear the page cache through
+  `clear_everywhere` but send no CDN purge.
+
+### How it is held to the Rust
+
+`trovato_spec --page-cache` reads one run per line (the settings and its
+steps) and writes the answer of every step, each lookup's with the key's pre
+hash encoding. `crates/kernel/tests/page_cache_lean_differential_test.rs`
+generates runs of lookups, stores, writes, drains, purges, clears and expiries;
+requests with methods, `Cookie` lines (the session cookie sometimes in a second
+line), `Authorization`, the host in any case, the scheme, the tenant (and
+`X-Tenant-Id`), the front page's requested path, and paths and queries around
+their limits; responses with status, content type, language, `Set-Cookie`, a
+handler's or a plugin's `Cache-Control`, `CacheControlIfSetsCookie`, `Vary`,
+a plugin's raw document, a map, and bodies of known and unknown size around
+the cap (padded with a two byte character too), some not UTF 8. It runs each
+against the Rust (`lookup_key`, `PageCache::lookup`,
+`edge_cache::page_cache_storable`, `PageCache::store`,
+`cache::page::invalidate`) on a real Redis, database 12, and compares every
+answer with the oracle's, the key as the SHA 256 of the model's encoding. Of
+the Rust alone it also checks that a hit's edge headers equal those of the miss
+that stored it, and that no hit serves a tag's data from before a write whose
+purge has completed. The Lean job starts Redis for it.
 
 ## Gather paging and the field filter (B400b)
 
@@ -784,9 +914,11 @@ cd ..
 TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=20000 \
   cargo test -p trovato-kernel --test access_lean_differential_test \
   --test edge_cache_lean_differential_test --test gather_lean_differential_test \
-  --test permission_lean_differential_test \
+  --test page_cache_lean_differential_test --test permission_lean_differential_test \
   --test stage_publish_lean_differential_test -- --nocapture
 ```
+
+The page cache test also needs Redis (`REDIS_URL`; it uses database 12).
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`
 passes on a machine without Lean.
