@@ -336,6 +336,19 @@ impl WebauthnCredential {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Remove every credential of an account, in the caller's transaction.
+    /// Returns the ids of the rows removed.
+    pub async fn delete_all_for_user<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        user_id: Uuid,
+    ) -> Result<Vec<Uuid>> {
+        sqlx::query_scalar("DELETE FROM webauthn_credentials WHERE user_id = $1 RETURNING id")
+            .bind(user_id)
+            .fetch_all(executor)
+            .await
+            .context("failed to delete an account's webauthn credentials")
+    }
+
     /// Deserialize the authoritative blob back into a `Passkey`.
     pub fn passkey(&self) -> Result<Passkey> {
         serde_json::from_value(self.passkey_json.clone())

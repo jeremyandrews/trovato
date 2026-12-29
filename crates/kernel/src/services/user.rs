@@ -755,14 +755,14 @@ impl UserService {
             .await;
     }
 
-    /// Clear the account's sign in locks. The password is stored by now, so a
+    /// Clear the sign in locks wrong passwords left. The password is stored by now, so a
     /// Redis that cannot be reached is logged: the lock then ends by itself.
     async fn clear_sign_in_lock(&self, id: Uuid) {
         let Some(lockout) = self.inner.lockout.get() else {
             return;
         };
         let cleared = match User::find_by_id(&self.inner.pool, id).await {
-            Ok(Some(user)) => lockout.clear_account(&user).await.map(|_| ()),
+            Ok(Some(user)) => lockout.clear_passwords(&user).await.map(|_| ()),
             Ok(None) => Ok(()),
             Err(e) => Err(e),
         };

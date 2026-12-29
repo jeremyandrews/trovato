@@ -18,6 +18,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::audit::{SecurityAudit, SecurityEvent, SecurityEventKind};
+use crate::models::webauthn_credential::WebauthnCredential;
 use crate::models::{UserRecoveryCode, UserTotp};
 use crate::secret_box::SecretBox;
 use crate::services::totp;
@@ -257,10 +258,123 @@ pub async fn remove(
     Ok(checked)
 }
 
+/// Who takes a factor off an account that is not theirs.
+#[derive(Debug, Clone, Copy)]
+pub enum ResetBy {
+    /// An administrator, on the account's page.
+    Admin(Uuid),
+    /// An operator, with `trovato user reset-second-factor`.
+    Cli,
+}
+
+impl ResetBy {
+    /// The word the security event and the audit row record.
+    pub fn via(self) -> &'static str {
+        match self {
+            Self::Admin(_) => "admin",
+            Self::Cli => "cli",
+        }
+    }
+
+    /// The administrator, when it is one.
+    pub fn actor(self) -> Option<Uuid> {
+        match self {
+            Self::Admin(id) => Some(id),
+            Self::Cli => None,
+        }
+    }
+}
+
+/// What [`reset`] took off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reset {
+    /// Whether the account had a confirmed factor.
+    pub factor: bool,
+    /// How many passkeys were removed.
+    pub passkeys: usize,
+}
+
+impl Reset {
+    /// Whether the account can sign in with less than before, so its sessions
+    /// have to end and the reset belongs in the audit trail.
+    pub fn changed(self) -> bool {
+        self.factor || self.passkeys > 0
+    }
+}
+
+/// Take the factor of `user_id` and its recovery codes off without a code, and
+/// its passkeys when `passkeys` says so. The security events commit with the
+/// change. Needs no `ENCRYPTION_KEY`: a server that lost it is one reason to
+/// come here. The caller has checked who may, and ends the sessions.
+///
+/// # Errors
+///
+/// When the database fails; nothing is removed then.
+pub async fn reset(
+    pool: &PgPool,
+    audit: &SecurityAudit,
+    user_id: Uuid,
+    passkeys: bool,
+    by: ResetBy,
+) -> Result<Reset> {
+    let mut tx = pool.begin().await?;
+    lock_account(&mut tx, user_id).await?;
+    let factor = UserTotp::find_confirmed(&mut *tx, user_id).await?.is_some();
+    UserTotp::delete_in(&mut tx, user_id).await?;
+    let event = |kind| {
+        SecurityEvent::new(kind)
+            .user(user_id)
+            .maybe_actor(by.actor())
+            .detail("via", by.via())
+    };
+    if factor {
+        audit
+            .record_in(&mut tx, event(SecurityEventKind::TotpRemoved))
+            .await?;
+    }
+    let removed = if passkeys {
+        WebauthnCredential::delete_all_for_user(&mut *tx, user_id).await?
+    } else {
+        Vec::new()
+    };
+    for id in &removed {
+        let revoked = event(SecurityEventKind::PasskeyRevoked).subject(&id.to_string());
+        audit.record_in(&mut tx, revoked).await?;
+    }
+    tx.commit().await?;
+    Ok(Reset {
+        factor,
+        passkeys: removed.len(),
+    })
+}
+
+/// The audit trail's row for a [`reset`] that changed something, the same from
+/// the admin page and the command line.
+pub async fn record_reset(
+    audit: &crate::services::audit::AuditTrail,
+    user_id: Uuid,
+    reset: Reset,
+    by: ResetBy,
+) {
+    audit
+        .record(
+            "reset_second_factor",
+            "user",
+            user_id,
+            by.actor(),
+            serde_json::json!({
+                "via": by.via(),
+                "factor": reset.factor,
+                "passkeys": reset.passkeys,
+            }),
+        )
+        .await;
+}
+
 /// Take the account's row, so requests that change its factor go one after
 /// the other. Before any lock on the factor itself, the order an erasure of
 /// the account takes them in.
-async fn lock_account(conn: &mut PgConnection, user_id: Uuid) -> Result<()> {
+pub(crate) async fn lock_account(conn: &mut PgConnection, user_id: Uuid) -> Result<()> {
     sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)
         .execute(conn)

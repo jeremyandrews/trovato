@@ -167,6 +167,14 @@ fn maintenance_mode_turns_the_site_away_except_for_admins_and_sign_in() {
         // What a site needs to come back still serves.
         let response = get(app, "", "/user/login").await;
         assert_eq!(response.status(), StatusCode::OK, "sign in");
+        // Under a language prefix too, with the page that asks for a code, which a
+        // visitor reading in another language is sent to.
+        for path in ["/en/user/login", "/en/user/login/verify"] {
+            let response = get(app, "", path).await;
+            assert_ne!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+        let response = get(app, "", "/en/user/profile").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let response = get(app, "", "/health").await;
         assert_ne!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "health");
         let response = get(app, "", "/static/css/theme.css").await;

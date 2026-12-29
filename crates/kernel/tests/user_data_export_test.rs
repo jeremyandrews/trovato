@@ -231,16 +231,21 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
             !sessions.is_empty(),
             "the indexed session must appear in the export"
         );
+        // Two: the one of the fixture, and the author's own sign in, which came
+        // from a client that did not name itself.
+        let mut devices: Vec<&str> = sessions
+            .iter()
+            .map(|session| session["device_name"].as_str().unwrap_or_default())
+            .collect();
+        devices.sort_unstable();
+        assert_eq!(devices.len(), 2, "{sessions:?}");
+        assert!(
+            devices[0].contains("Chrome") && devices[1] == "Unknown device",
+            "the device name must be readable, got: {devices:?}"
+        );
         for session in sessions {
             assert!(session["last_seen"].is_i64());
             assert!(session["created_at"].is_i64());
-            assert!(
-                session["device_name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("Chrome"),
-                "the device name must be readable, got: {session}"
-            );
             assert!(
                 session.get("session_id").is_none() && session.get("token").is_none(),
                 "no session token may appear in the export: {session}"

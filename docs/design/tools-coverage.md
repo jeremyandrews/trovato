@@ -280,6 +280,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/delete` | `admin_user::delete_user` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/edit` | `admin_user::edit_user_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/password-reset` | `admin_user::send_password_reset` | `user_password_reset_send` |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/second-factor/reset` | `admin_user::reset_second_factor` | `user_second_factor_reset` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/unlock` | `admin_user::unlock_user` | `user_unlock` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/users/{user_id}/sessions/{device_id}/revoke` | `sessions::admin_revoke_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/connected-apps` | `oauth_pages::disconnect` | `oauth_consent_revoke` |
@@ -409,6 +410,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | sign in, installer and plumbing | POST | `/system/ajax` | `admin::ajax_callback` | allowlisted: form plumbing: re-renders a form for a plugin's ajax callback and saves nothing |
 | sign in, installer and plumbing | POST | `/user/login` | `auth::login_form_submit` | allowlisted: sign in: nobody is signed in yet, so there is no principal to invoke as |
 | sign in, installer and plumbing | POST | `/user/login/json` | `auth::login` | allowlisted: sign in: nobody is signed in yet, so there is no principal to invoke as |
+| sign in, installer and plumbing | POST | `/user/login/verify` | `sign_in::verify` | allowlisted: sign in: takes the second factor's code before a session exists, which no tool may take or record |
 | sign in, installer and plumbing | POST | `/user/logout` | `auth::logout` | allowlisted: sign out: ends the session, changes no site data |
 | sign in, installer and plumbing | POST | `/user/password-reset` | `password_reset::request_reset` | allowlisted: password reset request by a visitor who is not signed in |
 | sign in, installer and plumbing | POST | `/user/password-reset/{token}` | `password_reset::set_password` | allowlisted: password reset by a mailed token, not by a session |

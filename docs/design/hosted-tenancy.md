@@ -2134,7 +2134,7 @@ sites and their active members with the hostnames, so the gate costs no
 query, and a disable, enable or membership change bumps
 `CacheKind::TenantDomains`. A member is any active `user_tenant` row of the
 site, whatever their roles. Exactly the sign in routes (`/user/login`,
-`/user/login/json`, the passkey login pair, an external provider's start and
+`/user/login/json`, `/user/login/verify`, the passkey login pair, an external provider's start and
 callback), sign out and `/static/` stay reachable, or a member could never
 sign in on the site's own host, where its session cookie lives; never a
 prefix, so nothing else stored under them (an owner's redirect) answers.
