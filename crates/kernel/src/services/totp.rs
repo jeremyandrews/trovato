@@ -47,16 +47,55 @@ const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 /// (checking a code). `issuer`/`account_name` are what the QR code and
 /// manual-entry label show; a check does not need them to be meaningful, only
 /// present (`build` requires them non-empty for `to_url`, which checking
-/// never calls).
+/// never calls). Both are cut to what such an address can carry
+/// ([`address_label`]), so any site name gives a QR code that scans.
 pub fn build_totp(secret: Option<Vec<u8>>, issuer: &str, account_name: &str) -> Result<Totp> {
+    let issuer = address_label(issuer);
     let mut builder = Builder::new()
         .with_algorithm(Algorithm::SHA1)
-        .with_issuer(Some(issuer))
-        .with_account_name(account_name);
+        .with_issuer((!issuer.is_empty()).then_some(issuer.as_str()))
+        .with_account_name(address_label(account_name));
     if let Some(secret) = secret {
         builder = builder.with_secret(secret);
     }
     builder.build().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The most characters one name takes in an `otpauth://` address, percent
+/// encoded. The address holds the site's name twice and the account's once;
+/// at this length the QR code stays coarse enough for a phone to read off a
+/// small screen.
+const ADDRESS_LABEL_MAX: usize = 120;
+
+/// `name` as an `otpauth://` address can carry it: a colon, which would end
+/// the site's name there, and control characters are left out, runs of spaces
+/// are one, and a long name is cut at a character.
+fn address_label(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| *c != ':')
+        .collect();
+    let mut room = ADDRESS_LABEL_MAX;
+    let mut label = String::new();
+    for c in kept
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+    {
+        let length = if c.is_ascii_alphanumeric() {
+            1
+        } else {
+            3 * c.len_utf8()
+        };
+        if length > room {
+            break;
+        }
+        room -= length;
+        label.push(c);
+    }
+    label.trim_end().to_string()
 }
 
 /// Seal `totp`'s secret under `secret_box`, bound to `user_id`.
@@ -80,16 +119,31 @@ pub fn manual_secret(totp: &Totp) -> String {
     totp.secret().to_base32()
 }
 
+/// [`manual_secret`] in groups of four, as a person reads and types it.
+/// Authenticator apps ignore the spaces.
+pub fn grouped_secret(totp: &Totp) -> String {
+    let mut out = String::new();
+    for (i, c) in manual_secret(totp).chars().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Inline `<svg>` for the setup page's QR code, encoding the `otpauth://` URL.
 ///
 /// No inline `<script>` or `<style>`: plain SVG markup with presentation
 /// attributes, which the kernel's CSP (no `'unsafe-inline'` on `script-src`)
-/// has no opinion about either way.
+/// has no opinion about either way. Black on white with the blank border a
+/// reader needs, whatever the page's colours are. It carries no text of its
+/// own: the page names it, in the reader's language.
 pub fn qr_svg(totp: &Totp) -> Result<String> {
     let url = totp.to_url().context("could not build the otpauth URL")?;
     let qr = qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Medium)
         .map_err(|_| anyhow::anyhow!("the otpauth URL is too long to encode as a QR code"))?;
-    Ok(qr_to_svg(&qr, 2))
+    Ok(qr_to_svg(&qr, 4))
 }
 
 /// Render a [`qrcodegen::QrCode`] as a self-contained `<svg>` element.
@@ -108,7 +162,7 @@ fn qr_to_svg(qr: &qrcodegen::QrCode, border: i32) -> String {
     }
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {dimension} {dimension}\" \
-         role=\"img\" aria-label=\"Authenticator app QR code\">\
+         aria-hidden=\"true\" shape-rendering=\"crispEdges\">\
          <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\
          <path d=\"{path}\" fill=\"#000000\"/></svg>"
     )
@@ -226,6 +280,71 @@ mod tests {
         let totp = build_totp(None, "Trovato", "alice").unwrap();
         assert!(!manual_secret(&totp).is_empty());
         assert!(qr_svg(&totp).unwrap().starts_with("<svg"));
+    }
+
+    /// The names a QR code holds for a site called `site`, read back from the
+    /// address it encodes.
+    fn names_in_address(site: &str) -> (String, String) {
+        let totp = build_totp(None, site, "alice").unwrap();
+        let url = totp.to_url().unwrap();
+        // An address with a name twice over in it still draws, at a size a
+        // phone reads: version 20 is 97 modules a side.
+        let qr = qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Medium).unwrap();
+        assert!(
+            qr.version().value() <= 20,
+            "{site}: {}",
+            qr.version().value()
+        );
+        let read = Totp::from_url(&url).unwrap();
+        assert_eq!(read.secret().as_ref(), totp.secret().as_ref(), "{site}");
+        let label = url
+            .trim_start_matches("otpauth://totp/")
+            .split('?')
+            .next()
+            .unwrap();
+        let (issuer, account) = label.split_once(':').unwrap_or(("", label));
+        let parameter = url::Url::parse(&url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "issuer")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let issuer = urlencoding::decode(issuer).unwrap().into_owned();
+        assert_eq!(issuer, parameter, "{site}");
+        (issuer, account.to_string())
+    }
+
+    #[test]
+    fn any_site_name_makes_an_address_an_app_reads() {
+        for (site, expected) in [
+            ("Trovato", "Trovato"),
+            ("News: Rome / Milan", "News Rome / Milan"),
+            ("Caffè Ünïcode & 東京", "Caffè Ünïcode & 東京"),
+            ("50% off? #1 a+b", "50% off? #1 a+b"),
+            ("two\nlines", "two lines"),
+            (" : ", ""),
+        ] {
+            let read = names_in_address(site);
+            assert_eq!(read, (expected.to_string(), "alice".to_string()), "{site}");
+        }
+        for long in [
+            "a".repeat(255),
+            "東".repeat(255),
+            "🎉".repeat(255),
+            "a b ".repeat(80),
+        ] {
+            let (issuer, account) = names_in_address(&long);
+            assert!(!issuer.is_empty() && long.starts_with(&issuer), "{issuer}");
+            assert_eq!(account, "alice");
+        }
+    }
+
+    #[test]
+    fn the_key_to_type_is_the_secret_in_groups() {
+        let totp = build_totp(None, "Trovato", "alice").unwrap();
+        let grouped = grouped_secret(&totp);
+        assert!(grouped.split(' ').all(|g| g.len() == 4), "{grouped}");
+        assert_eq!(grouped.replace(' ', ""), manual_secret(&totp));
     }
 
     #[test]

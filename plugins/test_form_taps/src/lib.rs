@@ -76,6 +76,10 @@ const B83B_FORMS: &[&str] = &[
     // test sees this fixture run on, as the account forms take no
     // alteration (B364).
     "search_form",
+    // The two factor forms, whose typed code no plugin may be handed (B350d).
+    "user_two_factor_setup",
+    "user_two_factor_confirm",
+    "user_two_factor_remove",
 ];
 
 /// Whether `form_id` is one of [`B83B_FORMS`], or a content type's field

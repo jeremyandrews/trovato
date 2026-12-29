@@ -2000,6 +2000,8 @@ pub(crate) async fn render_profile(
         &state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN),
     );
     context.insert("oauth_enabled", &state.oauth().is_some());
+    // No link to a page that could only say it is not available here.
+    context.insert("two_factor_available", &state.secret_box().is_some());
     context.insert("profile_form", &form);
     context.insert("password_form", &password_form);
     if let Some(success) = page.success {

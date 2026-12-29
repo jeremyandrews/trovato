@@ -112,6 +112,7 @@ mod template_script_tests;
 pub mod tenant_domain;
 pub mod theme_sheet;
 pub mod tile_admin;
+pub mod two_factor;
 pub mod user_data_export;
 pub mod user_delete;
 pub mod user_profile;
@@ -194,6 +195,7 @@ pub fn kernel_router(state: &AppState) -> Router<AppState> {
         .merge(password_reset::router())
         .merge(mail_webhook::router())
         .merge(webauthn::router())
+        .merge(two_factor::router())
         .merge(sessions::router())
         .merge(recovery::router())
         .merge(health::router())

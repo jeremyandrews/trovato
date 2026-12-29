@@ -1,0 +1,482 @@
+//! The two factor pages (B350d): `/user/two-factor` and the posts under it.
+//!
+//! Somebody signed in sees whether their account has a second factor, sets one
+//! up with an authenticator app, and removes it. Signing in is not changed
+//! here.
+//!
+//! What a page shows once stays shown once. The key and its QR code are in the
+//! answer to the post that made them and the recovery codes in the answer to
+//! the post that confirmed, never on a later `GET`: whoever else holds the
+//! session could otherwise read the key of a setup its owner then confirms.
+//! Reloading such an answer sends a spent form token, which is refused. Every
+//! answer here is `no-store`.
+//!
+//! The forms are plain posts through the one form pipeline, with no script. A
+//! typed code leaves the submission before the pipeline reads it, because
+//! plugins are handed what a form posted (`tap_form_validate`,
+//! `tap_form_submit`). The forms' ids start with `user_`, so a plugin's
+//! alteration of one is discarded.
+//!
+//! Every code that is checked counts in the account's `password` rate limit,
+//! one budget for both pages and the password form, keyed by the account and
+//! not by the address. It does not touch the sign in lockout.
+
+use axum::Router;
+use axum::extract::{Form as Posted, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use tower_sessions::Session;
+
+use super::helpers::{self, render_server_error, require_login};
+use crate::audit::{SecurityEvent, SecurityEventKind};
+use crate::content::submission::PostedForm;
+use crate::form::{Form, FormElement, FormState, ValidationError};
+use crate::middleware::ClientIp;
+use crate::models::{SiteConfig, User, UserRecoveryCode, UserTotp};
+use crate::services::second_factor::{self, Checked, Confirmed, Setup};
+use crate::state::AppState;
+
+const PATH: &str = "/user/two-factor";
+const SETUP_FORM: &str = "user_two_factor_setup";
+const CONFIRM_FORM: &str = "user_two_factor_confirm";
+const REMOVE_FORM: &str = "user_two_factor_remove";
+
+const WRONG_CODE: &str = "That code is not correct, or it was already used. \
+     Wait for the next code in your app and try again.";
+
+fn setup_form(label: &str) -> Form {
+    Form::new(SETUP_FORM)
+        .action("/user/two-factor/setup")
+        .element("start", FormElement::submit(label))
+}
+
+fn confirm_form() -> Form {
+    Form::new(CONFIRM_FORM)
+        .action("/user/two-factor/confirm")
+        .element(
+            "code",
+            FormElement::input("text")
+                .title("Code from your authenticator app")
+                .description("The six digits the app shows for this site.")
+                .required()
+                .attribute("autocomplete", "one-time-code")
+                .attribute("inputmode", "numeric")
+                .weight(0),
+        )
+        .element("op", FormElement::submit("Turn on").weight(100))
+}
+
+fn remove_form() -> Form {
+    Form::new(REMOVE_FORM)
+        .action("/user/two-factor/remove")
+        .element(
+            "code",
+            FormElement::input("text")
+                .title("Code from your app, or a recovery code")
+                .required()
+                .attribute("autocomplete", "one-time-code")
+                .attribute("autocapitalize", "none")
+                .attribute("spellcheck", "false")
+                .weight(0),
+        )
+        .element(
+            "op",
+            FormElement::submit("Turn off two-factor authentication").weight(100),
+        )
+}
+
+/// What a post adds to the page it answers with.
+#[derive(Default)]
+enum Outcome {
+    #[default]
+    None,
+    /// A setup just started.
+    Started(Setup),
+    /// The factor just went on, with these recovery codes.
+    Enrolled(Vec<String>),
+    /// The factor was just removed.
+    Removed,
+    /// Refused, for this reason.
+    Refused(StatusCode, Vec<ValidationError>),
+}
+
+impl Outcome {
+    fn refused(status: StatusCode, message: &str) -> Self {
+        Self::Refused(status, vec![ValidationError::form(message)])
+    }
+
+    /// The account changed under the form: the page shows how it is now.
+    fn conflict(message: &str) -> Self {
+        Self::refused(StatusCode::CONFLICT, message)
+    }
+}
+
+/// Keep `response` out of every cache, the browser's own included.
+fn never_stored(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    );
+    response
+}
+
+/// The page for `user` as things are now, with `outcome` on it.
+async fn render(state: &AppState, session: &Session, user: &User, outcome: Outcome) -> Response {
+    match build(state, session, user, outcome).await {
+        Ok(response) | Err(response) => never_stored(response),
+    }
+}
+
+async fn build(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    outcome: Outcome,
+) -> Result<Response, Response> {
+    let failed = |e: anyhow::Error| {
+        tracing::error!(error = %e, user_id = %user.id, "failed to show the two factor page");
+        render_server_error("Could not show the two-factor authentication page.")
+    };
+    let factor = UserTotp::find(state.db(), user.id).await.map_err(failed)?;
+    let on = factor.as_ref().is_some_and(|f| f.confirmed_at.is_some());
+    // Whether this server can seal a new key, and open the one it stored.
+    let secret_box = state.secret_box();
+    let opens = match (&factor, secret_box) {
+        (Some(factor), Some(secret_box)) => second_factor::opens(secret_box, factor),
+        (_, secret_box) => secret_box.is_some(),
+    };
+    if on && secret_box.is_none() {
+        tracing::error!(
+            user_id = %user.id,
+            "an account has a second factor and this server has no ENCRYPTION_KEY to check it with"
+        );
+    }
+
+    let mut status = StatusCode::OK;
+    let mut errors = Vec::new();
+    let mut context = tera::Context::new();
+    let mut started = false;
+    match outcome {
+        Outcome::None => {}
+        Outcome::Started(setup) => {
+            started = true;
+            context.insert("key", &setup.key);
+            context.insert("qr_svg", &setup.qr_svg);
+        }
+        Outcome::Enrolled(codes) => context.insert("recovery_codes", &codes),
+        Outcome::Removed => context.insert("removed", &true),
+        Outcome::Refused(refused, problems) => {
+            status = refused;
+            errors = problems;
+        }
+    }
+    context.insert("on", &on);
+    context.insert("available", &secret_box.is_some());
+    context.insert("checkable", &opens);
+
+    let viewer = helpers::user_context_for(state, user).await;
+    let draw = |form, errors| super::admin_form::render_as(state, session, &viewer, form, errors);
+    // The errors go on the form that is shown first; a page with no form shows
+    // them itself.
+    let mut errors = Some(errors.as_slice());
+    let mut next_errors = || errors.take().unwrap_or_default();
+    if on {
+        let left = UserRecoveryCode::count_unused(state.db(), user.id)
+            .await
+            .map_err(failed)?;
+        context.insert("codes_left", &left);
+        if opens {
+            let form = draw(remove_form(), next_errors()).await?;
+            context.insert("remove_form", &form);
+        }
+    } else if secret_box.is_some() {
+        // A setup this server's key does not open can only be started again.
+        let pending = factor.is_some() && opens;
+        if pending {
+            let form = draw(confirm_form(), next_errors()).await?;
+            context.insert("confirm_form", &form);
+        }
+        if !started {
+            let label = if pending { "Start again" } else { "Set up" };
+            let form = draw(setup_form(label), next_errors()).await?;
+            context.insert("setup_form", &form);
+        }
+    }
+    let unplaced: Vec<&str> = next_errors().iter().map(|e| e.message.as_str()).collect();
+    context.insert("problems", &unplaced);
+
+    helpers::inject_site_context_for(state, session, &viewer, &mut context, PATH).await;
+    match state
+        .theme()
+        .tera()
+        .render("user/two-factor.html", &context)
+    {
+        Ok(html) => Ok((status, Html(html)).into_response()),
+        Err(e) => Err(failed(e.into())),
+    }
+}
+
+/// `GET /user/two-factor`: the account's status, and the forms it allows.
+async fn page(State(state): State<AppState>, session: Session) -> Response {
+    match require_login(&state, &session).await {
+        Ok(user) => render(&state, &session, &user, Outcome::None).await,
+        Err(refusal) => refusal,
+    }
+}
+
+/// Take the typed code out of a submission, before anything else reads it.
+fn take_code(posted: &mut PostedForm) -> String {
+    let mut typed = String::new();
+    posted.0.retain_mut(|(name, value)| {
+        let is_code = name.split('[').next() == Some("code");
+        if is_code && typed.is_empty() {
+            typed = std::mem::take(value);
+        }
+        !is_code
+    });
+    typed.trim().to_string()
+}
+
+/// A submission of `form_id` checked by the form pipeline, or the answer to
+/// send instead.
+async fn checked(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    posted: &PostedForm,
+    form_id: &str,
+) -> Result<FormState, Response> {
+    match super::admin_form::check(state, session, user, posted, form_id, Vec::new()).await {
+        Ok(form) => Ok(form),
+        Err(Err(refusal)) => Err(never_stored(refusal)),
+        Err(Ok(errors)) => {
+            let refused = Outcome::Refused(StatusCode::UNPROCESSABLE_ENTITY, errors);
+            Err(render(state, session, user, refused).await)
+        }
+    }
+}
+
+/// Count one code about to be checked against the account's password limit.
+/// Refuses when the counter cannot be read: it is the one bound on guessing.
+async fn count_attempt(state: &AppState, user: &User) -> Result<(), Response> {
+    state
+        .rate_limiter()
+        .check_closed("password", &user.id.to_string())
+        .await
+        .map_err(|retry| never_stored(crate::middleware::rate_limit_response(retry)))
+}
+
+/// `POST /user/two-factor/setup`: a new key, in place of an unconfirmed one.
+async fn setup(
+    State(state): State<AppState>,
+    session: Session,
+    Posted(pairs): Posted<Vec<(String, String)>>,
+) -> Response {
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let posted = PostedForm(pairs);
+    let form = match checked(&state, &session, &user, &posted, SETUP_FORM).await {
+        Ok(form) => form,
+        Err(refusal) => return refusal,
+    };
+    let Some(secret_box) = state.secret_box() else {
+        return unavailable(&state, &session, &user).await;
+    };
+    let started = async {
+        let site = SiteConfig::site_name_here(state.db()).await?;
+        second_factor::start(state.db(), secret_box, user.id, &site, &user.name).await
+    };
+    let outcome = match started.await {
+        Ok(Some(setup)) => {
+            super::admin_form::submitted(&state, &user, &form, &posted).await;
+            Outcome::Started(setup)
+        }
+        Ok(None) => Outcome::conflict(
+            "Two-factor authentication is already on. Turn it off before you set it up again.",
+        ),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to start a two factor setup");
+            return never_stored(render_server_error(
+                "Could not start setting up two-factor authentication.",
+            ));
+        }
+    };
+    render(&state, &session, &user, outcome).await
+}
+
+/// `POST /user/two-factor/confirm`: turn the factor on with a right code, and
+/// show the recovery codes.
+async fn confirm(
+    State(state): State<AppState>,
+    session: Session,
+    axum::Extension(ip): axum::Extension<ClientIp>,
+    Posted(pairs): Posted<Vec<(String, String)>>,
+) -> Response {
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let mut posted = PostedForm(pairs);
+    let code = take_code(&mut posted);
+    let form = match checked(&state, &session, &user, &posted, CONFIRM_FORM).await {
+        Ok(form) => form,
+        Err(refusal) => return refusal,
+    };
+    let Some(secret_box) = state.secret_box() else {
+        return unavailable(&state, &session, &user).await;
+    };
+    if let Err(refusal) = count_attempt(&state, &user).await {
+        return refusal;
+    }
+    let audit = state.security_audit();
+    let confirmed =
+        second_factor::confirm(state.db(), secret_box, audit, user.id, &code, &ip.0).await;
+    let outcome = match confirmed {
+        Ok(Confirmed::Now(codes)) => {
+            super::admin_form::submitted(&state, &user, &form, &posted).await;
+            tracing::info!(user_id = %user.id, "two factor authentication turned on");
+            Outcome::Enrolled(codes)
+        }
+        Ok(Confirmed::WrongCode) => {
+            tracing::info!(user_id = %user.id, "refused a code for a two factor setup");
+            Outcome::refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "That code is not correct. Check that your phone shows the right time and enter \
+                 the newest code, or start again to get a new QR code.",
+            )
+        }
+        Ok(Confirmed::AlreadyOn) => {
+            Outcome::conflict("Two-factor authentication was already turned on.")
+        }
+        Ok(Confirmed::NoSetup) => {
+            Outcome::conflict("There is no setup to confirm. Start setting it up first.")
+        }
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to confirm a second factor");
+            return never_stored(render_server_error(
+                "Could not turn on two-factor authentication.",
+            ));
+        }
+    };
+    render(&state, &session, &user, outcome).await
+}
+
+/// `POST /user/two-factor/remove`: delete the factor and its recovery codes,
+/// given a current code or an unused recovery code.
+async fn remove(
+    State(state): State<AppState>,
+    session: Session,
+    axum::Extension(ip): axum::Extension<ClientIp>,
+    Posted(pairs): Posted<Vec<(String, String)>>,
+) -> Response {
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    let mut posted = PostedForm(pairs);
+    let code = take_code(&mut posted);
+    let form = match checked(&state, &session, &user, &posted, REMOVE_FORM).await {
+        Ok(form) => form,
+        Err(refusal) => return refusal,
+    };
+    let Some(secret_box) = state.secret_box() else {
+        return unavailable(&state, &session, &user).await;
+    };
+    if let Err(refusal) = count_attempt(&state, &user).await {
+        return refusal;
+    }
+    let audit = state.security_audit();
+    let removed = second_factor::remove(state.db(), secret_box, audit, user.id, &code, &ip.0).await;
+    let outcome = match removed {
+        Ok(Checked::Proved(_)) => {
+            super::admin_form::submitted(&state, &user, &form, &posted).await;
+            tracing::info!(user_id = %user.id, "two factor authentication turned off");
+            Outcome::Removed
+        }
+        Ok(Checked::WrongCode) => {
+            // On the account's record: a guess at this form is made with an open
+            // session of the account.
+            audit
+                .emit(
+                    SecurityEvent::failure(SecurityEventKind::CredentialRemovalBlocked)
+                        .user(user.id)
+                        .ip(&ip.0)
+                        .detail("removing", "totp")
+                        .detail("reason", "wrong_code"),
+                )
+                .await;
+            Outcome::refused(StatusCode::UNPROCESSABLE_ENTITY, WRONG_CODE)
+        }
+        Ok(Checked::NoFactor) => {
+            Outcome::conflict("Two-factor authentication was already turned off.")
+        }
+        Ok(Checked::KeyMismatch) => return unavailable(&state, &session, &user).await,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to remove a second factor");
+            return never_stored(render_server_error(
+                "Could not turn off two-factor authentication.",
+            ));
+        }
+    };
+    render(&state, &session, &user, outcome).await
+}
+
+/// The answer to a post this server has no key for. The page itself says so.
+async fn unavailable(state: &AppState, session: &Session, user: &User) -> Response {
+    let refused = Outcome::Refused(StatusCode::CONFLICT, Vec::new());
+    render(state, session, user, refused).await
+}
+
+/// The routes this module serves under `/user` (`super::account`).
+pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
+    super::account::AccountRoute {
+        path: "/user/two-factor",
+        param: super::account::Param::Any,
+        methods: || get(page),
+    },
+    super::account::AccountRoute {
+        path: "/user/two-factor/setup",
+        param: super::account::Param::Any,
+        methods: || post(setup),
+    },
+    super::account::AccountRoute {
+        path: "/user/two-factor/confirm",
+        param: super::account::Param::Any,
+        methods: || post(confirm),
+    },
+    super::account::AccountRoute {
+        path: "/user/two-factor/remove",
+        param: super::account::Param::Any,
+        methods: || post(remove),
+    },
+];
+
+/// The two factor pages' router.
+pub fn router() -> Router<AppState> {
+    super::account::serve(Router::new(), ACCOUNT_ROUTES)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_code_leaves_the_submission() {
+        let mut posted = PostedForm(
+            [
+                ("_token", "t"),
+                ("code", " 123 456 "),
+                ("code[0]", "654321"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .to_vec(),
+        );
+        assert_eq!(take_code(&mut posted), "123 456");
+        assert_eq!(posted.0, [("_token".to_string(), "t".to_string())]);
+        assert_eq!(take_code(&mut posted), "");
+    }
+}

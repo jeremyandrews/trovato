@@ -1236,6 +1236,32 @@ pre .tok-comment { color: var(--code-comment); }
     margin-bottom: 0;
 }
 
+/* Two-factor authentication: the QR code keeps its white border in a dark
+   theme, or no phone reads it. */
+.two-factor__qr {
+    width: min(100%, 17rem);
+    margin: 1rem 0;
+    background: #fff;
+}
+.two-factor__qr svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+#two-factor-key,
+.two-factor__codes code {
+    font-size: 1.1rem;
+}
+.two-factor__codes {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+    gap: 0.5rem 1.5rem;
+    margin: 1.5rem 0;
+    padding: 0;
+    list-style: none;
+}
+.two-factor__off { border: 1px solid var(--rule-strong); }
+
 /* Sessions, passkeys and tokens lists. */
 .account-table {
     width: 100%;
