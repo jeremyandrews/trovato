@@ -195,7 +195,8 @@ pub async fn load(state: &AppState, menus: &[&str], language: &str) -> Result<It
     let translated = prefixed && language != languages.default_language();
     // The texts of the links and of the items they name, in one statement. Only
     // the content translation plugin has the table.
-    let texts = if translated && state.is_plugin_enabled("trovato_content_translation") {
+    let texts = if translated && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION)
+    {
         let ids: Vec<Uuid> = rows
             .iter()
             .map(|row| row.id)

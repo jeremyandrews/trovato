@@ -313,7 +313,7 @@ async fn do_query_raw(
 /// identifiers and `enforce_table` already judged the table against the
 /// plugin's own allowlist, so the raw SQL guard (which refuses a protected
 /// table whoever asks) is not asked again. That is what lets a plugin read a
-/// protected table it owns (see `OWNER_EXEMPT`).
+/// protected table it owns (see `EXCEPTIONS`).
 async fn do_query_structured(
     db: &Db,
     sql: &str,

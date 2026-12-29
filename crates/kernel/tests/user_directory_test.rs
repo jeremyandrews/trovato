@@ -58,6 +58,7 @@ fn build(extra_dir: Option<std::path::PathBuf>) -> TestApp {
                     }
                     if let Some(dir) = extra_dir {
                         config.plugins_dirs.push(dir);
+                        config.plugin_overrides.push(PLUGIN.to_string());
                     }
                 })
                 .await

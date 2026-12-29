@@ -68,12 +68,25 @@ pub struct PluginConfigSet {
     plugins: HashMap<String, (PluginInfo, PathBuf)>,
     /// The record types the plugins declare, resolved once at construction.
     record_types: std::sync::Arc<crate::content::RecordTypeRegistry>,
+    /// Why each plugin found and refused does not load, by name.
+    refused: HashMap<String, String>,
 }
 
 impl PluginConfigSet {
-    /// The plugins in `dirs`, as the server discovers them at boot.
-    pub async fn discover(dirs: &[PathBuf]) -> Self {
-        Self::from_discovered(crate::plugin::PluginRuntime::discover_plugins(dirs).await)
+    /// The plugins on `path`, as the server discovers them at boot.
+    pub async fn discover(path: impl Into<crate::plugin::PluginPath>) -> Self {
+        let discovery = crate::plugin::discovery::discover(&path.into()).await;
+        discovery.log();
+        let refused = discovery
+            .refused
+            .iter()
+            .filter_map(|r| discovery.refusal(&r.plugin))
+            .map(|r| (r.plugin.clone(), r.error.clone()))
+            .collect();
+        Self {
+            refused,
+            ..Self::from_discovered(discovery.found)
+        }
     }
 
     /// Wrap an already discovered set of plugins.
@@ -97,7 +110,16 @@ impl PluginConfigSet {
         Self {
             record_types: std::sync::Arc::new(registry),
             plugins,
+            refused: HashMap::new(),
         }
+    }
+
+    /// Why `plugin` is not in the set, as a sentence about this install.
+    pub fn why_absent(&self, plugin: &str) -> String {
+        self.refused
+            .get(plugin)
+            .cloned()
+            .unwrap_or_else(|| format!("plugin '{plugin}' is not on disk here"))
     }
 
     /// The record type `name` as the plugins on disk declare it, resolved the

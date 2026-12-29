@@ -293,19 +293,19 @@ pub(crate) async fn plugin_rows(
 ) -> anyhow::Result<()> {
     for (owner, column, table, statement) in [
         (
-            "trovato_content_locking",
+            crate::plugin::names::CONTENT_LOCKING,
             "editing_lock.user_id",
             "public.editing_lock",
             "DELETE FROM editing_lock WHERE user_id=$1",
         ),
         (
-            "trovato_record_ref",
+            crate::plugin::names::RECORD_REF,
             "record_event.author_id",
             "public.record_event",
             "DELETE FROM record_event WHERE author_id=$1",
         ),
         (
-            "trovato_audit_log",
+            crate::plugin::names::AUDIT_LOG,
             "audit_log.entity_id",
             "public.audit_log",
             "",

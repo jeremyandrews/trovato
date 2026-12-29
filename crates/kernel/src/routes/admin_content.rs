@@ -127,7 +127,8 @@ async fn list_content(
     // (Drupal's content overview). A one-language site pays nothing for it.
     let known_languages = state.known_languages();
     let multilingual = known_languages.len() > 1;
-    let translations = multilingual && state.is_plugin_enabled("trovato_content_translation");
+    let translations =
+        multilingual && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
     let language_filter = params
         .get("language")
         .map(String::as_str)

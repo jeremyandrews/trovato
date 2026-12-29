@@ -51,6 +51,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e COOKIE_SECURE=never \
   -e RUST_LOG=info,sqlx=warn,tower_http=warn \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -e TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates \
   -e STATIC_DIR=/var/lib/ritrovo/index:/app/static:/ritrovo/docs/tutorial/static \
   -e UPLOADS_DIR=/var/lib/ritrovo/uploads \
@@ -229,6 +230,7 @@ docker run -d --name ritrovo-restore-kernel --network ritrovo -p 3001:3000 \
   -e COOKIE_SECURE=never \
   -e RUST_LOG=info,sqlx=warn,tower_http=warn \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -e TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates \
   -e STATIC_DIR=/var/lib/ritrovo/index:/app/static:/ritrovo/docs/tutorial/static \
   -e UPLOADS_DIR=/var/lib/ritrovo/uploads \
@@ -342,6 +344,7 @@ docker run --rm --network ritrovo \
   -e DATABASE_URL=postgres://trovato:trovato@ritrovo-postgres:5432/ritrovo \
   -e REDIS_URL=redis://ritrovo-redis:6379/0 \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -v "$PWD":/ritrovo:ro \
   ghcr.io/jeremyandrews/trovato:nightly-NEWSHA ./trovato migrate --dry-run
 ```

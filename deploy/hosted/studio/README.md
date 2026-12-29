@@ -32,7 +32,7 @@ Created by BG33 on 2026-12-11.
 - **Secrets:** `install.env` (mode 0600): the Postgres password, `CRON_KEY` and
   the network administrator `operator`'s password. Never print or commit it.
 - **Site plugins:** `plugins-extra/` (mounted read only, appended to
-  `PLUGINS_DIR`), one directory per plugin (`<name>/<name>.info.toml`,
+  `PLUGINS_DIR`; a name the image has needs `PLUGIN_OVERRIDES`), one directory per plugin (`<name>/<name>.info.toml`,
   `<name>.wasm`, `migrations/`). Network policy set at creation:
   `trovato_comments` and `trovato_redirects` are `site_choice` (each site that
   uses them gets them with `trovato site plugin enable`); every other plugin is

@@ -4488,7 +4488,7 @@ impl GatherService {
             description: source.description.clone(),
             definition: source.definition.clone(),
             display: source.display.clone(),
-            plugin: "admin".to_string(),
+            plugin: crate::plugin::names::ADMIN.to_string(),
             created: 0, // will be set by register_query
             changed: 0,
         };
@@ -4587,7 +4587,7 @@ impl GatherService {
                     empty_text: Some("No published content.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4636,7 +4636,7 @@ impl GatherService {
                     empty_text: Some("No items of this type.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4679,7 +4679,7 @@ impl GatherService {
                     empty_text: Some("No items by this author.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4708,7 +4708,7 @@ impl GatherService {
                     empty_text: Some("No content items.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             // ── 23.8: Admin Entity Gather Views ──
@@ -4733,7 +4733,7 @@ impl GatherService {
                     empty_text: Some("No comments.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4766,7 +4766,7 @@ impl GatherService {
                     empty_text: Some("No URL aliases.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4790,7 +4790,7 @@ impl GatherService {
                     empty_text: Some("No roles defined.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4814,7 +4814,7 @@ impl GatherService {
                     empty_text: Some("No content types defined.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
         ]

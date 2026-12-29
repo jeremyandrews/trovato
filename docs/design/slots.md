@@ -42,7 +42,10 @@ logs such an unchosen provider once at startup.
   interface the slot forbids. Both are checked when the manifest loads.
 - **The check at startup**, after plugins load: every non built in provider named
   must be installed, enabled, offer the slot and implement its tap, or the server
-  refuses to start, naming the slot, the plugin and the reason.
+  refuses to start, naming the slot, the plugin and the reason. One exception: an
+  enabled provider refused for its name
+  ([plugin names](../plugin-development.md#plugin-names)) stops no start. The
+  slot does not work until that is put right, and the log says so.
 - **The guard**: disabling a plugin that fills a chosen slot is refused in the
   admin and in `trovato plugin disable`, naming the slot and the setting to
   change first.

@@ -88,6 +88,7 @@ use tracing::{debug, warn};
 
 use super::info_parser::PluginInfo;
 use super::kernel_tables::{bare_name, is_kernel_table, is_reserved_name};
+use super::names;
 
 /// Declarative error prefix for a structured call to a table outside the
 /// plugin's effective allowlist (WASM-2 / D-19 §5). Frozen surface — worded once.
@@ -284,57 +285,69 @@ pub(crate) const EXCEPTIONS: &[(&str, &str, TableAccess)] = &[
     // order, before the viewer's access is applied; `item-api` reads one item a
     // call and drops the pages the viewer may not see, which the cycle check
     // needs.
-    ("trovato_book", "item", TableAccess::Read),
+    (names::BOOK, "item", TableAccess::Read),
     // "Convert existing" selects the items whose File field holds a document
     // not converted yet: an anti join with `doc_ingest_status` on a JSON value
     // that `item-api` and `query` cannot express.
-    ("trovato_doc_ingest", "item", TableAccess::Read),
+    (names::DOC_INGEST, "item", TableAccess::Read),
     // The admin page offers every content type's File and long text fields. No
     // host interface lists content types with their fields.
-    ("trovato_doc_ingest", "item_type", TableAccess::Read),
+    (names::DOC_INGEST, "item_type", TableAccess::Read),
     // A group's content page counts and pages its content in the order it was
     // added. `group-api` has no call that lists a group's content.
-    ("trovato_groups", "group_relationship", TableAccess::Read),
+    (names::GROUPS, "group_relationship", TableAccess::Read),
     // A due date is claimed by one statement that tests it and removes it, so
     // that two cron runs never publish twice and an editor's later change wins.
     // `item-api` has no conditional write.
-    ("trovato_scheduled_publishing", "item", TableAccess::Write),
+    (names::SCHEDULED_PUBLISHING, "item", TableAccess::Write),
     // `tap_cron` reports how many items wait to be indexed. No host interface
     // answers that.
-    ("trovato_search", "search_index_queue", TableAccess::Read),
+    (names::SEARCH, "search_index_queue", TableAccess::Read),
     // The other parts of a series are found by the value of a field, whatever
     // the viewer may see, and then put to `visible-items`.
-    ("trovato_series", "item", TableAccess::Read),
+    (names::SERIES, "item", TableAccess::Read),
     // The embeddings and the record of each item's last try are written by this
     // plugin alone; the kernel only ranks by them.
-    ("trovato_semantic", "item_embeddings", TableAccess::Write),
-    ("trovato_semantic", "item_embed_status", TableAccess::Write),
+    (names::SEMANTIC, "item_embeddings", TableAccess::Write),
+    (names::SEMANTIC, "item_embed_status", TableAccess::Write),
     // The plugin's own table, on the floor above for its signing secrets: it
     // reads its endpoint rows to sign a delivery. Structured calls only.
-    ("trovato_webhooks", "webhook", TableAccess::Write),
+    (names::WEBHOOKS, "webhook", TableAccess::Write),
     // The Ritrovo conference importer, built by `scripts/ci-build-plugins.sh`
     // from its own repository at a pinned commit. It finds conferences by a
     // field that names their source and merges topics into them in SQL, and
     // reads the topics' tags and the length of its own queue.
-    ("ritrovo_importer", "item", TableAccess::Write),
-    ("ritrovo_importer", "category_tag", TableAccess::Read),
-    ("ritrovo_importer", "plugin_queue", TableAccess::Read),
+    (names::RITROVO_IMPORTER, "item", TableAccess::Write),
+    (names::RITROVO_IMPORTER, "category_tag", TableAccess::Read),
+    (names::RITROVO_IMPORTER, "plugin_queue", TableAccess::Read),
     // Test plugins. `test_db_batch` is the name `plugin_db_batch_test` gives
     // its probe: a batch that writes a kernel table whose cache must clear.
-    ("test_db_batch", "lens_config", TableAccess::Write),
+    (names::TEST_DB_BATCH, "lens_config", TableAccess::Write),
     // Whether a tag's row is there when its tap runs.
-    ("test_lifecycle_taps", "category_tag", TableAccess::Read),
+    (
+        names::TEST_LIFECYCLE_TAPS,
+        "category_tag",
+        TableAccess::Read,
+    ),
     // A raw write to `item`, which the search index then hears of.
-    ("test_search_enqueue", "item", TableAccess::Write),
+    (names::TEST_SEARCH_ENQUEUE, "item", TableAccess::Write),
     // The isolation tests: structured calls and raw SQL over kernel tables that
     // hold each site's rows, on a site's own host.
-    ("test_site_tables", "comment", TableAccess::Write),
-    ("test_site_tables", "group_relationship", TableAccess::Read),
-    ("test_site_tables", "group_stats", TableAccess::Read),
-    ("test_site_tables", "group_type", TableAccess::Write),
-    ("test_site_tables", "item", TableAccess::Write),
-    ("test_site_tables", "search_index_queue", TableAccess::Read),
-    ("test_site_tables", "url_alias", TableAccess::Write),
+    (names::TEST_SITE_TABLES, "comment", TableAccess::Write),
+    (
+        names::TEST_SITE_TABLES,
+        "group_relationship",
+        TableAccess::Read,
+    ),
+    (names::TEST_SITE_TABLES, "group_stats", TableAccess::Read),
+    (names::TEST_SITE_TABLES, "group_type", TableAccess::Write),
+    (names::TEST_SITE_TABLES, "item", TableAccess::Write),
+    (
+        names::TEST_SITE_TABLES,
+        "search_index_queue",
+        TableAccess::Read,
+    ),
+    (names::TEST_SITE_TABLES, "url_alias", TableAccess::Write),
 ];
 
 /// What a plugin does instead of using a closed table.

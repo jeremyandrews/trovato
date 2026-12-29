@@ -228,7 +228,7 @@ impl LinkTargets {
         // Only the content translation plugin has the table.
         let mut titles = HashMap::new();
         if language != state.default_language()
-            && state.is_plugin_enabled("trovato_content_translation")
+            && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION)
         {
             let shown: Vec<Uuid> = shown.iter().map(|i| i.id).collect();
             titles = state
