@@ -1795,7 +1795,10 @@ impl ItemService {
             anyhow::bail!("access denied");
         }
         // An item of any kind but content is made on Live.
-        if let Some(kind) = kind.filter(|k| k != crate::content::kind::CONTENT_KIND) {
+        if let Some(kind) = kind
+            .clone()
+            .filter(|k| k != crate::content::kind::CONTENT_KIND)
+        {
             match input.stage_id {
                 Some(stage) if stage != LIVE_STAGE_ID => {
                     warn!(user_id = %user.id, stage = %stage, %kind, "create refused: items of this kind are Live only");
@@ -1815,6 +1818,11 @@ impl ItemService {
                     input.stage_id = Some(LIVE_STAGE_ID);
                 }
             }
+        }
+        // A tag is made in its category, which this input cannot name: past
+        // the stage, so a tag asked for in a stage hears it is Live only.
+        if kind.as_deref() == Some(crate::content::kind::TAG_KIND) {
+            return Err(crate::content::tag_kind::TagRefused::NoCategory.into());
         }
         // A media item's source writes its metadata.
         if let Some(media) = &media
@@ -3641,13 +3649,16 @@ impl ItemService {
         expected: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        // A comment is saved by its own rule, with its own taps.
-        if self
-            .load(id)
-            .await?
-            .is_some_and(|item| item.kind == crate::content::kind::COMMENT_CODE)
-        {
-            return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
+        // A comment is saved by its own rule, with its own taps, and so is a
+        // tag.
+        match self.load(id).await?.map(|item| item.kind) {
+            Some(crate::content::kind::COMMENT_CODE) => {
+                return Box::pin(self.update_comment_item(id, input, stage, expected, user)).await;
+            }
+            Some(crate::content::kind::TAG_CODE) => {
+                return Box::pin(self.update_tag_item(id, input, stage, expected, user)).await;
+            }
+            _ => {}
         }
         Self::gate_status(input.status)?;
         let mut attempt = 1;
@@ -4225,6 +4236,10 @@ impl ItemService {
         let mut owners = Vec::new();
         let mut names = Vec::new();
         for item in items {
+            // No item tap hears of a tag: its writers send the term taps.
+            if item.kind == crate::content::kind::TAG_CODE {
+                continue;
+            }
             let mut input = serde_json::to_value(item)?;
             input["account_erasure"] = serde_json::Value::Bool(true);
             for result in self
@@ -4270,6 +4285,10 @@ impl ItemService {
         // A comment goes with its replies, by its own rule and taps.
         if item.kind == crate::content::kind::COMMENT_CODE {
             return self.delete_comment(id, user).await;
+        }
+        // A tag leaves its children and its holders by its own rule and taps.
+        if item.kind == crate::content::kind::TAG_CODE {
+            return self.delete_tag(id, user).await;
         }
 
         // Check access
@@ -5729,6 +5748,8 @@ impl ItemService {
         // A comment item reads its stage first too, and then what the comment
         // rule reads: its host's own answer, or the comment plugins'.
         let comment = item.kind == crate::content::kind::COMMENT_CODE;
+        // A tag item reads its stage too, and then its category's owner facts.
+        let tag = item.kind == crate::content::kind::TAG_CODE;
         // And a menu link item, then its site and where it leads.
         let link = item.kind == MENU_LINK_CODE;
         // And a translation item, then what the viewer may do with its original.
@@ -5740,7 +5761,13 @@ impl ItemService {
             // every write's and page's, whatever the kind.
             Box::pin(self.tile_facts(item, &mut facts)).await;
         }
-        if !media && !comment && !link && !translation && decide::step_kind(&facts).is_some() {
+        if !media
+            && !comment
+            && !tag
+            && !link
+            && !translation
+            && decide::step_kind(&facts).is_some()
+        {
             return Ok(facts);
         }
 
@@ -5807,6 +5834,12 @@ impl ItemService {
                     }
                     _ => self.comment_access_facts(item, user, &mut facts).await?,
                 }
+            }
+            return Ok(facts);
+        }
+        if tag {
+            if decide::step_stage(&facts).is_none() {
+                self.tag_access_facts(item, user, &mut facts, None).await?;
             }
             return Ok(facts);
         }
@@ -6088,6 +6121,8 @@ impl ItemService {
                 kind: row.kind,
                 used_by_viewable: false,
                 host_viewable: false,
+                tag_owned: false,
+                owner_permission: false,
                 menu_permission: None,
                 target_viewable: false,
                 original: None,
@@ -8736,6 +8771,8 @@ mod tests {
                     kind: 0,
                     used_by_viewable: false,
                     host_viewable: false,
+                    tag_owned: false,
+                    owner_permission: false,
                     menu_permission: None,
                     target_viewable: false,
                     original: None,

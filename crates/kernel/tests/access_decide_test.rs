@@ -2,10 +2,10 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 99 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 114 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
-//! eleven by the menu link rule, nine by the tile rule, ten by the translation
-//! rule),
+//! fifteen by the tag rule, eleven by the menu link rule, nine by the tile
+//! rule, ten by the translation rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -45,7 +45,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 99, "the fixture holds 99 cases");
+    assert_eq!(cases.len(), 114, "the fixture holds 114 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -229,6 +229,8 @@ fn every_variant_round_trips_through_json() {
                 kind: 0,
                 used_by_viewable: false,
                 host_viewable: false,
+                tag_owned: false,
+                owner_permission: false,
                 menu_permission: None,
                 target_viewable: false,
                 original: None,
@@ -274,16 +276,16 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content, media, comment, menu link, tile and translation is
-/// denied at the Kind step, whatever the viewer holds, unless the administrator
-/// asks; content is decided as before. Media (kind 5), comments (kind 1), menu
-/// links (kind 7), tiles (kind 6) and translations (kind 8) have their own
-/// rules, below.
+/// Every kind but content, media, comment, tag, menu link, tile and
+/// translation is denied at the Kind step, whatever the viewer holds, unless
+/// the administrator asks; content is decided as before. Media (kind 5),
+/// comments (kind 1), tags (kind 2), menu links (kind 7), tiles (kind 6) and
+/// translations (kind 8) have their own rules, below.
 #[test]
-fn the_kind_step_closes_every_kind_but_content_media_comment_and_tile() {
+fn the_kind_step_closes_every_kind_without_a_rule() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [2_i16, 3, 4, 42] {
+        for kind in [3_i16, 4, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -299,6 +301,90 @@ fn the_kind_step_closes_every_kind_but_content_media_comment_and_tile() {
                 }
             };
             assert_eq!(got, expected, "{} as kind {kind}", case.name);
+        }
+    }
+}
+
+/// A tag item (kind 2) is decided by the tag rule alone (BG11 part 12): every
+/// case's facts, as a tag of a site wide category and of an owned one, get
+/// what today's category rule answers, read off the viewer's category
+/// permissions, the owner's answer and the stage alone; no content grant,
+/// group or `tap_item_access` answer reaches it.
+#[test]
+fn a_tag_item_is_decided_by_the_tag_rule_alone() {
+    let (_, cases) = cases();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 2) {
+        for owned in [false, true] {
+            let mut facts = case.facts.clone();
+            facts.item.kind = 2;
+            facts.item.tag_owned = owned;
+            let got = decide_item_access(&facts);
+            let held = |p: &str| facts.viewer.permissions.iter().any(|h| h == p);
+            let stage_closed = facts.stage == StageFacts::Missing
+                || (matches!(
+                    facts.stage,
+                    StageFacts::Found {
+                        visibility: StageVisibilityFact::Internal,
+                        ..
+                    }
+                ) && !facts.viewer.authenticated);
+            let administer = held("administer categories");
+            let term = match facts.operation.as_str() {
+                "create" => Some("create category terms"),
+                "update" | "edit" => Some("edit category terms"),
+                "delete" => Some("delete category terms"),
+                _ => None,
+            };
+            let grant = facts.plugins.contains(&PluginVerdict::Grant);
+            let deny = facts.plugins.contains(&PluginVerdict::Deny);
+            let step = if facts.viewer.admin {
+                AccessStep::Bypass
+            } else if stage_closed {
+                AccessStep::TagDeny
+            } else if facts.operation == "view" {
+                if !facts.item.published {
+                    if administer {
+                        AccessStep::TagAdminister
+                    } else {
+                        AccessStep::TagDeny
+                    }
+                } else if !owned {
+                    AccessStep::TagSiteWide
+                } else if administer {
+                    AccessStep::TagAdminister
+                } else if grant {
+                    AccessStep::TagOwnerGrant
+                } else {
+                    AccessStep::TagDeny
+                }
+            } else if let Some(term) = term {
+                if administer {
+                    AccessStep::TagAdminister
+                } else if !owned {
+                    if held(term) {
+                        AccessStep::TagTermPermission
+                    } else {
+                        AccessStep::TagDeny
+                    }
+                } else if !facts.viewer.authenticated {
+                    AccessStep::TagDeny
+                } else if deny {
+                    AccessStep::TagOwnerDeny
+                } else if grant {
+                    AccessStep::TagOwnerGrant
+                } else {
+                    AccessStep::TagDeny
+                }
+            } else {
+                AccessStep::TagDeny
+            };
+            let allowed = !matches!(step, AccessStep::TagDeny | AccessStep::TagOwnerDeny);
+            assert_eq!(
+                got,
+                AccessDecision { allowed, step },
+                "{} as a tag item, owned {owned}",
+                case.name
+            );
         }
     }
 }

@@ -68,6 +68,17 @@ def DELETE_OWN_COMMENTS : String := "delete own comments"
 def EDIT_ANY_COMMENT : String := "edit any comment"
 /-- `DELETE_ANY_COMMENT`. -/
 def DELETE_ANY_COMMENT : String := "delete any comment"
+/-- `TAG_CODE` (`crates/kernel/src/content/kind.rs`): the code of the tag kind,
+decided by the tag rule (`step_tag`, BG11 part 12). -/
+def TAG_CODE : Int := 2
+/-- The tag rule's permissions (`crates/kernel/src/access/tag.rs`). -/
+def ADMINISTER_CATEGORIES : String := "administer categories"
+/-- `CREATE_TERMS`. -/
+def CREATE_TERMS : String := "create category terms"
+/-- `EDIT_TERMS`. -/
+def EDIT_TERMS : String := "edit category terms"
+/-- `DELETE_TERMS`. -/
+def DELETE_TERMS : String := "delete category terms"
 /-- `MENU_LINK_CODE` (`crates/kernel/src/content/kind.rs`): the code of the menu
 link kind, decided by the menu link rule (`step_link`, BG15 part 18). -/
 def MENU_LINK_CODE : Int := 7
@@ -120,11 +131,13 @@ Rust); serde reads a missing one as content, and so does the decoder.
 `used_by_viewable`: an item the viewer may view uses this one, read by the
 media rule alone; serde reads a missing one as false, and so does the decoder.
 `host_viewable`: the viewer may view the item a comment is on, read by the
-comment rule alone, with the same default.
-`menu_permission`: the permission that changes the menus of the site a menu link
-is on, none for a link of a site the request is not on; `target_viewable`: the
-viewer may follow the link. Both are read by the menu link rule alone, and a
-missing one reads as none and false.
+comment rule alone, with the same default. `tag_owned`: the tag's category
+is owned by a plugin's owner, and `owner_permission`: the viewer holds the
+permission that owner declares, both read by the tag rule alone, with the same
+default. `menu_permission`: the permission that changes the menus of the site a
+menu link is on, none for a link of a site the request is not on;
+`target_viewable`: the viewer may follow the link. Both are read by the menu
+link rule alone, and a missing one reads as none and false.
 `original`: the facts about the item a translation is of, read by the
 translation rule alone; none when it could not be read, and a missing one reads
 as none.
@@ -139,6 +152,8 @@ structure ItemFacts where
   kind : Int := CONTENT_CODE
   used_by_viewable : Bool := false
   host_viewable : Bool := false
+  tag_owned : Bool := false
+  owner_permission : Bool := false
   menu_permission : Option String := none
   target_viewable : Bool := false
   original : Option OriginalFacts := none
@@ -254,6 +269,13 @@ inductive AccessStep where
   | CommentPluginGrant
   | CommentPluginDeny
   | CommentDeny
+  | TagSiteWide
+  | TagAdminister
+  | TagTermPermission
+  | TagOwnerPermission
+  | TagOwnerGrant
+  | TagOwnerDeny
+  | TagDeny
   | LinkAdminister
   | LinkFollow
   | LinkDeny
@@ -593,6 +615,57 @@ def step_comment (facts : AccessFacts) : AccessDecision :=
   else if facts.plugins.contains .Grant then allow .CommentPluginGrant
   else comment_op facts
 
+/-- `term_permission`: the term permission of an operation on a site wide
+category, if it has one. -/
+def term_permission : String → Option String
+  | "create" => some CREATE_TERMS
+  | "update" => some EDIT_TERMS
+  | "edit" => some EDIT_TERMS
+  | "delete" => some DELETE_TERMS
+  | _ => Option.none
+
+/-- The view branch of `step_tag`: an unpublished tag is seen with `administer
+categories` alone; a published tag of a site wide category by anyone; one of
+an owned category with `administer categories`, the owner's declared
+permission, or the owner plugin's Grant. -/
+def tag_view (facts : AccessFacts) : AccessDecision :=
+  if !facts.item.published then
+    if has_permission facts.viewer ADMINISTER_CATEGORIES then allow .TagAdminister
+    else deny .TagDeny
+  else if !facts.item.tag_owned then allow .TagSiteWide
+  else if has_permission facts.viewer ADMINISTER_CATEGORIES then allow .TagAdminister
+  else if facts.item.owner_permission then allow .TagOwnerPermission
+  else if facts.plugins.contains .Grant then allow .TagOwnerGrant
+  else deny .TagDeny
+
+/-- The create, update and delete branches of `step_tag`, past `administer
+categories`: on a site wide category the operation's term permission `term`;
+on an owned one, never the anonymous visitor, then the owner plugin's Deny,
+its Grant, and the owner's declared permission. -/
+def tag_write (facts : AccessFacts) (term : String) : AccessDecision :=
+  if !facts.item.tag_owned then
+    if has_permission facts.viewer term then allow .TagTermPermission else deny .TagDeny
+  else if !facts.viewer.authenticated then deny .TagDeny
+  else if facts.plugins.contains .Deny then deny .TagOwnerDeny
+  else if facts.plugins.contains .Grant then allow .TagOwnerGrant
+  else if facts.item.owner_permission then allow .TagOwnerPermission
+  else deny .TagDeny
+
+/-- `step_tag` (`crates/kernel/src/access/tag.rs`): the tag rule, which decides
+a tag item in place of the Kind step's deny (BG11 part 12). The stage step
+holds first, as for content. A view is then `tag_view`; an operation with a
+term permission is `administer categories` or `tag_write`; any other is
+denied. -/
+def step_tag (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .TagDeny
+  else if facts.operation == "view" then tag_view facts
+  else match term_permission facts.operation with
+    | Option.none => deny .TagDeny
+    | some term =>
+      if has_permission facts.viewer ADMINISTER_CATEGORIES then allow .TagAdminister
+      else tag_write facts term
+
 /-- `step_link` (`crates/kernel/src/access/menu_link.rs`): the menu link rule,
 which decides a menu link in place of the Kind step's deny (BG15 part 18). The
 stage step holds first, as for content. Then only a view and the writes of
@@ -671,13 +744,14 @@ def step_translation (facts : AccessFacts) : AccessDecision :=
 
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
 content is decided by its kind's rule alone: a media item by `step_media`, a
-comment by `step_comment`, a menu link by `step_link`, a tile by `step_tile`, a
-translation by `step_translation`; no other kind has a rule yet, so each is denied, and no later
-step sees it. -/
+comment by `step_comment`, a tag by `step_tag`, a menu link by `step_link`, a
+tile by `step_tile`, a translation by `step_translation`; no other kind has a
+rule yet, so each is denied, and no later step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
   else if facts.item.kind = COMMENT_CODE then some (step_comment facts)
+  else if facts.item.kind = TAG_CODE then some (step_tag facts)
   else if facts.item.kind = MENU_LINK_CODE then some (step_link facts)
   else if facts.item.kind = TILE_CODE then some (step_tile facts)
   else if facts.item.kind = TRANSLATION_CODE then some (step_translation facts)
