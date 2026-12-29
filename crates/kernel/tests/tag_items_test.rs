@@ -1384,11 +1384,13 @@ fn every_writer_of_a_tag_row_follows_the_same_rules() {
                 id: other.id,
                 item_type: tag_kind::TAG_TYPE,
                 fields: &old,
+                menu: None,
             }),
             Some(trovato_kernel::content::item_write::ItemRow {
                 id: other.id,
                 item_type: tag_kind::TAG_TYPE,
                 fields: &fields,
+                menu: None,
             }),
             trovato_kernel::content::item_write::WriteStage::Row,
         )
