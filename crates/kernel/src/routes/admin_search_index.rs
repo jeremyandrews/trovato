@@ -467,8 +467,8 @@ pub async fn search(
     if may_open("/admin/plugins") {
         // The plugins page's rows: those on disk, and those installed but
         // no longer on disk.
-        let discovered =
-            crate::plugin::runtime::PluginRuntime::discover_plugins(state.plugins_dirs()).await;
+        let discovery = crate::plugin::discovery::discover(state.plugin_path()).await;
+        let discovered = &discovery.found;
         let mut known: Vec<(String, String)> = discovered
             .iter()
             .map(|(name, (info, _))| (name.clone(), info.description.clone()))
@@ -481,18 +481,31 @@ pub async fn search(
                 known.push((installed.name, String::new()));
             }
         }
+        // And those it lists as not loaded.
+        for refusal in &discovery.refused {
+            if known.iter().all(|(name, _)| *name != refusal.plugin) {
+                known.push((refusal.plugin.clone(), String::new()));
+            }
+        }
         known.sort();
         for (name, description) in &known {
+            let refused = discovery.refusal(name).is_some();
             if all_words(&words, &[name, description]) {
                 plugin_hits.push(Hit {
                     label: name.clone(),
                     translate: false,
-                    context: if state.is_plugin_enabled(name) {
+                    context: if refused {
+                        UiMessage::new("Plugin, not loaded")
+                    } else if state.is_plugin_enabled(name) {
                         UiMessage::new("Plugin, enabled")
                     } else {
                         UiMessage::new("Plugin, not enabled")
                     },
-                    href: format!("/admin/plugins#plugin-{name}"),
+                    href: if refused {
+                        "/admin/plugins#plugin-refused".to_string()
+                    } else {
+                        format!("/admin/plugins#plugin-{name}")
+                    },
                 });
             }
         }

@@ -48,8 +48,13 @@ const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TES
 /// mutex never saw.
 static TURN: SiteLock = SiteLock::new("plugin:test_file_scan");
 
+/// This file's turn, then `test_plugin_api`'s: each test enables that plugin too
+/// and puts its row back at the end, and other targets load it or switch it off.
 async fn take_turn() {
     TURN.hold().await;
+    common::plugin_turns::plugin_status_turn("test_plugin_api")
+        .hold()
+        .await;
 }
 
 /// Set a plugin variable for the test, and remove it (and the call record) after.

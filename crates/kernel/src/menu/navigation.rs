@@ -397,7 +397,7 @@ async fn localize_menu_links(
     // Translations live in the content translation plugin's table, which a
     // site without that plugin does not have: reading it there failed the
     // whole load, and every menu on the page came back empty (B371).
-    let translations = if state.is_plugin_enabled("trovato_content_translation") {
+    let translations = if state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION) {
         state.items().translated_titles_for(&ids, language).await?
     } else {
         std::collections::HashMap::new()

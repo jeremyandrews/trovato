@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::plugin::PluginPath;
+
 /// Default cache TTL in seconds (1 minute).
 const DEFAULT_CACHE_TTL: u64 = 60;
 
@@ -696,8 +698,16 @@ pub struct Config {
     /// Multiple directories let an application ship its plugins from its own
     /// repository instead of copying build artifacts into the kernel tree,
     /// which is what an external app like Ritrovo needs in order to install
-    /// without a Trovato checkout. Later directories win on a name collision.
+    /// without a Trovato checkout. The first is the bundled directory: a name
+    /// that starts with `trovato_` or `test_` loads from it alone, and a name
+    /// held by two directories loads from neither, unless
+    /// [`Self::plugin_overrides`] lists it.
     pub plugins_dirs: Vec<PathBuf>,
+
+    /// The plugin names an operator lets a directory other than the bundled
+    /// one provide, also in place of another copy (`PLUGIN_OVERRIDES`,
+    /// default: none). See [`crate::plugin::discovery`].
+    pub plugin_overrides: Vec<String>,
 
     /// Path to uploads directory (default: ./uploads).
     pub uploads_dir: PathBuf,
@@ -1029,6 +1039,14 @@ impl Settings<'_> {
         split_search_path_value((self.get_os)(name).as_deref(), default)
     }
 
+    /// Where plugins are looked for: `PLUGINS_DIR` and `PLUGIN_OVERRIDES`.
+    fn plugin_path(&self) -> PluginPath {
+        PluginPath::new(
+            self.search_path("PLUGINS_DIR", "./plugins"),
+            self.csv("PLUGIN_OVERRIDES", &[]),
+        )
+    }
+
     /// Resolve a comma-separated list, dropping empty entries.
     fn csv(&self, name: &str, default: &[&str]) -> Vec<String> {
         (self.get)(name)
@@ -1114,6 +1132,16 @@ pub(crate) fn cookie_secure_from(
         }
     }
     Ok(cookie_secure)
+}
+
+/// Where this process's environment says plugins are looked for, for a command
+/// that needs nothing else of the configuration.
+pub fn plugin_path_from_env() -> PluginPath {
+    Settings {
+        get: &env_lookup,
+        get_os: &env_os_lookup,
+    }
+    .plugin_path()
 }
 
 /// The environment lookup for path-valued settings. See [`env_lookup`].
@@ -1207,6 +1235,12 @@ impl Config {
         })
     }
 
+    /// Where plugins are looked for, with the names allowed outside the bundled
+    /// directory.
+    pub fn plugin_path(&self) -> PluginPath {
+        PluginPath::new(self.plugins_dirs.clone(), self.plugin_overrides.clone())
+    }
+
     /// Resolve the configuration from an arbitrary settings source.
     ///
     /// Holds every setting name and every documented default, so a test can
@@ -1239,7 +1273,10 @@ impl Config {
         // directories. Each is split on the platform path separator (`:` on
         // unix), so the historical single-directory value keeps parsing to a
         // one-element list and existing deployments are unaffected.
-        let plugins_dirs = settings.search_path("PLUGINS_DIR", "./plugins");
+        let PluginPath {
+            dirs: plugins_dirs,
+            overrides: plugin_overrides,
+        } = settings.plugin_path();
         let templates_dirs = settings.search_path("TEMPLATES_DIR", "./templates");
         let themes_dirs = settings.search_path("THEMES_DIR", "./themes");
         let static_dirs = settings.search_path("STATIC_DIR", "./static");
@@ -1555,6 +1592,7 @@ impl Config {
             redis_url,
             database_max_connections,
             plugins_dirs,
+            plugin_overrides,
             uploads_dir,
             files_url,
             file_storage,
@@ -2272,6 +2310,7 @@ mod config_tests {
         assert!(config.cors_allowed_origins.is_empty());
         assert_eq!(config.cookie_same_site, "strict");
         assert!(config.disabled_plugins.is_empty());
+        assert!(config.plugin_overrides.is_empty());
         assert_eq!(config.smtp_port, 587);
         assert_eq!(config.smtp_encryption, "starttls");
         assert_eq!(config.smtp_from_email, "noreply@localhost");
@@ -2513,12 +2552,15 @@ mod config_tests {
     fn comma_separated_lists_drop_blanks() {
         let config = with_db(&[
             ("DISABLED_PLUGINS", "trovato_blog, ,trovato_search,"),
+            ("PLUGIN_OVERRIDES", " ritrovo_importer,, notes "),
             ("LANGUAGE_NEGOTIATION_METHODS", "cookie , url_prefix"),
         ]);
         assert_eq!(
             config.disabled_plugins,
             vec!["trovato_blog", "trovato_search"]
         );
+        assert_eq!(config.plugin_overrides, vec!["ritrovo_importer", "notes"]);
+        assert_eq!(config.plugin_path().overrides, config.plugin_overrides);
         assert_eq!(
             config.language_negotiation_methods,
             vec!["cookie", "url_prefix"]

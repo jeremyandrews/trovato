@@ -2039,7 +2039,7 @@ const LOCK_ENTITY: &str = "item";
 fn edit_locks(state: &AppState) -> Option<&crate::services::content_lock::ContentLockService> {
     state
         .content_lock()
-        .filter(|_| state.is_plugin_enabled("trovato_content_locking"))
+        .filter(|_| state.is_plugin_enabled(crate::plugin::names::CONTENT_LOCKING))
         .map(AsRef::as_ref)
 }
 

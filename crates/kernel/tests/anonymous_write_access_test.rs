@@ -49,8 +49,10 @@ const DENIED_TYPE: &str = "test_edit_denied";
 /// test binary that loads it (the value `edit_form_access_test` uses).
 const DENY_FIXTURE_LOCK: i64 = 0x_B690_0000_0002;
 
-/// Held while `test_item_grant` is enabled for an app to load it.
-const GRANT_FIXTURE_LOCK: i64 = 0x_B378_0000_0001;
+/// The lock `common::boot_with_plugins_enabled` takes: `test_item_grant` is
+/// enabled for a boot by `common::scanning_app` and `gather_access_columns_test`
+/// through it, and each puts the plugin's status back as it found it.
+const BOOT_PLUGIN_LOCK: i64 = common::plugin_turns::PLUGIN_BOOT_ADVISORY_KEY;
 
 /// Held by the test that grants `edit own content` and `delete own content`
 /// to the anonymous role, from the grant until its cleanup has taken it away
@@ -81,10 +83,10 @@ async fn build_app() -> TestApp {
         .await
         .expect("connect for fixture setup");
 
-    // The deny lock first: other binaries take it alone, so this order cannot
-    // deadlock with them.
+    // The deny lock last: other binaries take it alone, or the boot lock alone,
+    // so this order cannot deadlock with them.
     let mut lock = pool.begin().await.expect("begin fixture lock");
-    for key in [DENY_FIXTURE_LOCK, GRANT_FIXTURE_LOCK] {
+    for key in [BOOT_PLUGIN_LOCK, DENY_FIXTURE_LOCK] {
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(key)
             .execute(&mut *lock)

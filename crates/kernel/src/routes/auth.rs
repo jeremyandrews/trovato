@@ -468,7 +468,7 @@ async fn do_login(
         Err(LoginError::Internal(_)) => {}
     }
     result?;
-    if state.is_plugin_enabled("trovato_oidc_login")
+    if state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN)
         && !crate::middleware::password_change_required(session).await
         && let Ok(Some(id)) = session.get::<uuid::Uuid>(SESSION_USER_ID).await
     {
@@ -1997,7 +1997,7 @@ pub(crate) async fn render_profile(
     let mut context = tera::Context::new();
     context.insert(
         "external_login_enabled",
-        &state.is_plugin_enabled("trovato_oidc_login"),
+        &state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN),
     );
     context.insert("oauth_enabled", &state.oauth().is_some());
     context.insert("profile_form", &form);

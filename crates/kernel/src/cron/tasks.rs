@@ -290,7 +290,7 @@ impl CronTasks {
             .await
             .context("failed to read the plugin status")?
             .iter()
-            .any(|name| name == "trovato_redirects");
+            .any(|name| name == crate::plugin::names::REDIRECTS);
         crate::middleware::not_found_log::clear_resolved(&self.pool, redirects_enabled)
             .await
             .context("failed to clear resolved 404 log entries")
