@@ -355,14 +355,21 @@ pub fn static_index_off(resolution: crate::middleware::TenantResolution) -> bool
 /// that later leaves `host` mode rebuilds its index from the items rather
 /// than applying a partial set of changes. Returns how many rows went.
 ///
+/// A row that another transaction is writing is left for the next cycle.
+/// Waiting for it would deadlock with a write of several items at once, which
+/// holds one row of the queue and asks for the next in an order of its own.
+///
 /// # Errors
 ///
 /// A database failure.
 pub async fn discard_static_index_queue(pool: &PgPool) -> anyhow::Result<u64> {
-    let discarded = sqlx::query("DELETE FROM search_index_queue")
-        .execute(pool)
-        .await?
-        .rows_affected();
+    let discarded = sqlx::query(
+        "DELETE FROM search_index_queue WHERE item_id IN \
+         (SELECT item_id FROM search_index_queue FOR UPDATE SKIP LOCKED)",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
     if discarded > 0 {
         pagefind::request_rebuild(pool).await;
     }
