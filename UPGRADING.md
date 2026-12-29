@@ -49,6 +49,53 @@ oauth clients`, or a role with no permission) is not copied.
 A role you would not want on new sites can be deleted from the network before
 you create them; deleting it later changes no site that already has a copy.
 
+## A permission belongs to the plugin that first declared it
+
+**Who this affects:** a site that runs plugins of its own. A site with only the
+shipped plugins loses no permission and no grant.
+
+**What changed:**
+
+- A role holds a permission by its name. That name now belongs to the plugin that
+  first declared it, as `plugin_permission` has it at the upgrade. Another plugin
+  that declares it is refused that one permission and keeps its others. It used to
+  take the permission over at the next start, with every grant.
+- The permissions of the plugins that ship with Trovato are theirs, enabled or
+  not. A plugin of your own that has one today keeps it until the shipped plugin
+  declares it. A new one is refused. The kernel's permissions, and the ones it
+  makes for another's content type, are never given to a plugin that does not have
+  them already.
+- `trovato plugin uninstall <name>`, and Uninstall at `/admin/plugins`, now take the
+  plugin's permissions from every role, hosted sites' roles included. Enabling the
+  plugin again gives back only what the plugin's own migrations grant
+  (`trovato_contact` opens the contact form to visitors again, for one): grant the
+  others again. Disabling still takes nothing. After an uninstall, `config import`
+  refuses a role file that still names one of the permissions, as it does for any
+  permission nothing on the site declares.
+- An uninstall needs the plugin's files when it ever ran migrations. If you deleted
+  or renamed the directory of a plugin of your own, put the old one back,
+  uninstall it, and then remove it: until then its permissions stay its own.
+- A log line from a plugin carries the plugin's real name, whatever name the
+  plugin sent. A message is cut at 8 KB and line breaks in it are written as `\n`.
+  Every event in the server's log is now one line, a long error included. A log
+  filter or alert that matches a name a plugin made up, or the unquoted `key`,
+  `resolved_key`, `queue`, `owner`, `timer`, `role`, `owner_type`, `denied`,
+  `permission`, `reason` (of a lifecycle tap) or `error` (of a failed tap) field of
+  a kernel message about a plugin, needs a change: those fields are now in quotes.
+
+**Before you upgrade,** list the permissions two plugins may both declare. Search
+your own plugins' `tap_perm` for a name the site already has:
+
+```sql
+SELECT name, plugin FROM plugin_permission ORDER BY name;
+```
+
+**After you upgrade,** `/admin/plugins` lists each refused permission under
+"Declarations dropped at startup", with its owner and what to do, and the log has
+`a plugin was refused a permission that is not its own`. Give the refused plugin's
+permission another name and grant that, or uninstall the owner when it is no longer
+used.
+
 ## A plugin whose name is not its own does not load
 
 **Who this affects:** a site that runs plugins of its own, or a changed copy of a

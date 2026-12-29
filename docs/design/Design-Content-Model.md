@@ -70,7 +70,7 @@ them with the type.
 | `comment_mode` | TEXT | A per item override of the type's comment setting. |
 | `retention_days` | INTEGER | A per item retention period. |
 | `tenant_id` | UUID | The site the row belongs to. |
-| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 7 menu link, 8 translation. A copy of its type's kind, set by a database trigger. |
+| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 6 tile, 7 menu link, 8 translation. A copy of its type's kind, set by a database trigger. |
 | `host_id` | UUID | A comment's host, the item it is on, or a translation's original. References `item(id)` and goes with it. NULL for every other kind, which a check (`item_host_by_kind`) holds. |
 | `menu_name` | VARCHAR(64) | The menu a menu link item is in, by the name of its `menu` record. NULL for every other kind, which a check holds. |
 | `thread` | TEXT | A comment's place in its host's thread: one segment per level joined by `.`, so that keys sort into thread order. NULL for every other kind. |
@@ -90,10 +90,11 @@ items in the one `item` table, told apart by a kind. A type has a kind
 | `form` | 3 |
 | `profile` | 4 |
 | `media` | 5 |
+| `tile` | 6 |
 | `menu_link` | 7 |
 | `translation` | 8 |
 
-The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so is `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds, and `translation` (BG167) with its type `translation`. Code 6 is kept for tiles.
+The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so are `tile` (BG15 part 13), whose eight types the kernel seeds, `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds, and `translation` (BG167) with its type `translation`.
 
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
@@ -228,6 +229,32 @@ Beside the GIN indexes there are B-tree indexes on `type`, `author_id`,
 update of a revision row. The one exception is that deleting a user may
 replace the revision's `author_id` with the nil UUID, which anonymizes it.
 Revisions are append only, so history cannot be rewritten.
+
+### Tile items
+
+A tile (BG15 part 13) can be stored as an item of a type of kind `tile`. A
+tile type names the kernel renderer that draws it in
+`item_type.settings.tile.renderer` (`text`, `menu`, `gather`,
+`language_switcher`, `user_login`, `search_form`, `section_menu` or `chat`),
+and its fields hold what a row of `tile` keeps in its `config`, one field per
+key. The kernel seeds eight tile types, one per tile type a row of `tile` can
+have: `basic` (today's `custom_html`), `menu`, `gather_query`,
+`language_switcher`, `user_login`, `search_form`, `section_menu` and `chat`,
+each with `has_page` off. A site may add fields to them, and add tile types of
+its own on the `text` renderer.
+
+A tile item is drawn by `services::tile::render_tile_item_html`, which turns
+its fields back into the config of a row of `tile` (`content::tile_kind`) and
+hands it to the renderers rows of `tile` go through, so the two draw the
+same HTML; the machine name, id and region it is drawn with are its
+placement's. It is drawn only when published. Outside a region (the JSON
+API, MCP, `item-api.get-item`, a gather) it is seen and changed only by a
+holder of `administer site tiles` or `administer site`, the permissions that
+open the tile screens. It has no page (`/item/{id}` answers 404), is in no
+listing, search or sitemap, and is Live only for now: a tile item's save in a
+stage is refused. Pages still draw the rows of `tile`; placing tile items is
+BG15 part 14, and moving the rows BG15 part 15
+([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#tiles)).
 
 ### The Item struct
 

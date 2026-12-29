@@ -81,7 +81,7 @@ pub async fn set_for(pool: &PgPool, plugin: &str, request_json: &str) -> i32 {
         Err(refused) => {
             tracing::warn!(
                 plugin,
-                timer = %request.name,
+                timer = ?request.name,
                 reason = %refused,
                 "timer.set refused"
             );

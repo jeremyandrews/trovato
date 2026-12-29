@@ -48,7 +48,7 @@ pub async fn create_for(
     if !declares(services, plugin, &request.owner_type) {
         tracing::warn!(
             plugin,
-            owner_type = %request.owner_type,
+            owner_type = ?request.owner_type,
             "refusing to create a vocabulary for an owner type the plugin does not declare"
         );
         return Err(host_errors::ERR_VOCABULARY_OWNER_UNDECLARED);
