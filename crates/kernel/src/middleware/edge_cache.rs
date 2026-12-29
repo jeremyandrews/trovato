@@ -756,7 +756,7 @@ pub fn cache_layer_headers(
 }
 
 /// What the page cache would store of a finished response, from the request's
-/// method and headers: the first half of the layer ([`prepare_headers`], on
+/// method and headers: the first half of the layer (`prepare_headers`, on
 /// facts built by the middleware's own `layer_facts`), then the page cache's
 /// store gate (`page_cache::storable`) with the tags the render recorded.
 /// What the differential test against the Lean model of the page cache
