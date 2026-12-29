@@ -30,6 +30,7 @@ use super::helpers::{
     require_permission, user_context_for,
 };
 use crate::access::media::ACCESS_MEDIA_OVERVIEW;
+use crate::content::file_refs::file_field_values;
 use crate::content::media::{self, MediaTypeSettings, SourceField};
 use crate::content::media_library::{Cursor, LibraryPage, LibrarySort, Turn, page};
 use crate::file::FileInfo;
@@ -44,6 +45,8 @@ const ADMIN_PATH: &str = "/admin/content/media";
 const FRONT_PATH: &str = "/media";
 /// The name of the filter form's submit button.
 const FILTER_SUBMIT: &str = "op";
+/// The image style a grid pictures images in.
+const THUMBNAIL: &str = "thumbnail";
 
 /// Mount the media library's routes.
 pub fn router() -> Router<AppState> {
@@ -277,7 +280,7 @@ async fn library(
         }
     };
     let viewer = user_context_for(state, &user).await;
-    let rows = match rows_of(state, &viewer, &types, &listed.ids).await {
+    let rows = match rows_of(state, &viewer, &types, &listed.ids, display).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "failed to read a page of media");
@@ -425,9 +428,11 @@ async fn filter_form(
     super::admin_form::render_in(state, session, viewer, &text, form, &[]).await
 }
 
-/// What a page shows of the media items `ids`, in their order: the items, their
-/// files and their authors, each in one statement at most, by primary key. An
-/// item deleted since the page was read is left out.
+/// What a page shows of the media items `ids`, in their order, drawn as
+/// `display`: the items, then what that display shows of them alone (the
+/// files a grid pictures, the authors a table names), each in one statement
+/// at most, by primary key. An item deleted since the page was read is left
+/// out.
 async fn rows_of(
     state: &AppState,
     viewer: &UserContext,
@@ -436,6 +441,7 @@ async fn rows_of(
         Option<MediaTypeSettings>,
     )],
     ids: &[Uuid],
+    display: Display,
 ) -> anyhow::Result<Vec<Row>> {
     let type_of: HashMap<&str, (&str, Option<&MediaTypeSettings>)> = types
         .iter()
@@ -452,16 +458,54 @@ async fn rows_of(
         .map(|item| (item.id, item))
         .collect();
     let items: Vec<Item> = ids.iter().filter_map(|id| found.remove(id)).collect();
+    let grid = display == Display::Grid;
 
-    // A file by the id its item's source field holds.
-    let file_of = |item: &Item| -> Option<Uuid> {
+    // The field of an item's type that holds its file, when it holds one.
+    let file_field = |item: &Item| -> Option<&str> {
         let settings = type_of.get(item.item_type.as_str())?.1?;
-        if settings.source()?.field != SourceField::File {
-            return None;
-        }
-        Uuid::parse_str(item.fields.get(&settings.source_field)?.as_str()?).ok()
+        (settings.source()?.field == SourceField::File).then_some(settings.source_field.as_str())
     };
-    let file_ids: Vec<Uuid> = items.iter().filter_map(file_of).collect();
+    // What a grid shows of each item comes from fields a type may keep from
+    // some viewers: its picture from the source field, what the picture
+    // shows from the alternative text and the decorative mark. A table shows
+    // none of them.
+    let asked: Vec<(Uuid, String, Vec<String>)> = if grid {
+        items
+            .iter()
+            .map(|item| {
+                let mut names: Vec<String> = media::ALT_FIELDS
+                    .iter()
+                    .chain([&media::DECORATIVE_FIELD])
+                    .map(|name| (*name).to_string())
+                    .collect();
+                names.extend(file_field(item).map(str::to_string));
+                (item.id, item.item_type.clone(), names)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let access = if grid {
+        state
+            .items()
+            .field_access_decisions_page(viewer, &asked, "view")
+            .await
+    } else {
+        vec![HashMap::new(); items.len()]
+    };
+    // The file of each item whose source field the viewer may read.
+    let file_of: Vec<Option<Uuid>> = items
+        .iter()
+        .zip(&access)
+        .map(|(item, may_read)| {
+            let field = file_field(item).filter(|_| grid)?;
+            if !may_read.get(field).copied().unwrap_or(false) {
+                return None;
+            }
+            file_field_values(item.fields.get(field)).into_iter().next()
+        })
+        .collect();
+    let file_ids: Vec<Uuid> = file_of.iter().flatten().copied().collect();
     let files: HashMap<Uuid, FileInfo> = state
         .files()
         .find_many(&file_ids)
@@ -469,28 +513,28 @@ async fn rows_of(
         .into_iter()
         .map(|file| (file.id, file))
         .collect();
-    let author_ids: Vec<Uuid> = items.iter().map(|item| item.author_id).collect();
+    let pictures = Pictures::of(state);
+    let author_ids: Vec<Uuid> = if grid {
+        Vec::new()
+    } else {
+        items.iter().map(|item| item.author_id).collect()
+    };
     let authors = state.users().find_many(&author_ids).await?;
-    // A type may keep its alternative text from some viewers.
-    let alt_fields = media::ALT_FIELDS.map(str::to_string).to_vec();
-    let asked: Vec<(Uuid, String, Vec<String>)> = items
-        .iter()
-        .map(|item| (item.id, item.item_type.clone(), alt_fields.clone()))
-        .collect();
-    let alt_access = state
-        .items()
-        .field_access_decisions_page(viewer, &asked, "view")
-        .await;
 
     let mut rows = Vec::with_capacity(items.len());
-    for (item, may_read) in items.iter().zip(alt_access) {
+    for ((item, may_read), file) in items.iter().zip(&access).zip(&file_of) {
         let (label, settings) = type_of
             .get(item.item_type.as_str())
             .copied()
             .unwrap_or((item.item_type.as_str(), None));
-        let file = file_of(item).and_then(|id| files.get(&id));
-        let picture = file.and_then(|file| picture(state, file));
-        let alt_shown = may_read.values().all(|allowed| *allowed);
+        let picture = file.and_then(|id| files.get(&id)).and_then(|file| {
+            pictures.of_file(file, || state.files().storage().public_url(&file.uri))
+        });
+        let alt_shown = grid
+            && media::ALT_FIELDS
+                .iter()
+                .chain([&media::DECORATIVE_FIELD])
+                .all(|name| may_read.get(*name).copied().unwrap_or(false));
         rows.push(Row {
             id: item.id,
             title: item.title.clone(),
@@ -516,21 +560,54 @@ async fn rows_of(
     Ok(rows)
 }
 
-/// Where the picture of an image `file` is: its thumbnail when image styles are
-/// on and can make one of it, else the file itself. `None` when it is no image.
-fn picture(state: &AppState, file: &FileInfo) -> Option<String> {
-    if !file.filemime.starts_with("image/") {
-        return None;
+/// Where a page's pictures are: the thumbnail image style's derivatives when
+/// image styles are on and the style is there to make them, else the files
+/// themselves. Decided once for the page.
+struct Pictures {
+    /// The thumbnail style's address segment, at its current version.
+    thumbnail: Option<String>,
+}
+
+impl Pictures {
+    fn of(state: &AppState) -> Self {
+        let styled = state.is_plugin_enabled(crate::plugin::names::IMAGE_STYLES)
+            && state.image_styles().is_some();
+        Self::with(
+            styled
+                .then(|| crate::services::image_style::resolve(THUMBNAIL))
+                .flatten(),
+        )
     }
-    let styled = state.is_plugin_enabled(crate::plugin::names::IMAGE_STYLES)
-        && state.image_styles().is_some()
-        && crate::services::image_style::Format::of_mime(&file.filemime).is_some();
-    file.uri
-        .strip_prefix("local://")
-        .filter(|_| styled)
-        // The versioned address: an edit to the style changes it.
-        .and_then(|path| crate::services::image_style::derivative_url("thumbnail", path))
-        .or_else(|| Some(state.files().storage().public_url(&file.uri)))
+
+    /// The pictures when the thumbnail style resolves to `thumbnail`. A style
+    /// that is gone (deleted, or not loaded yet) makes nothing, and its
+    /// address would answer 404: the files themselves are shown.
+    fn with(thumbnail: Option<crate::services::image_style::Resolved>) -> Self {
+        Self {
+            thumbnail: thumbnail.map(|resolved| {
+                crate::services::image_style::segment(THUMBNAIL, &resolved.version)
+            }),
+        }
+    }
+
+    /// The picture of an image `file`, `original` being the file's own
+    /// address; `None` when it is no image.
+    fn of_file(&self, file: &FileInfo, original: impl FnOnce() -> String) -> Option<String> {
+        use crate::services::image_style;
+        if !file.filemime.starts_with("image/") {
+            return None;
+        }
+        let styled = image_style::Format::of_mime(&file.filemime).is_some();
+        file.uri
+            .strip_prefix("local://")
+            .filter(|path| styled && !path.is_empty())
+            .zip(self.thumbnail.as_deref())
+            // The versioned address: an edit to the style changes it.
+            .map(|(path, segment)| {
+                format!("/files/styles/{segment}/{}", image_style::encode_path(path))
+            })
+            .or_else(|| Some(original()))
+    }
 }
 
 #[cfg(test)]
@@ -559,5 +636,39 @@ mod tests {
             "/admin/content/media?type=a+b&sort=name&display=table"
         );
         assert_eq!(address(&[("sort", "x"), ("display", "y")]), ADMIN_PATH);
+    }
+
+    fn file(mime: &str) -> FileInfo {
+        FileInfo {
+            id: Uuid::nil(),
+            owner_id: Uuid::nil(),
+            filename: "boat 1.jpg".to_string(),
+            uri: "local://2026/12/boat 1.jpg".to_string(),
+            filemime: mime.to_string(),
+            filesize: 1,
+            status: crate::file::FileStatus::Permanent,
+            created: 0,
+            changed: 0,
+        }
+    }
+
+    #[test]
+    fn a_picture_is_the_thumbnail_only_while_the_style_is_there() {
+        let original = || "/files/2026/12/boat%201.jpg".to_string();
+        let styled = Pictures::with(Some(crate::services::image_style::Resolved {
+            effects: Vec::new(),
+            version: "v1".to_string(),
+        }));
+        assert_eq!(
+            styled.of_file(&file("image/jpeg"), original).as_deref(),
+            Some("/files/styles/thumbnail.v1/2026/12/boat%201.jpg")
+        );
+        // The style deleted: the file itself, never an address that is 404.
+        let gone = Pictures::with(None);
+        assert_eq!(
+            gone.of_file(&file("image/jpeg"), original).as_deref(),
+            Some("/files/2026/12/boat%201.jpg")
+        );
+        assert_eq!(styled.of_file(&file("application/pdf"), original), None);
     }
 }

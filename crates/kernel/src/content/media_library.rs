@@ -16,7 +16,7 @@
 //! ([`crate::access::media`]).
 
 use anyhow::{Context, Result};
-use sqlx::AssertSqlSafe;
+use sqlx::{AssertSqlSafe, Row};
 use uuid::Uuid;
 
 use crate::content::kind::media_predicate_qualified;
@@ -207,49 +207,37 @@ async fn read(
         Turn::First => None,
         Turn::After(cursor) | Turn::Before(cursor) => Some(cursor),
     };
-    let mut rows: Vec<Cursor> = if sort.by_name() {
-        let mut query = sqlx::query_as::<_, (Uuid, String)>(AssertSqlSafe(sql)).bind(tenant);
-        if let Some(item_type) = item_type {
-            query = query.bind(item_type);
+    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(tenant);
+    if let Some(item_type) = item_type {
+        query = query.bind(item_type);
+    }
+    if let Some(Cursor { id, key }) = cursor {
+        // `Cursor::parse` reads a key of the sort's own kind.
+        query = match (key, sort.by_name()) {
+            (SortKey::Name(name), true) => query.bind(name.clone()),
+            (SortKey::Time(at), false) => query.bind(*at),
+            _ => anyhow::bail!("a cursor of another kind of sort"),
         }
-        if let Some(Cursor { id, key }) = cursor {
-            let SortKey::Name(name) = key else {
-                anyhow::bail!("a place among times is no place among names");
+        .bind(*id);
+    }
+    let mut rows = query
+        .fetch_all(pool)
+        .await
+        .context("read a page of the media library")?
+        .into_iter()
+        .map(|row| {
+            let key = if sort.by_name() {
+                SortKey::Name(row.try_get(1)?)
+            } else {
+                SortKey::Time(row.try_get(1)?)
             };
-            query = query.bind(name).bind(id);
-        }
-        query
-            .fetch_all(pool)
-            .await
-            .context("read a page of the media library")?
-            .into_iter()
-            .map(|(id, name)| Cursor {
-                id,
-                key: SortKey::Name(name),
+            Ok(Cursor {
+                id: row.try_get(0)?,
+                key,
             })
-            .collect()
-    } else {
-        let mut query = sqlx::query_as::<_, (Uuid, i64)>(AssertSqlSafe(sql)).bind(tenant);
-        if let Some(item_type) = item_type {
-            query = query.bind(item_type);
-        }
-        if let Some(Cursor { id, key }) = cursor {
-            let SortKey::Time(at) = key else {
-                anyhow::bail!("a place among names is no place among times");
-            };
-            query = query.bind(at).bind(id);
-        }
-        query
-            .fetch_all(pool)
-            .await
-            .context("read a page of the media library")?
-            .into_iter()
-            .map(|(id, at)| Cursor {
-                id,
-                key: SortKey::Time(at),
-            })
-            .collect()
-    };
+        })
+        .collect::<Result<Vec<Cursor>, sqlx::Error>>()
+        .context("read a row of the media library")?;
     let more = rows.len() > PER_PAGE;
     rows.truncate(PER_PAGE);
     if backwards {

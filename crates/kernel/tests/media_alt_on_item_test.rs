@@ -188,17 +188,28 @@ async fn save_alt(app: &TestApp, cookies: &str, media: Uuid, alt: &str) {
     assert!(status.is_redirection(), "{status}: {page}");
 }
 
-/// The card of the media item `media` on `/admin/content/media`.
+/// The card of the media item `media` on `/admin/content/media`, as a grid:
+/// the pages are followed by their "next" link until one lists it, so media of
+/// other tests, newer or not, never hide it.
 async fn card(app: &TestApp, cookies: &str, media: Uuid) -> String {
-    let (status, page) = get(app, "/admin/content/media", cookies).await;
-    assert_eq!(status, StatusCode::OK);
-    let page = page.replace("&#x2F;", "/");
-    let name = page
-        .find(&format!("id=\"row-{media}\""))
-        .unwrap_or_else(|| panic!("the media item is not on the page: {page}"));
-    let start = page[..name].rfind("<li class=\"media-card\">").unwrap();
-    let end = name + page[name..].find("</li>").unwrap();
-    page[start..end].to_string()
+    let row = format!("id=\"row-{media}\"");
+    let mut at = "/admin/content/media?display=grid".to_string();
+    loop {
+        let (status, page) = get(app, &at, cookies).await;
+        assert_eq!(status, StatusCode::OK, "{at}");
+        let page = page.replace("&#x2F;", "/");
+        if let Some(name) = page.find(&row) {
+            let start = page[..name].rfind("<li class=\"media-card\">").unwrap();
+            let end = name + page[name..].find("</li>").unwrap();
+            return page[start..end].to_string();
+        }
+        let next = page
+            .find("rel=\"next\"")
+            .unwrap_or_else(|| panic!("the media item is on no page: {page}"));
+        let tag = &page[page[..next].rfind("<a ").unwrap()..next];
+        let href = tag.split("href=\"").nth(1).expect("the link's address");
+        at = href[..href.find('"').unwrap()].replace("&amp;", "&");
+    }
 }
 
 /// `/admin/content/media` shows each media item and its alternative text, and

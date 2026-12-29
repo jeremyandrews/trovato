@@ -686,10 +686,6 @@ async fn delete_file(
 }
 
 // =============================================================================
-// Media Library
-// =============================================================================
-
-// =============================================================================
 // AJAX Endpoint
 // =============================================================================
 
@@ -1635,7 +1631,6 @@ pub fn router() -> Router<AppState> {
             "/admin/content/files/{id}/delete",
             get(delete_file_form).post(delete_file),
         )
-        // Media library
         // Content type and search configuration management
         .merge(super::admin_content_type::router())
         .merge(super::admin_field_access::router())

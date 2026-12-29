@@ -635,9 +635,23 @@ fn media_filter_count_page_and_empty_states() {
         assert_eq!(status, StatusCode::OK);
         assert!(media_rows(&html).is_empty());
         assert!(html.contains("No media matches this filter."));
+        // The empty state's own link, not one of the navigation's.
+        let empty = &html[html
+            .find("<div class=\"empty-state\">")
+            .expect("an empty state")..];
+        let empty = &empty[..empty.find("</div>").unwrap()];
+        let clear = empty
+            .split("href=\"")
+            .nth(1)
+            .map(|href| href[..href.find('"').unwrap()].replace("&#x2F;", "/"))
+            .expect("the empty state links to the list without the filter");
+        assert_eq!(clear, "/admin/content/media");
+        let (status, html) = get(app, &cookies, &clear).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = media_rows(&html);
         assert!(
-            html.contains(r#"href="/admin/content/media""#),
-            "the empty state links to the list without the filter"
+            rows.contains(&paper) && rows.contains(&picture),
+            "the link clears the filter"
         );
 
         for n in 1..=51 {

@@ -1599,13 +1599,21 @@ store), BG11u (stages for non content kinds).
 
 7. **The media library list (BG15h).** **Built.** The list is
    `crates/kernel/src/content/media_library.rs` and its pages
-   `crates/kernel/src/routes/media_library.rs`. The planner reads each page as
-   one Index Only Scan of 51 entries, and the rows' items, files and authors
-   follow by primary key. Search's own statements ask for content by kind, so
-   the vector of kind 5 changes no search.
+   `crates/kernel/src/routes/media_library.rs`. Each page is one statement
+   with `LIMIT 51` that the planner reads as a scan of the sort's own index,
+   forwards or backwards (`media_library_test` explains every shape on the
+   real statistics of 20,000 rows of ten sites, not at production scale); a
+   link whose cursor no longer leads anywhere runs a second such statement for
+   the first page. The rows' items follow by primary key, then the files a
+   grid pictures or the authors a table names. Search's own statements ask
+   for content by kind, so the vector of kind 5 changes no search result. Its
+   postings are in `idx_item_listed_search` too, which keeps every kind but
+   translations, so a public search for a word many media hold reads their
+   postings before its kind test drops them; BG15i, which first reads the
+   words, weighs that against the statements that list every kind.
    Scope: `GET /admin/content/media` and `GET /media`; `/admin/media` 301;
    grid and table; the
-   four sorts alone and with one type; keyset pager; kind 5's search vector in
+   five sorts alone and with one type; keyset pager; kind 5's search vector in
    `item_search_vector` and its GIN index; the indexes of its rows in
    [Performance at scale](#performance-at-scale); BL-115's `/media` closed.
    Migration: indexes, `-- no-transaction`.

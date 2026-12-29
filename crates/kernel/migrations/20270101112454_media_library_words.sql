@@ -7,7 +7,12 @@
 -- shows content alone and never returns media: the kind stays unsearchable
 -- (`item_kind.searchable`), and every search statement asks for content.
 --
--- A field limited to some roles is left out, as it is for content.
+-- A field limited to some roles is left out, as it is for content, the source
+-- field included. The file is the one the source field names in the item's own
+-- site: the id is matched with the site, so a value naming another site's file
+-- adds no words. The function so takes the item's site: the row trigger passes
+-- the row's own, which exists before the row does; the four argument form every
+-- other caller uses reads it from the row.
 --
 -- The rest of the function is 20270101022115_search_vector_skips_item_links.sql,
 -- which this replaces.
@@ -17,7 +22,8 @@ CREATE OR REPLACE FUNCTION item_search_vector(
     p_id UUID,
     p_type TEXT,
     p_title TEXT,
-    p_fields JSONB
+    p_fields JSONB,
+    p_tenant UUID
 ) RETURNS tsvector AS $$
 DECLARE
     field RECORD;
@@ -29,6 +35,7 @@ DECLARE
     type_settings JSONB;
     kind_searchable BOOLEAN;
     kind_name TEXT;
+    source_name TEXT;
 BEGIN
     SELECT it.settings, k.searchable, k.name INTO type_settings, kind_searchable, kind_name
     FROM item_type it
@@ -65,13 +72,38 @@ BEGIN
                 );
             END IF;
         END LOOP;
-        -- The source field holds one file's id. A value of any other shape
-        -- (a remote video's address) names no file.
-        SELECT f.filename INTO field_value
-        FROM file_managed f
-        WHERE f.id = (SELECT CASE WHEN v ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                                  THEN v::uuid END
-                      FROM (SELECT p_fields->>(type_settings->'media'->>'source_field') AS v) s);
+        -- The source field holds a file's id: a string, or a list of them, each
+        -- trimmed, the first that is an id taken, as the kernel reads a File
+        -- field (content::file_refs). A value of any other shape (a remote
+        -- video's address) names no file. The file is one of the item's site.
+        source_name := type_settings->'media'->>'source_field';
+        field_value := NULL;
+        IF source_name IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(type_settings->'fields') = 'array'
+                     THEN type_settings->'fields' ELSE '[]'::jsonb END) AS def
+            WHERE def->>'field_name' = source_name
+              AND jsonb_typeof(def->'settings'->'access') = 'object'
+              AND ((def->'settings'->'access') - 'view'::text - 'edit'::text) = '{}'::jsonb
+              AND def->'settings'->'access'->'view' = 'true'::jsonb
+              AND COALESCE(jsonb_typeof(def->'settings'->'access'->'edit') = 'boolean', true))
+        THEN
+            SELECT f.filename INTO field_value
+            FROM file_managed f
+            WHERE f.tenant_id = p_tenant
+              AND f.id = (
+                  SELECT s.v::uuid
+                  FROM (SELECT btrim(e.v #>> '{}', E' \t\r\n') AS v, e.n
+                        FROM jsonb_array_elements(
+                            CASE jsonb_typeof(p_fields->source_name)
+                                WHEN 'array' THEN p_fields->source_name
+                                WHEN 'string' THEN jsonb_build_array(p_fields->source_name)
+                                ELSE '[]'::jsonb END) WITH ORDINALITY AS e(v, n)
+                        WHERE jsonb_typeof(e.v) = 'string') s
+                  WHERE s.v ~* '^[0-9a-f]{8}-?([0-9a-f]{4}-?){3}[0-9a-f]{12}$'
+                  ORDER BY s.n
+                  LIMIT 1);
+        END IF;
         IF field_value IS NOT NULL THEN
             vector := vector || setweight(
                 to_tsvector('english', field_value || ' '
@@ -230,6 +262,27 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql STABLE SET enable_seqscan = off;
 
+-- The vector of an item that is already written, in its own site: what every
+-- caller but the row trigger asks for.
+CREATE OR REPLACE FUNCTION item_search_vector(
+    p_id UUID,
+    p_type TEXT,
+    p_title TEXT,
+    p_fields JSONB
+) RETURNS tsvector AS $$
+    SELECT item_search_vector(p_id, p_type, p_title, p_fields,
+                              (SELECT i.tenant_id FROM item i WHERE i.id = p_id));
+$$ LANGUAGE sql STABLE;
+
+-- The row trigger passes the row's own site, which an inserted row has before
+-- it can be read.
+CREATE OR REPLACE FUNCTION item_search_update() RETURNS trigger AS $$
+BEGIN
+    NEW.search_vector := item_search_vector(NEW.id, NEW.type, NEW.title, NEW.fields, NEW.tenant_id);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
 -- Write the vector of every media item of every site, `batch` rows at a time,
 -- each batch committed on its own. A run that was stopped is run again: it
 -- writes only the vectors that are not what they should be. Only
@@ -247,7 +300,7 @@ BEGIN
         EXIT WHEN last IS NULL;
         UPDATE item i SET search_vector = w.vector
         FROM (
-            SELECT m.id, item_search_vector(m.id, m.type, m.title, m.fields) AS vector
+            SELECT m.id, item_search_vector(m.id, m.type, m.title, m.fields, m.tenant_id) AS vector
             FROM item m
             WHERE m.id > after AND m.id <= last AND m.kind = 5
             ORDER BY m.id FOR NO KEY UPDATE OF m

@@ -487,11 +487,13 @@ fn the_type_filter_and_a_broken_cursor() {
     run_test(async {
         let app = site();
         let (author, cookies) = holder(app, &[OVERVIEW]).await;
-        // Newer than every other test's, so they lead the first page.
-        let future = chrono::Utc::now().timestamp() + 2_000_000;
+        // Older than every other test's, so they never push another test's
+        // media off the first page of the whole list; no other test makes a
+        // video.
+        let past = 1_000_000_000_i64;
         let mut videos = Vec::new();
         for n in 0..52 {
-            let at = future - n;
+            let at = past - n;
             videos.push(media(app, author, "video", "Tide", 1, (at, at), json!({})).await);
         }
         for path in [ADMIN, FRONT] {
@@ -506,8 +508,20 @@ fn the_type_filter_and_a_broken_cursor() {
             let page = library(app, &format!("{path}?type=remote_video"), &cookies).await;
             assert!(listed(&page).is_empty(), "{path}");
             assert!(page.contains("No media matches this filter."), "{path}");
-            let clear = format!("href=\"{path}\"");
-            assert!(page.replace("&#x2F;", "/").contains(&clear), "{path}");
+            // The empty state's own link, not one of the navigation's.
+            let empty = &page[page
+                .find("<div class=\"empty-state\">")
+                .expect("an empty state")..];
+            let empty = &empty[..empty.find("</div>").unwrap()];
+            let clear = empty
+                .split("href=\"")
+                .nth(1)
+                .map(|href| href[..href.find('"').unwrap()].replace("&#x2F;", "/"))
+                .expect("the empty state links to the list without the filter");
+            assert_eq!(clear, path, "{path}");
+            let whole = library(app, &clear, &cookies).await;
+            assert!(!whole.contains("No media matches this filter."), "{path}");
+            assert!(!listed(&whole).is_empty(), "{path}");
 
             let nowhere = format!("{}.-1", Uuid::nil());
             for cursor in ["after=x", "before=", &format!("after={nowhere}")] {
@@ -515,7 +529,7 @@ fn the_type_filter_and_a_broken_cursor() {
                 assert_eq!(listed(&page), videos[..50], "{path}: {cursor}");
             }
             // Fewer rows than a page before this one: the first page, whole.
-            let second = format!("before={}.{}", videos[3], future - 3);
+            let second = format!("before={}.{}", videos[3], past - 3);
             let page = library(app, &format!("{path}?type=video&{second}"), &cookies).await;
             assert_eq!(listed(&page), videos[..50], "{path}: a short page before");
         }
@@ -617,6 +631,189 @@ fn media_have_words_and_public_search_returns_none() {
                 assert!(results.results.is_empty(), "{found}");
             }
         }
+    });
+}
+
+/// A file's name is in a media item's words only when the file is of the
+/// item's own site and its source field is open to all: a value naming another
+/// site's file adds nothing, and a source field limited to some roles adds
+/// nothing. A File value written as a list, or
+/// with spaces about the id, names its file as the kernel reads it.
+#[test]
+fn file_words_come_from_the_sites_own_readable_file() {
+    run_test(async {
+        let app = site();
+        let (author, _) = holder(app, &[]).await;
+        let word = |what: &str| format!("{what}{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let upload = |name: String| async move {
+            let id = app
+                .state
+                .files()
+                .upload(author, &name, "application/pdf", b"%PDF-1.4\n%%EOF\n")
+                .await
+                .expect("upload")
+                .id;
+            let files = app.state.files().clone();
+            defer_cleanup(move || async move {
+                let _ = files.delete(id).await;
+            });
+            id
+        };
+        let holds = |id: Uuid, found: String| async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT search_vector @@ plainto_tsquery('english', $2) FROM item WHERE id = $1",
+            )
+            .bind(id)
+            .bind(found)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+        };
+        let now = chrono::Utc::now().timestamp();
+
+        // A list, and an id with spaces about it.
+        let (listed_word, padded_word) = (word("zl"), word("zp"));
+        let listed = upload(format!("{listed_word}.pdf")).await;
+        let padded = upload(format!("{padded_word}.pdf")).await;
+        let fields = json!({ "file": [listed.to_string()] });
+        let id = media(app, author, "image", "Listed", 1, (now, now), fields).await;
+        assert!(holds(id, listed_word).await, "a list names its file");
+        let fields = json!({ "file": format!("  {padded}\n") });
+        let id = media(app, author, "image", "Padded", 1, (now, now), fields).await;
+        assert!(holds(id, padded_word).await, "a padded id names its file");
+
+        // Another site's file, named from this one: on insert and on update.
+        let other = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(other)
+            .bind(format!("bg15h-{}", other.simple()))
+            .execute(&app.db)
+            .await
+            .expect("create a second site");
+        let foreign_word = word("zt");
+        let foreign = upload(format!("{foreign_word}.pdf")).await;
+        sqlx::query("UPDATE file_managed SET tenant_id = $2 WHERE id = $1")
+            .bind(foreign)
+            .bind(other)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("UPDATE file_managed SET tenant_id = $2 WHERE id = $1")
+                .bind(foreign)
+                .bind(DEFAULT_TENANT_ID)
+                .execute(&app.db)
+                .await;
+        });
+        let fields = json!({ "file": foreign.to_string() });
+        let id = media(app, author, "image", "Foreign", 1, (now, now), fields).await;
+        assert!(
+            !holds(id, foreign_word.clone()).await,
+            "another site's file"
+        );
+        sqlx::query("UPDATE item SET title = 'Foreign again' WHERE id = $1")
+            .bind(id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert!(
+            !holds(id, foreign_word).await,
+            "another site's file, rewritten"
+        );
+
+        // A type whose source field and decorative mark are limited.
+        let limited = limited_image_type(app).await;
+        let hidden_word = word("zh");
+        let hidden = upload(format!("{hidden_word}.pdf")).await;
+        let fields = json!({ "file": hidden.to_string() });
+        let id = media(app, author, &limited, "Hidden", 1, (now, now), fields).await;
+        assert!(!holds(id, hidden_word).await, "a limited source field");
+    });
+}
+
+/// A picture of four pixels.
+fn png() -> Vec<u8> {
+    let img = image::RgbImage::from_fn(4, 4, |x, y| image::Rgb([x as u8 * 60, y as u8 * 60, 0]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+/// A media type of its own, a copy of `image` whose source field and
+/// decorative mark only some roles may see, removed when the test ends.
+async fn limited_image_type(app: &'static TestApp) -> String {
+    let name = format!("lim{}", &Uuid::now_v7().simple().to_string()[20..]);
+    sqlx::query(
+        "INSERT INTO item_type SELECT (jsonb_populate_record(t, jsonb_build_object( \
+             'type', $2::text, 'label', $2::text, \
+             'settings', jsonb_set(t.settings, '{fields}', ( \
+                 SELECT jsonb_agg(CASE WHEN f->>'field_name' IN ('file', 'decorative') \
+                     THEN jsonb_set(f, '{settings}', \
+                          COALESCE(f->'settings', '{}') || '{\"access\": {\"view\": true}}') \
+                     ELSE f END ORDER BY n) \
+                 FROM jsonb_array_elements(t.settings->'fields') WITH ORDINALITY a(f, n)))))).* \
+         FROM item_type t WHERE t.type = $1",
+    )
+    .bind("image")
+    .bind(&name)
+    .execute(&app.db)
+    .await
+    .expect("copy the image type");
+    let type_name = name.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&type_name)
+            .execute(&app.db)
+            .await;
+        let _ = app.state.content_types().reload_from_db().await;
+    });
+    app.state.content_types().reload_from_db().await.unwrap();
+    name
+}
+
+/// A grid shows a picture and what it shows only to a viewer who may read the
+/// fields they come from: the source field and the decorative mark limited to
+/// some roles are kept from a viewer without them, and shown to one with them.
+#[test]
+fn the_grid_keeps_limited_fields_from_who_may_not_see_them() {
+    run_test(async {
+        let app = site();
+        let (author, _) = holder(app, &[]).await;
+        let limited = limited_image_type(app).await;
+        let picture = app
+            .state
+            .files()
+            .upload(author, "harbour.png", "image/png", &png())
+            .await
+            .expect("upload")
+            .id;
+        let files = app.state.files().clone();
+        defer_cleanup(move || async move {
+            let _ = files.delete(picture).await;
+        });
+        let now = chrono::Utc::now().timestamp();
+        let fields = json!({ "file": picture.to_string(), "decorative": true });
+        let id = media(app, author, &limited, "Harbour", 1, (now, now), fields).await;
+        let card = |page: String| {
+            let name = page
+                .find(&format!("id=\"row-{id}\""))
+                .unwrap_or_else(|| panic!("the media item is listed: {page}"));
+            let start = page[..name].rfind("<li class=\"media-card\">").unwrap();
+            page[start..name + page[name..].find("</li>").unwrap()].to_string()
+        };
+        let address = format!("{ADMIN}?display=grid&type={limited}");
+
+        let (_, without) = holder(app, &[OVERVIEW]).await;
+        let shown = card(library(app, &address, &without).await);
+        assert!(!shown.contains("<img"), "no picture: {shown}");
+        assert!(!shown.contains("Decorative"), "no decorative mark: {shown}");
+
+        let file_field = format!("view field {limited} file");
+        let decorative = format!("view field {limited} decorative");
+        let (_, with) = holder(app, &[OVERVIEW, &file_field, &decorative]).await;
+        let shown = card(library(app, &address, &with).await);
+        assert!(shown.contains("<img"), "a picture: {shown}");
+        assert!(shown.contains("Decorative"), "the decorative mark: {shown}");
     });
 }
 
