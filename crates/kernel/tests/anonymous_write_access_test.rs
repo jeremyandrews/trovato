@@ -52,7 +52,7 @@ const DENY_FIXTURE_LOCK: i64 = 0x_B690_0000_0002;
 /// The lock `common::boot_with_plugins_enabled` takes: `test_item_grant` is
 /// enabled for a boot by `common::scanning_app` and `gather_access_columns_test`
 /// through it, and each puts the plugin's status back as it found it.
-const BOOT_PLUGIN_LOCK: i64 = 0x0040_0000_0001;
+const BOOT_PLUGIN_LOCK: i64 = common::plugin_turns::PLUGIN_BOOT_ADVISORY_KEY;
 
 /// Held by the test that grants `edit own content` and `delete own content`
 /// to the anonymous role, from the grant until its cleanup has taken it away

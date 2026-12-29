@@ -52,7 +52,7 @@ const NEUTRAL_TYPE: &str = "test_b411_neutral";
 /// Held while the fixture is enabled for an app to load it: the lock
 /// `common::boot_with_plugins_enabled` takes, through which `gather_counted_seed`
 /// enables the same fixture and puts its status back.
-const FIXTURE_LOCK: i64 = 0x0040_0000_0001;
+const FIXTURE_LOCK: i64 = common::plugin_turns::PLUGIN_BOOT_ADVISORY_KEY;
 
 /// Serializes seeding of the item types across binaries and shards.
 const TYPE_SEED_LOCK: i64 = 0x_B411_0000_0002;

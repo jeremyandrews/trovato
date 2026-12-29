@@ -13600,12 +13600,14 @@ static MAIL_APP: std::sync::OnceLock<MailFixture> = std::sync::OnceLock::new();
 static MAIL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A host mode app that mails through a sink, with the mail plugin installed
-/// (a catalogue plugin is `required` by default: it runs on every blog).
+/// (a catalogue plugin is `required` by default: it runs on every blog). Its
+/// row is put back once the app is built; a test that needs it there takes it
+/// with [`hold_mail_plugin`].
 fn mail_fixture() -> &'static MailFixture {
     MAIL_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+            handle.block_on(common::plugin_turns::in_plugin_status_turns_put_back(
                 &[MAIL_PLUGIN],
                 async {
                     trovato_test_utils::env::load_dotenv();
@@ -13659,8 +13661,9 @@ fn mail_fixture() -> &'static MailFixture {
 }
 
 /// Hold the mail plugin's catalogue row against every other process for the
-/// whole test: install it (it may have been removed or disabled by a copy of
-/// this binary, or another target that uses the plugin, that finished first) and put the row back as found at the end.
+/// whole test: install it ([`mail_fixture`] and every other target that uses
+/// the plugin leave it as they found it, or off) and put the row back as found
+/// at the end.
 async fn hold_mail_plugin(db: &sqlx::PgPool) {
     common::plugin_turns::plugin_status_turn(MAIL_PLUGIN)
         .hold()

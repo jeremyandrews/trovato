@@ -756,6 +756,10 @@ fn a_failed_scheduled_publish_keeps_its_date_and_is_tried_again() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+        // No attempt runs from here until the refusal is lifted: each one takes
+        // the date off the item before its save fails and puts it back after, so
+        // a read during a retry would miss it.
+        stop(token, handle).await;
         let error = failed.last_error.clone().unwrap();
         assert!(error.contains("its date is kept"), "{error}");
         assert_eq!(failed.status, "scheduled", "to be tried again, not done");
@@ -765,14 +769,12 @@ fn a_failed_scheduled_publish_keeps_its_date_and_is_tried_again() {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        // Read before the refusal is lifted: dropping the trigger waits for every
-        // transaction on `item`, and the retry (a second away) would take the date.
         assert_eq!(
             date,
             Some(json!(publish_at)),
             "the date is back on the item"
         );
-        // Lift the refusal, so a retry can publish it.
+        // Lift the refusal, then let the retry publish it.
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP TRIGGER {function} ON item"
         )))
@@ -780,6 +782,7 @@ fn a_failed_scheduled_publish_keeps_its_date_and_is_tried_again() {
         .await
         .unwrap();
 
+        let (token, handle) = start(&timers);
         let until = tokio::time::Instant::now() + Duration::from_secs(15);
         while item_status(&pool, item.id).await == 0 && tokio::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;

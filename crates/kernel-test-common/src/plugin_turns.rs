@@ -73,6 +73,59 @@ pub async fn in_plugin_status_turns<'a, T: Send + 'a>(
     turn.await
 }
 
+/// [`in_plugin_status_turns`], and put each plugin's status back as it was
+/// before `body` enabled it, inside the same turns: a row `body` made is
+/// removed. The app keeps what it loaded, so its tests need no cleanup of the
+/// rows, and no process ever reads another's change as the status to restore.
+///
+/// # Panics
+///
+/// When a turn cannot be taken, or a row cannot be read or put back.
+pub async fn in_plugin_status_turns_put_back<'a, T: Send + 'a>(
+    plugins: &'a [&'a str],
+    body: impl std::future::Future<Output = T> + Send + 'a,
+) -> T {
+    in_plugin_status_turns(plugins, async move {
+        // The turns are held, and holding one migrates the database.
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect to read the plugins' status");
+        let mut before: Vec<(&str, Option<i16>)> = Vec::new();
+        for plugin in plugins {
+            let status = sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+                .bind(plugin)
+                .fetch_optional(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("read the status of '{plugin}': {e}"));
+            before.push((plugin, status));
+        }
+        let out = body.await;
+        for (plugin, status) in before {
+            let put_back = match status {
+                Some(status) => sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
+                    .bind(status)
+                    .bind(plugin),
+                None => sqlx::query("DELETE FROM plugin_status WHERE name = $1").bind(plugin),
+            };
+            put_back
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("put the status of '{plugin}' back: {e}"));
+        }
+        pool.close().await;
+        out
+    })
+    .await
+}
+
+/// The advisory key `boot_with_plugins_enabled` takes, for a target whose
+/// plugin other targets enable only through it. `site_lock_test` checks that
+/// the two are one number.
+pub const PLUGIN_BOOT_ADVISORY_KEY: i64 = 0x0040_0000_0001;
+
 /// Switch `plugins` off in the database, so no app built later loads them,
 /// waiting for every build that is loading one of them. An app already built
 /// keeps what it loaded.
