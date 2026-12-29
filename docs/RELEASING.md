@@ -82,13 +82,14 @@ CI must also have finished green on that exact commit, not on a later one. A
 commit on `main` may have no run of its own: when a newer commit is pushed while
 its run waits, GitHub drops the run and shows it as cancelled
 ([testing-ci.md](testing-ci.md#what-a-new-push-cancels)). Look first, and
-dispatch CI on the commit if no line reads `completed success`:
+dispatch CI on the commit if no line reads `completed success`. The command
+leaves out the nightly run, which runs none of the tests a release needs:
 
 ```sh
 sha=$(git rev-parse HEAD)
 gh run list --workflow=ci.yml --commit "$sha" \
   --json databaseId,event,status,conclusion \
-  --jq '.[] | "\(.databaseId) \(.event) \(.status) \(.conclusion)"'
+  --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.databaseId) \(.event) \(.status) \(.conclusion)"'
 # Only if it has no green run:
 git push origin "$sha:refs/heads/ci-$sha"
 gh workflow run ci.yml --ref "ci-$sha" -f runs=0

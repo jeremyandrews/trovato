@@ -64,8 +64,8 @@ on:
         options: [hosted, ks-amd64]
         default: hosted
         required: false
-  # Nightly, the flake hunt on `main`, and nothing else: every other job
-  # skips a scheduled run.
+  # Nightly, the flake hunt on `main`, and the Admin and Theme accessibility
+  # checks: every other job skips a scheduled run.
   schedule:
     - cron: "17 3 * * *"
 
@@ -112,12 +112,13 @@ jobs:
   # two costliest groups of jobs (111 and 143 of a full run's 552 job minutes,
   # run 52307350749). The one place that decides: the rule, its reasons and its
   # tests are crates/ci-tools/src/changed_jobs.rs, and docs/testing-ci.md,
-  # "What a pull request may skip", has the evidence. Any event but a pull
-  # request answers yes to both, and so does a list of files that cannot be
-  # read or is cut short. The jobs skip on the answer `false` alone, so if
-  # this job fails they all run.
+  # "What a pull request may skip", has the evidence. A list of files that
+  # cannot be read or is cut short answers yes to both. The jobs skip only on
+  # the answer `false` of a job that succeeded, so if this one fails, or is
+  # skipped, as on every event but a pull request, nothing is skipped for it.
   changes:
     name: Which checks this change needs
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1534,8 +1535,9 @@ jobs:
   # after the median shard and was the slowest in three runs of four.
   coverage:
     needs: changes
-    # Skipped on the answer `false` alone, so it runs when `changes` failed.
-    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.coverage != 'false' }}
+    # Skipped only on the answer `false` of a `changes` job that succeeded: a
+    # job that fails keeps the outputs it had written.
+    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}
     name: Coverage (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
@@ -2309,8 +2311,8 @@ jobs:
   theme-a11y-themes:
     name: Theme accessibility themes
     needs: changes
-    # Skipped on the answer `false` alone, so it runs when `changes` failed.
-    if: ${{ !cancelled() && needs.changes.outputs.themes != 'false' }}
+    # Skipped only on the answer `false` of a `changes` job that succeeded.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'false') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -2354,7 +2356,8 @@ jobs:
     name: Theme accessibility (${{ matrix.theme }}, ${{ matrix.part }}/${{ needs.theme-a11y-themes.outputs.count }})
     needs: [theme-a11y-themes, a11y-kernel]
     # Said outright: the default also asks for the success of `changes`, which
-    # theme-a11y-themes waits for, and these run when that job failed.
+    # theme-a11y-themes waits for, and these run when that job failed or
+    # was skipped.
     if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' && needs.a11y-kernel.result == 'success' }}
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).

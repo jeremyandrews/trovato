@@ -44,8 +44,9 @@
 # jobs were created lists no jobs, and one cancelled after Build tests lists
 # that job as a success. On `main` that is no accident: a push's run that is
 # waiting when a newer commit is pushed is dropped, which GitHub reports as
-# cancelled (ci.yml's `concurrency`, B575bv). The message then says so, and
-# that CI dispatched on the commit gives it a run.
+# cancelled, with no jobs (ci.yml's `concurrency`, B575bv). The message then
+# says so, and that CI dispatched on the commit gives it a run. One cancelled
+# after its jobs were made gets no such words: a test may have failed in it.
 set -euo pipefail
 
 repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}
@@ -84,8 +85,8 @@ stop_if_cancelled() {
     wait $!
   done
   if [ "$run_attempt" = cancelled ]; then
-    if [ -n "$pushed" ]; then
-      echo "::error::CI run $run was cancelled, so nothing is run from its $artifact artifact. No test failed: on main, a run that is waiting when a newer commit is pushed is dropped. For this commit's own run, dispatch CI on it (gh workflow run ci.yml --ref <a branch or tag at this commit> -f runs=0), then re-run this job"
+    if [ -n "$pushed" ] && [ "$(gh api "$api/jobs?per_page=1" --jq '.total_count' || true)" = 0 ]; then
+      echo "::error::CI run $run was cancelled, so nothing is run from its $artifact artifact. No test ran, so none failed: on main, a run that is waiting when a newer commit is pushed is dropped. For this commit's own run, dispatch CI on it (gh workflow run ci.yml --ref <a branch or tag at this commit> -f runs=0), then re-run this job"
     else
       echo "::error::CI run $run was cancelled, so nothing is run from its $artifact artifact; re-run all of that run's jobs, then this job"
     fi
@@ -115,6 +116,7 @@ if [ "${1:-}" = --sha ]; then
       # The first run found, unless it was cancelled and a later event's was not.
       if [ -z "$run" ] || [ "${found#* }" != cancelled ]; then
         run=${found%% *}
+        conclusion=${found#* }
         if [ "$e" = push ]; then pushed=1; else pushed=""; fi
       fi
       if [ "${found#* }" != cancelled ]; then break; fi
@@ -128,7 +130,9 @@ if [ "${1:-}" = --sha ]; then
     sleep 20
   done
   attempt=""
+  api="repos/$repo/actions/runs/$run"
   echo "the CI run of $sha: https://github.com/$repo/actions/runs/$run"
+  if [ "$conclusion" = cancelled ]; then stop_if_cancelled 3; fi
 else
   run=${1:?usage: ci-wait-prebuilt.sh RUN_ID ATTEMPT}
   attempt=${2?usage: ci-wait-prebuilt.sh RUN_ID ATTEMPT}

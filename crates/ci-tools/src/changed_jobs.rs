@@ -4,7 +4,7 @@
 //! Both ran on every pull request, whatever it changed, and took about half of
 //! a run's job minutes. The `changes` job of `ci.yml` asks this module once,
 //! and the two groups of jobs read its answers. Every other job runs as
-//! before, and every event but a pull request runs both.
+//! before, and no other event skips either for what changed.
 //!
 //! The two rules fail in opposite directions, on purpose:
 //!
@@ -19,7 +19,8 @@
 //! answers yes to both.
 
 use std::path::Path;
-use std::process::Command;
+
+use crate::flake_gate::select::git_command;
 
 /// One answer: whether the jobs run, and why, for the job summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +104,22 @@ pub fn cannot_change_a_theme(path: &str) -> bool {
     }
 }
 
+/// `path` as the log and the job summary show it. A pull request's author
+/// chooses its file names, and one may hold a line break, a workflow command
+/// or Markdown, so every character but the plain ones of a path is written as
+/// its escape.
+fn shown(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "/._-+@ ".contains(c) {
+                c.to_string()
+            } else {
+                c.escape_unicode().to_string()
+            }
+        })
+        .collect()
+}
+
 /// The answers for a run on `event` that changes `files`, or `Err` with the
 /// reason the list could not be read.
 pub fn decide(event: &str, files: Result<&[String], &str>) -> Decision {
@@ -114,7 +131,7 @@ pub fn decide(event: &str, files: Result<&[String], &str>) -> Decision {
         }
     };
     if event != "pull_request" {
-        return both(format!("a {event} run runs everything"));
+        return both(format!("a {event} run skips nothing for what changed"));
     }
     let files = match files {
         Ok([]) => return both("the list of changed files is empty".to_string()),
@@ -124,7 +141,7 @@ pub fn decide(event: &str, files: Result<&[String], &str>) -> Decision {
     let coverage = match files.iter().find(|f| breaks_coverage(f)) {
         Some(f) => Answer {
             run: true,
-            why: format!("`{f}` can break the Coverage job"),
+            why: format!("`{}` can break the Coverage job", shown(f)),
         },
         None => Answer {
             run: false,
@@ -136,7 +153,10 @@ pub fn decide(event: &str, files: Result<&[String], &str>) -> Decision {
     let themes = match files.iter().find(|f| !cannot_change_a_theme(f)) {
         Some(f) => Answer {
             run: true,
-            why: format!("`{f}` is not on the list of paths that cannot change a theme"),
+            why: format!(
+                "`{}` is not on the list of paths that cannot change a theme",
+                shown(f)
+            ),
         },
         None => Answer {
             run: false,
@@ -180,9 +200,7 @@ pub fn paths_of(output: &[u8], expected: usize) -> Result<Vec<String>, String> {
 /// list is cut short ([`paths_of`]).
 pub fn changed_files(root: &Path, expected: usize) -> Result<Vec<String>, String> {
     let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let out = git_command(root)
             .args(args)
             .output()
             .map_err(|e| format!("git did not start: {e}"))?;
@@ -388,9 +406,7 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let out = git_command(root)
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args([
                 "-c",
@@ -427,24 +443,85 @@ mod tests {
         assert!(changed_files(root, 3).unwrap_err().contains("2 of"));
     }
 
+    #[test]
+    fn a_file_name_cannot_write_a_log_line_a_command_or_markdown() {
+        let name = "a\n::error::x\r##[add-mask]`**b**`<i>\u{202e}";
+        for path in [name.to_string(), format!("scripts/{name}")] {
+            let d = decide("pull_request", Ok(&[path]));
+            for why in [&d.coverage.why, &d.themes.why] {
+                assert!(
+                    !why.contains(['\n', '\r', '#', '*', '<', '\u{202e}']),
+                    "{why}"
+                );
+                assert!(!why.contains("::"), "{why}");
+                // The pair around the path, and in Coverage's other reason `main`'s.
+                assert_eq!(why.matches('`').count(), 2, "{why}");
+            }
+        }
+        assert_eq!(shown("docs/a-b_c+d@2 e.md"), "docs/a-b_c+d@2 e.md");
+    }
+
+    /// The lines of a workflow, a shell script or a module that use a plugin
+    /// or a compiled module; whole line comments do not count.
+    fn plugin_uses(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|l| {
+                let l = l.trim_start();
+                !["#", "//", "*", "/*"].iter().any(|c| l.starts_with(c))
+            })
+            .filter(|l| {
+                let l = l.to_lowercase();
+                l.contains("wasm") || l.contains("plugin")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plugin_named_in_a_comment_is_not_a_use_of_one() {
+        assert!(plugin_uses("# no plugin here\n  // nor a wasm one\nrun: true\n").is_empty());
+        assert_eq!(plugin_uses("tar -xf admin-a11y-plugins.tar\n").len(), 1);
+        assert_eq!(plugin_uses("  cp a.WASM b\n").len(), 1);
+    }
+
     /// The rule for a plugin's code holds while the theme sites run no
-    /// compiled plugin. If this fails, a theme job builds, unpacks or enables
-    /// one: take `plugins/*/src/` off the list, or list the plugins it uses.
+    /// compiled plugin. If this fails, the theme job, a script it runs or a
+    /// spec builds, unpacks or enables one, or the kernel's artifact carries
+    /// more than the kernel: take `plugins/*/src/` off the list, or list the
+    /// plugins that are used.
     #[test]
     fn the_theme_sites_run_no_compiled_plugin() {
         let root = crate::paths::repo_root();
-        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+        let workflow = read(".github/workflows/ci.yml");
         let start = workflow
             .find("\n  theme-a11y:\n")
             .expect("the theme-a11y job");
         let job = &workflow[start..];
         let job = &job[..job.find("\n  theme-a11y-all:\n").expect("the job after it")];
-        let seed =
-            std::fs::read_to_string(root.join("tests/theme-a11y/scripts/seed-site.sh")).unwrap();
-        for (name, text) in [("theme-a11y", job), ("seed-site.sh", seed.as_str())] {
-            for word in ["wasm", "plugin"] {
-                assert!(!text.contains(word), "{name} mentions {word}");
+        assert_eq!(plugin_uses(job), Vec::<&str>::new(), "the theme-a11y job");
+        // Every script the job runs, and all of the checks' own directory.
+        let mut files: Vec<String> = job
+            .split(|c: char| c.is_whitespace() || c == '"')
+            .map(|word| word.trim_start_matches("./"))
+            .filter(|word| word.contains("scripts/") && word.ends_with(".sh"))
+            .map(String::from)
+            .collect();
+        assert!(
+            files.iter().any(|f| f.ends_with("unpack-kernel.sh")),
+            "{files:?}"
+        );
+        for dir in ["tests/theme-a11y/scripts", "tests/theme-a11y/specs"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                files.push(format!("{dir}/{name}"));
             }
         }
+        for file in &files {
+            assert_eq!(plugin_uses(&read(file)), Vec::<&str>::new(), "{file}");
+        }
+        // The one artifact the job takes holds the kernel and its commit.
+        assert_eq!(job.matches("actions/download-artifact@").count(), 1);
+        assert!(job.contains("name: prebuilt-a11y-kernel\n"));
+        assert!(workflow.contains("tar -C target/debug -cf - trovato trovato.commit | zstd"));
     }
 }

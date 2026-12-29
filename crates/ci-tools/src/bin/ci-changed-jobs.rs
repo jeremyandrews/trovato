@@ -3,6 +3,7 @@
 //!
 //! EVENT is the workflow's event name and CHANGED_FILES the number of files
 //! the pull request says it changes, which the list read from git is held to.
+//! Any other event needs everything; `ci.yml` asks on pull requests alone.
 //! `--list` answers for a pull request that changes the paths in FILE, one a
 //! line, to try the rule by hand. Prints `coverage=true|false` and
 //! `themes=true|false` with the reasons, and writes them to `$GITHUB_OUTPUT`

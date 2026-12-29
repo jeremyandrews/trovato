@@ -11,17 +11,17 @@
 # `theme-a11y`. A skip passes only when that job succeeded, said `false`, and
 # both groups are `skipped`; the job summary then says so. The kernel is not
 # asked in that case: it is built for the administration's checks, which
-# answer for it. Any other RULE, an empty one included (the `changes` job
-# failed, so everything ran), needs all three to have succeeded. Exits 1
-# otherwise.
+# answer for it. In every other case all three must have succeeded: a
+# `changes` job that failed, whatever it had written, or was skipped, as on
+# every event but a pull request, skips nothing. Exits 1 otherwise.
 set -euo pipefail
 
 [ $# = 5 ] || { echo "usage: ci-theme-a11y-result.sh RULE CHANGES THEMES KERNEL PARTS" >&2; exit 2; }
 rule=$1 changes=$2 themes=$3 kernel=$4 parts=$5
 echo "rule: ${rule:-none} ($changes); themes: $themes, kernel: $kernel, parts: $parts"
-if [ "$rule" = false ]; then
-  if [ "$changes $themes $parts" != "success skipped skipped" ]; then
-    echo "::error::the theme checks were to be skipped, but not every job agrees: changes $changes, themes $themes, parts $parts"
+if [ "$changes $rule" = "success false" ]; then
+  if [ "$themes $parts" != "skipped skipped" ]; then
+    echo "::error::the theme checks were to be skipped, but not every job agrees: themes $themes, parts $parts"
     exit 1
   fi
   said="The theme checks did not run: every file this pull request changes is on the list of paths that cannot change a theme (the job Which checks this change needs). They run in full on \`main\`."

@@ -809,7 +809,8 @@ ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/co
 
 # ── the jobs a pull request may skip (B575bv) ────────────────────────────────
 # Coverage and the theme checks, and no other job, read the `changes` job's
-# answers; each skips on `false` alone; and the theme checks' last job reports
+# answers; each skips only on the `false` of a `changes` job that succeeded;
+# that job runs on a pull request alone; and the theme checks' last job reports
 # through scripts/ci-theme-a11y-result.sh.
 job_of() { awk -v key="  $2:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:$/ { exit } on' "$1" | grep -v '^ *#'; }
 skip_wiring() { # skip_wiring <ci.yml>
@@ -818,8 +819,9 @@ skip_wiring() { # skip_wiring <ci.yml>
     if job_of "$1" "$job" | grep -qE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$'; then echo "$job"; fi
   done | tr '\n' ' ')
   if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
-  if ! job_of "$1" coverage | grep -qxF "    if: \${{ !cancelled() && github.event_name != 'schedule' && needs.changes.outputs.coverage != 'false' }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
-  if ! job_of "$1" theme-a11y-themes | grep -qxF "    if: \${{ !cancelled() && needs.changes.outputs.themes != 'false' }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
+  if ! job_of "$1" changes | grep -qxF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
+  if ! job_of "$1" coverage | grep -qxF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
+  if ! job_of "$1" theme-a11y-themes | grep -qxF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'false') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
   if ! job_of "$1" theme-a11y-all | grep -qF 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
   return "$ok"
 }
@@ -829,8 +831,9 @@ skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy
   expect "skip: $1" 1 skip_wiring "$WORK/skip.yml"
 }
 expect "skip: the workflow as committed passes" 0 skip_wiring "$ROOT/.github/workflows/ci.yml"
-skip_wiring_edit "coverage skipped when the changes job failed fails" "s/outputs.coverage != 'false'/outputs.coverage == 'true'/"
-skip_wiring_edit "the theme checks skipped when the changes job failed fails" "s/outputs.themes != 'false'/outputs.themes == 'true'/"
+skip_wiring_edit "coverage skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false')/needs.changes.outputs.coverage != 'false'/"
+skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'false')/needs.changes.outputs.themes != 'false'/"
+skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
 skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
     needs: changes/'
 skip_wiring_edit "the Test shards waiting for the changes job fails" 's/^  test:$/&\
@@ -846,6 +849,8 @@ expect "theme result: a kernel the administration's checks answer for does not f
 expect "theme result: every part passing passes" 0 theme_result true success success success success
 if [ -s "$WORK/theme.md" ]; then fail "theme result: and claims no skip"; else pass "theme result: and claims no skip"; fi
 expect "theme result: the changes job failing with every part passing passes" 0 theme_result "" failure success success success
+expect "theme result: a changes job that said skip and then failed, with every part passing, passes" 0 theme_result false failure success success success
+expect "theme result: every part passing with the changes job skipped, as on main, passes" 0 theme_result "" skipped success success success
 expect "theme result: a part failing fails" 1 theme_result true success success success failure
 expect "theme result: a part cancelled fails" 1 theme_result true success success success cancelled
 expect "theme result: the parts skipped because the kernel failed fail" 1 theme_result true success success failure skipped
@@ -855,6 +860,16 @@ expect "theme result: everything skipped against the answer fails" 1 theme_resul
 expect "theme result: a skip the changes job did not finish saying fails" 1 theme_result false failure skipped success skipped
 expect "theme result: a part that ran and failed under a skip fails" 1 theme_result false success success success failure
 expect "theme result: a missing result fails" 1 theme_result false success skipped
+
+# RELEASING.md's look for a green run of the commit to tag: its own filter, run
+# on a list, counts a push's or a dispatched run and never the nightly one,
+# which runs no Test shard.
+release_filter=$(sed -n "s/^  --jq '\(.*\)'\$/\1/p" "$ROOT/docs/RELEASING.md")
+echo '[{"databaseId":1,"event":"schedule","status":"completed","conclusion":"success"},{"databaseId":2,"event":"push","status":"completed","conclusion":"cancelled"},{"databaseId":3,"event":"workflow_dispatch","status":"completed","conclusion":"success"}]' |
+  jq -r "$release_filter" > "$WORK/release-runs"
+has "release: a dispatched run of the commit is listed" "$WORK/release-runs" "3 workflow_dispatch completed success"
+has "release: a dropped run is listed as cancelled" "$WORK/release-runs" "2 push completed cancelled"
+if grep -q schedule "$WORK/release-runs"; then fail "release: the nightly run is not listed"; else pass "release: the nightly run is not listed"; fi
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
 
@@ -3151,6 +3166,7 @@ done
 case "$path" in
   (*/artifacts\?name=*) kind=artifacts ;;
   (*/attempts/*/jobs*) kind=jobs ;;
+  (*/runs/*/jobs*) kind=runjobs ;;
   (*/workflows/ci.yml/runs*) kind=runs ;;
   (*) kind=run ;;
 esac
@@ -3319,13 +3335,24 @@ has "wait: and writes the dispatched run's id" "$WAIT_DIR/output" "run_id=88"
 wait_scenario sha-dropped
 echo "$DROPPED" > "$WAIT_DIR/runs.1"
 echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
-echo '{"jobs":[]}' > "$WAIT_DIR/jobs"
+echo '{"total_count":0,"jobs":[]}' > "$WAIT_DIR/runjobs"
 echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
 dropped_rc=0
 wait_prebuilt --sha abc123 push,workflow_dispatch > "$WORK/out" 2>&1 || dropped_rc=$?
 if [ "$dropped_rc" = 3 ]; then pass "wait: --sha with the push run dropped and none dispatched exits 3"; else fail "wait: --sha with the push run dropped and none dispatched exits 3 ($dropped_rc)"; fi
-says "wait: and says no test failed" "::error::CI run 77 was cancelled, so nothing is run from its prebuilt-tests artifact. No test failed: on main, a run that is waiting when a newer commit is pushed is dropped."
+says "wait: and says no test failed" "::error::CI run 77 was cancelled, so nothing is run from its prebuilt-tests artifact. No test ran, so none failed: on main, a run that is waiting when a newer commit is pushed is dropped."
 says "wait: and how to give the commit a run" "dispatch CI on it (gh workflow run ci.yml --ref"
+if [ "$(calls sleep) $(calls artifacts)" = "0 0" ]; then pass "wait: at once, with no poll"; else fail "wait: at once, with no poll ($(calls sleep) sleeps, $(calls artifacts) artifact polls)"; fi
+
+# A push's run cancelled once it had jobs may have a failed test in it.
+wait_scenario sha-push-cancelled
+echo "$DROPPED" > "$WAIT_DIR/runs.1"
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
+echo '{"total_count":46,"jobs":[{"name":"Test (shard 1/6)","conclusion":"failure"}]}' > "$WAIT_DIR/runjobs"
+echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
+expect "wait: --sha with a push run cancelled after its jobs started fails" 1 wait_prebuilt --sha abc123 push,workflow_dispatch
+says "wait: and says it was cancelled" "::error::CI run 77 was cancelled"
+if grep -q "none failed" "$WORK/out"; then fail "wait: and does not say that no test failed"; else pass "wait: and does not say that no test failed"; fi
 
 # --or-build: the Flake gate's wait for the binaries other jobs built. An
 # artifact it cannot have is the gate's cue to build them, never an error.
