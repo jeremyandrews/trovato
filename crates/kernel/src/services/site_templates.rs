@@ -353,6 +353,13 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     }
     let audit = AuditTrail::offline(pool.clone()).await;
     let mut tx = pool.begin().await?;
+    // The side of the lock a site being made holds: a network type's or
+    // field's deletion waits for this copy, or this for it, so no copy keeps
+    // a grant of what was deleted (`ItemType::delete`).
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 2)")
+        .execute(&mut *tx)
+        .await
+        .context("failed to wait for the item types")?;
     let Some(template) = role_templates_in(&mut tx, Some(name)).await?.pop() else {
         bail!("the network has no role {name:?} to copy");
     };

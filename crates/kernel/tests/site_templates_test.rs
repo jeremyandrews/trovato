@@ -1281,3 +1281,77 @@ fn the_catalogue_reports_an_edited_gather_and_keeps_the_edit() {
         }
     });
 }
+
+/// Deleting a field of a network type waits for every site being made: a
+/// site's creation copies the network's roles with their field grants, which
+/// the deletion cannot see until the creation commits, so a deletion that
+/// went ahead would leave the field's grant on the new site's copy.
+#[test]
+fn a_field_deleted_while_a_site_is_made_leaves_no_grant_on_its_copies() {
+    run_test(async {
+        let app = app();
+        let site = seed_site("s4field").await;
+        let kind = format!("s4f_{}", suffix());
+        let view = format!("view field {kind} note");
+        let (author, _) = site_role(site.tenant, "author").await.expect("author");
+
+        // What a site's creation holds until it commits, and a grant a copy
+        // of a network role carries, not yet committed.
+        let mut making = app.db.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 2)")
+            .execute(&mut *making)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
+            .bind(author)
+            .bind(&view)
+            .execute(&mut *making)
+            .await
+            .unwrap();
+
+        let deleting = {
+            let kind = kind.clone();
+            tokio::spawn(async move {
+                app.state
+                    .roles()
+                    .revoke_field_permissions(&kind, Some("note"))
+                    .await
+            })
+        };
+        // The deletion is seen waiting for the lock, never finished first.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            assert!(
+                !deleting.is_finished(),
+                "the field's deletion went ahead of the site being made"
+            );
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND classid = 96 AND objid = 2 AND mode = 'ExclusiveLock' AND NOT granted)",
+            )
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deletion never asked for the lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        making.commit().await.unwrap();
+        deleting.await.unwrap().unwrap();
+
+        let left: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM role_permissions WHERE role_id = $1 AND permission = $2)",
+        )
+        .bind(author)
+        .bind(&view)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(!left, "the copy kept the deleted field's grant");
+    });
+}

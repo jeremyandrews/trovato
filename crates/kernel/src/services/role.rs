@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
@@ -545,13 +545,21 @@ impl RoleService {
         item_type: &str,
         field: Option<&str>,
     ) -> Result<()> {
-        let revoked = Role::revoke_field_permissions(
-            &self.inner.pool,
-            item_type,
-            field,
-            crate::tenant_scope::site_host_tenant(),
-        )
-        .await?;
+        let site = crate::tenant_scope::site_host_tenant();
+        let mut tx = self.inner.pool.begin().await?;
+        // A site being made copies the network's roles, their field grants
+        // with them, which this cannot see until it commits. A network
+        // field's deletion waits for every one under way and holds off the
+        // next, as a network type's does (`ItemType::delete`), so no copy
+        // keeps a grant of the field.
+        if site.is_none() {
+            sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
+                .execute(&mut *tx)
+                .await
+                .context("failed to wait for the sites being made")?;
+        }
+        let revoked = Role::revoke_field_permissions(&mut *tx, item_type, field, site).await?;
+        tx.commit().await?;
         if revoked > 0 {
             self.inner.permissions.invalidate_all();
         }
