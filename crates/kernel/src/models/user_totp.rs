@@ -43,21 +43,27 @@ impl std::fmt::Debug for UserTotp {
 
 impl UserTotp {
     /// The row for `user_id`, confirmed or not.
-    pub async fn find(pool: &PgPool, user_id: Uuid) -> Result<Option<Self>> {
+    pub async fn find<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        user_id: Uuid,
+    ) -> Result<Option<Self>> {
         Ok(sqlx::query_as("SELECT * FROM user_totp WHERE user_id = $1")
             .bind(user_id)
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await?)
     }
 
     /// The confirmed factor for `user_id`: `None` for no factor and for an
     /// unconfirmed one, which by design is not an active second factor.
-    pub async fn find_confirmed(pool: &PgPool, user_id: Uuid) -> Result<Option<Self>> {
+    pub async fn find_confirmed<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        user_id: Uuid,
+    ) -> Result<Option<Self>> {
         Ok(sqlx::query_as(
             "SELECT * FROM user_totp WHERE user_id = $1 AND confirmed_at IS NOT NULL",
         )
         .bind(user_id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?)
     }
 
@@ -108,8 +114,8 @@ impl UserTotp {
     /// cannot both succeed (replay protection), and a step verified against a
     /// factor that has since been removed or replaced is never spent on its
     /// successor.
-    pub async fn advance_step(
-        pool: &PgPool,
+    pub async fn advance_step<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
         user_id: Uuid,
         sealed_secret: &[u8],
         step: i64,
@@ -122,7 +128,7 @@ impl UserTotp {
         .bind(user_id)
         .bind(sealed_secret)
         .bind(step)
-        .execute(pool)
+        .execute(executor)
         .await?;
         Ok(result.rows_affected() > 0)
     }
@@ -131,15 +137,22 @@ impl UserTotp {
     /// transaction. `false` if there was no factor.
     pub async fn delete(pool: &PgPool, user_id: Uuid) -> Result<bool> {
         let mut tx = pool.begin().await?;
+        let deleted = Self::delete_in(&mut tx, user_id).await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// [`Self::delete`] inside the caller's transaction, so what must go with
+    /// the removal commits with it.
+    pub async fn delete_in(conn: &mut sqlx::PgConnection, user_id: Uuid) -> Result<bool> {
         sqlx::query("DELETE FROM user_recovery_codes WHERE user_id = $1")
             .bind(user_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         let result = sqlx::query("DELETE FROM user_totp WHERE user_id = $1")
             .bind(user_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 }

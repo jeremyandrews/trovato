@@ -426,7 +426,12 @@ fn a_narrow_token_cannot_manage_tokens_and_a_full_one_can() {
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "delete");
-        for path in ["/user/tokens", "/user/sessions", "/user/passkeys"] {
+        for path in [
+            "/user/tokens",
+            "/user/sessions",
+            "/user/passkeys",
+            "/user/two-factor",
+        ] {
             let (status, _) = send(app, "GET", path, &narrow, None).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
         }

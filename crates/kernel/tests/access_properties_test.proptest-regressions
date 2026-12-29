@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1b232c9e85b24b8db82b7ff3da0719dc20d9adcc88e0f381368c64b016f2346e # shrinks to mut f = AccessFacts { operation: "view", viewer: ViewerFacts { id: 00000000-0000-0000-0000-000000000007, authenticated: false, admin: false, background: false, permissions: [], site_roles: [] }, item: ItemFacts { id: 00000000-0000-0000-0000-000000000001, item_type: "page", author_id: 00000000-0000-0000-0000-000000000007, published: false, kind: 0, used_by_viewable: false, host_viewable: false, tag_owned: false, owner_permission: false }, stage: Missing, groups: Unreadable, plugins: [] }, kind = 2, every_grant = false

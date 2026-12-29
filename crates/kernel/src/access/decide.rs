@@ -19,9 +19,10 @@
 //!    category tag, a form submission, a profile) is decided by its kind's
 //!    rule alone, and no step below ever sees it. A media item is decided by
 //!    the media rule ([`super::media`], BG15 part 4), a comment item by the
-//!    comment rule ([`super::comment`], BG11 part 8), a menu link item by the menu
-//!    link rule ([`super::menu_link`], BG15 part 18), a tile item by the tile
-//!    rule ([`super::tile`], BG15 part 13) and a translation item by the
+//!    comment rule ([`super::comment`], BG11 part 8), a tag item by the tag
+//!    rule ([`super::tag`], BG11 part 12), a menu link item by the menu link
+//!    rule ([`super::menu_link`], BG15 part 18), a tile item by the tile rule
+//!    ([`super::tile`], BG15 part 13) and a translation item by the
 //!    translation rule ([`super::translation`], BG167); every other kind has no
 //!    rule yet, so is denied, until its own part replaces the deny with its
 //!    rule. The role grants that open content (`view any content`, `edit any
@@ -149,6 +150,18 @@ pub struct ItemFacts {
     /// out of one when false, as `used_by_viewable` is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_viewable: bool,
+    /// The tag's category is owned by a plugin's owner (BG11 part 12): its
+    /// tags are decided with the owner's answer. Read for a tag item alone,
+    /// by the tag rule. Absent from a fact file, and left out of one when
+    /// false, as `used_by_viewable` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tag_owned: bool,
+    /// The viewer holds the permission the declaration of the owner of the
+    /// tag's category names (BG11 part 12); false when no loaded plugin
+    /// declares that owner type. Read for a tag item of an owned category
+    /// alone. Absent from a fact file, and left out of one when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_permission: bool,
     /// The permission that lets one change the menus of the site this menu link
     /// is on, asked where the request is
     /// ([`crate::services::site_menu::permission_here`]); `None` for a link of a
@@ -368,8 +381,8 @@ pub enum AccessStep {
     /// Step 1: the administrator.
     Bypass,
     /// The Kind step, right after step 1: an item of a kind other than
-    /// content, media, comment, menu link, tile and translation, which no kind's rule
-    /// allows yet.
+    /// content, media, comment, tag, menu link, tile and translation, which
+    /// no kind's rule allows yet.
     KindDeny,
     /// Step 2: the stage could not be found.
     StageMissing,
@@ -429,6 +442,21 @@ pub enum AccessStep {
     CommentPluginDeny,
     /// The comment rule: nothing granted it.
     CommentDeny,
+    /// The tag rule: a tag of a site wide category, viewed.
+    TagSiteWide,
+    /// The tag rule: `administer categories`.
+    TagAdminister,
+    /// The tag rule: the operation's term permission, on a site wide
+    /// category.
+    TagTermPermission,
+    /// The tag rule: the permission the category's owner declares.
+    TagOwnerPermission,
+    /// The tag rule: the owner's plugin granted it.
+    TagOwnerGrant,
+    /// The tag rule: the owner's plugin denied it.
+    TagOwnerDeny,
+    /// The tag rule: nothing granted it.
+    TagDeny,
     /// The menu link rule: the permission that changes the site's menus.
     LinkAdminister,
     /// The menu link rule: an enabled link the viewer may follow.
@@ -520,7 +548,9 @@ pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
 /// ([`crate::content::kind::MEDIA_CODE`]) is decided by the media rule,
 /// [`super::media::step_media`] (BG15 part 4), a comment item
 /// ([`crate::content::kind::COMMENT_CODE`]) by the comment rule,
-/// [`super::comment::step_comment`] (BG11 part 8), a menu link item
+/// [`super::comment::step_comment`] (BG11 part 8), a tag item
+/// ([`crate::content::kind::TAG_CODE`]) by the tag rule, [`super::tag::step_tag`]
+/// (BG11 part 12), a menu link item
 /// ([`crate::content::kind::MENU_LINK_CODE`]) by the menu link rule,
 /// [`super::menu_link::step_link`] (BG15 part 18), a tile item
 /// ([`crate::content::kind::TILE_CODE`]) by the tile rule,
@@ -536,6 +566,7 @@ pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
         crate::content::kind::CONTENT_CODE => None,
         crate::content::kind::MEDIA_CODE => Some(super::media::step_media(facts)),
         crate::content::kind::COMMENT_CODE => Some(super::comment::step_comment(facts)),
+        crate::content::kind::TAG_CODE => Some(super::tag::step_tag(facts)),
         crate::content::kind::MENU_LINK_CODE => Some(super::menu_link::step_link(facts)),
         crate::content::kind::TILE_CODE => Some(super::tile::step_tile(facts)),
         crate::content::kind::TRANSLATION_CODE => Some(super::translation::step_translation(facts)),
@@ -1187,6 +1218,8 @@ impl ItemFacts {
             kind: item.kind,
             used_by_viewable: false,
             host_viewable: false,
+            tag_owned: false,
+            owner_permission: false,
             menu_permission: None,
             target_viewable: false,
             original: None,
@@ -1263,6 +1296,8 @@ mod tests {
                 kind: 0,
                 used_by_viewable: false,
                 host_viewable: false,
+                tag_owned: false,
+                owner_permission: false,
                 menu_permission: None,
                 target_viewable: false,
                 original: None,

@@ -2000,6 +2000,13 @@ pub(crate) async fn render_profile(
         &state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN),
     );
     context.insert("oauth_enabled", &state.oauth().is_some());
+    // No link to a page that could only say it is not available here: without
+    // a key, only somebody whose factor is on has something to read there.
+    let two_factor = state.secret_box().is_some()
+        || crate::services::second_factor::is_on(state.db(), user.id)
+            .await
+            .unwrap_or(true);
+    context.insert("two_factor_available", &two_factor);
     context.insert("profile_form", &form);
     context.insert("password_form", &password_form);
     if let Some(success) = page.success {

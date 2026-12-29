@@ -513,13 +513,15 @@ fn an_expired_password_forces_a_change_through_one_session_gate() {
 
         // Any other page: a browser is redirected to the change password
         // form.
-        let (status, _, location) = get_full(app, &cookies, "/", BROWSER).await;
-        assert_eq!(
-            status,
-            StatusCode::SEE_OTHER,
-            "an HTML caller is redirected"
-        );
-        assert_eq!(location.as_deref(), Some("/user/profile"));
+        for path in ["/", "/user/two-factor"] {
+            let (status, _, location) = get_full(app, &cookies, path, BROWSER).await;
+            assert_eq!(
+                status,
+                StatusCode::SEE_OTHER,
+                "an HTML caller is redirected from {path}"
+            );
+            assert_eq!(location.as_deref(), Some("/user/profile"));
+        }
 
         // A page whose address only begins like the static directory is a
         // page like any other; a real static asset stays reachable.

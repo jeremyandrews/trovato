@@ -361,6 +361,18 @@ passkey and a non password recovery path both exist. The kernel sets no
 explicit user verification policy, so whatever `webauthn-rs` 0.5.5 defaults to
 applies.
 
+**Two factor.** An account can set up an authenticator app at
+`/user/two-factor` (`routes/two_factor.rs`, `services/second_factor.rs`); sign
+in does not ask for its code yet. *Invariants:* the secret is sealed under
+`ENCRYPTION_KEY` and shown only in the answer to the post that made it, the ten
+recovery codes only in the answer to the post that confirmed; a confirmed
+factor is never replaced, and only a current code or an unused recovery code
+removes it, spent in the same transaction; every checked code counts in the
+account's `password` limit, refused when Redis cannot be read; no form tap is
+handed a typed code (`Form::rendered_inputs`). *Known:* setting a factor up asks
+for no password, so whoever holds an open session of an account without a factor
+can set up their own.
+
 **API tokens.** 32 random bytes hex, SHA-256 at rest, raw value returned once,
 maximum 25 per user, optional expiry enforced in the lookup query, revocation a
 hard delete scoped to the owner. **Tokens carry no scopes**: a token grants the

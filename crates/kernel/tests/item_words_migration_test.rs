@@ -137,10 +137,10 @@ async fn counts(pool: &PgPool) -> BTreeMap<Uuid, i64> {
 
 /// Every item's row but its pointer, and what is queued for the search index.
 ///
-/// Without the column a later migration of the same run adds.
+/// Without the columns later migrations of the same run add.
 async fn rows(pool: &PgPool) -> (Value, Value) {
     sqlx::query_as(
-        "SELECT (SELECT jsonb_agg(to_jsonb(i) - 'current_revision_id' - 'menu_name' \
+        "SELECT (SELECT jsonb_agg(to_jsonb(i) - 'current_revision_id' - 'menu_name' - 'category_id' \
                                   ORDER BY i.id) FROM item i), \
                 (SELECT COALESCE(jsonb_agg(to_jsonb(q) ORDER BY to_jsonb(q)::text), '[]') \
                  FROM search_index_queue q)",
