@@ -148,7 +148,7 @@ A plugin can call a host function only if its manifest lists the interface in `h
 | `crypto-api` | `crypto_sha256`, `crypto_hmac_sha256`, `crypto_random_bytes`, `crypto_constant_time_eq`, `crypto_sign_jwt_es256` |
 | `text-format` | `filter_text` |
 | `ai-api` | `ai_request` |
-| `plugin-api` | `invoke`, `plugin_exists` |
+| `plugin-api` | `invoke`, `plugin_exists`, `invoke_caller` |
 | `vocabulary` | `create_owned_vocabulary`, `list_owned_vocabularies` |
 | `cache-api`, `request-context` | None. The kernel implements both, and a plugin that wants them declares the imports itself. |
 

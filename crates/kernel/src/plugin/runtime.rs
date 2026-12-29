@@ -1102,12 +1102,11 @@ fn add_wasi_stubs(linker: &mut Linker<PluginState>) -> Result<()> {
         )
         .into_anyhow()?;
 
-    // proc_exit(code) -> never returns
-    // Stub that panics (shouldn't be called)
+    // proc_exit(code)
+    // Does nothing and returns: a plugin cannot end the server, and the code a
+    // compiler puts after the call (an `unreachable`) traps in the plugin alone.
     linker
-        .func_wrap("wasi_snapshot_preview1", "proc_exit", |_code: i32| {
-            // Can't actually exit from a plugin
-        })
+        .func_wrap("wasi_snapshot_preview1", "proc_exit", |_code: i32| {})
         .into_anyhow()?;
 
     Ok(())
@@ -1118,6 +1117,17 @@ fn add_wasi_stubs(linker: &mut Linker<PluginState>) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Who invoked a plugin is that call's alone: what the plugin's request
+    /// starts next (a tap the kernel runs for it) has no caller.
+    #[test]
+    fn a_caller_is_not_passed_on_with_the_request() {
+        let mut request = RequestState::without_services(crate::tap::UserContext::anonymous());
+        request.invoked_by = Some("the_caller".to_string());
+        let state = PluginState::new(request, "the_callee".to_string());
+        assert_eq!(state.invoked_by.as_deref(), Some("the_caller"));
+        assert_eq!(state.request.clone().invoked_by, None);
+    }
 
     #[test]
     fn create_runtime_with_default_config() {

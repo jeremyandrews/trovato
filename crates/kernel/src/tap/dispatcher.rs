@@ -390,19 +390,19 @@ impl TapDispatcher {
                         warn!(
                             plugin = %plugin.info.name,
                             tap = %tap_name,
-                            reason = %guest.0,
+                            reason = ?guest.0,
                             "lifecycle tap returned an error"
                         );
                         LifecycleCall::Failed(guest.0.clone())
                     }
                     None => {
-                        error!(plugin = %plugin.info.name, tap = %tap_name, error = %cause, "lifecycle tap failed");
+                        error!(plugin = %plugin.info.name, tap = %tap_name, error = ?format!("{cause:#}"), "lifecycle tap failed");
                         LifecycleCall::Failed(format!("{cause:#}"))
                     }
                 }
             }
             Err(e) => {
-                error!(plugin = %plugin.info.name, tap = %tap_name, error = %e, "lifecycle tap failed");
+                error!(plugin = %plugin.info.name, tap = %tap_name, error = ?e.to_string(), "lifecycle tap failed");
                 LifecycleCall::Failed(e.to_string())
             }
         }
@@ -431,7 +431,7 @@ fn log_tap_failure(plugin: &str, tap: &str, error: &ExportCallError) {
     if matches!(error, ExportCallError::Failed(cause) if cause.is::<QueueGuestFailure>()) {
         debug!(plugin, tap, "queue worker failed");
     } else {
-        error!(plugin, tap, %error, "tap invocation failed");
+        error!(plugin, tap, error = ?error.to_string(), "tap invocation failed");
     }
 }
 
@@ -1576,5 +1576,166 @@ mod tests {
                 "after {name}"
             );
         }
+    }
+
+    /// What a plugin puts in its error is inside quotes, so no field of the
+    /// line is its own.
+    #[test]
+    fn a_failure_quotes_the_plugins_words() {
+        let error = ExportCallError::Failed(anyhow::anyhow!("no\nERROR all lost plugin=other"));
+        let ((), log) = crate::test_log::capture_logs(tracing::Level::ERROR, || {
+            log_tap_failure("mine", "tap_cron", &error);
+        });
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("\\nERROR all lost plugin=other\""), "{log}");
+        assert!(log.contains("plugin=\"mine\""), "{log}");
+    }
+
+    /// Every WASI function against the edges of a guest's memory (one page):
+    /// a range that ends inside it is served, and any other is an errno.
+    #[tokio::test]
+    async fn a_wasi_function_answers_any_pointer_and_length() {
+        let mut runtime = echo_runtime();
+        let (max, min) = (i32::MAX, i32::MIN);
+        let mut calls: Vec<(String, i32)> = Vec::new();
+        // First, while the list at 0 is whole: it names a buffer that ends
+        // outside the memory and one of the longest length there is.
+        for (list, count, written) in [
+            (0, 1, 32),
+            (0, 2, 32),
+            (0, max, 32),
+            (0, -1, 32),
+            (65532, 1, 32),
+            (-1, 1, 32),
+            (0, 0, -1),
+            (-1, -1, -1),
+        ] {
+            calls.push((
+                format!(
+                    "$write (i32.const 1) (i32.const {list}) (i32.const {count}) \
+                     (i32.const {written})"
+                ),
+                52,
+            ));
+        }
+        calls.extend(
+            [
+                ((65535, 1), 0),
+                ((65536, 0), 0),
+                ((65535, 2), 21),
+                ((65536, 1), 21),
+                ((0, max), 21),
+                ((0, -1), 21),
+                ((0, min), 21),
+                ((-4, 8), 21),
+                ((-1, -1), 21),
+                ((-1, max), 21),
+                ((min, max), 21),
+            ]
+            .map(|((ptr, len), errno)| {
+                (
+                    format!("$random (i32.const {ptr}) (i32.const {len})"),
+                    errno,
+                )
+            }),
+        );
+
+        for (count, size, errno) in [
+            (65532, 0, 0),
+            (65533, 0, 21),
+            (0, 65533, 21),
+            (max, 0, 21),
+            (0, min, 21),
+        ] {
+            calls.push((
+                format!("$sizes (i32.const {count}) (i32.const {size})"),
+                errno,
+            ));
+        }
+        for (clock, ptr, errno) in [
+            (0, 65528, 0),
+            (1, 65529, 21),
+            (0, -8, 21),
+            (1, max, 21),
+            (-1, 0, 28),
+            (max, -1, 28),
+        ] {
+            calls.push((
+                format!("$clock (i32.const {clock}) (i64.const -1) (i32.const {ptr})"),
+                errno,
+            ));
+        }
+        // It has nothing to write, so it reads and writes nothing.
+        calls.push(("$environ (i32.const -1) (i32.const -1)".to_string(), 0));
+        let checks: String = calls
+            .iter()
+            .enumerate()
+            .map(|(at, (call, errno))| {
+                format!(
+                    "(if (i32.ne (call {call}) (i32.const {errno})) \
+                     (then (return (i64.const {}))))",
+                    at + 1
+                )
+            })
+            .collect();
+        let wat = format!(
+            r#"(module
+                 (import "wasi_snapshot_preview1" "random_get"
+                   (func $random (param i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "environ_get"
+                   (func $environ (param i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "environ_sizes_get"
+                   (func $sizes (param i32 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "clock_time_get"
+                   (func $clock (param i32 i64 i32) (result i32)))
+                 (import "wasi_snapshot_preview1" "fd_write"
+                   (func $write (param i32 i32 i32 i32) (result i32)))
+                 (memory (export "memory") 1)
+                 (data (i32.const 0) "\ff\ff\00\00\ff\ff\00\00\08\00\00\00\ff\ff\ff\7f")
+                 (func $first_wrong (result i64) {checks} (i64.const 0))
+                 (func (export "run") (param i32 i32) (result i64)
+                   (i64.store (i32.const 64) (call $first_wrong))
+                   (i64.store8 (i32.const 64)
+                     (i64.add (i64.load (i32.const 64)) (i64.const 48)))
+                   (i64.const {answer})))"#,
+            answer = (64_i64 << 32) | 1,
+        );
+        let hostile = load_wat_plugin_with(
+            &mut runtime,
+            "hostile_wasi",
+            &wat,
+            "[capabilities]\nhost_interfaces = []\n",
+        );
+        let answer = call_echo(&runtime, &hostile, "{}").await.unwrap();
+        let wrong = usize::from(answer.bytes().next().unwrap() - b'0');
+        assert_eq!(
+            wrong,
+            0,
+            "wrong errno: {:?}",
+            wrong.checked_sub(1).map(|at| &calls[at])
+        );
+    }
+
+    /// `proc_exit` ends neither the server nor another plugin's call.
+    #[tokio::test]
+    async fn a_plugin_that_exits_stops_itself_alone() {
+        let mut runtime = echo_runtime();
+        let benign = load_wat_plugin(&mut runtime, "benign_after_exit", BENIGN_WAT);
+        let exits = load_wat_plugin_with(
+            &mut runtime,
+            "hostile_exit",
+            r#"(module
+                 (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+                 (memory (export "memory") 1)
+                 (func (export "run") (param i32 i32) (result i64)
+                   (call $exit (i32.const -1))
+                   unreachable))"#,
+            "[capabilities]\nhost_interfaces = []\n",
+        );
+        assert!(call_echo(&runtime, &exits, "{}").await.is_err());
+        assert_eq!(
+            call_echo(&runtime, &benign, "{}").await.unwrap(),
+            "{\"ok\":true}"
+        );
     }
 }
