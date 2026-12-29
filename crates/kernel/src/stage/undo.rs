@@ -683,11 +683,13 @@ async fn restore_revision(
             id: item,
             item_type: &item_type,
             fields: &live_fields,
+            menu: None,
         }),
         Some(crate::content::item_write::ItemRow {
             id: item,
             item_type: &item_type,
             fields: &fields,
+            menu: None,
         }),
         crate::content::item_write::WriteStage::Pending(target.stage_id),
     )
@@ -949,6 +951,7 @@ async fn restore_item_row(
         id,
         item_type: &item_type,
         fields: &fields,
+        menu: None,
     };
     let refs = crate::content::file_refs::references_of(conn, &item_type, &fields).await?;
     crate::content::media::adopt_files(conn, restored, &refs.ids, &refs.uris, None, None).await?;

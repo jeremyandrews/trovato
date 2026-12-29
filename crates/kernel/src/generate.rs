@@ -372,6 +372,14 @@ pub async fn generate(
     if admin_password.chars().count() < 12 {
         bail!("--admin-password must be at least 12 characters");
     }
+    // All of them go in one menu, which holds no more.
+    if i64::try_from(options.menu_links).unwrap_or(i64::MAX) > crate::content::menu_tree::MAX_LINKS
+    {
+        bail!(
+            "--menu-links must be at most {}, the most links a menu holds",
+            crate::content::menu_tree::MAX_LINKS
+        );
+    }
     let wanted = serde_json::to_value(options)?;
     if already_generated(pool, &wanted).await? {
         return Ok(GenerateReport {
@@ -573,6 +581,7 @@ pub async fn generate(
         &progress,
         item_sql,
         vec![now],
+        None,
     )
     .await
     .context("writing items")?;
@@ -640,6 +649,7 @@ pub async fn generate(
             &progress,
             comment_sql,
             vec![now, i64::try_from(items)?, i64::try_from(comments)?],
+            None,
         )
         .await
         .context("writing comments")?;
@@ -674,6 +684,7 @@ pub async fn generate(
             &progress,
             media_sql(seed, options.users, &words),
             vec![now],
+            None,
         )
         .await
         .context("writing media items")?;
@@ -695,6 +706,7 @@ pub async fn generate(
             &progress,
             tiles_sql(seed, options.users, &words),
             vec![now],
+            None,
         )
         .await
         .context("writing tile items")?;
@@ -724,6 +736,7 @@ pub async fn generate(
             &progress,
             menu_links_sql(options, &words),
             vec![now],
+            Some("main"),
         )
         .await
         .context("writing menu links")?;
@@ -809,6 +822,9 @@ async fn write_row_effects(
                     id: *id,
                     item_type,
                     fields,
+                    // Not judged as a menu link: the batches wrote a tree two
+                    // deep, of no more links than a menu holds, under the lock.
+                    menu: None,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )
@@ -950,6 +966,7 @@ async fn run_batches(
     progress: &(impl Fn(&str) + Send + Sync),
     sql: String,
     extra: Vec<i64>,
+    menu: Option<&'static str>,
 ) -> Result<()> {
     // No larger than the work, so the row numbers cannot overflow.
     let batch = options.batch.clamp(1, total.max(1));
@@ -979,7 +996,20 @@ async fn run_batches(
                 for value in extra.iter() {
                     query = query.bind(*value);
                 }
-                query.bind(i64::try_from(hi)?).execute(&pool).await?;
+                let query = query.bind(i64::try_from(hi)?);
+                match menu {
+                    // A batch of menu links locks its menu first, as every
+                    // writer of links does (`content::menu_tree`).
+                    Some(menu) => {
+                        let mut tx = pool.begin().await?;
+                        crate::content::menu_tree::lock_menus(&mut tx, &[menu]).await?;
+                        query.execute(&mut *tx).await?;
+                        tx.commit().await?;
+                    }
+                    None => {
+                        query.execute(&pool).await?;
+                    }
+                }
                 done.fetch_add(hi - lo + 1, Ordering::Relaxed);
             }
         });

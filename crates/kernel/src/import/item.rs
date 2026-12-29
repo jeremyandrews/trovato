@@ -554,6 +554,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
             id: r.id,
             item_type: &r.item_type,
             fields: &fields,
+            menu: None,
         },
         &refs.ids,
         &refs.uris,
@@ -570,11 +571,13 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
             id: s.id,
             item_type: &s.item_type,
             fields: &s.fields,
+            menu: None,
         }),
         Some(ItemRow {
             id: r.id,
             item_type: &r.item_type,
             fields: &fields,
+            menu: None,
         }),
         WriteStage::Row,
     )
@@ -685,6 +688,7 @@ async fn import_pending_revision(
             id: stored.id,
             item_type: &stored.item_type,
             fields,
+            menu: None,
         },
         &refs.ids,
         &refs.uris,
@@ -698,11 +702,13 @@ async fn import_pending_revision(
             id: stored.id,
             item_type: &stored.item_type,
             fields: &current.2,
+            menu: None,
         }),
         Some(ItemRow {
             id: stored.id,
             item_type: &stored.item_type,
             fields,
+            menu: None,
         }),
         WriteStage::Pending(stage),
     )

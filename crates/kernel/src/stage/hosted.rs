@@ -401,6 +401,7 @@ pub(crate) async fn restore(
                 id,
                 item_type: original_type,
                 fields,
+                menu: None,
             },
             &refs.ids,
             &refs.uris,

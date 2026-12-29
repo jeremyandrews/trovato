@@ -616,6 +616,7 @@ impl StageService {
                         id: *id,
                         item_type,
                         fields,
+                        menu: None,
                     }),
                     None,
                     crate::content::item_write::WriteStage::Pending(stage_id),

@@ -625,6 +625,7 @@ pub async fn seed(
                     id: item,
                     item_type,
                     fields: &fields,
+                    menu: None,
                 },
                 &refs.ids,
                 &refs.uris,
@@ -646,6 +647,7 @@ pub async fn seed(
                     id: item,
                     item_type,
                     fields: &fields,
+                    menu: None,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )

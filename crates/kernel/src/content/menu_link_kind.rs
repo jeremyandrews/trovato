@@ -158,8 +158,9 @@ pub(crate) fn refuse_unplaced(kind: Option<&str>) -> Result<()> {
 
 /// Hold the menu `name` of the site written now until the transaction on `conn`
 /// ends, so that it is neither deleted nor renamed under the link about to be
-/// stored in it. A standard menu without a record, which every site has all the
-/// same, is given one.
+/// stored in it, and lock it ([`crate::content::menu_tree::lock_menus`]), so
+/// that no other write changes its links meanwhile. A standard menu without a
+/// record, which every site has all the same, is given one.
 ///
 /// # Errors
 ///
@@ -167,7 +168,7 @@ pub(crate) fn refuse_unplaced(kind: Option<&str>) -> Result<()> {
 pub(crate) async fn hold_menu(conn: &mut PgConnection, name: &str) -> Result<()> {
     let tenant = crate::tenant_scope::write_tenant();
     if lock_menu(conn, tenant, name).await? {
-        return Ok(());
+        return super::menu_tree::lock_menus(conn, &[name]).await;
     }
     if let Some((name, label)) = STANDARD_MENUS.iter().find(|(menu, _)| *menu == name) {
         sqlx::query(
@@ -181,7 +182,7 @@ pub(crate) async fn hold_menu(conn: &mut PgConnection, name: &str) -> Result<()>
         .await
         .context("failed to give a standard menu its record")?;
         if lock_menu(conn, tenant, name).await? {
-            return Ok(());
+            return super::menu_tree::lock_menus(conn, &[name]).await;
         }
     }
     Err(MenuLinkRefused::UnknownMenu.into())

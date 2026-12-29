@@ -66,6 +66,12 @@ pub const SHAPE: &str = "shape";
 /// The code of a refusal of an item with none of the fields an `at_least_one`
 /// rule names ([`crate::content::rules`]).
 pub const AT_LEAST_ONE: &str = "at_least_one";
+/// The code of a refusal of a menu link under itself or under a link below it
+/// ([`crate::content::menu_tree`]).
+pub const CYCLE: &str = "cycle";
+/// The code of a refusal of a menu link deeper than its menu allows
+/// ([`crate::content::menu_tree`]).
+pub const MAX_DEPTH: &str = "max_depth";
 /// The code of a refusal of two fields a `compare` rule orders the other way.
 pub const COMPARE: &str = "compare";
 /// The code of a refusal of an empty field a `required_when` rule requires.
