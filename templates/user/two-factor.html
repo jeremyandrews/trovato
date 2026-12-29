@@ -22,7 +22,7 @@
         <strong>{{ t(s="They are shown only this once.") }}</strong>
         {{ t(s="Each one works once, in place of a code from your app, when you do not have your phone.") }}
     </p>
-    <ul id="two-factor-codes" class="two-factor__codes">
+    <ul id="two-factor-codes">
         {% for code in recovery_codes %}
         <li><code>{{ code }}</code></li>
         {% endfor %}
@@ -79,7 +79,7 @@
 
     {% else %}
     {# Off #}
-    <div class="notice notice--spaced two-factor__off"{% if removed %} role="status"{% endif %}>{{ t(s="Two-factor authentication is off.") }}</div>
+    <p{% if removed %} role="status"{% endif %}><strong>{{ t(s="Two-factor authentication is off.") }}</strong></p>
     <p>{{ t(s="You need an authenticator app, such as the one in your password manager or on your phone.") }}</p>
     {{ setup_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
     {% endif %}

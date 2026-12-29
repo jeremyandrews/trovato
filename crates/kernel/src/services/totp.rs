@@ -162,6 +162,7 @@ fn qr_to_svg(qr: &qrcodegen::QrCode, border: i32) -> String {
     }
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {dimension} {dimension}\" \
+         width=\"272\" height=\"272\" \
          aria-hidden=\"true\" shape-rendering=\"crispEdges\">\
          <rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\
          <path d=\"{path}\" fill=\"#000000\"/></svg>"
