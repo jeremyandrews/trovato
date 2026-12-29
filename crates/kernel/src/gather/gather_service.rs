@@ -2042,7 +2042,10 @@ impl GatherService {
                 resolved_definition.item_type.clone(),
             )
         {
-            let named = |field: &str| field.strip_prefix("fields.").map(str::to_string);
+            let named = |field: &str| {
+                let path = field.strip_prefix("fields.")?;
+                Some(access::governing_field(path).to_string())
+            };
             let asked: Vec<String> = resolved_definition
                 .filters
                 .iter()
@@ -4949,6 +4952,19 @@ impl GatherService {
             {
                 errors.push(format!(
                     "Select field table alias '{alias}' contains invalid characters"
+                ));
+            }
+        }
+
+        // The words of a translation are parts of fields, each with its own
+        // access decision: a gather names one of them, never all at once.
+        let named = definition.fields.iter().map(|f| &f.field_name);
+        let named = named.chain(definition.all_filters().into_iter().map(|f| &f.field));
+        for name in named.chain(definition.sorts.iter().map(|s| &s.field)) {
+            if access::names_all_words(name) {
+                errors.push(format!(
+                    "Field '{name}' is the translated words of every field: name the field \
+                     too, as in '{name}.<field>.title'"
                 ));
             }
         }

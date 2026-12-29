@@ -22,6 +22,7 @@
 
 use crate::access::ViewerFacts;
 use crate::access::sql::{SiteRule, id_list, site_rule_sql};
+use crate::content::translation::WORDS;
 use crate::gather::types::{GatherQuery, QueryField};
 use crate::models::Item;
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
@@ -566,6 +567,25 @@ pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
     })
 }
 
+/// The item field that decides who may see `path`, a path below `fields`: its
+/// top level one, or for a word of a translation (`_words.booking.title`) the
+/// field the word is a part of.
+pub(crate) fn governing_field(path: &str) -> &str {
+    let mut names = path.split('.');
+    match (names.next(), names.next()) {
+        (Some(WORDS), Some(field)) => field,
+        (Some(field), _) => field,
+        (None, _) => path,
+    }
+}
+
+/// Whether `name`, a field a gather names, is the words of every field of a
+/// translation at once. No one decision is about them, so none is asked for:
+/// a definition that names them is refused.
+pub(crate) fn names_all_words(name: &str) -> bool {
+    name.strip_prefix("fields.") == Some(WORDS)
+}
+
 /// For a gather that projects an **explicit** field list, map each output key
 /// that comes from a dynamic item field (`fields.<name>` projections) to the
 /// item field name the field-access decision is keyed on. Raw column
@@ -575,14 +595,13 @@ pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
 /// The output key is the projection's label when set, else the JSONB path — the
 /// same aliasing the query builder's `add_select_fields` applies. A nested path
 /// (`fields.meta.sub`) is governed by its **top-level** field (`meta`), since
-/// field access is per top-level field.
+/// field access is per top-level field ([`governing_field`]).
 pub(crate) fn field_projection_map(fields: &[QueryField]) -> Vec<(String, String)> {
     let mut map = Vec::new();
     for field in fields {
         if let Some(path) = field.field_name.strip_prefix("fields.") {
             let output_key = field.result_key().to_string();
-            let item_field = path.split('.').next().unwrap_or(path).to_string();
-            map.push((output_key, item_field));
+            map.push((output_key, governing_field(path).to_string()));
         }
     }
     map
@@ -606,13 +625,32 @@ pub(crate) fn whole_fields_projection_keys(fields: &[QueryField]) -> Vec<String>
         .collect()
 }
 
-/// Remove every key `decisions` denies from a nested `fields` object; a field
-/// with no decision is kept (fail-open).
+/// Remove every key `decisions` denies from a nested `fields` object, and its
+/// words from the words of a translation; a field with no decision is kept
+/// (fail-open).
 fn retain_allowed_fields(
     fields: &mut serde_json::Map<String, serde_json::Value>,
     decisions: &HashMap<String, bool>,
 ) {
-    fields.retain(|k, _| decisions.get(k).copied().unwrap_or(true));
+    let allowed = |field: &String| decisions.get(field).copied().unwrap_or(true);
+    fields.retain(|k, _| allowed(k));
+    if let Some(words) = fields.get_mut(WORDS).and_then(|v| v.as_object_mut()) {
+        words.retain(|k, _| allowed(k));
+    }
+}
+
+/// The item fields a whole `fields` object holds something of: its keys, and
+/// the fields the words of a translation in it are parts of.
+fn fields_within(fields: Option<&serde_json::Value>) -> impl Iterator<Item = &String> {
+    let fields = fields.and_then(|v| v.as_object());
+    let words = fields
+        .and_then(|f| f.get(WORDS))
+        .and_then(|v| v.as_object());
+    fields
+        .into_iter()
+        .chain(words)
+        .flat_map(|object| object.keys())
+        .filter(|key| *key != WORDS)
 }
 
 /// The item field names `apply_field_filtering` asks the field access
@@ -634,11 +672,7 @@ pub(crate) fn field_names_to_decide(
         }
     };
     if is_star {
-        if let Some(obj) = row.get("fields").and_then(|v| v.as_object()) {
-            for k in obj.keys() {
-                note(k);
-            }
-        }
+        fields_within(row.get("fields")).for_each(|name| note(name));
     } else {
         for (_out, item_field) in field_map {
             note(item_field);
@@ -646,11 +680,7 @@ pub(crate) fn field_names_to_decide(
         // A whole `fields` projection is decided per nested key, as the
         // star case is.
         for key in whole_fields_keys {
-            if let Some(obj) = row.get(key).and_then(|v| v.as_object()) {
-                for k in obj.keys() {
-                    note(k);
-                }
-            }
+            fields_within(row.get(key)).for_each(|name| note(name));
         }
     }
     names
@@ -1401,6 +1431,37 @@ mod tests {
         assert!(obj.contains_key("ssn"));
         assert!(!obj.contains_key("id"));
         assert!(!obj.contains_key("type"));
+    }
+
+    /// A word of a translation is decided as the field it is a part of, in a
+    /// column that names it and in the whole `fields` of a row.
+    #[test]
+    fn a_word_of_a_translation_is_decided_as_its_field() {
+        for (path, governs) in [
+            ("booking", "booking"),
+            ("booking.title", "booking"),
+            ("_words.booking.title", "booking"),
+            ("_words.booking", "booking"),
+        ] {
+            assert_eq!(governing_field(path), governs, "{path}");
+        }
+        assert!(names_all_words("fields._words"));
+        assert!(!names_all_words("fields._words.booking.title"));
+
+        let row = serde_json::json!({ "fields": {
+            "tagline": "Quieto", "_words": { "booking": { "title": "x" }, "map": { "title": "y" } }
+        }});
+        let asked = field_names_to_decide(&row, true, &[], &[]);
+        assert_eq!(asked, ["tagline", "booking", "map"]);
+        let mut fields = row["fields"].as_object().unwrap().clone();
+        retain_allowed_fields(
+            &mut fields,
+            &HashMap::from([("booking".to_string(), false)]),
+        );
+        assert_eq!(
+            serde_json::Value::Object(fields),
+            serde_json::json!({ "tagline": "Quieto", "_words": { "map": { "title": "y" } } })
+        );
     }
 
     #[test]

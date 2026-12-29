@@ -22,7 +22,7 @@
 //!
 //! A link that was translated whole, address and all, keeps its value under its
 //! own name when only its title is translated any more. Its title is the
-//! language's all the same ([`title_of`], in SQL [`title_sql`]), until a save
+//! language's all the same (`title_of`, in SQL `title_sql`), until a save
 //! writes one under [`WORDS`]. An entry there without a title says that the
 //! language has none of its own now, and the original's is shown.
 
@@ -439,9 +439,10 @@ pub struct Composed {
 /// - a **shared** field, which is never written; of a link the title is kept,
 ///   and the rest is the original's;
 /// - what the writer was not shown, which is carried from `stored`: the value
-///   of a field the type no longer has, or that has been made shared. So it
-///   comes back with the field, and the version before this one is not the
-///   only place that has it.
+///   of a field the type no longer has, or that has been made shared, and the
+///   title of a link the original does not hold now. So it comes back with the
+///   field or the link, and the version before this one is not the only place
+///   that has it.
 ///
 /// A link that is sent whole and has no title, where the original's has one,
 /// says so: an empty title is stored, and none is shown.
@@ -467,12 +468,22 @@ pub fn compose(
         v
     };
     for (name, value) in sent.into_iter().flatten().filter(|(n, _)| *n != WORDS) {
-        let Some(value) = sent.and_then(|sent| sent_value(definitions, sent, name, value)) else {
+        let own = original.get(name);
+        let held = stored.and_then(|s| s.get(name));
+        let shown = sent.and_then(|sent| sent_value(definitions, sent, name, value));
+        let Some(value) = shown else {
+            // Its title is said not to be translated any more. The address it
+            // came with is no loss where the item or the translation has it.
+            if ![own, held]
+                .iter()
+                .any(|v| untitled(*v) == untitled(Some(value)))
+            {
+                left_out.push(name.clone());
+            }
             continue;
         };
         let value = &*value;
         let part = part_of(definitions, name).unwrap_or(Part::Whole);
-        let own = original.get(name);
         let mut link = None;
         match part {
             Part::Whole => {
@@ -497,7 +508,6 @@ pub fn compose(
         }
         // A copy of what the original, or the translation, has already is no
         // loss.
-        let held = stored.and_then(|s| s.get(name));
         let kept = held.is_some()
             && (held == Some(value) || link.is_some() && untitled(held) == untitled(Some(value)));
         if !(link.unwrap_or(own == Some(value)) || kept) {
@@ -519,7 +529,15 @@ pub fn compose(
         }
     }
     for (name, part) in parts(stored.and_then(|s| s.get(WORDS))) {
-        if matches!(part_of(definitions, name), None | Some(Part::Shared)) {
+        let unseen = match part_of(definitions, name) {
+            None | Some(Part::Shared) => true,
+            Some(_) => {
+                !original.get(name).is_some_and(Value::is_object)
+                    && !fields.contains_key(name)
+                    && !sent.is_some_and(|s| s.contains_key(name))
+            }
+        };
+        if unseen {
             titles.entry(name.clone()).or_insert_with(|| part.clone());
         }
     }
@@ -683,6 +701,30 @@ mod tests {
         let (title, fields) = put("Casale", &json!({ "body": { "value": "nuovo" } }));
         assert_eq!(title, "Casale");
         assert_eq!(fields, json!({ "body": { "value": "nuovo" }, "price": 3 }));
+    }
+
+    /// A link whose title is said not to be translated any more is not stored,
+    /// so an address of its own that came with it is named as left out, unless
+    /// the item or the translation has that address already.
+    #[test]
+    fn an_address_that_is_not_stored_is_named() {
+        let definitions: Vec<FieldDefinition> = serde_json::from_value(json!([
+            { "field_name": "map", "label": "Map", "field_type": "Link" }
+        ]))
+        .unwrap();
+        let original = json!({ "map": { "uri": "/map", "title": "Map" } });
+        let held = json!({ "map": { "uri": "/mappa", "title": "Mappa" } });
+        let sent =
+            |uri: &str| json!({ "map": { "uri": uri, "title": "Pianta" }, (WORDS): { "map": {} } });
+        for (uri, stored, named) in [
+            ("/pianta", None, true),
+            ("/pianta", Some(&held), true),
+            ("/map", None, false),
+            ("/mappa", Some(&held), false),
+        ] {
+            let made = compose(&definitions, &original, stored, &sent(uri));
+            assert_eq!(!made.left_out.is_empty(), named, "{uri}: {made:?}");
+        }
     }
 
     #[test]

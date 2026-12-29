@@ -661,6 +661,64 @@ fn a_link_keeps_its_title_when_only_that_is_translated() {
     });
 }
 
+/// The title of a link is on no screen while the original has no link. A save of
+/// the form then, and a plugin that sends back what it was given, keep it: with
+/// the link back, the title is.
+#[test]
+fn a_links_title_outlives_a_time_without_the_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let browser = Browser::administrator(app).await;
+        let items = app.state.items();
+        for by_form in [true, false] {
+            let item = casale(app, &house).await;
+            let sent =
+                json!({"tagline": "Quieto", "booking": {"uri": "/book", "title": "Prenota"}});
+            items
+                .translate(item, "it", "Il casale", &sent, &admin())
+                .await
+                .unwrap();
+            let original = |booking: Value| {
+                let mut fields = json!({"tagline": "Quiet", "price": 100, "colour": 1});
+                if !booking.is_null() {
+                    fields["booking"] = booking;
+                }
+                edit(json!({ "fields": fields }))
+            };
+            items
+                .update(item, original(Value::Null), &admin())
+                .await
+                .unwrap();
+            if by_form {
+                let path = format!("/admin/content/{item}/translate/it");
+                let words = [("title", "Il casale bello"), ("tagline", "Quieto")];
+                let (status, _, body) = browser.submit((&path, TRANSLATE), &path, &words).await;
+                assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            } else {
+                let given = items
+                    .translations_for_view(&[item], &admin())
+                    .await
+                    .unwrap();
+                let fields = &given[0].fields;
+                assert!(fields.get("booking").is_none(), "{fields}");
+                items
+                    .save_translation(item, "it", "Il casale bello", fields, &admin())
+                    .await
+                    .unwrap();
+            }
+            let link = json!({"uri": "/book", "title": "Book"});
+            items.update(item, original(link), &admin()).await.unwrap();
+            let shown = Browser::visitor(app)
+                .get(&format!("/it/item/{item}"))
+                .await
+                .2;
+            assert!(shown.contains("Il casale bello"), "{shown}");
+            assert!(shown.contains(">Prenota<"), "by form: {by_form}: {shown}");
+        }
+    });
+}
+
 /// A value that is the same in every language is the item's: a translation does
 /// not store it, and a change of it shows in every language at once. A field
 /// whose setting says so differs, and a link has its title in each language and

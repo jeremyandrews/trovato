@@ -27,7 +27,7 @@
 //! A published translation shows a file on the page of its original, so it opens
 //! the file to who may view that original: its status, stage, site, groups and
 //! plugins decide, and nothing of the translation's own row but that it is
-//! published ([`translations_from`]). The count leaves such a use out.
+//! published and shows the field ([`translations_from`]). The count leaves such a use out.
 //!
 //! Its uploader is also served a file no content item uses.
 //!
@@ -254,7 +254,9 @@ fn uses_from(media: &str, file: &str, reading: Reading) -> String {
 }
 
 /// [`uses_from`] for the uses by published translations, as `words`: `item` is
-/// the original of each, by whose row the use is judged.
+/// the original of each, by whose row the use is judged. A value the page does
+/// not show is no use: a field that is the same in every language now can still
+/// hold one (`translation_shows`, in the database).
 fn translations_from(media: &str, file: &str, reading: Reading) -> String {
     format!(
         "FROM item_reference r JOIN item words ON words.id = r.source_id \
@@ -262,7 +264,8 @@ fn translations_from(media: &str, file: &str, reading: Reading) -> String {
          JOIN {items} ON item.id = words.host_id \
          WHERE r.target_id = {media} AND r.tenant_id = {file}.tenant_id \
          AND words.tenant_id = {file}.tenant_id AND item.tenant_id = {file}.tenant_id \
-         AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id)",
+         AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id) \
+         AND translation_shows(item.type, item.tenant_id, r.field)",
         items = reading.items("item", file),
     )
 }

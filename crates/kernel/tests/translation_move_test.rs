@@ -13,6 +13,8 @@ use sqlx::PgPool;
 use trovato_kernel::content::translation;
 use trovato_kernel::models::Item;
 use trovato_kernel::models::stage::{CreateStage, LIVE_STAGE_ID, Stage};
+use trovato_kernel::stage::undo::UndoEntry;
+use trovato_sdk::types::{FieldDefinition, FieldType};
 use trovato_test_utils::ScratchDb;
 use uuid::Uuid;
 
@@ -22,6 +24,12 @@ const MOVE: &str = "incompatible_translations_into_items";
 /// Migrate `pool` to just before the translations move, with the table as the
 /// plugin of that release made it.
 async fn migrate_to_before_the_move(pool: &PgPool) {
+    migrate_to_before(pool, MOVE).await;
+}
+
+/// Migrate `pool` to just before the migration `stop`, with the translations'
+/// table as the plugin made it.
+async fn migrate_to_before(pool: &PgPool, stop: &str) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut migrator = sqlx::migrate::Migrator::new(dir.as_path())
         .await
@@ -29,19 +37,16 @@ async fn migrate_to_before_the_move(pool: &PgPool) {
     let first = migrator
         .migrations
         .iter()
-        .find(|m| m.description.replace(' ', "_") == MOVE)
+        .find(|m| m.description.replace(' ', "_") == stop)
         .map(|m| m.version)
-        .expect("the migration that moves the translations");
+        .expect(stop);
     migrator.migrations = migrator
         .migrations
         .iter()
         .filter(|m| m.version < first)
         .cloned()
         .collect();
-    migrator
-        .run(pool)
-        .await
-        .expect("migrate to before the move");
+    migrator.run(pool).await.expect("migrate to before it");
     let plugin = common::project_root().join("plugins/trovato_content_translation/migrations");
     let mut files: Vec<_> = std::fs::read_dir(plugin)
         .unwrap()
@@ -502,6 +507,58 @@ fn the_query() -> String {
     )
 }
 
+/// The publish [`publish_a_deletion`] records.
+const PUBLISH: &str = "03000000-0000-0000-0000-000000000003";
+
+/// A publish that deleted "House 2" and kept what the release before kept of it:
+/// `stage::undo::deletion_before` there, from the same rows of the database, in
+/// the type a publish writes and an undo reads. Its translations stay in the
+/// table, as they did.
+async fn publish_a_deletion(pool: &PgPool) {
+    let before: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('change', 'deleted', 'entity', 'item', 'title', i.title, \
+             'row', to_jsonb(i), \
+             'revisions', (SELECT jsonb_agg(to_jsonb(r)) FROM item_revision r \
+                           WHERE r.item_id = i.id), \
+             'published', '[]'::jsonb, \
+             'translations', (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.language) \
+                              FROM item_translation t WHERE t.item_id = i.id), \
+             'translation_items', '[]'::jsonb, 'aliases', '[]'::jsonb, \
+             'menu_links', '[]'::jsonb, 'referenced_by', '[]'::jsonb) \
+         FROM item i WHERE i.title = 'House 2'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let undo = [
+        UndoEntry {
+            kind: "items".to_string(),
+            key: Uuid::now_v7().to_string(),
+            before: Some(json!({"change": "added", "item": Uuid::now_v7()})),
+        },
+        UndoEntry {
+            kind: "deletions".to_string(),
+            key: format!("item:{}", item(2)),
+            before: Some(before),
+        },
+    ];
+    sqlx::query(
+        "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, fingerprint, \
+             resolution, plan, counts, items, undo) \
+         SELECT $1::uuid, stage_id, 'Spring', 1, 1, '', '{}', '{}', '{}', '[]', $2 \
+         FROM item WHERE title = 'House 6'",
+    )
+    .bind(PUBLISH)
+    .bind(serde_json::to_value(undo).unwrap())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql("DELETE FROM item WHERE title = 'House 2'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// What stops the upgrade: the statement that makes it, a part of the message,
 /// and the repair `UPGRADING.md` gives.
 const STOPS: [(&str, &str, &str); 8] = [
@@ -547,22 +604,12 @@ const STOPS: [(&str, &str, &str); 8] = [
         SCRIPT,
     ),
     (
-        "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, fingerprint, \
-             resolution, plan, counts, items) SELECT '03000000-0000-0000-0000-000000000003', \
-             stage_id, 'Spring', 1, 1, '', '{}', '{}', '{}', jsonb_build_array(jsonb_build_object( \
-             'entity', 'item', 'row', jsonb_build_object('id', gen_random_uuid(), 'language', 'en', 'kind', 0), \
-             'translations', '[{\"language\": \"de\", \"title\": \"Haus\"}]'::jsonb)) \
-         FROM item WHERE title = 'House 6'",
+        "UPDATE item_translation SET language = 'de' WHERE title = 'Casa 2'",
         "in the undo record of a stage publish (publish 03000000-0000-0000-0000-000000000003)",
         "INSERT INTO language (id, label) VALUES ('de', 'German')",
     ),
     (
-        "INSERT INTO stage_publish (id, stage_id, stage_label, started, finished, fingerprint, \
-             resolution, plan, counts, items) SELECT '03000000-0000-0000-0000-000000000003', \
-             stage_id, 'Spring', 1, 1, '', '{}', '{}', '{}', jsonb_build_array(jsonb_build_object( \
-             'entity', 'item', 'row', jsonb_build_object('id', gen_random_uuid(), 'language', 'en', 'kind', 0), \
-             'translations', '[{\"language\": \"en\", \"title\": \"House\"}]'::jsonb)) \
-         FROM item WHERE title = 'House 6'",
+        "UPDATE item_translation SET language = 'en' WHERE title = 'Casa 2'",
         "the item is written in that language",
         "DELETE FROM stage_publish WHERE id = '03000000-0000-0000-0000-000000000003'",
     ),
@@ -588,6 +635,10 @@ fn what_cannot_be_an_item_stops_the_move() {
             };
             assert_eq!(listed().await, Vec::<String>::new(), "nothing is wrong yet");
             sqlx::raw_sql(make).execute(pool).await.expect(make);
+            if make.contains("Casa 2") {
+                publish_a_deletion(pool).await;
+                assert_eq!(kept_words(pool).await, ["House 2 Casa 2 /mappa"]);
+            }
             assert_eq!(listed().await.len(), 1, "{tells}");
             let before = (stored(pool).await, beside(pool).await);
 
@@ -627,7 +678,12 @@ fn what_cannot_be_an_item_stops_the_move() {
                 sqlx::raw_sql(repair).execute(pool).await.expect(repair);
             }
             assert_eq!(listed().await, Vec::<String>::new(), "repaired");
-            let rows = stored(pool).await.len();
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM item_translation t JOIN item i ON i.id = t.item_id",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
             trovato_kernel::db::run_migrations(pool)
                 .await
                 .unwrap_or_else(|e| panic!("after the repair of {tells}: {e:#}"));
@@ -635,12 +691,418 @@ fn what_cannot_be_an_item_stops_the_move() {
                 .fetch_one(pool)
                 .await
                 .unwrap();
-            assert_eq!(
-                items,
-                i64::try_from(rows).unwrap() - 1,
-                "all but the orphan"
+            assert_eq!(items, rows, "all but those of a deleted item");
+        }
+    });
+}
+
+/// The words of undo records, by the query `UPGRADING.md` gives to save them
+/// before a record is pruned.
+async fn kept_words(pool: &PgPool) -> Vec<String> {
+    let query = guide_query("AS publish, p.stage_label");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT concat_ws(' ', item, title, fields #>> '{{map,uri}}') FROM ({query}) q"
+    )))
+    .fetch_all(pool)
+    .await
+    .expect("the query of UPGRADING.md")
+}
+
+/// The query of `UPGRADING.md` with `part` in it, without its semicolon.
+fn guide_query(part: &str) -> String {
+    let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+    let query = guide.split("```sql\n").find(|q| {
+        let query = q.split("```").next().unwrap_or_default();
+        query.contains(part)
+    });
+    let query = query.expect(part).split("```").next().unwrap().trim();
+    query.trim_end_matches(';').to_string()
+}
+
+/// A publish that was undone is not undone again, so what its record holds
+/// stops nothing.
+#[test]
+fn the_record_of_an_undone_publish_stops_nothing() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_undone").await;
+        let pool = db.pool();
+        migrate_to_before_the_move(pool).await;
+        seed(pool).await;
+        sqlx::raw_sql("UPDATE item_translation SET language = 'de' WHERE title = 'Casa 2'")
+            .execute(pool)
+            .await
+            .unwrap();
+        publish_a_deletion(pool).await;
+        sqlx::raw_sql("UPDATE stage_publish SET undone_by = gen_random_uuid()")
+            .execute(pool)
+            .await
+            .unwrap();
+        let listed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(the_query()))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(listed, Vec::<String>::new());
+        trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect("the upgrade goes on");
+    });
+}
+
+/// The repair script keeps every column of a row it takes away.
+#[test]
+fn the_repair_keeps_the_whole_row() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_aside").await;
+        let pool = db.pool();
+        migrate_to_before_the_move(pool).await;
+        seed(pool).await;
+        sqlx::raw_sql(
+            "UPDATE item SET language = 'it' WHERE title = 'House 1'; \
+             INSERT INTO stage_retired_copy_translation \
+                 (copy_id, original_id, stage_id, language, title, fields, created, changed) \
+             SELECT '03000000-0000-0000-0000-000000000002', id, stage_id, 'it', 'Copia', '{}', \
+                    5, 6 FROM item WHERE title = 'House 1'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let rows = |table: &str, title: &str| {
+            format!(
+                "SELECT to_jsonb(t) - ARRAY['item_id', 'original_id', 'tenant_id', 'set_aside', \
+                     'why', 'stored_in'] FROM {table} t WHERE title = '{title}'"
+            )
+        };
+        let mut had: Vec<Value> = Vec::new();
+        for (table, title) in [
+            ("item_translation", "Casa 1"),
+            ("stage_retired_copy_translation", "Copia"),
+        ] {
+            had.push(
+                sqlx::query_scalar(sqlx::AssertSqlSafe(rows(table, title)))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap(),
             );
         }
+        let script = std::fs::read_to_string(common::project_root().join(SCRIPT)).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+            .execute(pool)
+            .await
+            .unwrap();
+        for (had, title) in had.iter().zip(["Casa 1", "Copia"]) {
+            let aside: Value =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(rows("translation_set_aside", title)))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            for (column, value) in had.as_object().unwrap() {
+                assert_eq!(&aside[column], value, "{title}: {column}");
+            }
+        }
+    });
+}
+
+/// The names of the variants of `trovato_sdk::types::FieldType`, from its source:
+/// the enum is `non_exhaustive`, so no `match` here would miss a new one.
+fn field_type_names() -> Vec<String> {
+    let source = common::project_root().join("crates/plugin-sdk/src/types.rs");
+    let source = std::fs::read_to_string(source).unwrap();
+    let body = source.split("pub enum FieldType {").nth(1).unwrap();
+    let body = body.split("\n}").next().unwrap();
+    body.lines()
+        .filter_map(|line| line.strip_prefix("    "))
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
+        .map(|line| {
+            line.chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect()
+        })
+        .collect()
+}
+
+/// The database and the kernel agree on how much of a field a translation has,
+/// for every type of field in every spelling the kernel reads, with the
+/// setting and without.
+#[test]
+fn the_database_reads_a_fields_type_as_the_kernel_does() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_part").await;
+        let pool = db.pool();
+        trovato_kernel::db::run_migrations(pool).await.unwrap();
+        let names = field_type_names();
+        assert!(names.len() >= 18, "{names:?}");
+        let mut spelled = 0;
+        for name in names {
+            let settings = json!({"max_length": null, "allowed_types": [], "min_items": null,
+                                  "max_items": null, "kind": "a:b"});
+            let mut read = 0;
+            for spelling in [
+                json!(name),
+                json!({ (name.as_str()): null }),
+                json!({ (name.as_str()): "other" }),
+                json!({ (name.as_str()): settings }),
+            ] {
+                if serde_json::from_value::<FieldType>(spelling.clone()).is_err() {
+                    continue;
+                }
+                read += 1;
+                for set in [
+                    json!({}),
+                    json!({"translatable": true}),
+                    json!({"translatable": false}),
+                ] {
+                    let definition = json!({"field_name": "f", "label": "F",
+                                            "field_type": spelling, "settings": set});
+                    let field: FieldDefinition =
+                        serde_json::from_value(definition.clone()).unwrap();
+                    let kernel = match translation::Part::of(&field) {
+                        translation::Part::Whole => "whole",
+                        translation::Part::Title => "title",
+                        translation::Part::Shared => "shared",
+                    };
+                    let database: String = sqlx::query_scalar("SELECT translation_part($1)")
+                        .bind(&definition)
+                        .fetch_one(pool)
+                        .await
+                        .unwrap();
+                    assert_eq!(database, kernel, "{definition}");
+                }
+            }
+            assert!(read > 0, "no spelling of {name} is known here");
+            spelled += read;
+        }
+        assert!(spelled > 20, "both spellings of the types without settings");
+    });
+}
+
+/// The stock page type spells its body's type `{"TextLong": null}`. A body is
+/// each language's own in it: one that equals the original's is kept, so that a
+/// later edit of the original does not change it, and one that differs turns no
+/// setting on. A file and a list of links in that spelling are read too: the
+/// file is a use of its media item, and a list that equals the original's is a
+/// copy.
+#[test]
+fn the_other_spelling_of_a_type_is_read_too() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_spelling").await;
+        let pool = db.pool();
+        migrate_to_before_the_move(pool).await;
+        seed(pool).await;
+        let stock: Value = sqlx::query_scalar(
+            "SELECT settings #> '{fields,0,field_type}' FROM item_type \
+                                WHERE type = 'page'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(stock, json!({"TextLong": null}), "as the kernel seeds it");
+        let folder = json!([
+            {"field_name": "scan", "label": "Scan", "field_type": {"File": null}},
+            {"field_name": "links", "label": "Links", "field_type": {"Link": null},
+             "cardinality": -1}
+        ]);
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings) VALUES \
+                 ('folder', 'Folder', 'core', jsonb_build_object('fields', $1::jsonb)), \
+                 ('picture', 'Picture', 'core', '{\"fields\": [{\"field_name\": \"file\", \
+                  \"label\": \"File\", \"field_type\": \"File\"}], \"media\": \
+                  {\"source\": \"image\", \"source_field\": \"file\"}}')",
+        )
+        .bind(folder)
+        .execute(pool)
+        .await
+        .unwrap();
+        let add = async |n: u32, item_type: &str, kind: i16, fields: Value| {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
+                     item_group_id, stage_id, language, kind) \
+                 SELECT $1, $2, $2, author_id, 1, $3, 1, 1, $1, stage_id, 'en', $4 \
+                 FROM item WHERE title = 'House 1'",
+            )
+            .bind(item(n))
+            .bind(item_type)
+            .bind(fields)
+            .bind(kind)
+            .execute(pool)
+            .await
+            .unwrap();
+        };
+        let body = |text: &str| json!({"body": {"value": text, "format": "plain_text"}});
+        let links = json!([{"uri": "/a", "title": "A"}, {"uri": "/b"}]);
+        add(20, "page", 0, body("The same words")).await;
+        add(21, "picture", 5, json!({"file": FILES[1]})).await;
+        add(22, "folder", 0, json!({"scan": FILES[0], "links": links})).await;
+        sqlx::query("UPDATE file_managed SET media_id = $1 WHERE id = $2::uuid")
+            .bind(item(21))
+            .bind(FILES[1])
+            .execute(pool)
+            .await
+            .unwrap();
+        let own = json!({"scan": FILES[1], "links": links});
+        put(
+            pool,
+            item(20),
+            "it",
+            "Pagina",
+            &body("The same words"),
+            1,
+            false,
+        )
+        .await;
+        put(pool, item(20), "fr", "Page", &body("Autre chose"), 1, false).await;
+        put(pool, item(22), "it", "Cartella", &own, 1, false).await;
+
+        trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect("the move");
+        let words = async |n: u32, language: &str| -> Value {
+            sqlx::query_scalar(
+                "SELECT fields FROM item WHERE kind = 8 AND host_id = $1 AND language = $2",
+            )
+            .bind(item(n))
+            .bind(language)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(words(20, "it").await, body("The same words"), "kept");
+        assert_eq!(words(20, "fr").await, body("Autre chose"));
+        assert_eq!(words(22, "it").await, json!({"scan": FILES[1]}));
+        let turned: Vec<String> = sqlx::query_scalar(
+            "SELECT type || '.' || (f ->> 'field_name') FROM item_type, \
+                 jsonb_array_elements(settings -> 'fields') f \
+             WHERE type IN ('page', 'folder') AND f -> 'settings' -> 'translatable' = 'true'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(turned, ["folder.scan"], "the only value that differs");
+        let uses: Vec<String> = sqlx::query_scalar(
+            "SELECT r.field FROM item_reference r JOIN item w ON w.id = r.source_id \
+             WHERE w.host_id = $1 AND w.kind = 8 AND r.target_id = $2",
+        )
+        .bind(item(22))
+        .bind(item(21))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(uses, ["scan"]);
+    });
+}
+
+/// The query of `UPGRADING.md` about files lists each one that the upgrade
+/// opens to visitors, and no other: on the last release, whose tables it is
+/// for, and by the line it gives for a database that is past them.
+#[test]
+fn the_files_the_upgrade_opens_are_listed_before_it() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_files").await;
+        let pool = db.pool();
+        migrate_to_before(pool, "stage_publish_undo").await;
+        seed(pool).await;
+        let add = async |n: u32, status: i16| -> String {
+            sqlx::query(
+                "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, \
+                     status, created, changed) \
+                 SELECT $1, owner_id, $2, 'local://2026/' || $2, filemime, 1, 1, 1, 1 \
+                 FROM file_managed LIMIT 1",
+            )
+            .bind(item(n))
+            .bind(format!("{n}.png"))
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "WITH made AS (INSERT INTO item (id, current_revision_id, type, title, author_id, \
+                     status, fields, created, changed, item_group_id, stage_id, language) \
+                   SELECT $1, $5, 'house', $2, author_id, $3, $4, 1, 1, $1, stage_id, 'en' \
+                   FROM item WHERE title = 'House 1'), \
+                 uses AS (INSERT INTO file_reference (file_id, item_id) SELECT $1, $1) \
+                 INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) \
+                 SELECT $5, $1, author_id, $2, $3, $4, 1 FROM item WHERE title = 'House 1'",
+            )
+            .bind(item(n))
+            .bind(format!("Holder {n}"))
+            .bind(status)
+            .bind(json!({ "photo": item(n) }))
+            .bind(Uuid::now_v7())
+            .execute(pool)
+            .await
+            .unwrap();
+            format!("/files/2026/{n}.png")
+        };
+        // One an unpublished item uses, one a published item uses, and one
+        // more unpublished; each in a translation of a published house.
+        let hidden = add(30, 0).await;
+        let open = add(31, 1).await;
+        add(32, 0).await;
+        let text = format!("<img src=\"{hidden}\"><a href=\"{open}\">x</a>");
+        let its = json!({"body": {"value": text, "format": "plain_text"}, "photo": item(32)});
+        put(pool, item(4), "fr", "Maison 4", &its, 1, false).await;
+
+        let query = guide_query("WITH uses (file, item)");
+        let listed = async |query: &str| -> Vec<(String, String, String, Option<String>)> {
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT title::text, field::text, file::text, used_by FROM ({query}) q \
+                 ORDER BY 1, 2, 3"
+            )))
+            .fetch_all(pool)
+            .await
+            .expect("the query of UPGRADING.md")
+        };
+        let row = |title: &str, field: &str, file: &str, by: Option<&str>| {
+            (
+                title.to_string(),
+                field.to_string(),
+                file.to_string(),
+                by.map(str::to_string),
+            )
+        };
+        let expected = [
+            // The photo that only the French of the first house has.
+            row("House 1", "photo", "house1.png", None),
+            row("House 4", "body", "30.png", Some("Holder 30")),
+            row("House 4", "photo", "32.png", Some("Holder 32")),
+        ];
+        // The seed writes the items alone; a save of them wrote these.
+        sqlx::raw_sql(
+            "INSERT INTO file_reference (file_id, item_id) \
+             SELECT (fields ->> 'photo')::uuid, id FROM item WHERE title LIKE 'House %'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(listed(&query).await, expected);
+
+        // The same after the migrations before the move, by the other line.
+        let (this, other) = query
+            .split_once("  -- 0.108 has no such table: ")
+            .map(|(before, after)| {
+                let (line, rest) = after.split_once('\n').unwrap();
+                let head = before.split_once("  SELECT file_id").unwrap().0;
+                (before, format!("{head}{line}\n{rest}"))
+            })
+            .expect("the line for a database that is past 0.107");
+        assert!(this.contains("file_reference"));
+        migrate_to_before(pool, MOVE).await;
+        assert_eq!(listed(&other).await, expected);
+
+        // And those are what the move opens.
+        trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect("the move");
+        let opened: Vec<String> = sqlx::query_scalar(
+            "SELECT f.filename FROM file_managed f \
+             JOIN item_reference r ON r.target_id = f.media_id \
+             JOIN item w ON w.id = r.source_id AND w.kind = 8 JOIN item o ON o.id = w.host_id \
+             WHERE o.status = 1 AND NOT EXISTS (SELECT 1 FROM item_reference h \
+                 JOIN item i ON i.id = h.source_id \
+                 WHERE h.target_id = f.media_id AND i.kind = 0 AND i.status = 1) ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(opened, ["30.png", "32.png", "house1.png"]);
     });
 }
 

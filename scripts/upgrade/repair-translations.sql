@@ -5,7 +5,7 @@
 --
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f repair-translations.sql
 --
--- It copies every row it touches, as it was, to the table
+-- It copies every row it touches, as it was and with every column, to the table
 -- `translation_set_aside`, and then
 --
 --   * cuts a title of more than 255 characters to 255;
@@ -23,7 +23,14 @@ CREATE TABLE IF NOT EXISTS translation_set_aside (
     item_id UUID NOT NULL,
     language TEXT NOT NULL,
     title TEXT,
-    fields JSONB
+    fields JSONB,
+    created BIGINT,
+    changed BIGINT,
+    machine_draft BOOLEAN,
+    -- Of a retired stage copy alone.
+    copy_id UUID,
+    stage_id UUID,
+    retired_at BIGINT
 );
 
 DO $$
@@ -40,13 +47,17 @@ BEGIN
     LOOP
         CONTINUE WHEN to_regclass(source.name) IS NULL;
         EXECUTE format(
-            'INSERT INTO translation_set_aside (why, stored_in, item_id, language, title, fields)
+            'INSERT INTO translation_set_aside
+                 (why, stored_in, item_id, language, title, fields, created, changed,
+                  machine_draft, copy_id, stage_id, retired_at)
              SELECT CASE WHEN i.kind = 1 THEN ''of a comment''
                          WHEN i.kind = 3 THEN ''of a form submission''
                          WHEN i.language = t.language THEN ''in the language of the item''
                          ELSE ''its title was cut'' END,
-                    %1$L, t.%2$I, t.language, t.title, t.fields
-             FROM %1$I t JOIN item i ON i.id = t.%2$I
+                    %1$L, t.%2$I, t.language, t.title, t.fields, t.created, t.changed,
+                    (r.whole ->> ''machine_draft'')::boolean, (r.whole ->> ''copy_id'')::uuid,
+                    (r.whole ->> ''stage_id'')::uuid, (r.whole ->> ''retired_at'')::bigint
+             FROM %1$I t JOIN item i ON i.id = t.%2$I CROSS JOIN LATERAL (SELECT to_jsonb(t)) r(whole)
              WHERE %3$s OR length(t.title) > 255', source.name, source.item, refused);
         EXECUTE format('DELETE FROM %I t USING item i WHERE i.id = t.%I AND (%s)',
                        source.name, source.item, refused);

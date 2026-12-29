@@ -62,7 +62,8 @@ BEGIN
     ORDER BY w.rank, w.item, w.language LIMIT 1;
     IF NOT FOUND THEN
         -- The deleted items an undo would bring back, with the translations
-        -- they had. The item is in the record, not in the database.
+        -- they had (`stage::undo::UndoEntry`). The item is in the record, not
+        -- in the database. A publish that was undone is not undone again.
         SELECT 'a translation in the undo record of a stage publish' AS what, 3 AS rank,
                (d.kept -> 'row' ->> 'id')::uuid AS item, t.word ->> 'language' AS language,
                t.word ->> 'title' AS title, p.id AS publish,
@@ -70,16 +71,16 @@ BEGIN
                d.kept -> 'row' ->> 'language' AS own
         INTO bad
         FROM stage_publish p
-        CROSS JOIN LATERAL jsonb_path_query(
-            p.items, 'strict $.** ? (@.type() == "object" && @.entity == "item" && exists(@.translations))',
-            '{}', true) AS d(kept)
+        CROSS JOIN LATERAL jsonb_array_elements(p.undo) AS e(entry)
+        CROSS JOIN LATERAL (SELECT e.entry -> 'before') AS d(kept)
         CROSS JOIN LATERAL jsonb_array_elements(
             CASE WHEN jsonb_typeof(d.kept -> 'translations') = 'array'
                  THEN d.kept -> 'translations' ELSE '[]' END) AS t(word)
-        WHERE COALESCE((d.kept -> 'row' ->> 'kind')::int, 0) IN (1, 3)
-           OR length(t.word ->> 'title') > 255
-           OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
-           OR NOT EXISTS (SELECT 1 FROM language l WHERE l.id = t.word ->> 'language')
+        WHERE p.undone_by IS NULL AND d.kept ->> 'entity' = 'item'
+          AND (COALESCE((d.kept -> 'row' ->> 'kind')::int, 0) IN (1, 3)
+               OR length(t.word ->> 'title') > 255
+               OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
+               OR NOT EXISTS (SELECT 1 FROM language l WHERE l.id = t.word ->> 'language'))
         ORDER BY p.started, p.id LIMIT 1;
     END IF;
     IF bad.what IS NOT NULL THEN
@@ -126,6 +127,16 @@ $$;
 -- 2. A row becomes an item
 -- ---------------------------------------------------------------------------
 
+-- The type of the field `p_def` by its name alone. A type that takes no settings is
+-- stored as `"TextLong"` or as `{"TextLong": null}` (the stock page type), and
+-- one that takes some as `{"Text": {...}}`: the kernel reads all three.
+CREATE FUNCTION translation_field_type(p_def JSONB) RETURNS TEXT
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT CASE jsonb_typeof(p_def -> 'field_type')
+        WHEN 'string' THEN p_def ->> 'field_type'
+        WHEN 'object' THEN (SELECT min(k) FROM jsonb_object_keys(p_def -> 'field_type') k) END
+$$;
+
 -- How much of the field `p_def` a translation holds: `whole`, `title` (of a
 -- link, whose address is the original's) or `shared`, nothing.
 -- `content::translation::Part` is the same rule.
@@ -134,10 +145,9 @@ LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE
         WHEN p_def -> 'settings' -> 'translatable' = 'true' THEN 'whole'
         WHEN p_def -> 'settings' -> 'translatable' = 'false' THEN 'shared'
-        WHEN p_def -> 'field_type' IN ('"TextLong"', '"Blocks"', '"PageBuilder"') THEN 'whole'
-        WHEN p_def -> 'field_type' = '"Link"' THEN 'title'
-        WHEN jsonb_typeof(p_def -> 'field_type') = 'object'
-             AND p_def -> 'field_type' ?| ARRAY['Text', 'Compound'] THEN 'whole'
+        WHEN translation_field_type(p_def) IN ('Text', 'TextLong', 'Compound', 'Blocks', 'PageBuilder')
+             THEN 'whole'
+        WHEN translation_field_type(p_def) = 'Link' THEN 'title'
         ELSE 'shared' END
 $$;
 
@@ -153,9 +163,30 @@ LANGUAGE sql STABLE AS $$
         (SELECT settings FROM item_type WHERE type = p_type)) -> 'fields' AS fields) d
 $$;
 
+-- Whether a page shows the value a translation holds of the field `p_field`,
+-- of an item of `p_type` on the site `p_tenant`: `content::translation::overlay`
+-- lays a whole field over the original's, and one the type does not have.
+-- Of a link whose title alone is translated it shows the title, which is no
+-- file. The file rule asks it of each use by a translation (`access::files`), so it
+-- is PL/pgSQL, whose plans are kept for the session: as SQL it took six times as long.
+CREATE FUNCTION translation_shows(p_type TEXT, p_tenant UUID, p_field TEXT) RETURNS BOOLEAN
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    def JSONB;
+BEGIN
+    IF p_field = '_words' THEN
+        RETURN FALSE;
+    END IF;
+    def := jsonb_path_query_first(translation_definitions(p_type, p_tenant),
+        '$[*] ? (@.field_name == $name)', jsonb_build_object('name', p_field), true);
+    RETURN def IS NULL OR translation_part(def) = 'whole';
+END;
+$$;
+
 -- What a translation item holds of `p_words`, the `fields` of a stored row, of
 -- an item that holds `p_original`. Every key is kept, but
---   * a shared field whose value is the original's is a copy, and is left out;
+--   * a shared field whose value is the original's is a copy, and is left out.
+--     So is a link that is no object (a list of links) and equals it;
 --   * a link that is the original's but for its title keeps the title alone,
 --     under `_words`. An empty title is kept as one: the page shows none.
 -- A shared value that differs is kept: the page shows it today.
@@ -189,6 +220,8 @@ BEGIN
                 links := links || jsonb_build_object(name,
                     jsonb_build_object('title', COALESCE(words -> name ->> 'title', '')));
             END IF;
+            words := words - name;
+        ELSIF part = 'title' AND words -> name IS NOT DISTINCT FROM p_original -> name THEN
             words := words - name;
         END IF;
     END LOOP;
@@ -238,18 +271,17 @@ LANGUAGE sql AS $$
     FROM item w
     CROSS JOIN LATERAL (
         SELECT d ->> 'field_name' AS field,
-               CASE WHEN d -> 'field_type' = '"File"'
+               CASE WHEN translation_field_type(d) = 'File'
                     THEN (SELECT f.media_id FROM file_managed f
                           WHERE f.id = x.id AND f.tenant_id = w.tenant_id)
                     ELSE x.id END AS target
         FROM jsonb_array_elements(p_definitions) d
         CROSS JOIN LATERAL translation_ids(
-            CASE WHEN d -> 'field_type' = '"Link"'
+            CASE WHEN translation_field_type(d) = 'Link'
                  THEN w.fields -> (d ->> 'field_name') -> 'target_item'
                  ELSE w.fields -> (d ->> 'field_name') END) AS x(id)
         WHERE w.fields ? (d ->> 'field_name')
-          AND (d -> 'field_type' IN ('"Link"', '"Media"', '"File"')
-               OR (jsonb_typeof(d -> 'field_type') = 'object' AND d -> 'field_type' ? 'RecordReference'))
+          AND translation_field_type(d) IN ('Link', 'Media', 'File', 'RecordReference')
         UNION ALL
         SELECT e.key, f.media_id
         FROM jsonb_each(CASE WHEN w.fields::text ~ '/files/|local://' THEN w.fields ELSE '{}' END) e

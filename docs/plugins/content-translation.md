@@ -68,8 +68,9 @@ only the title is translated from then on. On the translate screen, emptying the
 of a link's title means that it is not translated: readers see the original's title,
 or, where the language has its own address, a link without one.
 
-A picture or file that only a translation uses is served to whoever may view the
-item. Removing the translation takes it off the site again.
+A picture or file that a translation uses is served to whoever may view the item,
+also when nothing else uses it. Removing the translation takes it off the site again, and
+so does making its field the same in every language.
 
 A translation is an item of its own beside the original, of the type
 `translation`. It has no page and is in no listing, search, count or sitemap of

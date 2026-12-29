@@ -23,15 +23,23 @@ translations needs the stop too, and it is over at once.
   reference, the address of a link) is the item's own in every language. Change it
   once, and it changes everywhere. A field's form has a new choice, **In other
   languages**, for a photo with words in it, or an address for each language.
-- **No page changes on the day you upgrade, but for two mends.** Where a translation
+- **No page changes on the day you upgrade, but for three mends.** Where a translation
   shows another photo or price than its item today, the upgrade sets that choice for
   the field, so it still does, and names the field in its output. The mends:
-  - A picture or file that only a translation uses, in a field or in its text, is
-    served to everyone who may view the item. It was refused to visitors, who saw a
-    broken picture on the translated page. The item decides, not the translation: an
-    unpublished item, or one in a private group or on a stage, opens nothing.
+  - A picture or file that a translation uses, in a field or in its text, is served to
+    everyone who may view the item that is translated, as one that the item uses
+    itself is. Visitors were refused it when nothing else they may view used it, and
+    saw a broken picture or a link that did not work on the translated page. The
+    translated item decides, not the translation: an unpublished one, or one in a
+    private group or on a stage, opens nothing. **This opens a file that was hidden on
+    purpose too**, when a translation links to one that only an unpublished item, a
+    private group or a stage uses: nobody was asked when that link was saved. A query
+    under "Before you upgrade" lists every such file.
   - Beside a translation whose stored fields are JSON `null`, a listing now shows the
     item's own picture and summary, as the item's page did.
+  - A listing that has a column for the title of a link shows none where the
+    translation's link has no title, as the item's page does. It showed the title in
+    the item's language.
 - Deleting an item deletes its translations, and undoing the deletion brings them
   back with every version. They used to stay behind in the database.
 - Erasing the account of a translator keeps the translations of other people's items.
@@ -64,33 +72,93 @@ UNION ALL
 SELECT 'undo record', d.kept -> 'row' ->> 'id', t.word ->> 'language', left(t.word ->> 'title', 60),
        (d.kept -> 'row' ->> 'kind')::int, length(t.word ->> 'title'), d.kept -> 'row' ->> 'language', p.id::text
 FROM stage_publish p
-CROSS JOIN LATERAL jsonb_path_query(p.items,
-    'strict $.** ? (@.type() == "object" && @.entity == "item" && exists(@.translations))', '{}', true) d(kept)
+CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL (SELECT e.entry -> 'before') d(kept)
 CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(d.kept -> 'translations')
     WHEN 'array' THEN d.kept -> 'translations' ELSE '[]' END) t(word)
-WHERE (d.kept -> 'row' ->> 'kind')::int IN (1, 3) OR length(t.word ->> 'title') > 255
-   OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
-   OR t.word ->> 'language' NOT IN (SELECT id FROM language);
+WHERE p.undone_by IS NULL AND d.kept ->> 'entity' = 'item'
+  AND ((d.kept -> 'row' ->> 'kind')::int IN (1, 3) OR length(t.word ->> 'title') > 255
+       OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
+       OR t.word ->> 'language' NOT IN (SELECT id FROM language));
 ```
 
 A site that never had the translation plugin, or no stages, has not got every one of
-these tables; leave out the part the database does not know. No row, nothing to do.
+these tables, and 0.107 keeps no undo records (`stage_publish.undo`); leave out the
+part the database does not know. No row, nothing to do.
 Otherwise, by what the row says:
 
 | The row | Do this |
 |---|---|
 | `language` is not a language of the site | Add it under **Languages**. It has to stay: a language that has translations is not deleted, and one taken off the site counts, because its words are kept and nothing deletes them for good yet. If you want neither the words nor the language, delete these rows of `item_translation` before you upgrade |
 | `title_length` is over 255 | The script below cuts it. Or give it a shorter title on the **Translate** screen first |
-| `kind` is 1 (a comment) or 3 (a form submission), or `language` is `item_language` | Nobody could have written it on a screen. The script below takes it out of the way |
-| `what` is `undo record` | Add the language, if that is what is missing. Otherwise the publish can no longer be undone: `trovato stage prune-publishes` removes its record |
+| `kind` is 1 (a comment) or 3 (a form submission) | Nobody could have written it on a screen. The script below takes it out of the way |
+| `language` is `item_language` | The item is written in that language, so its own words are the ones to keep. But where the site's default language is another one, a page in the item's language shows this row in place of the item's words: open the page, and copy what you want to keep into the item first. Then the script below takes the row out of the way |
+| `what` is `undo record` | Add the language, if that is what is missing. Otherwise save the words with the query below, and then remove the record: `trovato stage prune-publishes --older-than <days>` deletes every record that is older. Those publishes can no longer be undone |
 
 The script is
 [`scripts/upgrade/repair-translations.sql`](scripts/upgrade/repair-translations.sql)
 of the new release:
 `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f repair-translations.sql`. It first
-copies each row it touches to a table of its own, `translation_set_aside`, which
-nothing reads. After it, or at once when the upgrade had already stopped, start the
+copies each row it touches, with every column, to a table of its own,
+`translation_set_aside`, which nothing reads. The copies stay there, after the upgrade
+too, until you drop that table. After it, or at once when the upgrade had already stopped, start the
 upgrade again.
+
+The words in the undo records, all of them, with the publish each belongs to:
+
+```sql
+SELECT p.id AS publish, p.stage_label AS stage, e.entry -> 'before' ->> 'title' AS item,
+       t.word ->> 'language' AS language, t.word ->> 'title' AS title, t.word -> 'fields' AS fields
+FROM stage_publish p
+CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(e.entry -> 'before' -> 'translations')
+    WHEN 'array' THEN e.entry -> 'before' -> 'translations' ELSE '[]' END) t(word)
+WHERE p.undone_by IS NULL AND e.entry -> 'before' ->> 'entity' = 'item'
+ORDER BY p.started, 3, 4;
+```
+
+**Ask which files the upgrade opens to visitors.** This lists each file that a
+translation names, in a field or in its text, that its item does not use itself, and
+that no published item outside a group uses:
+
+```sql
+WITH uses (file, item) AS (
+  SELECT file_id, item_id FROM file_reference
+  -- 0.108 has no such table: SELECT f.id, r.source_id FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id
+), named (item, language, field, key) AS (
+  SELECT t.item_id, t.language, e.key, k.key
+  FROM item_translation t
+  CROSS JOIN LATERAL jsonb_each(CASE jsonb_typeof(t.fields) WHEN 'object' THEN t.fields ELSE '{}' END) e
+  CROSS JOIN LATERAL jsonb_path_query(e.value, 'strict $.** ? (@.type() == "string")') s(value)
+  CROSS JOIN LATERAL (
+    SELECT lower(btrim(s.value #>> '{}', ' {}'))
+    UNION ALL
+    SELECT 'local://' || m[1]
+    FROM regexp_matches(s.value #>> '{}', '(?:local://|/files/)([A-Za-z0-9/_.~-]*)', 'g') m
+  ) k(key)
+)
+SELECT DISTINCT i.id AS item, i.title, n.language, n.field, f.filename AS file,
+       (SELECT name FROM users WHERE id = f.owner_id) AS uploaded_by,
+       (SELECT string_agg(DISTINCT o.title, ', ') FROM uses u JOIN item o ON o.id = u.item
+        WHERE u.file = f.id) AS used_by
+FROM named n
+JOIN (SELECT id, id::text AS key FROM file_managed
+      UNION ALL SELECT id, uri FROM file_managed) k ON k.key = n.key
+JOIN file_managed f ON f.id = k.id AND f.status = 1
+JOIN item i ON i.id = n.item
+WHERE NOT EXISTS (SELECT 1 FROM uses u WHERE u.file = f.id AND u.item = i.id)
+  AND NOT EXISTS (SELECT 1 FROM uses u JOIN item o ON o.id = u.item
+                  WHERE u.file = f.id AND o.status = 1
+                    AND o.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+                    AND NOT EXISTS (SELECT 1 FROM group_relationship g
+                                    WHERE g.target_type = 'item' AND g.target_id = o.id))
+ORDER BY 2, 3, 4;
+```
+
+`used_by` names the items that use the file today, none of which a visitor may view. A
+row with nothing there is most often a picture that was meant for the translation. Where
+readers of the translated item should not have the file, take the link or the value out
+of the translation on its **Translate** screen before you upgrade.
 
 Then ask what of your own hangs on the table: a view, a foreign key, a function that
 takes its rows. The upgrade replaces the table by a view, and stops at once with "cannot
@@ -111,7 +179,10 @@ WHERE d.deptype = 'n'
 A stock site has none. Keep the definition of each one it prints, drop it, and make it
 again after the upgrade: `item_translation` is there under its name and with its columns.
 A foreign key cannot be made again, because it would point at a view. Point it at the
-item (`item_id`) instead.
+item (`item_id`) instead. Three things of your own go with the table and do not stop the
+upgrade, so note them: a `GRANT` on it and its membership of a publication have to be
+made again (a publication takes no view: publish `item`), and an index of your own on it
+is gone, because a view has none.
 
 **The words of items that were deleted** went on lying in the table. They are not
 moved, and this is the last time you can read them. Save what this prints if you

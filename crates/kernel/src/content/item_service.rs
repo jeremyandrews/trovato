@@ -5098,7 +5098,9 @@ impl ItemService {
                      UNION ALL SELECT r.target_id, s.host_id \
                      FROM item s JOIN item_reference r ON r.source_id = s.id \
                       AND s.stage_id = r.stage_id \
+                     JOIN item o ON o.id = s.host_id \
                      WHERE s.host_id = ANY($2) AND s.kind = 8 AND s.status = 1 \
+                      AND translation_shows(o.type, o.tenant_id, r.field) \
                      UNION ALL SELECT w.id, w.id FROM unnest($2) AS w(id)) u \
                  GROUP BY u.media_id) o ON o.media_id = f.media_id \
              WHERE f.id = ANY($1)",

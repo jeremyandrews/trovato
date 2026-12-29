@@ -176,7 +176,7 @@ Every listing that says `kind = 0` is already safe. These say "not a comment"
 | `services/data_export.rs`, `routes/user_data_export.rs` | **includes** them: words a person wrote |
 | `services/domain_rewrite.rs` (three) | **includes** them |
 | `import/comment.rs`, `content/comment_kind.rs` | refuse a translation as the thing commented on |
-| `access/files.rs` | **includes** them: a file linked in translated text is used. A published translation opens a file to who may view its original, judged on the original's row; one that is removed opens nothing. The count of public uses leaves them out |
+| `access/files.rs` | **includes** them: a file linked in translated text is used. A published translation opens a file to who may view its original, judged on the original's row; one that is removed opens nothing, and neither does a value the page does not show, of a field that is the same in every language now (`translation_shows`). The count of public uses leaves them out |
 | `stage/execute.rs` | no change in this one, which only maps a comment's status; its snapshot of a stage's items takes translations with their original |
 | triggers `item_search_index_queue_*`, `vote_purge_target` | leave them out until T9 |
 
@@ -432,6 +432,10 @@ the measurements say the direct read is fast enough.
 
 The `fields` column shows a link's title under `_words`; `list-translations`
 gives the whole link, put together by the merge function.
+
+A gather names one word of a translation as `fields._words.booking.title`, and the
+rule of the field `booking` decides it, in a column, a filter and a sort. One that
+names `fields._words`, the words of every field at once, is refused.
 
 `machine_draft` becomes `item_revision.ai_generated`, a column that exists and
 that nothing writes yet. So the mark belongs to a version: a person's
@@ -820,7 +824,8 @@ version. The version is dated by the move, and its log line gives the row's own
 date. Its author is the `system` account, because the table never recorded one.
 Every key is kept, with two exceptions that lose no words:
 
-- a shared field whose value equals the original's is a copy, and is left out;
+- a shared field whose value equals the original's is a copy, and is left out, and
+  so is a link that is no object (a list of links) and equals it;
 - a link whose address equals the original's keeps its title, under `_words`.
 
 Copies are compared strictly: a field that is `null` in one and absent in the
@@ -1001,7 +1006,8 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    answer on Live; two items cannot claim one.
 
 8. **T8. Page builder words by block.**
-   Scope: `_words` for the page builder, `Blocks` and `Compound`; an id for
+   Scope: `_words` for the page builder, `Blocks` and `Compound`, whose files
+   `translation_shows` has to open then (it opens none of `_words`, which holds titles); an id for
    each block or part that has none, made from its type and content (and its
    number among equals), so that an old version read again, or a draft made
    before T8, gives the same block the same id and never another's words; a
