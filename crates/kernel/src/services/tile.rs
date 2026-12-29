@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use sqlx::PgPool;
 
 use crate::content::tile_kind::TileRenderer;
@@ -15,6 +15,8 @@ use crate::models::tile::{
     gather_tile_items, gather_tile_layout, gather_tile_route_args, switcher_languages,
     tile_title_heading,
 };
+use crate::models::tile_conditions::PageFacts;
+use crate::models::tile_placement;
 use crate::routes::gather::{gather_page_path, query_language};
 use crate::routes::helpers::{TranslationLink, html_escape};
 use crate::services::audit::AuditTrail;
@@ -265,6 +267,174 @@ impl TileService {
         }
         out
     }
+
+    /// Render the tile items placed in every region of `regions` under `theme`
+    /// as HTML, keyed by region machine name (BG15 part 14): what
+    /// [`Self::render_regions`] does from the `tile` table, from placements
+    /// whose conditions hold on the page at `path`, by weight and then the
+    /// tile's own title, whatever the page's language, as the `tile` table is
+    /// read. No page is drawn from here yet (BG15 part 15).
+    ///
+    /// Two statements whatever the number of placements: the placements of the
+    /// regions, then the tiles of those whose conditions hold, each with its
+    /// renderer and its words in the page's language; the second only when
+    /// there are any. A tile is drawn when it is published on Live; a region
+    /// `regions` does not list keeps its placements undrawn.
+    ///
+    /// # Errors
+    ///
+    /// When the placements or their tiles cannot be read.
+    pub async fn render_placed_regions(
+        &self,
+        theme: &str,
+        regions: &[crate::theme::regions::Region],
+        path: &str,
+        render: &TileRenderContext<'_>,
+    ) -> Result<HashMap<String, String>> {
+        let names: Vec<&str> = regions.iter().map(|r| r.name.as_str()).collect();
+        let page = PageFacts::new(
+            path,
+            render.language,
+            render.viewer.authenticated,
+            render.roles,
+            render.current_item.map(|item| item.item_type.as_str()),
+        );
+        let mut placements = tile_placement::of_page(&self.db, theme, &names).await?;
+        placements.retain(|placement| match &placement.conditions {
+            Some(conditions) => conditions.hold(&page),
+            None => {
+                tracing::warn!(placement = %placement.machine_name, "the conditions of a tile placement cannot be read");
+                false
+            }
+        });
+        if placements.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let tiles = placed_tiles(&self.db, &placements, render).await?;
+        // `tiles` is in title order, so a tile's place in it is its title's.
+        let place: HashMap<uuid::Uuid, usize> = tiles
+            .iter()
+            .enumerate()
+            .map(|(n, tile)| (tile.item.id, n))
+            .collect();
+        placements.sort_by(|a, b| {
+            (a.weight, place.get(&a.tile_id), &a.machine_name).cmp(&(
+                b.weight,
+                place.get(&b.tile_id),
+                &b.machine_name,
+            ))
+        });
+        let mut out: HashMap<String, String> = HashMap::new();
+        for placement in &placements {
+            let Some(tile) = place.get(&placement.tile_id).map(|n| &tiles[*n]) else {
+                continue;
+            };
+            let Some(renderer) = tile.renderer() else {
+                tracing::warn!(item_type = %tile.item.item_type, "tile type names no renderer");
+                continue;
+            };
+            let at = TilePlacement {
+                id: placement.id,
+                machine_name: &placement.machine_name,
+                region: &placement.region,
+            };
+            let row = tile_of_item(&tile.item, renderer, &at);
+            if let Some(html) = render_as(&row, Some(renderer), render).await {
+                out.entry(placement.region.clone())
+                    .or_default()
+                    .push_str(&html);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A placed tile item as a page draws it.
+#[derive(sqlx::FromRow)]
+struct PlacedTile {
+    /// The item, its translation into the page's language laid over it.
+    #[sqlx(flatten)]
+    item: crate::models::Item,
+    /// The renderer its type's settings name.
+    renderer_name: Option<String>,
+    words_title: Option<String>,
+    words_fields: Option<serde_json::Value>,
+}
+
+impl PlacedTile {
+    fn renderer(&self) -> Option<TileRenderer> {
+        crate::content::tile_kind::seeded_renderer(&self.item.item_type)
+            .or_else(|| TileRenderer::from_name(self.renderer_name.as_deref()?))
+    }
+}
+
+/// The statement of [`placed_tiles`], with the words of a translation as
+/// `$words`, from the table joined as `$join`.
+macro_rules! placed_tiles_sql {
+    ($words:literal, $join:literal) => {
+        concat!(
+            "SELECT i.id, i.current_revision_id, i.type, i.title, i.author_id, i.status, \
+             i.created, i.changed, i.promote, i.sticky, i.fields, i.stage_id, i.language, \
+             i.item_group_id, i.retention_days, i.comment_mode, i.kind, \
+             t.settings->'tile'->>'renderer' AS renderer_name, ",
+            $words,
+            " FROM item i JOIN item_type t ON t.type = i.type ",
+            $join,
+            " WHERE i.id = ANY($1) AND i.tenant_id = $2 AND i.kind = $3 AND i.stage_id = $4 \
+             AND i.status = 1 ORDER BY i.title, i.id"
+        )
+    };
+}
+
+/// Without the translation plugin, whose table may not exist.
+const PLACED_TILES: &str =
+    placed_tiles_sql!("NULL::text AS words_title, NULL::jsonb AS words_fields", "");
+
+/// With it: the words in the language `$5` beside each tile that has them.
+const PLACED_TILES_TRANSLATED: &str = placed_tiles_sql!(
+    "w.title AS words_title, w.fields AS words_fields",
+    "LEFT JOIN item_translation w ON w.item_id = i.id AND w.language = $5"
+);
+
+/// The published Live tile items of the request's site that `placements` name,
+/// in the order of their titles, in the page's language: one statement.
+async fn placed_tiles(
+    db: &PgPool,
+    placements: &[tile_placement::Placement],
+    render: &TileRenderContext<'_>,
+) -> Result<Vec<PlacedTile>> {
+    let ids: std::collections::BTreeSet<uuid::Uuid> =
+        placements.iter().map(|p| p.tile_id).collect();
+    // The table of translations is the translation plugin's.
+    let translated = render
+        .state
+        .is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
+    let sql = if translated {
+        PLACED_TILES_TRANSLATED
+    } else {
+        PLACED_TILES
+    };
+    let mut query = sqlx::query_as::<_, PlacedTile>(sql)
+        .bind(ids.into_iter().collect::<Vec<_>>())
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(crate::content::kind::TILE_CODE)
+        .bind(crate::models::stage::LIVE_STAGE_ID);
+    if translated {
+        query = query.bind(render.language);
+    }
+    let mut tiles = query
+        .fetch_all(db)
+        .await
+        .context("failed to read the placed tiles")?;
+    for tile in &mut tiles {
+        if let Some(title) = tile.words_title.take() {
+            crate::content::translation::overlay_title(&mut tile.item.title, &title);
+        }
+        if let Some(serde_json::Value::Object(words)) = tile.words_fields.take() {
+            crate::content::translation::overlay_fields(&mut tile.item.fields, words);
+        }
+    }
+    Ok(tiles)
 }
 
 /// The tiles drawn before the page's own content, by id, and the regions known
