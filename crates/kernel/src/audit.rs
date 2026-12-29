@@ -117,7 +117,8 @@ pub enum SecurityEventKind {
     /// A passkey was removed from an account.
     PasskeyRevoked,
     /// A credential or password removal was refused because it would have left
-    /// the account with no way in (the ≥1-active-recovery-path invariant, D-33).
+    /// the account with no way in (the ≥1-active-recovery-path invariant, D-33),
+    /// or a second factor's because the code given for it was wrong.
     CredentialRemovalBlocked,
 
     // ── Authentication (Story 4.2) ──────────────────────────────────────────

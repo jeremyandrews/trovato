@@ -1,0 +1,95 @@
+{% extends "page.html" %}
+
+{% block title %}{{ t(s="Two-factor authentication") }}{% endblock %}
+
+{% block page_body %}
+<div class="account-page">
+    <h1 class="account-page__title account-page__title--tight">{{ t(s="Two-factor authentication") }}</h1>
+    <p class="account-page__lede">
+        {{ t(s="A second proof that it is you: a code from an app on your phone, beside your password.") }}
+    </p>
+
+    {% for problem in problems %}
+    <div class="notice notice--error notice--spaced" role="alert">{{ t(s=problem) }}</div>
+    {% endfor %}
+
+    {% if recovery_codes %}
+    {# Just turned on: the recovery codes, this once #}
+    <div class="notice notice--ok notice--spaced" role="status">{{ t(s="Two-factor authentication is on.") }}</div>
+    <h2 class="account-page__section account-page__section--first">{{ t(s="Your recovery codes") }}</h2>
+    <p>
+        {{ t(s="Save these codes now, for example in a password manager or on paper.") }}
+        <strong>{{ t(s="They are shown only this once.") }}</strong>
+        {{ t(s="Each one works once, in place of a code from your app, when you do not have your phone.") }}
+    </p>
+    <ul id="two-factor-codes">
+        {% for code in recovery_codes %}
+        <li><code>{{ code }}</code></li>
+        {% endfor %}
+    </ul>
+    <p><a href="{{ language_prefix }}/user/two-factor">{{ t(s="I have saved my recovery codes") }}</a></p>
+
+    {% elif on %}
+    {# On #}
+    <div class="notice notice--ok notice--spaced">{{ t(s="Two-factor authentication is on.") }}</div>
+    <p>
+        {% if codes_left == 1 %}{{ t(s="You have 1 recovery code left.") }}{% else %}{{ t(s="You have {count} recovery codes left.", count=codes_left) }}{% endif %}
+        {{ t(s="If you did not save them, turn two-factor authentication off with a code from your app and set it up again to get new ones.") }}
+    </p>
+    <p>{{ t(s="Signing in does not ask for a code yet.") }}</p>
+    {% if remove_form %}
+    <h2 class="account-page__section">{{ t(s="Turn it off") }}</h2>
+    <p>{{ t(s="This deletes the key your app uses and your recovery codes.") }}</p>
+    {{ remove_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
+    {% else %}
+    <div class="notice notice--warn">
+        {{ t(s="This site cannot check codes at the moment, so it cannot be turned off here.") }}
+        {{ t(s="Contact the site's administrator.") }}
+    </div>
+    {% endif %}
+
+    {% elif not available %}
+    {# The server has no key to store a factor under #}
+    <div class="notice notice--warn notice--spaced">
+        {{ t(s="Setting up two-factor authentication is not available on this site.") }}
+    </div>
+
+    {% elif key %}
+    {# A setup just started: the key, this once #}
+    <h2 class="account-page__section account-page__section--first">{{ t(s="1. Add this site to your authenticator app") }}</h2>
+    <p>{{ t(s="Open an authenticator app on your phone and scan this QR code with it.") }}</p>
+    <div class="two-factor__qr" role="img" aria-label="{{ t(s="QR code holding the key below, for an authenticator app") }}">{{ qr_svg | safe }} {# SAFE: drawn by services::totp from a grid of modules; it holds numbers only #}</div>
+    <p id="two-factor-key-label">{{ t(s="If you cannot scan it, type this key into the app:") }}</p>
+    <p><code id="two-factor-key">{{ key }}</code></p>
+    <p class="account-page__note">
+        {{ t(s="Choose a time based key if the app asks. Spaces do not matter.") }}
+        {{ t(s="Do not share the QR code or the key. They are shown only this once.") }}
+    </p>
+    <h2 class="account-page__section">{{ t(s="2. Enter the code the app shows") }}</h2>
+    {{ confirm_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
+
+    {% elif confirm_form %}
+    {# A setup started earlier, not confirmed #}
+    <div class="notice notice--warn notice--spaced">{{ t(s="Two-factor authentication is off: its setup is not finished.") }}</div>
+    <p>{{ t(s="If you added this site to your authenticator app, enter the code it shows now.") }}</p>
+    {{ confirm_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
+    <h2 class="account-page__section">{{ t(s="Start again") }}</h2>
+    <p>{{ t(s="This makes a new QR code. The one you were shown before stops working.") }}</p>
+    {{ setup_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
+
+    {% else %}
+    {# Off #}
+    <p{% if removed %} role="status"{% endif %}><strong>{{ t(s="Two-factor authentication is off.") }}</strong></p>
+    <p>{{ t(s="You need an authenticator app, such as the one in your password manager or on your phone.") }}</p>
+    {{ setup_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
+    {% endif %}
+
+    {% if not recovery_codes and not key %}
+    <h2 class="account-page__section">{{ t(s="Passkeys") }}</h2>
+    <p>{{ t(s="A passkey lets you sign in with your device instead of a password.") }}
+    <a href="{{ language_prefix }}/user/passkeys">{{ t(s="Manage your passkeys") }}</a></p>
+    {% endif %}
+
+    <p class="account-page__back"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
+</div>
+{% endblock %}
