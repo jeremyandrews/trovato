@@ -141,6 +141,7 @@ fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
             menu_permission: None,
             target_viewable: false,
             original: None,
+            tile_permission: None,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),

@@ -32,7 +32,7 @@ account; the content importer keeps each record's own author.
 | `trovato plugin install <name>` | Run a plugin's migrations and enable it: its `tap_install`, then `tap_enable`, run. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart), calling its `tap_enable` (after its pending migrations, and `tap_install` on a first enable) or `tap_disable`. A failed `tap_enable` leaves it disabled and is the command's error; a failed `tap_disable` is printed and the plugin is disabled anyway. When the plugins cannot be loaded, `disable` still stores the plugin disabled, without its `tap_disable`, and says so. |
-| `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
+| `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. Its permissions are taken from every role, on hosted sites too, and their names are free for another plugin. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
 | `trovato config export [<dir>] [--clean] [--site <name>]` | Export configuration to YAML; with `--site`, one site's own configuration only. |
 | `trovato config import [<dir>] [--dry-run] [--skip-unchanged] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. With `--skip-unchanged`, a file the site already holds exactly is left alone and counted as `unchanged` (an import with `--site` always does this); a role is always written. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
@@ -620,7 +620,7 @@ next request. How the strings are used:
 
 ```
 trovato generate --items <N> [--comments <N>] [--tags <N>] [--users <N>]
-                 [--media <N>] [--menu-links <N>] [--seed <N>]
+                 [--media <N>] [--menu-links <N>] [--tiles <N>] [--seed <N>]
                  [--batch <ROWS>] [--parallel <N>]
                  --admin-password <PASSWORD>
 ```
@@ -647,6 +647,10 @@ dates, authors and tags all come from the seed and the row number. It writes:
   without it. It needs `trovato_media` installed and enabled.
 - `--menu-links` menu link items (default 0) in the `main` menu, each with one
   revision. No page draws them yet: menus still come from the `menu_link` table.
+- `--tiles` tile items (default 0), one of each of the eight tile types in
+  turn (`basic`, `menu`, `gather_query`, `language_switcher`, `user_login`,
+  `search_form`, `section_menu`, `chat`), each published on Live with one
+  revision. Pages do not draw them yet: no placement names them.
 
 It then sets the front page to `/blog` and analyses the tables. Every
 generated account has the `--admin-password` password, at least 12 characters.
@@ -667,7 +671,8 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 `trovato_blog` must be on the plugin path: the posts are its `blog` type.
-`--demo` refuses every size option, `--media` and `--menu-links` included.
+`--demo` refuses every size option, `--media`, `--menu-links` and `--tiles`
+included.
 
 ### Demo content
 

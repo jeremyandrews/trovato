@@ -119,7 +119,8 @@ instance : FromJson ItemFacts where
     owner_permission := ← getOptD j "owner_permission" false
     menu_permission := ← getOptD j "menu_permission" none
     target_viewable := ← getOptD j "target_viewable" false
-    original := ← getOptD j "original" none }
+    original := ← getOptD j "original" none
+    tile_permission := ← getOptD j "tile_permission" none }
 
 instance : FromJson StageFacts where
   fromJson? j := do
@@ -227,6 +228,9 @@ instance : ToJson ItemFacts where
     ++ (if f.target_viewable then [("target_viewable", toJson true)] else [])
     ++ (match f.original with
       | some o => [("original", toJson o)]
+      | none => [])
+    ++ (match f.tile_permission with
+      | some p => [("tile_permission", toJson p)]
       | none => [])
 
 instance : ToJson StageFacts where

@@ -1136,30 +1136,31 @@ impl ItemService {
     /// tools and the item host API ask before calling [`Self::create`]: for a
     /// media type, the media rule's create
     /// ([`crate::access::media::may_create_media`]), which no content grant
-    /// reaches; for any other type, `create {item_type} content` and nothing
-    /// else (B656). One statement.
+    /// reaches; for a tile type, the tile rule's create
+    /// ([`crate::access::tile::manages_tiles_here`]); for any other type, `create
+    /// {item_type} content` and nothing else (B656). One statement.
     ///
     /// # Errors
     ///
     /// The type's kind could not be read.
     pub async fn may_create_type(&self, item_type: &str, user: &UserContext) -> Result<bool> {
-        if self.is_media_type(item_type).await? {
-            return Ok(crate::access::media::may_create_media(
-                &crate::access::ViewerFacts::of(user),
-            ));
+        match &*crate::content::kind::name_of_type(&self.inner.pool, item_type)
+            .await
+            .context("failed to read the item type's kind")?
+        {
+            crate::content::kind::MEDIA_KIND => {
+                return Ok(crate::access::media::may_create_media(
+                    &crate::access::ViewerFacts::of(user),
+                ));
+            }
+            crate::content::kind::TILE_KIND => {
+                return Ok(crate::access::tile::manages_tiles_here(
+                    &crate::access::ViewerFacts::of(user),
+                ));
+            }
+            _ => {}
         }
         Ok(user.can(&format!("create {item_type} content")))
-    }
-
-    /// Whether `item_type` is a network type of kind media (a site's own
-    /// types are content). One statement.
-    async fn is_media_type(&self, item_type: &str) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)")
-            .bind(item_type)
-            .bind(crate::content::kind::MEDIA_KIND)
-            .fetch_one(&self.inner.pool)
-            .await
-            .context("failed to read the item type's kind")
     }
 
     /// The field kinds this service checks plugin kind fields against.
@@ -1775,6 +1776,15 @@ impl ItemService {
         Self::gate_status(input.status)?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
+        // A tile item is made by the tile rule's create alone (BG15 part 13),
+        // whatever the route checked before; on Live only, as every kind but
+        // content below.
+        if kind.as_deref() == Some(crate::content::kind::TILE_KIND)
+            && !crate::access::tile::manages_tiles_here(&crate::access::ViewerFacts::of(user))
+        {
+            warn!(user_id = %user.id, item_type = %input.item_type, "create refused: no tile permission");
+            anyhow::bail!("access denied");
+        }
         // A media item is created by the media rule's create alone, whatever
         // the route checked before: no content grant (`create content`,
         // `create {type} content`) makes one.
@@ -2802,19 +2812,38 @@ impl ItemService {
         .context("failed to read the stored translation")?;
         let mut checked = None;
         if !write.copied {
-            let (item_type, own): (String, serde_json::Value) =
-                sqlx::query_as("SELECT type, fields FROM item WHERE id = $1")
+            let (item_type, own, kind): (String, serde_json::Value, i16) =
+                sqlx::query_as("SELECT type, fields, kind FROM item WHERE id = $1")
                     .bind(write.item_id)
                     .fetch_one(&mut *conn)
                     .await
                     .context("failed to read the translated item's fields")?;
             let (definitions, _, _, _) = file_refs::load_type_checks(conn, &item_type).await?;
+            // A first translation starts from the item's own values.
+            let previous = before.as_ref().map(|(_, stored)| stored).or(Some(&own));
+            // A tile item's translated values are drawn as its own are, so they
+            // are held to the same constraints and tile value checks (BG15 part
+            // 13): a gather count past its bound, a text format that is not
+            // there.
+            if kind == crate::content::kind::TILE_CODE {
+                let mut errors: Vec<_> = definitions
+                    .iter()
+                    .flat_map(|d| super::constraints::check(d, previous, fields))
+                    .collect();
+                errors.extend(crate::content::tile_kind::check_values(
+                    &definitions,
+                    fields,
+                    previous,
+                ));
+                if !errors.is_empty() {
+                    return Err(super::field_values::InvalidFieldValues(errors).into());
+                }
+            }
             super::field_values::check_links(
                 conn,
                 checked.insert(fields.clone()),
                 &definitions,
-                // A first translation starts from the item's own values.
-                before.as_ref().map(|(_, stored)| stored).or(Some(&own)),
+                previous,
                 &Default::default(),
                 unseen,
             )
@@ -2928,8 +2957,10 @@ impl ItemService {
             let Some(item) = self.load(write.item_id).await? else {
                 return Err(TranslationRefused::NoItem.into());
             };
-            // Another site's menu, or a caller that did not ask first.
-            if item.kind == MENU_LINK_CODE && !self.check_access(&item, "edit", user).await? {
+            // Another site's menu or tile, or a caller that did not ask first.
+            if (item.kind == MENU_LINK_CODE || item.kind == crate::content::kind::TILE_CODE)
+                && !self.check_access(&item, "edit", user).await?
+            {
                 return Err(TranslationRefused::Denied.into());
             }
             let stored = self
@@ -5723,6 +5754,13 @@ impl ItemService {
         let link = item.kind == MENU_LINK_CODE;
         // And a translation item, then what the viewer may do with its original.
         let translation = item.kind == crate::content::kind::TRANSLATION_CODE;
+        // A tile item reads the permission that opens its site's tile screens
+        // here, before the Kind step decides it.
+        if item.kind == crate::content::kind::TILE_CODE {
+            // Boxed: this future is part of every access check's, and so of
+            // every write's and page's, whatever the kind.
+            Box::pin(self.tile_facts(item, &mut facts)).await;
+        }
         if !media
             && !comment
             && !tag
@@ -6088,6 +6126,7 @@ impl ItemService {
                 menu_permission: None,
                 target_viewable: false,
                 original: None,
+                tile_permission: None,
             },
             stage,
             groups: GroupAccessFacts::none(),
@@ -8737,6 +8776,7 @@ mod tests {
                     menu_permission: None,
                     target_viewable: false,
                     original: None,
+                    tile_permission: None,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

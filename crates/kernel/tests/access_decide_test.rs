@@ -2,10 +2,10 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 105 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 114 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
-//! fifteen by the tag rule, eleven by the menu link rule, ten by the
-//! translation rule),
+//! fifteen by the tag rule, eleven by the menu link rule, nine by the tile
+//! rule, ten by the translation rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -45,7 +45,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 105, "the fixture holds 105 cases");
+    assert_eq!(cases.len(), 114, "the fixture holds 114 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -108,6 +108,8 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::LinkAdminister,
         AccessStep::LinkFollow,
         AccessStep::LinkDeny,
+        AccessStep::TileAdminister,
+        AccessStep::TileDeny,
         AccessStep::TranslationPublished,
         AccessStep::TranslationEdit,
         AccessStep::TranslationTranslate,
@@ -232,6 +234,7 @@ fn every_variant_round_trips_through_json() {
                 menu_permission: None,
                 target_viewable: false,
                 original: None,
+                tile_permission: None,
             },
             stage,
             groups,
@@ -273,16 +276,16 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content, media, comment, tag, menu link and translation is
-/// denied at the Kind step, whatever the viewer holds, unless the administrator
-/// asks; content is decided as before. Media (kind 5), comments (kind 1), tags
-/// (kind 2), menu links (kind 7) and translations (kind 8) have their own
-/// rules, below.
+/// Every kind but content, media, comment, tag, menu link, tile and
+/// translation is denied at the Kind step, whatever the viewer holds, unless
+/// the administrator asks; content is decided as before. Media (kind 5),
+/// comments (kind 1), tags (kind 2), menu links (kind 7), tiles (kind 6) and
+/// translations (kind 8) have their own rules, below.
 #[test]
 fn the_kind_step_closes_every_kind_without_a_rule() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [3_i16, 4, 6, 42] {
+        for kind in [3_i16, 4, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -563,6 +566,71 @@ fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
                     case.name
                 );
             }
+        }
+    }
+}
+
+/// A tile item (kind 6) is decided by the tile rule alone (BG15 part 13):
+/// every case's facts, as a tile item, are allowed only to the administrator
+/// and to a holder of the permission the facts name as the one that opens
+/// the tile screens here (`administer site tiles` or `administer site`; none
+/// for a tile of another site), for view, create, update and delete; no content grant, group, plugin answer or
+/// authorship reaches it. The stage step holds for it as for content.
+#[test]
+fn a_tile_item_is_decided_by_the_tile_rule_alone() {
+    let (_, cases) = cases();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 6) {
+        for (here, extra) in [None, Some("administer site tiles"), Some("administer site")]
+            .into_iter()
+            .flat_map(|here| {
+                [None, Some("administer site tiles"), Some("administer site")]
+                    .map(move |extra| (here, extra))
+            })
+        {
+            let mut facts = case.facts.clone();
+            facts.item.kind = 6;
+            facts.item.tile_permission = here.map(str::to_string);
+            facts
+                .viewer
+                .permissions
+                .retain(|p| p != "administer site tiles" && p != "administer site");
+            if let Some(p) = extra {
+                facts.viewer.permissions.push(p.to_string());
+            }
+            let got = decide_item_access(&facts);
+            let stage_open = !matches!(facts.stage, StageFacts::Missing)
+                && !(matches!(
+                    facts.stage,
+                    StageFacts::Found {
+                        visibility: StageVisibilityFact::Internal,
+                        ..
+                    }
+                ) && !facts.viewer.authenticated);
+            let operation = matches!(
+                facts.operation.as_str(),
+                "view" | "create" | "update" | "edit" | "delete"
+            );
+            let expected = if facts.viewer.admin {
+                AccessDecision {
+                    allowed: true,
+                    step: AccessStep::Bypass,
+                }
+            } else if stage_open && operation && extra.is_some() && extra == here {
+                AccessDecision {
+                    allowed: true,
+                    step: AccessStep::TileAdminister,
+                }
+            } else {
+                AccessDecision {
+                    allowed: false,
+                    step: AccessStep::TileDeny,
+                }
+            };
+            assert_eq!(
+                got, expected,
+                "{} as a tile with {extra:?} where {here:?} opens the tile screens",
+                case.name
+            );
         }
     }
 }

@@ -21,7 +21,8 @@
 //!    the media rule ([`super::media`], BG15 part 4), a comment item by the
 //!    comment rule ([`super::comment`], BG11 part 8), a tag item by the tag
 //!    rule ([`super::tag`], BG11 part 12), a menu link item by the menu link
-//!    rule ([`super::menu_link`], BG15 part 18) and a translation item by the
+//!    rule ([`super::menu_link`], BG15 part 18), a tile item by the tile rule
+//!    ([`super::tile`], BG15 part 13) and a translation item by the
 //!    translation rule ([`super::translation`], BG167); every other kind has no
 //!    rule yet, so is denied, until its own part replaces the deny with its
 //!    rule. The role grants that open content (`view any content`, `edit any
@@ -180,6 +181,13 @@ pub struct ItemFacts {
     /// `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original: Option<OriginalFacts>,
+    /// The permission that opens the tile screens of the site this tile item
+    /// is on, asked where the request is
+    /// ([`crate::services::tile_edit::permission_here`]); `None` for a tile of
+    /// a site the request is not on (BG15 part 13). Read for a tile item alone.
+    /// Absent from a fact file, and left out of one when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_permission: Option<String>,
 }
 
 /// What the translation rule ([`super::translation`]) reads of a translation's
@@ -373,8 +381,8 @@ pub enum AccessStep {
     /// Step 1: the administrator.
     Bypass,
     /// The Kind step, right after step 1: an item of a kind other than
-    /// content, media, comment, tag, menu link and translation, which no
-    /// kind's rule allows yet.
+    /// content, media, comment, tag, menu link, tile and translation, which
+    /// no kind's rule allows yet.
     KindDeny,
     /// Step 2: the stage could not be found.
     StageMissing,
@@ -455,6 +463,10 @@ pub enum AccessStep {
     LinkFollow,
     /// The menu link rule: nothing granted it.
     LinkDeny,
+    /// The tile rule: the permission that opens the site's tile screens here.
+    TileAdminister,
+    /// The tile rule: nothing granted it.
+    TileDeny,
     /// The translation rule: a published translation of an item the viewer may
     /// view.
     TranslationPublished,
@@ -538,9 +550,11 @@ pub fn step_bypass(facts: &AccessFacts) -> Option<AccessDecision> {
 /// ([`crate::content::kind::COMMENT_CODE`]) by the comment rule,
 /// [`super::comment::step_comment`] (BG11 part 8), a tag item
 /// ([`crate::content::kind::TAG_CODE`]) by the tag rule, [`super::tag::step_tag`]
-/// (BG11 part 12), and a menu link item
+/// (BG11 part 12), a menu link item
 /// ([`crate::content::kind::MENU_LINK_CODE`]) by the menu link rule,
-/// [`super::menu_link::step_link`] (BG15 part 18), and a translation item
+/// [`super::menu_link::step_link`] (BG15 part 18), a tile item
+/// ([`crate::content::kind::TILE_CODE`]) by the tile rule,
+/// [`super::tile::step_tile`] (BG15 part 13), and a translation item
 /// ([`crate::content::kind::TRANSLATION_CODE`]) by the translation rule,
 /// [`super::translation::step_translation`] (BG167). No other kind but content has
 /// a rule yet, so each is denied, to every viewer the bypass does not admit,
@@ -554,6 +568,7 @@ pub fn step_kind(facts: &AccessFacts) -> Option<AccessDecision> {
         crate::content::kind::COMMENT_CODE => Some(super::comment::step_comment(facts)),
         crate::content::kind::TAG_CODE => Some(super::tag::step_tag(facts)),
         crate::content::kind::MENU_LINK_CODE => Some(super::menu_link::step_link(facts)),
+        crate::content::kind::TILE_CODE => Some(super::tile::step_tile(facts)),
         crate::content::kind::TRANSLATION_CODE => Some(super::translation::step_translation(facts)),
         _ => Some(AccessDecision::deny(AccessStep::KindDeny)),
     }
@@ -1208,6 +1223,7 @@ impl ItemFacts {
             menu_permission: None,
             target_viewable: false,
             original: None,
+            tile_permission: None,
         }
     }
 }
@@ -1285,6 +1301,7 @@ mod tests {
                 menu_permission: None,
                 target_viewable: false,
                 original: None,
+                tile_permission: None,
             },
             stage,
             groups: GroupAccessFacts::none(),

@@ -5276,5 +5276,434 @@
       "allowed": false,
       "step": "translation_deny"
     }
+  },
+  {
+    "name": "tile_content_grants_reach_no_tile",
+    "why": "Outside rendering a tile item is seen only by who may open the tile screens: content grants, a plugin's grant and being its author open nothing.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content",
+          "administer content",
+          "view own content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
+  },
+  {
+    "name": "tile_seen_by_site_tile_manager",
+    "why": "administer site tiles opens a site's own tile screens, and so its tile items.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site tiles"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tile_administer"
+    }
+  },
+  {
+    "name": "tile_edited_with_administer_site",
+    "why": "administer site opens the network's and a single site's tile screens, and so edits their tile items.",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tile_administer"
+    }
+  },
+  {
+    "name": "tile_created_by_site_tile_manager",
+    "why": "Creating a tile item is the tile screens' permission's too.",
+    "facts": {
+      "operation": "create",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site tiles"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": true,
+      "step": "tile_administer"
+    }
+  },
+  {
+    "name": "tile_deleted_with_content_grants_denied",
+    "why": "No content grant deletes a tile item.",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "delete any content",
+          "delete any basic",
+          "administer content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
+  },
+  {
+    "name": "tile_other_operation_denied",
+    "why": "The tile rule allows view, create, update and delete alone.",
+    "facts": {
+      "operation": "publish",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles",
+          "administer site"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site tiles"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
+  },
+  {
+    "name": "tile_on_internal_stage_hidden_from_anonymous",
+    "why": "The stage step holds for a tile as for content, whatever the anonymous visitor holds.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site tiles"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
+  },
+  {
+    "name": "tile_other_hosts_permission_denied",
+    "why": "Where the request is on the network host, administer site opens the tile screens; administer site tiles, which opens a hosted site's own, does not open these.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6,
+        "tile_permission": "administer site"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
+  },
+  {
+    "name": "tile_of_another_site_closed",
+    "why": "A tile of a site the request is not on names no permission, so it is nobody's, whatever the viewer holds.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000009",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site tiles",
+          "administer site"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000006",
+        "item_type": "basic",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 6
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "tile_deny"
+    }
   }
 ]

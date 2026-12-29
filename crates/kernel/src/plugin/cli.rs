@@ -631,8 +631,8 @@ pub async fn cmd_plugin_uninstall(state: &AppState, name: &str) -> Result<()> {
         return Ok(());
     }
     println!(
-        "Plugin '{name}' uninstalled: its tables are dropped and it stays installed, disabled. \
-         Enabling it sets it up afresh."
+        "Plugin '{name}' uninstalled: its tables are dropped, no role holds its permissions, and \
+         it stays installed, disabled. Enabling it sets it up afresh."
     );
     crate::system_log::record_info(
         state.db(),

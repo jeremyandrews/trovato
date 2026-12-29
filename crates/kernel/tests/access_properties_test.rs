@@ -24,8 +24,8 @@
 //!    changing the plugins' answers never changes a decision taken before
 //!    step 5.
 //! 6. An item of any kind without a rule of its own (all but content,
-//!    comment, tag, media, menu link and translation) is denied at the Kind
-//!    step to every viewer but the administrator, whatever they hold: no role grant for
+//!    comment, tag, media, menu link, tile and translation) is denied at the
+//!    Kind step to every viewer but the administrator, whatever they hold: no role grant for
 //!    content (`view any content`, `edit any content`, `{op} any {type}`),
 //!    no plugin, no group and no stage reaches it. Properties 1 to 5 are
 //!    about content, the kind `item()` draws.
@@ -37,6 +37,13 @@
 //!    standing together open no media item to a viewer who is not the
 //!    administrator, not its author, holds no media permission and sees no
 //!    item using it.
+//! 10. A menu link (kind 7) is decided by the menu link rule alone (BG15
+//!     part 18), but the view of an enabled link the viewer may follow.
+//! 11. A tile item (kind 6) is decided by the tile rule alone (BG15 part
+//!     13): every grant that opens content, every plugin grant, group
+//!     standing and authorship together open no tile item to a viewer who is
+//!     not the administrator and holds neither `administer site tiles` nor
+//!     `administer site`.
 //!
 //! Properties 8 to 11 say the same of a comment, a menu link and a
 //! translation, each at its test.
@@ -51,7 +58,7 @@ use trovato_kernel::access::{
     ViewerFacts, decide_item_access,
 };
 use trovato_kernel::content::kind::{
-    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TAG_CODE, TRANSLATION_CODE,
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TAG_CODE, TILE_CODE, TRANSLATION_CODE,
 };
 use trovato_kernel::group::RoleScope;
 use uuid::Uuid;
@@ -134,6 +141,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             menu_permission: None,
             target_viewable: false,
             original: None,
+            tile_permission: None,
         })
 }
 
@@ -324,12 +332,13 @@ fn in_private_governing_group(f: &AccessFacts) -> bool {
 }
 
 /// The kinds the Kind step decides by a rule of their own, or passes on.
-const KINDS_WITH_A_RULE: [i16; 6] = [
+const KINDS_WITH_A_RULE: [i16; 7] = [
     CONTENT_CODE,
     COMMENT_CODE,
     TAG_CODE,
     MEDIA_CODE,
     MENU_LINK_CODE,
+    TILE_CODE,
     TRANSLATION_CODE,
 ];
 
@@ -489,7 +498,7 @@ proptest! {
         }
     }
 
-    /// 6. Every kind but content, comment, tag, media, menu link and
+    /// 6. Every kind but content, comment, tag, media, menu link, tile and
     ///    translation is denied at the Kind step, unless the administrator
     ///    asks. The background principal is no exception.
     #[test]
@@ -812,6 +821,52 @@ proptest! {
         f.groups = GroupAccessFacts::none();
         f.plugins = vec![PluginVerdict::Deny];
         prop_assert_eq!(d, decide_item_access(&f));
+    }
+
+    /// 12. A tile item is decided by the tile rule alone: every content
+    ///    grant, plugin grant, group standing and authorship together open
+    ///    nothing to a viewer who holds neither `administer site tiles` nor
+    ///    `administer site`; the one of those the facts name as opening the tile
+    ///    screens here opens it on a stage they may see, and the other does not.
+    #[test]
+    fn no_content_grant_reaches_a_tile_item(mut f in facts(), op in prop::sample::select(vec!["view", "update", "edit", "delete", "create"])) {
+        f.item.kind = 6;
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        f.viewer.permissions.retain(|p| p != "administer site tiles" && p != "administer site");
+        for op in ["view", "update", "edit", "delete", "create"] {
+            for p in [
+                format!("{op} any content"),
+                format!("{op} any {}", f.item.item_type),
+                format!("{op} {} content", f.item.item_type),
+                format!("{op} own content"),
+                format!("{op} own {}", f.item.item_type),
+            ] {
+                f.viewer.permissions.push(p);
+            }
+        }
+        f.viewer.permissions.push("access content".to_string());
+        f.viewer.permissions.push("bypass group access".to_string());
+        f.viewer.permissions.push("administer content".to_string());
+        f.plugins.push(PluginVerdict::GrantUnpublished);
+        f.plugins.push(PluginVerdict::Grant);
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+        prop_assert_eq!(d.step, AccessStep::TileDeny);
+
+        f.viewer.permissions.push("administer site tiles".to_string());
+        f.stage = StageFacts::Found {
+            machine_name: "live".to_string(),
+            visibility: StageVisibilityFact::Public,
+        };
+        // Where `administer site` opens the tile screens, the other does not.
+        f.item.tile_permission = Some("administer site".to_string());
+        let d = decide_item_access(&f);
+        prop_assert!(!d.allowed, "{f:?} -> {d:?}");
+        f.item.tile_permission = Some("administer site tiles".to_string());
+        let d = decide_item_access(&f);
+        prop_assert!(d.allowed, "{f:?} -> {d:?}");
+        prop_assert_eq!(d.step, AccessStep::TileAdminister);
     }
 
     /// The rule is total and deterministic: the same facts, the same answer.

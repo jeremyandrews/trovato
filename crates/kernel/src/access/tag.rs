@@ -151,6 +151,7 @@ mod tests {
                 menu_permission: None,
                 target_viewable: false,
                 original: None,
+                tile_permission: None,
             },
             stage: StageFacts::live(),
             groups: GroupAccessFacts::none(),

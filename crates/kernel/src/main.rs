@@ -282,7 +282,7 @@ enum Commands {
         #[arg(
             long,
             value_enum,
-            conflicts_with_all = ["items", "comments", "tags", "users", "media", "menu_links", "seed", "batch", "parallel"]
+            conflicts_with_all = ["items", "comments", "tags", "users", "media", "menu_links", "tiles", "seed", "batch", "parallel"]
         )]
         demo: Option<generate::demo::Demo>,
         /// Comments in total, spread over the newest posts first
@@ -303,6 +303,10 @@ enum Commands {
         /// draws them yet.
         #[arg(long, default_value_t = 0)]
         menu_links: u64,
+        /// Tile items of the eight tile types, one of each in turn, each
+        /// published on Live.
+        #[arg(long, default_value_t = 0)]
+        tiles: u64,
         /// The seed every value is derived from.
         #[arg(long, default_value_t = 1)]
         seed: u64,
@@ -1246,8 +1250,9 @@ enum PluginAction {
         name: String,
     },
     /// Uninstall a disabled plugin: its `tap_uninstall` runs, then the
-    /// tables its migrations created are dropped and its migrations and
-    /// status forgotten. Refused while it is enabled. Its files stay.
+    /// tables its migrations created are dropped, its migrations and status
+    /// forgotten, and its permissions taken from every role. Refused while it
+    /// is enabled. Its files stay.
     Uninstall {
         /// Plugin machine name.
         name: String,
@@ -1387,6 +1392,7 @@ async fn main() -> Result<()> {
             users,
             media,
             menu_links,
+            tiles,
             seed,
             batch,
             parallel,
@@ -1402,6 +1408,7 @@ async fn main() -> Result<()> {
                 users,
                 media,
                 menu_links,
+                tiles,
                 seed,
                 batch,
                 parallel,
@@ -5284,6 +5291,7 @@ mod generate_cli_tests {
             "--parallel",
             "--media",
             "--menu-links",
+            "--tiles",
         ] {
             let err = Cli::try_parse_from(demo.into_iter().chain([option, "1"]))
                 .err()

@@ -12,8 +12,9 @@
 //! as the literal `kind = 0` of [`listable_predicate`], media by name
 //! ([`MEDIA_KIND`]), whose types have a source, comment ([`COMMENT_KIND`]),
 //! whose items have a host, tag ([`TAG_KIND`]), whose items are in a
-//! category, menu link ([`MENU_LINK_KIND`]), whose items are in a menu, and
-//! translation ([`TRANSLATION_KIND`]), whose host is the item its words are of.
+//! category, menu link ([`MENU_LINK_KIND`]), whose items are in a menu, tile
+//! ([`TILE_KIND`]), whose types have a renderer, and translation
+//! ([`TRANSLATION_KIND`]), whose host is the item its words are of.
 //!
 //! The predicates are literal SQL text, never a bound parameter, so a generic
 //! plan can still prove a partial index on `kind`. An explicit list of kinds
@@ -49,6 +50,16 @@ pub const COMMENT_KIND: &str = "comment";
 /// The code of the comment kind, as `item.kind` stores it: a row
 /// `20261231003300_item_kinds.sql` registers.
 pub const COMMENT_CODE: i16 = 1;
+
+/// The name of the tile kind (BG15 part 13), whose types name a kernel
+/// renderer ([`crate::content::tile_kind`]) and whose items are drawn in a
+/// theme's regions, never listed and never given a page.
+pub const TILE_KIND: &str = "tile";
+
+/// The code of the tile kind, as `item.kind` stores it: the row
+/// `20270101110847_tile_kind.sql` registers. The access rule decides a tile
+/// item by its own rule ([`crate::access::tile`]).
+pub const TILE_CODE: i16 = 6;
 
 /// The name of the tag kind (BG11 part 12), whose items are in a category
 /// (`item.category_id`) with their parents in `item_tag_parent`
@@ -189,6 +200,12 @@ pub const fn translation_predicate_qualified() -> &'static str {
 /// `item.kind = 5`, never a bound parameter.
 pub const fn media_predicate_qualified() -> &'static str {
     "item.kind = 5"
+}
+
+/// Tiles only, for a statement that names its tables: the literal
+/// `item.kind = 6`, never a bound parameter.
+pub const fn tile_predicate_qualified() -> &'static str {
+    "item.kind = 6"
 }
 
 /// Comments only, for a statement that names its tables: the literal

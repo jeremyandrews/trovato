@@ -12,9 +12,9 @@
 --   `item_tag_parent`: one row per tag and parent, written by every item
 --     write in its own transaction from the tag's `parent` field
 --     (`content::item_write::apply_row_effects`). An index of the field, not a
---     second source: a rebuild recomputes it from the fields. A row goes with
---     either of its items. `tenant_id` is the tag's site, as on the other
---     tables the item writes keep.
+--     second source: it can be recomputed from the fields, though no command
+--     does that yet. A row goes with either of its items. `tenant_id` is the
+--     tag's site, as on the other tables the item writes keep.
 --
 -- `category_tag_hierarchy` is left as it is; the move of the tags (part 13)
 -- moves its rows. Nothing writes a tag item but `ItemService`

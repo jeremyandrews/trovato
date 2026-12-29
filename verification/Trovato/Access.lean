@@ -44,6 +44,15 @@ def EDIT_ANY_MEDIA : String := "edit any media"
 def DELETE_OWN_MEDIA : String := "delete own media"
 /-- `DELETE_ANY_MEDIA`. -/
 def DELETE_ANY_MEDIA : String := "delete any media"
+/-- `TILE_CODE` (`crates/kernel/src/content/kind.rs`): the code of the tile
+kind, decided by the tile rule (`step_tile`, BG15 part 13). -/
+def TILE_CODE : Int := 6
+/-- The tile rule's permissions (`crates/kernel/src/access/tile.rs`):
+`ADMINISTER_SITE_TILES`, which opens a hosted site's own tile screens. -/
+def ADMINISTER_SITE_TILES : String := "administer site tiles"
+/-- `ADMINISTER_SITE`, which opens the network's and a single site's tile
+screens. -/
+def ADMINISTER_SITE : String := "administer site"
 /-- `COMMENT_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
 comment kind, decided by the comment rule (`step_comment`, BG11 part 8). -/
 def COMMENT_CODE : Int := 1
@@ -131,7 +140,10 @@ menu link is on, none for a link of a site the request is not on;
 link rule alone, and a missing one reads as none and false.
 `original`: the facts about the item a translation is of, read by the
 translation rule alone; none when it could not be read, and a missing one reads
-as none. -/
+as none.
+`tile_permission`: the permission that opens the tile screens of the site a
+tile is on where the request is, none for a tile of a site the request is not
+on. Read by the tile rule alone; a missing one reads as none. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -145,6 +157,7 @@ structure ItemFacts where
   menu_permission : Option String := none
   target_viewable : Bool := false
   original : Option OriginalFacts := none
+  tile_permission : Option String := none
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -266,6 +279,8 @@ inductive AccessStep where
   | LinkAdminister
   | LinkFollow
   | LinkDeny
+  | TileAdminister
+  | TileDeny
   | TranslationPublished
   | TranslationEdit
   | TranslationTranslate
@@ -671,6 +686,33 @@ def step_link (facts : AccessFacts) : AccessDecision :=
       then allow .LinkFollow
       else deny .LinkDeny
 
+
+/-- `manages_tiles_here`, as `step_tile` reads it: the facts name the
+permission that opens the item's site's tile screens where the request is,
+one of `MANAGE_TILES` (`ADMINISTER_SITE_TILES` on a hosted site's own host,
+`ADMINISTER_SITE` elsewhere), and the viewer holds it. None named, for a
+tile of a site the request is not on, opens it to nobody. -/
+def manages_tiles (facts : AccessFacts) : Bool :=
+  match facts.item.tile_permission with
+  | some p => (p == ADMINISTER_SITE_TILES || p == ADMINISTER_SITE) && has_permission facts.viewer p
+  | none => false
+
+/-- Whether an operation is one the tile rule can allow. -/
+def tile_operation (op : String) : Bool :=
+  op == "view" || op == "create" || op == "update" || op == "edit" || op == "delete"
+
+/-- `step_tile` (`crates/kernel/src/access/tile.rs`): the tile rule outside
+rendering, which decides a tile item in place of the Kind step's deny (BG15
+part 13). The stage step holds first, as for content; then the permission
+that opens the site's tile screens here (`manages_tiles`) allows view,
+create, update, edit and delete, and nothing else allows anything. -/
+def step_tile (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .TileDeny
+  else if tile_operation facts.operation && manages_tiles facts then
+    allow .TileAdminister
+  else deny .TileDeny
+
 /-- `translation_write` (`crates/kernel/src/access/translation.rs`): whoever may
 edit the original may translate it, and content is also translated by who may
 view it and holds `translate content`. -/
@@ -703,14 +745,15 @@ def step_translation (facts : AccessFacts) : AccessDecision :=
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
 content is decided by its kind's rule alone: a media item by `step_media`, a
 comment by `step_comment`, a tag by `step_tag`, a menu link by `step_link`, a
-translation by `step_translation`; no other kind has a rule yet, so each is
-denied, and no later step sees it. -/
+tile by `step_tile`, a translation by `step_translation`; no other kind has a
+rule yet, so each is denied, and no later step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
   else if facts.item.kind = COMMENT_CODE then some (step_comment facts)
   else if facts.item.kind = TAG_CODE then some (step_tag facts)
   else if facts.item.kind = MENU_LINK_CODE then some (step_link facts)
+  else if facts.item.kind = TILE_CODE then some (step_tile facts)
   else if facts.item.kind = TRANSLATION_CODE then some (step_translation facts)
   else some (deny .KindDeny)
 

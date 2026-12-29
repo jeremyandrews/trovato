@@ -159,12 +159,15 @@ private def itemPairs (f : ItemFacts) : List (String × Lean.Json) := [
     ++ (match f.original with
       | some o => [("original", toJson o)]
       | none => [])
+    ++ (match f.tile_permission with
+      | some p => [("tile_permission", toJson p)]
+      | none => [])
 
 private theorem toJson_item (f : ItemFacts) : toJson f = Lean.Json.mkObj (itemPairs f) := rfl
 
 private def itemKeys : List String := ["id", "item_type", "author_id", "published", "kind",
   "used_by_viewable", "host_viewable", "tag_owned", "owner_permission", "menu_permission",
-  "target_viewable", "original"]
+  "target_viewable", "original", "tile_permission"]
 
 private theorem itemKeys_distinct : itemKeys.Pairwise (fun a b => ¬ compare a b = .eq) := by
   decide
@@ -192,16 +195,22 @@ private theorem original_keys (o : Option OriginalFacts) :
       | none => []).map Prod.fst) ["original"] := by
   cases o <;> simp
 
+private theorem tile_keys (m : Option String) :
+    List.Sublist ((match m with
+      | some p => [("tile_permission", toJson p)]
+      | none => []).map Prod.fst) ["tile_permission"] := by
+  cases m <;> simp
+
 private theorem itemPairs_keys (f : ItemFacts) :
     List.Sublist ((itemPairs f).map Prod.fst) itemKeys := by
   unfold itemPairs itemKeys
   simp only [List.map_append]
-  have h := (((((((List.Sublist.refl ((["id", "item_type", "author_id", "published", "kind"] :
+  have h := ((((((((List.Sublist.refl ((["id", "item_type", "author_id", "published", "kind"] :
       List String))).append
     (ite_keys (f.used_by_viewable = true) "used_by_viewable" (toJson true))).append (ite_keys (f.host_viewable = true) "host_viewable" (toJson true))).append
     (ite_keys (f.tag_owned = true) "tag_owned" (toJson true))).append (ite_keys (f.owner_permission = true) "owner_permission" (toJson true))).append
     (menu_keys f.menu_permission)).append (ite_keys (f.target_viewable = true) "target_viewable" (toJson true))).append
-    (original_keys f.original)
+    (original_keys f.original)).append (tile_keys f.tile_permission)
   simpa using h
 
 private theorem itemPairs_distinct (f : ItemFacts) :
@@ -233,10 +242,22 @@ private theorem lookup_original (o : Option OriginalFacts) (k : String) :
     · have hb : (k == "original") = false := by simpa using h
       simp [List.lookup_cons, hb, h]
 
+private theorem lookup_tile (m : Option String) (k : String) :
+    (match m with
+      | some p => [("tile_permission", toJson p)]
+      | none => []).lookup k = if k = "tile_permission" then m.map toJson else none := by
+  cases m with
+  | none => simp
+  | some p =>
+    by_cases h : k = "tile_permission"
+    · simp [h]
+    · have hb : (k == "tile_permission") = false := by simpa using h
+      simp [List.lookup_cons, hb, h]
+
 -- The lookup of `k` in an item's pairs.
 local macro "item_lookup" : tactic => `(tactic| (
   unfold itemPairs
-  simp only [lookup_append, lookup_ite, lookup_menu, lookup_original, List.lookup_cons, List.lookup_nil]
+  simp only [lookup_append, lookup_ite, lookup_menu, lookup_original, lookup_tile, List.lookup_cons, List.lookup_nil]
   simp))
 
 private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (Except.ok a >>= g) = g a := rfl
@@ -265,12 +286,17 @@ private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (
       = if f.target_viewable then some (toJson true) else none := by item_lookup
   have l_original : (itemPairs f).lookup "original" = f.original.map toJson := by
     item_lookup
+  have l_tile : (itemPairs f).lookup "tile_permission" = f.tile_permission.map toJson := by
+    item_lookup
   have flag : ∀ (c : Bool), (Option.elim (if c then some (toJson true) else none)
       (pure false) fromJson? : Except String Bool) = .ok c := by
     intro c; cases c <;> rfl
   have menu : (Option.elim (f.menu_permission.map toJson) (pure none) fromJson?
       : Except String (Option String)) = .ok f.menu_permission := by
     cases f.menu_permission <;> rfl
+  have tile : (Option.elim (f.tile_permission.map toJson) (pure none) fromJson?
+      : Except String (Option String)) = .ok f.tile_permission := by
+    cases f.tile_permission <;> rfl
   have original : (Option.elim (f.original.map toJson) (pure none) fromJson?
       : Except String (Option OriginalFacts)) = .ok f.original := by
     cases f.original with
@@ -285,8 +311,8 @@ private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (
   unfold fromJson? instFromJsonItemFacts
   simp only [getUuid, Lean.Json.getObjValAs?, getObjValD_mkObj _ hd, getOptD_mkObj _ hd,
     l_id, l_type, l_author, l_pub, l_kind, l_used, l_host, l_owned, l_perm, l_menu, l_target,
-    l_original, flag, menu, original, Option.getD_some]
-  obtain ⟨id, item_type, author_id, published, kind, u, h, t, o, m, tv, w⟩ := f
+    l_original, l_tile, flag, menu, tile, original, Option.getD_some]
+  obtain ⟨id, item_type, author_id, published, kind, u, h, t, o, m, tv, w, tp⟩ := f
   simp only at h0 h1 ⊢
   simp only [Option.elim_some, string_roundtrip, bool_roundtrip, int_roundtrip, ok_bind, h0, h1]
   rfl
