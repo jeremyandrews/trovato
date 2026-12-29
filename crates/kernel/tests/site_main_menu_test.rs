@@ -48,6 +48,7 @@ const LINK_FORM: &str = "menu_link_form";
 const DELETE_FORM: &str = "menu_link_delete_form";
 
 /// The ends of the migrations' file names; their numbers may change on a merge.
+const TILES_MOVE_MIGRATION: &str = "_incompatible_tiles_into_items.sql";
 const SEED_MIGRATION: &str = "_site_main_menu.sql";
 const GRANT_MIGRATION: &str = "_site_owner_menus.sql";
 
@@ -1278,16 +1279,34 @@ async fn insert_link(pool: &PgPool, tenant: Uuid, menu: &str, path: &str, hidden
 
 type Rows = Vec<Vec<Value>>;
 
+const LINKS: &str = "SELECT to_jsonb(m) FROM menu_link m ORDER BY id";
+const PLACED_NAMES: &str = "SELECT to_jsonb(c) FROM site_config c \
+     WHERE key = 'theme_tiles_placed' ORDER BY tenant_id";
+
 /// Every menu link, tile, place of one and remembered tile name there is.
 async fn everything(pool: &PgPool) -> Rows {
+    all_of(
+        pool,
+        &[
+            LINKS,
+            "SELECT to_jsonb(i) FROM item i WHERE kind = 6 ORDER BY id",
+            "SELECT to_jsonb(p) FROM tile_placement p ORDER BY id",
+            PLACED_NAMES,
+        ],
+    )
+    .await
+}
+
+/// [`everything`] in a database where a tile was a row of `tile`.
+async fn everything_before_the_move(pool: &PgPool) -> Rows {
+    let tiles = "SELECT to_jsonb(t) FROM tile t ORDER BY id";
+    all_of(pool, &[LINKS, tiles, PLACED_NAMES]).await
+}
+
+async fn all_of(pool: &PgPool, reads: &[&'static str]) -> Rows {
     let mut all = Vec::new();
-    for sql in [
-        "SELECT to_jsonb(m) FROM menu_link m ORDER BY id",
-        "SELECT to_jsonb(i) FROM item i WHERE kind = 6 ORDER BY id",
-        "SELECT to_jsonb(p) FROM tile_placement p ORDER BY id",
-        "SELECT to_jsonb(c) FROM site_config c WHERE key = 'theme_tiles_placed' ORDER BY tenant_id",
-    ] {
-        all.push(sqlx::query_scalar(sql).fetch_all(pool).await.unwrap());
+    for sql in reads {
+        all.push(sqlx::query_scalar(*sql).fetch_all(pool).await.unwrap());
     }
     all
 }
@@ -1366,10 +1385,25 @@ fn existing_sites_are_given_a_main_menu_once() {
                 owners.insert(id);
             }
         }
-        let network_before = (
-            main_menu(pool, DEFAULT_TENANT_ID).await,
-            main_tiles(pool, DEFAULT_TENANT_ID).await,
-        );
+        let network_before = main_menu(pool, DEFAULT_TENANT_ID).await;
+        let tiles_before: i64 = sqlx::query_scalar("SELECT count(*) FROM tile")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+        // As far as the release the seed was written for: a later one makes the
+        // tiles items, and runs neither file again.
+        let moved = version_of(&migration_ending(TILES_MOVE_MIGRATION));
+        migrate(pool, Some(moved)).await;
+        let after = everything_before_the_move(pool).await;
+        for file in [&seed, &grant] {
+            let sql = std::fs::read_to_string(file).unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(pool)
+                .await
+                .expect("run the migration again");
+        }
+        assert_eq!(everything_before_the_move(pool).await, after);
 
         migrate(pool, None).await;
 
@@ -1387,13 +1421,13 @@ fn existing_sites_are_given_a_main_menu_once() {
             );
             assert!(main_tiles(pool, site).await.is_empty());
         }
-        assert_eq!(network_before, (Vec::new(), Vec::new()));
+        assert_eq!((network_before, tiles_before), (Vec::new(), 0));
         assert_eq!(
             (
                 main_menu(pool, DEFAULT_TENANT_ID).await,
                 main_tiles(pool, DEFAULT_TENANT_ID).await
             ),
-            network_before,
+            (Vec::new(), Vec::new()),
             "SQL cannot tell the main site from a single site, so it adds nothing"
         );
         let held: Vec<Uuid> =
@@ -1403,16 +1437,6 @@ fn existing_sites_are_given_a_main_menu_once() {
                 .await
                 .unwrap();
         assert_eq!(held.into_iter().collect::<BTreeSet<_>>(), owners);
-
-        let after = everything(pool).await;
-        for file in [&seed, &grant] {
-            let sql = std::fs::read_to_string(file).unwrap();
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(pool)
-                .await
-                .expect("run the migration again");
-        }
-        assert_eq!(everything(pool).await, after);
     });
 }
 

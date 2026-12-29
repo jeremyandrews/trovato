@@ -894,8 +894,12 @@ fn the_generated_site_is_what_was_asked_for() {
             i64::try_from(options.items).unwrap()
         );
         assert_eq!(
-            count("SELECT count(*) FROM item_revision").await,
-            // One of each post and one of each comment.
+            count(
+                "SELECT count(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
+                 WHERE i.kind <> 6"
+            )
+            .await,
+            // One of each post and one of each comment, beside the menu tiles'.
             i64::try_from(options.items + options.comments).unwrap()
         );
         assert_eq!(
@@ -946,7 +950,7 @@ fn the_generated_site_is_what_was_asked_for() {
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, item_id, author_id, title, fields, \
                  created), ',' ORDER BY id)) FROM item_revision \
-                 WHERE item_id IN (SELECT id FROM item WHERE kind <> 1)"
+                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 6))"
             )
             .await,
             REVISION_DIGEST

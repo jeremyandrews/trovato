@@ -3663,17 +3663,20 @@ async fn item_delete_reports_each_id_and_fails_on_an_unknown_one() {
     let _redis = IsolatedRedis::claim();
     let db = migrated("b413_item_delete_many").await;
     let work = TempDir::new("b413-item-delete-many");
-    let items: i64 = sqlx::query_scalar("SELECT count(*) FROM item")
+    let items: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE kind <> 6")
         .fetch_one(db.pool())
         .await
         .unwrap();
-    assert_eq!(items, 0, "a fresh scratch database");
+    assert_eq!(
+        items, 0,
+        "a fresh scratch database has the tiles of its menus alone"
+    );
     let a = seed_page(db.pool(), "B413 a").await;
     let b = seed_page(db.pool(), "B413 b").await;
     let c = seed_page(db.pool(), "B413 c").await;
     let unknown = Uuid::now_v7();
     let count = || async {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item WHERE kind <> 6")
             .fetch_one(db.pool())
             .await
             .unwrap()

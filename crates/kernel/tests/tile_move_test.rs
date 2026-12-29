@@ -1353,6 +1353,11 @@ async fn what_is_not_carried_over_is_said_and_draws_as_it_did() {
     .store(pool)
     .await;
     let twin = tile("twin").store(pool).await;
+    // `/a%2Fb` was one address, and decoded it is `/a/b` too.
+    let slash = tile("slash")
+        .seen(json!({ "paths": ["/a%2Fb"] }))
+        .store(pool)
+        .await;
     let staged = on_draft("promo").store(pool).await;
     let alone = on_draft("alone").store(pool).await;
     let of_site = Row {
@@ -1394,6 +1399,12 @@ async fn what_is_not_carried_over_is_said_and_draws_as_it_did() {
         ("twin_2", false)
     );
     assert_said(&hidden_twin, "default", &["twin_2"]);
+    assert!(moved(pool, slash.id).await.unwrap().shown);
+    assert_said(
+        &slash,
+        "default",
+        &["/a%2Fb has a character encoded that an address may hold as it is, and now matches both"],
+    );
 
     // The page draws for each what it drew.
     let plugins = tempfile::tempdir().unwrap();

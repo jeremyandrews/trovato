@@ -1334,14 +1334,17 @@ fn generate_writes_the_same_tile_items_for_one_seed() {
                 .await
                 .expect("generate");
             let rows: Vec<(Uuid, String, String, Value, i16, i16)> = sqlx::query_as(
-                "SELECT id, type, title, fields, status, kind FROM item WHERE kind = 6 ORDER BY id",
+                // Without the tiles of the standard menus, which the install places.
+                "SELECT id, type, title, fields, status, kind FROM item \
+                 WHERE kind = 6 AND id NOT IN (SELECT tile_id FROM tile_placement) ORDER BY id",
             )
             .fetch_all(pool)
             .await
             .unwrap();
             let revisions: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM item i JOIN item_revision r ON r.id = i.current_revision_id \
-                 WHERE i.kind = 6 AND r.item_id = i.id",
+                 WHERE i.kind = 6 AND r.item_id = i.id \
+                   AND i.id NOT IN (SELECT tile_id FROM tile_placement)",
             )
             .fetch_one(pool)
             .await

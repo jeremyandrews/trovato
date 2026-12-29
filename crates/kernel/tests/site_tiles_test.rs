@@ -1075,6 +1075,36 @@ fn a_stored_value_no_longer_offered_is_kept() {
     run_test(async {
         let a = seed_site("bg151stale").await;
         let owner = Browser::sign_in(app(), &a.host, "owner").await;
+        // A tile type of the site's own, which the form does not offer.
+        let own = format!("gone_kind_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let (db, kind) = (app().db.clone(), own.clone());
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&kind).execute(&db).await;
+            }
+        });
+        trovato_kernel::models::ItemType::create(
+            &app().db,
+            trovato_kernel::models::CreateItemType {
+                type_name: own.clone(),
+                label: own.clone(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: Some(json!({
+                    "has_page": false, "tile": { "renderer": "text" },
+                    "fields": [{ "field_name": "body", "field_type": "TextLong", "label": "Body",
+                                 "required": false, "cardinality": 1, "settings": {} }],
+                })),
+                kind: "tile".to_string(),
+            },
+        )
+        .await
+        .expect("a tile type of the site's own");
         for (name, kind, config, visibility, field, value) in [
             (
                 "old_gather",
@@ -1094,11 +1124,11 @@ fn a_stored_value_no_longer_offered_is_kept() {
             ),
             (
                 "old_type",
-                "gone_kind",
-                json!({ "anything": [1, 2] }),
+                own.as_str(),
+                json!({ "body": "<p>Kept</p>" }),
                 json!({ "item_types": ["gone_type"] }),
                 "tile_type",
-                "gone_kind",
+                own.as_str(),
             ),
         ] {
             let tile = put(a.tenant, name, kind, config, visibility).await;

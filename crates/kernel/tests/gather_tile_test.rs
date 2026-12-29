@@ -1183,8 +1183,8 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
                 "query_id": "b478l_form_gather",
                 "items": 5,
                 "spread": { "name": "grid" },
-                "label": "An imported key",
-                "display": "another",
+                "offset": 2,
+                "row": { "lens": "card" },
             }),
         )
         .await;
@@ -1228,8 +1228,12 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
         assert_eq!(config["title_heading"], "h3", "{config}");
         assert_eq!(config["hide_title_when_empty"], true, "{config}");
         assert_eq!(config["spread"]["name"], "grid", "{config}");
-        assert_eq!(config["label"], "An imported key", "{config}");
-        assert_eq!(config["display"], "another", "{config}");
+        assert_eq!(config["offset"], 2, "{config}");
+        assert_eq!(
+            config["row"],
+            serde_json::json!({ "lens": "card" }),
+            "{config}"
+        );
 
         let response = submit("h1").await;
         assert_ne!(response.status(), StatusCode::SEE_OTHER);

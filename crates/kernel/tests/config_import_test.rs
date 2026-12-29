@@ -299,10 +299,20 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
         }
     };
 
+    // The fixture's tile is of a type nothing draws and on a stage, so it is said to be
+    // kept and not shown. Nothing else is worth a warning.
+    let (of_the_tile, others): (Vec<_>, Vec<_>) = result
+        .warnings
+        .iter()
+        .partition(|w| w.starts_with("tile fixture_notice "));
     assert!(
-        result.warnings.is_empty(),
-        "the fixture config set should import without warnings: {:?}",
-        result.warnings
+        others.is_empty(),
+        "the fixture config set should import without warnings: {others:?}"
+    );
+    assert!(
+        matches!(of_the_tile[..], [kind, stage]
+            if kind.contains("type static") && stage.contains("on a stage")),
+        "{of_the_tile:?}"
     );
     assert_eq!(
         result.total(),
