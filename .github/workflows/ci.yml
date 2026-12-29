@@ -2983,9 +2983,10 @@ jobs:
       - name: Pick the release to start from
         run: |
           major=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([0-9]*\)\..*/\1/p' Cargo.toml)
+          releases=$(git tag --list 'v*' --sort=v:refname | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+')
           start=""
-          [ "$major" = 0 ] || start=$(git tag --list "v$major.*" --sort=v:refname | sed -n 1p)
-          [ -n "$start" ] || start=$(git tag --list 'v*' --sort=-v:refname | sed -n 1p)
+          [ "$major" = 0 ] || start=$(sed -n "/^v$major\./{p;q;}" <<< "$releases")
+          [ -n "$start" ] || start=$(tail -n 1 <<< "$releases")
           echo "Starting from $start"
           echo "START=$start" >> "$GITHUB_ENV"
       # As in the Rollback job: built first and copied out of the shared

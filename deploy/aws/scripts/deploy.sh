@@ -33,15 +33,21 @@ oldest="$(sed -n 's/^Previous release: //p' <<<"$says")"
 # and the newest security release this one contains.
 marks=("trovato.io/previous-release=$oldest")
 [[ "$floor" == none ]] || marks+=("trovato.io/rollback-floor=$floor")
-# After a rollback the servers are older than the schema, which is all that the
-# check above goes by.
+# The check above goes by the schema. After a rollback, or in a rollout that has
+# not finished, servers older than the schema still run: ask what each one runs.
+pods="$(kubectl -n "$site" get pods -l app.kubernetes.io/name=trovato,app.kubernetes.io/component=server -o json)" ||
+    die "could not list $site's servers; nothing has changed"
+running="$(jq -r '[.items[] | select(.status.phase | IN("Succeeded", "Failed") | not) | .spec.containers[0].image] | unique[]' <<<"$pods")"
+for old in $running; do
+    [[ "$old" != "$image" ]] || continue
+    release="$(image_release "$site" "$old")" || die "the running $old did not say which release it is; nothing has changed"
+    grep -qxE "(Release|Previous release): ${release//./\\.}" <<<"$says" ||
+        die "$site has servers running $release, which cannot run on the schema of $image. Nothing has changed. Finish the rollout or deploy the releases between them in order, or stop the site first (README, Deploying and rolling back)"
+done
+# Before the migration: were this script cut off after it, a rollback would
+# otherwise go by the marks of the release before.
 if site_has "$site" deployment; then
-    running="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.status.replicas} {.spec.template.spec.containers[0].image}')"
-    if [[ "$running" == [1-9]* && "${running#* }" != "$image" ]]; then
-        release="$(image_release "$site" "${running#* }")" || die "the running ${running#* } did not say which release it is; nothing has changed"
-        grep -qxE "(Release|Previous release): ${release//./\\.}" <<<"$says" ||
-            die "$site's servers run $release, which cannot run on the schema of $image. Nothing has changed. Deploy the releases between them in order, or stop the site first (README, Deploying and rolling back)"
-    fi
+    kubectl -n "$site" annotate deployment/trovato "${marks[@]}" --overwrite >/dev/null
 fi
 
 echo "== migrating with $image"
@@ -66,7 +72,6 @@ fi
 # A cluster it cannot ask stops it: read as "no Deployment", it would apply
 # the manifest over the running one and lose the way back.
 if site_has "$site" deployment; then
-    kubectl -n "$site" annotate deployment/trovato "${marks[@]}" --overwrite >/dev/null
     # The image this replaces, for rollback.sh: a restart (a new SMTP key, a
     # new secret) makes a revision with the same image, so "the previous
     # revision" is not the previous release.

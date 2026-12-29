@@ -113,6 +113,11 @@ fn is_newer(release: &str, than: &str) -> bool {
     compare_versions(release, than) == Some(Ordering::Greater)
 }
 
+/// Whether a schema of release `schema` has this release's migrations.
+pub(crate) fn is_reached(schema: &str) -> bool {
+    schema == VERSION || is_newer(schema, VERSION)
+}
+
 /// The release the schema belongs to; `None` when none is recorded.
 pub async fn of_schema(conn: &mut PgConnection) -> Result<Option<String>> {
     if !crate::migrate::table_exists(conn, "trovato_release").await? {
@@ -202,7 +207,7 @@ pub async fn record(conn: &mut PgConnection, version: &str, floors: &[&str]) -> 
 /// belongs to this release already or to a newer one.
 pub(crate) async fn record_at_start(conn: &mut PgConnection) -> Result<()> {
     match of_schema(conn).await? {
-        Some(schema) if schema == VERSION || is_newer(&schema, VERSION) => Ok(()),
+        Some(schema) if is_reached(&schema) => Ok(()),
         _ => record(conn, VERSION, ROLLBACK_FLOORS).await,
     }
 }

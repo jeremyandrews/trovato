@@ -755,14 +755,15 @@ repository is on the Studio only too
 
 `deploy.sh` first asks the new image whether it may migrate the site's schema
 (`trovato migrate --check`), and stops, with nothing changed, when it would skip a
-release, also one that the running servers are behind after a rollback. Deploy
-the releases it names in order, or take them in one step with the site down:
+release, also one that running servers are behind, after a rollback or in a
+rollout that has not finished. Deploy the releases it names in order, or take them
+in one step with the site down:
 
 ```sh
 site=trovato-rs image=...@sha256:...      # the newest release
-# Take a snapshot of the database first.
 kubectl -n $site scale deployment/trovato --replicas=0
 kubectl -n $site wait --for=delete pod -l app.kubernetes.io/component=server --timeout=5m
+# Nothing writes now: take a snapshot of the database.
 kubectl -n $site delete job migrate-skip --ignore-not-found
 IMAGE=$image RELEASE=skip bash -c 'source deploy/aws/scripts/lib.sh; render "$0"' \
   deploy/aws/sites/$site/migrate-job.yaml.template |

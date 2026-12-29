@@ -2393,7 +2393,11 @@ async fn wait_for_schema(
         let reason = match report {
             Ok(Ok(report)) if report.ready() => return Ok(Some(waiting)),
             Ok(Ok(report)) => {
-                let mut reason = format!("{} migration(s) pending", report.pending());
+                let mut reason = format!(
+                    "{} migration(s) pending, schema of release {}",
+                    report.pending(),
+                    report.release.as_deref().unwrap_or("not recorded")
+                );
                 let problems = report.problems();
                 refused = !problems.is_empty();
                 for problem in problems {

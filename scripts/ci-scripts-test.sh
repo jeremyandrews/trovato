@@ -1187,7 +1187,7 @@ case "$1 $2" in
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
   "get secret") printf token | openssl base64 -A ;;
   "logs job/check-"*) cat "$s/check-says" 2>/dev/null || printf 'Release: 2.0.0\nPrevious release: 1.10.0\nRollback floor: none\n' ;;
-  "logs job/version-"*) cat "$s/version-says" 2>/dev/null || echo "trovato 1.10.0" ;;
+  "logs job/version-"*) cat "$s/${2#job/}" 2>/dev/null || cat "$s/version-says" 2>/dev/null || echo "trovato 1.10.0" ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
     if [ "$3" = - ]; then
@@ -1200,7 +1200,12 @@ case "$1 $2" in
     else
       sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
     fi ;;
-  "get pods") echo '{"items":[{"metadata":{"name":"p-b2"},"spec":{"nodeName":"n-b"}},{"metadata":{"name":"p-a"},"spec":{"nodeName":"n-a"}},{"metadata":{"name":"p-new"},"spec":{}},{"metadata":{"name":"p-b1"},"spec":{"nodeName":"n-b"}}]}' ;;
+  "get pods") # each runs the Deployment's image, or the next one of $DEP_STATE/pod-images
+    if [ -e "$s/no-pods" ] || [ ! -e "$s/image" ]; then echo '{"items":[]}'; exit 0; fi
+    echo '[["p-b2","n-b"],["p-a","n-a"],["p-new",null],["p-b1","n-b"]]' |
+      jq -R --rawfile i <(cat "$s/pod-images" 2>/dev/null || cat "$s/image" 2>/dev/null) '
+        ($i | split("\n") | map(select(. != ""))) as $i | {items: [fromjson | to_entries[] | {metadata: {name: .value[0]},
+          spec: {nodeName: .value[1], containers: [{image: $i[.key % ($i | length)]}]}, status: {phase: "Running"}}]}' ;;
   "get nodes") [ ! -e "$s/no-nodes" ] || { echo "Error from server (Forbidden)" >&2; exit 1; }
     echo '{"items":[{"metadata":{"name":"n-a","labels":{"topology.kubernetes.io/zone":"za"}}},{"metadata":{"name":"n-b","labels":{"topology.kubernetes.io/zone":"zb"}}}]}' ;;
   "annotate pod") log "cost $3 ${4#*=}" ;;
@@ -1212,7 +1217,6 @@ case "$1 $2" in
       *previous-release*) cat "$s/oldest" 2>/dev/null || true ;;
       *rollback-floor*) cat "$s/floor" 2>/dev/null || true ;;
       *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
-      *status.replicas*) echo "$(cat "$s/replicas" 2>/dev/null || echo 3) $(cat "$s/image")" ;;
       *jsonpath*) cat "$s/image" ;;
     esac ;;
   "set image") echo "${4#trovato=}" > "$s/image"; revision; log "set image ${4#trovato=}" ;;
@@ -1386,9 +1390,25 @@ echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
 expect "deploy: a release two past the running servers is refused" 1 dep deploy.sh site "$V2"
 dep_state behind
 expect "deploy: and it migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/behind"
-echo 0 > "$WORK/dep/state/replicas"
+touch "$WORK/dep/state/no-pods"
 expect "deploy: with the servers stopped it deploys" 0 dep deploy.sh site "$V2"
-rm "$WORK/dep/state/replicas" "$WORK/dep/state/version-says" "$WORK/dep/state/check-says"
+rm "$WORK/dep/state/no-pods" "$WORK/dep/state/version-says"
+dep_state stopped
+# The rollout of $V2 has not finished: one server still runs the release before.
+echo "trovato 1.8.3" > "$WORK/dep/state/version-333333333333"
+printf '%s\n' "$V2" "$V3" > "$WORK/dep/state/pod-images"
+expect "deploy: a release two past one server of an unfinished rollout is refused" 1 dep deploy.sh site "$V1"
+dep_state rollout
+expect "deploy: and it migrates nothing then either" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/rollout"
+rm "$WORK/dep/state/version-333333333333" "$WORK/dep/state/pod-images"
+# Cut off once the migration may have run, the deploy has left its marks.
+rm "$WORK/dep/state/floor" "$WORK/dep/state/oldest" "$WORK/dep/state/job-migrate-111111111111"
+touch "$WORK/dep/state/fail"
+expect "floor: a deploy that stops at the migration" 1 dep deploy.sh site "$V1"
+rm "$WORK/dep/state/fail"
+expect "floor: has recorded the security release" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"
+expect "floor: and the oldest release that may serve" 0 grep -qx 1.9.0 "$WORK/dep/state/oldest"
+rm "$WORK/dep/state/check-says"
 dep rollback.sh site >/dev/null 2>&1 # to V1, for the cases below
 touch "$WORK/dep/state/stuck"
 dep rollback.sh site >/dev/null 2>&1 || true

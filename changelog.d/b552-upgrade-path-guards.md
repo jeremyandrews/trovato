@@ -3,7 +3,9 @@ that belongs to a newer release, before it applies anything. A migration keeps
 only the release before it working, and nothing stopped a jump over several
 releases while the old servers still ran. Every completed run now records its
 release in the new table `trovato_release`; a site upgraded for the first time
-has no record and is not refused. With every server stopped,
+has no record and is not refused. A server with `MIGRATE_ON_START=false` is not
+ready until `trovato migrate` has recorded its release, also when that release
+has no migrations. With every server stopped,
 `trovato migrate --servers-stopped` takes all the missed releases of one major
 version in one run, and `trovato migrate --check` only says whether a release may
 migrate the schema.

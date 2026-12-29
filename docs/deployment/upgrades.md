@@ -64,10 +64,13 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    kubectl wait --for=condition=complete --timeout=15m job/trovato-migrate-0.107.1
    ```
 
+   Run it for every release, also one without migrations: it records the release,
+   and the new servers wait for that.
+
    A release that would skip others is refused, changing nothing. Go through the
-   releases the log names, or stop the site and take them in one step: take a
-   backup, `kubectl scale deployment/trovato --replicas=0`, wait until no server
-   is left, and run the Job with `"migrate", "--servers-stopped"` as its command.
+   releases the log names, or stop the site and take them in one step:
+   `kubectl scale deployment/trovato --replicas=0`, wait until no server is left,
+   take a backup, and run the Job with `"migrate", "--servers-stopped"` as its command.
    Scale up again after step 4.
 
    If it fails, read `kubectl logs job/trovato-migrate-0.107.1`. A failed

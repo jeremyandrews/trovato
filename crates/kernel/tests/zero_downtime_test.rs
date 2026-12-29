@@ -375,9 +375,12 @@ async fn applied_versions(pool: &PgPool) -> Option<i64> {
 /// The full kernel schema, migrated through the library, so a test about the
 /// server does not depend on `trovato migrate`.
 async fn migrated(db: &ScratchDb) {
+    use trovato_kernel::release::{ROLLBACK_FLOORS, VERSION, record};
     trovato_kernel::db::run_migrations(db.pool())
         .await
         .expect("migrate the scratch database");
+    let mut conn = db.pool().acquire().await.unwrap();
+    record(&mut conn, VERSION, ROLLBACK_FLOORS).await.unwrap();
 }
 
 /// Record a kernel migration this binary does not know, as a newer release's
@@ -1609,6 +1612,13 @@ async fn recorded_releases(pool: &PgPool) -> Vec<String> {
         .unwrap()
 }
 
+/// What a first run of this release records: the floors before it, then itself.
+fn first_run_records() -> Vec<String> {
+    use trovato_kernel::release::{ROLLBACK_FLOORS, VERSION};
+    let floors = ROLLBACK_FLOORS.iter().filter(|floor| **floor != VERSION);
+    floors.chain([&VERSION]).map(|r| r.to_string()).collect()
+}
+
 /// `trovato serve` with `MIGRATE_ON_START` on, which must exit by itself:
 /// whether it succeeded, and its standard error.
 async fn serve_exits(url: &str) -> (bool, String) {
@@ -1679,10 +1689,9 @@ async fn a_skipped_release_is_refused_and_nothing_is_applied() {
     assert_eq!(ok, same_major, "migrate --servers-stopped");
     if same_major {
         assert_eq!(applied_versions(db.pool()).await, Some(before + 1));
-        assert_eq!(
-            recorded_releases(db.pool()).await,
-            [OLD, trovato_kernel::release::VERSION]
-        );
+        let mut releases = first_run_records();
+        releases.insert(0, OLD.to_string());
+        assert_eq!(recorded_releases(db.pool()).await, releases);
     }
 }
 
@@ -1703,11 +1712,40 @@ async fn a_run_is_recorded_only_once_it_is_complete() {
         .wait_for("/health/ready", 200, Duration::from_secs(60))
         .await;
     server.stop().await;
-    let own = trovato_kernel::release::VERSION;
-    assert_eq!(recorded_releases(db.pool()).await, [own], "by serve");
+    let mut releases = first_run_records();
+    assert_eq!(recorded_releases(db.pool()).await, releases, "by serve");
 
     assert!(migrate(&this_bin(), &url, &[], None).await.0);
-    assert_eq!(recorded_releases(db.pool()).await, [own, own], "by migrate");
+    releases.push(trovato_kernel::release::VERSION.to_string());
+    assert_eq!(recorded_releases(db.pool()).await, releases, "by migrate");
+}
+
+/// A release without migrations is still a step: a server that does not migrate
+/// waits until `trovato migrate` has recorded it, and with it its floor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_waits_for_its_release_with_nothing_pending() {
+    let db = ScratchDb::create("b552_wait").await;
+    let url = db.url();
+    migrated(&db).await;
+    sqlx::query("UPDATE trovato_release SET version = $1")
+        .bind(trovato_kernel::release::PREVIOUS_RELEASE)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    let mut server = Server::start(&this_bin(), &url, &[("MIGRATE_ON_START", "false")]).await;
+    server
+        .wait_for_log(
+            "0 migration(s) pending, schema of release",
+            Duration::from_secs(60),
+        )
+        .await;
+    assert_eq!(server.status("/health/ready").await, Some(503));
+    assert!(migrate(&this_bin(), &url, &[], None).await.0);
+    server
+        .wait_for("/health/ready", 200, Duration::from_secs(60))
+        .await;
+    server.stop().await;
 }
 
 /// Skipping over a security release leaves its floor behind, once.

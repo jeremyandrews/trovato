@@ -489,8 +489,13 @@ impl Report {
     }
 
     /// Whether this binary can serve on the schema as it is.
+    ///
+    /// Nothing pending is not enough: a release without migrations is recorded
+    /// by `trovato migrate` too, and with it whether it is a rollback floor.
     pub fn ready(&self) -> bool {
-        self.pending() == 0 && self.problems().is_empty()
+        self.pending() == 0
+            && self.problems().is_empty()
+            && self.release.as_deref().is_some_and(release::is_reached)
     }
 
     /// Fail when [`run`] would refuse the schema; otherwise the
