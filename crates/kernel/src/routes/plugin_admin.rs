@@ -182,6 +182,17 @@ fn dropped_declarations(state: &AppState) -> Vec<DroppedDeclaration> {
                 reason: r.reason.clone(),
             }),
     );
+    dropped.extend(
+        state
+            .plugin_permissions()
+            .rejections()
+            .iter()
+            .map(|r| DroppedDeclaration {
+                plugin: r.plugin.clone(),
+                declaration: format!("permission {}", r.name),
+                reason: r.reason.clone(),
+            }),
+    );
     // The plugin routes the router skipped: at a kernel path, under a kernel
     // reserved prefix (B364), or beside a gather, network wide or on a site.
     let skips = state.plugin_route_skips();

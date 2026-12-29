@@ -454,3 +454,95 @@ async fn caller_is_none_in_a_tap_the_kernel_dispatched() {
     let outcome = drive(&runtime, json!({ "target": "", "function": "@caller" })).await;
     assert_eq!(outcome, json!({ "caller": null }));
 }
+
+/// What the invoking plugin sends says nothing about who it is.
+#[tokio::test]
+async fn a_payload_cannot_name_another_caller() {
+    let runtime = shared_runtime();
+    let payload = json!({ "caller": "trovato_ai", "invoked_by": "trovato_ai" }).to_string();
+    let outcome = invoke(&runtime, "test_e2e_callee", "whoami", &payload).await;
+    let seen: Value = serde_json::from_str(ok_of(&outcome)).expect("whoami result is JSON");
+    assert_eq!(seen, json!({ "caller": "test_e2e_caller" }));
+}
+
+/// A plugin that serves only `allowed`, by the name `caller` gives it, through
+/// an ordinary function and through a tap it also publishes.
+fn guard(name: &str, allowed: &str) -> (tempfile::TempDir, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(name);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.info.toml")),
+        format!(
+            "name = \"{name}\"\ndescription = \"serves one plugin\"\nversion = \"1.0.0\"\n\
+             [taps]\nimplements = [\"tap_cron\"]\n\
+             [capabilities]\nhost_interfaces = [\"plugin-api\"]\n\
+             public_functions = [\"guarded\", \"tap_cron\"]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(format!("{name}.wasm")),
+        format!(
+            r#"(module
+                 (import "trovato:kernel/plugin-api" "caller"
+                   (func $caller (param i32 i32) (result i32)))
+                 (memory (export "memory") 2)
+                 (data (i32.const 0) "{allowed}")
+                 (data (i32.const 256) "\"served\"")
+                 (data (i32.const 272) "\"refused\"")
+                 (func $serve (export "guarded") (export "tap_cron")
+                   (param i32 i32) (result i64)
+                   (local $i i32)
+                   (block $no
+                     (br_if $no (i32.ne (call $caller (i32.const 128) (i32.const 64))
+                                        (i32.const {len})))
+                     (loop $next
+                       (br_if $no (i32.ne (i32.load8_u (local.get $i))
+                                          (i32.load8_u (i32.add (local.get $i) (i32.const 128)))))
+                       (br_if $next (i32.lt_u
+                         (local.tee $i (i32.add (local.get $i) (i32.const 1)))
+                         (i32.const {len}))))
+                     (return (i64.const {served})))
+                   (i64.const {refused})))"#,
+            len = allowed.len(),
+            served = (256_i64 << 32) | 8,
+            refused = (272_i64 << 32) | 9,
+        ),
+    )
+    .unwrap();
+    (root, dir)
+}
+
+/// A callee can refuse a caller by name, and a tap reached through `invoke`
+/// sees the caller that a kernel dispatch of the same tap does not have.
+#[tokio::test]
+async fn a_callee_refuses_a_caller_by_name() {
+    let mut runtime = PluginRuntime::new(&PluginConfig::default()).unwrap();
+    runtime
+        .load_plugin(&plugins_dir().join("test_e2e_caller"))
+        .expect("the caller fixture is built");
+    let mut roots = Vec::new();
+    for (name, allowed) in [
+        ("open_guard", "test_e2e_caller"),
+        ("shut_guard", "trovato_ai"),
+    ] {
+        let (root, dir) = guard(name, allowed);
+        runtime.load_plugin(&dir).unwrap();
+        roots.push(root);
+    }
+    let runtime = Arc::new(runtime);
+    for function in ["guarded", "tap_cron"] {
+        let open = invoke(&runtime, "open_guard", function, "{}").await;
+        assert_eq!(ok_of(&open), "\"served\"", "{function}");
+        let shut = invoke(&runtime, "shut_guard", function, "{}").await;
+        assert_eq!(ok_of(&shut), "\"refused\"", "{function}");
+    }
+
+    let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+    let dispatched = TapDispatcher::new(Arc::clone(&runtime), registry)
+        .dispatch_to_plugin("tap_cron", "{}", "open_guard", request_state(&runtime))
+        .await
+        .expect("the tap answers");
+    assert_eq!(dispatched.output, "\"refused\"", "the kernel is no plugin");
+}

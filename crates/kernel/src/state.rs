@@ -1148,6 +1148,12 @@ impl AppState {
         // grid's save revoked them.
         let plugin_permissions = {
             let perm_state = RequestState::without_services(UserContext::anonymous());
+            let silent: Vec<String> = plugin_runtime
+                .plugins()
+                .values()
+                .filter(|p| !p.info.taps.implements.iter().any(|tap| tap == "tap_perm"))
+                .map(|p| p.info.name.clone())
+                .collect();
             let results = tap_dispatcher.dispatch("tap_perm", "{}", perm_state).await;
             let registry =
                 crate::plugin::permission_registry::PluginPermissionRegistry::from_tap_results(
@@ -1155,17 +1161,25 @@ impl AppState {
                         .into_iter()
                         .map(|r| (r.plugin_name, r.output))
                         .collect(),
-                );
+                )
+                .with_silent(silent);
+            // Whose each one is depends on what the site has stored (B366). A
+            // failure is logged and not fatal: the site boots with the
+            // declarations as they came, and the stored ones as they were.
+            let registry =
+                match crate::plugin::permission_registry::settle(&db, &registry, writes).await {
+                    Ok(settled) => settled,
+                    Err(e) => {
+                        error!(
+                            error = format!("{e:#}"),
+                            "failed to settle the declared plugin permissions"
+                        );
+                        registry
+                    }
+                };
+            registry.log_rejections();
             if !registry.is_empty() {
                 info!(count = registry.len(), "registered plugin permissions");
-            }
-            // A failure to store is logged and not fatal: the site boots with
-            // the grid showing the kernel's permissions only, which is what it
-            // did before this existed.
-            if writes
-                && let Err(e) = crate::plugin::permission_registry::persist(&db, &registry).await
-            {
-                error!(error = %e, "failed to store declared plugin permissions");
             }
             Arc::new(registry)
         };
