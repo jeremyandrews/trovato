@@ -4058,6 +4058,7 @@ impl ItemService {
         }
 
         // Update the item
+        let moves = input.stage_id.is_some();
         let item = Item::update_with_file_refs(
             &self.inner.pool,
             id,
@@ -4096,6 +4097,16 @@ impl ItemService {
 
             // Invalidate cache
             self.invalidate(id);
+            if moves {
+                match Item::translation_ids(&self.inner.pool, id).await {
+                    Ok(translations) => self.forget_translations(&translations),
+                    // The move is committed: forget everything instead.
+                    Err(e) => {
+                        warn!(item_id = %id, error = %e, "translations not read; clearing the item cache");
+                        self.clear_local();
+                    }
+                }
+            }
 
             info!(item_id = %id, "item updated");
             self.audit("update", id, Some(user), Self::audit_details(i))
@@ -4249,12 +4260,14 @@ impl ItemService {
         };
 
         // Delete from database
-        let deleted = Item::delete(&self.inner.pool, id).await?;
+        let translations = Item::delete_with_translations(&self.inner.pool, id).await?;
+        let deleted = translations.is_some();
 
-        if deleted {
+        if let Some(translations) = translations {
             crate::edge_cache::purge(files);
             // Invalidate cache
             self.invalidate(id);
+            self.forget_translations(&translations);
             self.forget_deleted_group(&item.item_type).await;
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
@@ -5177,7 +5190,9 @@ impl ItemService {
     /// Whether group rules let `user` do `operation` to `item`: false where
     /// they deny it or cannot be read, true where they allow it or do not
     /// govern it. No other step of the access rule is asked, so the answer
-    /// asks no plugin and may be had while one decides access.
+    /// asks no plugin and may be had while one decides access. Of a translation
+    /// it is the answer of its original, which the groups hold, and false when
+    /// that one is gone.
     ///
     /// # Errors
     ///
@@ -5189,6 +5204,19 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<bool> {
         use crate::access::{AccessFacts, ItemFacts, StageFacts, ViewerFacts, decide};
+        // A translation is in no group: its original is.
+        let original;
+        let item = if item.kind == crate::content::kind::TRANSLATION_CODE {
+            match self.original_of(item.id).await? {
+                Some(found) => {
+                    original = found;
+                    &original
+                }
+                None => return Ok(false),
+            }
+        } else {
+            item
+        };
         let facts = AccessFacts {
             operation: operation.to_string(),
             viewer: ViewerFacts::of(user),
@@ -5580,6 +5608,20 @@ impl ItemService {
         Ok(all)
     }
 
+    /// The item that translation `id` is of, `None` when either is gone.
+    async fn original_of(&self, id: Uuid) -> Result<Option<Item>> {
+        let original: Option<Uuid> = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .context("failed to read a translation's original")?
+            .flatten();
+        match original {
+            Some(id) => self.load(id).await,
+            None => Ok(None),
+        }
+    }
+
     /// What the translation rule reads of translation `item` beyond the item
     /// itself: what `user` may do with its original, by the item check. Only what
     /// the operation needs is asked; nothing is read for an original that is gone
@@ -5590,16 +5632,7 @@ impl ItemService {
         user: &UserContext,
         facts: &mut crate::access::AccessFacts,
     ) -> Result<()> {
-        let original: Option<Uuid> = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
-            .bind(item.id)
-            .fetch_optional(&self.inner.pool)
-            .await
-            .context("failed to read a translation's original")?
-            .flatten();
-        let original = match original {
-            Some(id) => self.load(id).await?,
-            None => None,
-        };
+        let original = self.original_of(item.id).await?;
         let Some(original) = original.filter(|o| crate::content::kind::translatable(o.kind)) else {
             return Ok(());
         };
@@ -7880,6 +7913,15 @@ impl ItemService {
         // A media item a site's theme prints: its header changed with it.
         if self.theme_prints(|items| items.contains(&id)) {
             crate::theme::choice::announce();
+        }
+    }
+
+    /// Drop the translations `ids` from this server's cache, after the item
+    /// they are of was deleted or moved: they went with it. [`Self::invalidate`]
+    /// of that item tells the other servers.
+    fn forget_translations(&self, ids: &[Uuid]) {
+        for id in ids {
+            self.inner.cache.invalidate(id);
         }
     }
 

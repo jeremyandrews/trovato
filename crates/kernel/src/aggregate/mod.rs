@@ -261,14 +261,16 @@ async fn release_where(conn: &mut PgConnection, ids: &[Uuid], filter: &str) -> R
         "SELECT i.id FROM item i WHERE i.id IN (SELECT gc.target_id FROM group_relationship gc \
              WHERE gc.group_id = ANY($1) AND gc.kind = 'content' AND gc.target_type = 'item') \
          AND EXISTS (SELECT 1 FROM item_reference r WHERE r.source_id = i.id) \
-         ORDER BY i.id FOR NO KEY UPDATE",
+         ORDER BY i.kind = 8, i.id FOR NO KEY UPDATE",
     )
     .bind(ids)
     .fetch_all(&mut *conn)
     .await
     .context("failed to lock the content of the groups to delete")?;
+    // Their translations go with them, after them (`stage::hosted`).
     let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM item WHERE id = ANY($1){filter} ORDER BY id FOR UPDATE"
+        "SELECT id FROM item WHERE (id = ANY($1) OR (kind = 8 AND host_id = ANY($1))){filter} \
+         ORDER BY kind = 8, id FOR UPDATE"
     )))
     .bind(ids)
     .fetch_all(&mut *conn)

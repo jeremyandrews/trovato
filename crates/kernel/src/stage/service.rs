@@ -468,8 +468,8 @@ impl StageService {
         Ok(preview)
     }
 
-    /// Remove one entry from the stage: a staged item (with the stage's
-    /// aliases and menu links pointing at it), a pending revision of a Live
+    /// Remove one entry from the stage: a staged item (with its translations and
+    /// the stage's aliases and menu links pointing at it), a pending revision of a Live
     /// item (the pointer and the revision it names), a staged alias, a staged
     /// menu link, or a deletion record. Live is never touched. Audited.
     pub async fn discard(
@@ -520,9 +520,18 @@ impl StageService {
                 .context("failed to lock the revision's item")?;
         }
         let removed = discard_set(&mut tx, stage_id, entity_key, &target, true).await?;
-        if let Some(expected) = expected
-            && removed != *expected
-        {
+        // A preview that names no versions is from before they were kept.
+        let same = |expected: &DiscardPreview| match &expected.versions {
+            Some(_) => removed == *expected,
+            None => {
+                *expected
+                    == DiscardPreview {
+                        versions: None,
+                        ..removed.clone()
+                    }
+            }
+        };
+        if expected.is_some_and(|expected| !same(expected)) {
             tx.rollback()
                 .await
                 .context("failed to roll back a changed discard")?;
@@ -722,19 +731,26 @@ async fn discard_set(
     };
     match target {
         DiscardTarget::Item(id) => {
-            let found = stage_ids(
-                format!(
-                    "SELECT id FROM item WHERE stage_id = $1 AND id::text = ANY($2){lock_clause}"
-                ),
-                vec![id.to_string()],
-            )
-            .fetch_all(&mut **tx)
+            // The only text spliced is the constant lock clause.
+            let found: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT id, current_revision_id FROM item \
+                     WHERE stage_id = $1 AND id = $2{lock_clause}"
+            )))
+            .bind(stage_id)
+            .bind(id)
+            .fetch_optional(&mut **tx)
             .await
             .context("failed to find the staged item")?;
-            if found.is_empty() {
+            let Some(item) = found else {
                 return Err(not_found());
-            }
+            };
             preview.items = vec![*id];
+            // Under the item's lock: none is added until the discard ends.
+            let translations = super::hosted::of(tx, *id, lock).await?;
+            preview.translations = translations.iter().map(|(id, _)| *id).collect();
+            preview.versions = Some(super::hosted::versions(
+                translations.into_iter().chain([item]),
+            ));
             let sources: Vec<String> = item_paths(*id).into_iter().collect();
             let aliases: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT id, alias FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \

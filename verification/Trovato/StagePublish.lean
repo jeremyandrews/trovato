@@ -234,6 +234,14 @@ structure OtherStageTouch where
   touch : OtherTouch
   deriving Repr, DecidableEq, Inhabited
 
+/-- `HostedTranslation`: a translation that goes where the item it is of goes. Of
+its columns the plan reads the item's id and whether the translation was added
+or changed after the stage recorded that item's deletion. -/
+structure HostedTranslation where
+  original : Uuid
+  since_deletion : Bool
+  deriving Repr, DecidableEq, Inhabited
+
 /-- `PublishSnapshot`: everything the publish decision depends on. -/
 structure PublishSnapshot where
   stage_id : Uuid
@@ -247,6 +255,7 @@ structure PublishSnapshot where
   other_stages : List OtherStageTouch := []
   revisions : List PendingRevision := []
   parents : List ParentLink := []
+  translations : List HostedTranslation := []
   deriving Repr, DecidableEq, Inhabited
 
 /-! ## Conflicts, resolutions and the plan -/
@@ -504,10 +513,16 @@ def based_dependents_changed (s : PublishSnapshot) (id : Uuid) : Bool :=
     || (cascade_links s [] [id]).any fun l =>
       !(s.menu_links.any fun m => m.id == l) && !kept_as_was s MENU_LINK l
 
-/-- Whether a deleted item changed on Live since (`modified` in
-`item_live_modified`): by revision ids when the deletion names the revision it
+/-- `translated_since`: deleting item `id` would take a translation added or
+changed after the deletion was recorded. -/
+def translated_since (s : PublishSnapshot) (id : Uuid) : Bool :=
+  s.translations.any fun t => t.original == id && t.since_deletion
+
+/-- Whether a deleted item itself, or an alias or menu link that goes with it,
+changed on Live since: by revision ids when the deletion names the revision it
 was recorded against, else by time. -/
-def item_modified (s : PublishSnapshot) (id : Uuid) (deleted_at : Int) (base : Option Uuid) : Bool :=
+def item_itself_modified (s : PublishSnapshot) (id : Uuid) (deleted_at : Int)
+    (base : Option Uuid) : Bool :=
   match live_item s id, base with
   | some _, some b =>
     (match live_current s id with
@@ -517,6 +532,11 @@ def item_modified (s : PublishSnapshot) (id : Uuid) (deleted_at : Int) (base : O
   | none, some _ => based_dependents_changed s id
   | some l, none => decide (l.changed ≥ deleted_at)
   | none, none => false
+
+/-- Whether a deleted item changed on Live since (`modified` in
+`item_live_modified`): it did, or one of its translations. -/
+def item_modified (s : PublishSnapshot) (id : Uuid) (deleted_at : Int) (base : Option Uuid) : Bool :=
+  item_itself_modified s id deleted_at base || translated_since s id
 
 /-- `item_live_modified`: deleted items changed on Live since. -/
 def item_live_modified (s : PublishSnapshot) : List ConflictInfo :=
