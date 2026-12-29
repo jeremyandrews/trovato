@@ -1758,8 +1758,15 @@ every kind is an item.
     (`create category terms` and the others) write a site wide category's
     tags, as the categories admin admits. And the term taps already fired on
     `main` (B611a); tag item writes send them with the same payload. A tag has
-    no author: the anonymous account stands in. The text below is the part as
-    first planned.
+    no author: the anonymous account stands in. A write to an owned category
+    names its owner as the owner route does, by the route's key
+    (`NewTag::owner_key`), which the owner plugin resolves; a write that names
+    none asks with the stored owner id. A tag write is otherwise judged as
+    every item write: the fields its writer may not edit are kept, no file the
+    writer may not view is attached, and the fields are checked again against
+    the locked row. Every tag write locks the category before the tag's row,
+    config import too. A tag is translatable, as the translation kind (BG167)
+    holds. The text below is the part as first planned.
     Scope: `item.category_id`, the `tag` type seeded, `category.tag_type`,
     the `parent` field and `item_tag_parent` written in the transaction,
     the slug and ordering indexes, the tag Kind rule (today's category rule,
