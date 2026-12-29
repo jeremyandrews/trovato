@@ -650,6 +650,96 @@ fn a_site_owner_switches_an_optional_plugin_on_and_off() {
     });
 }
 
+/// A plugin the server refused (B366) is not offered to a site that has it
+/// off, and a site that has it on is told and can still turn it off.
+#[test]
+fn a_plugin_that_did_not_load_can_only_be_turned_off() {
+    run_test(async {
+        let root = tempfile::tempdir().expect("a plugins directory");
+        let (on, off) = (
+            format!("b366on_{}", suffix()),
+            format!("b366off_{}", suffix()),
+        );
+        let dirs = [root.path().join("a"), root.path().join("b")];
+        for name in [&on, &off] {
+            for dir in &dirs {
+                let dir = dir.join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(
+                    dir.join(format!("{name}.info.toml")),
+                    format!("name = \"{name}\"\ndescription = \"d\"\nversion = \"1.0.0\"\n"),
+                )
+                .unwrap();
+            }
+        }
+        let db = &host_app().db;
+        let (pool, names) = (db.clone(), [on.clone(), off.clone()]);
+        defer_cleanup(move || async move {
+            for name in names {
+                for sql in [
+                    "DELETE FROM plugin_tenant WHERE plugin = $1",
+                    "DELETE FROM plugin_site_policy WHERE plugin = $1",
+                    "DELETE FROM plugin_status WHERE name = $1",
+                ] {
+                    let _ = sqlx::query(sql).bind(&name).execute(&pool).await;
+                }
+            }
+            let _ = site_plugins::reload(&pool).await;
+        });
+        for name in [&on, &off] {
+            trovato_kernel::plugin::status::install_plugin(db, name, "1.0.0")
+                .await
+                .unwrap();
+        }
+        let app = TestApp::with_config(|config| {
+            config.runtime.tenant_resolution = TenantResolution::Host;
+            config.runtime.network_host = Some(NETWORK_HOST.to_string());
+            config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+            config.database_max_connections = 8;
+            config.plugins_dirs = dirs.to_vec();
+        })
+        .await;
+        for name in [&on, &off] {
+            site_plugins::set_policy(db, name, SitePolicy::SiteChoice)
+                .await
+                .unwrap();
+        }
+        let owner = account(&app, "owner", false).await;
+        let (machine, id, host) = seed_site(&app, "b366-site", owner.id).await;
+        site_plugins::set_for_site(db, &machine, &on, true)
+            .await
+            .unwrap();
+        let cookies = login_as(&app, &host, &owner.name).await;
+
+        let (status, page) = get(&app, &host, &cookies, PAGE).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(&format!("id=\"act-off-{on}\"")), "{page}");
+        assert!(page.contains("it did not load on this server"));
+        assert!(!page.contains(&off), "nothing to turn on");
+        let server_path = root.path().display().to_string();
+        assert!(!page.contains(&server_path), "no path of the server's");
+
+        press(
+            &app,
+            &host,
+            &cookies,
+            &format!("{PAGE}/on"),
+            &format!("plugin={off}"),
+        )
+        .await;
+        assert!(!site_plugins::active_on(id, &off));
+        press(
+            &app,
+            &host,
+            &cookies,
+            &format!("{PAGE}/off"),
+            &format!("plugin={on}"),
+        )
+        .await;
+        assert!(!site_plugins::active_on(id, &on), "turned off");
+    });
+}
+
 /// (d) A member of the site without `administer site plugins` is refused the
 /// page and the posts.
 #[test]

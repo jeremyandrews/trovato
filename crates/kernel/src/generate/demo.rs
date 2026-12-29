@@ -372,7 +372,7 @@ pub async fn seed(
             description: Some("A post of the theme demo sites".to_string()),
             has_title: Some(true),
             title_label: None,
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(serde_json::json!({ "fields": definitions })),
         },
     )
@@ -388,7 +388,7 @@ pub async fn seed(
             description: Some("A row of a venue's price list".to_string()),
             has_title: Some(true),
             title_label: None,
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(serde_json::json!({ "fields": prices })),
         },
     )

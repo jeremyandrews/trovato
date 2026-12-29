@@ -227,6 +227,7 @@ DATABASE_URL=postgres://trovato:trovato@127.0.0.1:55433/ritrovo \
   REDIS_URL=redis://127.0.0.1:56380/0 \
   TEMPLATES_DIR=~/.ritrovo-mcp/kernel-templates:$PWD/docs/tutorial/templates \
   PLUGINS_DIR=~/.ritrovo-mcp/kernel-plugins:~/.ritrovo-mcp/ritrovo-plugins \
+  PLUGIN_OVERRIDES=ritrovo_importer \
   trovato-mcp --token-file ~/.ritrovo-mcp/token < /dev/null
 ```
 

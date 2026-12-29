@@ -24,7 +24,7 @@ pub const ITEM_TASKS_KEY: &str = "item_tasks";
 const ITEM_TASKS_PARENT: &str = "/admin/content/:id";
 
 /// The plugin that serves the translation pages.
-const TRANSLATION_PLUGIN: &str = "trovato_content_translation";
+const TRANSLATION_PLUGIN: &str = crate::plugin::names::CONTENT_TRANSLATION;
 
 /// One link of the bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

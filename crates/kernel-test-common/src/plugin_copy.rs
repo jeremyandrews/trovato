@@ -1,14 +1,16 @@
 //! A copy of a fixture plugin with its manifest edited, for a test that needs
 //! the same wasm under a different `[capabilities]` table.
 //!
-//! Plugin directories are a search path and a later directory wins a name
-//! collision, so a `TestApp` whose `plugins_dirs` ends with the copy's parent
-//! loads the copy in place of the original and every other plugin as usual.
+//! Plugin directories are a search path, and a later directory wins a name that
+//! `plugin_overrides` lists, so a `TestApp` whose `plugins_dirs` ends with the
+//! copy's parent and whose `plugin_overrides` has the plugin's name loads the
+//! copy in place of the original and every other plugin as usual.
 
 use std::path::{Path, PathBuf};
 
 /// Copy `plugins/<name>` into a fresh temporary directory, apply `edit` to its
-/// `<name>.info.toml`, and return the directory to append to `plugins_dirs`.
+/// `<name>.info.toml`, and return the directory to append to `plugins_dirs`,
+/// beside the name in `plugin_overrides`.
 ///
 /// # Panics
 ///

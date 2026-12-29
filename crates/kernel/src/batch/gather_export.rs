@@ -47,7 +47,7 @@ use crate::tap::UserContext;
 
 /// Reserved `plugin_queue.plugin_name` for the kernel's gather export jobs;
 /// no plugin can have it (their names begin with a lowercase letter).
-pub const KERNEL_GATHER_EXPORT_PLUGIN: &str = "__kernel_gather_export";
+pub const KERNEL_GATHER_EXPORT_PLUGIN: &str = crate::plugin::names::KERNEL_GATHER_EXPORT;
 
 /// The one queue of [`KERNEL_GATHER_EXPORT_PLUGIN`].
 pub const GATHER_EXPORT_QUEUE_NAME: &str = "gather_export";

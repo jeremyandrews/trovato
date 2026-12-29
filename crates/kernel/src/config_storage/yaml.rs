@@ -2975,14 +2975,16 @@ async fn validate_plugins(
                     failures.push(ConfigImportFailure {
                         filename: pe.filename.clone(),
                         error: format!(
-                            "plugin '{}' is enabled in the set but is not on disk here",
-                            status.name
+                            "plugin '{}' is enabled in the set, and {}",
+                            status.name,
+                            plugins.why_absent(&status.name)
                         ),
                     });
                 } else {
                     warnings.push(format!(
-                        "{}: plugin '{}' is not on disk here; it is recorded as disabled",
-                        pe.filename, status.name
+                        "{}: {}; it is recorded as disabled",
+                        pe.filename,
+                        plugins.why_absent(&status.name)
                     ));
                 }
                 continue;

@@ -41,7 +41,7 @@ use super::helpers::{
 const ADMINISTER: &str = "administer webhooks";
 
 /// The plugin these pages belong to, and the owner of the queue rows.
-const PLUGIN: &str = "trovato_webhooks";
+const PLUGIN: &str = crate::plugin::names::WEBHOOKS;
 
 /// The plugin's delivery queue.
 const QUEUE: &str = "webhook_delivery";

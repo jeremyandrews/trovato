@@ -24,7 +24,9 @@ A plugin that is chosen must be installed and enabled, must offer the slot
 `tap_slot_mail_transport`, or the server refuses to start and says which. The
 plugin cannot be disabled from the admin or with `trovato plugin disable` until
 the setting is changed. A plugin that offers the slot but is not chosen is loaded
-as usual and its slot tap is never called; the startup log says so once.
+as usual and its slot tap is never called; the startup log says so once. An enabled
+plugin refused for its name ([plugin names](../plugin-development.md#plugin-names))
+stops no start; the slot does not work until that is put right.
 
 ## Fallback
 

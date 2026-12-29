@@ -395,7 +395,8 @@ async fn list_files(
     // picture is fetched.
     let mut thumbnails: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
-    if state.is_plugin_enabled("trovato_image_styles") && state.image_styles().is_some() {
+    if state.is_plugin_enabled(crate::plugin::names::IMAGE_STYLES) && state.image_styles().is_some()
+    {
         for file in &files {
             if let Some(path) = file.uri.strip_prefix("local://")
                 && file.filemime.starts_with("image/")
