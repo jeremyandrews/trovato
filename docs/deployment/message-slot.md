@@ -23,7 +23,9 @@ no message worker runs. A plugin that is chosen must be installed and enabled,
 must offer the slot (`[slots] provides = ["message.send"]`), must implement
 `tap_slot_message_send` and must not declare the `db`, `mail` or `message` host
 interfaces, or the server refuses to start and says which. The plugin cannot be
-disabled until the setting is changed.
+disabled until the setting is changed. An enabled
+plugin refused for its name ([plugin names](../plugin-development.md#plugin-names))
+stops no start; the slot does not work until that is put right.
 
 ## Sending
 

@@ -110,7 +110,7 @@ pub fn api() -> super::api::ApiRoutes {
             get_breadcrumb,
             list("A tag's breadcrumb, root first"),
         )
-        .plugin("trovato_categories")
+        .plugin(crate::plugin::names::CATEGORIES)
 }
 
 // -------------------------------------------------------------------------

@@ -1217,8 +1217,14 @@ enum PluginAction {
         /// Plugin machine name (snake_case, e.g. my_plugin).
         name: String,
     },
-    /// List discovered plugins and their status.
+    /// List discovered plugins and their status, and the ones that do not
+    /// load, with the reason.
     List,
+    /// Say which plugins on the search path would not load, and why, from
+    /// `PLUGINS_DIR` and `PLUGIN_OVERRIDES` alone: no database, no Redis,
+    /// nothing written. Fails when one would not, so run it with a new
+    /// release before upgrading.
+    Check,
     /// Install a plugin (run migrations, set enabled).
     Install {
         /// Plugin machine name.
@@ -1583,7 +1589,7 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
         let report = migrate::read_report(
             &config.database_url,
             db::migrator(),
-            &config.plugins_dirs,
+            &config.plugin_path(),
             &config.disabled_plugins,
         )
         .await?;
@@ -1600,7 +1606,7 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
     let applied = migrate::run(
         &mut lock,
         db::migrator(),
-        &config.plugins_dirs,
+        &config.plugin_path(),
         &config.disabled_plugins,
     )
     .await?;
@@ -1636,7 +1642,7 @@ async fn check_schema_for_cli(config: &Config) -> Result<()> {
     let report = migrate::read_report(
         &config.database_url,
         db::migrator(),
-        &config.plugins_dirs,
+        &config.plugin_path(),
         &config.disabled_plugins,
     )
     .await?;
@@ -2326,7 +2332,7 @@ async fn wait_for_schema(
             migrate::read_report(
                 &config.database_url,
                 db::migrator(),
-                &config.plugins_dirs,
+                &config.plugin_path(),
                 &config.disabled_plugins,
             ),
         )
@@ -2566,6 +2572,11 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
         let workspace_root = std::env::current_dir().context("failed to get current directory")?;
         return plugin::cli::cmd_plugin_new(&workspace_root, &name);
     }
+    // Neither does `Check`, which a release not yet installed can run.
+    if matches!(action, PluginAction::Check) {
+        return plugin::cli::cmd_plugin_check(&trovato_kernel::config::plugin_path_from_env())
+            .await;
+    }
 
     let config = Config::from_env().context("failed to load configuration")?;
 
@@ -2577,9 +2588,9 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
     prepare_schema_for_cli(&pool, &config).await?;
 
     match action {
-        PluginAction::New { .. } => unreachable!("handled above"),
+        PluginAction::New { .. } | PluginAction::Check => unreachable!("handled above"),
         PluginAction::List => {
-            plugin::cli::cmd_plugin_list(&pool, &config.plugins_dirs).await?;
+            plugin::cli::cmd_plugin_list(&pool, &config.plugin_path()).await?;
             print_skipped_plugin_routes(&config, &pool).await;
             return Ok(());
         }
@@ -2588,7 +2599,7 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             plugin::cli::cmd_plugin_install(&state, &name).await?;
         }
         PluginAction::Migrate { name } => {
-            plugin::cli::cmd_plugin_migrate(&pool, &config.plugins_dirs, name.as_deref()).await?;
+            plugin::cli::cmd_plugin_migrate(&pool, &config.plugin_path(), name.as_deref()).await?;
         }
         PluginAction::Enable { name } => {
             let state = lifecycle_state(&config).await?;
@@ -2611,10 +2622,9 @@ async fn run_plugin_command(action: PluginAction) -> Result<()> {
             assign,
             dry_run,
         } => {
-            let discovered = plugin::PluginRuntime::discover_plugins(&config.plugins_dirs).await;
-            let (info, _dir) = discovered
-                .get(&name)
-                .with_context(|| format!("plugin '{name}' not found"))?;
+            let path = config.plugin_path();
+            let discovery = plugin::discovery::discover(&path).await;
+            let (info, _dir) = discovery.get(&name, &path)?;
             let moved = plugin::site_tables::assign_to_site(&pool, info, &assign, dry_run).await?;
             for row in &moved {
                 if dry_run {
@@ -2725,7 +2735,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
         ),
     );
     // Plugin config tables are named in the manifests on disk.
-    let plugins = config_storage::PluginConfigSet::discover(&config.plugins_dirs).await;
+    let plugins = config_storage::PluginConfigSet::discover(&config.plugin_path()).await;
     let storage = config_storage::DirectConfigStorage::new(pool.clone())
         .with_files(files)
         .with_plugins(plugins)
@@ -2752,7 +2762,7 @@ async fn run_config_command(action: ConfigAction) -> Result<()> {
             .into_iter()
             .collect();
         storage.set_field_kinds(
-            content::field_kinds::load_for_cli(&pool, &config.plugins_dirs, &enabled).await,
+            content::field_kinds::load_for_cli(&pool, &config.plugin_path(), &enabled).await,
         );
     }
 

@@ -62,11 +62,11 @@ accept() {
 
 # The plugin's status in the install's plugin list: enabled, disabled or not
 # installed; missing when PLUGINS_DIR holds no such plugin (a row whose module
-# is not on disk counts as missing).
+# is not on disk, or was refused, counts as missing).
 PLUGIN_LIST=$(run plugin list 2>/dev/null)
 plugin_status() {
     case " $(awk -v p="$1" '$1 == p' <<<"$PLUGIN_LIST") " in
-        *"(not on disk)"*) echo missing ;;
+        *"(not on disk)"* | *"(not loaded"*) echo missing ;;
         *" not installed "*) echo "not installed" ;;
         *" enabled "*) echo enabled ;;
         *" disabled "*) echo disabled ;;

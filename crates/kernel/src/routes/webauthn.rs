@@ -709,7 +709,7 @@ async fn login_finish(
         )
         .await;
 
-    if state.is_plugin_enabled("trovato_oidc_login")
+    if state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN)
         && let Some(destination) =
             super::external_login::after_local_login(&state, &session, user.id).await
     {

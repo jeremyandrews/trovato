@@ -128,7 +128,8 @@ Goal: thousands of real conferences, imported and kept current with no typing.
    `raw_sql` grant, migrations, `default_enabled`. Link to
    `plugin-capabilities.md`.
 3. **Point the kernel at it.** Re-create the kernel container with
-   `PLUGINS_DIR`, `TEMPLATES_DIR`, `STATIC_DIR` (later entries win),
+   `PLUGINS_DIR` with `PLUGIN_OVERRIDES=ritrovo_importer`, `TEMPLATES_DIR` and
+   `STATIC_DIR` (later entries win),
    `UPLOADS_DIR` and `CRON_INTERVAL_SECS`. `trovato plugin list`: six Ritrovo
    plugins, discovered and disabled.
 4. **Configuration as files.** `demo/config/`: one YAML file per entity. Import

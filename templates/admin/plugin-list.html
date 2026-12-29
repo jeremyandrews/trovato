@@ -1,7 +1,8 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
 
-{#- The plugins (routes::plugin_admin): `plugins`, one row each. Every
+{#- The plugins (routes::plugin_admin): `refused`, the ones that do not load
+    and why, then `plugins`, one row each. Every
     enable, disable and uninstall button belongs to `toggle_form`, one
     pipeline form for the table, and posts its action as its name and the
     plugin as its value. Uninstall asks first (`?confirm`, admin_confirm). -#}
@@ -17,6 +18,28 @@
     {{ t(s="Grant it only to a plugin you trust with all of the site's content.") }}
     {{ t(s="See {document}.", document="docs/plugin-capabilities.md") }}
 </p>
+{% endif %}
+
+{% if refused | length > 0 %}
+<div class="table-scroll" role="region" aria-labelledby="refused-caption" tabindex="0">
+    <table class="table" id="plugin-refused">
+        <caption id="refused-caption">{{ t(s="Plugins that did not load") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Plugin") }}</th>
+                <th scope="col">{{ t(s="Reason") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for refusal in refused %}
+            <tr>
+                <th scope="row"><code>{{ refusal.plugin }}</code></th>
+                <td class="plugin-refusal__reason">{{ refusal.reason }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
 {% endif %}
 
 {% if plugins | length > 0 %}

@@ -3029,6 +3029,11 @@
         margin: 0;
         overflow-wrap: anywhere;
     }
+
+    /* A directory in the reason would not break, and hide it on a phone. */
+    .plugin-refusal__reason {
+        overflow-wrap: anywhere;
+    }
 }
 
 @layer components {

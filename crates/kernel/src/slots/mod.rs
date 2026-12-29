@@ -349,46 +349,59 @@ pub fn check_providers(
     choices: &SlotChoices,
     facts: impl Fn(&str) -> Option<ProviderFacts>,
 ) -> Result<(), SlotError> {
-    for (def, name) in choices.plugin_choices() {
-        let refuse = |why: &str| {
-            SlotError(format!(
-                "slot {} ({}): plugin '{}' {}",
-                def.id,
-                def.setting(),
-                name,
-                why
-            ))
-        };
-        let Some(f) = facts(&name) else {
-            return Err(refuse("is not installed"));
-        };
-        if !f.enabled {
-            return Err(refuse("is not enabled"));
-        }
-        // A slot that follows another shares its contract, so a plugin that
-        // offers the one it follows fills this one too.
-        if !f
-            .provides
-            .iter()
-            .any(|s| s == def.id || Some(s.as_str()) == def.default_from)
-        {
-            return Err(refuse(&format!(
-                "does not declare the slot (`[slots] provides = [\"{}\"]`)",
-                def.id
-            )));
-        }
-        if !f.implements.iter().any(|t| t == def.tap) {
-            return Err(refuse(&format!("does not implement {}", def.tap)));
-        }
-        if let Some(bad) = f
-            .host_interfaces
-            .iter()
-            .find(|i| def.forbidden_interfaces.contains(&i.as_str()))
-        {
-            return Err(refuse(&format!(
-                "declares the '{bad}' host interface, which a provider of this slot must not"
-            )));
-        }
+    choices
+        .plugin_choices()
+        .into_iter()
+        .try_for_each(|(def, name)| check_provider(def, &name, facts(&name)))
+}
+
+/// Check the plugin `name` can fill the slot `def`; `facts` is `None` when it
+/// is not installed.
+///
+/// # Errors
+///
+/// When it cannot, naming the slot, the plugin and the reason.
+pub fn check_provider(
+    def: &SlotDef,
+    name: &str,
+    facts: Option<ProviderFacts>,
+) -> Result<(), SlotError> {
+    let refuse = |why: &str| {
+        SlotError(format!(
+            "slot {} ({}): plugin '{name}' {why}",
+            def.id,
+            def.setting(),
+        ))
+    };
+    let Some(f) = facts else {
+        return Err(refuse("is not installed"));
+    };
+    if !f.enabled {
+        return Err(refuse("is not enabled"));
+    }
+    // A slot that follows another shares its contract, so a plugin that
+    // offers the one it follows fills this one too.
+    if !f
+        .provides
+        .iter()
+        .any(|s| s == def.id || Some(s.as_str()) == def.default_from)
+    {
+        return Err(refuse(&format!(
+            "does not declare the slot (`[slots] provides = [\"{}\"]`)",
+            def.id
+        )));
+    }
+    if !f.implements.iter().any(|t| t == def.tap) {
+        return Err(refuse(&format!("does not implement {}", def.tap)));
+    }
+    if let Some(bad) = f
+        .host_interfaces
+        .iter()
+        .find(|i| def.forbidden_interfaces.contains(&i.as_str()))
+    {
+        return Err(refuse(&format!(
+            "declares the '{bad}' host interface, which a provider of this slot must not"
+        )));
     }
     Ok(())
 }

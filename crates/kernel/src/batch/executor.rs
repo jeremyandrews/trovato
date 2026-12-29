@@ -42,7 +42,7 @@ pub const INLINE_MAX: usize = CHUNK;
 /// machine names begin with a lowercase letter, so no plugin can have it; the
 /// drain routes these rows to [`BatchExecutor`] and not to a plugin's
 /// `tap_queue_worker`.
-pub const KERNEL_BATCH_PLUGIN: &str = "__kernel_batch";
+pub const KERNEL_BATCH_PLUGIN: &str = crate::plugin::names::KERNEL_BATCH;
 
 /// The one queue of [`KERNEL_BATCH_PLUGIN`].
 pub const BATCH_QUEUE_NAME: &str = "batch";

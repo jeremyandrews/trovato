@@ -150,15 +150,18 @@ macro_rules! plugin_gate {
     };
 }
 
-plugin_gate!(gate_categories, "trovato_categories");
-plugin_gate!(gate_comments, "trovato_comments");
-plugin_gate!(gate_content_translation, "trovato_content_translation");
-plugin_gate!(gate_image_styles, "trovato_image_styles");
-plugin_gate!(gate_external_login, "trovato_oidc_login");
-plugin_gate!(gate_oauth2, "trovato_oauth2");
-plugin_gate!(gate_audit_log, "trovato_audit_log");
-plugin_gate!(gate_redirects, "trovato_redirects");
-plugin_gate!(gate_webhooks, "trovato_webhooks");
+plugin_gate!(gate_categories, crate::plugin::names::CATEGORIES);
+plugin_gate!(gate_comments, crate::plugin::names::COMMENTS);
+plugin_gate!(
+    gate_content_translation,
+    crate::plugin::names::CONTENT_TRANSLATION
+);
+plugin_gate!(gate_image_styles, crate::plugin::names::IMAGE_STYLES);
+plugin_gate!(gate_external_login, crate::plugin::names::OIDC_LOGIN);
+plugin_gate!(gate_oauth2, crate::plugin::names::OAUTH2);
+plugin_gate!(gate_audit_log, crate::plugin::names::AUDIT_LOG);
+plugin_gate!(gate_redirects, crate::plugin::names::REDIRECTS);
+plugin_gate!(gate_webhooks, crate::plugin::names::WEBHOOKS);
 
 /// Plugin names that are runtime-gated in [`gated_plugin_routes`], or, for
 /// their JSON routes, by [`api::ApiRoutes::plugin`].
@@ -166,17 +169,17 @@ plugin_gate!(gate_webhooks, "trovato_webhooks");
 /// Must be kept in sync with [`crate::plugin::gate::GATED_ROUTE_PLUGINS`].
 /// A unit test in `plugin::gate` enforces this invariant.
 pub(crate) const RUNTIME_GATED_NAMES: &[&str] = &[
-    "trovato_categories",
-    "trovato_comments",
-    "trovato_content_locking",
-    "trovato_content_translation",
-    "trovato_image_styles",
-    "trovato_oidc_login",
-    "trovato_oauth2",
-    "trovato_block_editor",
-    "trovato_audit_log",
-    "trovato_redirects",
-    "trovato_webhooks",
+    crate::plugin::names::CATEGORIES,
+    crate::plugin::names::COMMENTS,
+    crate::plugin::names::CONTENT_LOCKING,
+    crate::plugin::names::CONTENT_TRANSLATION,
+    crate::plugin::names::IMAGE_STYLES,
+    crate::plugin::names::OIDC_LOGIN,
+    crate::plugin::names::OAUTH2,
+    crate::plugin::names::BLOCK_EDITOR,
+    crate::plugin::names::AUDIT_LOG,
+    crate::plugin::names::REDIRECTS,
+    crate::plugin::names::WEBHOOKS,
 ];
 
 /// The kernel's own routes, the ones `trovato serve` answers before the live

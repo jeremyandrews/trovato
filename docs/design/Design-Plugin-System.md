@@ -34,7 +34,7 @@ plugins/
 
 At startup the kernel does the following.
 
-1. It scans each directory on the search path for one `*.info.toml` per plugin and parses it. A plugin name found in two directories resolves to the later directory, and the kernel logs the shadowing.
+1. It scans each directory on the search path for one `*.info.toml` per plugin and parses it. It then checks each name ([plugin names](../plugin-development.md#plugin-names)): a plugin with a name that is not its own, or that two directories hold, is refused with the reason and the rest still load. `PLUGIN_OVERRIDES` lets an operator name plugins that a later directory may replace.
 2. It reads the set of enabled plugins from the `plugin_status` table.
 3. It compiles each enabled plugin's `.wasm` file to a Wasmtime `Module`, once, on blocking threads so compilation runs in parallel. A plugin that fails to parse or compile is recorded in the runtime's load errors and skipped. The rest still load.
 4. For each plugin it builds a `Linker` that exposes only the host interfaces the manifest declares, then keeps the `Linker` for every later call.
