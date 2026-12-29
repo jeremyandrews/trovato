@@ -32,12 +32,13 @@ use axum::routing::{get, post};
 use tower_sessions::Session;
 
 use super::helpers::{self, render_server_error, require_login};
+use super::sign_in::{self, Hold};
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::content::submission::PostedForm;
 use crate::form::{Form, FormElement, FormState, ValidationError};
 use crate::middleware::ClientIp;
 use crate::models::{SiteConfig, User, UserRecoveryCode, UserTotp};
-use crate::services::second_factor::{self, Checked, Confirmed, Setup};
+use crate::services::second_factor::{self, Checked, Confirmed, Removal, Setup};
 use crate::state::AppState;
 
 const PATH: &str = "/user/two-factor";
@@ -48,6 +49,11 @@ const CURRENT_PASSWORD: &str = "current_password";
 
 pub(super) const WRONG_CODE: &str = "That code is not correct, or it was already used. \
      Wait for the next code in your app and try again.";
+
+/// The page's address, in the language of the request.
+pub(super) fn url() -> String {
+    format!("{}{PATH}", crate::i18n::request_language_prefix())
+}
 
 /// Where a form under the page posts, in the language of the page it is on:
 /// the answer shows things once, so it cannot be read again in another.
@@ -152,6 +158,11 @@ async fn render(state: &AppState, session: &Session, user: &User, outcome: Outco
     }
 }
 
+/// What a held session is told when its account got a factor that this
+/// session did not prove.
+pub(super) const SIGN_IN_AGAIN: &str = "Your account has a second factor now, and this browser \
+     did not use it. Sign out, and sign in with it.";
+
 async fn build(
     state: &AppState,
     session: &Session,
@@ -177,10 +188,20 @@ async fn build(
         );
     }
 
+    let mut context = tera::Context::new();
+    let held = sign_in::hold(state, session, user.id)
+        .await
+        .map_err(failed)?;
+    if held == Hold::SignInAgain {
+        // Nothing about the factor is this session's to see or to change.
+        return again(state, session, user).await;
+    }
+    let here = state.factors_here();
+    context_hold(&mut context, held, here.rp_id.is_some());
+
     let mut status = StatusCode::OK;
     let mut errors = Vec::new();
     let mut setup_errors = Vec::new();
-    let mut context = tera::Context::new();
     let mut started = false;
     match outcome {
         Outcome::None => {}
@@ -218,7 +239,16 @@ async fn build(
             .await
             .map_err(failed)?;
         context.insert("codes_left", &left);
-        if opens {
+        // The last one stays while a role requires one: say so where the
+        // form would be, rather than after a code was typed.
+        let mut conn = state.db().acquire().await.map_err(|e| failed(e.into()))?;
+        let required =
+            second_factor::last_required(&mut conn, user.id, here, second_factor::Factor::App)
+                .await
+                .map_err(failed)?;
+        drop(conn);
+        context.insert("required", &required);
+        if opens && !required {
             let form = draw(remove_form(), next_errors()).await?;
             context.insert("remove_form", &form);
         }
@@ -257,11 +287,52 @@ async fn build(
     }
 }
 
-/// `GET /user/two-factor`: the account's status, and the forms it allows.
+/// What the template is told of a held session: that it is, and whether a
+/// passkey can be set up where the request is.
+fn context_hold(context: &mut tera::Context, held: Hold, passkeys: bool) {
+    context.insert("held", &(held == Hold::Setup));
+    context.insert("passkeys_here", &passkeys);
+}
+
+/// The page for a held session whose account got a factor elsewhere: how to go
+/// on, and nothing else.
+async fn again(state: &AppState, session: &Session, user: &User) -> Result<Response, Response> {
+    let mut context = tera::Context::new();
+    context_hold(&mut context, Hold::Setup, false);
+    context.insert("sign_in_again", SIGN_IN_AGAIN);
+    let viewer = helpers::user_context_for(state, user).await;
+    helpers::inject_site_context_for(state, session, &viewer, &mut context, PATH).await;
+    match state
+        .theme()
+        .tera()
+        .render("user/two-factor.html", &context)
+    {
+        Ok(html) => Ok((StatusCode::CONFLICT, Html(html)).into_response()),
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to show the two factor page");
+            Err(render_server_error(
+                "Could not show the two-factor authentication page.",
+            ))
+        }
+    }
+}
+
+/// `GET /user/two-factor`: the account's status, and the forms it allows. A
+/// session held for a factor no role requires any more goes on from here.
 async fn page(State(state): State<AppState>, session: Session) -> Response {
-    match require_login(&state, &session).await {
-        Ok(user) => render(&state, &session, &user, Outcome::None).await,
-        Err(refusal) => refusal,
+    let user = match require_login(&state, &session).await {
+        Ok(user) => user,
+        Err(refusal) => return refusal,
+    };
+    match sign_in::hold(&state, &session, user.id).await {
+        Ok(Hold::Over) => never_stored(axum::response::Redirect::to("/").into_response()),
+        Ok(_) => render(&state, &session, &user, Outcome::None).await,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to read a held session");
+            never_stored(render_server_error(
+                "Could not show the two-factor authentication page.",
+            ))
+        }
     }
 }
 
@@ -414,25 +485,25 @@ async fn confirm(
         return refusal;
     }
     let audit = state.security_audit();
-    let confirmed =
-        second_factor::confirm(state.db(), secret_box, audit, user.id, &code, &ip.0).await;
+    let held = crate::middleware::second_factor_required(&session).await;
+    let confirmed = second_factor::confirm_held(
+        state.db(),
+        secret_box,
+        audit,
+        user.id,
+        &code,
+        &ip.0,
+        held.then(|| state.factors_here()),
+    )
+    .await;
     let outcome = match confirmed {
         Ok(Confirmed::Now(codes)) => {
-            // Whoever else holds a session got it without a code. As after a
-            // changed password, the one that asked is kept.
-            let own_device = session
-                .get::<uuid::Uuid>(crate::services::session_registry::SESSION_DEVICE_ID)
-                .await
-                .ok()
-                .flatten();
-            let others_ended = crate::services::session_registry::end_user_sessions(
-                &state,
-                user.id,
-                own_device,
-                None,
-                "second_factor_on",
-            )
-            .await;
+            // Whoever else holds a session got it without a code.
+            // The hold goes first, so that a second click finds it gone.
+            if held {
+                sign_in::release(&state, &session).await;
+            }
+            let others_ended = sign_in::end_other_sessions(&state, &session, user.id).await;
             tracing::info!(user_id = %user.id, "two factor authentication turned on");
             super::admin_form::submitted(&state, &user, &form, &posted).await;
             Outcome::Enrolled(codes, others_ended > 0)
@@ -449,6 +520,7 @@ async fn confirm(
             "Two-factor authentication was already on, and this code changed nothing. If you did \
              not turn it on, contact the site's administrator.",
         ),
+        Ok(Confirmed::HasPasskey) => Outcome::conflict(SIGN_IN_AGAIN),
         Ok(Confirmed::NoSetup) => {
             Outcome::conflict("There is no setup to confirm. Start setting it up first.")
         }
@@ -487,8 +559,27 @@ async fn remove(
         return refusal;
     }
     let audit = state.security_audit();
-    let removed = second_factor::remove(state.db(), secret_box, audit, user.id, &code, &ip.0).await;
-    let outcome = match removed {
+    let here = state.factors_here();
+    let removed =
+        second_factor::remove(state.db(), secret_box, audit, user.id, &code, &ip.0, here).await;
+    let checked = match removed {
+        Ok(Removal::Required) => {
+            audit
+                .emit(
+                    SecurityEvent::failure(SecurityEventKind::CredentialRemovalBlocked)
+                        .user(user.id)
+                        .ip(&ip.0)
+                        .detail("removing", "totp")
+                        .detail("reason", "second_factor_required"),
+                )
+                .await;
+            let refused = Outcome::conflict(second_factor::LAST_REQUIRED);
+            return render(&state, &session, &user, refused).await;
+        }
+        Ok(Removal::Checked(checked)) => Ok(checked),
+        Err(e) => Err(e),
+    };
+    let outcome = match checked {
         Ok(Checked::Proved(_)) => {
             super::admin_form::submitted(&state, &user, &form, &posted).await;
             tracing::info!(user_id = %user.id, "two factor authentication turned off");

@@ -570,11 +570,12 @@ These stay on `SITE_URL`, the network's address, on every site: the WebAuthn
 relying party, and the form action origin kept by `full_html` (a process wide
 filter with no site at hand; on a site an absolute form action to the site's
 own address is dropped rather than kept, which is the safe side). Passkeys
-therefore work on `SITE_URL`'s own host only: the relying
+therefore work on `SITE_URL`'s own host only, and on a site's host that is listed in
+`WEBAUTHN_RELATED_ORIGINS` ([changing the domain](../operations/changing-domain.md)): the relying
 party's ID is that host and its origin is exactly `SITE_URL`
 (`services/webauthn.rs` `build_webauthn`, which allows no subdomains), so a
 passkey ceremony started on a site's host, a subdomain of `BASE_DOMAIN` or
-a custom domain, fails the origin check. A user with a passkey signs in on
+a custom domain, fails the origin check unless that host is listed. A user with a passkey signs in on
 the network's host (`SITE_URL`, normally `NETWORK_HOST`). A single site,
 and `NETWORK_HOST`, use `SITE_URL` exactly as before.
 
