@@ -47,46 +47,6 @@ const KNOWN_UNROUTED: &[&str] = &[
 ];
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
-/// The `plugin_status` rows as they were before the fixture installed every
-/// plugin: `None` for a plugin that had no row, `Some((status, version,
-/// updated_at))` for one that did. Each test restores them.
-/// One plugin row as it was: status, version, update time.
-type PluginRow = (i16, String, i64);
-static BEFORE: std::sync::OnceLock<Vec<(String, Option<PluginRow>)>> = std::sync::OnceLock::new();
-
-/// Register the restoring of the plugin rows the fixture installed: a row the
-/// fixture added is deleted, one that existed gets its status, version and
-/// update time back. Idempotent, and harmless to a test still running: the
-/// kernel read them at boot.
-fn own_plugin_rows() {
-    let db = app().db.clone();
-    common::defer_cleanup(move || async move {
-        for (name, was) in BEFORE.get().cloned().unwrap_or_default() {
-            match was {
-                None => {
-                    sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                        .bind(&name)
-                        .execute(&db)
-                        .await
-                        .ok();
-                }
-                Some((status, version, updated_at)) => {
-                    sqlx::query(
-                        "UPDATE plugin_status SET status = $2, version = $3, updated_at = $4 \
-                         WHERE name = $1",
-                    )
-                    .bind(&name)
-                    .bind(status)
-                    .bind(version)
-                    .bind(updated_at)
-                    .execute(&db)
-                    .await
-                    .ok();
-                }
-            }
-        }
-    });
-}
 
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -98,33 +58,23 @@ fn app() -> &'static TestApp {
 }
 
 /// Every in tree plugin that ships a built module, installed and enabled
-/// before the kernel boots, so its menu entries and migrations load.
+/// before the kernel boots, so its menu entries and migrations load. On a
+/// database of its own: on the shared one every other target would meet these
+/// plugins enabled, and would lose the ones it had just enabled itself when
+/// they were put back.
 async fn build_app() -> TestApp {
     trovato_test_utils::env::load_dotenv();
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    common::ensure_database_migrated(&database_url).await;
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url)
-        .await
-        .expect("failed to connect for fixture setup");
-    let mut before = Vec::new();
+    let db = common::migrated_db::migrated_scratch_db("b394").await;
     for name in in_tree_plugins() {
-        let was: Option<PluginRow> =
-            sqlx::query_as("SELECT status, version, updated_at FROM plugin_status WHERE name = $1")
-                .bind(&name)
-                .fetch_optional(&pool)
-                .await
-                .expect("read plugin_status");
-        before.push((name.clone(), was));
-        trovato_kernel::plugin::status::install_plugin(&pool, &name, "1.0.0")
+        trovato_kernel::plugin::status::install_plugin(db.pool(), &name, "1.0.0")
             .await
             .unwrap_or_else(|e| panic!("failed to install '{name}': {e:#}"));
     }
-    pool.close().await;
-    let _ = BEFORE.set(before);
+    let url = db.url();
+    db.keep_until_exit().await;
 
     TestApp::for_site(|config| {
+        config.database_url = url;
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
@@ -252,7 +202,6 @@ async fn seed_scheduled(app: &TestApp, tag: &str) -> Vec<(Uuid, String)> {
 fn the_scheduled_page_lists_scheduled_items_for_the_holder_of_the_permission() {
     common::run_test(async {
         let app = app();
-        own_plugin_rows();
         let admin = common::username("b394lister");
         let cookies = app
             .create_and_login_admin(&admin, "test-password-123", &format!("{admin}@example.com"))
@@ -294,7 +243,6 @@ fn the_scheduled_page_lists_scheduled_items_for_the_holder_of_the_permission() {
 fn the_scheduled_page_and_gather_are_closed_without_the_permission() {
     common::run_test(async {
         let app = app();
-        own_plugin_rows();
         let (_id, cookies) =
             common::user_holding(app, "b394nope", &["access administration pages"]).await;
         let tag = Uuid::now_v7().simple().to_string();
@@ -342,7 +290,6 @@ fn the_scheduled_page_and_gather_are_closed_without_the_permission() {
 fn no_plugin_admin_menu_entry_answers_404_unannounced() {
     common::run_test(async {
         let app = app();
-        own_plugin_rows();
         let admin = common::username("b394root");
         let cookies = app
             .create_and_login_admin(&admin, "test-password-123", &format!("{admin}@example.com"))
@@ -405,7 +352,6 @@ fn no_plugin_admin_menu_entry_answers_404_unannounced() {
 fn the_page_shows_a_holder_no_unpublished_title_they_may_not_view() {
     common::run_test(async {
         let app = app();
-        own_plugin_rows();
         let (_id, cookies) =
             common::user_holding(app, "b394plain", &["access administration pages", PERM]).await;
         let tag = Uuid::now_v7().simple().to_string();

@@ -26,6 +26,7 @@ pub mod migrated_db;
 pub mod own_site;
 pub mod perf;
 pub mod plugin_copy;
+pub mod plugin_turns;
 pub mod search_index;
 pub mod semantic;
 pub mod site_lock;

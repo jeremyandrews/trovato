@@ -50,7 +50,7 @@ pub fn block_editor_api(upload_body_limit: usize) -> super::api::ApiRoutes {
             block_editor_preview,
             doc("Render blocks as the page will"),
         )
-        .plugin("trovato_block_editor")
+        .plugin(crate::plugin::names::BLOCK_EDITOR)
 }
 
 /// Upload response.

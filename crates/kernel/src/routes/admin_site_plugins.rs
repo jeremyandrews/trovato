@@ -74,6 +74,8 @@ struct Row {
     enabled: bool,
     /// Whether the site may switch it.
     switchable: bool,
+    /// Whether it loaded on this server.
+    loaded: bool,
 }
 
 /// A plugin's plain name: its machine name without the network's prefix,
@@ -90,11 +92,21 @@ fn plain_name(machine: &str) -> String {
     }
 }
 
+/// The plugins a site can turn on: enabled network wide, without the ones that
+/// did not load, which run nowhere. One that is on stays switchable off.
+fn catalogue(state: &AppState, turning_on: bool) -> std::collections::HashSet<String> {
+    let mut plugins = state.network_enabled_plugins();
+    plugins.retain(|plugin| !(turning_on && state.plugin_did_not_load(plugin)));
+    plugins
+}
+
 fn rows(state: &AppState, site: uuid::Uuid) -> Vec<Row> {
     let loaded = state.plugin_runtime().plugins();
-    site_plugins::offered_to(site, &state.network_enabled_plugins())
+    site_plugins::offered_to(site, &catalogue(state, false))
         .into_iter()
+        .filter(|offered| offered.enabled || !state.plugin_did_not_load(&offered.plugin))
         .map(|offered| Row {
+            loaded: !state.plugin_did_not_load(&offered.plugin),
             label: plain_name(&offered.plugin),
             description: loaded
                 .get(&offered.plugin)
@@ -205,7 +217,7 @@ async fn switch(
     let result = crate::plugin::lifecycle::switch_by_member(
         state,
         &viewer,
-        &state.network_enabled_plugins(),
+        &catalogue(state, enabled),
         &plugin,
         enabled,
     )

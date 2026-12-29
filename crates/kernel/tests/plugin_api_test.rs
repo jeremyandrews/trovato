@@ -46,7 +46,7 @@ fn app() -> &'static TestApp {
 
 /// Every test here enables the fixture plugin, uses it and turns it off again, a status
 /// the app reads at each request: one test at a time across both copies of this target.
-static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin_api");
+static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin:test_plugin_api:status");
 
 /// One turn at the `trovato_groups` status row, across every file that moves it.
 static GROUPS_TURN: common::SiteLock = common::SiteLock::new("plugin_trovato_groups");

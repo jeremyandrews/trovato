@@ -174,7 +174,7 @@ pub fn category_term_record_type() -> RecordTypeDef {
 
     RecordTypeDef {
         name: CATEGORY_TERM_RECORD_TYPE.to_string(),
-        plugin: "core".to_string(),
+        plugin: crate::plugin::names::CORE.to_string(),
         table: "category_tag".to_string(),
         id_column: "id".to_string(),
         title_column: "label".to_string(),

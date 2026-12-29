@@ -39,8 +39,6 @@ const COMPOSED: &str = "test_form_taps_b saw test_form_taps";
 const REFUSED: &str = "The probe refuses this note.";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
-/// `trovato_ai`'s status before this file enabled it, to restore.
-static AI_STATUS: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
 
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -51,14 +49,17 @@ fn app() -> &'static TestApp {
     })
 }
 
-/// The fixture plugins' `plugin_status` rows: a build installs them and then
-/// loads them, and each test switches them off again after it, so a build
-/// holds this alone and the switch-offs hold it shared. Neither copy of this
-/// target switches the plugins off between the other's install and its load.
-static FIXTURE_STATUS: common::SiteLock = common::SiteLock::new("plugin:form_pipeline_fixtures");
-
+/// A build installs the plugins, loads them and puts their status back, all
+/// inside each one's status turn: neither a copy of this target nor another
+/// target that uses `test_plugin_api` switches one off in between, and none is
+/// left on for another test binary to load.
 async fn build_app() -> TestApp {
-    FIXTURE_STATUS.hold_while(build_app_in_turn()).await
+    let [first, second] = FIXTURES;
+    common::plugin_turns::in_plugin_status_turns_put_back(
+        &[first, second, AI, PLUGIN_FORMS],
+        build_app_in_turn(),
+    )
+    .await
 }
 
 async fn build_app_in_turn() -> TestApp {
@@ -71,13 +72,6 @@ async fn build_app_in_turn() -> TestApp {
         .connect(&database_url)
         .await
         .expect("failed to connect for fixture setup");
-    let ai_status: Option<i16> =
-        sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-            .bind(AI)
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
-    AI_STATUS.get_or_init(|| ai_status);
     for plugin in FIXTURES.iter().chain([AI, PLUGIN_FORMS].iter()) {
         trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
             .await
@@ -97,51 +91,13 @@ async fn build_app_in_turn() -> TestApp {
     app
 }
 
-/// Put the plugins' status back so they do not load in other test binaries.
-async fn restore_plugins(app: &TestApp) {
-    FIXTURE_STATUS
-        .hold_shared_while(restore_plugins_in_turn(app))
-        .await;
-}
-
-async fn restore_plugins_in_turn(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = ANY($1)")
-        .bind(
-            FIXTURES
-                .iter()
-                .chain([PLUGIN_FORMS].iter())
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .execute(&app.db)
-        .await
-        .ok();
-    match AI_STATUS.get().copied().flatten() {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                .bind(status)
-                .bind(AI)
-                .execute(&app.db)
-                .await
-                .ok();
-        }
-        None => {
-            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(AI)
-                .execute(&app.db)
-                .await
-                .ok();
-        }
-    }
-}
-
 /// The fixture plugin's refusal list (`b83b_refuse_forms`) and its submit
 /// counter are network-wide: a test that refuses a form, or counts submits,
 /// holds this alone, and every other test holds it shared, so no copy of any
 /// test sees a refusal or a count it did not make.
 static REFUSALS: common::SiteLock = common::SiteLock::new("form_pipeline_refusals");
 
-/// Run one test against the fixture app, restoring plugin status after.
+/// Run one test against the fixture app.
 fn run<F, Fut>(test: F)
 where
     F: FnOnce(&'static TestApp) -> Fut + Send,
@@ -151,7 +107,6 @@ where
         let app = app();
         REFUSALS.hold_shared().await;
         test(app).await;
-        restore_plugins(app).await;
     });
 }
 
@@ -166,7 +121,6 @@ where
         let app = app();
         REFUSALS.hold().await;
         test(app).await;
-        restore_plugins(app).await;
     });
 }
 

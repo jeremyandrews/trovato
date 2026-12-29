@@ -29,7 +29,7 @@ const NETWORK_HOST: &str = "network.bg61-book-import-test.invalid";
 const BASE_DOMAIN: &str = "bg61-book-import-test.invalid";
 const PLUGIN: &str = "trovato_book";
 /// The advisory lock name that serialises the plugin catalogue rows across processes.
-const CATALOGUE_LOCK: &str = "bg61-book-import-catalogue";
+const CATALOGUE_LOCK: &str = "plugin:trovato_book:status";
 const PASSWORD: &str = "test-password-123";
 
 /// 2014-01-01 and 2016-01-01 (UTC).

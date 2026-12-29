@@ -52,7 +52,7 @@ pub fn api() -> super::api::ApiRoutes {
                  `navigator.sendBeacon` (`X-CSRF-Token`, or a form-urlencoded `_token` field)",
             ),
         )
-        .plugin("trovato_content_locking")
+        .plugin(crate::plugin::names::CONTENT_LOCKING)
 }
 
 /// The answer to a heartbeat or a break: what happened, and a fresh CSRF

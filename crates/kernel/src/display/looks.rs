@@ -293,7 +293,7 @@ pub const KERNEL_LOOK_FILES: &[(&str, &str)] = kernel_looks![
 /// The kernel's source.
 pub fn kernel_source() -> LookSource {
     LookSource {
-        origin: "kernel".to_string(),
+        origin: crate::plugin::names::KERNEL.to_string(),
         plugin: None,
         files: KERNEL_LOOK_FILES
             .iter()
