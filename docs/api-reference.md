@@ -52,6 +52,8 @@ authenticator app shows or an unused recovery code:
 {"username": "admin", "password": "secret", "code": "123456"}
 ```
 
+`code` is a string, since a code can start with a zero.
+
 Without one the answer is `401` with `"code": "second_factor_required"`, with a
 wrong or used one `401` with `"code": "second_factor_invalid"`. Neither signs
 anybody in. A wrong code counts toward the account's sign in lock.

@@ -20,7 +20,7 @@
 <section class="admin-card sign-in-card" aria-labelledby="sign-in-heading">
     <h2 id="sign-in-heading">{{ t(s="Sign in") }}</h2>
     {% if locked_until is defined %}
-    <div class="notice notice--warning"><strong class="notice__label">{{ t(s="Locked:") }}</strong> {{ t(s="Sign in is locked until {time}", time=admin_time_text(ts=locked_until)) }}. {{ t(s="Too many wrong passwords were typed for this account. A new password clears the lock too.") }}</div>
+    <div class="notice notice--warning"><strong class="notice__label">{{ t(s="Locked:") }}</strong> {{ t(s="Sign in is locked until {time}", time=admin_time_text(ts=locked_until)) }}. {{ t(s="Too many wrong passwords or codes were typed for this account. A new password clears a lock that wrong passwords caused.") }}</div>
     {{ unlock_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     {% endif %}
     {% if reset_form is defined %}

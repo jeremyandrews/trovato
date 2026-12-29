@@ -365,6 +365,12 @@ pub(crate) async fn check_code(
             refused(state, &user, asked.by, client, "access_rule").await;
             return Err(e);
         }
+    }
+    // Wrong codes have a count of their own too, which a new password does not
+    // clear.
+    let code_name = crate::lockout::code_name(user.id);
+    names.push(&code_name);
+    for name in &names {
         match auth::refused_by_lock(state, name, client.ip).await {
             Ok(None) => {}
             Ok(Some(e)) => {
@@ -506,14 +512,24 @@ pub(crate) async fn sign_in(
         passkey,
     } = cleared;
     let made = async {
+        leave_other_account(state, session, user.id).await;
         setup_session(session, user.id, asked.remember_me).await?;
         super::webauthn::notify_stale_passkeys(state, session, user.id).await;
         if asked.password_expired {
             require_password_change(session, user.id).await?;
         }
-        Ok::<(), LoginError>(())
+        // Stored now, not when the response leaves: what follows is recorded
+        // for a session that exists, and it has an id, so this same request
+        // puts it in the account's device list (`middleware::session_tracking`)
+        // and ending the account's sessions ends one never used since.
+        session.save().await.map_err(|e| {
+            tracing::error!(error = %e, user_id = %user.id, "failed to store a signed in session");
+            internal()
+        })
     };
     if let Err(e) = made.await {
+        // Nothing half written may be kept by whatever answer follows.
+        let _ = session.flush().await;
         refused(state, &user, asked.by, client, "internal_error").await;
         return Err(e);
     }
@@ -566,10 +582,11 @@ async fn after_session(
     client: Client<'_>,
 ) {
     let external = format!("external:{}", client.ip);
+    let code_name = crate::lockout::code_name(user.id);
     let mut names = vec![asked.typed.as_str()];
     // Wrong codes count by the account's name as well as by what was typed.
     if second.is_some() {
-        names.push(&user.name);
+        names.extend([user.name.as_str(), &code_name]);
     }
     if asked.by == By::External {
         names.push(&external);
@@ -596,6 +613,28 @@ async fn after_session(
     }
     state.security_audit().emit(event).await;
     info!(user_id = %user.id, method, "user logged in");
+}
+
+/// Take the session off the device list of the account that was signed in with
+/// it, when that is another one: the entry is no device of the account that
+/// signs in now, whose list would take it for one that was revoked.
+async fn leave_other_account(state: &AppState, session: &Session, user_id: Uuid) {
+    use crate::services::session_registry::{SESSION_DEVICE_ID, SESSION_REGISTERED};
+    let before = session.get::<Uuid>(SESSION_USER_ID).await.ok().flatten();
+    let Some(before) = before.filter(|before| *before != user_id) else {
+        return;
+    };
+    let device = session
+        .remove::<Uuid>(SESSION_DEVICE_ID)
+        .await
+        .ok()
+        .flatten();
+    let _ = session.remove_value(SESSION_REGISTERED).await;
+    if let Some(device) = device
+        && let Err(e) = state.session_registry().revoke(before, device).await
+    {
+        tracing::warn!(error = %e, user_id = %before, "failed to take a session off the device list");
+    }
 }
 
 /// Write the signed in session. Its first act is `session.cycle_id()`, the

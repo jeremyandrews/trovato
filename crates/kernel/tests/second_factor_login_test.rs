@@ -653,6 +653,113 @@ fn wrong_codes_reach_the_lockout_whatever_is_typed_between() {
     });
 }
 
+/// A new password, from the account's mailbox say, gives no new guesses at the
+/// code, and neither does unlocking one's own account. Another administrator
+/// can.
+#[test]
+fn a_new_password_does_not_forget_wrong_codes() {
+    run_test(async {
+        let app = app();
+        let account = Account::on(app, "b352_fresh", true).await;
+        let factor = account.enrol().await;
+        // One browser, and so one address, throughout.
+        let mut browser = Browser::new(app);
+        for _ in 1..=5 {
+            account.forget_attempts().await;
+            browser
+                .sign_in(&account.name, PASSWORD, "")
+                .await
+                .goes_to(VERIFY);
+            browser.type_code(&factor.wrong()).await;
+        }
+        browser.starts_over().await;
+        account.forget_attempts().await;
+        let refused = browser.sign_in(&account.name, PASSWORD, "").await;
+        assert!(refused.html.contains("locked"), "{}", refused.html);
+
+        // A new password signs in again, as far as the code and no further.
+        let context = trovato_kernel::tap::UserContext::system_unloaded();
+        app.state
+            .users()
+            .update_password(account.id, PASSWORD, &context, "reset")
+            .await
+            .unwrap();
+        let unlock = async |by: Uuid| {
+            trovato_kernel::routes::web_tool::run(
+                &app.state,
+                by,
+                "user_unlock",
+                json!({ "id": account.id }),
+            )
+            .await
+            .unwrap()
+        };
+        for own_unlock in [false, true] {
+            if own_unlock {
+                unlock(account.id).await;
+            }
+            account.forget_attempts().await;
+            browser
+                .sign_in(&account.name, PASSWORD, "")
+                .await
+                .goes_to(VERIFY);
+            let still = browser.type_code(&factor.code(0)).await;
+            assert!(still.html.contains("locked"), "{}", still.html);
+            browser.is_nobody().await;
+        }
+
+        let boss = Account::on(app, "b352_unlock", true).await;
+        assert_eq!(unlock(boss.id).await["was_locked"], true);
+        account.forget_attempts().await;
+        browser
+            .sign_in(&account.name, PASSWORD, "")
+            .await
+            .goes_to(VERIFY);
+        browser.type_code(&factor.code(0)).await.goes_to("/");
+        assert!(browser.signed_in().await);
+    });
+}
+
+/// A session is in the account's device list from the answer that made it, so
+/// ending the account's sessions ends one that made no request since. Signing
+/// in as somebody else over an open session is a sign in like any other.
+#[test]
+fn a_session_never_used_since_is_ended_too() {
+    run_test(async {
+        let app = app();
+        let account = Account::new("b352_idle").await;
+        let factor = account.enrol().await;
+        let mut thief = Browser::stopped(app, &account).await;
+        thief.type_code(&factor.code(0)).await.goes_to("/");
+        let ended = trovato_kernel::services::session_registry::end_user_sessions(
+            &app.state,
+            account.id,
+            None,
+            None,
+            "second_factor_reset",
+        )
+        .await;
+        assert_eq!(ended, 1);
+        assert!(!thief.signed_in().await);
+
+        let other = Account::new("b352_other").await;
+        let mut shared = Browser::new(app);
+        shared.sign_in(&other.name, PASSWORD, "").await.goes_to("/");
+        account.unspend().await;
+        shared
+            .sign_in(&account.name, PASSWORD, "")
+            .await
+            .goes_to(VERIFY);
+        shared.type_code(&factor.code(0)).await.goes_to("/");
+        for _ in 0..2 {
+            assert_eq!(shared.get("/user/profile").await.status, StatusCode::OK);
+        }
+        let of = |id| app.state.session_registry().list(id);
+        assert_eq!(of(account.id).await.unwrap().len(), 1);
+        assert!(of(other.id).await.unwrap().is_empty());
+    });
+}
+
 /// Codes tried from many addresses share the account's password limit.
 #[test]
 fn guesses_from_many_addresses_share_one_limit() {
@@ -1572,6 +1679,21 @@ fn an_administrator_resets_a_factor() {
         assert!(!account.has_factor().await);
         assert_eq!(passkeys(&account).await, 0);
         assert_eq!(account.events("passkey.revoked").await.len(), 1);
+
+        // With passkeys alone the button says what it does, and does it.
+        let mut back = Browser::new(app());
+        back.sign_in(&account.name, PASSWORD, "").await.goes_to("/");
+        register_passkey(&mut back).await;
+        let page = boss.get(&edit).await.html;
+        assert!(!page.contains("Reset second factor"), "{page}");
+        assert!(page.contains("Remove passkeys"), "{page}");
+        let form = common::form_in(&page, RESET_FORM).unwrap();
+        let asked = common::input_value_in(form, "remove_passkeys").unwrap();
+        let fields = common::form_fields(&page, RESET_FORM);
+        boss.post(&reset, format!("{fields}&remove_passkeys={asked}"))
+            .await
+            .goes_to(&edit);
+        assert_eq!(passkeys(&account).await, 0);
     });
 }
 

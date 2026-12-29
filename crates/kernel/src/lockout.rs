@@ -20,6 +20,9 @@
 //! was typed. So whoever holds the *account* ([`LockoutService::clear_account`],
 //! [`LockoutService::account_locks`]) works on both, in the account's own
 //! tenant.
+//!
+//! Wrong codes of a second factor are counted under a third name too
+//! ([`code_name`]), which a new password does not clear.
 
 use std::collections::HashMap;
 
@@ -211,9 +214,25 @@ impl LockoutService {
     ///
     /// When Redis cannot be reached; some of the keys may then be cleared.
     pub async fn clear_account(&self, user: &User) -> Result<bool> {
+        let passwords = self.clear_passwords(user).await?;
+        Ok(self.clear_names(user, &[code_name(user.id)]).await? || passwords)
+    }
+
+    /// [`Self::clear_account`] for what wrong passwords left. The count of
+    /// wrong codes stays: whoever can set a new password, from the account's
+    /// mailbox say, has not shown the second factor.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::clear_account`].
+    pub async fn clear_passwords(&self, user: &User) -> Result<bool> {
+        self.clear_names(user, &typed_forms(user)).await
+    }
+
+    async fn clear_names(&self, user: &User, names: &[String]) -> Result<bool> {
         crate::tenant_scope::scope(scope_of(user), async {
             let mut locked = false;
-            for typed in typed_forms(user) {
+            for typed in names {
                 let mut conn = self.conn().await?;
                 let everywhere: bool = conn
                     .exists(lockout_key(typed))
@@ -257,10 +276,10 @@ impl LockoutService {
         let mut keys: Vec<(Uuid, String, String, String)> = Vec::new();
         for user in users {
             crate::tenant_scope::scope(scope_of(user), async {
-                for typed in typed_forms(user) {
+                for typed in typed_forms(user).into_iter().chain([code_name(user.id)]) {
                     // The name part every address's key ends with.
-                    let name = normalize(typed);
-                    keys.push((user.id, lockout_key(typed), ips_key(typed), name));
+                    let name = normalize(&typed);
+                    keys.push((user.id, lockout_key(&typed), ips_key(&typed), name));
                 }
             })
             .await;
@@ -386,8 +405,17 @@ fn pair_lockout_key_of(name: &str, client_ip: &str) -> String {
 
 /// What a person may type to sign in as `user`: the username, and the email
 /// address when there is one.
-fn typed_forms(user: &User) -> impl Iterator<Item = &str> {
-    std::iter::once(user.name.as_str()).chain(user.mail_address())
+fn typed_forms(user: &User) -> Vec<String> {
+    std::iter::once(user.name.as_str())
+        .chain(user.mail_address())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The name an account's wrong codes are counted under, beside the names it
+/// signs in with. No username holds a colon followed by an account's id.
+pub(crate) fn code_name(user: Uuid) -> String {
+    format!("second-factor:{user}")
 }
 
 /// The scope of a request on `user`'s own host, whose keys theirs are.

@@ -384,7 +384,9 @@ sign in then asks for its code (`routes/sign_in.rs`). *Invariants at sign in:*
   together.
 - A wrong code counts toward the account's lock and its `password` limit. Failed
   attempts are cleared, the login recorded and `auth.login_succeeded` sent only
-  once the session exists, so a right password resets nothing.
+  once the session is stored, so a right password resets nothing. Wrong codes are
+  also counted under a name of their own, which a new password (recovery, a reset
+  link) and an unlock of one's own account leave alone.
 - An account whose factor this server cannot check (`ENCRYPTION_KEY` missing or
   another one) is refused and the log says why.
 - A passkey asks for no code. JSON sign in answers 401 `second_factor_required`
@@ -400,8 +402,10 @@ removes it, spent in the same transaction; every checked code counts in the
 account's `password` limit, refused when Redis cannot be read; no form tap is
 handed a typed code (`Form::rendered_inputs`); starting a setup asks for the
 account's current password, when it has one. *Known:* an account without a password
-is not asked for one, and registering a passkey asks for none, so whoever holds an
-open session of such an account can add a way in of their own. Guesses are bounded by
+is not asked for one, so whoever holds an open session of it can set a factor up.
+Registering a passkey asks for neither a password nor a code, on any account: whoever
+holds an open session of one can add a passkey of their own and later sign in with it
+without a code. It stays until it is revoked, or removed with a second factor reset. Guesses are bounded by
 the lock and by 5 a minute for an account, with no daily limit. API tokens and OAuth
 clients have no second factor of their own.
 

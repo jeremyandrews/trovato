@@ -84,19 +84,23 @@ fn unlock() -> Tool {
     Tool::new(
         USER_UNLOCK,
         "Unlock an account's sign in",
-        "Clear the lock that too many wrong passwords put on an account, for every address and \
-         for both the username and the email address, so the right password works again at once. \
-         Says whether there was a lock. The password is not changed.",
+        "Clear the lock that too many wrong passwords or codes put on an account, for every \
+         address and for both the username and the email address, so the right password works \
+         again at once. Wrong codes stay counted when the account is the caller's own. Says \
+         whether there was a lock. The password is not changed.",
         Effect::Write,
         ADMINISTER_USERS,
         |ctx: ToolContext, input: AccountInput| async move {
             let target = account(&ctx, input.id).await?;
-            let was_locked = ctx
-                .state
-                .lockout()
-                .clear_account(&target)
-                .await
-                .map_err(internal)?;
+            let lockout = ctx.state.lockout();
+            // Nobody gives themselves more guesses at their own second factor:
+            // a token of theirs may be all the caller holds.
+            let was_locked = if target.id == ctx.user.id {
+                lockout.clear_passwords(&target).await
+            } else {
+                lockout.clear_account(&target).await
+            }
+            .map_err(internal)?;
             if was_locked {
                 // Best effort, as an event with no stored change behind it is
                 // written: the lock was in Redis and is gone.

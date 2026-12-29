@@ -274,12 +274,14 @@ another site answers there exactly as one that does not exist.
 
 ### Unlocking a sign in
 
-Too many wrong passwords lock an account for up to 15 minutes. The People list
+Too many wrong passwords or codes lock an account for up to 15 minutes. The People list
 and the account's edit page then say until when, with an **Unlock** button for
 whoever may edit the account. It clears the lock for the username and the email
 address, from every address, and is recorded in the audit trail as
-`user.unlocked`. Setting a new password clears the lock too, by every way there
-is to set one. From a shell: `trovato user unlock <username> [--site <site>]`.
+`user.unlocked`. Setting a new password clears a lock from wrong passwords too, by
+every way there is to set one. It does not clear one from wrong two-factor codes,
+and nobody can unlock their own account from that one: it ends after 15 minutes, or
+another administrator clears it. From a shell: `trovato user unlock <username> [--site <site>]`.
 
 ### Resetting a second factor
 

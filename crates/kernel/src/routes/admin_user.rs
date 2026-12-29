@@ -639,7 +639,10 @@ async fn add_factor_reset(
     }
     let mut form = crate::form::Form::new(USER_FACTOR_FORM_ID)
         .action(format!("/admin/people/{id}/second-factor/reset"));
-    if passkeys > 0 {
+    if !factor {
+        // Only passkeys: removing them is all there is to ask.
+        form = form.element("remove_passkeys", FormElement::hidden().default_value("1"));
+    } else if passkeys > 0 {
         form = form.element(
             "remove_passkeys",
             FormElement::checkbox()
@@ -654,9 +657,13 @@ async fn add_factor_reset(
     }
     let form = form.element(
         "op",
-        FormElement::submit("Reset second factor")
-            .attribute("class", "button--danger")
-            .weight(10),
+        FormElement::submit(if factor {
+            "Reset second factor"
+        } else {
+            "Remove passkeys"
+        })
+        .attribute("class", "button--danger")
+        .weight(10),
     );
     let html = admin_form::render_in(state, session, viewer, text, form, &[]).await?;
     context.insert("factor_form", &html);

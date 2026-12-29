@@ -145,6 +145,11 @@ pub(super) async fn failure(state: &AppState, ip: &str) -> Response {
                 .detail("method", "external"),
         )
         .await;
+    not_completed()
+}
+
+/// The answer to an external sign in that failed.
+fn not_completed() -> Response {
     crate::error::AppError::with_status(
         axum::http::StatusCode::UNAUTHORIZED,
         "External sign in could not be completed.",
@@ -259,6 +264,7 @@ async fn callback(
         Ok(Finished::Unavailable) => {
             crate::error::AppError::forbidden(LoginError::Unavailable.message()).into_response()
         }
+        Ok(Finished::Recorded) => not_completed(),
         Err(_) => failure(&state, &ip.0).await,
     }
 }
@@ -296,6 +302,8 @@ enum Finished {
     At(String),
     /// The account has a second factor this server cannot check.
     Unavailable,
+    /// The server failed, and `sign_in` recorded that: no failed attempt.
+    Recorded,
 }
 
 async fn finish(
@@ -401,7 +409,7 @@ async fn finish(
         let decided = match sign_in::decide(state, user, asked, client).await {
             Ok(decided) => decided,
             Err(LoginError::Unavailable) => return Ok(Finished::Unavailable),
-            Err(_) => anyhow::bail!("sign in failed"),
+            Err(_) => return Ok(Finished::Recorded),
         };
         let to_link = linked.is_none() || identity.refresh_ciphertext.is_some();
         return match decided {
@@ -410,10 +418,10 @@ async fn finish(
                     let matching = linked.is_none().then_some(identity.email.as_str());
                     link(state.db(), key, &identity, id, matching).await?;
                 }
-                let signed_in = sign_in::sign_in(state, session, *cleared, client)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("session failed"))?;
-                Ok(Finished::At(signed_in.destination))
+                match sign_in::sign_in(state, session, *cleared, client).await {
+                    Ok(signed_in) => Ok(Finished::At(signed_in.destination)),
+                    Err(_) => Ok(Finished::Recorded),
+                }
             }
             // Linked by `complete_local` once the code is right: an identity
             // is not tied to an account on half a sign in.
