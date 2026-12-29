@@ -804,6 +804,7 @@ impl AppState {
             let mut lock = crate::migrate::MigrationLock::acquire(&db).await?;
             lock.set_policy(crate::migrate::Policy::default()).await?;
             let applied = crate::migrate::run_plugins(&mut lock, &enabled_discovered).await?;
+            crate::release::record_at_start(lock.conn()).await?;
             lock.release().await?;
             if !applied.is_empty() {
                 // The servers already running read the functions again too.

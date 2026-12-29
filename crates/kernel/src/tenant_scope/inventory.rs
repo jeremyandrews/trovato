@@ -1097,6 +1097,13 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
+        name: "trovato_release",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
         name: "url_alias",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,

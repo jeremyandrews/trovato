@@ -18,7 +18,7 @@ use axum::http::{HeaderValue, Method};
 use clap::{Parser, Subcommand};
 use tower_http::cors::CorsLayer;
 use tower_sessions::cookie::SameSite;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
@@ -256,6 +256,14 @@ enum Commands {
         /// List what would be applied; change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Say whether this release may migrate the schema, and exit nonzero
+        /// when it may not; change nothing.
+        #[arg(long, conflicts_with_all = ["status", "dry_run"])]
+        check: bool,
+        /// Every server is stopped: migrate a schema that is more than one
+        /// release behind, within one major version. Take a backup first.
+        #[arg(long, conflicts_with_all = ["status", "dry_run"])]
+        servers_stopped: bool,
         /// Seconds a migration statement may wait for a table lock before it
         /// fails and is tried again; 0 waits forever.
         #[arg(long, default_value_t = migrate::Policy::default().lock_timeout.as_secs())]
@@ -1369,6 +1377,8 @@ async fn main() -> Result<()> {
         Some(Commands::Migrate {
             status,
             dry_run,
+            check,
+            servers_stopped,
             lock_timeout,
             lock_attempts,
             retry_backoff_ms,
@@ -1378,7 +1388,13 @@ async fn main() -> Result<()> {
                 attempts: lock_attempts.max(1),
                 backoff: std::time::Duration::from_millis(retry_backoff_ms),
             };
-            run_migrate_command(status, dry_run, policy).await
+            let look = match (status, dry_run, check) {
+                (true, _, _) => Some(MigrateLook::Status),
+                (_, true, _) => Some(MigrateLook::DryRun),
+                (_, _, true) => Some(MigrateLook::Check),
+                _ => None,
+            };
+            run_migrate_command(look, servers_stopped, policy).await
         }
         Some(Commands::Generate {
             demo: Some(demo),
@@ -1586,12 +1602,23 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
     outcome
 }
 
+/// The forms of `trovato migrate` that only read the schema.
+enum MigrateLook {
+    Status,
+    DryRun,
+    Check,
+}
+
 /// `trovato migrate`: the migration step of an upgrade, run before new
 /// servers start (`docs/design/upgrades-and-probes.md` §1).
-async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Policy) -> Result<()> {
+async fn run_migrate_command(
+    look: Option<MigrateLook>,
+    servers_stopped: bool,
+    policy: migrate::Policy,
+) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
 
-    if status || dry_run {
+    if let Some(look) = look {
         // No lock and no writes, so a report never waits on, or blocks, a run.
         let report = migrate::read_report(
             &config.database_url,
@@ -1600,11 +1627,12 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
             &config.disabled_plugins,
         )
         .await?;
-        if status {
-            print!("{}", report.render_status());
-        } else {
-            print!("{}", report.render_dry_run());
-        }
+        let text = match look {
+            MigrateLook::Status => report.render_status(),
+            MigrateLook::DryRun => report.render_dry_run(),
+            MigrateLook::Check => report.check(servers_stopped)?,
+        };
+        print!("{text}");
         return Ok(());
     }
 
@@ -1615,6 +1643,7 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
         db::migrator(),
         &config.plugin_path(),
         &config.disabled_plugins,
+        servers_stopped,
     )
     .await?;
     lock.release().await?;
@@ -2334,6 +2363,8 @@ async fn wait_for_schema(
     tokio::pin!(signal);
     let mut last_reason = String::new();
     loop {
+        // Waiting does not help: only another release can serve here.
+        let mut refused = false;
         let report = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             migrate::read_report(
@@ -2348,7 +2379,9 @@ async fn wait_for_schema(
             Ok(Ok(report)) if report.ready() => return Ok(Some(waiting)),
             Ok(Ok(report)) => {
                 let mut reason = format!("{} migration(s) pending", report.pending());
-                for problem in report.problems() {
+                let problems = report.problems();
+                refused = !problems.is_empty();
+                for problem in problems {
                     reason.push_str("; ");
                     reason.push_str(&problem);
                 }
@@ -2358,7 +2391,11 @@ async fn wait_for_schema(
             Err(_) => "PostgreSQL did not answer within 5 seconds".to_string(),
         };
         if reason != last_reason {
-            warn!(%reason, "Not ready: waiting for `trovato migrate`");
+            if refused {
+                error!(%reason, "Not ready: this release cannot use the schema");
+            } else {
+                warn!(%reason, "Not ready: waiting for `trovato migrate`");
+            }
             last_reason = reason;
         }
         tokio::select! {

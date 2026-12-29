@@ -38,9 +38,11 @@ pub async fn create_pool(config: &Config) -> Result<PgPool> {
 ///
 /// Accepts applied migrations this binary does not know unless one is marked
 /// incompatible (`crate::migrate::run_kernel`), so an older binary starts on a
-/// schema a newer release migrated.
+/// schema a newer release migrated. Refuses a schema more than one release
+/// behind, as `trovato migrate` does (`crate::release`).
 pub async fn run_migrations(pool: &PgPool) -> Result<()> {
     let mut lock = crate::migrate::MigrationLock::acquire(pool).await?;
+    crate::release::check_at_start(lock.conn()).await?;
     lock.set_policy(crate::migrate::Policy::default()).await?;
     crate::migrate::run_kernel(&mut lock, &MIGRATOR)
         .await

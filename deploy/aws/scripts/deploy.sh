@@ -23,6 +23,12 @@ digest="${image##*@sha256:}"
 export IMAGE="$image" RELEASE="${digest:0:12}"
 job="migrate-$RELEASE"
 
+echo "== checking that $image may migrate the schema"
+says="$(ask_image "$site" "$image" check '"migrate", "--check"')" ||
+    die "$image may not migrate $site's schema (above); nothing has changed. If it skips releases, deploy each one named above in order, or stop the site and migrate first (README, Deploying and rolling back)"
+floor="$(sed -n 's/^Rollback floor: //p' <<<"$says")"
+[[ -n "$floor" ]] || die "$image did not say its rollback floor; nothing has changed"
+
 echo "== migrating with $image"
 # A Job that failed before is deleted, so a retry of the same release runs
 # the migrations again instead of reporting the old failure.
@@ -61,6 +67,10 @@ else
         "$AWS_DIR/scripts/mail-setup.sh" "$site" "$image"
     fi
     kubectl apply -f "$dir/50-deployment.yaml"
+fi
+# The newest security release this one contains, for rollback.sh.
+if [[ "$floor" != none ]]; then
+    kubectl -n "$site" annotate deployment/trovato "trovato.io/rollback-floor=$floor" --overwrite >/dev/null
 fi
 # A new release ends any rollback that stopped half way (rollback.sh).
 kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" trovato.io/rolling-back-from- --overwrite

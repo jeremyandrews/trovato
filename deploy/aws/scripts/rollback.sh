@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Put the previous image of one site back (BG10): the schema stays, because
 # every migration keeps the previous release working (expand, then
-# contract). Never roll the schema back.
+# contract). Never roll the schema back. A release older than the newest
+# security release deployed here (deploy.sh records it) is refused.
 #
 #   deploy/aws/scripts/rollback.sh <site>                       # the release before this one
 #   deploy/aws/scripts/rollback.sh <site> <image@sha256:digest> # a named image
@@ -24,6 +25,14 @@ if [[ -z "$image" ]]; then
     [[ -n "$image" ]] || die "$site has no previous image recorded; name one: $0 $site <image@sha256:digest>"
 fi
 [[ "$image" == *@sha256:* ]] || die "name the image by digest"
+floor="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.metadata.annotations.trovato\.io/rollback-floor}')"
+if [[ -n "$floor" ]]; then
+    says="$(ask_image "$site" "$image" version '"--version"')" || die "could not ask $image which release it is; nothing has changed"
+    release="${says##* }"
+    [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "$image did not say which release it is; nothing has changed"
+    [[ "$(printf '%s\n' "$floor" "$release" | sort -V | head -n 1)" == "$floor" ]] ||
+        die "$image is release $release, and $floor fixed a security hole that it would reopen. Nothing has changed. Go forward instead: deploy a release from $floor on, with the fix, with deploy.sh"
+fi
 running="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 if [[ "$running" == "$image" ]]; then
     # A rollback that stopped (a rollout that timed out, an interrupted run)

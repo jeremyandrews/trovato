@@ -1186,7 +1186,7 @@ case "$1 $2" in
     esac ;;
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
   "get secret") printf token | openssl base64 -A ;;
-  "logs job/check-"*) cat "$s/check-says" ;;
+  "logs job/check-"*) cat "$s/check-says" 2>/dev/null || echo "Rollback floor: none" ;;
   "logs job/version-"*) cat "$s/version-says" ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
@@ -1234,7 +1234,6 @@ chmod +x "$WORK/dep/bin/kubectl"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
 mkdir -p "$WORK/dep/sites/site" "$WORK/dep/state"
 printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  backoffLimit: 3\n  image: ${IMAGE}\n  command: ["./trovato", "migrate"]\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
-echo "Rollback floor: none" > "$WORK/dep/state/check-says"
 printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/site/50-deployment.yaml"
 V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -1355,7 +1354,8 @@ expect "floor: and is recorded on the Deployment" 0 grep -qx 1.9.0 "$WORK/dep/st
 dep_state floor
 echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
 expect "floor: a rollback to the release before it is refused" 1 dep rollback.sh site
-expect "floor: and says what to do instead" 0 grep -q "deploy.sh" "$WORK/out"
+cp "$WORK/out" "$WORK/dep/says"
+expect "floor: and says what to do instead" 0 grep -q "Go forward instead" "$WORK/dep/says"
 dep_state below
 has "floor: and leaves the running image" "$WORK/dep/below" "image: $V3"
 expect "floor: and changes nothing" 1 grep -qE "log: (set image|cost|rolling back)" "$WORK/dep/below"
