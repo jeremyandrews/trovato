@@ -5804,7 +5804,7 @@ impl ItemService {
         }
         if tag {
             if decide::step_stage(&facts).is_none() {
-                self.tag_access_facts(item, user, &mut facts).await?;
+                self.tag_access_facts(item, user, &mut facts, None).await?;
             }
             return Ok(facts);
         }

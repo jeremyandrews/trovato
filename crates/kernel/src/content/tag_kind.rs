@@ -110,9 +110,6 @@ const EDIT_ATTEMPTS: usize = 3;
 /// The longest slug, as `category_tag.slug` holds.
 const SLUG_MAX: usize = 120;
 
-/// How many numbered slugs past the label's own a new tag tries.
-const SLUG_TRIES: usize = 100;
-
 // ---------------------------------------------------------------------------
 // What is written and read
 // ---------------------------------------------------------------------------
@@ -132,6 +129,10 @@ pub struct NewTag {
     pub weight: Option<i16>,
     /// Its parents, tags of the same category.
     pub parent_ids: Vec<Uuid>,
+    /// The key of the owner route the writer came by, for a category a
+    /// plugin owns: what `tap_vocabulary_owner_access` resolves to the
+    /// category's owner, as on that route. `None` asks with the stored owner id.
+    pub owner_key: Option<String>,
 }
 
 /// An edit of a tag: what is `None` stays as it is, as for a tag of
@@ -148,6 +149,8 @@ pub struct TagChange {
     pub weight: Option<i16>,
     /// The parents, all of them.
     pub parent_ids: Option<Vec<Uuid>>,
+    /// The owner route's key, as [`NewTag::owner_key`].
+    pub owner_key: Option<String>,
 }
 
 /// A tag item, with the values a tag of `category_tag` has.
@@ -177,9 +180,9 @@ pub struct TagItem {
 /// label and id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TagCursor {
-    /// The weight as the order reads it, which an import may have stored
-    /// with a fraction.
-    pub weight: f64,
+    /// The weight as the order reads it, a decimal number in its exact
+    /// text: an import may have stored one with a fraction no float holds.
+    pub weight: String,
     /// The label.
     pub label: String,
     /// The id.
@@ -261,12 +264,12 @@ pub fn by_slug_sql() -> String {
 /// last column is the weight the order read, for the cursor.
 pub fn in_order_sql(after: bool) -> String {
     let past = if after {
-        format!(" AND ({WEIGHT_SQL}, i.title, i.id) > ($4::numeric, $5::text, $6::uuid)")
+        format!(" AND ({WEIGHT_SQL}, i.title, i.id) > ($4::text::numeric, $5::text, $6::uuid)")
     } else {
         String::new()
     };
     format!(
-        "SELECT {}, {WEIGHT_SQL}::float8 FROM item i \
+        "SELECT {}, {WEIGHT_SQL}::text FROM item i \
          WHERE i.category_id = $2 AND i.tenant_id = $1 AND i.kind = 2{past} \
          ORDER BY {WEIGHT_SQL}, i.title, i.id LIMIT $3",
         columns()
@@ -377,17 +380,31 @@ async fn lock_category_of(
     conn: &mut PgConnection,
     id: Uuid,
 ) -> Result<Option<(String, Uuid, i16)>> {
-    sqlx::query_as(
+    sqlx::query_as(AssertSqlSafe(format!(
         "SELECT c.id, i.tenant_id, c.hierarchy FROM item i \
          JOIN category c ON c.id = i.category_id \
               AND (c.tenant_id = i.tenant_id OR c.tenant_id = $2) \
-         WHERE i.id = $1 FOR NO KEY UPDATE OF c",
-    )
+         WHERE i.id = $1{} FOR NO KEY UPDATE OF c",
+        crate::tenant_scope::sql_filter("i.tenant_id")
+    )))
     .bind(id)
     .bind(DEFAULT_TENANT_ID)
     .fetch_optional(conn)
     .await
     .context("failed to lock the tag's category")
+}
+
+/// Lock the category of the stored tag item `id`, when it is one, before
+/// any lock on the item's own row: the order every tag write takes, so a
+/// writer that locks the row first (config import) never waits on an edit
+/// that holds the category while the edit waits on it. Nothing for any other
+/// item.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn lock_category_first(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    lock_category_of(conn, id).await.map(|_| ())
 }
 
 /// The parent edges of one write of the tag row `new`
@@ -464,11 +481,12 @@ pub(crate) async fn row_effects(
                  SELECT unnest($1::uuid[]) \
                  UNION \
                  SELECT unnest(ARRAY(SELECT e.parent_id FROM item_tag_parent e \
-                                     WHERE e.tag_id = up.id)) FROM up \
+                                     WHERE e.tag_id = up.id AND e.tenant_id = $3)) FROM up \
              ) SELECT EXISTS (SELECT 1 FROM up WHERE id = $2)",
         )
         .bind(&ids)
         .bind(new.id)
+        .bind(tenant)
         .fetch_one(&mut *conn)
         .await
         .context("failed to read the tag's ancestors")?;
@@ -482,25 +500,41 @@ pub(crate) async fn row_effects(
 /// The tags `children` lost a parent with its item, whose delete
 /// ([`Item::delete_in`], every delete's) took their edges: each one's `parent`
 /// field, the source the edges are an index of, becomes the parents its edges
-/// still name, whatever shape it held them in.
+/// still name, whatever shape it held them in. Each change is a version of
+/// the child, made current, as every write of an item's words is: the
+/// child's current revision holds what its row holds, and an edit expecting
+/// the revision from before the delete is refused.
 ///
 /// # Errors
 ///
-/// The statement's failure.
+/// A statement's failure.
 pub(crate) async fn forget_parent(conn: &mut PgConnection, children: &[Uuid]) -> Result<()> {
-    sqlx::query(
+    let changed: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
         "UPDATE item c SET fields = CASE \
              WHEN EXISTS (SELECT 1 FROM item_tag_parent e WHERE e.tag_id = c.id) \
-             THEN jsonb_set(c.fields, '{parent}', \
+             THEN jsonb_set(c.fields, '{{parent}}', \
                   (SELECT jsonb_agg(e.parent_id::text ORDER BY e.parent_id) \
                    FROM item_tag_parent e WHERE e.tag_id = c.id)) \
              ELSE c.fields - 'parent' END \
-         WHERE c.id = ANY($1) AND c.kind = 2",
-    )
+         WHERE c.id = ANY($1) AND c.kind = 2{} RETURNING c.id",
+        crate::tenant_scope::sql_filter("c.tenant_id")
+    )))
     .bind(children)
-    .execute(conn)
+    .fetch_all(&mut *conn)
     .await
     .context("failed to drop a deleted tag from its children's parents")?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let revisions: Vec<Uuid> = changed.iter().map(|_| Uuid::now_v7()).collect();
+    sqlx::query("SELECT keep_item_words($1, $2, $3, $4, TRUE)")
+        .bind(&changed)
+        .bind(&revisions)
+        .bind(chrono::Utc::now().timestamp())
+        .bind("A parent of this tag was deleted.")
+        .execute(conn)
+        .await
+        .context("failed to record the children's new parents as versions")?;
     Ok(())
 }
 
@@ -513,7 +547,8 @@ async fn write_edges(
 ) -> Result<()> {
     let ids: Vec<Uuid> = parents.iter().copied().collect();
     sqlx::query(
-        "WITH gone AS (DELETE FROM item_tag_parent WHERE tag_id = $1 AND NOT parent_id = ANY($2)) \
+        "WITH gone AS (DELETE FROM item_tag_parent WHERE tag_id = $1 AND tenant_id = $3 \
+                       AND NOT parent_id = ANY($2)) \
          INSERT INTO item_tag_parent (tag_id, parent_id, tenant_id) \
          SELECT $1, p, $3 FROM unnest($2::uuid[]) p ON CONFLICT DO NOTHING",
     )
@@ -531,11 +566,16 @@ async fn write_edges(
 /// lets a row that names the category (a tag of `category_tag`) be written
 /// meanwhile.
 async fn lock_category(conn: &mut PgConnection, id: &str) -> Result<()> {
-    sqlx::query("SELECT 1 FROM category WHERE id = $1 FOR NO KEY UPDATE")
-        .bind(id)
-        .execute(conn)
-        .await
-        .context("failed to lock the category")?;
+    sqlx::query(
+        "SELECT 1 FROM category WHERE id = $1 AND (tenant_id = $2 OR tenant_id = $3) \
+         FOR NO KEY UPDATE",
+    )
+    .bind(id)
+    .bind(crate::tenant_scope::write_tenant())
+    .bind(DEFAULT_TENANT_ID)
+    .execute(conn)
+    .await
+    .context("failed to lock the category")?;
     Ok(())
 }
 
@@ -558,6 +598,58 @@ fn slug_refusal(e: anyhow::Error) -> anyhow::Error {
     } else {
         e
     }
+}
+
+/// The weight a tag's stored fields hold, as [`columns`] reads it: a number
+/// in either stored shape, rounded into a smallint, 0 for anything else.
+fn stored_weight(fields: &Value) -> i16 {
+    let value = match fields.get(WEIGHT) {
+        Some(Value::Object(o)) => o.get("value"),
+        other => other,
+    };
+    let number = match value {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    // Clamped into the range first, so the cast is exact.
+    #[allow(clippy::cast_possible_truncation)]
+    number.map_or(0, |n| {
+        n.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+    })
+}
+
+/// The tag item `id` of this request's site as the term taps announce it
+/// ([`crate::gather::term_taps`]), with its site: what [`ItemService::tag`]
+/// reads, in one statement. `None` for an item that is no tag, or gone.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn term_row(pool: &sqlx::PgPool, id: Uuid) -> Result<Option<(TagItem, Uuid)>> {
+    type Row = (
+        Uuid,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        i16,
+        Vec<Uuid>,
+        i64,
+        i64,
+        Uuid,
+    );
+    let row: Option<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {}, i.tenant_id FROM item i WHERE i.id = $1 AND i.kind = 2 \
+         AND i.category_id IS NOT NULL{}",
+        columns(),
+        crate::tenant_scope::sql_filter("i.tenant_id")
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .context("failed to read a tag")?;
+    Ok(row.map(|r| (tag_of((r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8)), r.9)))
 }
 
 /// The fields of a tag's values, in the shapes the `tag` type stores.
@@ -598,20 +690,43 @@ impl ItemService {
         let Some(category) = Category::find_by_id(&self.inner.pool, id).await? else {
             return Ok(None);
         };
-        let tag_type: String = sqlx::query_scalar("SELECT tag_type FROM category WHERE id = $1")
-            .bind(id)
-            .fetch_one(&self.inner.pool)
-            .await
-            .context("failed to read the category's tag type")?;
+        let tag_type: String = sqlx::query_scalar(
+            "SELECT tag_type FROM category WHERE id = $1 AND (tenant_id = $2 OR tenant_id = $3)",
+        )
+        .bind(id)
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(DEFAULT_TENANT_ID)
+        .fetch_one(&self.inner.pool)
+        .await
+        .context("failed to read the category's tag type")?;
         Ok(Some((category, tag_type)))
+    }
+
+    /// The category of the tag item `id` on this request's site; `None` for
+    /// a row with none.
+    async fn category_of(&self, id: Uuid) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar::<_, Option<String>>(AssertSqlSafe(format!(
+                "SELECT category_id FROM item WHERE id = $1{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .bind(id)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .context("failed to read a tag's category")?
+            .flatten(),
+        )
     }
 
     /// Whether `user` may do `operation` on the tags of `category`, by the tag
     /// rule ([`crate::access::tag`]): the create check, which has no item.
+    /// `owner_key` is the owner route's key the writer came by
+    /// ([`NewTag::owner_key`]).
     pub async fn may_write_tags(
         &self,
         category: &Category,
         operation: &str,
+        owner_key: Option<&str>,
         user: &UserContext,
     ) -> bool {
         let mut facts = crate::access::AccessFacts {
@@ -629,13 +744,15 @@ impl ItemService {
                 owner_permission: false,
                 menu_permission: None,
                 target_viewable: false,
+                original: None,
             },
             stage: crate::access::StageFacts::live(),
             groups: crate::access::GroupAccessFacts::none(),
             plugins: Vec::new(),
         };
         if crate::access::decide::step_bypass(&facts).is_none() {
-            self.owner_facts(category, user, &mut facts).await;
+            self.owner_facts(category, user, &mut facts, owner_key)
+                .await;
         }
         crate::access::decide_item_access(&facts).allowed
     }
@@ -644,11 +761,18 @@ impl ItemService {
     /// plugin's owner owns it, whether the viewer holds the owner's declared
     /// permission, and the owner plugin's answer for the operation (a `view`
     /// asks `view`, anything else `administer terms`).
+    ///
+    /// A `view` names the owner by its stored id, as the category read routes
+    /// do. `administer terms` names it as its owner route does, by the route's
+    /// key, which the plugin resolves to an owner: `owner_key` when the writer
+    /// came by that route, else the stored id. Either way only a grant for the
+    /// owner the category names counts.
     pub(super) async fn owner_facts(
         &self,
         category: &Category,
         user: &UserContext,
         facts: &mut crate::access::AccessFacts,
+        owner_key: Option<&str>,
     ) {
         use crate::access::PluginVerdict;
         use crate::content::owned_vocabulary as owned;
@@ -667,16 +791,16 @@ impl ItemService {
             .as_deref()
             .is_some_and(|p| user.has_permission(p));
         let view = facts.operation == "view";
-        let operation = if view {
-            owned::VIEW
+        let (operation, key) = if view {
+            (owned::VIEW, owner_id)
         } else {
-            owned::ADMINISTER_TERMS
+            (owned::ADMINISTER_TERMS, owner_key.unwrap_or(owner_id))
         };
         let answer = owned::ask_owner(
             &self.inner.dispatcher,
             self.tap_state(user),
             owner,
-            owner_id,
+            key,
             operation,
             user,
         )
@@ -704,26 +828,20 @@ impl ItemService {
     }
 
     /// The tag rule's facts of the tag item `item` past the stage: its
-    /// category's owner facts ([`Self::owner_facts`]).
+    /// category's owner facts ([`Self::owner_facts`]), asked with `owner_key`.
     pub(super) async fn tag_access_facts(
         &self,
         item: &Item,
         user: &UserContext,
         facts: &mut crate::access::AccessFacts,
+        owner_key: Option<&str>,
     ) -> Result<()> {
-        let category: Option<String> =
-            sqlx::query_scalar("SELECT category_id FROM item WHERE id = $1")
-                .bind(item.id)
-                .fetch_optional(&self.inner.pool)
-                .await
-                .context("failed to read a tag's category")?
-                .flatten();
-        let category = match category {
+        let category = match self.category_of(item.id).await? {
             Some(id) => Category::find_by_id(&self.inner.pool, &id).await?,
             None => None,
         };
         match category {
-            Some(category) => self.owner_facts(&category, user, facts).await,
+            Some(category) => self.owner_facts(&category, user, facts, owner_key).await,
             // A tag whose category its site does not see is closed: as an
             // owned one with no answer and no permission.
             None => facts.item.tag_owned = true,
@@ -731,11 +849,40 @@ impl ItemService {
         Ok(())
     }
 
+    /// Whether `user` may do `operation` to the tag item `item`:
+    /// [`Self::check_access`], with the owner asked by `owner_key` when the
+    /// writer came by its owner route.
+    async fn may_tag(
+        &self,
+        item: &Item,
+        operation: &str,
+        owner_key: Option<&str>,
+        user: &UserContext,
+    ) -> Result<bool> {
+        // A tag is Live only; one in a stage is decided by the whole rule.
+        if owner_key.is_none() || item.stage_id != LIVE_STAGE_ID {
+            return self.check_access(item, operation, user).await;
+        }
+        let mut facts = crate::access::AccessFacts {
+            operation: operation.to_string(),
+            viewer: crate::access::ViewerFacts::of(user),
+            item: crate::access::ItemFacts::of(item),
+            stage: crate::access::StageFacts::live(),
+            groups: crate::access::GroupAccessFacts::none(),
+            plugins: Vec::new(),
+        };
+        if crate::access::decide::step_bypass(&facts).is_none() {
+            self.tag_access_facts(item, user, &mut facts, owner_key)
+                .await?;
+        }
+        Ok(crate::access::decide_item_access(&facts).allowed)
+    }
+
     /// A slug for `label` that no tag of `category` on this site has: the
-    /// label's own, else the first free of `label-1` to `label-100`; `None`
-    /// when the label slugifies to nothing or every one is taken. Read on
-    /// `conn` under the category's lock, so two tags made at once never pick
-    /// one slug.
+    /// label's own, else the first free of `label-1`, `label-2`, ..., as a
+    /// tag of `category_tag` gets one; `None` when the label slugifies to
+    /// nothing. Read on `conn` under the category's lock, so two tags made at
+    /// once never pick one slug. One statement for the slugs taken.
     async fn free_tag_slug(
         conn: &mut PgConnection,
         category: &str,
@@ -749,43 +896,50 @@ impl ItemService {
         if base.is_empty() {
             return Ok(None);
         }
-        let candidates: Vec<String> = std::iter::once(base.clone())
-            .chain((1..=SLUG_TRIES).map(|n| format!("{base}-{n}")))
+        let taken: std::collections::HashSet<String> =
+            sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
+                "SELECT {SLUG_SQL} FROM item i WHERE i.category_id = $2 AND i.tenant_id = $1 \
+                 AND ({SLUG_SQL} = $3 OR {SLUG_SQL} LIKE $3 || '-%')"
+            )))
+            .bind(crate::tenant_scope::write_tenant())
+            .bind(category)
+            .bind(&base)
+            .fetch_all(conn)
+            .await
+            .context("failed to read the slugs a category has")?
+            .into_iter()
             .collect();
-        let free: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT s FROM unnest($3::text[]) WITH ORDINALITY AS c(s, n) \
-             WHERE NOT EXISTS (SELECT 1 FROM item i WHERE i.category_id = $2 \
-                               AND i.tenant_id = $1 AND {SLUG_SQL} = c.s) \
-             ORDER BY n LIMIT 1"
-        )))
-        .bind(crate::tenant_scope::write_tenant())
-        .bind(category)
-        .bind(&candidates)
-        .fetch_optional(conn)
-        .await
-        .context("failed to find a free slug")?;
-        Ok(free)
+        if !taken.contains(&base) {
+            return Ok(Some(base));
+        }
+        Ok((1_u64..)
+            .map(|n| format!("{base}-{n}"))
+            .find(|candidate| !taken.contains(candidate)))
     }
 
     /// Make a tag item in `new.category_id`, with its parents, in one
     /// transaction.
     ///
-    /// `user` needs the tag rule's create ([`Self::may_write_tags`]). The
-    /// values are judged by the `tag` type's field checks, the parents by the
-    /// rules in [the module docs](self), the slug by its unique index.
-    /// Plugins hear of it through `tap_categories_term_insert`, after the
-    /// commit.
+    /// `user` needs the tag rule's create ([`Self::may_write_tags`]), and may
+    /// attach no file they may not view. The values are judged by the `tag`
+    /// type's field checks, the parents by the rules in [the module
+    /// docs](self), the slug by its unique index. Plugins hear of it through
+    /// `tap_categories_term_insert`, after the commit.
     ///
     /// # Errors
     ///
-    /// [`TagRefused`] or [`InvalidFieldValues`], with nothing written; or a
+    /// [`TagRefused`], [`InvalidFieldValues`] or
+    /// [`super::item_service::WriteDenied`], with nothing written; or a
     /// statement's failure.
     pub async fn create_tag(&self, new: NewTag, user: &UserContext) -> Result<TagItem> {
         Self::refuse_if_too_deep()?;
         let Some((category, tag_type)) = self.tag_category(&new.category_id).await? else {
             return Err(TagRefused::CategoryNotFound.into());
         };
-        if !self.may_write_tags(&category, "create", user).await {
+        if !self
+            .may_write_tags(&category, "create", new.owner_key.as_deref(), user)
+            .await
+        {
             return Err(TagRefused::Denied.into());
         }
         // A slug from the label is chosen under the category's lock, below.
@@ -807,12 +961,14 @@ impl ItemService {
                     status: Some(1),
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
         if kind.as_deref() != Some(TAG_KIND) {
             return Err(TagRefused::NoTagType.into());
         }
+        self.authorize_new_file_references(None, &refs, user)
+            .await?;
         let id = Uuid::now_v7();
         let mut tx = self
             .inner
@@ -892,7 +1048,8 @@ impl ItemService {
     ///
     /// # Errors
     ///
-    /// [`TagRefused`] or [`InvalidFieldValues`], with nothing written; or a
+    /// [`TagRefused`], [`InvalidFieldValues`] or
+    /// [`super::item_service::WriteDenied`], with nothing written; or a
     /// statement's failure.
     pub async fn update_tag(
         &self,
@@ -931,65 +1088,90 @@ impl ItemService {
         let Some(item) = self.load(id).await?.filter(|i| i.kind == TAG_CODE) else {
             return Ok(None);
         };
-        let Some(stored) = self.tag(id).await? else {
+        if self.tag(id).await?.is_none() {
             return Ok(None);
-        };
+        }
         if item.stage_id != LIVE_STAGE_ID {
             return Err(super::kind::LiveOnly {
                 kind: TAG_KIND.to_string(),
             }
             .into());
         }
-        if !self.check_access(&item, "update", user).await? {
+        if !self
+            .may_tag(&item, "update", change.owner_key.as_deref(), user)
+            .await?
+        {
             return Err(TagRefused::Denied.into());
         }
-        let label = change.label.clone().unwrap_or_else(|| stored.label.clone());
-        let description = change.description.clone().or(stored.description.clone());
-        let slug = match &change.slug {
-            Some(s) if s.is_empty() => None,
-            Some(s) => Some(s.clone()),
-            None => stored.slug.clone(),
-        };
-        let weight = change.weight.unwrap_or(stored.weight);
-        let parents = change
-            .parent_ids
-            .clone()
-            .unwrap_or_else(|| stored.parent_ids.clone());
-        // The tag's other fields (of a site's own tag type) stay as stored.
-        let mut fields = item.fields.clone();
-        if let Some(map) = fields.as_object_mut() {
-            for name in [DESCRIPTION, SLUG, PARENT] {
-                map.remove(name);
+        let label = change.label.clone().unwrap_or_else(|| item.title.clone());
+        // The change, made of whichever stored fields it is written over: the
+        // ones read here, or the locked row's when another write came between.
+        // The tag's other fields (of a site's own tag type) stay as stored, and
+        // parents the change does not name are the stored ones: a parent
+        // deleted meanwhile is not written back.
+        let edited = |stored: &Value| -> Value {
+            let stored_tag = |name: &str| -> Option<String> {
+                match stored.get(name) {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::Object(o)) => o.get("value")?.as_str().map(str::to_string),
+                    _ => None,
+                }
+            };
+            let description = change
+                .description
+                .clone()
+                .or_else(|| stored_tag(DESCRIPTION));
+            let slug = match &change.slug {
+                Some(s) if s.is_empty() => None,
+                Some(s) => Some(s.clone()),
+                None => stored_tag(SLUG),
+            };
+            let weight = change.weight.unwrap_or_else(|| stored_weight(stored));
+            let parents: Vec<Uuid> = match &change.parent_ids {
+                Some(parents) => parents.clone(),
+                None => parents_in(stored)
+                    .map(|p| p.into_iter().collect())
+                    .unwrap_or_default(),
+            };
+            let mut fields = stored.clone();
+            if !fields.is_object() {
+                fields = json!({});
             }
-        }
-        if let (Some(map), Value::Object(values)) = (
-            fields.as_object_mut(),
-            fields_of(description.as_deref(), slug.as_deref(), weight, &parents),
-        ) {
-            map.extend(values);
-        }
-        // Parents the change does not name are the ones stored when it
-        // writes, read under the category's lock: a parent deleted meanwhile
-        // is not written back.
-        let keep = change.parent_ids.is_none();
-        self.write_tag_item(&item, label, fields, item.current_revision_id, keep)
+            if let Some(map) = fields.as_object_mut() {
+                for name in [DESCRIPTION, SLUG, PARENT, WEIGHT] {
+                    map.remove(name);
+                }
+                if let Value::Object(values) =
+                    fields_of(description.as_deref(), slug.as_deref(), weight, &parents)
+                {
+                    map.extend(values);
+                }
+            }
+            fields
+        };
+        self.write_tag_item(&item, label, edited, item.current_revision_id, user)
             .await?;
         Ok(Some(()))
     }
 
-    /// Write the tag item `item` with `title` and `fields`, judged as any
-    /// edit, under its category's lock and while it is at revision `expected`
-    /// (`RevisionChanged` otherwise). With `keep_parents`, the `parent` field
-    /// written is the tag's parents as stored once the lock is held.
+    /// Write the tag item `item` with `title` and the fields `edited` makes
+    /// of the stored ones, judged as any edit, under its category's lock and
+    /// while it is at revision `expected` (`RevisionChanged` otherwise).
+    ///
+    /// The fields are judged before the transaction, and again in it against
+    /// the locked row, as every edit is: when another write changed the row
+    /// meanwhile, `edited` builds on what it stored. `user` may attach no
+    /// file they may not view.
     async fn write_tag_item(
         &self,
         item: &Item,
         title: String,
-        mut fields: Value,
+        edited: impl Fn(&Value) -> Value,
         expected: Option<Uuid>,
-        keep_parents: bool,
+        user: &UserContext,
     ) -> Result<()> {
-        let (refs, _, _, _) = self
+        let mut fields = edited(&item.fields);
+        let (refs, check, _, _) = self
             .checked_file_references(
                 &item.item_type,
                 Some(&mut fields),
@@ -1000,19 +1182,29 @@ impl ItemService {
                     status: Some(1),
                     stored_status: Some(item.status),
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
-        let category: Option<String> =
-            sqlx::query_scalar("SELECT category_id FROM item WHERE id = $1")
-                .bind(item.id)
-                .fetch_optional(&self.inner.pool)
-                .await
-                .context("failed to read a tag's category")?
-                .flatten();
-        let Some(category) = category else {
+        let had = super::file_refs::extract_file_references(&item.fields, check.definitions());
+        self.authorize_new_file_references(Some((item.id, &had)), &refs, user)
+            .await?;
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a tag edit")?;
+        // The category first, then the tag's own row: the order every tag
+        // write takes.
+        if lock_category_of(&mut tx, item.id).await?.is_none() {
             return Err(TagRefused::NoCategory.into());
+        }
+        let Some(current) = Item::lock_row(&mut tx, item.id).await? else {
+            return Ok(());
         };
+        if current.fields != item.fields {
+            fields = edited(&current.fields);
+        }
         let input = UpdateItem {
             title: Some(title),
             status: None,
@@ -1024,31 +1216,6 @@ impl ItemService {
             author_id: None,
             created: None,
         };
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a tag edit")?;
-        lock_category(&mut tx, &category).await?;
-        let mut input = input;
-        if keep_parents {
-            let held: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT parent_id FROM item_tag_parent WHERE tag_id = $1 ORDER BY parent_id",
-            )
-            .bind(item.id)
-            .fetch_all(&mut *tx)
-            .await
-            .context("failed to read a tag's parents")?;
-            if let Some(map) = input.fields.as_mut().and_then(Value::as_object_mut) {
-                if held.is_empty() {
-                    map.remove(PARENT);
-                } else {
-                    let ids: Vec<String> = held.iter().map(Uuid::to_string).collect();
-                    map.insert(PARENT.to_string(), json!(ids));
-                }
-            }
-        }
         let found = Item::update_in(
             &mut tx,
             item.id,
@@ -1057,7 +1224,7 @@ impl ItemService {
             Some(&refs),
             None,
             None,
-            None,
+            Some(&check),
             None,
             expected,
         )
@@ -1076,7 +1243,8 @@ impl ItemService {
 
     /// [`Self::update`] of a tag item: refused in a stage, else its title and
     /// fields written as a tag edit, at the revision `expected` when one is
-    /// given ([`Self::update_expecting`]).
+    /// given ([`Self::update_expecting`]). The fields `user` may not edit are
+    /// kept as stored, as for every item ([`Self::gate_field_writes_for`]).
     pub(super) async fn update_tag_item(
         &self,
         id: Uuid,
@@ -1097,20 +1265,28 @@ impl ItemService {
         let Some(item) = self.load(id).await? else {
             return Ok(None);
         };
-        if !self.check_access(&item, "update", user).await? {
+        if !self.may_tag(&item, "update", None, user).await? {
             return Err(TagRefused::Denied.into());
         }
+        let submitted = self
+            .gate_field_writes_for(
+                user,
+                &item.item_type,
+                input.fields.as_ref(),
+                Some(&item.fields),
+                None,
+            )
+            .await?;
         let title = input.title.unwrap_or_else(|| item.title.clone());
-        let keep = input.fields.is_none();
-        let fields = input.fields.unwrap_or_else(|| item.fields.clone());
+        let edited = |stored: &Value| submitted.clone().unwrap_or_else(|| stored.clone());
         // Only while the item is at the revision the caller expects, or at
         // the one read here.
         self.write_tag_item(
             &item,
             title,
-            fields,
+            edited,
             expected.or(item.current_revision_id),
-            keep,
+            user,
         )
         .await?;
         crate::gather::term_taps::item_updated(&self.inner.pool, id).await;
@@ -1131,36 +1307,44 @@ impl ItemService {
     /// [`TagRefused::Denied`], with nothing deleted; or a statement's
     /// failure.
     pub async fn delete_tag(&self, id: Uuid, user: &UserContext) -> Result<bool> {
+        self.delete_tag_through(id, None, user).await
+    }
+
+    /// [`Self::delete_tag`] for a writer that came by the owner route of the
+    /// tag's category, whose key `owner_key` is ([`NewTag::owner_key`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete_tag`].
+    pub async fn delete_tag_through(
+        &self,
+        id: Uuid,
+        owner_key: Option<&str>,
+        user: &UserContext,
+    ) -> Result<bool> {
         Self::refuse_if_too_deep()?;
         let Some(item) = self.load(id).await?.filter(|i| i.kind == TAG_CODE) else {
             return Ok(false);
         };
-        if !self.check_access(&item, "delete", user).await? {
+        if !self.may_tag(&item, "delete", owner_key, user).await? {
             return Err(TagRefused::Denied.into());
         }
-        let category: Option<String> =
-            sqlx::query_scalar("SELECT category_id FROM item WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&self.inner.pool)
-                .await
-                .context("failed to read a tag's category")?
-                .flatten();
         let mut tx = self
             .inner
             .pool
             .begin()
             .await
             .context("failed to start a tag delete")?;
-        if let Some(category) = &category {
-            lock_category(&mut tx, category).await?;
-        }
+        lock_category_of(&mut tx, id).await?;
         // Under the category's lock no child is added or removed meanwhile.
-        let children: Vec<Uuid> =
-            sqlx::query_scalar("SELECT tag_id FROM item_tag_parent WHERE parent_id = $1")
-                .bind(id)
-                .fetch_all(&mut *tx)
-                .await
-                .context("failed to read a tag's children")?;
+        let children: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT tag_id FROM item_tag_parent WHERE parent_id = $1 AND tenant_id = \
+             (SELECT tenant_id FROM item WHERE id = $1)",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await
+        .context("failed to read a tag's children")?;
         let deleted = Item::delete_in(&mut tx, id).await?;
         if !deleted {
             return Ok(false);
@@ -1219,14 +1403,14 @@ impl ItemService {
                 Vec<Uuid>,
                 i64,
                 i64,
-                f64,
+                String,
             ),
         >(AssertSqlSafe(sql))
         .bind(crate::tenant_scope::write_tenant())
         .bind(category)
         .bind(i64::try_from(limit).unwrap_or(i64::MAX));
         let query = match after {
-            Some(c) => query.bind(c.weight).bind(&c.label).bind(c.id),
+            Some(c) => query.bind(&c.weight).bind(&c.label).bind(c.id),
             None => query,
         };
         let rows = query
@@ -1237,7 +1421,7 @@ impl ItemService {
             .then(|| rows.last())
             .flatten()
             .map(|r| TagCursor {
-                weight: r.9,
+                weight: r.9.clone(),
                 label: r.2.clone(),
                 id: r.0,
             });

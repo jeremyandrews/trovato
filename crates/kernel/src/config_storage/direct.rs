@@ -1670,6 +1670,11 @@ impl DirectConfigStorage {
         .execute(&mut *tx)
         .await
         .context("failed to lock the item's id")?;
+        // A stored tag's category before its row, as every tag write locks
+        // them (BG11 part 12): the parents its fields name are judged under
+        // the category's lock, and an edit holding it waits for no row this
+        // import holds.
+        crate::content::tag_kind::lock_category_first(&mut tx, item.id).await?;
         let row: Option<Item> =
             sqlx::query_as(AssertSqlSafe(format!("{STORED_ITEM_SQL} FOR UPDATE")))
                 .bind(item.id)

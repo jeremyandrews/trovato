@@ -55,9 +55,16 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("tag items app init thread panicked")
+        // In the plugin's status turn, which puts its row back as it was once
+        // the app has loaded it: no other target loads it because this one ran.
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns_put_back(
+                &[OWNER_PLUGIN],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("tag items app init thread panicked")
     })
 }
 
@@ -142,6 +149,7 @@ fn new_tag(category: &str, label: &str, parents: &[Uuid]) -> NewTag {
         slug: None,
         weight: None,
         parent_ids: parents.to_vec(),
+        owner_key: None,
     }
 }
 
@@ -677,8 +685,62 @@ fn deleting_a_tag_leaves_its_children_and_the_items_holding_it() {
         let parent = make(app, &c, "Parent", &[]).await;
         let other = make(app, &c, "Other", &[]).await;
         let child = make(app, &c, "Child", &[parent.id, other.id]).await;
+        // An item of content holding the tag in a field of its own, as a
+        // site stores tag ids in a field before the move of the tags.
+        let holder_type = format!("bg11p12h_{}", suffix());
+        let owned = holder_type.clone();
+        defer_cleanup(move || async move {
+            let app = crate::app();
+            let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                .bind(&owned)
+                .execute(&app.db)
+                .await;
+            app.cleanup_content_type(&owned).await;
+        });
+        app.state
+            .content_types()
+            .replace(
+                &holder_type,
+                "Tag holder",
+                None,
+                json!({ "fields": [
+                    { "field_name": "field_topic", "field_type": { "Text": { "max_length": null } },
+                      "label": "Topic" }
+                ]}),
+            )
+            .await
+            .expect("the holder's type");
+        let held = json!({ "field_topic": parent.id.to_string() });
+        let keeper = items
+            .create(
+                CreateItem {
+                    item_type: holder_type.clone(),
+                    title: "Holds the parent".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(held.clone()),
+                    stage_id: None,
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &admin(),
+            )
+            .await
+            .expect("the holder");
+        let holder_revision = keeper.current_revision_id;
         assert!(items.delete_tag(parent.id, &admin()).await.unwrap());
         assert!(items.tag(parent.id).await.unwrap().is_none());
+        // The holder keeps its value, at its own revision.
+        items.invalidate(keeper.id);
+        let kept = items
+            .load(keeper.id)
+            .await
+            .unwrap()
+            .expect("the holder stays");
+        assert_eq!(kept.fields, held);
+        assert_eq!(kept.current_revision_id, holder_revision);
         let left = items.tag(child.id).await.unwrap().expect("the child stays");
         assert_eq!(left.parent_ids, vec![other.id]);
         assert_eq!(edges(app, child.id).await, set(&[other.id]));
@@ -1037,6 +1099,45 @@ fn a_tag_item_is_in_no_listing() {
             .await
             .unwrap();
         let id = tag.id.to_string();
+        // Its author the viewer, as content's is: the dashboard's own items
+        // would list it but for their kind filter.
+        sqlx::query("UPDATE item SET author_id = $2 WHERE id = $1")
+            .bind(tag.id)
+            .bind(me)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(tag.id);
+        // And beside it a page of content with a marker of its own, which the
+        // pages that list content show: each page read is one that lists.
+        let control_title = format!("zc{}control", suffix());
+        let control = app
+            .state
+            .items()
+            .create(
+                CreateItem {
+                    item_type: "page".to_string(),
+                    title: control_title.clone(),
+                    author_id: me,
+                    status: Some(1),
+                    promote: Some(1),
+                    sticky: Some(0),
+                    fields: Some(json!({})),
+                    stage_id: None,
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &writer,
+            )
+            .await
+            .expect("the control page");
+        let (pool, made) = (app.db.clone(), control.id);
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(made)
+                .execute(&pool)
+                .await;
+        });
         // The search page shows what was asked for: the label and description
         // are the marker and a word more.
         let (label, description) = (format!("{marker} label"), format!("{marker} description"));
@@ -1046,7 +1147,7 @@ fn a_tag_item_is_in_no_listing() {
         let (_, sitemap) = get(app, "", "/sitemap.xml").await;
         let mut pages = vec![
             "/".to_string(),
-            "/rss.xml".to_string(),
+            "/blog/feed.xml".to_string(),
             "/sitemap.xml".to_string(),
             format!("/search?q={marker}"),
             format!("/api/v1/search?q={marker}"),
@@ -1059,11 +1160,33 @@ fn a_tag_item_is_in_no_listing() {
             "/admin".to_string(),
         ];
         pages.extend(common::sitemap_chunk_paths(&sitemap));
-        for viewer in ["", cookies.as_str()] {
-            for uri in &pages {
-                let (_, body) = get(app, viewer, uri).await;
+        // Each page answers, so its body is the listing: a page that failed
+        // would show no tag either.
+        let mut failed = Vec::new();
+        for (viewer, admin_pages) in [("", false), (cookies.as_str(), true)] {
+            for uri in pages
+                .iter()
+                .filter(|uri| admin_pages || !uri.starts_with("/admin"))
+            {
+                let (status, body) = get(app, viewer, uri).await;
+                if !status.is_success() {
+                    failed.push(format!("{uri} {status} signed in {admin_pages}"));
+                }
                 assert!(!shown(&body), "{uri} shows a tag item: {body}");
             }
+        }
+        assert!(failed.is_empty(), "pages that did not answer: {failed:?}");
+        // The pages that list the viewer's content show the control page.
+        for uri in [
+            "/admin".to_string(),
+            format!("/admin/content?q={control_title}"),
+        ] {
+            let (status, body) = get(app, &cookies, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(
+                body.contains(&control_title),
+                "{uri} lists no content: {body}"
+            );
         }
         // The `tag` type has no page (`has_page` off): a visitor is answered 404,
         // as for any such type (an administrator sees it with a warning, B306).
@@ -1088,10 +1211,20 @@ fn a_tag_item_is_in_no_listing() {
             "a tag item has no search entry: {vector}"
         );
 
-        // The dashboard's counts of the author's own items leave it out.
+        // The dashboard's counts of the author's own items leave it out: the
+        // control page is all they hold.
         let (status, dashboard) = get(app, &cookies, "/admin").await;
         assert_eq!(status, StatusCode::OK);
         assert!(!shown(&dashboard), "the dashboard lists a tag");
+        let counted: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM item WHERE author_id = $1 AND {}",
+            trovato_kernel::content::kind::listable_predicate()
+        )))
+        .bind(me)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(counted, 1, "the dashboard's count of the viewer's items");
         let types: Vec<String> = app
             .state
             .content_types()
@@ -1473,5 +1606,508 @@ fn the_config_export_holds_no_tag_item() {
             listed.iter().all(|e| e.id() != tag.id.to_string()),
             "a tag item is in the config export"
         );
+    });
+}
+
+// =============================================================================
+// Writes judged as every write
+// =============================================================================
+
+/// A club of `test_owned_vocabulary` whose route key, its slug, is not its
+/// id, managed by `manager`; removed when the test ends. Returns the slug and
+/// the id.
+async fn club_with_slug(app: &TestApp, manager: Uuid) -> (String, String) {
+    let id = format!("bg11p12club{}", suffix());
+    let slug = format!("bg11p12-route-{}", suffix());
+    let (pool, owned) = (app.db.clone(), id.clone());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM tov_manager WHERE club_id = $1",
+            "DELETE FROM tov_club WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+        }
+    });
+    sqlx::query("INSERT INTO tov_club (slug, id, name) VALUES ($1, $2, 'Club')")
+        .bind(&slug)
+        .bind(&id)
+        .execute(&app.db)
+        .await
+        .expect("a club");
+    sqlx::query("INSERT INTO tov_manager (club_id, user_id) VALUES ($1, $2)")
+        .bind(&id)
+        .bind(manager)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    (slug, id)
+}
+
+/// The manager of a club whose route key is not its id administers the
+/// club's category through that key, as on the owner route today: they make,
+/// edit and delete its tag items with it; a stranger with the same key is
+/// refused, and so is a writer who names no route key, whose owner the plugin
+/// cannot find by the stored id.
+#[test]
+fn an_owned_category_is_written_through_its_owner_route_key() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let manager = holder(&["access content"]);
+        let (slug, club_id) = club_with_slug(app, manager.id).await;
+        let c = category(app, 0, Some((CLUB, &club_id))).await;
+        // Today's owner route admits the manager by the slug, for the club.
+        let owners = owned_vocabulary::owners_of(app.state.plugin_runtime());
+        let owner = owners
+            .iter()
+            .find(|o| o.decl.owner_type == CLUB)
+            .expect("the club owner");
+        assert_eq!(
+            owned_vocabulary::check_access(&app.state, owner, &slug, &manager).await,
+            OwnerAccess::Granted {
+                owner_id: club_id.clone()
+            }
+        );
+
+        let keyed = |label: &str| NewTag {
+            owner_key: Some(slug.clone()),
+            ..new_tag(&c, label, &[])
+        };
+        let tag = items
+            .create_tag(keyed("Made by the manager"), &manager)
+            .await
+            .expect("the manager makes a tag through the route key");
+        let edited = items
+            .update_tag(
+                tag.id,
+                TagChange {
+                    label: Some("Edited by the manager".to_string()),
+                    owner_key: Some(slug.clone()),
+                    ..Default::default()
+                },
+                &manager,
+            )
+            .await
+            .expect("the manager edits it")
+            .expect("the tag");
+        assert_eq!(edited.label, "Edited by the manager");
+
+        // Without the key the plugin is asked for the stored id, which names
+        // no club on its routes.
+        assert_eq!(
+            refusal(items.create_tag(new_tag(&c, "No key", &[]), &manager).await),
+            TagRefused::Denied
+        );
+        assert_eq!(
+            refusal(items.delete_tag(tag.id, &manager).await),
+            TagRefused::Denied
+        );
+        let stranger = holder(&["access content"]);
+        assert_eq!(
+            refusal(items.create_tag(keyed("Stranger"), &stranger).await),
+            TagRefused::Denied
+        );
+        assert_eq!(
+            refusal(
+                items
+                    .delete_tag_through(tag.id, Some(&slug), &stranger)
+                    .await
+            ),
+            TagRefused::Denied
+        );
+        assert!(
+            items
+                .delete_tag_through(tag.id, Some(&slug), &manager)
+                .await
+                .expect("the manager deletes it")
+        );
+        assert!(items.tag(tag.id).await.unwrap().is_none());
+    });
+}
+
+/// A tag type of the test's own, of kind tag, with the `tag` type's fields and
+/// `field_secret`, whose edit is limited to `edit field <type> field_secret`;
+/// removed when the test ends, after the category whose `tag_type` it is.
+async fn tag_type_with_a_secret(app: &TestApp) -> String {
+    let name = format!("bg11p12t_{}", suffix());
+    let (pool, owned) = (app.db.clone(), name.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+            .bind(&owned)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .bind(&owned)
+            .execute(&pool)
+            .await;
+    });
+    let settings = json!({
+        "has_page": false,
+        "fields": [
+            {"field_name": "description", "field_type": "TextLong", "label": "Description",
+             "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "weight", "field_type": "Integer", "label": "Weight",
+             "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "slug", "field_type": {"Text": {"max_length": 128}}, "label": "Slug",
+             "required": false, "cardinality": 1, "settings": {}},
+            {"field_name": "parent", "field_type": {"RecordReference": name.clone()},
+             "label": "Parents", "required": false, "cardinality": -1,
+             "settings": {"system": true}},
+            {"field_name": "field_secret", "field_type": {"Text": {"max_length": null}},
+             "label": "Secret", "required": false, "cardinality": 1,
+             "settings": {"access": {"edit": true}}}
+        ]
+    });
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, \
+         settings, kind) VALUES ($1, 'Secret tag', '', TRUE, 'Label', 'core', $2, 'tag')",
+    )
+    .bind(&name)
+    .bind(&settings)
+    .execute(&app.db)
+    .await
+    .expect("a tag type of the test's own");
+    name
+}
+
+/// A term editor's edit of a tag item keeps the fields they may not edit as
+/// they are stored: they cannot change one, and leaving it out of the
+/// submission does not remove it, as for every item.
+#[test]
+fn a_tag_edit_keeps_the_fields_its_writer_may_not_edit() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let tag_type = tag_type_with_a_secret(app).await;
+        let c = category(app, 0, None).await;
+        sqlx::query("UPDATE category SET tag_type = $2 WHERE id = $1")
+            .bind(&c)
+            .bind(&tag_type)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let tag = make(app, &c, "Guarded", &[]).await;
+        let with = |fields: Value| UpdateItem {
+            title: None,
+            status: None,
+            promote: None,
+            sticky: None,
+            fields: Some(fields),
+            log: None,
+            stage_id: None,
+            author_id: None,
+            created: None,
+        };
+        items
+            .update(
+                tag.id,
+                with(json!({ "weight": 0, "field_secret": "kept" })),
+                &admin(),
+            )
+            .await
+            .unwrap()
+            .expect("the tag");
+        let editor = holder(&["edit category terms"]);
+        let changed = items
+            .update(
+                tag.id,
+                with(json!({ "weight": 0, "field_secret": "changed" })),
+                &editor,
+            )
+            .await
+            .expect_err("a field the editor may not edit");
+        assert!(
+            matches!(
+                changed.downcast_ref::<trovato_kernel::content::WriteDenied>(),
+                Some(trovato_kernel::content::WriteDenied::Fields(f)) if f == &vec!["field_secret".to_string()]
+            ),
+            "{changed:#}"
+        );
+        let saved = items
+            .update(tag.id, with(json!({ "weight": 3 })), &editor)
+            .await
+            .expect("an edit of the editor's own fields")
+            .expect("the tag");
+        assert_eq!(saved.fields["field_secret"], json!("kept"));
+        assert_eq!(items.tag(tag.id).await.unwrap().unwrap().weight, 3);
+    });
+}
+
+/// A managed file someone else uploaded and nothing holds yet, removed when
+/// the test ends: its `local://` address.
+async fn someone_elses_upload(app: &TestApp, owner: Uuid) -> String {
+    let id = Uuid::now_v7();
+    let uri = format!("local://bg11p12-{}.txt", suffix());
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM file_managed WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    sqlx::query(
+        "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, status, \
+         created, changed, tenant_id) VALUES ($1, $2, 'notes.txt', $3, 'text/plain', 5, 0, \
+         $4, $4, $5)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(&uri)
+    .bind(chrono::Utc::now().timestamp())
+    .bind(DEFAULT_TENANT_ID)
+    .execute(&app.db)
+    .await
+    .expect("an upload");
+    uri
+}
+
+/// A term writer who may not view a file cannot attach it to a tag item, in
+/// a new tag's description or an edit's, as no writer can to any item.
+#[test]
+fn a_tag_write_attaches_no_file_its_writer_may_not_view() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let (name, _) = common::owned_login(app, "bg11p12f", false).await;
+        let uploader = common::user_id_of(app, &name).await;
+        let uri = someone_elses_upload(app, uploader).await;
+        let c = category(app, 0, None).await;
+        let writer = holder(&["create category terms", "edit category terms"]);
+        let attached = NewTag {
+            description: Some(format!("See {uri}")),
+            ..new_tag(&c, "Attached", &[])
+        };
+        let refused = items
+            .create_tag(attached, &writer)
+            .await
+            .expect_err("someone else's upload");
+        assert!(
+            matches!(
+                refused.downcast_ref::<trovato_kernel::content::WriteDenied>(),
+                Some(trovato_kernel::content::WriteDenied::Files)
+            ),
+            "{refused:#}"
+        );
+        let tag = items
+            .create_tag(new_tag(&c, "Plain", &[]), &writer)
+            .await
+            .expect("a tag with no file");
+        let refused = items
+            .update_tag(
+                tag.id,
+                TagChange {
+                    description: Some(format!("See {uri}")),
+                    ..Default::default()
+                },
+                &writer,
+            )
+            .await
+            .expect_err("someone else's upload");
+        assert!(
+            matches!(
+                refused.downcast_ref::<trovato_kernel::content::WriteDenied>(),
+                Some(trovato_kernel::content::WriteDenied::Files)
+            ),
+            "{refused:#}"
+        );
+        assert_eq!(items.tag(tag.id).await.unwrap().unwrap().description, None);
+    });
+}
+
+/// A config import that writes a stored tag locks its category before the
+/// tag's row, as an edit through `ItemService` does: while an edit holds the
+/// category, the import waits for it without holding the row the edit locks
+/// next, so neither waits for the other.
+#[test]
+fn a_config_import_of_a_tag_locks_its_category_before_its_row() {
+    run_test(async {
+        use trovato_kernel::config_storage::{
+            ConfigEntity, ConfigItem, ConfigStorage, DirectConfigStorage,
+        };
+        let app = app();
+        let c = category(app, 2, None).await;
+        let root = make(app, &c, "Root", &[]).await;
+        let tag = make(app, &c, "Moved", &[]).await;
+
+        // What an edit takes first: the category.
+        let mut edit = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM category WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(&c)
+            .execute(&mut *edit)
+            .await
+            .unwrap();
+        let item: ConfigItem = serde_json::from_value(json!({
+            "id": tag.id,
+            "type": tag_kind::TAG_TYPE,
+            "title": "Moved",
+            "fields": { "weight": 0, "parent": [root.id.to_string()] },
+        }))
+        .unwrap();
+        let storage = DirectConfigStorage::new(app.db.clone());
+        let import = tokio::spawn(async move { storage.save(&ConfigEntity::Item(item)).await });
+        // Until the import waits on a lock: the category's, with the fix.
+        let mut waiting = false;
+        for _ in 0..2000 {
+            // Another backend waiting for this transaction to end: a row
+            // lock it holds.
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks l \
+                 WHERE l.locktype = 'transactionid' AND NOT l.granted \
+                   AND l.transactionid = (SELECT h.transactionid FROM pg_locks h \
+                       WHERE h.pid = pg_backend_pid() AND h.locktype = 'transactionid' \
+                         AND h.granted LIMIT 1)",
+            )
+            .fetch_one(&mut *edit)
+            .await
+            .unwrap();
+            if n > 0 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(waiting, "the import waits on the edit's lock");
+        // The edit's next lock, the tag's own row, is free.
+        let row = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(tag.id)
+            .execute(&mut *edit)
+            .await;
+        assert!(row.is_ok(), "the import holds the tag's row: {row:?}");
+        edit.rollback().await.unwrap();
+        import
+            .await
+            .unwrap()
+            .expect("the import, once the edit is done");
+        assert_eq!(edges(app, tag.id).await, set(&[root.id]));
+    });
+}
+
+/// Deleting a parent records each child's new parents as a version, made
+/// current: the child's current revision holds what its row holds, and an
+/// edit expecting the revision from before the delete is refused.
+#[test]
+fn a_parent_deleted_leaves_each_child_at_a_revision_of_its_own() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 2, None).await;
+        let p = make(app, &c, "P", &[]).await;
+        let q = make(app, &c, "Q", &[]).await;
+        let child = make(app, &c, "Child", &[p.id, q.id]).await;
+        let before: Uuid = sqlx::query_scalar("SELECT current_revision_id FROM item WHERE id = $1")
+            .bind(child.id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert!(items.delete_tag(p.id, &admin()).await.unwrap());
+        let (live, current): (Value, Value) = sqlx::query_as(
+            "SELECT i.fields, r.fields FROM item i \
+             JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $1",
+        )
+        .bind(child.id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(live, current, "the current revision holds the row's fields");
+        assert_eq!(live["parent"], json!([q.id.to_string()]));
+        let stale = items
+            .update_expecting(
+                child.id,
+                UpdateItem {
+                    title: Some("Stale".to_string()),
+                    status: None,
+                    promote: None,
+                    sticky: None,
+                    fields: None,
+                    log: None,
+                    stage_id: None,
+                    author_id: None,
+                    created: None,
+                },
+                before,
+                &admin(),
+            )
+            .await
+            .expect_err("an edit of the revision before the delete");
+        assert!(
+            stale
+                .downcast_ref::<trovato_kernel::models::item::RevisionChanged>()
+                .is_some(),
+            "{stale:#}"
+        );
+    });
+}
+
+/// A label taken by more than a hundred tags of a category still gives the
+/// next tag a slug: the first free number, however high, as a tag of
+/// `category_tag` gets one.
+#[test]
+fn a_slug_is_found_past_a_hundred_taken() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let mut last = None;
+        for _ in 0..102 {
+            last = Some(make(app, &c, "Same", &[]).await);
+        }
+        assert_eq!(
+            last.unwrap().slug.as_deref(),
+            Some("same-101"),
+            "the 102nd tag of one label"
+        );
+        let taken: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT fields->>'slug') FROM item WHERE category_id = $1",
+        )
+        .bind(&c)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(taken, 102);
+        assert_eq!(
+            items.tags_by_prefix(&c, "same", 500).await.unwrap().len(),
+            102
+        );
+    });
+}
+
+/// Weights an import stored with more digits than a float holds keep their
+/// order through the pages: a one tag page never repeats a tag or skips one.
+#[test]
+fn a_weight_past_a_floats_precision_keeps_its_place_in_the_pages() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let mut made = Vec::new();
+        for (label, weight) in [
+            ("C", "1.0000000000000003"),
+            ("A", "1.0000000000000001"),
+            ("B", "1.0000000000000002"),
+            ("D", "1"),
+        ] {
+            let tag = make(app, &c, label, &[]).await;
+            sqlx::query(
+                "UPDATE item SET fields = jsonb_set(fields, '{weight}', $2::text::jsonb) \
+                 WHERE id = $1",
+            )
+            .bind(tag.id)
+            .bind(weight)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            made.push((weight, label, tag.id));
+        }
+        let mut seen = Vec::new();
+        let mut after = None;
+        for _ in 0..10 {
+            let page = items.tags_in_order(&c, after.as_ref(), 1).await.unwrap();
+            seen.extend(page.tags.iter().map(|t| t.label.clone()));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, vec!["D", "A", "B", "C"], "each once, in order");
     });
 }

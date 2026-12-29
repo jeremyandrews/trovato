@@ -324,7 +324,7 @@ fn in_private_governing_group(f: &AccessFacts) -> bool {
 }
 
 /// The kinds the Kind step decides by a rule of their own, or passes on.
-const KINDS_WITH_A_RULE: [i16; 5] = [
+const KINDS_WITH_A_RULE: [i16; 6] = [
     CONTENT_CODE,
     COMMENT_CODE,
     TAG_CODE,

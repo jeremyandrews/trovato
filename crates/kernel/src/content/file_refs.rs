@@ -205,22 +205,8 @@ pub(crate) async fn load_item_field_definitions(
     id: Uuid,
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
-    Ok(load_item_field_definitions_and_kind(conn, id, item_type)
-        .await?
-        .0)
-}
-
-/// [`load_item_field_definitions`], with the item row's kind (`item.kind`)
-/// read in the same statement: content when the type has no row. A write of
-/// a tag row runs its parent effects by it (BG11 part 12) with no statement
-/// more for any other kind.
-pub(crate) async fn load_item_field_definitions_and_kind(
-    conn: &mut PgConnection,
-    id: Uuid,
-    item_type: &str,
-) -> Result<(Vec<FieldDefinition>, i16)> {
-    let row: Option<(Option<serde_json::Value>, Option<i16>)> = sqlx::query_as(
-        "SELECT settings -> 'fields', (SELECT kind FROM item WHERE id = $2) FROM (\
+    let raw: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT settings -> 'fields' FROM (\
                 SELECT type, settings, 0 AS rank FROM site_item_type \
                 WHERE tenant_id = (SELECT NULLIF(tenant_id, $3) FROM item WHERE id = $2) \
                 UNION ALL SELECT type, settings, 1 FROM item_type) t \
@@ -231,8 +217,36 @@ pub(crate) async fn load_item_field_definitions_and_kind(
     .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .fetch_optional(&mut *conn)
     .await
+    .context("failed to read the item type's fields")?
+    .flatten();
+    Ok(parse_definitions(raw))
+}
+
+/// [`load_item_field_definitions`], with the item row's kind (`item.kind`)
+/// read in the same statement, from one read of the row: content when there
+/// is no such row. A write of a tag row runs its parent effects by it (BG11
+/// part 12) with no statement more for any other kind.
+pub(crate) async fn load_item_field_definitions_and_kind(
+    conn: &mut PgConnection,
+    id: Uuid,
+    item_type: &str,
+) -> Result<(Vec<FieldDefinition>, i16)> {
+    let (raw, kind): (Option<serde_json::Value>, Option<i16>) = sqlx::query_as(
+        "WITH it AS MATERIALIZED (SELECT kind, NULLIF(tenant_id, $3) AS site FROM item \
+                                  WHERE id = $2) \
+         SELECT (SELECT settings -> 'fields' FROM (\
+                     SELECT type, settings, 0 AS rank FROM site_item_type \
+                     WHERE tenant_id = (SELECT site FROM it) \
+                     UNION ALL SELECT type, settings, 1 FROM item_type) t \
+                 WHERE type = $1 ORDER BY rank LIMIT 1), \
+                (SELECT kind FROM it)",
+    )
+    .bind(item_type)
+    .bind(id)
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+    .fetch_one(&mut *conn)
+    .await
     .context("failed to read the item type's fields")?;
-    let (raw, kind) = row.unwrap_or((None, None));
     Ok((
         parse_definitions(raw),
         kind.unwrap_or(crate::content::kind::CONTENT_CODE),

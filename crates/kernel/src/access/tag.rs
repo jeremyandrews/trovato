@@ -150,6 +150,7 @@ mod tests {
                 owner_permission: false,
                 menu_permission: None,
                 target_viewable: false,
+                original: None,
             },
             stage: StageFacts::live(),
             groups: GroupAccessFacts::none(),

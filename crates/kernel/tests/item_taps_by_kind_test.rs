@@ -379,6 +379,7 @@ async fn make_and_drop_tag(app: &TestApp, items: &ItemService, item_type: &str) 
                 slug: None,
                 weight: None,
                 parent_ids: Vec::new(),
+                owner_key: None,
             },
             &admin(),
         )

@@ -120,43 +120,21 @@ async fn dispatch(sink: &Sink, tap: &str, input: &str) {
 /// The payload of an insert or update of the tag item `id` (BG11 part 12),
 /// as stored now: the same `TermEventData` a tag of `category_tag` sends, its
 /// label the item's title and its values the `tag` type's fields, read with
-/// its parents in one statement. `None` for an item that is no tag, or gone.
+/// its parents in one statement, as [`crate::content::tag_kind`] reads a tag.
+/// `None` for an item that is no tag, or gone.
 async fn item_payload(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<TermEventData>> {
-    type Row = (
-        Uuid,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        i16,
-        Uuid,
-        Vec<Uuid>,
-    );
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT i.id, i.category_id, i.title, \
-         COALESCE(i.fields->'description'->>'value', i.fields->>'description'), \
-         COALESCE(i.fields->'slug'->>'value', i.fields->>'slug'), \
-         LEAST(GREATEST(ROUND(COALESCE(trovato_field_numeric(\
-             COALESCE(i.fields->'weight'->'value', i.fields->'weight')), 0)), -32768), 32767)::smallint, \
-         i.tenant_id, \
-         ARRAY(SELECT e.parent_id FROM item_tag_parent e WHERE e.tag_id = i.id ORDER BY e.parent_id) \
-         FROM item i WHERE i.id = $1 AND i.kind = 2 AND i.category_id IS NOT NULL",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(
-        |(id, category, label, description, slug, weight, tenant, parents)| TermEventData {
-            id: id.to_string(),
-            category,
-            label,
-            description,
-            slug,
-            parent_ids: parents.iter().map(Uuid::to_string).collect(),
-            weight,
+    Ok(crate::content::tag_kind::term_row(pool, id)
+        .await?
+        .map(|(tag, tenant)| TermEventData {
+            id: tag.id.to_string(),
+            category: tag.category_id,
+            label: tag.label,
+            description: tag.description,
+            slug: tag.slug,
+            parent_ids: tag.parent_ids.iter().map(Uuid::to_string).collect(),
+            weight: tag.weight,
             tenant: tenant.to_string(),
-        },
-    ))
+        }))
 }
 
 /// Where a tag announced is stored.

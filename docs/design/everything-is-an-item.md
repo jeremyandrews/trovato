@@ -897,7 +897,8 @@ parent lookup that a JSON array cannot give.
   `parent_id`, written in the same transaction from the field by
   `apply_row_effects` for every writer of a tag row, as the field index is
   written from `filter_values`. It is an index of the field, not a second
-  source of truth: a rebuild recomputes it from the fields. Part 13 moves
+  source of truth: it can be recomputed from the fields, though no command
+  rebuilds it yet. Part 13 moves
   the rows of `category_tag_hierarchy` into it and drops that table.
 - The slug stays unique per category: a unique partial index on
   `(category_id, tenant_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
