@@ -369,6 +369,7 @@ ends:
 | A plugin variable (`variables` host interface) or the plugin settings form | `plugin.*` site settings, skipped by `purge_for_key` | whatever the plugin renders from it |
 | Enabling, disabling or uninstalling a plugin network wide from the admin | `plugin/lifecycle.rs` | the plugin's tiles, fields and routes on stored pages |
 | A plugin's writes to its own tables | `host/db.rs` | whatever the plugin renders from them |
+| A URL alias created, changed or deleted from the alias admin (`/admin/structure/aliases`) | `services/url_alias.rs`, `create`, `update` and `delete`; the page cache keys on the address asked for, before the alias resolves (an item's own alias, set from its form, does purge) | the page at the alias's old and new address |
 | A file uploaded or stored | `file/service.rs`, `upload` and `store` | pages listing files (an unpublish or delete does purge) |
 | The runtime state settings | `installed`, `update_status`, `update_check`, `queue_runner`, `main_menu_seeded`, `file_store` | the update notice and anything read from them |
 | `trovato stage publish`, `trovato stage undo` | `main.rs`, `run_stage_command`: the purge is recorded, but no drain runs in that process and the page cache is not cleared | every page the publish changed |

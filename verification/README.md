@@ -449,7 +449,9 @@ The stated assumptions:
   (`services/user.rs`, `update`); a plugin variable and the plugin settings
   form (`plugin.*` site settings); enabling, disabling or uninstalling a
   plugin network wide from the admin (`plugin/lifecycle.rs`); a plugin's
-  writes to its own tables (`host/db.rs`); a file uploaded or stored
+  writes to its own tables (`host/db.rs`); a URL alias created, changed or
+  deleted from the alias admin (`services/url_alias.rs`: the key is the
+  address asked for, before the alias resolves); a file uploaded or stored
   (`file/service.rs`); the runtime state settings (`installed`,
   `update_status`, `update_check`, `queue_runner`, `main_menu_seeded`,
   `file_store`); and the command line writes that end without clearing the
