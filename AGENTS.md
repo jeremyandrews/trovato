@@ -202,7 +202,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `trovato site`: `adopt-template`, `catalogue`, `create`, `disable`, `domain`, `enable`, `item`, `limits`, `member`, `plugin`, `role`, `static`
   - `trovato stage`: `discard`, `list`, `prune-publishes`, `publish`, `publishes`, `review`, `undo`
   - `trovato theme`: `offer`, `set`
-  - `trovato user`: `create`, `replay-erasures`, `reset-password`, `role-add`, `role-remove`, `roles`, `unlock`
+  - `trovato user`: `create`, `replay-erasures`, `reset-password`, `reset-second-factor`, `role-add`, `role-remove`, `roles`, `unlock`
 - Host interfaces a manifest may list in `host_interfaces`, with their functions, from `crates/wit/kernel.wit`:
   - `ai-api`: `ai-request`
   - `cache-api`: `get`, `invalidate-tag`, `set`

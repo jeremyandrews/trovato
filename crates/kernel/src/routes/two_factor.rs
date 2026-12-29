@@ -1,8 +1,10 @@
 //! The two factor pages (B350d): `/user/two-factor` and the posts under it.
 //!
 //! Somebody signed in sees whether their account has a second factor, sets one
-//! up with an authenticator app, and removes it. Signing in is not changed
-//! here.
+//! up with an authenticator app, and removes it. Signing in asks for its code
+//! (`routes::sign_in`), so starting a setup asks for the account's password,
+//! when it has one: somebody at an open session could otherwise enrol an app of
+//! their own and lock the owner out.
 //!
 //! What a page shows once stays shown once. The key and its QR code are in the
 //! answer to the post that made them and the recovery codes in the answer to
@@ -18,7 +20,9 @@
 //!
 //! Every code that is checked counts in the account's `password` rate limit,
 //! one budget for both pages and the password form, keyed by the account and
-//! not by the address. It does not touch the sign in lockout.
+//! not by the address, and so does the password a setup asks for. A code typed
+//! here does not touch the sign in lockout; a wrong password does, as it does
+//! on the password form.
 
 use axum::Router;
 use axum::extract::{Form as Posted, State};
@@ -40,8 +44,9 @@ const PATH: &str = "/user/two-factor";
 const SETUP_FORM: &str = "user_two_factor_setup";
 const CONFIRM_FORM: &str = "user_two_factor_confirm";
 const REMOVE_FORM: &str = "user_two_factor_remove";
+const CURRENT_PASSWORD: &str = "current_password";
 
-const WRONG_CODE: &str = "That code is not correct, or it was already used. \
+pub(super) const WRONG_CODE: &str = "That code is not correct, or it was already used. \
      Wait for the next code in your app and try again.";
 
 /// Where a form under the page posts, in the language of the page it is on:
@@ -50,10 +55,21 @@ fn action(step: &str) -> String {
     format!("{}{PATH}/{step}", crate::i18n::request_language_prefix())
 }
 
-fn setup_form(label: &str) -> Form {
-    Form::new(SETUP_FORM)
-        .action(action("setup"))
-        .element("start", FormElement::submit(label))
+/// The current password is asked of an account that has one. An account that
+/// signs in with a provider or a passkey alone has none to give.
+fn setup_form(label: &str, user: &User) -> Form {
+    let mut form = Form::new(SETUP_FORM).action(action("setup"));
+    if !user.pass.is_empty() {
+        form = form.element(
+            CURRENT_PASSWORD,
+            FormElement::password()
+                .title("Current password")
+                .required()
+                .attribute("autocomplete", "current-password")
+                .weight(0),
+        );
+    }
+    form.element("start", FormElement::submit(label).weight(100))
 }
 
 fn confirm_form() -> Form {
@@ -98,12 +114,15 @@ enum Outcome {
     None,
     /// A setup just started.
     Started(Setup),
-    /// The factor just went on, with these recovery codes.
-    Enrolled(Vec<String>),
+    /// The factor just went on, with these recovery codes, and whether that
+    /// signed the account out elsewhere.
+    Enrolled(Vec<String>, bool),
     /// The factor was just removed.
     Removed,
     /// Refused, for this reason.
     Refused(StatusCode, Vec<ValidationError>),
+    /// Starting a setup was refused: said at the password it asks for.
+    SetupRefused(ValidationError),
 }
 
 impl Outcome {
@@ -118,7 +137,7 @@ impl Outcome {
 }
 
 /// Keep `response` out of every cache, the browser's own included.
-fn never_stored(mut response: Response) -> Response {
+pub(super) fn never_stored(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-store, private"),
@@ -160,6 +179,7 @@ async fn build(
 
     let mut status = StatusCode::OK;
     let mut errors = Vec::new();
+    let mut setup_errors = Vec::new();
     let mut context = tera::Context::new();
     let mut started = false;
     match outcome {
@@ -169,11 +189,18 @@ async fn build(
             context.insert("key", &setup.key);
             context.insert("qr_svg", &setup.qr_svg);
         }
-        Outcome::Enrolled(codes) => context.insert("recovery_codes", &codes),
+        Outcome::Enrolled(codes, others_ended) => {
+            context.insert("recovery_codes", &codes);
+            context.insert("others_ended", &others_ended);
+        }
         Outcome::Removed => context.insert("removed", &true),
         Outcome::Refused(refused, problems) => {
             status = refused;
             errors = problems;
+        }
+        Outcome::SetupRefused(problem) => {
+            status = StatusCode::UNPROCESSABLE_ENTITY;
+            setup_errors.push(problem);
         }
     }
     context.insert("on", &on);
@@ -204,11 +231,19 @@ async fn build(
         }
         if !started {
             let label = if pending { "Start again" } else { "Set up" };
-            let form = draw(setup_form(label), next_errors()).await?;
+            let shown = if setup_errors.is_empty() {
+                next_errors()
+            } else {
+                &setup_errors
+            };
+            let form = draw(setup_form(label, user), shown).await?;
             context.insert("setup_form", &form);
         }
     }
-    let unplaced: Vec<&str> = next_errors().iter().map(|e| e.message.as_str()).collect();
+    let mut unplaced: Vec<&str> = next_errors().iter().map(|e| e.message.as_str()).collect();
+    if !context.contains_key("setup_form") {
+        unplaced.extend(setup_errors.iter().map(|e| e.message.as_str()));
+    }
     context.insert("problems", &unplaced);
 
     helpers::inject_site_context_for(state, session, &viewer, &mut context, PATH).await;
@@ -233,16 +268,22 @@ async fn page(State(state): State<AppState>, session: Session) -> Response {
 /// Take the typed code out of a submission, before anything else reads it. The
 /// inputs a plugin hears of are those of the saved form the submission names,
 /// which need not be one of this page's.
-fn take_code(posted: &mut PostedForm) -> String {
+pub(super) fn take_code(posted: &mut PostedForm) -> String {
+    take_out(posted, "code").trim().to_string()
+}
+
+/// Take every value of `field` out of a submission. Returns the first that is
+/// not empty.
+fn take_out(posted: &mut PostedForm, field: &str) -> String {
     let mut typed = String::new();
     posted.0.retain_mut(|(name, value)| {
-        let is_code = name.split('[').next() == Some("code");
-        if is_code && typed.is_empty() {
+        let taken = name.split('[').next() == Some(field);
+        if taken && typed.is_empty() {
             typed = std::mem::take(value);
         }
-        !is_code
+        !taken
     });
-    typed.trim().to_string()
+    typed
 }
 
 /// A submission of `form_id` checked by the form pipeline, or the answer to
@@ -273,7 +314,7 @@ async fn checked(
     }
 }
 
-/// Count one code about to be checked against the account's password limit.
+/// Count one code or password about to be checked against the account's password limit.
 /// Refuses when the counter cannot be read: it is the one bound on guessing.
 async fn count_attempt(state: &AppState, user: &User) -> Result<(), Response> {
     state
@@ -283,17 +324,20 @@ async fn count_attempt(state: &AppState, user: &User) -> Result<(), Response> {
         .map_err(|retry| never_stored(crate::middleware::rate_limit_response(retry)))
 }
 
-/// `POST /user/two-factor/setup`: a new key, in place of an unconfirmed one.
+/// `POST /user/two-factor/setup`: a new key, in place of an unconfirmed one,
+/// for whoever knows the account's password.
 async fn setup(
     State(state): State<AppState>,
     session: Session,
+    axum::Extension(ip): axum::Extension<ClientIp>,
     Posted(pairs): Posted<Vec<(String, String)>>,
 ) -> Response {
     let user = match require_login(&state, &session).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    let posted = PostedForm(pairs);
+    let mut posted = PostedForm(pairs);
+    let password = take_out(&mut posted, CURRENT_PASSWORD);
     let form = match checked(&state, &session, &user, &posted, SETUP_FORM).await {
         Ok(form) => form,
         Err(refusal) => return refusal,
@@ -301,6 +345,28 @@ async fn setup(
     let Some(secret_box) = state.secret_box() else {
         return unavailable(&state, &session, &user).await;
     };
+    let on = match second_factor::is_on(state.db(), user.id).await {
+        Ok(on) => on,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "failed to read a second factor");
+            return never_stored(render_server_error(
+                "Could not start setting up two-factor authentication.",
+            ));
+        }
+    };
+    // With a factor on, no password starts a setup: `start` refuses it below.
+    if !on && !user.pass.is_empty() {
+        if let Err(refusal) = count_attempt(&state, &user).await {
+            return refusal;
+        }
+        if let Some(problem) =
+            super::auth::refused_current_password(&state, &user, &password, &ip.0).await
+        {
+            tracing::info!(user_id = %user.id, "refused a two factor setup: wrong password");
+            let refused = Outcome::SetupRefused(ValidationError::field(CURRENT_PASSWORD, problem));
+            return render(&state, &session, &user, refused).await;
+        }
+    }
     let started = async {
         let site = SiteConfig::site_name_here(state.db()).await?;
         second_factor::start(state.db(), secret_box, user.id, &site, &user.name).await
@@ -352,9 +418,24 @@ async fn confirm(
         second_factor::confirm(state.db(), secret_box, audit, user.id, &code, &ip.0).await;
     let outcome = match confirmed {
         Ok(Confirmed::Now(codes)) => {
-            super::admin_form::submitted(&state, &user, &form, &posted).await;
+            // Whoever else holds a session got it without a code. As after a
+            // changed password, the one that asked is kept.
+            let own_device = session
+                .get::<uuid::Uuid>(crate::services::session_registry::SESSION_DEVICE_ID)
+                .await
+                .ok()
+                .flatten();
+            let others_ended = crate::services::session_registry::end_user_sessions(
+                &state,
+                user.id,
+                own_device,
+                None,
+                "second_factor_on",
+            )
+            .await;
             tracing::info!(user_id = %user.id, "two factor authentication turned on");
-            Outcome::Enrolled(codes)
+            super::admin_form::submitted(&state, &user, &form, &posted).await;
+            Outcome::Enrolled(codes, others_ended > 0)
         }
         Ok(Confirmed::WrongCode) => {
             tracing::info!(user_id = %user.id, "refused a code for a two factor setup");

@@ -1070,6 +1070,20 @@ enum UserAction {
         #[arg(long)]
         site: Option<String>,
     },
+    /// Delete an account's second factor (its authenticator app and recovery
+    /// codes) and end its sessions: the way back in for somebody who lost
+    /// their phone, or when the server lost its `ENCRYPTION_KEY`. The password
+    /// alone signs in again.
+    ResetSecondFactor {
+        /// Username.
+        username: String,
+        /// Remove the account's passkeys too.
+        #[arg(long)]
+        passkeys: bool,
+        /// The account of this site (its machine name), not the network's.
+        #[arg(long)]
+        site: Option<String>,
+    },
     /// Give a user a role: the operator's way back in when no active user
     /// holds an administrator role (`trovato user grant-role <user> administrator`).
     /// It needs shell access to the server, and nothing else grants it.
@@ -2997,6 +3011,38 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 println!("Unlocked sign in for user '{username}'.");
             } else {
                 println!("Sign in for user '{username}' was not locked: nothing to clear.");
+            }
+        }
+        UserAction::ResetSecondFactor {
+            username,
+            passkeys,
+            site,
+        } => {
+            use services::second_factor::{self, ResetBy};
+            let scope = export_scope(&pool, site.as_deref()).await?;
+            let user = tenant_scope::scope(scope, models::User::find_by_name(&pool, &username))
+                .await?
+                .context(format!("User '{username}' not found."))?;
+            let audit = services::audit::AuditTrail::offline(pool.clone()).await;
+            let reset = second_factor::reset(
+                &pool,
+                &trovato_kernel::audit::SecurityAudit::new(pool.clone()),
+                user.id,
+                passkeys,
+                ResetBy::Cli,
+            )
+            .await?;
+            if reset.factor {
+                println!("Reset the second factor of user '{username}'.");
+            } else {
+                println!("User '{username}' has no second factor: nothing to reset.");
+            }
+            if passkeys {
+                println!("Removed {} passkey(s).", reset.passkeys);
+            }
+            if reset.changed() {
+                println!("{}", end_sessions_from_cli(&config, user.id).await);
+                second_factor::record_reset(&audit, user.id, reset, ResetBy::Cli).await;
             }
         }
         UserAction::RoleAdd { username, role } => {

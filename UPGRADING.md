@@ -49,6 +49,53 @@ oauth clients`, or a role with no permission) is not copied.
 A role you would not want on new sites can be deleted from the network before
 you create them; deleting it later changes no site that already has a copy.
 
+## Signing in asks for the second factor
+
+**Who this affects:** every account that turned on two-factor authentication at
+`/user/two-factor`, and every script that signs such an account in. An account
+without it signs in as before, on a server with or without `ENCRYPTION_KEY`.
+
+**What changed:**
+
+- After the password, `/user/login/verify` asks such an account for the code its
+  app shows, or for one of the recovery codes it was given at setup. External sign
+  in and account recovery ask too. A passkey sign in does not.
+- `POST /user/login/json` answers `401` with the code `second_factor_required`.
+  Send the password again with the code from the app in the field `code`. API
+  tokens and OAuth clients are not affected.
+- The kernel checks a code with a key it opens with `ENCRYPTION_KEY`. **Without
+  that key, or with another one, an account with two-factor authentication cannot
+  sign in**, except with a passkey. The page says to contact the administrator, and
+  the log names the account and `ENCRYPTION_KEY`.
+- People signed in now stay signed in.
+- A theme that replaces the sign in page needs no change. The new page is
+  `templates/user/login-verify.html`.
+
+**Before you upgrade,** list the accounts this is about:
+
+```sql
+SELECT u.name, u.mail, u.tenant_id
+FROM user_totp t JOIN users u ON u.id = t.user_id
+WHERE t.confirmed_at IS NOT NULL;
+```
+
+When there are any, check that `ENCRYPTION_KEY` is set for every kernel process,
+the same on all of them, and is the one that was set when those accounts turned it
+on. Each of them can see it at `/user/two-factor`: "This site cannot check codes at
+the moment" means that the key is missing or is not the one. Put the right key back
+first. If one of them is your only administrator, keep a shell on the server at hand.
+
+**To get an account back in** when its phone and recovery codes are lost, or the key
+is: an administrator opens the account at `/admin/people` and presses **Reset second
+factor**, or, when no administrator can sign in, on the server:
+
+```sh
+trovato user reset-second-factor <username>
+```
+
+Add `--site <name>` for an account of a hosted site. It needs no `ENCRYPTION_KEY`.
+The password alone signs in afterwards, until the person sets it up again.
+
 ## Tags as items: a type named `tag` stops the upgrade
 
 **Who this affects:** an install, or a hosted site, that made an item type of its
