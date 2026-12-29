@@ -15,21 +15,48 @@ use trovato_kernel::models::Item;
 use trovato_kernel::models::stage::{CreateStage, LIVE_STAGE_ID, Stage};
 use trovato_kernel::stage::undo::UndoEntry;
 use trovato_sdk::types::{FieldDefinition, FieldType};
-use trovato_test_utils::ScratchDb;
+use trovato_test_utils::{ScratchDb, ScratchRun};
 use uuid::Uuid;
 
 /// The first of the three files of the move.
 const MOVE: &str = "incompatible_translations_into_items";
 
-/// Migrate `pool` to just before the translations move, with the table as the
-/// plugin of that release made it.
-async fn migrate_to_before_the_move(pool: &PgPool) {
-    migrate_to_before(pool, MOVE).await;
+/// A database just before the translations move, with the table as the plugin
+/// of that release made it: a copy of one that the first test to ask migrates.
+async fn before_the_move(label: &str) -> ScratchDb {
+    static TEMPLATE: tokio::sync::OnceCell<(ScratchRun, String)> =
+        tokio::sync::OnceCell::const_new();
+    let (run, template) = TEMPLATE
+        .get_or_init(|| async {
+            let run = ScratchRun::begin_scratch_run().await;
+            let db = ScratchDb::create(&run.scratch_label("bg167_template")).await;
+            migrate_to_before(db.pool(), MOVE).await;
+            (run, db.keep_until_exit().await)
+        })
+        .await;
+    ScratchDb::create_from_template(&run.scratch_label(label), template).await
 }
 
 /// Migrate `pool` to just before the migration `stop`, with the translations'
 /// table as the plugin made it.
 async fn migrate_to_before(pool: &PgPool, stop: &str) {
+    migrate_kernel_to_before(pool, stop).await;
+    let plugin = common::project_root().join("plugins/trovato_content_translation/migrations");
+    let mut files: Vec<_> = std::fs::read_dir(plugin)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    for file in files {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(std::fs::read_to_string(&file).unwrap()))
+            .execute(pool)
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+    }
+}
+
+/// The kernel's own migrations of [`migrate_to_before`].
+async fn migrate_kernel_to_before(pool: &PgPool, stop: &str) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut migrator = sqlx::migrate::Migrator::new(dir.as_path())
         .await
@@ -47,18 +74,6 @@ async fn migrate_to_before(pool: &PgPool, stop: &str) {
         .cloned()
         .collect();
     migrator.run(pool).await.expect("migrate to before it");
-    let plugin = common::project_root().join("plugins/trovato_content_translation/migrations");
-    let mut files: Vec<_> = std::fs::read_dir(plugin)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    files.sort();
-    for file in files {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(std::fs::read_to_string(&file).unwrap()))
-            .execute(pool)
-            .await
-            .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-    }
 }
 
 /// The `n`th item of the seed.
@@ -310,9 +325,8 @@ async fn app_on(db: ScratchDb) -> TestApp {
 #[test]
 fn the_move_keeps_every_word() {
     run_test(async {
-        let db = ScratchDb::create("bg167_move").await;
+        let db = before_the_move("bg167_move").await;
         let pool = db.pool().clone();
-        migrate_to_before_the_move(&pool).await;
         let seeded = seed(&pool).await;
         trovato_kernel::db::run_migrations(&pool)
             .await
@@ -444,9 +458,8 @@ fn the_old_name_is_read_and_not_written() {
             .await
             .unwrap()
         };
-        let db = ScratchDb::create("bg167_view").await;
+        let db = before_the_move("bg167_view").await;
         let pool = db.pool().clone();
-        migrate_to_before_the_move(&pool).await;
         seed(&pool).await;
         let before = columns(pool.clone()).await;
         trovato_kernel::db::run_migrations(&pool).await.unwrap();
@@ -622,9 +635,8 @@ const STOPS: [(&str, &str, &str); 8] = [
 fn what_cannot_be_an_item_stops_the_move() {
     run_test(async {
         for (at, (make, tells, repair)) in STOPS.into_iter().enumerate() {
-            let db = ScratchDb::create(&format!("bg167_stop{at}")).await;
+            let db = before_the_move(&format!("bg167_stop{at}")).await;
             let pool = db.pool();
-            migrate_to_before_the_move(pool).await;
             seed(pool).await;
             let ask = the_query();
             let listed = async || -> Vec<String> {
@@ -724,9 +736,8 @@ fn guide_query(part: &str) -> String {
 #[test]
 fn the_record_of_an_undone_publish_stops_nothing() {
     run_test(async {
-        let db = ScratchDb::create("bg167_undone").await;
+        let db = before_the_move("bg167_undone").await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         seed(pool).await;
         sqlx::raw_sql("UPDATE item_translation SET language = 'de' WHERE title = 'Casa 2'")
             .execute(pool)
@@ -752,9 +763,8 @@ fn the_record_of_an_undone_publish_stops_nothing() {
 #[test]
 fn the_repair_keeps_the_whole_row() {
     run_test(async {
-        let db = ScratchDb::create("bg167_aside").await;
+        let db = before_the_move("bg167_aside").await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         seed(pool).await;
         sqlx::raw_sql(
             "UPDATE item SET language = 'it' WHERE title = 'House 1'; \
@@ -826,7 +836,7 @@ fn field_type_names() -> Vec<String> {
 #[test]
 fn the_database_reads_a_fields_type_as_the_kernel_does() {
     run_test(async {
-        let db = ScratchDb::create("bg167_part").await;
+        let db = before_the_move("bg167_part").await;
         let pool = db.pool();
         trovato_kernel::db::run_migrations(pool).await.unwrap();
         let names = field_type_names();
@@ -881,7 +891,7 @@ fn the_database_reads_a_fields_type_as_the_kernel_does() {
 #[test]
 fn the_database_shows_what_the_page_shows() {
     run_test(async {
-        let db = ScratchDb::create("bg167_shows").await;
+        let db = before_the_move("bg167_shows").await;
         let pool = db.pool();
         trovato_kernel::db::run_migrations(pool).await.unwrap();
         let fields = json!([
@@ -936,9 +946,8 @@ fn the_database_shows_what_the_page_shows() {
 #[test]
 fn the_other_spelling_of_a_type_is_read_too() {
     run_test(async {
-        let db = ScratchDb::create("bg167_spelling").await;
+        let db = before_the_move("bg167_spelling").await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         seed(pool).await;
         let stock: Value = sqlx::query_scalar(
             "SELECT settings #> '{fields,0,field_type}' FROM item_type \
@@ -1226,9 +1235,8 @@ fn the_files_the_upgrade_opens_are_listed_before_it() {
 #[test]
 fn what_hangs_on_the_table_stops_the_move_at_once() {
     run_test(async {
-        let db = ScratchDb::create("bg167_hang").await;
+        let db = before_the_move("bg167_hang").await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         seed(pool).await;
         let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
         let ask = guide
@@ -1311,16 +1319,15 @@ fn what_hangs_on_the_table_stops_the_move_at_once() {
 #[test]
 fn a_stopped_move_goes_on_where_it_stopped() {
     run_test(async {
-        let db = ScratchDb::create("bg167_resume").await;
+        let db = before_the_move("bg167_resume").await;
         let pool = db.pool();
-        migrate_to_before_the_move(pool).await;
         seed(pool).await;
         sqlx::raw_sql(
             "INSERT INTO item (id, type, title, author_id, status, fields, created, changed, \
                  item_group_id, stage_id, language) \
              SELECT ('05' || lpad(to_hex(n), 30, '0'))::uuid, 'house', 'Many ' || n, i.author_id, 1, \
                     i.fields, 1, 1, ('05' || lpad(to_hex(n), 30, '0'))::uuid, i.stage_id, 'en' \
-             FROM item i, generate_series(1, 10500) n WHERE i.title = 'House 1'; \
+             FROM item i, generate_series(1, 250) n WHERE i.title = 'House 1'; \
              INSERT INTO item_translation (item_id, language, title, fields, created, changed) \
              SELECT id, 'it', replace(title, 'Many', 'Molte'), \
                     jsonb_build_object('tagline', md5(title)), 7, 8 \
@@ -1328,27 +1335,40 @@ fn a_stopped_move_goes_on_where_it_stopped() {
              CREATE FUNCTION bg167_stop() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN RAISE EXCEPTION 'stopped by the test'; END $$; \
              CREATE TRIGGER bg167_stop BEFORE INSERT ON item FOR EACH ROW \
-             WHEN (NEW.title = 'Molte 10400') EXECUTE FUNCTION bg167_stop();",
+             WHEN (NEW.title = 'Molte 240') EXECUTE FUNCTION bg167_stop();",
         )
         .execute(pool)
         .await
         .unwrap();
         let before = stored(pool).await;
 
-        let error = trovato_kernel::db::run_migrations(pool)
-            .await
-            .expect_err("stopped");
-        assert!(
-            format!("{error:#}").contains("stopped by the test"),
-            "{error:#}"
-        );
-        let moved: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE kind = 8")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        // The one of a deleted item is among the first 10,000 and is passed.
-        assert_eq!(moved, 9_999, "the first batch stays");
-        assert_eq!(stored(pool).await, before, "and every row of the table");
+        // The move with batches of 100 stops in its third; the upgrade's own,
+        // started on what that left, stops at the same translation.
+        migrate_kernel_to_before(pool, &format!("{MOVE}_move")).await;
+        for upgrade in [false, true] {
+            let error = if upgrade {
+                trovato_kernel::db::run_migrations(pool)
+                    .await
+                    .expect_err("stopped")
+            } else {
+                sqlx::raw_sql("CALL translations_into_items(100)")
+                    .execute(pool)
+                    .await
+                    .expect_err("stopped")
+                    .into()
+            };
+            assert!(
+                format!("{error:#}").contains("stopped by the test"),
+                "{error:#}"
+            );
+            let moved: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE kind = 8")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            // The one of a deleted item is among the first 200 and is passed.
+            assert_eq!(moved, 199, "the first batches stay");
+            assert_eq!(stored(pool).await, before, "and every row of the table");
+        }
         let write = sqlx::query("UPDATE item_translation SET title = 'x'")
             .execute(pool)
             .await
@@ -1372,7 +1392,7 @@ fn a_stopped_move_goes_on_where_it_stopped() {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!((items, versions), (10_509, 10_509), "one version each");
-        assert_eq!(right, 10_500, "each with its own words");
+        assert_eq!((items, versions), (259, 259), "one version each");
+        assert_eq!(right, 250, "each with its own words");
     });
 }
