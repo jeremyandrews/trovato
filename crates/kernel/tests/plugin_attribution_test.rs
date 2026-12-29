@@ -17,8 +17,10 @@ use axum::body::Body;
 use axum::http::Request;
 use common::{TestApp, run_test};
 use serde_json::json;
+use trovato_kernel::content::type_permissions::names_for_type;
 use trovato_kernel::models::role::well_known::AUTHENTICATED_ROLE_ID;
 use trovato_kernel::plugin::permission_registry::{PluginPermissionRegistry, load_all, persist};
+use trovato_kernel::plugin::shipped_permissions::SHIPPED_PERMISSIONS;
 use trovato_kernel::plugin::{PluginConfig, PluginRuntime, lifecycle, status};
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::{RequestState, TapDispatcher, TapRegistry, UserContext};
@@ -781,6 +783,15 @@ async fn every_shipped_plugin_gets_every_permission_it_declares() {
     .await
     .unwrap();
     let stored = load_all(site.db.pool()).await.unwrap();
+    let mut unmet: std::collections::BTreeSet<(&str, &str)> = SHIPPED_PERMISSIONS
+        .iter()
+        .flat_map(|(plugin, names)| names.iter().map(move |name| (*plugin, *name)))
+        .collect();
+    // The kernel makes these for the content types the two plugins add.
+    let of_types: Vec<String> = ["blog", "landing_page"]
+        .iter()
+        .flat_map(|t| names_for_type(t))
+        .collect();
     for (plugin, output) in answers {
         let declared: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
         for permission in declared {
@@ -792,6 +803,12 @@ async fn every_shipped_plugin_gets_every_permission_it_declares() {
                 stored.iter().any(|p| p.name == name && p.plugin == plugin),
                 "{plugin} lost {name}"
             );
+            let listed = unmet.remove(&(plugin.as_str(), name));
+            assert!(
+                listed || of_types.iter().any(|t| t == name),
+                "{plugin} declares {name}: add it to plugin/shipped_permissions.rs"
+            );
         }
     }
+    assert!(unmet.is_empty(), "listed and not declared: {unmet:?}");
 }
