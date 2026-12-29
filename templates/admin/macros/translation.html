@@ -1,0 +1,23 @@
+{#- What an editor of a translation is told of its original and its history. -#}
+
+{#- The original's words changed since the translation was written. `change` is
+    {title, fields, kept, compare}: whether its title changed, the labels of the
+    fields that did, whether the version it was written from is still there, and
+    the address that compares the two, for who may read it. -#}
+{% macro original_changed(change) %}
+<div class="notice notice--warning" role="status">
+    <p>
+        {% if not change.kept %}{{ t(s="The original changed since this translation was written.") }}
+        {% elif change.title and change.fields %}{{ t(s="The original changed since this translation was written: Title, {fields}.", fields=change.fields) }}
+        {% elif change.title %}{{ t(s="The original changed since this translation was written: Title.") }}
+        {% else %}{{ t(s="The original changed since this translation was written: {fields}.", fields=change.fields) }}{% endif %}
+        {% if change.compare %}<a href="{{ change.compare }}">{{ t(s="See what changed in the original") }}</a>{% endif %}
+    </p>
+    <p>{{ t(s="Bring the translation up to date. If it still fits, save it as it is: this note then goes away.") }}</p>
+</div>
+{% endmacro original_changed %}
+
+{#- Words of an old version that going back to it does not bring back. -#}
+{% macro left_behind(fields) %}
+<p class="operations__note operations__note--below">{{ t(s="These would stay in this version, because the field is gone or is the same in every language now: {fields}.", fields=fields) }}</p>
+{% endmacro left_behind %}

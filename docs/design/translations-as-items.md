@@ -1,6 +1,6 @@
 # Translations as items
 
-Status: design and part plan (BG167). T1, T2 and T3 are done; each other part in
+Status: design and part plan (BG167). T1 to T4 are done; each other part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (kinds, row effects, the
 Kind access step), [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md)
@@ -486,11 +486,43 @@ The Italian has versions I1 to I4. Bruno opens the Italian history and goes
 back to I2. That makes I5, with I2's words, and I3 and I4 stay in the history.
 English, French and German have no new version. The price, changed last week,
 stays as it is: it is on the original. If I2 has words for a field that has
-since been removed, the screen says so and the words stay in I2.
+since been removed, or that is the same in every language now, the screen says so
+and the words stay in I2.
+
+I5 is a save of I2's words (`ItemService::revert_translation`), so it is decided
+and checked as any save is. It says that it was made from the version of the
+original that I2 was made from, not from today's: the words are that old. It is on
+the site if I2 was, so going back to the version of a removal takes the language
+off the site again. Going back to the words that are there makes no version.
+
+The history has one address, under the original:
+`/admin/content/{id}/translate/{lang}/revisions`. The screens are the item's own
+(`routes::item::history_page` and its neighbours). The version screens of an item
+answer 404 to a translation's id.
 
 Going back on the **original** does change shared facts, for all languages,
-because there is one price. The screen names the languages it is about to
-change.
+because there is one price. The list of its versions names, at each version, the
+languages that going back to it would change besides, and in which fields: a
+shared fact, a text a language has not translated, and whether the item is on the
+site.
+
+### When the original changes
+
+Each version of a translation says which version of the original it was made from.
+When the original's current version is another one, the translation's screens
+compare the two, and say so if something a translator translates differs: the
+title, a field that is translated whole, the title of a link. A new price is
+nobody's work, so it is not mentioned. A translation that does not say what it was
+made from, as those from before T3 do not, has no note.
+
+A translator who finds that the words still fit **saves them as they are**. A save
+without changes makes no version, but for this one: the form names the version of
+the original it showed, and when the original's words changed between the two, the
+save makes a version with the same words that says it was made from the new one. It
+is as old as the words were, and its log reads "Checked against the original". A
+plugin or an import that writes the words that are there does not say what it
+looked at, and still makes no version. We rejected a button of its own: it would
+be a second way to say what the save says, with a route, a tool and a permission.
 
 ### On a stage: one language, or all of them
 
@@ -549,14 +581,17 @@ switcher and every link work as they do now.
   key. Today they stay behind.
 - **A translation, "Remove"**: a new version with status 0. Readers get the
   original's words, and an editor can go back. `delete-translation` does the
-  same. Until T4 brings the Versions tab, the translate screen shows the words of
-  a removed translation, and saving them brings it back. A config export has them
+  same. The translate screen shows the words of a removed translation, and saving
+  them brings it back, as going back in its history does. A config export has them
   too, with `status: 0`.
 - **A translation, "Delete for good"**: deletes the item and its versions,
   after a page that says how many versions go and which stages hold one. It
-  needs the permission that deletes the original.
+  needs the permission that deletes the original. It holds the original first, as
+  every write of a translation does, and deletes nothing when a version was saved
+  after the page was shown: the page asks again.
 - **One version**: as for any item, `trovato item revision-delete`. A current
-  or pending version is refused.
+  or pending version is refused. The screens of a language do not offer it, so
+  that only Delete for good deletes words there.
 - **An account**: a person's own items go, with every translation of them. A
   translation they wrote of someone else's item is that item's text: it stays,
   and its author and the author of its versions become the anonymous account, as
@@ -590,7 +625,8 @@ model.
 | Action | Rule |
 |---|---|
 | See a published translation | who may see the original |
-| See a draft or an old version of one | who may translate the original |
+| See a draft or an old version of one | who may translate the original; `view revisions` alone is not enough, since an old version may never have been public |
+| Go back in one language | who may translate the original |
 | Translate **content** | who may edit it; or who has `translate content` and may see it, as today |
 | Translate **media, tiles, menu links, tags, profiles** | who may edit that item, by its own kind's rule, as today |
 | Publish a translation of a moderated type | the transitions of the original type's workflow |
@@ -962,7 +998,7 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    stage recorded the original's deletion is a conflict; the plugin
    uninstalls and the words stay. The statement counts of the item and gather pages do not change.
 
-4. **T4. History and go back, for each language.**
+4. **T4. History and go back, for each language.** Done.
    Scope: a Versions tab for each translation, with the list, the comparison
    and "go back" that items have; Delete for good; the
    note that the original changed since. For every kind that can be translated
@@ -1097,7 +1133,7 @@ What a part builds, and what the later parts do with it.
 | T1 | a version for every import | T3 relies on it for history, T6 for conflicts |
 | T2 | the one write function, the overlay function, the two predicates | T3 changes where the function writes and adds the rule about shared fields; T5 and T6 add a state and a stage to it; T8 adds blocks to the overlay; T9 uses the predicate |
 | T3 | the kind, the unique index, the access step, `settings.translatable`, `_words`, `source_revision_id`, the view | T4 to T11 use them as they are; T6 gives a language an entry of its own beside its original's; T8 adds blocks to `_words` |
-| T4 | the version screens | T5 adds states to them, T6 the stage's versions, T7 the address, T11 shows them on more kinds |
+| T4 | the version screens (`routes::item::History`), `Source` on a write of a translation, `content/translation_history.rs` | T5 adds states to them, T6 the stage's versions, T7 the address, T11 shows them on more kinds |
 | T5 | drafts and states | T6 carries them on a stage, T11 on more kinds |
 | T6 | stage entries for a language, `hold` | T7 adds the address to the entry, T11 more kinds |
 | T7 | an address on a translation's version | T9 links results to it, T11 uses it for media and tags with a page |

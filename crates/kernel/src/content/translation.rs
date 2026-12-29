@@ -560,6 +560,128 @@ pub fn compose(
     }
 }
 
+/// What of `words`, an old version of a translation, going back to it does not
+/// bring back, by field name: a value of a field that is the original's in every
+/// language now or that the type no longer has, and the address of a link whose
+/// title alone is translated. A value that `original` or `stored`, the
+/// translation now, has anyway is no loss.
+pub fn left_behind(
+    definitions: &[FieldDefinition],
+    original: &Value,
+    stored: &Value,
+    words: &Value,
+) -> Vec<String> {
+    let address = |v: Option<&Value>| {
+        let mut v = v.cloned().unwrap_or_default();
+        if let Some(link) = v.as_object_mut() {
+            link.remove("title");
+        }
+        v
+    };
+    let mut left = BTreeSet::new();
+    for (name, value) in words.as_object().into_iter().flatten() {
+        if name == WORDS {
+            continue;
+        }
+        let held = stored.get(name);
+        let lost = match part_of(definitions, name) {
+            Some(Part::Whole) => false,
+            Some(Part::Title) => {
+                let of = address(Some(value));
+                of != address(original.get(name)) && of != address(held)
+            }
+            Some(Part::Shared) => Some(value) != original.get(name) && Some(value) != held,
+            None => Some(value) != held,
+        };
+        if lost {
+            left.insert(name.clone());
+        }
+    }
+    let held = stored.get(WORDS);
+    for (name, part) in parts(words.get(WORDS)) {
+        if matches!(part_of(definitions, name), None | Some(Part::Shared))
+            && Some(part) != held.and_then(|h| h.get(name))
+        {
+            left.insert(name.clone());
+        }
+    }
+    left.into_iter().collect()
+}
+
+/// `words` without those of a field that is not translated now: what a writer
+/// that goes back to them sends. The rest is [`left_behind`].
+pub fn declared_words(definitions: &[FieldDefinition], words: &Value) -> Value {
+    let translated =
+        |name: &str| matches!(part_of(definitions, name), Some(Part::Whole | Part::Title));
+    let mut out = words.clone();
+    if let Some(fields) = out.as_object_mut() {
+        fields.retain(|name, _| name == WORDS || translated(name));
+        if let Some(parts) = fields.get_mut(WORDS).and_then(Value::as_object_mut) {
+            parts.retain(|name, _| translated(name));
+        }
+    }
+    out
+}
+
+/// The fields a translator has something to do for when an original changes from
+/// `then` to `now`, in the order of the type: those that are translated, and of
+/// a link only its title.
+pub fn changed_words(definitions: &[FieldDefinition], then: &Value, now: &Value) -> Vec<String> {
+    let title = |v: &Value, name: &str| {
+        let title = v.get(name).and_then(|link| link.get("title"));
+        title
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    // A field that is missing and one that is null read alike.
+    let value = |v: &Value, name: &str| v.get(name).cloned().unwrap_or_default();
+    definitions
+        .iter()
+        .filter(|d| {
+            let name = d.field_name.as_str();
+            match Part::of(d) {
+                Part::Whole => value(then, name) != value(now, name),
+                Part::Title => title(then, name) != title(now, name),
+                Part::Shared => false,
+            }
+        })
+        .map(|d| d.field_name.clone())
+        .collect()
+}
+
+/// The fields that readers of `words`, a translation, are shown differently when
+/// the original's fields go from `from` to `to`, in the order of the type.
+pub fn changed_under(
+    definitions: &[FieldDefinition],
+    words: &Value,
+    from: &Value,
+    to: &Value,
+) -> Vec<String> {
+    let differ: Vec<&FieldDefinition> = definitions
+        .iter()
+        .filter(|d| from.get(&d.field_name) != to.get(&d.field_name))
+        .collect();
+    if differ.is_empty() {
+        return Vec::new();
+    }
+    // Only those: a page of history is compared with each language.
+    let read = |fields: &Value| {
+        let some = differ
+            .iter()
+            .filter_map(|d| Some((d.field_name.clone(), fields.get(&d.field_name)?.clone())));
+        let mut page = Value::Object(some.collect());
+        overlay_words(&mut page, words, definitions);
+        page
+    };
+    let (before, after) = (read(from), read(to));
+    differ
+        .iter()
+        .filter(|d| before.get(&d.field_name) != after.get(&d.field_name))
+        .map(|d| d.field_name.clone())
+        .collect()
+}
+
 /// The entries of a value of [`WORDS`].
 fn parts(words: Option<&Value>) -> impl Iterator<Item = (&String, &Value)> {
     words.and_then(Value::as_object).into_iter().flatten()
@@ -604,10 +726,29 @@ pub struct TranslationWrite<'a> {
     /// Who wrote them: the author of the version. The site's `system` account
     /// when `None`.
     pub author: Option<Uuid>,
-    /// The version of the original the words were made from: the one on the
-    /// translator's screen. The current one when `None`, or when it is not a
+    /// The version of the original the words were made from.
+    pub source: Source,
+}
+
+/// Which version of the original a write's words were made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The one that is current.
+    Current,
+    /// The one on the translator's screen; the current one when this is no
     /// version of the original.
-    pub source: Option<Uuid>,
+    ///
+    /// A save of the words as they are says that they still fit it, when what a
+    /// translator translates changed since the version they were made from.
+    Shown(Uuid),
+    /// Going back: what `version`, an old version of the translation, was made
+    /// from, as it says, also when it does not say or that version is gone.
+    Version {
+        /// The version whose words come back.
+        version: Uuid,
+        /// What it was made from.
+        source: Option<Uuid>,
+    },
 }
 
 /// What a [`TranslationWrite`] does.
@@ -634,6 +775,9 @@ pub enum TranslationChange<'a> {
 /// What a [`TranslationWrite`] did.
 #[derive(Debug, Clone)]
 pub struct TranslationWritten {
+    /// Whether a version was made: `true` also for one that changes no word, but
+    /// says that they still fit the original, or whose they are.
+    pub made: bool,
     /// The translation as stored now, `None` once it is removed.
     pub translation: Option<ItemTranslation>,
     /// Whether the words differ from what was stored before: `false` for a

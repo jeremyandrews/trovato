@@ -141,7 +141,7 @@ by start date, 50 to a page, so EuroRust 2027, in October, is near the bottom.
 Go straight to its translate screen instead. You found its id in Part 6, from
 `/admin/content`'s edit link; open
 `http://localhost:3000/admin/content/<that id>/translate/it`.
-**Translation (it): EuroRust 2027** has one box per text field of the conference, each with
+**Translation (Italian): EuroRust 2027** has one box per text field of the conference, each with
 its English under it as "Original: ..." (or "The original is empty."). Fill
 in four:
 
@@ -163,7 +163,7 @@ page keeps the original: the website link stays what it is in English. Click
 **Save translation**:
 
 ```text
-Done: The it translation has been saved.
+Done: The Italian translation has been saved.
 ```
 
 Open <http://localhost:3000/it/conferences/eurorust-2027>. The title is

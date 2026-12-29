@@ -4,16 +4,20 @@
 //! into different languages.
 
 use super::flash;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 use uuid::Uuid;
 
-use crate::content::TranslationRefused;
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
+use crate::content::translation_history::{
+    OriginalChange, TranslationDeletion, TranslationVersion,
+};
+use crate::content::{RevisionAccess, RevisionSelection, TranslationRefused};
 use crate::form::{FormElement, ValidationError};
 use crate::i18n::UiMessage;
 use crate::models::{Item, User};
@@ -21,14 +25,23 @@ use crate::state::AppState;
 
 use super::admin_form;
 use super::helpers::{
-    render_admin_template, render_error, render_not_found, render_server_error, require_permission,
+    PageId, render_admin_template, render_error, render_forbidden, render_not_found,
+    render_server_error, require_login, require_permission,
 };
+use super::item::{self, CompareQuery, History, Offers};
+use crate::tap::UserContext;
 
 /// The form that writes one language's translation of an item.
 const TRANSLATION_FORM_ID: &str = "content_translation_form";
 
 /// The form that removes one language's translation of an item.
 const TRANSLATION_DELETE_FORM_ID: &str = "content_translation_delete_form";
+
+/// The form that deletes one language's translation of an item for good.
+const DELETE_FOR_GOOD_FORM_ID: &str = "translation_delete_for_good_form";
+
+/// The hidden field that names the newest version Delete for good was asked of.
+const NEWEST_NAME: &str = "_newest";
 
 /// The posted names that are not translated field values: the form
 /// machinery (every `_` name) and the submit button.
@@ -61,6 +74,26 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/content/{id}/translate/{lang}/delete",
             post(translation_delete),
+        )
+        .route(
+            "/admin/content/{id}/translate/{lang}/revisions",
+            get(translation_revisions),
+        )
+        .route(
+            "/admin/content/{id}/translate/{lang}/revisions/compare",
+            get(translation_compare),
+        )
+        .route(
+            "/admin/content/{id}/translate/{lang}/revisions/{rev_id}",
+            get(translation_revision),
+        )
+        .route(
+            "/admin/content/{id}/translate/{lang}/revert/{rev_id}",
+            post(translation_revert),
+        )
+        .route(
+            "/admin/content/{id}/translate/{lang}/delete-for-good",
+            get(delete_for_good_page).post(delete_for_good),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }
@@ -311,21 +344,20 @@ async fn translation_list(
         }
     };
 
+    let changed: Vec<String> = match original_changes(&state, id, &user_ctx).await {
+        Ok((_, changes)) => changes.into_keys().collect(),
+        Err(refusal) => return refusal,
+    };
+
     let mut context = tera::Context::new();
+    context.insert("changed", &changed);
     context.insert("item", &item);
     context.insert("languages", languages);
     context.insert("removed", &removed);
     context.insert("default_language", default_lang);
     context.insert("translations", &translations);
     // The languages by name (Spanish, not es), as the language admin names them.
-    let language_names: std::collections::BTreeMap<String, String> =
-        crate::models::Language::list_all(state.db())
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|l| (l.id, l.label))
-            .collect();
-    context.insert("language_names", &language_names);
+    context.insert("language_names", &item::language_names(&state).await);
     context.insert("item_id", &id.to_string());
     // `page--admin.html` reads `path` to mark the active admin menu entry.
     context.insert("path", &format!("/admin/content/{id}/translate"));
@@ -452,6 +484,26 @@ async fn render_translation_edit(
     };
 
     let path = format!("/admin/content/{id}/translate/{lang}");
+    let names = item::language_names(state).await;
+    let name_of = |code: &str| names.get(code).cloned().unwrap_or_else(|| code.to_string());
+    let language = name_of(lang);
+    // What is known of a translation there is: what changed on the original
+    // since, and whether this user may delete it for good.
+    let mut original_change = None;
+    let mut delete_for_good = None;
+    if stored.is_some() {
+        let (original, mut changes) = match original_changes(state, id, &user_ctx).await {
+            Ok(found) => found,
+            Err(refusal) => return refusal,
+        };
+        if let Some(change) = changes.remove(lang) {
+            original_change = Some(change_shown(state, &original, &change, &user_ctx).await);
+        }
+        let may_delete = state.items().check_access(&original, "delete", &user_ctx);
+        if may_delete.await.unwrap_or(false) {
+            delete_for_good = Some(format!("{path}/delete-for-good"));
+        }
+    }
     let text = super::admin_nav::AdminText::for_page(state, &user_ctx, &path).await;
     let locale = state.locale().map(|l| &**l);
     let translated = |message: UiMessage| message.text(locale, &text.lang);
@@ -492,9 +544,12 @@ async fn render_translation_edit(
                     "Remove the {language} translation from the site? Readers get the original \
                      instead. Its words are kept, and saving them here again brings it back.",
                 )
-                .arg("language", lang),
+                .arg("language", language.clone()),
             ),
-            translated(UiMessage::new("Remove the {language} translation").arg("language", lang)),
+            translated(
+                UiMessage::new("Remove the {language} translation")
+                    .arg("language", language.clone()),
+            ),
         );
         match admin_form::render(state, session, user, form, &[]).await {
             Ok(html) => Some(html),
@@ -506,9 +561,15 @@ async fn render_translation_edit(
 
     let mut context = tera::Context::new();
     context.insert("item", &item);
-    context.insert("language", lang);
+    context.insert("language", &language);
+    context.insert("original_language", &name_of(&item.language));
+    context.insert("original_change", &original_change);
+    context.insert("delete_for_good", &delete_for_good);
     context.insert("default_language", &state.default_language());
     context.insert("translation", &translation);
+    if stored.is_some() {
+        context.insert("local_tasks", &language_tasks(&path, false));
+    }
     context.insert("removed", &removed.is_some());
     context.insert("item_id", &id.to_string());
     context.insert("form", &form_html);
@@ -798,7 +859,8 @@ async fn translation_save(
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %id, language = %lang, "translation saved");
-            let msg = format!("The {lang} translation has been saved.");
+            let msg = UiMessage::new("The {language} translation has been saved.")
+                .arg("language", language_name(&state, &lang).await);
             flash::set(&session, flash::Level::Status, msg).await;
             Redirect::to(&format!("/admin/content/{id}/translate/{lang}")).into_response()
         }
@@ -1092,13 +1154,12 @@ async fn translation_delete(
         Ok(removed) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let msg = if removed {
-                format!(
-                    "The {lang} translation has been removed from the site. Its words are kept: open \
-                     it and save it to bring it back."
-                )
+                "The {language} translation has been removed from the site. Its words are kept: \
+                 open it and save it to bring it back."
             } else {
-                format!("There was no {lang} translation to remove.")
+                "There was no {language} translation to remove."
             };
+            let msg = UiMessage::new(msg).arg("language", language_name(&state, &lang).await);
             tracing::info!(item_id = %id, language = %lang, removed, "translation delete");
             flash::set(&session, flash::Level::Status, msg).await;
             Redirect::to(&format!("/admin/content/{id}/translate")).into_response()
@@ -1108,5 +1169,433 @@ async fn translation_delete(
             tracing::error!(error = %e, item_id = %id, language = %lang, "failed to delete translation");
             render_server_error("Failed to remove the translation.")
         }
+    }
+}
+
+/// The name of language `lang`, or its code when it has none.
+async fn language_name(state: &AppState, lang: &str) -> String {
+    let mut names = item::language_names(state).await;
+    names.remove(lang).unwrap_or_else(|| lang.to_string())
+}
+
+/// The tabs of one language's screens: its words, and their versions.
+fn language_tasks(path: &str, revisions: bool) -> serde_json::Value {
+    serde_json::json!([
+        { "title": "Translate", "path": path, "active": !revisions },
+        { "title": "Revisions", "path": format!("{path}/revisions"), "active": revisions },
+    ])
+}
+
+/// Item `id` as it is stored, and what changed on it since each of its
+/// translations was written ([`crate::content::ItemService::original_changes`]).
+async fn original_changes(
+    state: &AppState,
+    id: Uuid,
+    user_ctx: &UserContext,
+) -> Result<(Item, std::collections::HashMap<String, OriginalChange>), Response> {
+    let failed = |e: anyhow::Error| {
+        tracing::error!(error = %e, item_id = %id, "failed to compare a translation's original");
+        render_server_error("Failed to load translations")
+    };
+    let original = state.items().load(id).await.map_err(failed)?;
+    let original = original.ok_or_else(render_not_found)?;
+    let changes = Box::pin(state.items().original_changes(&original, user_ctx)).await;
+    changes.map(|c| (original, c)).map_err(failed)
+}
+
+/// `change`, of `original`, as the note shows it (`admin/macros/translation.html`).
+/// The comparison is offered to who may read the original's versions.
+async fn change_shown(
+    state: &AppState,
+    original: &Item,
+    change: &OriginalChange,
+    user_ctx: &UserContext,
+) -> serde_json::Value {
+    let items = state.items();
+    let may_read = change.kept
+        && items
+            .may_read_revisions(original, user_ctx)
+            .await
+            .unwrap_or(false);
+    let compare = original
+        .current_revision_id
+        .filter(|_| may_read)
+        .map(|now| {
+            let (id, then) = (original.id, change.source);
+            format!("/item/{id}/revisions/compare?from={then}&to={now}")
+        });
+    let definitions = items.field_definitions(&original.item_type);
+    serde_json::json!({
+        "title": change.title,
+        "fields": item::field_labels(&definitions, &change.fields),
+        "kept": change.kept,
+        "compare": compare,
+    })
+}
+
+/// The page that refuses a language's history.
+fn history_refused(refusal: RevisionAccess, id: Uuid, forbidden: &str) -> Response {
+    match refusal {
+        RevisionAccess::NotFound => render_not_found(),
+        RevisionAccess::Forbidden => render_forbidden(forbidden),
+        RevisionAccess::Failed(e) => {
+            tracing::error!(error = %e, item_id = %id, "failed to load a translation's versions");
+            render_server_error("Failed to load revisions")
+        }
+    }
+}
+
+/// The versions of item `id` in `lang` that a page asks for, for the session's
+/// user, with what is said of each; or the response that refuses them.
+///
+/// Every screen of a language's history starts here:
+/// [`crate::content::ItemService::load_translation_history`] asks everything of
+/// the item that is translated.
+async fn language_history(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+    lang: &str,
+    which: RevisionSelection<'_>,
+) -> Result<(UserContext, History, Vec<TranslationVersion>), Response> {
+    let account = require_login(state, session).await?;
+    let user_ctx = super::helpers::admin_user_context(state, &account).await;
+    let loaded = Box::pin(
+        state
+            .items()
+            .load_translation_history(id, lang, which, &user_ctx),
+    )
+    .await
+    .map_err(|refusal| {
+        history_refused(
+            refusal,
+            id,
+            "You do not have permission to translate this item.",
+        )
+    })?;
+    let history = History {
+        base: format!("/admin/content/{id}/translate/{lang}"),
+        current: loaded.current,
+        revisions: loaded.versions.iter().map(|v| v.revision.clone()).collect(),
+        item: loaded.original,
+        language: Some((lang.to_string(), language_name(state, lang).await)),
+    };
+    Ok((user_ctx, history, loaded.versions))
+}
+
+/// The labels of what going back to `version` leaves in it, if it leaves
+/// anything.
+fn left_in(state: &AppState, item: &Item, version: &TranslationVersion) -> Option<String> {
+    let definitions = state.items().field_definitions(&item.item_type);
+    (!version.left_behind.is_empty())
+        .then(|| item::field_labels(&definitions, &version.left_behind))
+}
+
+/// The versions of one language of an item: the item's own list of revisions
+/// ([`item::history_page`]), of this language.
+///
+/// GET /admin/content/{id}/translate/{lang}/revisions
+async fn translation_revisions(
+    State(state): State<AppState>,
+    session: Session,
+    PageId((id, lang)): PageId<(Uuid, String)>,
+) -> Response {
+    let (user_ctx, history, versions) =
+        match language_history(&state, &session, id, &lang, RevisionSelection::All).await {
+            Ok(loaded) => loaded,
+            Err(refusal) => return refusal,
+        };
+    let mut offers = Offers {
+        // Whoever reads this history may write in the language.
+        revert: true,
+        ..Default::default()
+    };
+    for version in &versions {
+        if let Some(left) = left_in(&state, &history.item, version) {
+            let note = serde_json::json!({ "left_behind": left });
+            offers.notes.insert(version.revision.id, note);
+        }
+    }
+    let mut changes = match original_changes(&state, id, &user_ctx).await {
+        Ok((_, changes)) => changes,
+        Err(refusal) => return refusal,
+    };
+    let mut more = tera::Context::new();
+    if let Some(change) = changes.remove(&lang) {
+        let shown = change_shown(&state, &history.item, &change, &user_ctx).await;
+        more.insert("original_change", &shown);
+    }
+    // The translation form asks for the permission by name.
+    if user_ctx.can(crate::content::TRANSLATE_CONTENT) {
+        more.insert("local_tasks", &language_tasks(&history.base, true));
+    }
+    Box::pin(item::history_page(
+        &state,
+        &session,
+        &user_ctx,
+        &history,
+        &offers,
+        Some(more),
+    ))
+    .await
+}
+
+/// One version of a language, over the original as it is now.
+///
+/// GET /admin/content/{id}/translate/{lang}/revisions/{rev_id}
+async fn translation_revision(
+    State(state): State<AppState>,
+    session: Session,
+    PageId((id, lang, rev_id)): PageId<(Uuid, String, Uuid)>,
+) -> Response {
+    let which = RevisionSelection::Ids(std::slice::from_ref(&rev_id));
+    let (user_ctx, history, versions) =
+        match language_history(&state, &session, id, &lang, which).await {
+            Ok(loaded) => loaded,
+            Err(refusal) => return refusal,
+        };
+    let Some(version) = versions.first() else {
+        return render_not_found();
+    };
+    let left = left_in(&state, &history.item, version);
+    let page = Some(&version.page);
+    Box::pin(item::version_page(&state, &user_ctx, &history, page, left)).await
+}
+
+/// Two versions of a language, field by field.
+///
+/// GET /admin/content/{id}/translate/{lang}/revisions/compare?from=...&to=...
+async fn translation_compare(
+    State(state): State<AppState>,
+    session: Session,
+    PageId((id, lang)): PageId<(Uuid, String)>,
+    Query(query): Query<CompareQuery>,
+) -> Response {
+    let ids = [query.from, query.to];
+    let which = RevisionSelection::Ids(&ids);
+    match language_history(&state, &session, id, &lang, which).await {
+        Ok((user_ctx, history, _)) => {
+            Box::pin(item::comparison_page(&state, &user_ctx, &history)).await
+        }
+        Err(refusal) => refusal,
+    }
+}
+
+/// Go back to a version of a language, from the list's revert form.
+///
+/// POST /admin/content/{id}/translate/{lang}/revert/{rev_id}
+async fn translation_revert(
+    State(state): State<AppState>,
+    session: Session,
+    PageId((id, lang, rev_id)): PageId<(Uuid, String, Uuid)>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let which = RevisionSelection::Ids(std::slice::from_ref(&rev_id));
+    let (user_ctx, history, _) = match language_history(&state, &session, id, &lang, which).await {
+        Ok(loaded) => loaded,
+        Err(refusal) => return refusal,
+    };
+    let checked =
+        item::check_revision_form(&state, &session, &user_ctx, &posted, item::REVERT_FORM_ID);
+    let form_state = match checked.await {
+        Ok(form_state) => form_state,
+        Err(refusal) => return refusal,
+    };
+    if let Some(refusal) = refuse_in_stage(&state, &session, &user_ctx, id).await {
+        return refusal;
+    }
+    let input = serde_json::json!({ "id": id, "language": lang, "revision_id": rev_id });
+    let run = super::web_tool::run(&state, user_ctx.id, "item_translation_revert", input);
+    let done = match Box::pin(run).await {
+        Ok(done) => done,
+        Err(e) => {
+            return super::web_tool::refusal(
+                &e,
+                "You may not go back to this version: it has a value you may not change.",
+            );
+        }
+    };
+    item::revision_form_submitted(&state, &user_ctx, &form_state, &posted).await;
+    let name = language_name(&state, &lang).await;
+    let msg = if done["changed"] == true {
+        "The {language} translation has gone back to an earlier version."
+    } else {
+        "The {language} translation has these words already."
+    };
+    flash::set(
+        &session,
+        flash::Level::Status,
+        UiMessage::new(msg).arg("language", name),
+    )
+    .await;
+    Redirect::to(&format!("{}/revisions", history.base)).into_response()
+}
+
+/// What Delete for good would take, for the session's user who may delete the
+/// item, or the response that refuses it.
+async fn language_deletion(
+    state: &AppState,
+    session: &Session,
+    id: Uuid,
+    lang: &str,
+) -> Result<(User, UserContext, TranslationDeletion), Response> {
+    let account = require_login(state, session).await?;
+    let user_ctx = super::helpers::admin_user_context(state, &account).await;
+    let found = state
+        .items()
+        .translation_deletion(id, lang, &user_ctx)
+        .await;
+    let deletion = found.map_err(|refusal| {
+        history_refused(
+            refusal,
+            id,
+            "You do not have permission to delete this item.",
+        )
+    })?;
+    Ok((account, user_ctx, deletion))
+}
+
+/// Ask before a language is deleted for good: how many versions go, and which
+/// stages hold one.
+///
+/// GET /admin/content/{id}/translate/{lang}/delete-for-good
+async fn delete_for_good_page(
+    State(state): State<AppState>,
+    session: Session,
+    PageId((id, lang)): PageId<(Uuid, String)>,
+) -> Response {
+    match language_deletion(&state, &session, id, &lang).await {
+        Ok((account, user_ctx, deletion)) => {
+            render_delete_for_good(&state, &session, &account, &user_ctx, &lang, &deletion, &[])
+                .await
+        }
+        Err(refusal) => refusal,
+    }
+}
+
+async fn render_delete_for_good(
+    state: &AppState,
+    session: &Session,
+    account: &User,
+    user_ctx: &UserContext,
+    lang: &str,
+    deletion: &TranslationDeletion,
+    errors: &[ValidationError],
+) -> Response {
+    let id = deletion.original.id;
+    let path = format!("/admin/content/{id}/translate/{lang}/delete-for-good");
+    let mut form = crate::form::Form::new(DELETE_FOR_GOOD_FORM_ID).action(path.clone());
+    if let Some(newest) = deletion.newest {
+        form = form.element(
+            NEWEST_NAME,
+            FormElement::hidden()
+                .default_value(newest.to_string())
+                .weight(0),
+        );
+    }
+    let form = form.element(
+        SUBMIT_NAME,
+        FormElement::submit("Delete for good")
+            .attribute("class", "button--danger")
+            .weight(10),
+    );
+    let form_html = match admin_form::render(state, session, account, form, errors).await {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let mut context = tera::Context::new();
+    context.insert("path", &path);
+    context.insert("item_id", &id);
+    context.insert("item_title", &deletion.original.title);
+    context.insert("language", lang);
+    context.insert("language_name", &language_name(state, lang).await);
+    context.insert("versions", &deletion.versions);
+    context.insert("published", &deletion.published);
+    context.insert("stages", &deletion.stages);
+    context.insert("form", &form_html);
+    render_admin_template(
+        state,
+        user_ctx,
+        "admin/content-translate-delete.html",
+        context,
+    )
+    .await
+}
+
+/// Delete one language of an item for good, with every version of it.
+///
+/// POST /admin/content/{id}/translate/{lang}/delete-for-good, from the page that
+/// asks. With a version saved since that page was shown, nothing is deleted, and
+/// it asks again (409).
+async fn delete_for_good(
+    State(state): State<AppState>,
+    session: Session,
+    PageId((id, lang)): PageId<(Uuid, String)>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let (account, user_ctx, deletion) = match language_deletion(&state, &session, id, &lang).await {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
+    };
+    let checked = admin_form::check(
+        &state,
+        &session,
+        &account,
+        &posted,
+        DELETE_FOR_GOOD_FORM_ID,
+        Vec::new(),
+    );
+    let form_state = match checked.await {
+        Ok(form_state) => form_state,
+        Err(Ok(errors)) => return admin_form::refused(&errors),
+        Err(Err(response)) => return response,
+    };
+    if let Some(refusal) = refuse_in_stage(&state, &session, &user_ctx, id).await {
+        return refusal;
+    }
+    let newest: Option<Uuid> = posted.get(NEWEST_NAME).and_then(|id| id.parse().ok());
+    let input = serde_json::json!({
+        "id": id,
+        "language": lang,
+        // A form without it was not asked of any version.
+        "newest": newest.unwrap_or_else(Uuid::nil),
+    });
+    let run = super::web_tool::run(&state, user_ctx.id, "item_translation_delete", input);
+    match Box::pin(run).await {
+        Ok(_) => {
+            admin_form::submitted(&state, &account, &form_state, &posted).await;
+            let msg = UiMessage::new(
+                "The {language} translation of {title} has been deleted, with all its versions.",
+            )
+            .arg("language", language_name(&state, &lang).await)
+            .arg("title", deletion.original.title);
+            flash::set(&session, flash::Level::Status, msg).await;
+            let to = if user_ctx.can(crate::content::TRANSLATE_CONTENT) {
+                format!("/admin/content/{id}/translate")
+            } else {
+                super::helpers::item_landing(&state, &user_ctx, id).await
+            };
+            Redirect::to(&to).into_response()
+        }
+        Err(crate::tools::ToolError::Conflict { message, .. }) => {
+            // What there is now, which is not what the page said.
+            let (account, user_ctx, deletion) =
+                match language_deletion(&state, &session, id, &lang).await {
+                    Ok(found) => found,
+                    Err(refusal) => return refusal,
+                };
+            let errors = [ValidationError::form(message)];
+            let mut page = render_delete_for_good(
+                &state, &session, &account, &user_ctx, &lang, &deletion, &errors,
+            )
+            .await;
+            if page.status().is_success() {
+                *page.status_mut() = StatusCode::CONFLICT;
+            }
+            page
+        }
+        Err(e) => super::web_tool::refusal(&e, "You may not delete this translation."),
     }
 }

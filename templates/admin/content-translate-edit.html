@@ -1,11 +1,15 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/tabs.html" as tabs %}
+{% import "admin/macros/translation.html" as translation_notes %}
 
 {#- One language's translation of an item, beside the original, with a form to
     write it. The original is shown per field rather than on a separate screen
     because a translator needs the source in front of them.
 
-    Context: item, language, default_language, translation (absent when the item
+    Context: item, language (its name), original_language (the name of the
+    original's), original_change (what changed on the original since, when
+    something did), delete_for_good (the address of the page that asks, for who
+    may delete the item), default_language, translation (absent when the item
     has none in this language), item_id, form (the translation form, built by
     routes::admin_translation::translation_form), delete_form (the form that
     removes the translation, when there is one), removed (whether the form shows
@@ -17,13 +21,14 @@
 {% block local_tasks %}{% if local_tasks is defined %}{{ tabs::tab_bar(local_tasks=local_tasks) }}{% endif %}{% endblock local_tasks %}
 
 {% block content %}
+{% if original_change %}{{ translation_notes::original_changed(change=original_change) }}{% endif %}
 <div class="admin-card">
     <p><a href="/admin/content/{{ item_id }}/translate">{{ t(s="All translations") }}</a></p>
 
     {#- One column: each field is labelled with its name, and its original
         text is the field's hint, so a translator hears or reads the source
         on the field itself. -#}
-    <p>{{ t(s="Each field shows its original, in {original}, under its name. Write it in {language}.", original=item.language, language=language) }}</p>
+    <p>{{ t(s="Each field shows its original, in {original}, under its name. Write it in {language}.", original=original_language, language=language) }}</p>
     {% if machine_note %}
     <p class="machine-note" role="status">{{ t(s="This is a machine draft from {provider}. Nothing is saved until you review it and press Save translation.", provider=machine_note) }}</p>
     {% elif machine_draft %}
@@ -43,6 +48,12 @@
     {% else %}
     <p>{{ t(s="This item has no {language} translation yet. Saving the form above creates one.", language=language) }}</p>
     {% endif %}
+</div>
+{% endif %}
+{% if delete_for_good %}
+<div class="admin-card">
+    <p>{{ t(s="Deleting for good deletes the words too, with every version of them.") }}</p>
+    <p><a href="{{ delete_for_good }}" class="button button--danger">{{ t(s="Delete the {language} translation for good", language=language) }}</a></p>
 </div>
 {% endif %}
 {% endblock content %}

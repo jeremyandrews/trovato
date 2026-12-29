@@ -1,14 +1,19 @@
 {% extends "page--admin.html" %}
+{% import "admin/macros/translation.html" as translation %}
 
-{% block page_title %}{% if latest_state is defined %}{{ t(s="Latest version: {title}", title=revision.title) }}{% else %}{{ t(s="Revision of {date}: {title}", date=admin_time_text(ts=revision.created, seconds=true), title=revision.title) }}{% endif %}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="One saved version of an item, shown as visitors would see it.") }}</p>{% endblock page_intro %}
-{% block page_actions %}<a href="/item/{{ item_id }}/revisions" class="button">{{ t(s="Back to history") }}</a>{% endblock page_actions %}
+{% block page_title %}{% if latest_state is defined %}{{ t(s="Latest version: {title}", title=revision.title) }}{% elif language_name %}{{ t(s="Revision of {date} in {language}: {title}", date=admin_time_text(ts=revision.created, seconds=true), language=language_name, title=revision.title) }}{% else %}{{ t(s="Revision of {date}: {title}", date=admin_time_text(ts=revision.created, seconds=true), title=revision.title) }}{% endif %}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{% if language_name %}{{ t(s="One saved version of the {language} translation, with the rest of the page as the original has it now.", language=language_name) }}{% else %}{{ t(s="One saved version of an item, shown as visitors would see it.") }}{% endif %}</p>{% endblock page_intro %}
+{% block page_actions %}<a href="{{ base }}/revisions" class="button">{{ t(s="Back to history") }}</a>{% endblock page_actions %}
 
 {% block content %}
 <div class="admin-card">
     <p>
         {% if latest_state is defined %}
         {{ t(s="This {state} is ahead of the published version of {title}, which visitors see.", state=t(s=latest_state), title=item_title) }}
+        {% elif language_name and revision.is_current %}
+        {{ t(s="This is the current {language} version of {title}.", language=language_name, title=item_title) }}
+        {% elif language_name %}
+        {{ t(s="This is not the current {language} version of {title}.", language=language_name, title=item_title) }}
         {% elif revision.is_current %}
         {{ t(s="This is the current version of {title}.", title=item_title) }}
         {% else %}
@@ -16,14 +21,16 @@
         {% endif %}
         {{ t(s="Saved by {author} ({date}).", author=revision.author, date=admin_time_text(ts=revision.created, seconds=true)) }}
         {% if revision.log %}{{ t(s="Log message: {log}", log=revision.log) }}{% endif %}
+        {% if revision.off_site %}<span class="badge">{{ t(s="Not on the site") }}</span>{% endif %}
     </p>
+    {% if left_behind %}{{ translation::left_behind(fields=left_behind) }}{% endif %}
     <p class="operations">
         {% if item_has_page %}<a href="/item/{{ item_id }}">{{ t(s="View {title}", title=item_title) }}</a>{% endif %}
         {% if latest_state is defined %}
         <a href="/item/{{ item_id }}/edit" class="button button--small">{{ t(s="Edit {title}", title=item_title) }}</a>
         {% endif %}
         {% if current_revision_id and not revision.is_current %}
-        <a href="/item/{{ item_id }}/revisions/compare?from={{ revision.id }}&amp;to={{ current_revision_id }}" class="button button--small">{{ t(s="Compare with current") }}</a>
+        <a href="{{ base }}/revisions/compare?from={{ revision.id }}&amp;to={{ current_revision_id }}" class="button button--small">{{ t(s="Compare with current") }}</a>
         {% endif %}
     </p>
 </div>

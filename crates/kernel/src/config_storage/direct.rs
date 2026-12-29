@@ -17,7 +17,9 @@ use super::{
     ConfigEntity, ConfigFile, ConfigFilter, ConfigItem, ConfigItemTranslation, ConfigStorage,
     SearchFieldConfig, entity_types, parse_tag_id,
 };
-use crate::content::translation::{TranslationChange, TranslationWrite, TranslationWritten};
+use crate::content::translation::{
+    Source, TranslationChange, TranslationWrite, TranslationWritten,
+};
 use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
@@ -1510,7 +1512,7 @@ impl DirectConfigStorage {
             copied: false,
             at: None,
             author: None,
-            source: None,
+            source: Source::Current,
         };
         Ok(self.write_item_translation(&write).await?.changed)
     }
@@ -1584,7 +1586,7 @@ impl DirectConfigStorage {
             copied: false,
             at: None,
             author: None,
-            source: None,
+            source: Source::Current,
         };
         match self.write_item_translation(&write).await {
             Ok(_) => Ok(()),

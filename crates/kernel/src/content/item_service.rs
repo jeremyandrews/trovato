@@ -19,7 +19,7 @@ use super::item_checks::{LinkTargets, LockedCheck, Titles};
 use super::kind::MENU_LINK_CODE;
 use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
-use super::translation::{self, TranslationChange, TranslationWrite, TranslationWritten};
+use super::translation::{self, Source, TranslationChange, TranslationWrite, TranslationWritten};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, MovedSinceRead};
@@ -1216,7 +1216,7 @@ impl ItemService {
     }
 
     /// Record one item write in the audit log.
-    async fn audit(
+    pub(super) async fn audit(
         &self,
         action: &str,
         id: Uuid,
@@ -2062,7 +2062,7 @@ impl ItemService {
                 copied: true,
                 at: None,
                 author: Some(user.id),
-                source: None,
+                source: Source::Current,
             };
             self.store_translation(write, user).await?;
         }
@@ -2848,7 +2848,8 @@ impl ItemService {
     /// [`translation::compose`]'s to say: replaced rather than merged, since a
     /// save that merged would leave a field behind at whatever a previous one
     /// set it to, with nothing on the form to say so. A write of what is there
-    /// already makes no version. A removal makes one that is not published.
+    /// already makes no version, but for a translator's who saw that the original
+    /// changed ([`Source::Shown`]). A removal makes one that is not published.
     ///
     /// `conn` is in a transaction. The item is held first, so that writes of its
     /// translations wait for each other, whichever comes first, and it is not
@@ -2879,6 +2880,7 @@ impl ItemService {
             fields: serde_json::Value,
             status: i16,
             created: i64,
+            changed: i64,
             ai_generated: bool,
             source_revision_id: Option<Uuid>,
         }
@@ -2890,7 +2892,7 @@ impl ItemService {
         .await
         .context("failed to hold the translated item")?;
         let before: Option<Before> = sqlx::query_as(
-            "SELECT i.id, i.title, i.fields, i.status, i.created, \
+            "SELECT i.id, i.title, i.fields, i.status, i.created, i.changed, \
                     COALESCE(r.ai_generated, FALSE) AS ai_generated, r.source_revision_id \
              FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id \
              WHERE i.host_id = $1 AND i.language = $2 AND i.kind = 8 FOR UPDATE OF i",
@@ -2901,6 +2903,7 @@ impl ItemService {
         .await
         .context("failed to read the stored translation")?;
         let nothing = TranslationWritten {
+            made: false,
             translation: None,
             changed: false,
         };
@@ -2991,27 +2994,53 @@ impl ItemService {
         let words_stay = before
             .as_ref()
             .is_some_and(|b| b.status == status && b.title == title && b.fields == fields);
-        if words_stay
-            && before
-                .as_ref()
-                .is_some_and(|b| b.ai_generated == ai_generated)
+        let still_fits = match (&before, write.source) {
+            (Some(b), Source::Shown(shown)) if words_stay && b.ai_generated == ai_generated => {
+                Self::original_changed(
+                    conn,
+                    write.item_id,
+                    b.source_revision_id,
+                    shown,
+                    &definitions,
+                )
+                .await?
+            }
+            _ => false,
+        };
+        if let Some(b) = &before
+            && words_stay
+            && b.ai_generated == ai_generated
+            && !still_fits
         {
-            let changed: i64 = sqlx::query_scalar(
-                "SELECT changed FROM item WHERE kind = 8 AND host_id = $1 AND language = $2",
-            )
-            .bind(write.item_id)
-            .bind(write.language)
-            .fetch_one(&mut *conn)
-            .await
-            .context("failed to read when the translation changed")?;
             return Ok(TranslationWritten {
-                translation: before.as_ref().map(|b| row(b.created, changed)),
+                made: false,
+                translation: Some(row(b.created, b.changed)),
                 changed: false,
             });
         }
+        // Words that still fit are as old as they were.
+        let now = match &before {
+            Some(b) if still_fits => b.changed,
+            _ => now,
+        };
 
         let id = before.as_ref().map_or_else(Uuid::now_v7, |b| b.id);
         let created = before.as_ref().map_or(now, |b| b.created);
+        let log = match write.source {
+            _ if removes => "Removed from the site".to_string(),
+            Source::Version { version, .. } => format!("Reverted to revision {version}"),
+            _ if still_fits => "Checked against the original".to_string(),
+            _ if before.is_some() => "Saved".to_string(),
+            _ => "First saved".to_string(),
+        };
+        // What the version says it was made from, and whether that is taken as it
+        // is: words that are taken off the site are the words they were.
+        let (source, exactly) = match write.source {
+            _ if removes => (before.as_ref().and_then(|b| b.source_revision_id), true),
+            Source::Current => (None, false),
+            Source::Shown(shown) => (Some(shown), false),
+            Source::Version { source, .. } => (source, true),
+        };
         // One statement: the item names its version, and the version its item.
         // `$1` is there already, or is made; its place is its original's, read
         // while that is held.
@@ -3052,21 +3081,10 @@ impl ItemService {
         .bind(write.author)
         .bind(crate::content::kind::TRANSLATION_KIND)
         .bind(chrono::Utc::now().timestamp())
-        .bind(if removes {
-            "Removed from the site"
-        } else if before.is_some() {
-            "Saved"
-        } else {
-            "First saved"
-        })
+        .bind(log)
         .bind(ai_generated)
-        // Words that are taken off the site are the words they were.
-        .bind(if removes {
-            before.as_ref().and_then(|b| b.source_revision_id)
-        } else {
-            write.source
-        })
-        .bind(removes)
+        .bind(source)
+        .bind(exactly)
         .execute(&mut *conn)
         .await
         .context("failed to save item translation")?;
@@ -3090,21 +3108,67 @@ impl ItemService {
             super::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None).await?;
             super::references::rewrite(conn, &[id], false).await?;
         }
-        // The page in the static search index is the original's.
+        Self::queue_translated_page(conn, write.item_id).await?;
+
+        Ok(TranslationWritten {
+            made: true,
+            // Words nobody read, and nobody reads now, changed nothing on the site.
+            changed: !words_stay && (published || before.as_ref().is_some_and(|b| b.status == 1)),
+            translation: (!removes).then(|| row(created, now)),
+        })
+    }
+
+    /// Queue the page of item `id` for the static search index: it holds the words
+    /// of every language, and is the original's.
+    pub(super) async fn queue_translated_page(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+    ) -> Result<()> {
         sqlx::query(
             "SELECT search_index_queue_put(id, language, 1::smallint, 'item') FROM item \
              WHERE id = $1 AND kind = 0 AND status = 1 AND stage_id = $2",
         )
-        .bind(write.item_id)
+        .bind(id)
         .bind(LIVE_STAGE_ID)
-        .execute(&mut *conn)
+        .execute(conn)
         .await
         .context("failed to queue the translated item for the search index")?;
+        Ok(())
+    }
 
-        Ok(TranslationWritten {
-            // Words nobody read, and nobody reads now, changed nothing on the site.
-            changed: !words_stay && (published || before.as_ref().is_some_and(|b| b.status == 1)),
-            translation: (!removes).then(|| row(created, now)),
+    /// Whether what a translator translates of item `id` differs between
+    /// `source`, the version of it a translation says it was made from, and
+    /// `shown`, a later one. Words that do not say, or whose version is gone, have
+    /// not been compared with any; a version that is not later, or not of this
+    /// item, says nothing.
+    async fn original_changed(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        source: Option<Uuid>,
+        shown: Uuid,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+    ) -> Result<bool> {
+        if source == Some(shown) {
+            return Ok(false);
+        }
+        // Oldest first.
+        let versions: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT id, title, fields FROM item_revision \
+             WHERE item_id = $1 AND id = ANY($2) ORDER BY created, id",
+        )
+        .bind(id)
+        .bind(source.into_iter().chain([shown]).collect::<Vec<_>>())
+        .fetch_all(conn)
+        .await
+        .context("failed to read what the translation was made from")?;
+        Ok(match versions.as_slice() {
+            [(only, ..)] => *only == shown,
+            [then, now] => {
+                now.0 == shown
+                    && (then.1 != now.1
+                        || !translation::changed_words(definitions, &then.2, &now.2).is_empty())
+            }
+            _ => false,
         })
     }
 
@@ -3136,11 +3200,12 @@ impl ItemService {
     /// Write a translation as `user` ([`Self::write_translation`]): the fields
     /// this user may not edit and the page builder layouts are decided first.
     /// Whether `user` may translate the item at all is the caller's to decide.
-    async fn store_translation(
+    /// The translation as it is stored now, and whether a version was made.
+    pub(super) async fn store_translation(
         &self,
         write: TranslationWrite<'_>,
         user: &UserContext,
-    ) -> Result<ItemTranslation> {
+    ) -> Result<(ItemTranslation, bool)> {
         // Before a tap is asked about the fields.
         let mut conn = self.inner.pool.acquire().await?;
         let original: Option<translation::Original> =
@@ -3249,7 +3314,7 @@ impl ItemService {
             serde_json::json!({ "language": row.language, "title": row.title }),
         )
         .await;
-        Ok(row)
+        Ok((row, written.made))
     }
 
     /// Create or replace an item's translation in one language, deciding the
@@ -3275,9 +3340,9 @@ impl ItemService {
             copied: false,
             at: None,
             author: Some(user.id),
-            source: None,
+            source: Source::Current,
         };
-        self.store_translation(write, user).await
+        Ok(self.store_translation(write, user).await?.0)
     }
 
     /// The words of the `language` translation of `item_id` that was taken off
@@ -3339,7 +3404,7 @@ impl ItemService {
             copied: false,
             at: None,
             author,
-            source: None,
+            source: Source::Current,
         };
         let mut tx = self.inner.pool.begin().await?;
         let removed = Self::write_translation(&mut tx, &write, &HashSet::new())
@@ -3427,7 +3492,11 @@ impl ItemService {
     }
 
     /// Load the item a translation write is for and decide it, or refuse.
-    async fn translatable(&self, item_id: Uuid, user: &UserContext) -> Result<Item, anyhow::Error> {
+    pub(super) async fn translatable(
+        &self,
+        item_id: Uuid,
+        user: &UserContext,
+    ) -> Result<Item, anyhow::Error> {
         Self::refuse_if_too_deep()?;
         let Some(item) = self.load(item_id).await? else {
             return Err(TranslationRefused::NoItem.into());
@@ -3443,7 +3512,7 @@ impl ItemService {
     /// items hears about it as it hears about any other edit. No item tap hears
     /// of a tag: `tap_categories_term_update` fires for one, as for its own edit
     /// ([`Self::update_tag`]), with the tag as it is stored.
-    async fn translation_written(&self, item: &Item, user: &UserContext) -> Result<()> {
+    pub(super) async fn translation_written(&self, item: &Item, user: &UserContext) -> Result<()> {
         self.invalidate(item.id);
         if item.kind == super::kind::TAG_CODE {
             crate::gather::term_taps::item_updated(&self.inner.pool, item.id).await;
@@ -3527,9 +3596,9 @@ impl ItemService {
             copied: false,
             at: None,
             author: Some(user.id),
-            source,
+            source: source.map_or(Source::Current, Source::Shown),
         };
-        let row = self.store_translation(write, user).await?;
+        let (row, _) = self.store_translation(write, user).await?;
         self.translation_written(&item, user).await?;
         Ok(row)
     }
@@ -8061,6 +8130,9 @@ impl ItemService {
             .load(item_id)
             .await
             .map_err(RevisionAccess::Failed)?
+            // A translation's history is its original's to open
+            // (`Self::load_translation_history`).
+            .filter(|item| item.kind != crate::content::kind::TRANSLATION_CODE)
             .ok_or(RevisionAccess::NotFound)?;
         if !self
             .check_access(&item, "view", user)
@@ -8077,20 +8149,7 @@ impl ItemService {
             return Err(RevisionAccess::Forbidden);
         }
 
-        let mut revisions = match which {
-            RevisionSelection::All => Item::get_revisions(&self.inner.pool, item_id)
-                .await
-                .map_err(RevisionAccess::Failed)?,
-            RevisionSelection::Ids(ids) => {
-                let found = Item::get_revisions_by_ids(&self.inner.pool, item_id, ids)
-                    .await
-                    .map_err(RevisionAccess::Failed)?;
-                ids.iter()
-                    .map(|id| found.iter().find(|r| r.id == *id).cloned())
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or(RevisionAccess::NotFound)?
-            }
-        };
+        let mut revisions = self.selected_revisions(item_id, which).await?;
 
         let mut names: Vec<String> = revisions
             .iter()
@@ -8113,6 +8172,27 @@ impl ItemService {
         }
 
         Ok(ItemRevisions { item, revisions })
+    }
+
+    /// The Live history of item `item_id`, or the versions of it that are asked
+    /// for, in that order: one that is not its own is not found.
+    pub(super) async fn selected_revisions(
+        &self,
+        item_id: Uuid,
+        which: RevisionSelection<'_>,
+    ) -> std::result::Result<Vec<ItemRevision>, RevisionAccess> {
+        let RevisionSelection::Ids(ids) = which else {
+            return Item::get_revisions(&self.inner.pool, item_id)
+                .await
+                .map_err(RevisionAccess::Failed);
+        };
+        let found = Item::get_revisions_by_ids(&self.inner.pool, item_id, ids)
+            .await
+            .map_err(RevisionAccess::Failed)?;
+        ids.iter()
+            .map(|id| found.iter().find(|r| r.id == *id).cloned())
+            .collect::<Option<Vec<_>>>()
+            .ok_or(RevisionAccess::NotFound)
     }
 
     /// Whether `user`, who may view `item`, may read its revision history: an
