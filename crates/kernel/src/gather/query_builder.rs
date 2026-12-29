@@ -695,8 +695,8 @@ impl GatherQueryBuilder {
             .column(Alias::new("title"))
             .column(Alias::new("fields"))
             .from(Alias::new("item"))
-            .and_where(Expr::cust("kind = 8"))
-            .and_where(Expr::cust("status = 1"))
+            .and_where(Expr::col(Alias::new("kind")).eq(crate::content::kind::TRANSLATION_CODE))
+            .and_where(Expr::col(Alias::new("status")).eq(1i16))
             .to_owned();
         query.join_subquery(
             sea_query::JoinType::LeftJoin,
@@ -4013,7 +4013,7 @@ mod tests {
         let sql = builder.build(1, 10);
 
         assert!(
-            sql.contains(r#"(kind = 8) AND (status = 1)) AS "_tr" ON"#),
+            sql.contains(r#"WHERE "kind" = 8 AND "status" = 1) AS "_tr" ON"#),
             "language set → should JOIN the published translations: {sql}"
         );
         assert!(
