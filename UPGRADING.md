@@ -25,14 +25,21 @@ shipped plugins loses no permission and no grant.
   them already.
 - `trovato plugin uninstall <name>`, and Uninstall at `/admin/plugins`, now take the
   plugin's permissions from every role, hosted sites' roles included. Enabling the
-  plugin again does not give them back: grant them again. Disabling still takes
-  nothing.
+  plugin again gives back only what the plugin's own migrations grant
+  (`trovato_contact` opens the contact form to visitors again, for one): grant the
+  others again. Disabling still takes nothing. After an uninstall, `config import`
+  refuses a role file that still names one of the permissions, as it does for any
+  permission nothing on the site declares.
+- An uninstall needs the plugin's files when it ever ran migrations. If you deleted
+  or renamed the directory of a plugin of your own, put the old one back,
+  uninstall it, and then remove it: until then its permissions stay its own.
 - A log line from a plugin carries the plugin's real name, whatever name the
   plugin sent. A message is cut at 8 KB and line breaks in it are written as `\n`.
   Every event in the server's log is now one line, a long error included. A log
   filter or alert that matches a name a plugin made up, or the unquoted `key`,
-  `queue`, `owner`, `timer`, `role`, `owner_type` or `denied` field of a kernel
-  warning about a plugin, needs a change: those fields are now in quotes.
+  `resolved_key`, `queue`, `owner`, `timer`, `role`, `owner_type`, `denied`,
+  `permission`, `reason` (of a lifecycle tap) or `error` (of a failed tap) field of
+  a kernel message about a plugin, needs a change: those fields are now in quotes.
 
 **Before you upgrade,** list the permissions two plugins may both declare. Search
 your own plugins' `tap_perm` for a name the site already has:

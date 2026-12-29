@@ -865,8 +865,9 @@ known (the plugin's files are gone, or a migration file is missing from its
 manifest or cannot be read). It also takes the plugin's permissions from every
 role, on hosted sites too, and frees their names
 ([Defining Permissions](#defining-permissions)); a permission of a content type
-that is still there stays with its roles. Enabling the plugin again gives no role
-its permissions back. Use these taps to set up what the plugin needs
+that is still there stays with its roles, and one of a shipped plugin's with the
+`system` roles. Enabling the plugin again gives a role back only what the plugin's
+own migrations grant. Use these taps to set up what the plugin needs
 when it is turned on, to stop timers and release what it holds when it is
 turned off, and to remove its settings when it is uninstalled (its tables the
 kernel drops itself). None is given a user.
@@ -2208,12 +2209,14 @@ refused what, and why.
   permissions from every role, on hosted sites too, and frees their names.
 - A permission of a plugin that ships with Trovato is that plugin's even where
   it was never enabled.
-- The kernel's own permissions are no plugin's. Neither are the ones it makes for
-  a content type or field another plugin or an administrator added
-  (`edit page content`, `view field page body`), for a text format
+- The kernel's own permissions are no plugin's. Neither are the ones it reads for
+  a content type or field of the network's that another plugin or an administrator
+  added (`edit page content`, `edit any page`, `view field page body`), for a text format
   (`use full_html`), for a vote kind, or for a moderation workflow
   (`use <workflow> transition <transition>`). A plugin may declare the ones of a
-  content type it added itself.
+  content type it added itself, and may ask for any of the kernel's in a tool
+  without declaring it. (A hosted site's own content types are not looked at: a
+  member of one site must not decide what a plugin may declare.)
 
 A shipped plugin's permissions are listed in
 `crates/kernel/src/plugin/shipped_permissions.rs`, which also says how to move or

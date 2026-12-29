@@ -35,7 +35,9 @@
 //!   when that plugin is disabled, fails, is gone from the disk, or no longer
 //!   declares it while a role still holds it.
 //! - [`take_from_roles`], which an uninstall calls, takes the plugin's
-//!   permissions from every role and frees the names.
+//!   permissions from every role and frees the names. A freed name's row stays,
+//!   marked with [`FREED`], so that a grant saved by a request that was already
+//!   under way does not come with the name to another plugin.
 //!
 //! Anyone else that declares it is refused that permission, keeps the rest,
 //! and is named with the reason in the log and at `/admin/plugins`.
@@ -86,6 +88,21 @@ pub struct PluginPermissionRegistry {
     unusable: usize,
     /// The plugins that said what they declare, if only that it is nothing.
     answered: HashSet<String>,
+    /// The kernel's permissions a plugin described: not its own, and it may
+    /// still ask for them, in a tool for one.
+    kernels: HashSet<(String, String)>,
+}
+
+/// What `plugin_permission.plugin` starts with for a name its owner, named
+/// after it, no longer has. No plugin's name holds the character.
+const FREED: char = '~';
+
+/// Whether `c` is seen by nobody who reads a name: a control character, or one
+/// that has no width or reorders what is around it.
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
 impl PluginPermissionRegistry {
@@ -134,19 +151,21 @@ impl PluginPermissionRegistry {
                     continue;
                 }
                 if name.len() > MAX_NAME_LEN {
+                    let start: String = name.chars().take(60).collect();
                     registry.reject(
                         &plugin,
-                        &name,
+                        &format!("{start}..."),
                         format!("permission name is longer than {MAX_NAME_LEN} bytes"),
                     );
                     continue;
                 }
                 // It is shown to an administrator and written to the log.
-                if name.chars().any(char::is_control) {
+                if name.chars().any(is_unseen) {
                     registry.reject(
                         &plugin,
                         &name,
-                        "permission name holds a control character".to_string(),
+                        "permission name holds a control character or one that cannot be seen"
+                            .to_string(),
                     );
                     continue;
                 }
@@ -215,6 +234,34 @@ impl PluginPermissionRegistry {
         self
     }
 
+    /// The registry of what `plugin` alone declared, if it is among those that
+    /// answered.
+    fn of(&self, plugin: &str) -> Option<Self> {
+        self.answered.contains(plugin).then(|| Self {
+            claims: self
+                .claims
+                .iter()
+                .filter(|c| c.plugin == plugin)
+                .cloned()
+                .collect(),
+            answered: HashSet::from([plugin.to_string()]),
+            ..Self::default()
+        })
+    }
+
+    /// Whether something `plugin` declares, a tool for one, may ask for
+    /// `permission`: one of its own, or one of the kernel's.
+    pub fn may_ask_for(&self, plugin: &str, permission: &str) -> bool {
+        crate::models::role::KERNEL_PERMISSIONS.contains(&permission)
+            || self
+                .permissions
+                .iter()
+                .any(|p| p.plugin == plugin && p.name == permission)
+            || self
+                .kernels
+                .contains(&(plugin.to_string(), permission.to_string()))
+    }
+
     /// Write every rejection to the log.
     pub fn log_rejections(&self) {
         for (at, rejection) in self.rejections.iter().enumerate() {
@@ -277,6 +324,12 @@ fn belongs_to(owner: &str) -> String {
     )
 }
 
+/// Why a plugin does not get a permission of `owner`'s that the kernel reads
+/// too: uninstalling the owner would not free it.
+fn belongs_to_for_good(owner: &str) -> String {
+    format!("it belongs to {owner}, which declared it first. Give this permission another name")
+}
+
 /// Why a plugin does not get a permission of the shipped plugin `owner`'s.
 fn belongs_to_shipped(owner: &str) -> String {
     format!(
@@ -284,6 +337,17 @@ fn belongs_to_shipped(owner: &str) -> String {
          enabled. Give this permission another name"
     )
 }
+
+/// Permissions the kernel asks for that no list offers, and one it gave to every
+/// signed in account and no longer asks for. A site may have granted one by
+/// hand, so none may come to a plugin with its grants.
+const UNLISTED: &[&str] = &[
+    "view any content",
+    "view own content",
+    crate::access::comment::EDIT_ANY_COMMENT,
+    crate::access::comment::DELETE_ANY_COMMENT,
+    "view own profile",
+];
 
 /// The permissions the kernel makes for what the site holds now.
 #[derive(Debug, Default)]
@@ -293,6 +357,14 @@ pub struct MadeByKernel {
     names: HashMap<String, Option<String>>,
     /// What a permission of a field starts with, by content type.
     fields: Vec<(String, Option<String>)>,
+}
+
+/// Every permission the access rule reads for an item of `item_type`: the ones
+/// the kernel offers, and `{op} any {type}`, which it reads and does not offer.
+fn enforced_for_type(item_type: &str) -> Vec<String> {
+    let mut names = type_permissions::names_for_type(item_type);
+    names.extend(["view", "edit", "delete"].map(|op| format!("{op} any {item_type}")));
+    names
 }
 
 impl MadeByKernel {
@@ -320,6 +392,8 @@ impl MadeByKernel {
                 )
                 .map(|name| (name, None)),
         );
+        made.names
+            .extend(UNLISTED.iter().map(|name| ((*name).to_string(), None)));
         let types: Vec<(String, String)> =
             sqlx::query_as("SELECT type, plugin FROM item_type WHERE kind = $1")
                 .bind(crate::content::kind::CONTENT_KIND)
@@ -327,7 +401,7 @@ impl MadeByKernel {
                 .await
                 .context("failed to read the content types")?;
         for (item_type, plugin) in types {
-            for name in type_permissions::names_for_type(&item_type) {
+            for name in enforced_for_type(&item_type) {
                 made.names.entry(name).or_insert(Some(plugin.clone()));
             }
             for operation in ["view", "edit"] {
@@ -355,14 +429,23 @@ impl MadeByKernel {
     }
 }
 
+/// What [`decide`] found.
+#[derive(Debug, Default)]
+struct Decided {
+    accepted: Vec<PluginPermission>,
+    refused: Vec<PermissionRejection>,
+    /// The refused ones that are the kernel's.
+    kernels: HashSet<(String, String)>,
+}
+
 /// Whose each declared permission is, given the plugin each stored one belongs
-/// to: the accepted claims in their own order, and the refusals.
+/// to: the accepted claims and the refusals, in their own order.
 fn decide(
     claims: &[PluginPermission],
     stored: &HashMap<String, String>,
     kernel: &MadeByKernel,
     shipped: impl Fn(&str) -> Option<&'static str>,
-) -> (Vec<PluginPermission>, Vec<PermissionRejection>) {
+) -> Decided {
     let mut owners: HashMap<&str, &str> = HashMap::new();
     // A shipped plugin's own first: nobody else's claim comes before them.
     for claim in claims {
@@ -370,14 +453,14 @@ fn decide(
             owners.insert(&claim.name, &claim.plugin);
         }
     }
-    let mut accepted = Vec::new();
-    let mut refused = Vec::new();
+    let mut decided = Decided::default();
     for claim in claims {
         let (name, plugin) = (claim.name.as_str(), claim.plugin.as_str());
         let had = stored.get(name).map(String::as_str);
         let refusal = if let Some(owner) = owners.get(name) {
             (*owner != plugin).then(|| match shipped(name) {
                 Some(shipper) if shipper == *owner => belongs_to_shipped(owner),
+                _ if kernel.made(name).is_some() => belongs_to_for_good(owner),
                 _ => belongs_to(owner),
             })
         } else if let Some(shipper) = shipped(name)
@@ -387,13 +470,19 @@ fn decide(
         {
             Some(belongs_to_shipped(shipper))
         } else if let Some(owner) = had {
-            (owner != plugin).then(|| belongs_to(owner))
+            (owner != plugin).then(|| match kernel.made(name) {
+                Some(_) => belongs_to_for_good(owner),
+                None => belongs_to(owner),
+            })
         } else if let Some(of_type) = kernel.made(name)
             && of_type != Some(plugin)
             // One that ships with Trovato describes its own type's, whoever
             // added the type to this site first.
             && !names::is_bundled_only(plugin)
         {
+            decided
+                .kernels
+                .insert((plugin.to_string(), name.to_string()));
             Some(
                 "the kernel already defines this permission, for a content type, field, text \
                  format or vote kind of this site"
@@ -403,18 +492,18 @@ fn decide(
             None
         };
         match refusal {
-            Some(reason) => refused.push(PermissionRejection {
+            Some(reason) => decided.refused.push(PermissionRejection {
                 plugin: claim.plugin.clone(),
                 name: claim.name.clone(),
                 reason,
             }),
             None => {
                 owners.insert(name, plugin);
-                accepted.push(claim.clone());
+                decided.accepted.push(claim.clone());
             }
         }
     }
-    (accepted, refused)
+    decided
 }
 
 /// Every write of `plugin_permission` holds this lock until it commits, so two
@@ -470,33 +559,71 @@ pub async fn settle(
     let mut stored: HashMap<String, String> = HashMap::new();
     let mut described: HashMap<String, String> = HashMap::new();
     let mut gone: Vec<String> = Vec::new();
+    let mut dropped_now: Vec<String> = Vec::new();
+    // Who had each freed name.
+    let mut freed: HashMap<String, String> = HashMap::new();
     for (name, plugin, description, held) in rows {
         let dropped = registry.answered.contains(&plugin)
             && !claimed.contains(&(plugin.as_str(), name.as_str()));
-        if is_kernels(&name) || (dropped && !held) {
+        if is_kernels(&name) {
             gone.push(name);
+        } else if let Some(owner) = plugin.strip_prefix(FREED) {
+            freed.insert(name, owner.to_string());
+        } else if dropped && !held {
+            dropped_now.push(name.clone());
+            freed.insert(name, plugin);
         } else {
             described.insert(name.clone(), description);
             stored.insert(name, plugin);
         }
     }
 
-    let (accepted, refused) = decide(
+    let decided = decide(
         &registry.claims,
         &stored,
         &kernel,
         shipped_permissions::owner,
     );
     if store {
-        // Before the new owners' rows, which may take a freed name.
         if !gone.is_empty() {
             sqlx::query("DELETE FROM plugin_permission WHERE name = ANY($1)")
                 .bind(&gone)
                 .execute(&mut *tx)
                 .await
-                .context("clear the permissions no plugin declares")?;
+                .context("clear the kernel's permissions")?;
         }
-        for permission in &accepted {
+        if !dropped_now.is_empty() {
+            free(&mut tx, &dropped_now).await?;
+        }
+        // What was granted under a name after it was freed was granted for the
+        // plugin that had it. Not so for a permission the kernel reads too, nor
+        // for one that was a shipped plugin's all along.
+        let taken: Vec<&str> = decided
+            .accepted
+            .iter()
+            .filter(|p| freed.get(&p.name).is_some_and(|had| *had != p.plugin))
+            .filter(|p| {
+                kernel.made(&p.name).is_none() && shipped_permissions::owner(&p.name).is_none()
+            })
+            .map(|p| p.name.as_str())
+            .collect();
+        if !taken.is_empty() {
+            let left = sqlx::query("DELETE FROM role_permissions WHERE permission = ANY($1)")
+                .bind(&taken)
+                .execute(&mut *tx)
+                .await
+                .context("clear the grants left under a freed name")?
+                .rows_affected();
+            if left > 0 {
+                warn!(
+                    permissions = ?taken,
+                    grants = left,
+                    "grants of an uninstalled plugin's permissions were taken from the roles \
+                     before another plugin got the names"
+                );
+            }
+        }
+        for permission in &decided.accepted {
             let before = stored.get(&permission.name);
             if before == Some(&permission.plugin)
                 && described.get(&permission.name) == Some(&permission.description)
@@ -528,14 +655,41 @@ pub async fn settle(
     tx.commit().await.context("commit permission refresh")?;
 
     let mut rejections = registry.rejections[..registry.unusable].to_vec();
-    rejections.extend(refused);
+    rejections.extend(decided.refused);
     Ok(PluginPermissionRegistry {
-        permissions: accepted,
+        permissions: decided.accepted,
         rejections,
         claims: registry.claims.clone(),
         unusable: registry.unusable,
         answered: registry.answered.clone(),
+        kernels: decided.kernels,
     })
+}
+
+/// Mark `names` as no plugin's any more, each with the plugin that had it.
+async fn free(conn: &mut PgConnection, names: &[String]) -> Result<()> {
+    sqlx::query("UPDATE plugin_permission SET plugin = $2 || plugin WHERE name = ANY($1)")
+        .bind(names)
+        .bind(FREED.to_string())
+        .execute(conn)
+        .await
+        .context("failed to free the permissions")?;
+    Ok(())
+}
+
+/// Store again what `plugin` declared when this server started, as an enable
+/// after an uninstall must: the server that has it loaded offers only what is
+/// stored. Nothing for a plugin this server did not load, whose permissions
+/// the next start stores.
+pub async fn store_again(
+    pool: &PgPool,
+    registry: &PluginPermissionRegistry,
+    plugin: &str,
+) -> Result<()> {
+    if let Some(own) = registry.of(plugin) {
+        persist(pool, &own).await?;
+    }
+    Ok(())
 }
 
 /// Whether any stored permission belongs to `plugin`.
@@ -553,8 +707,10 @@ pub async fn has_any(pool: &PgPool, plugin: &str) -> Result<bool> {
 ///
 /// A permission the kernel also gives meaning (its own, or one of a content
 /// type that is still there, on the network or on a site) stays with the
-/// roles: they hold it for the content. `kernel` says which those are. Returns
-/// what each role lost.
+/// roles: they hold it for the content. One of a shipped plugin's stays with the
+/// `system` roles, which only a migration can grant to: no other plugin can get
+/// the name, and the plugin that put it there does not put it back. `kernel`
+/// says which permissions are the kernel's. Returns what each role lost.
 pub async fn take_from_roles(
     conn: &mut PgConnection,
     kernel: &MadeByKernel,
@@ -563,11 +719,12 @@ pub async fn take_from_roles(
 ) -> Result<Vec<crate::services::role::RevokedGrants>> {
     lock(conn).await?;
     let owned: Vec<String> =
-        sqlx::query_scalar("DELETE FROM plugin_permission WHERE plugin = $1 RETURNING name")
+        sqlx::query_scalar("SELECT name FROM plugin_permission WHERE plugin = $1")
             .bind(plugin)
             .fetch_all(&mut *conn)
             .await
-            .context("failed to free the plugin's permissions")?;
+            .context("failed to read the plugin's permissions")?;
+    free(conn, &owned).await?;
     let names: Vec<String> = owned
         .into_iter()
         .filter(|name| !is_kernels(name) && kernel.made(name).is_none())
@@ -575,6 +732,11 @@ pub async fn take_from_roles(
     if names.is_empty() {
         return Ok(Vec::new());
     }
+    let systems: Vec<String> = names
+        .iter()
+        .filter(|name| shipped_permissions::owner(name).is_some())
+        .cloned()
+        .collect();
     let mut kept: Vec<(Uuid, String)> = Vec::new();
     let site_types: Vec<(Uuid, String)> =
         sqlx::query_as("SELECT tenant_id, type FROM site_item_type")
@@ -582,7 +744,7 @@ pub async fn take_from_roles(
             .await
             .context("failed to read the sites' content types")?;
     for (site, item_type) in site_types {
-        let of_type = type_permissions::names_for_type(&item_type);
+        let of_type = enforced_for_type(&item_type);
         let fields =
             ["view", "edit"].map(|op| crate::content::field_limits::permission(op, &item_type, ""));
         kept.extend(
@@ -592,7 +754,7 @@ pub async fn take_from_roles(
                 .map(|n| (site, n.clone())),
         );
     }
-    crate::services::role::revoke_everywhere_in(audit, conn, &names, &kept).await
+    crate::services::role::revoke_everywhere_in(audit, conn, &names, &kept, &systems).await
 }
 
 /// Every permission any plugin has declared, ordered by plugin then name.
@@ -601,8 +763,10 @@ pub async fn take_from_roles(
 /// validates against them. Both need the same list, so it lives here.
 pub async fn load_all(pool: &PgPool) -> Result<Vec<PluginPermission>> {
     let rows = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT name, plugin, description FROM plugin_permission ORDER BY plugin, name",
+        "SELECT name, plugin, description FROM plugin_permission \
+         WHERE NOT starts_with(plugin, $1) ORDER BY plugin, name",
     )
+    .bind(FREED.to_string())
     .fetch_all(pool)
     .await
     .context("failed to list declared plugin permissions")?;
@@ -642,10 +806,10 @@ mod tests {
             .into_iter()
             .collect();
         let claims: Vec<_> = claims.iter().map(|plugin| claim(plugin, name)).collect();
-        let (accepted, refused) = decide(&claims, &stored, &MadeByKernel::default(), shipped);
+        let decided = decide(&claims, &stored, &MadeByKernel::default(), shipped);
         (
-            accepted.into_iter().map(|p| p.plugin).collect(),
-            refused.into_iter().map(|p| p.plugin).collect(),
+            decided.accepted.into_iter().map(|p| p.plugin).collect(),
+            decided.refused.into_iter().map(|p| p.plugin).collect(),
         )
     }
 
@@ -692,7 +856,15 @@ mod tests {
     #[test]
     fn what_a_declaration_says_is_checked_first() {
         let long = "x".repeat(MAX_NAME_LEN + 1);
-        let names = ["", &long, "two\nlines", "good", "good", "administer users"];
+        let names = [
+            "",
+            &long,
+            "two\nlines",
+            "good\u{200b}",
+            "good",
+            "good",
+            "administer users",
+        ];
         let json = |names: &[&str]| {
             let list: Vec<_> = names
                 .iter()
@@ -710,11 +882,12 @@ mod tests {
             .iter()
             .map(|r| r.reason.as_str())
             .collect();
-        assert_eq!(reasons.len(), 5, "{reasons:?}");
+        assert_eq!(reasons.len(), 6, "{reasons:?}");
         for (reason, says) in reasons.iter().zip([
             "is empty",
             "longer than",
             "control character",
+            "cannot be seen",
             "twice",
             "the kernel already defines",
         ]) {

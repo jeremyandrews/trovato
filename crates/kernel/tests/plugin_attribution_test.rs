@@ -354,6 +354,155 @@ async fn an_uninstall_takes_the_grants_and_frees_the_name() {
     );
 }
 
+/// A grant saved by a request that was under way when the plugin was
+/// uninstalled does not come with the name to another plugin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_grant_does_not_come_with_the_name() {
+    let site = Site::new("b366p_late").await;
+    site.plugin("ledger", 0, &["approve payments"]);
+    let state = site.start().await;
+    lifecycle::disable(&state, "ledger")
+        .await
+        .expect("disables");
+    lifecycle::uninstall(&state, "ledger")
+        .await
+        .expect("uninstalls");
+    site.grant(AUTHENTICATED_ROLE_ID, "approve payments").await;
+    drop(state);
+    site.plugin("a_taker", 0, &["approve payments"]);
+    let state = site.start().await;
+    assert_eq!(refusal(&state, "a_taker", "approve payments"), None);
+    assert_eq!(
+        site.owner("approve payments").await.as_deref(),
+        Some("a_taker")
+    );
+    assert!(!site.granted("approve payments").await);
+}
+
+/// Enabled again on a server that never stopped, the plugin has its names
+/// again, and no role has a grant back. A grant its own migration makes before
+/// the next start stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enable_after_an_uninstall_stores_the_permissions_again() {
+    let site = Site::new("b366p_enable").await;
+    site.plugin("ledger", 0, &["approve payments"]);
+    let state = site.start().await;
+    site.grant(AUTHENTICATED_ROLE_ID, "approve payments").await;
+    lifecycle::disable(&state, "ledger")
+        .await
+        .expect("disables");
+    lifecycle::uninstall(&state, "ledger")
+        .await
+        .expect("uninstalls");
+    assert_eq!(site.owner("approve payments").await, None);
+    lifecycle::enable(&state, "ledger").await.expect("enables");
+    assert_eq!(
+        site.owner("approve payments").await.as_deref(),
+        Some("ledger")
+    );
+    assert!(!site.granted("approve payments").await);
+    site.grant(AUTHENTICATED_ROLE_ID, "approve payments").await;
+    drop(state);
+    drop(site.start().await);
+    assert!(site.granted("approve payments").await);
+}
+
+/// The `system` roles keep a shipped plugin's permission: only a migration of
+/// another shipped plugin grants them one (the spam check moderates comments),
+/// and it does not run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_system_roles_keep_a_shipped_plugins_permission() {
+    let site = Site::new("b366p_system").await;
+    let system: uuid::Uuid = sqlx::query_scalar(
+        "SELECT id FROM roles WHERE machine_name = 'system' AND tenant_id IS NULL",
+    )
+    .fetch_one(site.db.pool())
+    .await
+    .unwrap();
+    write(
+        &site.bundled,
+        "trovato_comments",
+        0,
+        "\"tap_perm\"",
+        &module(Some(&["administer comments"])),
+    );
+    let state = site.start().await;
+    for role in [system, AUTHENTICATED_ROLE_ID] {
+        site.grant(role, "administer comments").await;
+    }
+    lifecycle::disable(&state, "trovato_comments")
+        .await
+        .expect("disables");
+    lifecycle::uninstall(&state, "trovato_comments")
+        .await
+        .expect("uninstalls");
+    assert!(site.held_by(system, "administer comments").await);
+    assert!(!site.granted("administer comments").await);
+}
+
+/// On the very start that brings a plugin's content type, the permissions of
+/// the type are that plugin's, not an earlier answering one's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_types_permissions_are_the_plugins_that_brings_it() {
+    let site = Site::new("b366p_newtype").await;
+    let types = json!([{
+        "machine_name": "recipe", "label": "Recipe", "description": "", "fields": []
+    }])
+    .to_string();
+    let bytes: String = types.bytes().map(|b| format!("\\{b:02x}")).collect();
+    let wat = module(Some(&["edit recipe content"])).replacen(
+        "(func (export \"tap_perm\")",
+        &format!(
+            r#"(data (i32.const 8192) "{bytes}")
+               (func (export "tap_item_info") (param i32 i32) (result i64)
+                 (i64.or (i64.shl (i64.const 8192) (i64.const 32)) (i64.const {})))
+               (func (export "tap_perm")"#,
+            types.len()
+        ),
+        1,
+    );
+    write(
+        &site.own,
+        "cookbook",
+        0,
+        "\"tap_perm\", \"tap_item_info\"",
+        &wat,
+    );
+    site.plugin("a_taker", -100, &["edit recipe content", "edit any recipe"]);
+    let state = site.start().await;
+    assert_eq!(
+        site.owner("edit recipe content").await.as_deref(),
+        Some("cookbook")
+    );
+    for permission in ["edit recipe content", "edit any recipe"] {
+        assert!(
+            refusal(&state, "a_taker", permission).is_some(),
+            "{permission}"
+        );
+    }
+}
+
+/// A deleted vote kind leaves no grant for whatever has the name next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_vote_kind_leaves_no_grant() {
+    let site = Site::new("b366p_votes").await;
+    sqlx::query("INSERT INTO vote_kind (name, config, changed) VALUES ('taste', '{}', 1)")
+        .execute(site.db.pool())
+        .await
+        .unwrap();
+    for permission in ["vote taste", "view taste results"] {
+        site.grant(AUTHENTICATED_ROLE_ID, permission).await;
+    }
+    assert!(
+        trovato_kernel::votes::kinds::delete(site.db.pool(), "taste")
+            .await
+            .unwrap()
+    );
+    for permission in ["vote taste", "view taste results"] {
+        assert!(!site.granted(permission).await, "{permission}");
+    }
+}
+
 /// A plugin uninstalled before uninstalling took grants away still has them:
 /// uninstalling it again does it. So does one whose status row is gone.
 #[tokio::test(flavor = "multi_thread")]
@@ -398,7 +547,12 @@ async fn an_uninstall_leaves_the_kernels_permissions() {
     let site = Site::new("b366p_kernel").await;
     site.plugin("ledger", 0, &["approve payments"]);
     let state = site.start().await;
-    for permission in ["administer categories", "edit page content"] {
+    let kernels = [
+        "administer categories",
+        "edit page content",
+        "edit any page",
+    ];
+    for permission in kernels {
         sqlx::query("INSERT INTO plugin_permission (name, plugin) VALUES ($1, 'ledger')")
             .bind(permission)
             .execute(site.db.pool())
@@ -412,10 +566,23 @@ async fn an_uninstall_leaves_the_kernels_permissions() {
     lifecycle::uninstall(&state, "ledger")
         .await
         .expect("uninstalls");
-    for permission in ["administer categories", "edit page content"] {
+    for permission in kernels {
         assert!(site.granted(permission).await, "{permission}");
         assert_eq!(site.owner(permission).await, None, "{permission}");
     }
+    drop(state);
+    // Nor does the plugin of the type, describing it later, cost a role one.
+    sqlx::query("UPDATE item_type SET plugin = 'pages' WHERE type = 'page'")
+        .execute(site.db.pool())
+        .await
+        .unwrap();
+    site.plugin("pages", 0, &["edit page content"]);
+    drop(site.start().await);
+    assert_eq!(
+        site.owner("edit page content").await.as_deref(),
+        Some("pages")
+    );
+    assert!(site.granted("edit page content").await);
 }
 
 /// The kernel's permissions are no plugin's: its own list, and the ones it
@@ -438,6 +605,10 @@ async fn a_plugin_never_gets_a_permission_of_the_kernels() {
         "edit own page",
         "view field page secret",
         "use full_html",
+        "view any content",
+        "edit any page",
+        "delete any comment",
+        "view own profile",
     ];
     let mut declared = kernels.to_vec();
     declared.push("edit invoice content");
@@ -450,12 +621,27 @@ async fn a_plugin_never_gets_a_permission_of_the_kernels() {
             "{permission}"
         );
         assert_eq!(site.owner(permission).await, None, "{permission}");
+        assert!(
+            state.plugin_permissions().may_ask_for("ledger", permission)
+                || permission.contains(" transition "),
+            "a tool of its may still need {permission}"
+        );
     }
+    assert!(
+        !state
+            .plugin_permissions()
+            .may_ask_for("later", "administer books")
+    );
     assert_eq!(
         site.owner("edit invoice content").await.as_deref(),
         Some("ledger")
     );
     assert!(refusal(&state, "later", "delete invoice content").is_some());
+    drop(state);
+    site.plugin("later", 0, &["edit invoice content"]);
+    let why = refusal(&site.start().await, "later", "edit invoice content").expect("refused");
+    assert!(why.contains("belongs to ledger"), "{why}");
+    assert!(!why.contains("uninstall"), "that would not free it: {why}");
 }
 
 /// A permission of a plugin that ships with Trovato is that plugin's before it
@@ -501,9 +687,15 @@ async fn two_servers_starting_at_once_agree_on_the_owner() {
         };
         let (one, two) = (declare("one"), declare("two"));
         let (a, b) = tokio::join!(persist(site.db.pool(), &one), persist(site.db.pool(), &two));
-        a.unwrap();
-        b.unwrap();
+        let (a, b) = (a.unwrap(), b.unwrap());
         let first = site.owner(&permission).await.expect("one owns it");
+        let won: Vec<&str> = [&a, &b]
+            .iter()
+            .flat_map(|r| r.permissions())
+            .map(|p| p.plugin.as_str())
+            .collect();
+        assert_eq!(won, [first.as_str()], "one server was told it has it");
+        assert_eq!(a.rejections().len() + b.rejections().len(), 1);
         // Starting again in either order changes nothing.
         for again in [&two, &one, &two] {
             persist(site.db.pool(), again).await.unwrap();

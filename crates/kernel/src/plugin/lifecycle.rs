@@ -414,6 +414,15 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
         }
         return Err(e);
     }
+    // An uninstall since this server started freed them.
+    if let Err(e) = permission_registry::store_again(pool, state.plugin_permissions(), plugin).await
+    {
+        tracing::error!(
+            plugin,
+            error = format!("{e:#}"),
+            "failed to store the enabled plugin's permissions; the next start does"
+        );
+    }
     Ok(Outcome {
         changed: true,
         warnings: Vec::new(),
@@ -562,8 +571,6 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
         .begin()
         .await
         .context("failed to start the uninstall")?;
-    let revoked =
-        permission_registry::take_from_roles(&mut tx, &kernel, state.audit_trail(), plugin).await?;
     for table in &tables {
         let drop = Table::drop()
             .table(Alias::new(table))
@@ -574,6 +581,10 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
             .await
             .with_context(|| format!("failed to drop {table}"))?;
     }
+    // After the drops, which may wait for a reader: a starting server waits for
+    // the lock this takes.
+    let revoked =
+        permission_registry::take_from_roles(&mut tx, &kernel, state.audit_trail(), plugin).await?;
     sqlx::query("DELETE FROM plugin_migration WHERE plugin = $1")
         .bind(plugin)
         .execute(&mut *tx)
@@ -648,7 +659,8 @@ async fn owned_tables(
     };
     let Some((info, dir)) = found else {
         return Err(refuse(
-            "its files are not on the plugin search path".to_string(),
+            "its files are not on the plugin search path (put them back to uninstall it)"
+                .to_string(),
         ));
     };
     if let Some(unknown) = applied.iter().find(|a| !info.migrations.files.contains(a)) {

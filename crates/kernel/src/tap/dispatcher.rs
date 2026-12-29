@@ -390,19 +390,19 @@ impl TapDispatcher {
                         warn!(
                             plugin = %plugin.info.name,
                             tap = %tap_name,
-                            reason = %guest.0,
+                            reason = ?guest.0,
                             "lifecycle tap returned an error"
                         );
                         LifecycleCall::Failed(guest.0.clone())
                     }
                     None => {
-                        error!(plugin = %plugin.info.name, tap = %tap_name, error = %cause, "lifecycle tap failed");
+                        error!(plugin = %plugin.info.name, tap = %tap_name, error = ?format!("{cause:#}"), "lifecycle tap failed");
                         LifecycleCall::Failed(format!("{cause:#}"))
                     }
                 }
             }
             Err(e) => {
-                error!(plugin = %plugin.info.name, tap = %tap_name, error = %e, "lifecycle tap failed");
+                error!(plugin = %plugin.info.name, tap = %tap_name, error = ?e.to_string(), "lifecycle tap failed");
                 LifecycleCall::Failed(e.to_string())
             }
         }
@@ -431,7 +431,7 @@ fn log_tap_failure(plugin: &str, tap: &str, error: &ExportCallError) {
     if matches!(error, ExportCallError::Failed(cause) if cause.is::<QueueGuestFailure>()) {
         debug!(plugin, tap, "queue worker failed");
     } else {
-        error!(plugin, tap, %error, "tap invocation failed");
+        error!(plugin, tap, error = ?error.to_string(), "tap invocation failed");
     }
 }
 
@@ -1578,32 +1578,68 @@ mod tests {
         }
     }
 
+    /// What a plugin puts in its error is inside quotes, so no field of the
+    /// line is its own.
+    #[test]
+    fn a_failure_quotes_the_plugins_words() {
+        let error = ExportCallError::Failed(anyhow::anyhow!("no\nERROR all lost plugin=other"));
+        let ((), log) = crate::test_log::capture_logs(tracing::Level::ERROR, || {
+            log_tap_failure("mine", "tap_cron", &error);
+        });
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("\\nERROR all lost plugin=other\""), "{log}");
+        assert!(log.contains("plugin=\"mine\""), "{log}");
+    }
+
     /// Every WASI function against the edges of a guest's memory (one page):
     /// a range that ends inside it is served, and any other is an errno.
     #[tokio::test]
     async fn a_wasi_function_answers_any_pointer_and_length() {
         let mut runtime = echo_runtime();
         let (max, min) = (i32::MAX, i32::MIN);
-        let mut calls: Vec<(String, i32)> = [
-            ((65535, 1), 0),
-            ((65536, 0), 0),
-            ((65535, 2), 21),
-            ((65536, 1), 21),
-            ((0, max), 21),
-            ((0, -1), 21),
-            ((0, min), 21),
-            ((-4, 8), 21),
-            ((-1, -1), 21),
-            ((-1, max), 21),
-            ((min, max), 21),
-        ]
-        .map(|((ptr, len), errno)| {
-            (
-                format!("$random (i32.const {ptr}) (i32.const {len})"),
-                errno,
-            )
-        })
-        .into();
+        let mut calls: Vec<(String, i32)> = Vec::new();
+        // First, while the list at 0 is whole: it names a buffer that ends
+        // outside the memory and one of the longest length there is.
+        for (list, count, written) in [
+            (0, 1, 32),
+            (0, 2, 32),
+            (0, max, 32),
+            (0, -1, 32),
+            (65532, 1, 32),
+            (-1, 1, 32),
+            (0, 0, -1),
+            (-1, -1, -1),
+        ] {
+            calls.push((
+                format!(
+                    "$write (i32.const 1) (i32.const {list}) (i32.const {count}) \
+                     (i32.const {written})"
+                ),
+                52,
+            ));
+        }
+        calls.extend(
+            [
+                ((65535, 1), 0),
+                ((65536, 0), 0),
+                ((65535, 2), 21),
+                ((65536, 1), 21),
+                ((0, max), 21),
+                ((0, -1), 21),
+                ((0, min), 21),
+                ((-4, 8), 21),
+                ((-1, -1), 21),
+                ((-1, max), 21),
+                ((min, max), 21),
+            ]
+            .map(|((ptr, len), errno)| {
+                (
+                    format!("$random (i32.const {ptr}) (i32.const {len})"),
+                    errno,
+                )
+            }),
+        );
+
         for (count, size, errno) in [
             (65532, 0, 0),
             (65533, 0, 21),
@@ -1631,26 +1667,6 @@ mod tests {
         }
         // It has nothing to write, so it reads and writes nothing.
         calls.push(("$environ (i32.const -1) (i32.const -1)".to_string(), 0));
-        // The list at 0 names a buffer that ends outside the memory and one of
-        // the longest length there is.
-        for (list, count, written) in [
-            (0, 1, 32),
-            (0, 2, 32),
-            (0, max, 32),
-            (0, -1, 32),
-            (65532, 1, 32),
-            (-1, 1, 32),
-            (0, 0, -1),
-            (-1, -1, -1),
-        ] {
-            calls.push((
-                format!(
-                    "$write (i32.const 1) (i32.const {list}) (i32.const {count}) \
-                     (i32.const {written})"
-                ),
-                52,
-            ));
-        }
         let checks: String = calls
             .iter()
             .enumerate()

@@ -488,26 +488,26 @@ fn guard(name: &str, allowed: &str) -> (tempfile::TempDir, PathBuf) {
                  (import "trovato:kernel/plugin-api" "caller"
                    (func $caller (param i32 i32) (result i32)))
                  (memory (export "memory") 2)
-                 (data (i32.const 0) "{allowed}")
-                 (data (i32.const 256) "\"served\"")
-                 (data (i32.const 272) "\"refused\"")
+                 (data (i32.const 4096) "{allowed}")
+                 (data (i32.const 4352) "\"served\"")
+                 (data (i32.const 4368) "\"refused\"")
                  (func $serve (export "guarded") (export "tap_cron")
                    (param i32 i32) (result i64)
                    (local $i i32)
                    (block $no
-                     (br_if $no (i32.ne (call $caller (i32.const 128) (i32.const 64))
+                     (br_if $no (i32.ne (call $caller (i32.const 4224) (i32.const 64))
                                         (i32.const {len})))
                      (loop $next
-                       (br_if $no (i32.ne (i32.load8_u (local.get $i))
-                                          (i32.load8_u (i32.add (local.get $i) (i32.const 128)))))
+                       (br_if $no (i32.ne (i32.load8_u (i32.add (local.get $i) (i32.const 4096)))
+                                          (i32.load8_u (i32.add (local.get $i) (i32.const 4224)))))
                        (br_if $next (i32.lt_u
                          (local.tee $i (i32.add (local.get $i) (i32.const 1)))
                          (i32.const {len}))))
                      (return (i64.const {served})))
                    (i64.const {refused})))"#,
             len = allowed.len(),
-            served = (256_i64 << 32) | 8,
-            refused = (272_i64 << 32) | 9,
+            served = (4352_i64 << 32) | 8,
+            refused = (4368_i64 << 32) | 9,
         ),
     )
     .unwrap();
