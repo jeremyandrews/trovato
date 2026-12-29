@@ -351,7 +351,17 @@ async fn translation_edit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    render_translation_edit(&state, &session, &user, id, &lang, None, &[], None).await
+    Box::pin(render_translation_edit(
+        &state,
+        &session,
+        &user,
+        id,
+        &lang,
+        None,
+        &[],
+        None,
+    ))
+    .await
 }
 
 /// The translation screen for item `id` in `lang`: the form, showing the
@@ -584,7 +594,10 @@ async fn translation_save(
     }
 
     if posted.contains(PREFILL_NAME) {
-        return prefill(&state, &session, &user, &user_ctx, id, &lang, posted).await;
+        return Box::pin(prefill(
+            &state, &session, &user, &user_ctx, id, &lang, posted,
+        ))
+        .await;
     }
 
     // The form token and saved state, checked after the permission and the
@@ -612,7 +625,7 @@ async fn translation_save(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_translation_edit(
+            return Box::pin(render_translation_edit(
                 &state,
                 &session,
                 &user,
@@ -621,7 +634,7 @@ async fn translation_save(
                 Some(&posted),
                 &errors,
                 None,
-            )
+            ))
             .await;
         }
         Err(Err(response)) => return response,
@@ -721,7 +734,7 @@ async fn translation_save(
         fields.insert(key.clone(), stored);
     }
     if !format_errors.is_empty() {
-        return render_translation_edit(
+        return Box::pin(render_translation_edit(
             &state,
             &session,
             &user,
@@ -730,7 +743,7 @@ async fn translation_save(
             Some(&posted),
             &format_errors,
             None,
-        )
+        ))
         .await;
     }
     let fields = serde_json::Value::Object(fields);
@@ -741,18 +754,17 @@ async fn translation_save(
     // Through the service's translation write, the one `item-api` uses: it
     // decides the write again, drops the item from the cache and fires
     // `tap_item_update`, so a translation is an edit wherever it comes from.
-    match state
-        .items()
-        .translate_marked(
-            id,
-            &lang,
-            &title,
-            &fields,
-            posted.get(MACHINE_DRAFT_NAME) == Some("1"),
-            posted.get(SOURCE_NAME).and_then(|id| id.parse().ok()),
-            &user_ctx,
-        )
-        .await
+    // Boxed, as the draft above, to keep this handler small on the stack.
+    match Box::pin(state.items().translate_marked(
+        id,
+        &lang,
+        &title,
+        &fields,
+        posted.get(MACHINE_DRAFT_NAME) == Some("1"),
+        posted.get(SOURCE_NAME).and_then(|id| id.parse().ok()),
+        &user_ctx,
+    ))
+    .await
     {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
@@ -764,7 +776,7 @@ async fn translation_save(
         Err(e) if e.downcast_ref::<TranslationRefused>().is_some() => render_not_found(),
         Err(e) if write_refusal(&e).is_some() => {
             let errors = write_refusal(&e).unwrap_or_default();
-            render_translation_edit(
+            Box::pin(render_translation_edit(
                 &state,
                 &session,
                 &user,
@@ -773,7 +785,7 @@ async fn translation_save(
                 Some(&posted),
                 &errors,
                 None,
-            )
+            ))
             .await
         }
         Err(e) => {
@@ -888,7 +900,7 @@ async fn prefill(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_translation_edit(
+            return Box::pin(render_translation_edit(
                 state,
                 session,
                 user,
@@ -897,7 +909,7 @@ async fn prefill(
                 Some(&posted),
                 &errors,
                 None,
-            )
+            ))
             .await;
         }
         Err(Err(response)) => return response,
@@ -925,7 +937,7 @@ async fn prefill(
         Ok(draft) => draft,
         Err(e) => {
             let errors = [ValidationError::form(e.to_string())];
-            return render_translation_edit(
+            return Box::pin(render_translation_edit(
                 state,
                 session,
                 user,
@@ -934,7 +946,7 @@ async fn prefill(
                 Some(&posted),
                 &errors,
                 None,
-            )
+            ))
             .await;
         }
     };
@@ -952,7 +964,17 @@ async fn prefill(
         None => draft.provider.clone(),
     };
     let posted = PostedForm(pairs);
-    render_translation_edit(state, session, user, id, lang, Some(&posted), &[], Some(by)).await
+    Box::pin(render_translation_edit(
+        state,
+        session,
+        user,
+        id,
+        lang,
+        Some(&posted),
+        &[],
+        Some(by),
+    ))
+    .await
 }
 
 /// A translation write in a stage to an item that is not the stage's own:

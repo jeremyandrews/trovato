@@ -1665,8 +1665,8 @@ off the site and keeps its words. `get_item` with a translation's own id answers
 nothing.
 
 `item_translation` is a view of the published translations on Live, for a query
-of your own that joins them: declare it in `db_tables` to read it. A `db` write to
-it is refused. In its `fields`, a link whose address is the original's is only its
+of your own that joins them: declare it in `db_tables` to read it (a query of your `raw_sql` reads it without).
+A `db` write to it is refused. In its `fields`, a link whose address is the original's is only its
 title, at `_words.<field>.title`, and a value that is the original's is left out.
 
 A write is the same write a person makes on the edit form. It goes through the
