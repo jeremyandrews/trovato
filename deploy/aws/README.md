@@ -753,7 +753,30 @@ image that prints, and the last digest is the one to give `deploy.sh`. That
 repository is on the Studio only too
 (`/Users/jandrews/jesse-runs/local/travel.git`, `docs/hosted/AWS.md`).
 
-`deploy.sh` runs the release's migrations as a Job first; if they fail, the
+`deploy.sh` first asks the new image whether it may migrate the site's schema
+(`trovato migrate --check`), and stops, with nothing changed, when it would skip a
+release, also one that running servers are behind, after a rollback or in a
+rollout that has not finished. Deploy the releases it names in order, or take them
+in one step with the site down:
+
+```sh
+site=trovato-rs image=...@sha256:...      # the newest release
+kubectl -n $site scale deployment/trovato --replicas=0
+kubectl -n $site wait --for=delete pod -l app.kubernetes.io/component=server --timeout=5m
+# Nothing writes now: take a snapshot of the database.
+kubectl -n $site delete job migrate-skip --ignore-not-found
+IMAGE=$image RELEASE=skip bash -c 'source deploy/aws/scripts/lib.sh; render "$0"' \
+  deploy/aws/sites/$site/migrate-job.yaml.template |
+  sed 's/"migrate"]/"migrate", "--servers-stopped"]/' | kubectl apply -f -
+kubectl -n $site wait --for=condition=complete --timeout=15m job/migrate-skip
+deploy/aws/scripts/deploy.sh $site $image
+kubectl -n $site scale deployment/trovato --replicas=1   # the autoscaler does the rest
+```
+
+After that the way back is the snapshot: `rollback.sh` refuses an image older
+than the release before the newest one deployed.
+
+`deploy.sh` then runs the release's migrations as a Job; if they fail, the
 running release is untouched. Then it replaces the servers one at a time, so
 one zone at a time: a new server must pass its readiness check, and the load
 balancer's, before an old one is drained. That is the same path a zone uses
@@ -773,6 +796,10 @@ left, so running it twice goes forward again. A rollback that stopped (its
 rollout timed out, or the run was cut off) is finished by running the same
 command again: it waits for the rollout, then records the way back and
 updates the manifest.
+
+A release that fixes a security hole is a rollback floor (`UPGRADING.md`):
+`deploy.sh` records it on the Deployment (`trovato.io/rollback-floor`), and
+`rollback.sh` refuses an image older than it. Deploy a fixed release instead.
 
 The schema is never rolled back: every migration keeps the previous release
 working (expand, then contract; `docs/deployment/upgrades.md`).

@@ -104,6 +104,30 @@ wait_job() {
     return 1
 }
 
+# Run one trovato command from an image, as the migrate Job runs, and print what
+# it says. kubectl alone, so it also works with the break-glass file, which can
+# read no registry.
+ask_image() { # ask_image <site> <image> <job name> <arguments, as JSON strings>
+    local site="$1" image="$2" digest="${2##*@sha256:}" command="[\"./trovato\", $4]" job manifest
+    job="$3-${digest:0:12}"
+    manifest="$(IMAGE="$image" RELEASE="${digest:0:12}" render "$SITES_DIR/$site/migrate-job.yaml.template" |
+        sed -E -e "s/^  name: migrate-.*/  name: $job/" -e "s#^( *command: ).*#\1$command#" -e 's/^( *backoffLimit: ).*/\10/')"
+    # Never run the template's own command, which migrates.
+    grep -qF "command: $command" <<<"$manifest" || die "no command to replace in $SITES_DIR/$site/migrate-job.yaml.template"
+    kubectl -n "$site" delete job "$job" --ignore-not-found --wait=true >/dev/null || return 1
+    kubectl apply -f - <<<"$manifest" >/dev/null || return 1
+    wait_job "$site" "$job" 900 || return 1
+    kubectl -n "$site" logs "job/$job"
+}
+
+# The release number of an image, from its own `trovato --version`.
+image_release() { # image_release <site> <image>
+    local says
+    says="$(ask_image "$1" "$2" version '"--version"')" || return 1
+    [[ "${says##* }" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    echo "${says##* }"
+}
+
 # The RDS certificate authorities for this region, as ConfigMap rds-ca in
 # namespace $1, so Postgres connections verify the server (sslmode=verify-full).
 rds_ca_configmap() {
