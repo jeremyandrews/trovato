@@ -428,6 +428,9 @@ impl FormService {
     /// The caller has checked the CSRF header, that the form state was built
     /// for this user and that they may still open the form; `state` carries
     /// the services, so a plugin can read its tables.
+    ///
+    /// Of an account form only the inputs its plugins may hear of are passed,
+    /// as a post does: no password and no one time code.
     pub async fn ajax_tap(
         &self,
         trigger: &str,
@@ -435,6 +438,9 @@ impl FormService {
         values: &serde_json::Map<String, Value>,
         state: &RequestState,
     ) -> AjaxResponse {
+        let kept = super::alter_guard::is_account_form(&form_state.form_id)
+            .then(|| values_of_rendered(values, &form_state.rendered_fields));
+        let values = kept.as_ref().unwrap_or(values);
         let input = serde_json::json!({
             "trigger": trigger,
             "form_id": form_state.form_id,

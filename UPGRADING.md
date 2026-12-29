@@ -50,6 +50,28 @@ WHERE s.stage_id <> l.stage_id AND s.source <> l.source;
 **What to do:** plan the downtime. Resolve any conflict listed above in its
 stage before or after the upgrade.
 
+## Tags as items: a type named `tag` stops the upgrade
+
+**Who this affects:** an install, or a hosted site, that made an item type of its
+own named `tag`. Nobody else: the upgrade needs no downtime, and the previous
+version can be put back.
+
+**What changed:** the kernel seeds an item type `tag` of the new kind `tag`, the
+type its category tags will be stored as. The migration that seeds it stops with
+a message naming the type, or the site that owns one, rather than read the items
+of a content type as tags.
+
+**Before you upgrade:** look for such a type, and rename it if there is one.
+
+```sql
+SELECT 'network' AS owner, type, kind FROM item_type WHERE type = 'tag'
+UNION ALL
+SELECT t.machine_name, s.type, 'content' FROM site_item_type s
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'tag';
+```
+
+No row, or one row of kind `tag`, needs nothing.
+
 ## A permission belongs to the plugin that first declared it
 
 **Who this affects:** a site that runs plugins of its own. A site with only the

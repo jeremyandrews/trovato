@@ -1,0 +1,88 @@
+# Field rules in the admin
+
+A site builder sets every rule a field or a content type can hold on the
+admin forms, without code. The rules are the ones the kernel judges on every
+write (the item form, the JSON API, MCP, a plugin's `save-item`, `trovato
+import` and config import), with the same message on each path; see
+[the content model](../design/Design-Content-Model.md) for how they are
+judged.
+
+## On a field
+
+Structure, Content types, Manage fields, Edit on a field
+(`/admin/structure/types/{type}/fields/{field}/edit`). Under "Rules for the
+value" the form offers only the rules the field's type can hold:
+
+| Control | Field types | Stored as |
+|---|---|---|
+| Shortest value, Longest value, in characters | Text, Long text (the text, not its markup), Email, Link (the address), Telephone | `min_length`, `max_length` |
+| Smallest value, Largest value (Earliest date, Latest date for a date) | Integer, Float, Date | `min`, `max`, inclusive |
+| Pattern the value matches | Text, Email, Telephone, Link | `pattern`, a regular expression the whole value matches, at most 1024 bytes |
+| Allowed values, one per line | Text, Integer | `allowed_values` |
+
+"Required" is above them, as before. A List field keeps its own list of
+allowed values. An empty control removes that rule. A value the kernel cannot
+use (a pattern that is not a regular expression, a minimum above the maximum,
+a length that is not a whole number) is refused beside its control, with what
+was typed still in it, and nothing is saved.
+
+A rule that items already stored break is set all the same. The field form
+then says how many items hold a value it now refuses. Those items keep their
+values, and an edit that leaves the value as it is still saves; an edit that
+changes it must meet the rule.
+
+## On a content type
+
+Structure, Content types, Edit (`/admin/structure/types/{type}/edit`).
+
+**Title rules**: whether the title is required, its shortest and longest
+length (at most 255) and a pattern it matches. A pattern is kept exactly as
+typed, a space at either end included. A title rule that stored titles break
+is set all the same, and the type's form then says how many items have a
+title it refuses; as with a field, those titles stay until an edit changes
+them.
+
+**Rules across fields**: each rule is a row.
+
+- *At least one of these is filled in*: tick the fields (the title among
+  them); an item must have at least one.
+- *One field compared with another*: two fields of one kind (two numbers,
+  two dates or two texts) and a comparison, such as "Opens is less than
+  (before) Closes". The rule is skipped while either is empty.
+- *A field required when a condition holds*: the field, and the field of the
+  condition with "equals" a value (a list key, `1` for a checked box, nothing
+  for an unchecked one) or "is filled in". "Published" in the condition is the
+  item's status, `1` published and `0` not.
+
+Choose a kind under "New rule" and press "Add rule" to add a row; press
+"Remove this rule" on a row to remove it. Both show the form again with the
+row added or gone and save nothing, so the editor works with the keyboard and
+with no script; Save content type saves the rows. A row naming a field the type
+does not have, two fields that cannot be compared, or a field a condition on
+another field can hide is refused beside its control. A rule a plugin
+declares on one of its fields is judged too and only the plugin changes it;
+a rule the rows cannot show (one with several conditions) is kept as written
+and can be removed. The form holds at most 100 rules; a type given more (by a
+config file) is shown but saved only from its config file, so no rule is cut
+off.
+
+A site's own content types (`administer site item types`, on the site's own
+host) have the same forms. An owner edits only their site's types.
+
+## A plugin's types
+
+A content type or field a plugin declares is edited like any other, and the
+edit survives a restart and a plugin update. At every boot the kernel merges
+the plugin's declaration setting by setting: a setting nobody changed takes
+the plugin's new value, and a setting an administrator changed stays. The
+first boot after the upgrade that brought this keeps every setting that
+differs from the plugin's and logs each once. A field the plugin no longer
+declares stays on the type with its values, and Plugins lists it under
+"Fields a plugin no longer declares"; delete it from the type's fields when it
+is no longer wanted.
+
+## Config import
+
+`trovato config import --dry-run` lists what an import would change in each
+content type, and an import never removes a field that items hold values in;
+see the [command line reference](../cli-reference.md#trovato-config-import---dry-run).

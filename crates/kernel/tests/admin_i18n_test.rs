@@ -634,6 +634,7 @@ fn every_front_end_page_passes_all_its_interface_text_through_the_translation_fu
             "/user/sessions",
             "/user/tokens",
             "/user/passkeys",
+            "/user/two-factor",
             "/user/delete",
         ];
 

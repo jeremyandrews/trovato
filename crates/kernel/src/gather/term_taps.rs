@@ -15,6 +15,10 @@
 //! the tag as stored once the write committed, read with its parents in one
 //! statement; its `tenant` is the site whose tag it is.
 //!
+//! A tag stored as an item (BG11 part 12, [`crate::content::tag_kind`]) is
+//! announced the same way, with the same payload built from the item
+//! ([`item_inserted`], [`item_updated`], and [`deleted`] for both).
+//!
 //! A delete that takes other tags with it announces each: deleting a
 //! category announces every tag it held, and deleting a parent announces an
 //! update of each child it leaves.
@@ -113,11 +117,48 @@ async fn dispatch(sink: &Sink, tap: &str, input: &str) {
     }
 }
 
+/// The payload of an insert or update of the tag item `id` (BG11 part 12),
+/// as stored now: the same `TermEventData` a tag of `category_tag` sends, its
+/// label the item's title and its values the `tag` type's fields, read with
+/// its parents in one statement, as [`crate::content::tag_kind`] reads a tag.
+/// `None` for an item that is no tag, or gone.
+async fn item_payload(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<TermEventData>> {
+    Ok(crate::content::tag_kind::term_row(pool, id)
+        .await?
+        .map(|(tag, tenant)| TermEventData {
+            id: tag.id.to_string(),
+            category: tag.category_id,
+            label: tag.label,
+            description: tag.description,
+            slug: tag.slug,
+            parent_ids: tag.parent_ids.iter().map(Uuid::to_string).collect(),
+            weight: tag.weight,
+            tenant: tenant.to_string(),
+        }))
+}
+
+/// Where a tag announced is stored.
+#[derive(Clone, Copy)]
+enum Stored {
+    /// A row of `category_tag`.
+    Table,
+    /// A tag item (BG11 part 12).
+    Item,
+}
+
 async fn announce(tap: &str, pool: &PgPool, id: Uuid) {
+    announce_stored(tap, pool, id, Stored::Table).await;
+}
+
+async fn announce_stored(tap: &str, pool: &PgPool, id: Uuid, stored: Stored) {
     let Some(sink) = sink_for(tap) else {
         return;
     };
-    let payload = match payload(pool, id).await {
+    let read = match stored {
+        Stored::Table => payload(pool, id).await,
+        Stored::Item => item_payload(pool, id).await,
+    };
+    let payload = match read {
         Ok(Some(payload)) => payload,
         Ok(None) => return,
         Err(e) => {
@@ -129,6 +170,19 @@ async fn announce(tap: &str, pool: &PgPool, id: Uuid) {
         Ok(input) => dispatch(&sink, tap, &input).await,
         Err(e) => tracing::error!(error = %e, "failed to serialize a tag for its tap"),
     }
+}
+
+/// The tag item `id` was made and the write committed:
+/// `tap_categories_term_insert`, with the tag as stored now; nothing when it
+/// is gone. A tag item's delete is [`deleted`], as a tag's.
+pub async fn item_inserted(pool: &PgPool, id: Uuid) {
+    announce_stored("tap_categories_term_insert", pool, id, Stored::Item).await;
+}
+
+/// The tag item `id` was changed (its fields or its parents) and the write
+/// committed: `tap_categories_term_update`, with the tag as stored now.
+pub async fn item_updated(pool: &PgPool, id: Uuid) {
+    announce_stored("tap_categories_term_update", pool, id, Stored::Item).await;
 }
 
 /// `tag` was created and the write committed: `tap_categories_term_insert`.
