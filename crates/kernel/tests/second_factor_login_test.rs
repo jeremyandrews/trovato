@@ -37,6 +37,7 @@ const JSON_LOGIN: &str = "/user/login/json";
 const VERIFY: &str = "/user/login/verify";
 const LOGIN_FORM: &str = "user_login";
 const VERIFY_FORM: &str = "user_login_verify";
+const TWO_FACTOR: &str = "/user/two-factor";
 const RESET_FORM: &str = "user_second_factor_reset_form";
 const PASSWORD: &str = "correct-horse-battery-staple";
 const KEY: [u8; 32] = [7; 32];
@@ -760,6 +761,102 @@ fn a_session_never_used_since_is_ended_too() {
     });
 }
 
+/// Turning the factor on ends the sessions made without it, and keeps the one
+/// that turned it on.
+#[test]
+fn turning_the_factor_on_ends_the_other_sessions() {
+    run_test(async {
+        let account = Account::new("b352_on").await;
+        let mut thief = Browser::new(app());
+        thief
+            .sign_in(&account.name, PASSWORD, "")
+            .await
+            .goes_to("/");
+        let mut owner = Browser::new(app());
+        owner
+            .sign_in(&account.name, PASSWORD, "")
+            .await
+            .goes_to("/");
+        let page = owner.get(TWO_FACTOR).await.html;
+        let form = common::form_fields(&page, "user_two_factor_setup");
+        let page = owner
+            .post(
+                &format!("{TWO_FACTOR}/setup"),
+                format!("{form}&current_password={PASSWORD}"),
+            )
+            .await
+            .html;
+        let form = common::form_fields(&page, "user_two_factor_confirm");
+        let row = UserTotp::find(&app().db, account.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let secret = totp::unseal_secret(&SecretBox::new(KEY), account.id, &row.secret).unwrap();
+        let code = Factor {
+            secret,
+            recovery: Vec::new(),
+        }
+        .code(0);
+        let page = owner
+            .post(
+                &format!("{TWO_FACTOR}/confirm"),
+                format!("{form}&code={code}"),
+            )
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.html);
+        assert!(
+            page.html.contains("signed out on your other devices"),
+            "{}",
+            page.html
+        );
+        assert!(account.has_factor().await);
+        assert!(owner.signed_in().await);
+        thief.is_nobody().await;
+    });
+}
+
+/// A factor confirmed while a sign in without one is on its way leaves that
+/// sign in without a session.
+#[test]
+fn a_factor_confirmed_during_a_sign_in_stops_it() {
+    run_test(async {
+        let app = app();
+        let account = Account::new("b352_late").await;
+        // The sign in reads the account's passkeys after it was decided, so
+        // holding that table stops it in between.
+        let mut hold = app.db.begin().await.unwrap();
+        sqlx::query("LOCK TABLE webauthn_credentials IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let mut browser = Browser::new(app);
+        let sign_in = async {
+            let answer = browser.sign_in(&account.name, PASSWORD, "").await;
+            (browser, answer)
+        };
+        let confirm = async {
+            let stopped = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                           AND relation = 'webauthn_credentials'::regclass)";
+            for _ in 0..200 {
+                if sqlx::query_scalar::<_, bool>(stopped)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            account.enrol().await;
+            hold.commit().await.unwrap();
+        };
+        let ((browser, answer), ()) = tokio::join!(sign_in, confirm);
+        assert!(!answer.status.is_server_error(), "{}", answer.html);
+        browser.is_nobody().await;
+        assert!(!account.login_recorded().await);
+    });
+}
+
 /// Codes tried from many addresses share the account's password limit.
 #[test]
 fn guesses_from_many_addresses_share_one_limit() {
@@ -1153,7 +1250,8 @@ fn account_recovery_stops_at_the_code() {
     static RECOVERY: SiteLock = SiteLock::new("account_recovery");
     run_test(async {
         RECOVERY.hold().await;
-        for enrolled in [true, false] {
+        // Also in a browser that is signed in to the account already.
+        for (enrolled, already) in [(true, false), (false, false), (true, true), (false, true)] {
             let app = app();
             let account = Account::new("b352_recover").await;
             let factor = if enrolled {
@@ -1169,6 +1267,23 @@ fn account_recovery_stops_at_the_code() {
                 .unwrap();
             let ip = common::test_ip_for(&account.name);
             let mut flow = common::RecoveryVisit::open(app, &ip).await;
+            if already {
+                let mut browser = Browser::new(app);
+                browser.ip = ip.clone();
+                browser.cookies = flow.cookies.clone();
+                let answer = browser.sign_in(&account.name, PASSWORD, "").await;
+                if let Some(factor) = &factor {
+                    answer.goes_to(VERIFY);
+                    browser.type_code(&factor.code(0)).await.goes_to("/");
+                    account.unspend().await;
+                }
+                assert!(browser.signed_in().await);
+                flow.cookies = browser.cookies;
+                account
+                    .sql("UPDATE users SET login = NULL WHERE id = $1")
+                    .await;
+            }
+            let before = account.methods().await;
             let mut reset = Value::Null;
             for (step, body) in [
                 ("start", json!({"identifier": account.name})),
@@ -1194,16 +1309,24 @@ fn account_recovery_stops_at_the_code() {
             assert_eq!(reset["success"], true, "{reset}");
             let Some(factor) = factor else {
                 assert!(reset.get("location").is_none(), "{reset}");
-                assert!(browser.signed_in().await);
+                for _ in 0..2 {
+                    let page = browser.get("/user/profile").await;
+                    assert_eq!(page.status, StatusCode::OK, "{already}");
+                }
                 continue;
             };
             assert_eq!(reset["location"], VERIFY, "{reset}");
             browser.is_nobody().await;
             assert!(!account.login_recorded().await);
-            assert!(account.methods().await.is_empty());
+            assert_eq!(account.methods().await, before);
             browser.type_code(&factor.code(0)).await.goes_to("/");
             assert!(browser.signed_in().await);
-            assert_eq!(account.methods().await, ["recovery+totp"]);
+            let methods = account.methods().await;
+            assert_eq!(methods.len(), before.len() + 1);
+            assert!(
+                methods.contains(&"recovery+totp".to_string()),
+                "{methods:?}"
+            );
         }
     });
 }

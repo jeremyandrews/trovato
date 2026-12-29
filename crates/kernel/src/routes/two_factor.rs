@@ -114,8 +114,9 @@ enum Outcome {
     None,
     /// A setup just started.
     Started(Setup),
-    /// The factor just went on, with these recovery codes.
-    Enrolled(Vec<String>),
+    /// The factor just went on, with these recovery codes, and whether that
+    /// signed the account out elsewhere.
+    Enrolled(Vec<String>, bool),
     /// The factor was just removed.
     Removed,
     /// Refused, for this reason.
@@ -188,7 +189,10 @@ async fn build(
             context.insert("key", &setup.key);
             context.insert("qr_svg", &setup.qr_svg);
         }
-        Outcome::Enrolled(codes) => context.insert("recovery_codes", &codes),
+        Outcome::Enrolled(codes, others_ended) => {
+            context.insert("recovery_codes", &codes);
+            context.insert("others_ended", &others_ended);
+        }
         Outcome::Removed => context.insert("removed", &true),
         Outcome::Refused(refused, problems) => {
             status = refused;
@@ -416,7 +420,22 @@ async fn confirm(
         Ok(Confirmed::Now(codes)) => {
             super::admin_form::submitted(&state, &user, &form, &posted).await;
             tracing::info!(user_id = %user.id, "two factor authentication turned on");
-            Outcome::Enrolled(codes)
+            // Whoever else holds a session got it without a code. As after a
+            // changed password, the one that asked is kept.
+            let own_device = session
+                .get::<uuid::Uuid>(crate::services::session_registry::SESSION_DEVICE_ID)
+                .await
+                .ok()
+                .flatten();
+            let others_ended = crate::services::session_registry::end_user_sessions(
+                &state,
+                user.id,
+                own_device,
+                None,
+                "second_factor_on",
+            )
+            .await;
+            Outcome::Enrolled(codes, others_ended > 0)
         }
         Ok(Confirmed::WrongCode) => {
             tracing::info!(user_id = %user.id, "refused a code for a two factor setup");

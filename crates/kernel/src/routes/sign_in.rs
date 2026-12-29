@@ -1,20 +1,20 @@
 //! The one place that signs somebody in (B352).
 //!
 //! Every way to sign in (password, JSON, external, account recovery, passkey)
-//! proves who is there in its own route and then comes here. [`decide`] says
+//! proves who is there in its own route and then comes here. `decide` says
 //! what the account still owes, and it is the only place that does: an account
-//! with a confirmed second factor gets a [`Waiting`] marker and no session.
-//! [`check_code`] holds a code against the factor. [`sign_in`] makes the
-//! session, and takes a [`Cleared`], which nothing outside this module can
-//! make but through `decide`, `check_code` or [`Cleared::by_passkey`] (a
+//! with a confirmed second factor gets a `Waiting` marker and no session.
+//! `check_code` holds a code against the factor. `sign_in` makes the
+//! session, and takes a `Cleared`, which nothing outside this module can
+//! make but through `decide`, `check_code` or `Cleared::by_passkey` (a
 //! passkey is a second factor itself). So a new way to sign in cannot leave
 //! the code out: it has nothing to hand to `sign_in`.
 //!
-//! The marker is kept in the visitor's session ([`wait`]) under a new session
+//! The marker is kept in the visitor's session (`wait`) under a new session
 //! id, which identifies nobody. It lives five minutes, on one site, and holds
 //! a digest of the account's password hash and sealed factor, so a password
 //! change, a removed or replaced factor and an administrator's reset all end
-//! it. It ends too when another sign in starts ([`forget`]), at sign out, and
+//! it. It ends too when another sign in starts (`forget`), at sign out, and
 //! when it is used.
 //!
 //! A wrong code counts toward the account's lockout and in its `password` rate
@@ -525,12 +525,29 @@ pub(crate) async fn sign_in(
         session.save().await.map_err(|e| {
             tracing::error!(error = %e, user_id = %user.id, "failed to store a signed in session");
             internal()
-        })
+        })?;
+        // A factor confirmed since `decide` looked ended the sessions there
+        // were by then, and this one came too late for that. So it is looked
+        // for once more, now that whoever confirms one after this finds it.
+        if second.is_none() && passkey.is_none() {
+            let on = second_factor::is_on(state.db(), user.id).await;
+            if on.map_err(|e| {
+                tracing::error!(error = %e, user_id = %user.id, "failed to read a second factor");
+                internal()
+            })? {
+                return Err(LoginError::Ended);
+            }
+        }
+        Ok(())
     };
     if let Err(e) = made.await {
         // Nothing half written may be kept by whatever answer follows.
         let _ = session.flush().await;
-        refused(state, &user, asked.by, client, "internal_error").await;
+        let reason = match e {
+            LoginError::Ended => "second_factor",
+            _ => "internal_error",
+        };
+        refused(state, &user, asked.by, client, reason).await;
         return Err(e);
     }
 
@@ -615,21 +632,30 @@ async fn after_session(
     info!(user_id = %user.id, method, "user logged in");
 }
 
+/// Make the session nobody's again, after every session of the account it may
+/// have been signed in to was ended. What it held for the visitor otherwise
+/// (a language) stays.
+pub(crate) async fn sign_out_ended(session: &Session) {
+    let _ = session.remove_value(SESSION_USER_ID).await;
+    forget_device(session).await;
+}
+
+/// Drop what ties the session to an entry of a device list, and say which.
+async fn forget_device(session: &Session) -> Option<Uuid> {
+    use crate::services::session_registry::{SESSION_DEVICE_ID, SESSION_REGISTERED};
+    let _ = session.remove_value(SESSION_REGISTERED).await;
+    session.remove(SESSION_DEVICE_ID).await.ok().flatten()
+}
+
 /// Take the session off the device list of the account that was signed in with
 /// it, when that is another one: the entry is no device of the account that
 /// signs in now, whose list would take it for one that was revoked.
 async fn leave_other_account(state: &AppState, session: &Session, user_id: Uuid) {
-    use crate::services::session_registry::{SESSION_DEVICE_ID, SESSION_REGISTERED};
     let before = session.get::<Uuid>(SESSION_USER_ID).await.ok().flatten();
     let Some(before) = before.filter(|before| *before != user_id) else {
         return;
     };
-    let device = session
-        .remove::<Uuid>(SESSION_DEVICE_ID)
-        .await
-        .ok()
-        .flatten();
-    let _ = session.remove_value(SESSION_REGISTERED).await;
+    let device = forget_device(session).await;
     if let Some(device) = device
         && let Err(e) = state.session_registry().revoke(before, device).await
     {

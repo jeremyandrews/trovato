@@ -27,6 +27,7 @@
         <li><code>{{ code }}</code></li>
         {% endfor %}
     </ul>
+    {% if others_ended %}<p>{{ t(s="You were signed out on your other devices.") }}</p>{% endif %}
     <p><a href="{{ language_prefix }}/user/two-factor">{{ t(s="I have saved my recovery codes") }}</a></p>
 
     {% elif on %}

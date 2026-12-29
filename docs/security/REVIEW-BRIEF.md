@@ -401,7 +401,8 @@ factor is never replaced, and only a current code or an unused recovery code
 removes it, spent in the same transaction; every checked code counts in the
 account's `password` limit, refused when Redis cannot be read; no form tap is
 handed a typed code (`Form::rendered_inputs`); starting a setup asks for the
-account's current password, when it has one. *Known:* an account without a password
+account's current password, when it has one; turning the factor on ends every other
+session of the account, which was made without a code. *Known:* an account without a password
 is not asked for one, so whoever holds an open session of it can set a factor up.
 Registering a passkey asks for neither a password nor a code, on any account: whoever
 holds an open session of one can add a passkey of their own and later sign in with it

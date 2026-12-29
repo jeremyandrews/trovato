@@ -22,7 +22,7 @@
 //! tenant.
 //!
 //! Wrong codes of a second factor are counted under a third name too
-//! ([`code_name`]), which a new password does not clear.
+//! (`code_name`), which a new password does not clear.
 
 use std::collections::HashMap;
 

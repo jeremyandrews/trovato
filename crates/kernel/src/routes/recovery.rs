@@ -853,6 +853,14 @@ async fn recover_reset(
         "account_recovered",
     )
     .await;
+    // This browser's own among them, when it was signed in to the account: it
+    // must not come back with the sign in below, which may wait for a code.
+    let signed_in = session
+        .get::<Uuid>(crate::routes::auth::SESSION_USER_ID)
+        .await;
+    if signed_in.ok().flatten() == Some(grant.user_id) {
+        sign_in::sign_out_ended(&session).await;
+    }
 
     // Spend the grant and burn the nonce: both single-use.
     let _ = session
