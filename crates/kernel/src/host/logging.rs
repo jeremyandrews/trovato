@@ -148,7 +148,7 @@ mod tests {
             .get_typed_func::<(), ()>(&mut store, "run")
             .unwrap();
         let (result, log) =
-            crate::test_log::capture_logs(tracing::Level::TRACE, || run.call(&mut store, ()));
+            crate::test_log::capture_logs(tracing::Level::INFO, || run.call(&mut store, ()));
         result.unwrap();
         log
     }

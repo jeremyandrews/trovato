@@ -7,6 +7,46 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A permission belongs to the plugin that first declared it
+
+**Who this affects:** a site that runs plugins of its own. A site with only the
+shipped plugins loses no permission and no grant.
+
+**What changed:**
+
+- A role holds a permission by its name. That name now belongs to the plugin that
+  first declared it, as `plugin_permission` has it at the upgrade. Another plugin
+  that declares it is refused that one permission and keeps its others. It used to
+  take the permission over at the next start, with every grant.
+- The permissions of the plugins that ship with Trovato are theirs, enabled or
+  not. A plugin of your own that has one today keeps it until the shipped plugin
+  declares it. A new one is refused. The kernel's permissions, and the ones it
+  makes for another's content type, are never given to a plugin that does not have
+  them already.
+- `trovato plugin uninstall <name>`, and Uninstall at `/admin/plugins`, now take the
+  plugin's permissions from every role, hosted sites' roles included. Enabling the
+  plugin again does not give them back: grant them again. Disabling still takes
+  nothing.
+- A log line from a plugin carries the plugin's real name, whatever name the
+  plugin sent. A message is cut at 8 KB and line breaks in it are written as `\n`.
+  Every event in the server's log is now one line, a long error included. A log
+  filter or alert that matches a name a plugin made up, or the unquoted `key`,
+  `queue`, `owner`, `timer`, `role`, `owner_type` or `denied` field of a kernel
+  warning about a plugin, needs a change: those fields are now in quotes.
+
+**Before you upgrade,** list the permissions two plugins may both declare. Search
+your own plugins' `tap_perm` for a name the site already has:
+
+```sql
+SELECT name, plugin FROM plugin_permission ORDER BY name;
+```
+
+**After you upgrade,** `/admin/plugins` lists each refused permission under
+"Declarations dropped at startup", with its owner and what to do, and the log has
+`a plugin was refused a permission that is not its own`. Give the refused plugin's
+permission another name and grant that, or uninstall the owner when it is no longer
+used.
+
 ## A plugin whose name is not its own does not load
 
 **Who this affects:** a site that runs plugins of its own, or a changed copy of a

@@ -316,6 +316,10 @@ interface plugin-api {
 
 /// Structured logging.
 interface logging {
+    /// Write one line to the server's log. The line carries the plugin's own
+    /// name as the kernel knows it; `plugin` is ignored, and stays for the
+    /// plugins already built. `message` is cut at 8 KB, with a marker, and its
+    /// control characters are written out.
     log: func(level: string, plugin: string, message: string);
 }
 
@@ -952,6 +956,8 @@ world plugin {
     // than asked for per request. `tap-perm`'s result is also written to
     // `plugin_permission`, because `config import` validates a role file's
     // permission list from a separate process that has no AppState to read.
+    // A permission belongs to the plugin that first declared it: another that
+    // declares the name is refused that one, until the first is uninstalled.
     export tap-menu: func() -> string;
     export tap-perm: func() -> string;
 
