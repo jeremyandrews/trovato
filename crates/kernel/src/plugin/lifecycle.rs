@@ -30,7 +30,7 @@
 //! The running server keeps the plugins it loaded at boot; a status change
 //! still reaches each server's loaded set when it restarts. So a lifecycle
 //! tap is called on the plugin compiled for the call when no server has it
-//! loaded ([`PluginRuntime::compile_detached`]), with the same services any
+//! loaded ([`super::PluginRuntime::compile_detached`]), with the same services any
 //! tap gets ([`AppState::tap_services`]) and no user.
 //!
 //! Outside `host` mode there is one site, so a network wide enable or disable
@@ -49,7 +49,7 @@ use sea_query::{Alias, PostgresQueryBuilder, Table};
 use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
-use super::runtime::PluginRuntime;
+use super::discovery;
 use super::site_plugins::{self, MemberRefusal, PolicyChange, SitePolicy};
 use super::{CompiledPlugin, PluginInfo, migration, status};
 use crate::models::tenant::DEFAULT_TENANT_ID;
@@ -236,11 +236,17 @@ async fn network_places(state: &AppState, plugin: &str) -> anyhow::Result<Vec<Wh
     places_under(state, plugin, site_plugins::policy_of(plugin)).await
 }
 
-/// `plugin`'s manifest and directory, from the plugins directories.
-async fn find_on_disk(state: &AppState, plugin: &str) -> Option<(PluginInfo, PathBuf)> {
-    PluginRuntime::discover_plugins(state.plugins_dirs())
-        .await
-        .remove(plugin)
+/// `plugin`'s manifest and directory, from the plugins directories. One that
+/// is there and refused is an error saying why, never taken for missing.
+async fn find_on_disk(
+    state: &AppState,
+    plugin: &str,
+) -> Result<Option<(PluginInfo, PathBuf)>, LifecycleError> {
+    let mut discovery = discovery::discover(state.plugin_path()).await;
+    if let Some(refusal) = discovery.refusal(plugin) {
+        return Err(LifecycleError::Refused(refusal.error.clone()));
+    }
+    Ok(discovery.found.remove(plugin))
 }
 
 /// `plugin` compiled: the one this server loaded at boot, or compiled now
@@ -254,7 +260,7 @@ async fn compiled_from(
         return Ok(loaded);
     }
     let dir = dir.ok_or_else(|| LifecycleError::NotFound(plugin.to_string()))?;
-    let compiled = state.plugin_runtime().compile_detached(dir).await?;
+    let compiled = state.plugin_runtime().compile_detached(plugin, dir).await?;
     if !compiled.info.item_tap_kinds.is_empty() {
         let kinds = crate::content::kind::all_names(state.db()).await?;
         compiled.info.check_item_tap_kinds(&kinds)?;
@@ -267,7 +273,7 @@ async fn compiled(state: &AppState, plugin: &str) -> Result<Arc<CompiledPlugin>,
     if let Some(loaded) = state.plugin_runtime().get_plugin(plugin) {
         return Ok(loaded);
     }
-    let found = find_on_disk(state, plugin).await;
+    let found = find_on_disk(state, plugin).await?;
     compiled_from(state, plugin, found.as_ref().map(|(_, dir)| dir.as_path())).await
 }
 
@@ -349,7 +355,7 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
     // search path, files not deployed yet) is enabled as before the taps were
     // called: nothing can be called, and a start that finds no files for it
     // skips it. The warning says so.
-    let Some((info, dir)) = find_on_disk(state, plugin).await else {
+    let Some((info, dir)) = find_on_disk(state, plugin).await? else {
         if !status::set_status(pool, plugin, status::STATUS_ENABLED).await? {
             return Err(LifecycleError::NotInstalled(plugin.to_string()));
         }
@@ -518,9 +524,16 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
     if applied.is_empty() && !status::tap_install_called(pool, plugin).await? {
         return Ok(Outcome::default());
     }
-    let discovered = PluginRuntime::discover_to_uninstall(state.plugins_dirs()).await;
-    let found = discovered.get(plugin);
-    let tables = owned_tables(plugin, found, &discovered, &applied).await?;
+    let discovery = discovery::discover(state.plugin_path()).await;
+    let found = discovery.to_uninstall(plugin);
+    // Its name is not surely its own (two directories hold it, or it is another
+    // plugin's), so neither its code nor its tables are touched.
+    if found.is_none()
+        && let Some(refusal) = discovery.refusal(plugin)
+    {
+        return Err(LifecycleError::Refused(refusal.error.clone()));
+    }
+    let tables = owned_tables(plugin, found, discovery.manifests(), &applied).await?;
 
     let mut warnings = Vec::new();
     match compiled_from(state, plugin, found.map(|(_, dir)| dir.as_path())).await {
@@ -588,7 +601,7 @@ fn created_tables(sql: &str) -> Vec<String> {
 async fn owned_tables(
     plugin: &str,
     found: Option<&(PluginInfo, PathBuf)>,
-    discovered: &std::collections::HashMap<String, (PluginInfo, PathBuf)>,
+    manifests: &[(PluginInfo, PathBuf)],
     applied: &[String],
 ) -> Result<Vec<String>, LifecycleError> {
     if applied.is_empty() {
@@ -617,8 +630,8 @@ async fn owned_tables(
         created.extend(created_tables(&sql));
     }
     let mut others = HashSet::new();
-    for (name, (other, other_dir)) in discovered {
-        if name == plugin {
+    for (other, other_dir) in manifests {
+        if other.name == plugin {
             continue;
         }
         for file in &other.migrations.files {
@@ -696,6 +709,12 @@ async fn before_site_disable(state: &AppState, plugin: &str, site: Uuid) -> Vec<
     }
     match compiled(state, plugin).await {
         Ok(compiled) => disable_taps(state, &compiled, &[Some(site_scope(site))]).await,
+        // A site's own members read this: the server's directories, which the
+        // reason names, are for the operator.
+        Err(LifecycleError::Refused(reason)) => {
+            tracing::warn!(plugin, %reason, "tap_disable was not called on a site");
+            vec!["it was not called: the plugin did not load on this server".to_string()]
+        }
         Err(e) => vec![format!("it was not called: {e}")],
     }
 }

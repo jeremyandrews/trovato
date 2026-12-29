@@ -1065,7 +1065,7 @@ impl PluginHttpAllowRuntime {
         if let Some(allowed) = self
             .entries
             .iter()
-            .find(|a| a.entry.matches("trovato_oidc_login", url))
+            .find(|a| a.entry.matches(crate::plugin::names::OIDC_LOGIN, url))
         {
             return Ok(entry_builder(&allowed.entry, Arc::new(SystemResolver)));
         }

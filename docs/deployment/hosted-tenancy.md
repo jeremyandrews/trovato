@@ -376,7 +376,11 @@ package.
 builds it with that repository's own `rust-toolchain.toml`, and writes
 `<out_dir>/<name>/` with the manifest, the module and any `migrations/`, the
 shape the image gives its own plugins. The install appends `<out_dir>` to
-`PLUGINS_DIR` (`deploy/hosted/hosted.env.example`).
+`PLUGINS_DIR` (`deploy/hosted/hosted.env.example`). A plugin from there needs a
+name of its own: one that starts with `trovato_` or `test_`, or that a plugin of
+the image has, is refused unless `PLUGIN_OVERRIDES` lists it
+([plugin names](../plugin-development.md#plugin-names)), and **Plugins** in the
+admin and `trovato plugin check` say why.
 
 - To add a plugin, add a `[[plugin]]` table and run the script.
 - To move a pin, change `rev` to the new full SHA, run the script, then restart.

@@ -114,7 +114,7 @@ fn item_types(configs: &Configs, report: &mut ReportBuilder) -> Vec<ItemType> {
                 description: text(data, "description").filter(|d| !d.is_empty()),
                 has_title: true,
                 title_label: text(data, "title_label").filter(|d| !d.is_empty()),
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 settings: serde_json::json!({ "fields": [] }),
             },
         );

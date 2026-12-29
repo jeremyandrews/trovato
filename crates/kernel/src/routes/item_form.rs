@@ -1405,7 +1405,8 @@ async fn menu_choices(
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
-        link.plugin == "core" && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
+        link.plugin == crate::plugin::names::CORE
+            && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
     };
     let named = crate::services::menu_edit::menus_of_type(settings);
     let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())

@@ -89,7 +89,7 @@ pub(super) struct Button {
 }
 
 pub(super) async fn buttons(state: &AppState) -> Result<Vec<Button>> {
-    if !state.is_plugin_enabled("trovato_oidc_login") {
+    if !state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN) {
         return Ok(Vec::new());
     }
     let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
@@ -482,7 +482,7 @@ pub(super) async fn registration(state: &AppState, session: &Session) -> Result<
         .await?
         .context("missing registration")?;
     ensure!(
-        state.is_plugin_enabled("trovato_oidc_login")
+        state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN)
             && p.expected.is_none()
             && p.deadline >= chrono::Utc::now().timestamp()
             && p.tenant == write_tenant()
@@ -535,7 +535,7 @@ async fn complete_local(state: &AppState, session: &Session, id: Uuid) -> Result
         return Ok(None);
     }
     ensure!(
-        state.is_plugin_enabled("trovato_oidc_login"),
+        state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN),
         "plugin disabled"
     );
     ensure!(

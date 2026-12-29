@@ -167,6 +167,48 @@ host_interfaces = ["logging"]  # Absent table: no host interface at all
 | `[config.settings.<key>]` | No | One setting an operator sets on this plugin's own admin screen, declared through the shared settings schema and stored under `plugin.{plugin}.{key}` (API 0.107). See [Settings](#settings) |
 | `[[config.settings_constraints]]`, `[config].settings_summary` | No | Rules between the declared settings, and the sentence shown above Save. See [Settings](#settings) |
 
+### Plugin names
+
+A plugin's name is its identity: its status, its migrations, its settings, its
+permissions and its queue jobs are kept under it. So a name belongs to one
+plugin, and a plugin whose name breaks a rule below **does not load**. Nothing
+else stops: the server starts, the other plugins run, and what the plugin stored
+stays. **Plugins** (`/admin/plugins`), `trovato plugin list` and the log say why.
+
+- The name is 2 to 40 lowercase letters, digits and underscores, starting with a
+  letter: `[a-z][a-z0-9_]{1,39}`.
+- The directory is called `<name>`, the manifest in it `<name>.info.toml`, and the
+  manifest says `name = "<name>"`. Case counts, on every file system.
+- It is not a name the kernel uses for itself: `kernel`, `core`, `system`, `admin`,
+  `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
+  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
+  `reports`, `structure`, `v1`, or anything that starts with `_` or
+  `kernel_`. No setting allows one.
+- It does not start with `trovato_` or `test_`, and is not `ritrovo_importer`,
+  unless the plugin is in the **first** directory of `PLUGINS_DIR`, the one with
+  the plugins that ship with Trovato. The kernel gives several of those names a
+  table, a path or a feature that no other plugin has.
+- No other directory on `PLUGINS_DIR` has a manifest with that name, also not a
+  backup copy. When two do, neither loads.
+
+An operator who means to replace a shipped plugin, or to run a copy with such a
+name from another directory, lists the name in `PLUGIN_OVERRIDES`, comma
+separated. The plugin then loads from there, and of two copies the later
+directory on `PLUGINS_DIR` wins. The setting is the operator's word that this
+code may act as that plugin, with everything the kernel gives the name.
+
+```sh
+PLUGINS_DIR=/app/plugins:/srv/site-plugins
+PLUGIN_OVERRIDES=trovato_blog
+```
+
+A link to a directory counts where the link is, not where it points. A directory
+that the path reaches twice under one name is one plugin.
+
+`trovato plugin check` applies the rules to `PLUGINS_DIR` and `PLUGIN_OVERRIDES`
+without a database, prints each plugin that would not load, and fails when there
+is one.
+
 ### Configuration Tables
 
 A table your migrations create that holds site configuration (a list of
@@ -2755,6 +2797,10 @@ let affected = host::execute_raw(
     &[json!(id)],
 )?;
 ```
+
+A statement that lists content from `item` says `kind = 0`: the indexes that serve
+listings hold no translations, and PostgreSQL uses one only where the statement
+itself leaves them out.
 
 A plugin that lists items it found with `query_raw` must filter them before it
 shows a title, a link or a count: pass the ids to

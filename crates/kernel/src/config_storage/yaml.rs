@@ -2264,6 +2264,7 @@ async fn validate_references(
         Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
     };
     validate_item_translations(storage, pool, parsed, failures).await;
+    validate_kernels_own_types(pool, parsed, failures).await;
     validate_item_type_fields(parsed, &kinds, failures);
     validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
@@ -2376,6 +2377,31 @@ fn validate_item_comment_modes(
                 ),
             });
         }
+    }
+}
+
+/// Refuse an imported item type that would turn one of the kernel's own (a
+/// comment's, a menu link's, a translation's) into a type of another kind
+/// ([`crate::models::ItemType::kernels_own_problem`]).
+async fn validate_kernels_own_types(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(t) = pe.entity.as_item_type() else {
+            continue;
+        };
+        let error =
+            match crate::models::ItemType::kernels_own_problem(pool, &t.type_name, &t.kind).await {
+                Ok(None) => continue,
+                Ok(Some(problem)) => problem,
+                Err(e) => format!("failed to verify item type '{}': {e:#}", t.type_name),
+            };
+        failures.push(ConfigImportFailure {
+            filename: pe.filename.clone(),
+            error,
+        });
     }
 }
 
@@ -2949,14 +2975,16 @@ async fn validate_plugins(
                     failures.push(ConfigImportFailure {
                         filename: pe.filename.clone(),
                         error: format!(
-                            "plugin '{}' is enabled in the set but is not on disk here",
-                            status.name
+                            "plugin '{}' is enabled in the set, and {}",
+                            status.name,
+                            plugins.why_absent(&status.name)
                         ),
                     });
                 } else {
                     warnings.push(format!(
-                        "{}: plugin '{}' is not on disk here; it is recorded as disabled",
-                        pe.filename, status.name
+                        "{}: {}; it is recorded as disabled",
+                        pe.filename,
+                        plugins.why_absent(&status.name)
                     ));
                 }
                 continue;

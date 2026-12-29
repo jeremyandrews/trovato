@@ -123,7 +123,9 @@ impl MenuLink {
         let menu_name = input.menu_name.unwrap_or_else(|| "main".to_string());
         let weight = input.weight.unwrap_or(0);
         let hidden = input.hidden.unwrap_or(false);
-        let plugin = input.plugin.unwrap_or_else(|| "core".to_string());
+        let plugin = input
+            .plugin
+            .unwrap_or_else(|| crate::plugin::names::CORE.to_string());
         let stage_id = input.stage_id.unwrap_or(LIVE_STAGE_ID);
 
         let link = sqlx::query_as::<_, MenuLink>(

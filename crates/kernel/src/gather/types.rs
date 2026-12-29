@@ -1700,7 +1700,7 @@ impl Default for GatherQuery {
             description: None,
             definition: QueryDefinition::default(),
             display: QueryDisplay::default(),
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             created: 0,
             changed: 0,
         }

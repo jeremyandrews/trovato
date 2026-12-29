@@ -172,7 +172,7 @@ async fn linked_pages<'a>(
     language: &str,
 ) -> Option<&'a HashMap<String, LinkedPage>> {
     let translates = language != state.default_language()
-        && state.is_plugin_enabled("trovato_content_translation");
+        && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
     menus
         .docs_pages
         .get_or_try_init(|| async {
