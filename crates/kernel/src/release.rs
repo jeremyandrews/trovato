@@ -81,7 +81,8 @@ pub fn refusal(
         return Some(format!(
             "the schema belongs to release {schema}, and a new major version upgrades only \
              from the last release of the one before it, --servers-stopped or not. \
-             Run each of these releases' own `trovato migrate`, in order: {}",
+             Stop every server, take a backup, and run each of these releases' own \
+             `trovato migrate --servers-stopped`, in order: {}",
             stops.join(", ")
         ));
     }

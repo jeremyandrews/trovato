@@ -1553,9 +1553,10 @@ trovato migrate --servers-stopped
 ```
 
 A new major version upgrades only from the last release of the one before it,
-with or without the flag. `trovato migrate --check` says whether a release may
-migrate the schema, and changes nothing. A site upgraded from a release that
-did not record its version yet is not refused.
+with or without the flag. After skipping releases, the way back is the backup:
+the schema supports only the release just before the new one. `trovato migrate
+--check` says whether a release may migrate the schema, and changes nothing. A
+site upgraded from a release that did not record its version yet is not refused.
 
 ### Rolling back
 

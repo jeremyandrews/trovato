@@ -27,7 +27,12 @@ echo "== checking that $image may migrate the schema"
 says="$(ask_image "$site" "$image" check '"migrate", "--check"')" ||
     die "$image may not migrate $site's schema (above); nothing has changed. If it skips releases, deploy each one named above in order, or stop the site and migrate first (README, Deploying and rolling back)"
 floor="$(sed -n 's/^Rollback floor: //p' <<<"$says")"
-[[ -n "$floor" ]] || die "$image did not say its rollback floor; nothing has changed"
+oldest="$(sed -n 's/^Previous release: //p' <<<"$says")"
+[[ -n "$floor" && -n "$oldest" ]] || die "$image did not say its previous release and rollback floor; nothing has changed"
+# For rollback.sh: the oldest release that runs on the schema this one leaves,
+# and the newest security release this one contains.
+marks=("trovato.io/previous-release=$oldest")
+[[ "$floor" == none ]] || marks+=("trovato.io/rollback-floor=$floor")
 # After a rollback the servers are older than the schema, which is all that the
 # check above goes by.
 if site_has "$site" deployment; then
@@ -61,6 +66,7 @@ fi
 # A cluster it cannot ask stops it: read as "no Deployment", it would apply
 # the manifest over the running one and lose the way back.
 if site_has "$site" deployment; then
+    kubectl -n "$site" annotate deployment/trovato "${marks[@]}" --overwrite >/dev/null
     # The image this replaces, for rollback.sh: a restart (a new SMTP key, a
     # new secret) makes a revision with the same image, so "the previous
     # revision" is not the previous release.
@@ -77,10 +83,7 @@ else
         "$AWS_DIR/scripts/mail-setup.sh" "$site" "$image"
     fi
     kubectl apply -f "$dir/50-deployment.yaml"
-fi
-# The newest security release this one contains, for rollback.sh.
-if [[ "$floor" != none ]]; then
-    kubectl -n "$site" annotate deployment/trovato "trovato.io/rollback-floor=$floor" --overwrite >/dev/null
+    kubectl -n "$site" annotate deployment/trovato "${marks[@]}" --overwrite >/dev/null
 fi
 # A new release ends any rollback that stopped half way (rollback.sh).
 kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" trovato.io/rolling-back-from- --overwrite

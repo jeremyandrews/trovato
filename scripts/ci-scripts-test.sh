@@ -1209,6 +1209,7 @@ case "$1 $2" in
     [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
     case "$*" in
       *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *previous-release*) cat "$s/oldest" 2>/dev/null || true ;;
       *rollback-floor*) cat "$s/floor" 2>/dev/null || true ;;
       *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
       *status.replicas*) echo "$(cat "$s/replicas" 2>/dev/null || echo 3) $(cat "$s/image")" ;;
@@ -1219,6 +1220,7 @@ case "$1 $2" in
     for a in "${@:3}"; do
       case "$a" in
         trovato.io/previous-image=*) echo "${a#*=}" > "$s/previous" ;;
+        trovato.io/previous-release=*) echo "${a#*=}" > "$s/oldest" ;;
         trovato.io/rollback-floor=*) echo "${a#*=}" > "$s/floor" ;;
         trovato.io/rolling-back-from=*) echo "${a#*=}" > "$s/from"; log "rolling back from ${a#*=}" ;;
         trovato.io/rolling-back-from-) rm -f "$s/from" ;;
@@ -1348,7 +1350,15 @@ dep_state refused
 has "deploy: and leaves the running image" "$WORK/dep/refused" "image: $V1"
 expect "deploy: and migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/refused"
 rm "$WORK/dep/state/fail-check"
-expect "floor: with none recorded, a rollback asks the image nothing" 1 grep -q "version-" "$WORK/dep/finished"
+# The schema supports only the release before the newest one: after an upgrade
+# that skipped releases, the image it replaced is no way back.
+echo "trovato 1.9.0" > "$WORK/dep/state/version-says"
+expect "deploy: a rollback to two releases before is refused" 1 dep rollback.sh site
+cp "$WORK/out" "$WORK/dep/says"
+expect "deploy: and says which release is the oldest" 0 grep -q "none older than 1.10.0" "$WORK/dep/says"
+dep_state skipped
+expect "deploy: and changes nothing" 1 grep -qE "log: (set image|cost|rolling back)" "$WORK/dep/skipped"
+rm "$WORK/dep/state/version-says"
 printf 'Release: 1.10.0\nPrevious release: 1.9.0\nRollback floor: 1.9.0\n' > "$WORK/dep/state/check-says"
 expect "floor: a security release deploys" 0 dep deploy.sh site "$V3"
 expect "floor: and is recorded on the Deployment" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"

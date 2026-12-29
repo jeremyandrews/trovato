@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Put the previous image of one site back (BG10): the schema stays, because
 # every migration keeps the previous release working (expand, then
-# contract). Never roll the schema back. A release older than the newest
-# security release deployed here (deploy.sh records it) is refused.
+# contract). Never roll the schema back. A release older than that previous
+# one, or than the newest security release deployed here, is refused
+# (deploy.sh records both).
 #
 #   deploy/aws/scripts/rollback.sh <site>                       # the release before this one
 #   deploy/aws/scripts/rollback.sh <site> <image@sha256:digest> # a named image
@@ -26,10 +27,15 @@ if [[ -z "$image" ]]; then
 fi
 [[ "$image" == *@sha256:* ]] || die "name the image by digest"
 floor="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.metadata.annotations.trovato\.io/rollback-floor}')"
-if [[ -n "$floor" ]]; then
+oldest="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.metadata.annotations.trovato\.io/previous-release}')"
+if [[ -n "$floor$oldest" ]]; then
     release="$(image_release "$site" "$image")" || die "$image did not say which release it is; nothing has changed"
-    [[ "$(printf '%s\n' "$floor" "$release" | sort -V | head -n 1)" == "$floor" ]] ||
+    # An empty mark sorts before every release.
+    older_than() { [[ "$(printf '%s\n' "$1" "$release" | sort -V | head -n 1)" != "$1" ]]; }
+    ! older_than "$floor" ||
         die "$image is release $release, and $floor fixed a security hole that it would reopen. Nothing has changed. Go forward instead: deploy a release from $floor on, with the fix, with deploy.sh"
+    ! older_than "$oldest" ||
+        die "$image is release $release, and the schema supports none older than $oldest. Nothing has changed. Deploy a fixed release with deploy.sh, or restore the backup from before the upgrade"
 fi
 running="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.spec.template.spec.containers[0].image}')"
 if [[ "$running" == "$image" ]]; then

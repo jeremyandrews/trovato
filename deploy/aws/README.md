@@ -755,8 +755,8 @@ repository is on the Studio only too
 
 `deploy.sh` first asks the new image whether it may migrate the site's schema
 (`trovato migrate --check`), and stops, with nothing changed, when it would skip a
-release, also one that the running servers are behind after a rollback. Deploy the releases it names in order, or take them in one step with the
-site down:
+release, also one that the running servers are behind after a rollback. Deploy
+the releases it names in order, or take them in one step with the site down:
 
 ```sh
 site=trovato-rs image=...@sha256:...      # the newest release
@@ -772,7 +772,10 @@ deploy/aws/scripts/deploy.sh $site $image
 kubectl -n $site scale deployment/trovato --replicas=1   # the autoscaler does the rest
 ```
 
-It then runs the release's migrations as a Job; if they fail, the
+After that the way back is the snapshot: `rollback.sh` refuses an image older
+than the release before the newest one deployed.
+
+`deploy.sh` then runs the release's migrations as a Job; if they fail, the
 running release is untouched. Then it replaces the servers one at a time, so
 one zone at a time: a new server must pass its readiness check, and the load
 balancer's, before an old one is drained. That is the same path a zone uses
