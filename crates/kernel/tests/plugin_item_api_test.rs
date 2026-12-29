@@ -496,6 +496,73 @@ async fn a_user_without_delete_rights_cannot_delete_another_users_item() {
     );
 }
 
+/// A translation is an item in the store and none to a plugin: its id is a
+/// miss at every door for items, for an administrator too, whose words stay.
+#[tokio::test]
+async fn a_translation_is_no_item_to_a_plugin() {
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    let author = some_user(&pool).await;
+    let id = seed_item(&pool, "page", author, 1, json!({})).await;
+    let cleanup = pool.clone();
+    common::defer_cleanup(move || async move {
+        common::remove_translations(&cleanup, id).await;
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&cleanup)
+            .await
+            .ok();
+    });
+    let words = common::translate(&pool, id, "it", "Pagina tradotta", json!({})).await;
+    let items = items_for(&pool);
+
+    let read = run(
+        &pool,
+        admin(),
+        &items,
+        "get-item",
+        &words.to_string(),
+        true,
+        false,
+    )
+    .await;
+    assert!(read.denied_or_missing(), "{} / {}", read.code, read.body);
+    let save = json!({"id": words, "type": "page", "title": "Rubato", "fields": {}}).to_string();
+    let saved = run(&pool, admin(), &items, "save-item", &save, true, false).await;
+    assert!(saved.denied_or_missing(), "{} / {}", saved.code, saved.body);
+    let id_text = words.to_string();
+    let deleted = run(
+        &pool,
+        admin(),
+        &items,
+        "delete-item",
+        &id_text,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(deleted.code, host_errors::ERR_ITEM_NOT_FOUND);
+    let title: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1 AND kind = 8")
+        .bind(words)
+        .fetch_one(&pool)
+        .await
+        .expect("the translation is still there");
+    assert_eq!(title, "Pagina tradotta");
+
+    // The original answers, so the misses are about the translation.
+    let seen = run(
+        &pool,
+        admin(),
+        &items,
+        "get-item",
+        &id.to_string(),
+        true,
+        false,
+    )
+    .await;
+    assert!(seen.body.contains(&id.to_string()), "{}", seen.code);
+}
+
 /// A create needs the permission the item routes check for the same act.
 #[tokio::test]
 async fn a_user_without_the_create_permission_cannot_create() {

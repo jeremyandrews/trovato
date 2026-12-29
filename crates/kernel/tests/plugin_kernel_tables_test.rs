@@ -20,6 +20,10 @@ use trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED;
 
 const REFUSED: i64 = ERR_TABLE_NOT_DECLARED as i64;
 
+/// What every plugin may read: the published translations, whose table was a
+/// plugin's before the kernel made this view of it (BG167).
+const OPEN_TO_READ: [&str; 1] = ["item_translation"];
+
 /// A manifest of `name` that holds `db` and `raw_sql`, with `extra` lines under
 /// `[capabilities]` and `rest` after it.
 fn manifest(name: &str, extra: &str, rest: &str) -> anyhow::Result<PluginInfo> {
@@ -69,24 +73,26 @@ async fn fresh_relations() -> Vec<String> {
 fn raw_sql_reaches_no_relation_the_kernel_makes() {
     run_test(async {
         let policy = raw_policy("site_probe");
-        let mut open = Vec::new();
+        let (mut read_by_all, mut written) = (Vec::new(), Vec::new());
         for table in fresh_relations().await {
             let read = format!("SELECT 1 AS n FROM {table} LIMIT 1");
             let write = format!("DELETE FROM {table} WHERE false");
-            if query_raw(&policy, &read, &json!([])).await != REFUSED
-                || execute_raw(&policy, &write).await != REFUSED
-            {
-                open.push(table);
+            if query_raw(&policy, &read, &json!([])).await != REFUSED {
+                read_by_all.push(table.clone());
+            }
+            if execute_raw(&policy, &write).await != REFUSED {
+                written.push(table);
             }
         }
-        assert!(open.is_empty(), "open to a plugin's raw SQL: {open:?}");
+        assert_eq!(read_by_all, OPEN_TO_READ, "read by any plugin's raw SQL");
+        assert!(written.is_empty(), "written by raw SQL: {written:?}");
     });
 }
 
 #[test]
 fn no_manifest_may_name_a_relation_the_kernel_makes() {
     run_test(async {
-        let mut accepted = Vec::new();
+        let mut accepted: [Vec<String>; 2] = Default::default();
         for table in fresh_relations().await {
             let declared = [
                 manifest("site_probe", &format!("db_tables = [\"{table}\"]"), ""),
@@ -96,7 +102,7 @@ fn no_manifest_may_name_a_relation_the_kernel_makes() {
                     &format!("[config]\ntables = [\"{table}\"]"),
                 ),
             ];
-            for refused in declared {
+            for (accepted, refused) in accepted.iter_mut().zip(declared) {
                 match refused {
                     Ok(_) => accepted.push(table.clone()),
                     Err(e) => {
@@ -109,7 +115,9 @@ fn no_manifest_may_name_a_relation_the_kernel_makes() {
                 }
             }
         }
-        assert!(accepted.is_empty(), "manifests may name: {accepted:?}");
+        let [db_tables, config] = accepted;
+        assert_eq!(db_tables, OPEN_TO_READ, "in db_tables");
+        assert!(config.is_empty(), "in [config] tables: {config:?}");
     });
 }
 

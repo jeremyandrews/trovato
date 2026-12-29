@@ -308,7 +308,7 @@ it.
 | Language prefix routing, default-language prefix, negotiation | user/operator | `crates/kernel/src/middleware/language.rs` | yes: /it/ pages (tile comments) | P7.1; P7.2 |
 | Content translation admin (translate, edit, delete per language) | admin | `crates/kernel/src/routes/admin_translation.rs` | yes: tutorial page--admin--content--translations.html | P7.4 |
 | Translations as config (`item_translation.<uuid>.<lang>.yml`) | operator | `crates/kernel/src/config_storage/direct.rs` | yes: demo/config/seed-italian | P7.3 |
-| Plugin translation writes through item-api | developer | `crates/kernel/src/host/item.rs` | no (ritrovo_translate uses raw_sql on item_translation) | not taught: `ritrovo_translate` writes translations with SQL; P10 gives the item-api rule |
+| Plugin translation writes through item-api | developer | `crates/kernel/src/host/item.rs` | no | not taught: `ritrovo_translate` wrote translations with SQL, which is refused since they are items; P10 gives the item-api rule |
 | hreflang links, front-page translations, `<html lang>` | user | `crates/kernel/src/routes/front.rs` | yes: ritrovo_translate/src/lib.rs (hreflang) | P7.2 (`<html lang>`, the front page); hreflang links not taught: no step reads the page head |
 | Admin interface translation function `t`, pseudo-locales | admin/developer | `crates/kernel/src/i18n.rs` | no | not taught: admin interface languages, no story step |
 | Admin JavaScript strings translated | admin | `static/js/ai-admin.js` | no | not taught: internal (no user or developer action) |

@@ -96,7 +96,7 @@ pub async fn resolve_target(
         "item" => {
             let item = state
                 .items()
-                .load(id)
+                .load_shown(id)
                 .await?
                 .ok_or(VoteError::NotFound("Target not found"))?;
             if !state.items().check_access(&item, "view", viewer).await? {

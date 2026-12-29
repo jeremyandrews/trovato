@@ -907,7 +907,8 @@ the file's, so an edit made in the admin since the export is replaced; the
 dry run lists each of these that would change. A field the database has and
 the file lacks is removed only when no item holds a value in it: a value of
 the live item, of a stage's open revision of it, or of one of its
-translations counts, and a value the kernel judges empty (blank text, an
+translations (the title it has of a link too) counts, one of a removed
+translation does not, and a value the kernel judges empty (blank text, an
 empty list, a long text with no text) does not. Otherwise the import (and the
 dry run) fails before writing anything, naming the type, the field and how
 many items hold it, and the exit code is 1: keep the field in the file, or

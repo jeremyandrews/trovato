@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::content::TranslationRefused;
 use crate::content::submission::PostedForm;
+use crate::content::translation::{self, Part};
 use crate::form::{FormElement, ValidationError};
 use crate::i18n::UiMessage;
 use crate::models::{Item, User};
@@ -42,6 +43,9 @@ const PREFILL_NAME: &str = "_prefill";
 /// The hidden field that carries "this started from a machine draft" from the
 /// prefilled form to the save.
 const MACHINE_DRAFT_NAME: &str = "_machine_draft";
+
+/// The hidden field that names the version of the original the form shows.
+const SOURCE_NAME: &str = "_source_revision";
 
 /// What the usage and the form call the action.
 const PREFILL_LABEL: &str = "Prefill with machine translation";
@@ -90,13 +94,12 @@ fn link_title(value: Option<&serde_json::Value>) -> String {
 /// The translation form for `item` in `lang`, showing `values` (the title and
 /// each translatable field by name).
 ///
-/// The translatable fields are the content type's own text fields, so the
-/// form is built from the type rather than from a fixed list. Only `Text` and
-/// `TextLong` appear: a boolean, a date, a file reference or a record
-/// reference is the same value in every language, and offering a second copy
-/// of one per language invites them to drift apart with nothing to reconcile
-/// them. A type that has gone away leaves the title, which is always
-/// translatable because it is a column.
+/// The fields are the content type's own, so the form is built from the type
+/// rather than from a fixed list: its `Text` and `TextLong` fields and the titles
+/// of its links, unless the field is the same in every language
+/// ([`Part`]). A value of another kind that a language has of its own is kept
+/// by a save ([`kept_values`]). A type that has gone away leaves the title,
+/// which is always translatable because it is a column.
 ///
 /// A long text field edited in the rich text editor has it here too, in the
 /// format of the original, which is the one a translation is stored in. A
@@ -133,6 +136,9 @@ fn translation_form(
         );
     let fields = content_type.map(|ct| ct.fields.as_slice()).unwrap_or(&[]);
     for (weight, field) in (1..).zip(fields) {
+        if Part::of(field) == Part::Shared {
+            continue;
+        }
         let element = match field.field_type {
             FieldType::Text { .. } => FormElement::textfield(),
             FieldType::TextLong => {
@@ -182,6 +188,14 @@ fn translation_form(
                 .weight(weight),
         );
     }
+    if let Some(shown) = item.current_revision_id {
+        form = form.element(
+            SOURCE_NAME,
+            FormElement::hidden()
+                .default_value(value(SOURCE_NAME).parse().unwrap_or(shown).to_string())
+                .weight(998),
+        );
+    }
     // Save is first in the page, so Enter in a text box saves rather than
     // asks a provider.
     form = form
@@ -204,6 +218,26 @@ fn translation_form(
         );
     }
     form
+}
+
+/// The values `words`, a stored translation, has of fields the form does not ask
+/// for: a save of the form keeps them.
+fn kept_values(
+    words: &serde_json::Value,
+    fields: &[trovato_sdk::types::FieldDefinition],
+) -> serde_json::Map<String, serde_json::Value> {
+    use trovato_sdk::types::FieldType;
+    let asked = |field: &&trovato_sdk::types::FieldDefinition| {
+        matches!(
+            field.field_type,
+            FieldType::Text { .. } | FieldType::TextLong | FieldType::Link
+        )
+    };
+    let mut kept = words.as_object().cloned().unwrap_or_default();
+    for field in fields.iter().filter(asked) {
+        kept.remove(&field.field_name);
+    }
+    kept
 }
 
 /// The form that removes the `lang` translation of item `id`. It asks first
@@ -269,9 +303,18 @@ async fn translation_list(
         }
     };
 
+    let removed = match state.items().removed_languages(id).await {
+        Ok(languages) => languages,
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, "failed to list removed translations");
+            return render_server_error("Failed to load translations");
+        }
+    };
+
     let mut context = tera::Context::new();
     context.insert("item", &item);
     context.insert("languages", languages);
+    context.insert("removed", &removed);
     context.insert("default_language", default_lang);
     context.insert("translations", &translations);
     // The languages by name (Spanish, not es), as the language admin names them.
@@ -308,7 +351,17 @@ async fn translation_edit(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
-    render_translation_edit(&state, &session, &user, id, &lang, None, &[], None).await
+    Box::pin(render_translation_edit(
+        &state,
+        &session,
+        &user,
+        id,
+        &lang,
+        None,
+        &[],
+        None,
+    ))
+    .await
 }
 
 /// The translation screen for item `id` in `lang`: the form, showing the
@@ -342,30 +395,42 @@ async fn render_translation_edit(
         return render_not_found();
     }
 
-    // Load existing translation if any
+    // Load existing translation if any, or the words of one that was removed:
+    // saving them puts the translation back.
     let translation = state
         .items()
         .load_translation(id, lang)
         .await
         .ok()
         .flatten();
+    let removed = match &translation {
+        Some(_) => None,
+        None => state
+            .items()
+            .removed_translation(id, lang)
+            .await
+            .ok()
+            .flatten(),
+    };
 
     // The translatable fields come from the item's content type, so the form
     // renders whatever that type declares rather than a fixed pair of boxes.
     let content_type = state.content_types().get(&item.item_type);
+    let definitions = content_type.as_ref().map_or(&[][..], |ct| &ct.fields);
 
     // What the fields show: what was posted, when it is shown again, or else
     // the stored translation.
-    let values: std::collections::HashMap<String, String> = match (posted, &translation) {
+    let stored = translation.as_ref().or(removed.as_ref());
+    let values: std::collections::HashMap<String, String> = match (posted, stored) {
         (Some(posted), _) => posted
             .0
             .iter()
-            .filter(|(k, _)| !k.starts_with('_'))
+            .filter(|(k, _)| !k.starts_with('_') || k == SOURCE_NAME)
             .cloned()
             .collect(),
         (None, Some(t)) => {
-            let mut values: std::collections::HashMap<String, String> = t
-                .fields
+            let words = translation::whole_words(&t.fields, &item.fields, definitions);
+            let mut values: std::collections::HashMap<String, String> = words
                 .as_object()
                 .map(|fields| {
                     fields
@@ -375,9 +440,9 @@ async fn render_translation_edit(
                 })
                 .unwrap_or_default();
             values.insert("title".to_string(), t.title.clone());
-            for field in content_type.iter().flat_map(|ct| &ct.fields) {
+            for field in definitions {
                 if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
-                    let title = link_title(t.fields.get(&field.field_name));
+                    let title = link_title(words.get(&field.field_name));
                     values.insert(link_title_name(&field.field_name), title);
                 }
             }
@@ -423,8 +488,11 @@ async fn render_translation_edit(
             id,
             lang,
             translated(
-                UiMessage::new("Remove the {language} translation? This cannot be undone.")
-                    .arg("language", lang),
+                UiMessage::new(
+                    "Remove the {language} translation from the site? Readers get the original \
+                     instead. Its words are kept, and saving them here again brings it back.",
+                )
+                .arg("language", lang),
             ),
             translated(UiMessage::new("Remove the {language} translation").arg("language", lang)),
         );
@@ -441,6 +509,7 @@ async fn render_translation_edit(
     context.insert("language", lang);
     context.insert("default_language", &state.default_language());
     context.insert("translation", &translation);
+    context.insert("removed", &removed.is_some());
     context.insert("item_id", &id.to_string());
     context.insert("form", &form_html);
     context.insert("machine_note", &machine_note);
@@ -525,13 +594,19 @@ async fn translation_save(
     }
 
     if posted.contains(PREFILL_NAME) {
-        return prefill(&state, &session, &user, &user_ctx, id, &lang, posted).await;
+        return Box::pin(prefill(
+            &state, &session, &user, &user_ctx, id, &lang, posted,
+        ))
+        .await;
     }
 
     // The form token and saved state, checked after the permission and the
     // item so an unauthorized caller learns nothing from the difference.
     let title = posted.get("title").unwrap_or_default().trim().to_string();
     let mut errors = Vec::new();
+    if title.chars().count() > translation::TITLE_MAX {
+        errors.push(ValidationError::field("title", "The title is too long."));
+    }
     if title.is_empty() {
         errors.push(ValidationError::field(
             "title",
@@ -550,7 +625,7 @@ async fn translation_save(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_translation_edit(
+            return Box::pin(render_translation_edit(
                 &state,
                 &session,
                 &user,
@@ -559,7 +634,7 @@ async fn translation_save(
                 Some(&posted),
                 &errors,
                 None,
-            )
+            ))
             .await;
         }
         Err(Err(response)) => return response,
@@ -578,26 +653,62 @@ async fn translation_save(
     // machine draft.
     let content_type = state.content_types().get(&item.item_type);
     let permitted = crate::content::submission::permitted_text_formats(&user_ctx);
-    let mut fields = serde_json::Map::new();
+    let definitions = content_type.as_ref().map_or(&[][..], |ct| &ct.fields);
+    // What this language has that the form does not ask for stays, and so do
+    // the words of a translation that was removed: this save brings it back.
+    let stored = match state.items().load_translation(id, &lang).await {
+        Ok(None) => state.items().removed_translation(id, &lang).await,
+        found => found,
+    };
+    let stored = match stored {
+        Ok(stored) => stored.map(|t| t.fields).unwrap_or_default(),
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, language = %lang, "failed to load translation");
+            return render_server_error("Failed to save the translation.");
+        }
+    };
+    let stored = translation::whole_words(&stored, &item.fields, definitions);
+    let mut fields = kept_values(&stored, definitions);
     let mut format_errors = Vec::new();
     // A translated link keeps the original's address (or item) and tab setting; only its
-    // title is the translator's, from the box named for it.
-    let link_boxes: Vec<(String, String)> = content_type
+    // title is the translator's, from the box named for it. Where each language
+    // has its own address, it keeps this one's. An empty box says that the title
+    // is not translated, unless it was empty: then it is as it was, a link that
+    // says it has no title or one nobody translated.
+    let link_boxes: Vec<(String, String, Part)> = definitions
         .iter()
-        .flat_map(|ct| &ct.fields)
         .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link))
-        .map(|f| (f.field_name.clone(), link_title_name(&f.field_name)))
+        .map(|f| {
+            let title_box = link_title_name(&f.field_name);
+            (f.field_name.clone(), title_box, Part::of(f))
+        })
         .collect();
-    for (name, title_box) in &link_boxes {
+    for (name, title_box, part) in &link_boxes {
         let title = posted.get(title_box).unwrap_or_default().trim();
-        let Some(original) = item.fields.get(name).filter(|v| {
+        let had = stored.get(name);
+        let own = had.filter(|_| *part == Part::Whole);
+        if title.is_empty() {
+            let had_title = !link_title(had).trim().is_empty();
+            match (had, part) {
+                (Some(link), Part::Whole) => {
+                    let mut link = link.clone();
+                    if had_title && let Some(link) = link.as_object_mut() {
+                        link.remove("title");
+                    }
+                    fields.insert(name.clone(), link);
+                }
+                (Some(link), Part::Title) if !had_title => {
+                    fields.insert(name.clone(), link.clone());
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let Some(original) = own.or_else(|| item.fields.get(name)).filter(|v| {
             v.get("uri").is_some() || crate::content::field_value::link_target(v).is_some()
         }) else {
             continue;
         };
-        if title.is_empty() {
-            continue;
-        }
         if title.chars().count() > crate::content::field_value::MAX_LINK_TITLE_LENGTH {
             format_errors.push(ValidationError::field(
                 title_box,
@@ -613,9 +724,16 @@ async fn translation_save(
         if key.starts_with('_')
             || key == "title"
             || key == SUBMIT_NAME
-            || link_boxes.iter().any(|(_, b)| b == key)
-            || value.trim().is_empty()
+            || link_boxes.iter().any(|(_, b, _)| b == key)
         {
+            continue;
+        }
+        if value.trim().is_empty() {
+            // Empty as it was: a value that shows nothing in this language
+            // goes on showing nothing.
+            if let Some(empty) = stored.get(key).filter(|v| as_text(v).trim().is_empty()) {
+                fields.insert(key.clone(), empty.clone());
+            }
             continue;
         }
         let long_text = content_type.as_ref().and_then(|ct| {
@@ -645,7 +763,7 @@ async fn translation_save(
         fields.insert(key.clone(), stored);
     }
     if !format_errors.is_empty() {
-        return render_translation_edit(
+        return Box::pin(render_translation_edit(
             &state,
             &session,
             &user,
@@ -654,7 +772,7 @@ async fn translation_save(
             Some(&posted),
             &format_errors,
             None,
-        )
+        ))
         .await;
     }
     let fields = serde_json::Value::Object(fields);
@@ -665,17 +783,17 @@ async fn translation_save(
     // Through the service's translation write, the one `item-api` uses: it
     // decides the write again, drops the item from the cache and fires
     // `tap_item_update`, so a translation is an edit wherever it comes from.
-    match state
-        .items()
-        .translate_marked(
-            id,
-            &lang,
-            &title,
-            &fields,
-            posted.get(MACHINE_DRAFT_NAME) == Some("1"),
-            &user_ctx,
-        )
-        .await
+    // Boxed, as the draft above, to keep this handler small on the stack.
+    match Box::pin(state.items().translate_marked(
+        id,
+        &lang,
+        &title,
+        &fields,
+        posted.get(MACHINE_DRAFT_NAME) == Some("1"),
+        posted.get(SOURCE_NAME).and_then(|id| id.parse().ok()),
+        &user_ctx,
+    ))
+    .await
     {
         Ok(_) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
@@ -685,11 +803,41 @@ async fn translation_save(
             Redirect::to(&format!("/admin/content/{id}/translate/{lang}")).into_response()
         }
         Err(e) if e.downcast_ref::<TranslationRefused>().is_some() => render_not_found(),
+        Err(e) if write_refusal(&e).is_some() => {
+            let errors = write_refusal(&e).unwrap_or_default();
+            Box::pin(render_translation_edit(
+                &state,
+                &session,
+                &user,
+                id,
+                &lang,
+                Some(&posted),
+                &errors,
+                None,
+            ))
+            .await
+        }
         Err(e) => {
             tracing::error!(error = %e, item_id = %id, language = %lang, "failed to save translation");
             render_server_error("Failed to save the translation.")
         }
     }
+}
+
+/// What the translator is told of a save the service refused: a value the field
+/// does not take, beside its box, or a value they may not change. `None` for a
+/// failure.
+fn write_refusal(e: &anyhow::Error) -> Option<Vec<ValidationError>> {
+    if let Some(crate::content::InvalidFieldValues(refused)) = e.downcast_ref() {
+        let errors = refused.iter();
+        return Some(
+            errors
+                .map(|e| ValidationError::field(&e.field, e.message.clone()))
+                .collect(),
+        );
+    }
+    let denied = e.downcast_ref::<crate::content::WriteDenied>()?;
+    Some(vec![ValidationError::form(denied.to_string())])
 }
 
 /// The texts of `item` a machine translation is asked for, with the form
@@ -711,7 +859,7 @@ fn texts_to_translate(
         out.push(("title".to_string(), plain(item.title.clone())));
     }
     let fields = content_type.map(|ct| ct.fields.as_slice()).unwrap_or(&[]);
-    for field in fields {
+    for field in fields.iter().filter(|f| Part::of(f) != Part::Shared) {
         let long = match field.field_type {
             FieldType::Text { .. } => false,
             FieldType::TextLong => true,
@@ -781,7 +929,7 @@ async fn prefill(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_translation_edit(
+            return Box::pin(render_translation_edit(
                 state,
                 session,
                 user,
@@ -790,7 +938,7 @@ async fn prefill(
                 Some(&posted),
                 &errors,
                 None,
-            )
+            ))
             .await;
         }
         Err(Err(response)) => return response,
@@ -818,7 +966,7 @@ async fn prefill(
         Ok(draft) => draft,
         Err(e) => {
             let errors = [ValidationError::form(e.to_string())];
-            return render_translation_edit(
+            return Box::pin(render_translation_edit(
                 state,
                 session,
                 user,
@@ -827,7 +975,7 @@ async fn prefill(
                 Some(&posted),
                 &errors,
                 None,
-            )
+            ))
             .await;
         }
     };
@@ -845,7 +993,17 @@ async fn prefill(
         None => draft.provider.clone(),
     };
     let posted = PostedForm(pairs);
-    render_translation_edit(state, session, user, id, lang, Some(&posted), &[], Some(by)).await
+    Box::pin(render_translation_edit(
+        state,
+        session,
+        user,
+        id,
+        lang,
+        Some(&posted),
+        &[],
+        Some(by),
+    ))
+    .await
 }
 
 /// A translation write in a stage to an item that is not the stage's own:
@@ -934,7 +1092,10 @@ async fn translation_delete(
         Ok(removed) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let msg = if removed {
-                format!("The {lang} translation has been removed.")
+                format!(
+                    "The {lang} translation has been removed from the site. Its words are kept: open \
+                     it and save it to bring it back."
+                )
             } else {
                 format!("There was no {lang} translation to remove.")
             };

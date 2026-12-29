@@ -1432,22 +1432,7 @@ fn a_tile_is_drawn_in_the_pages_language() {
         let site = own_site("bg15o-lang").await;
         let made = tile(&site, "Welcome", "<p>Hello</p>").await;
         place(&site, placement("welcome", made.id, "sidebar")).await;
-        let (db, id) = (app.db.clone(), made.id);
-        defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-                .bind(id)
-                .execute(&db)
-                .await;
-        });
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'it', 'Benvenuti', $2)",
-        )
-        .bind(made.id)
-        .bind(json!({ "body": { "value": "<p>Ciao</p>", "format": "filtered_html" } }))
-        .execute(&app.db)
-        .await
-        .expect("store the translation");
+        in_italian(made.id, "Benvenuti", "<p>Ciao</p>").await;
         for (language, words) in [
             ("en", ["Welcome", "<p>Hello</p>"]),
             ("it", ["Benvenuti", "<p>Ciao</p>"]),
@@ -1467,6 +1452,84 @@ fn a_tile_is_drawn_in_the_pages_language() {
                 assert!(html.contains(word), "{language}: {html}");
             }
         }
+    });
+}
+
+/// Store the Italian title and body of the tile `id`. It goes with the tile.
+async fn in_italian(id: Uuid, title: &str, body: &str) {
+    let db = &host_app().db;
+    sqlx::query("INSERT INTO language (id, label) VALUES ('it', 'Italian') ON CONFLICT DO NOTHING")
+        .execute(db)
+        .await
+        .expect("the language");
+    sqlx::query("SELECT translation_into_item($1, 'it', $2, $3, 1, 1, false, 1)")
+        .bind(id)
+        .bind(title)
+        .bind(json!({ "body": { "value": body, "format": "filtered_html" } }))
+        .execute(db)
+        .await
+        .expect("store the translation");
+}
+
+/// A tile's field that is the same in every language is drawn as the tile has
+/// it, whatever a translation still holds of it.
+#[test]
+fn a_shared_field_of_a_tile_is_drawn_as_the_tile_has_it() {
+    run_test(async {
+        let app = host_app();
+        hold_translation().await;
+        app.state.set_plugin_enabled(TRANSLATION_PLUGIN, true);
+        let name = format!("bg167_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let (db, owned) = (app.db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(&owned)
+                .execute(&db)
+                .await;
+            host_app().state.content_types().invalidate(&owned);
+        });
+        let site = own_site("bg167-tile").await;
+        let settings = json!({
+            "has_page": false, "tile": { "renderer": "text" },
+            "fields": [{ "field_name": "body", "field_type": "TextLong", "label": "Body",
+                         "settings": { "translatable": false } }],
+        });
+        trovato_kernel::models::ItemType::create(
+            &app.db,
+            trovato_kernel::models::CreateItemType {
+                type_name: name.clone(),
+                label: name.clone(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: Some(settings),
+                kind: "tile".to_string(),
+            },
+        )
+        .await
+        .expect("a tile type of its own");
+        app.state.content_types().reload_from_db().await.unwrap();
+        let made = site
+            .within(app.state.items().create(
+                CreateItem {
+                    item_type: name,
+                    ..text_tile("Hours", "<p>Nine to five</p>", 1)
+                },
+                &admin(),
+            ))
+            .await
+            .expect("a tile of the type");
+        place(&site, placement("hours", made.id, "sidebar")).await;
+        in_italian(made.id, "Orari", "<p>Vecchie parole</p>").await;
+        let page = Page {
+            language: "it",
+            ..Default::default()
+        };
+        let html = &draw(&site, page).await["sidebar"];
+        assert!(html.contains("Orari"), "{html}");
+        assert!(html.contains("Nine to five"), "{html}");
+        assert!(!html.contains("Vecchie parole"), "{html}");
     });
 }
 

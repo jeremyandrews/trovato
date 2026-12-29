@@ -451,8 +451,8 @@ pub async fn chunk_xml(state: &AppState, n: usize, size: usize) -> Response {
     let item_ids: Vec<Uuid> = items.iter().map(|(id, _)| *id).collect();
     let mut translated: HashMap<Uuid, Vec<String>> = HashMap::new();
     match sqlx::query_as::<_, TranslationRow>(
-        "SELECT item_id, language FROM item_translation \
-         WHERE item_id = ANY($1) ORDER BY item_id, language",
+        "SELECT host_id AS item_id, language FROM item \
+         WHERE host_id = ANY($1) AND kind = 8 AND status = 1 ORDER BY host_id, language",
     )
     .bind(&item_ids)
     .fetch_all(state.db())

@@ -763,16 +763,7 @@ fn a_front_page_translation_is_served_in_that_language() {
         // once some test has asked for it.
         common::ensure_translation_table(app);
         let translated = format!("Prima Pagina {marker}");
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'it', $2, '{}'::jsonb) \
-             ON CONFLICT (item_id, language) DO UPDATE SET title = EXCLUDED.title",
-        )
-        .bind(id)
-        .bind(&translated)
-        .execute(&app.db)
-        .await
-        .expect("record front page translation");
+        common::translate(&app.db, id, "it", &translated, serde_json::json!({})).await;
 
         set_front_page(app, &format!("/item/{id}")).await;
 
@@ -1059,16 +1050,7 @@ fn a_translated_front_page_offers_its_translations() {
         // once some test has asked for it.
         common::ensure_translation_table(app);
         let translated = format!("Selettore {marker}");
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'it', $2, '{}'::jsonb) \
-             ON CONFLICT (item_id, language) DO UPDATE SET title = EXCLUDED.title",
-        )
-        .bind(id)
-        .bind(&translated)
-        .execute(&app.db)
-        .await
-        .expect("record front page translation");
+        common::translate(&app.db, id, "it", &translated, serde_json::json!({})).await;
 
         set_front_page(app, &format!("/item/{id}")).await;
 
