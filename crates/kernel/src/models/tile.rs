@@ -1,7 +1,7 @@
 //! Tile (block) model for placing content in page regions.
 //!
 //! A [`Tile`] is one placement of a tile item with that item's settings
-//! (BG15 part 15): [`super::tile_store`] says how the two are stored.
+//! (BG15 part 15): `tile_store.rs` says how the two are stored.
 
 use crate::tenant_scope::scoped_sql as scoped;
 use anyhow::{Context, Result};
