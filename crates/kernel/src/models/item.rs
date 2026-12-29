@@ -878,6 +878,15 @@ impl Item {
         let Some(current) = Self::lock_row(tx, id).await? else {
             return Ok(false);
         };
+        // A menu link whose writer did not lock its menu first is checked
+        // under the lock all the same, taken now (`content::menu_tree`).
+        let unlocked_menu = match menu {
+            None if current.kind == crate::content::kind::MENU_LINK_CODE => {
+                crate::content::menu_tree::lock_menu_of_link(tx, id).await?
+            }
+            _ => None,
+        };
+        let menu = menu.or(unlocked_menu.as_deref());
         Self::unmoved(tx, id, decided_on).await?;
         Self::still_at(expected, current.current_revision_id, decided_on)?;
         if let Some(check) = check {

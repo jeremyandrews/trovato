@@ -57,6 +57,28 @@ async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
     Ok(stored)
 }
 
+/// Whether the run's site has item `id`, about to be deleted, locking first,
+/// when it is a menu link, its menu: as every writer of links does, before any
+/// item row (`content::menu_tree`). [`Item::delete_in`] locks the item's own
+/// row. An id another site holds fails ([`refuse_other_site`]).
+async fn stored_for_delete(run: &mut Run<'_>, id: Uuid) -> Result<bool> {
+    let sql = format!(
+        "WITH {} SELECT EXISTS (SELECT 1 FROM item WHERE id = $2 AND tenant_id = $1), \
+         (SELECT count(*) FROM held)",
+        crate::content::menu_tree::hold_menu_of_deleted_cte()
+    );
+    let (stored, _): (bool, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(run.tenant)
+        .bind(id)
+        .fetch_one(&mut *run.tx)
+        .await
+        .context("failed to look up the item")?;
+    if !stored {
+        refuse_other_site(run, SiteTable::Item, id).await?;
+    }
+    Ok(stored)
+}
+
 /// Whether a revision `id` is stored, of any item.
 async fn revision_exists(run: &mut Run<'_>, id: Uuid) -> Result<bool> {
     let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item_revision WHERE id = $1")
@@ -725,7 +747,7 @@ async fn import_pending_revision(
 /// not a stored item is unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_item(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    if stored_item(run, id).await?.is_none() {
+    if !stored_for_delete(run, id).await? {
         return Ok(Outcome::Unchanged);
     }
     // The outline plugin keeps no tap for a deleted item: a page in an outline

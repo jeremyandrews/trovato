@@ -16,8 +16,10 @@
 //!
 //! A write of a link then checks, in [`crate::content::item_write::apply_row_effects`],
 //! which every writer calls, what it leaves ([`check_link_write`]), taking the
-//! lock again first: free when it is held, and the one order a writer that
-//! forgot it waits in. The checks read the rows as the write left them, each
+//! lock again first: free when it is held. A writer that forgot it is checked
+//! under it all the same, having taken it after its item row; it may then wait
+//! on another writer, and the database ends one of the two with a deadlock
+//! error, which stores nothing. The checks read the rows as the write left them, each
 //! against every write to the menu committed before it.
 //!
 //! # The checks
@@ -415,7 +417,8 @@ async fn height_of(
 }
 
 /// Move the links under the menu link `id`, in `menu`, to its parent (to the
-/// top when it has none), each with a revision saying so, before `id` is
+/// top when it has none, or when the parent is the link itself, in a loop
+/// stored past the checks), each with a revision saying so, before `id` is
 /// deleted in the same transaction; their references to it go to the parent.
 /// The caller holds the lock on the menu ([`lock_menus`]) and the row of `id`.
 /// Returns the links it moved.
@@ -455,9 +458,9 @@ pub(crate) async fn move_children(
              SELECT g.fields -> '{PARENT}' AS value, {gone_parent} AS id FROM item g WHERE g.id = $1{gone_filter}), \
          moving AS ( \
              SELECT c.id, r.rev, c.author_id, c.title, c.status, c.tenant_id, c.retention_days, \
-                    CASE WHEN gone.id IS NULL THEN c.fields - '{PARENT}' \
+                    CASE WHEN gone.id IS NULL OR gone.id = c.id THEN c.fields - '{PARENT}' \
                          ELSE jsonb_set(c.fields, '{{{PARENT}}}', gone.value) END AS fields, \
-                    gone.id AS parent \
+                    NULLIF(gone.id, c.id) AS parent \
              FROM unnest($2::uuid[], $3::uuid[]) AS r (id, rev) \
              JOIN item c ON c.id = r.id{filter} CROSS JOIN gone), \
          revisions AS ( \
