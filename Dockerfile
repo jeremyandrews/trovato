@@ -168,6 +168,13 @@ COPY templates/ templates/
 COPY static/ static/
 COPY themes/ themes/
 
+# Written by scripts/sync-version.sh, as crates/kernel/src/release.rs is: the
+# release, the one it upgrades from with servers running, and whether it is a
+# rollback floor (UPGRADING.md).
+LABEL io.trovato.version="0.108.0"
+LABEL io.trovato.previous-release="0.107.0"
+LABEL io.trovato.rollback-floor="no"
+
 EXPOSE 3000
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s \

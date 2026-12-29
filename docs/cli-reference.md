@@ -78,7 +78,7 @@ account; the content importer keeps each record's own author.
 ## `trovato migrate`
 
 ```
-trovato migrate [--status | --dry-run] [--lock-timeout <SECONDS>]
+trovato migrate [--status | --dry-run | --check] [--servers-stopped] [--lock-timeout <SECONDS>]
                [--lock-attempts <N>] [--retry-backoff-ms <MS>]
 ```
 
@@ -99,6 +99,12 @@ exits 0, or exits nonzero on any failure.
   plugin, and ends with `Pending: <n>`. Unknown ones were applied by a newer
   release. Takes no lock, writes nothing.
 - `--dry-run`: lists what would be applied. Takes no lock, writes nothing.
+- It refuses a schema that is more than one release behind, or that belongs to a
+  newer release ([Skipping releases](../UPGRADING.md#skipping-releases)).
+  `--servers-stopped` migrates one that is behind, within one major version: stop
+  every server and take a backup first.
+- `--check`: says whether this release may migrate the schema, and exits nonzero
+  when it may not. Takes no lock, writes nothing.
 - `--lock-timeout <SECONDS>` (default 1; 0 waits forever): how long one
   statement may wait for a table lock before it is cancelled and its
   transaction rolls back. It does not apply to the wait for another run, which polls

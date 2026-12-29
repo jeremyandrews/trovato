@@ -9,24 +9,11 @@ is you **before** you upgrade.
 
 ## A role can require a second factor
 
-**Who this affects:** nobody until an administrator ticks "Requires a second factor" on a
-role at `/admin/people/roles`. Then everybody who holds that role, from their next
-sign in on. **People signed in now are not affected until they sign in again.**
-
-**What changed:**
-
-- An account that must have a second factor and has none signs in to the pages that set
-  one up, `/user/two-factor` and `/user/passkeys`, and reaches nothing else until it
-  has. One whose only factor is a passkey that works on this site can sign in with
-  that alone. [docs/admin-permissions.md](docs/admin-permissions.md#requiring-a-second-factor)
-  has the rules.
-- A script that signs in at `POST /user/login/json` as such an account gets the new
-  field `required_action`, or `403` `passkey_required`. API tokens and OAuth clients
-  are not affected.
-- Config exports of roles have a new field, `requires_second_factor`. Files without it
-  import as before and leave the setting as it is. An older kernel ignores the field.
-- The migration adds one column with a default. The previous version runs beside it, and
-  does not know the setting: tick it only when every server is upgraded.
+Nothing to do. The setting is off until an administrator ticks "Requires a second
+factor" on a role; tick it only when every server is upgraded, since the previous
+version does not know it. [docs/admin-permissions.md](docs/admin-permissions.md#requiring-a-second-factor)
+has the rules, and [docs/api-reference.md](docs/api-reference.md) what a script that
+signs in at `POST /user/login/json` as such an account gets.
 
 **Before you tick it** for administrators, check that `ENCRYPTION_KEY` is set, set up your
 own second factor, and keep a shell on the server at hand. The role form warns when the
@@ -1633,6 +1620,25 @@ these. Once a statement has its lock, the table waits until the migration's
 transaction commits, so a migration keeps the work under an exclusive lock
 short and leaves backfills to a batched job.
 
+### Skipping releases
+
+`trovato migrate`, and a server that migrates as it starts, go from one release
+to the next. A schema that is further behind is refused before anything is
+applied, because servers of the old release may still be running on it. The
+message names the releases to go through, in order. To take them all at once,
+within one major version:
+
+```sh
+# stop every server, take a backup, then with the new release:
+trovato migrate --servers-stopped
+```
+
+A new major version upgrades only from the last release of the one before it,
+with or without the flag. After skipping releases, the way back is the backup:
+the schema supports only the release just before the new one. `trovato migrate
+--check` says whether a release may migrate the schema, and changes nothing. A
+site upgraded from a release that did not record its version yet is not refused.
+
 ### Rolling back
 
 **Redeploy the previous image or binary. Never roll back the schema.** There
@@ -1644,8 +1650,14 @@ accepts migrations it does not know unless one is marked incompatible.
 - One server: reinstall the previous binary and restart it. With the default
   `MIGRATE_ON_START=true` it finds nothing to apply and starts.
 
-When the newer release is fixed, upgrade again. Its migrations are already
-applied, so `trovato migrate` finds nothing to do.
+When the newer release is fixed, upgrade again. If the fix is a later release,
+stop the servers before you migrate: the rule above goes by the schema's release,
+and the servers run an older one. `deploy.sh` refuses this by itself.
+
+**Not past a security release.** The entry of a release that fixes a security
+hole has the line `Rollback floor: yes`, alone. Once that release has migrated
+the schema, an older server, from 0.108.0 on, does not become ready, and
+`rollback.sh` refuses its image. Go forward to a fixed release instead.
 
 ## v0.107.0 — 2026-12-16
 
