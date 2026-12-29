@@ -84,12 +84,25 @@ pub async fn track_session(
     let Some(user_id) = session.get::<Uuid>(SESSION_USER_ID).await.ok().flatten() else {
         return response;
     };
+    index_session(&state, &session, user_id, &ip, &user_agent).await;
+    response
+}
 
+/// Bring `user_id`'s device list up to date with their session, and end the
+/// session when it was revoked. A sign in calls it too, before it is done, so
+/// no signed in session is ever missing from the list.
+pub(crate) async fn index_session(
+    state: &AppState,
+    session: &Session,
+    user_id: Uuid,
+    ip: &str,
+    user_agent: &str,
+) {
     // Immediately after `cycle_id` the session has no id until the layer saves
     // it — which happens outside this middleware. Skip that one request; the
     // next one carries the new id and the entry migrates then.
     let Some(session_id) = session.id().map(|id| id.to_string()) else {
-        return response;
+        return;
     };
 
     // The device id lives in the session record, so it survives `cycle_id`.
@@ -99,7 +112,7 @@ pub async fn track_session(
             let id = Uuid::now_v7();
             if let Err(e) = session.insert(SESSION_DEVICE_ID, id).await {
                 warn!(error = %e, "failed to assign a device id to the session");
-                return response;
+                return;
             }
             id
         }
@@ -121,8 +134,8 @@ pub async fn track_session(
             &session_id,
             // The device list keeps only what CLIENT_IP_STORAGE allows; the audit
             // rows below apply the same setting where they are written.
-            &state.runtime().client_ip_storage.kept_or_empty(&ip),
-            &user_agent,
+            &state.runtime().client_ip_storage.kept_or_empty(ip),
+            user_agent,
             was_registered,
             now,
         )
@@ -133,7 +146,7 @@ pub async fn track_session(
             // A Redis hiccup must not break the request. The consequence is a
             // stale device list, not a failed page.
             warn!(error = %e, "failed to update the session index");
-            return response;
+            return;
         }
     };
 
@@ -156,6 +169,10 @@ pub async fn track_session(
                 .await;
         }
         Observation::Cycled => {
+            // A sign in took the mark off; see `routes::sign_in`.
+            if !was_registered && let Err(e) = session.insert(SESSION_REGISTERED, true).await {
+                warn!(error = %e, "failed to mark the session registered");
+            }
             state
                 .security_audit()
                 .emit(
@@ -184,6 +201,4 @@ pub async fn track_session(
             }
         }
     }
-
-    response
 }

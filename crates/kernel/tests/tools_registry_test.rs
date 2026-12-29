@@ -191,6 +191,7 @@ fn the_kernel_registers_every_operation() {
         "undo_stage_publish",
         "undo_stage_publish_review",
         "user_password_reset_send",
+        "user_second_factor_reset",
         "user_unlock",
     ];
     expected.sort();

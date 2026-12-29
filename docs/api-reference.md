@@ -45,6 +45,19 @@ Content-Type: application/json
 {"success": true, "message": "Login successful"}
 ```
 
+An account with two-factor authentication also sends `code`, the code its
+authenticator app shows or an unused recovery code:
+
+```json
+{"username": "admin", "password": "secret", "code": "123456"}
+```
+
+`code` is a string, since a code can start with a zero.
+
+Without one the answer is `401` with `"code": "second_factor_required"`, with a
+wrong or used one `401` with `"code": "second_factor_invalid"`. Neither signs
+anybody in. A wrong code counts toward the account's sign in lock.
+
 The `Set-Cookie` header contains the session ID. Include `credentials: "include"`
 in fetch requests to send it cross-origin (requires specific CORS origins).
 

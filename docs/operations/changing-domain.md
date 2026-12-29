@@ -39,6 +39,11 @@ allows the ceremony. This needs:
   (it is the old RP ID that the browser refuses on the new origin). Those users
   sign in another way, and need the other choice below to get a passkey again.
 
+A passkey sign in asks for no code, also when the account has two-factor
+authentication. Somebody whose passkey stops working signs in with the password and
+is then asked for the code from their app, so tell them before the move to have the
+app or their recovery codes at hand.
+
 The kernel also accepts a ceremony whose page origin is `https://<old RP ID>`
 itself, because the WebAuthn library always allows the RP ID's own origin.
 

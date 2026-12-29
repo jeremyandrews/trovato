@@ -1,0 +1,26 @@
+{% extends "page.html" %}
+
+{#- The second step of a sign in (routes::sign_in): the code of an account
+    with two-factor authentication. Nobody is signed in on this page, and it
+    does not name the account. `verify_form` is the form, `destination` where
+    the sign in goes, when it asked for somewhere. -#}
+
+{% block title %}{{ t(s="Enter your code") }}{% endblock %}
+
+{% block page_body %}
+<div class="login-page">
+    <div class="login-card" id="login-verify">
+        <div class="login-card__header">
+            <h1 class="login-card__title">{{ t(s="Enter your code") }}</h1>
+            <p class="login-card__subtitle">{{ t(s="Your account has two-factor authentication. Enter the code your authenticator app shows now.") }}</p>
+        </div>
+
+        {{ verify_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
+
+        <div class="login-card__footer">
+            <a href="{{ language_prefix }}/user/login{% if destination %}?destination={{ destination | urlencode }}{% endif %}">{{ t(s="Start again") }}</a>
+        </div>
+        <script src="/static/js/login-verify.js?v={{ asset_version() }}" defer></script>
+    </div>
+</div>
+{% endblock %}

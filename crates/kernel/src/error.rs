@@ -105,6 +105,11 @@ pub enum AppError {
     #[error("plugin error: {plugin}")]
     Plugin { plugin: String, message: String },
 
+    /// A sign in that needs a second factor, or got a wrong one. Answers 401
+    /// with a `code` a client can act on.
+    #[error("second factor: {message}")]
+    SecondFactor { code: &'static str, message: String },
+
     /// Any other refusal or failure a route answers with its own status and a
     /// message safe to show the caller. The code is the status's name.
     #[error("{status}: {message}")]
@@ -133,6 +138,14 @@ impl AppError {
     pub fn unauthorized(reason: impl Into<String>) -> Self {
         Self::Unauthorized {
             reason: reason.into(),
+        }
+    }
+
+    /// A sign in short of its second factor: 401 with its own `code`.
+    pub fn second_factor(code: &'static str, message: impl Into<String>) -> Self {
+        Self::SecondFactor {
+            code,
+            message: message.into(),
         }
     }
 
@@ -280,6 +293,9 @@ impl AppError {
                 reason.clone(),
                 None,
             ),
+            AppError::SecondFactor { code, message } => {
+                (StatusCode::UNAUTHORIZED, *code, message.clone(), None)
+            }
             AppError::Forbidden { reason } => {
                 (StatusCode::FORBIDDEN, "forbidden", reason.clone(), None)
             }
