@@ -2,8 +2,10 @@
 #
 # Run one shard's integration test targets, in order, against $DATABASE_URL.
 #
-# CI calls this twice per shard, against the same database, because the property
-# worth enforcing is not "the suite passes" but "the suite passes again". A test
+# CI calls this twice per shard, against the same database (on `main`, and on a
+# pull request that touches the shared fixture or the CI; any other pull request
+# runs it once, scripts/ci-test-passes.sh), because the property worth
+# enforcing is not "the suite passes" but "the suite passes again". A test
 # that leaves a role, a usage row or a fixed-name user behind passes the first
 # time and fails the second, and until the second run existed nothing in CI
 # could see it.
@@ -217,8 +219,9 @@ fi
 # ONLY, when set, is a space separated list of target names: the shard runs
 # those of its targets and no others, with the partition unchanged, so each
 # still shares its database with what came before it in its own shard only
-# as far as the list allows. scripts/ci-flake-hunt.sh sets it for --filter;
-# CI never does. A list that names none of this shard's targets fails.
+# as far as the list allows. scripts/ci-flake-hunt.sh sets it for --filter, and
+# scripts/ci-rerun-over-budget.sh for the targets a shard's only pass left over
+# a budget. A list that names none of this shard's targets fails.
 if [ -n "${ONLY:-}" ]; then
   MINE=$(printf '%s\n' "$MINE" | ONLY="$ONLY" awk '
     BEGIN { n = split(ENVIRON["ONLY"], o, " "); for (i = 1; i <= n; i++) want[o[i]] = 1 }

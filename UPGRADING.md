@@ -50,6 +50,18 @@ WHERE s.stage_id <> l.stage_id AND s.source <> l.source;
 **What to do:** plan the downtime. Resolve any conflict listed above in its
 stage before or after the upgrade.
 
+## A role can require a second factor
+
+Nothing to do. The setting is off until an administrator ticks "Requires a second
+factor" on a role; tick it only when every server is upgraded, since the previous
+version does not know it. [docs/admin-permissions.md](docs/admin-permissions.md#requiring-a-second-factor)
+has the rules, and [docs/api-reference.md](docs/api-reference.md) what a script that
+signs in at `POST /user/login/json` as such an account gets.
+
+**Before you tick it** for administrators, check that `ENCRYPTION_KEY` is set, set up your
+own second factor, and keep a shell on the server at hand. The role form warns when the
+key is missing.
+
 ## Signing in asks for the second factor
 
 **Who this affects:** every account that turned on two-factor authentication at

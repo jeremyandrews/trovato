@@ -1841,6 +1841,15 @@ async fn same_as_stored(
     let Some(stored) = stored else {
         return Ok(false);
     };
+    if let (ConfigEntity::Role(stored), ConfigEntity::Role(incoming)) = (stored, &pe.entity)
+        && incoming.requires_second_factor.is_none()
+    {
+        // What a file leaves out is kept, so it is no difference.
+        let mut filled = incoming.clone();
+        filled.requires_second_factor = stored.requires_second_factor;
+        return Ok(entity_yaml(&ConfigEntity::Role(stored.clone()))
+            == entity_yaml(&ConfigEntity::Role(filled)));
+    }
     let written = entity_yaml(stored);
     Ok(written.is_some()
         && written == entity_yaml(&pe.entity)
