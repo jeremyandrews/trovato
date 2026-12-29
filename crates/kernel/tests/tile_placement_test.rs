@@ -1187,12 +1187,10 @@ fn placements_go_with_their_tile_and_with_the_site() {
         );
         assert_eq!(names(&site).await, ["stays"]);
 
+        // `item.tenant_id` has no cascade, so whoever deletes a site deletes its
+        // items first; the placements need no statement of their own.
         for sql in common::own_site::SITE_ROWS {
-            // The site's rows that do not go with it: its accounts and roles,
-            // never its tiles.
-            if sql.contains("FROM item ") {
-                continue;
-            }
+            assert!(!sql.contains("tile_placement"), "{sql}");
             let _ = sqlx::query(*sql).bind(site.tenant).execute(&app.db).await;
         }
         let left: (i64, i64, i64) = sqlx::query_as(
@@ -1205,6 +1203,15 @@ fn placements_go_with_their_tile_and_with_the_site() {
         .await
         .unwrap();
         assert_eq!(left, (0, 0, 0), "the site, its tiles, its placements");
+        // The site's own key takes them too, as every site's rows go with it.
+        let cascades: bool = sqlx::query_scalar(
+            "SELECT count(*) = 1 FROM pg_constraint WHERE conrelid = 'tile_placement'::regclass \
+             AND confrelid = 'tenant'::regclass AND confdeltype = 'c'",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert!(cascades, "a placement goes with its site");
     });
 }
 

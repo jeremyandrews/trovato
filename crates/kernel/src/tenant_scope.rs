@@ -181,6 +181,7 @@ pub const PER_SITE_TABLES: &[&str] = &[
     "menu",
     "menu_link",
     "tile",
+    "tile_placement",
     "file_managed",
     "redirect",
 ];
@@ -283,7 +284,9 @@ pub fn is_refused_on_site_host(table: &str) -> bool {
 /// the unique field claims (`item_unique`, BG11p4) and the item reference
 /// index (`item_reference`, BG15b), the tag index and the counts (BG11p7),
 /// and the site theme (`site_theme_revision`, `site_theme_live`, themes
-/// part (o1)), which only its store writes.
+/// part (o1)), which only its store writes, and the tile placements
+/// (`tile_placement`, BG15 part 14), whose conditions and number only their
+/// service checks.
 /// A plugin's structured call over them
 /// stays refused on a site host (BG54a scopes the others instead).
 pub const KERNEL_WRITTEN_TABLES: &[&str] = &[
@@ -293,6 +296,7 @@ pub const KERNEL_WRITTEN_TABLES: &[&str] = &[
     "item_aggregate",
     "site_theme_revision",
     "site_theme_live",
+    "tile_placement",
 ];
 
 /// The tables loaded plugins declare per site (`[capabilities]

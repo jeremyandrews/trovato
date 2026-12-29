@@ -1000,6 +1000,119 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
     });
 }
 
+#[test]
+fn a_tile_placement_write_purges_the_site() {
+    run_test(async {
+        TEST_SERIAL.hold().await;
+        let (mock_url, bodies) = recording_server().await;
+        trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
+        let dispatcher = load_purge_http_dispatcher();
+
+        let app = build_app(small_pool).await;
+        trovato_kernel::models::SiteConfig::set(
+            &app.db,
+            "plugin.trovato_cdn_purge_http.url",
+            serde_json::json!(mock_url),
+        )
+        .await
+        .expect("configure the purge plugin's url");
+
+        let redis =
+            redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis client");
+        let mut cron = trovato_kernel::cron::CronService::new(redis, app.db.clone());
+        cron.set_tap_dispatcher(dispatcher.clone());
+
+        // Placing a tile item, changing the placement and taking it away
+        // (BG15 part 14): each purge names `site`, as a tile's write does.
+        let administrator = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let placed_tile = app
+            .state
+            .items()
+            .create(
+                trovato_kernel::models::CreateItem {
+                    item_type: "basic".to_string(),
+                    title: "BG15o placed".to_string(),
+                    author_id: uuid::Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({})),
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &administrator,
+            )
+            .await
+            .expect("create a tile item");
+        let (pool, placed_id) = (app.db.clone(), placed_tile.id);
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(placed_id)
+                .execute(&pool)
+                .await;
+        });
+        let placements = app.state.tile_placements();
+        let mut placement_id = uuid::Uuid::nil();
+        for write in ["create", "update", "delete"] {
+            // What came before, the tile's own creation too, is not counted.
+            trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+            cron.drain_plugin_queues()
+                .await
+                .expect("drain the plugin queue");
+            bodies.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            match write {
+                "create" => {
+                    placement_id = placements
+                        .create(
+                            &administrator,
+                            &trovato_kernel::models::tile_placement::CreatePlacement {
+                                machine_name: format!("bg15o_{}", placed_id.simple()),
+                                tile_id: placed_id,
+                                theme: String::new(),
+                                region: "sidebar".to_string(),
+                                weight: 0,
+                                active: true,
+                                conditions: serde_json::json!({}),
+                            },
+                        )
+                        .await
+                        .expect("place the tile")
+                        .id;
+                }
+                "update" => {
+                    placements
+                        .update(
+                            &administrator,
+                            placement_id,
+                            &trovato_kernel::models::tile_placement::UpdatePlacement {
+                                weight: Some(1),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("change the placement");
+                }
+                _ => placements
+                    .delete(&administrator, placement_id)
+                    .await
+                    .expect("take the placement away"),
+            }
+            trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+            cron.drain_plugin_queues()
+                .await
+                .expect("drain the plugin queue");
+            let bodies = bodies.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(bodies.len(), 1, "exactly one purge POST for the {write}");
+            let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+            assert_eq!(sent["tags"], serde_json::json!(["site"]), "{write}");
+        }
+    });
+}
+
 /// The value of a named `<input>` inside `scoped`, the same lookup
 /// `site_operations_test.rs`'s `input_value` uses.
 fn input_value(html: &str, name: &str) -> Option<String> {
