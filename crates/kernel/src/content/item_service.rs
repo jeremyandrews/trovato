@@ -9,15 +9,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use moka::sync::Cache;
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, Connection, PgPool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::field_value;
 use super::file_refs::{self, FileReferences};
 use super::item_checks::{LinkTargets, LockedCheck, Titles};
+use super::kind::MENU_LINK_CODE;
 use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
+use super::translation::{self, TranslationChange, TranslationWrite, TranslationWritten};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, MovedSinceRead};
@@ -204,6 +206,18 @@ pub(crate) enum GroupPrefetch {
     Facts(Arc<crate::group::GroupTypeSet>, crate::group::GroupFacts),
     /// The facts could not be read: every governed item is denied.
     Failed,
+}
+
+/// What a batch of items is viewed through, read once for the batch: a media
+/// item through the items that use it, a comment through the item it is on.
+#[derive(Default)]
+pub(crate) struct ViewedThrough {
+    /// The media items an item the viewer may view uses; `None` when each is
+    /// to be read on its own.
+    media: Option<HashSet<Uuid>>,
+    /// The comments on an item the viewer may view, with every comment above
+    /// them there; `None` when each is to be read on its own.
+    comments: Option<HashSet<Uuid>>,
 }
 
 /// A translation record for an item in a specific language.
@@ -512,6 +526,26 @@ pub struct RetentionOutcome {
     pub revisions: u64,
 }
 
+/// An address an item cannot have ([`ItemService::check_address`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressRefused {
+    /// Not a path of the site: empty, too long, or with a space, `?` or `#`.
+    NotAPath,
+    /// One of the kernel's own paths, or another page's address.
+    Taken,
+}
+
+impl std::fmt::Display for AddressRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAPath => "the address is not a path of the site",
+            Self::Taken => "the address is taken",
+        })
+    }
+}
+
+impl std::error::Error for AddressRefused {}
+
 /// A write refused by one of the two item write gates.
 ///
 /// Returned inside `anyhow::Error` so every caller finds it the same way —
@@ -686,8 +720,22 @@ pub enum TranslationRefused {
     NoItem,
     /// The user may not translate the item ([`ItemService::may_translate`]).
     Denied,
-    /// The language is not one of the site's, or is the item's own.
+    /// The item is a comment, which is in the words of whoever wrote it.
+    Comment,
+    /// The item is a form submission or a translation
+    /// ([`crate::content::kind::translatable`]).
+    Kind,
+    /// A translation item written as an item of its own: its words are written
+    /// through the item it is a translation of.
+    OfNoItem,
+    /// The language is not one of the site's.
     Language,
+    /// The language is the one the item is written in.
+    OwnLanguage,
+    /// The words have no title.
+    Title,
+    /// The fields are not an object of values by field name.
+    Fields,
 }
 
 impl std::fmt::Display for TranslationRefused {
@@ -695,7 +743,15 @@ impl std::fmt::Display for TranslationRefused {
         f.write_str(match self {
             Self::NoItem => "no such item",
             Self::Denied => "access denied",
-            Self::Language => "not a language this item can be translated into",
+            Self::Comment => "a comment is not translated",
+            Self::Kind => "a form submission or a translation is not translated",
+            Self::OfNoItem => {
+                "a translation is written on the item it translates, not as an item of its own"
+            }
+            Self::Language => "the site does not have this language",
+            Self::OwnLanguage => "this is the item's own language, not one to translate it into",
+            Self::Title => "a translation needs a title",
+            Self::Fields => "a translation gives its fields by name",
         })
     }
 }
@@ -703,7 +759,7 @@ impl std::fmt::Display for TranslationRefused {
 impl std::error::Error for TranslationRefused {}
 
 /// The permission that lets a user translate an item they may view.
-pub const TRANSLATE_CONTENT: &str = "translate content";
+pub use crate::access::translation::TRANSLATE_CONTENT;
 
 /// Whether a file may be streamed to a viewer: [`ItemService::file_access`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1080,30 +1136,31 @@ impl ItemService {
     /// tools and the item host API ask before calling [`Self::create`]: for a
     /// media type, the media rule's create
     /// ([`crate::access::media::may_create_media`]), which no content grant
-    /// reaches; for any other type, `create {item_type} content` and nothing
-    /// else (B656). One statement.
+    /// reaches; for a tile type, the tile rule's create
+    /// ([`crate::access::tile::manages_tiles_here`]); for any other type, `create
+    /// {item_type} content` and nothing else (B656). One statement.
     ///
     /// # Errors
     ///
     /// The type's kind could not be read.
     pub async fn may_create_type(&self, item_type: &str, user: &UserContext) -> Result<bool> {
-        if self.is_media_type(item_type).await? {
-            return Ok(crate::access::media::may_create_media(
-                &crate::access::ViewerFacts::of(user),
-            ));
+        match &*crate::content::kind::name_of_type(&self.inner.pool, item_type)
+            .await
+            .context("failed to read the item type's kind")?
+        {
+            crate::content::kind::MEDIA_KIND => {
+                return Ok(crate::access::media::may_create_media(
+                    &crate::access::ViewerFacts::of(user),
+                ));
+            }
+            crate::content::kind::TILE_KIND => {
+                return Ok(crate::access::tile::manages_tiles_here(
+                    &crate::access::ViewerFacts::of(user),
+                ));
+            }
+            _ => {}
         }
         Ok(user.can(&format!("create {item_type} content")))
-    }
-
-    /// Whether `item_type` is a network type of kind media (a site's own
-    /// types are content). One statement.
-    async fn is_media_type(&self, item_type: &str) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)")
-            .bind(item_type)
-            .bind(crate::content::kind::MEDIA_KIND)
-            .fetch_one(&self.inner.pool)
-            .await
-            .context("failed to read the item type's kind")
     }
 
     /// The field kinds this service checks plugin kind fields against.
@@ -1724,11 +1781,11 @@ impl ItemService {
                     status: Some(input.status.unwrap_or(1)),
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
-        // A comment is placed on its host and a menu link in its menu, which
-        // this input cannot name.
+        // A comment is placed on its host, a menu link in its menu and a
+        // translation on its original, which this input cannot name.
         match menu {
             None => super::menu_link_kind::refuse_unplaced(kind.as_deref())?,
             Some(menu) => {
@@ -1747,6 +1804,15 @@ impl ItemService {
         Self::gate_status(input.status)?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
+        // A tile item is made by the tile rule's create alone (BG15 part 13),
+        // whatever the route checked before; on Live only, as every kind but
+        // content below.
+        if kind.as_deref() == Some(crate::content::kind::TILE_KIND)
+            && !crate::access::tile::manages_tiles_here(&crate::access::ViewerFacts::of(user))
+        {
+            warn!(user_id = %user.id, item_type = %input.item_type, "create refused: no tile permission");
+            anyhow::bail!("access denied");
+        }
         // A media item is created by the media rule's create alone, whatever
         // the route checked before: no content grant (`create content`,
         // `create {type} content`) makes one.
@@ -1986,8 +2052,18 @@ impl ItemService {
         }
         for (language, translation_title, fields) in translations {
             let title = Self::copy_title(locale, &translation_title, &language).await;
-            self.save_translation(copy.id, &language, &title, &fields, user)
-                .await?;
+            let write = TranslationWrite {
+                item_id: copy.id,
+                language: &language,
+                change: TranslationChange::Save {
+                    title: &title,
+                    fields: &fields,
+                    machine_draft: None,
+                },
+                copied: true,
+                at: None,
+            };
+            self.store_translation(write, user).await?;
         }
         // A copied translation is otherwise invisible to the cache drop
         // and `tap_item_update` dispatch every other translation write
@@ -2695,10 +2771,16 @@ impl ItemService {
     ///
     /// None of them knows what a menu link is, and none may offer one to an
     /// editor before the checks named in [`super::menu_link_kind`] exist, so a
-    /// link item is not found here, for an administrator too.
+    /// link item is not found here, for an administrator too. Nor is a
+    /// translation, whose words are shown and changed with its original.
     pub async fn load_shown(&self, id: Uuid) -> Result<Option<Item>> {
         let item = self.load(id).await?;
-        Ok(item.filter(|item| item.kind != super::kind::MENU_LINK_CODE))
+        Ok(item.filter(|item| {
+            !matches!(
+                item.kind,
+                MENU_LINK_CODE | crate::content::kind::TRANSLATION_CODE
+            )
+        }))
     }
 
     /// Load an item by ID with stage hierarchy overlay.
@@ -2779,28 +2861,292 @@ impl ItemService {
         Ok(row)
     }
 
-    /// Create or replace an item's translation in one language.
+    /// The one place a translation is written or taken away, on the caller's
+    /// connection, so that it can be part of a transaction: every screen, host
+    /// function, import, copy and generator ends here, and
+    /// `translation_guard_test` refuses a second writer.
     ///
-    /// The first writer of `item_translation` in the kernel. Every other method
-    /// here reads it, and the overlay in `routes/helpers.rs` and the join in the
-    /// gather query builder have been reading it since the table was added; the
-    /// only thing that ever put a row in was SQL, or a test.
+    /// Refused, as a [`TranslationRefused`] error, is what nobody may store,
+    /// whoever asks ([`translation::refusal`]); of words that are copied from a
+    /// stored translation, only the item they are for is asked about. Who may
+    /// write, and which fields, is decided before this
+    /// ([`Self::store_translation`]). The links of the words are judged here as
+    /// an item's are, but for one the stored translation has, or the item
+    /// itself, and for copied words.
+    /// `unseen` are the media items the writer may not view
+    /// ([`Self::unseen_new_media`]), refused as ids that name nothing; none for a
+    /// write without a writer.
     ///
-    /// Replace rather than merge, on the primary key `(item_id, language)`: a
-    /// translation is one language's version of the whole item, so a save that
-    /// merged would leave a field behind at whatever a previous save set it to,
-    /// with nothing on the form to say so.
+    /// Replace rather than merge, on `(item_id, language)`: a translation is
+    /// one language's version of the whole item, so a save that merged would
+    /// leave a field behind at whatever a previous save set it to, with nothing
+    /// on the form to say so. `created` is preserved across a replace; `changed`
+    /// moves.
     ///
-    /// `created` is preserved across a replace, because the row is the same
-    /// translation being edited rather than a new one; `changed` moves. Neither
-    /// is taken from the caller.
+    /// Tells nobody: once the write is committed, the caller drops the menus
+    /// and fires `tap_item_update` ([`Self::translation_written`],
+    /// [`Self::translation_imported`]).
+    pub(crate) async fn write_translation(
+        conn: &mut sqlx::PgConnection,
+        write: &TranslationWrite<'_>,
+        unseen: &HashSet<Uuid>,
+    ) -> Result<TranslationWritten> {
+        let TranslationChange::Save {
+            title,
+            fields,
+            machine_draft,
+        } = write.change
+        else {
+            let removed =
+                sqlx::query("DELETE FROM item_translation WHERE item_id = $1 AND language = $2")
+                    .bind(write.item_id)
+                    .bind(write.language)
+                    .execute(conn)
+                    .await
+                    .context("failed to delete item translation")?;
+            return Ok(TranslationWritten {
+                translation: None,
+                changed: removed.rows_affected() > 0,
+            });
+        };
+        Self::refuse_translation(conn, write).await?;
+        // A file that gives a title alone gives no fields.
+        let none = serde_json::json!({});
+        let fields = if fields.is_null() && !write.copied {
+            &none
+        } else {
+            fields
+        };
+
+        let before: Option<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT title, fields FROM item_translation \
+             WHERE item_id = $1 AND language = $2 FOR UPDATE",
+        )
+        .bind(write.item_id)
+        .bind(write.language)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to read the stored translation")?;
+        let mut checked = None;
+        if !write.copied {
+            let (item_type, own, kind): (String, serde_json::Value, i16) =
+                sqlx::query_as("SELECT type, fields, kind FROM item WHERE id = $1")
+                    .bind(write.item_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .context("failed to read the translated item's fields")?;
+            let (definitions, _, _, _) = file_refs::load_type_checks(conn, &item_type).await?;
+            // A first translation starts from the item's own values.
+            let previous = before.as_ref().map(|(_, stored)| stored).or(Some(&own));
+            // A tile item's translated values are drawn as its own are, so they
+            // are held to the same constraints and tile value checks (BG15 part
+            // 13): a gather count past its bound, a text format that is not
+            // there.
+            if kind == crate::content::kind::TILE_CODE {
+                let mut errors: Vec<_> = definitions
+                    .iter()
+                    .flat_map(|d| super::constraints::check(d, previous, fields))
+                    .collect();
+                errors.extend(crate::content::tile_kind::check_values(
+                    &definitions,
+                    fields,
+                    previous,
+                ));
+                if !errors.is_empty() {
+                    return Err(super::field_values::InvalidFieldValues(errors).into());
+                }
+            }
+            super::field_values::check_links(
+                conn,
+                checked.insert(fields.clone()),
+                &definitions,
+                previous,
+                &Default::default(),
+                unseen,
+            )
+            .await?;
+        }
+        let fields = checked.as_ref().unwrap_or(fields);
+        let row = sqlx::query_as::<_, ItemTranslation>(
+            "INSERT INTO item_translation (item_id, language, title, fields, created, changed) \
+             VALUES ($1, $2, $3, $4, \
+                     COALESCE($5, EXTRACT(EPOCH FROM NOW())::bigint), \
+                     COALESCE($5, EXTRACT(EPOCH FROM NOW())::bigint)) \
+             ON CONFLICT (item_id, language) DO UPDATE \
+                SET title = EXCLUDED.title, \
+                    fields = EXCLUDED.fields, \
+                    changed = EXCLUDED.changed \
+             RETURNING item_id, language, title, fields, created, changed",
+        )
+        .bind(write.item_id)
+        .bind(write.language)
+        .bind(title)
+        .bind(fields)
+        .bind(write.at)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to save item translation")?;
+
+        if let Some(machine) = machine_draft {
+            // The mark is a column the translation plugin's third migration
+            // adds (B319). Where it is not there yet the words are saved
+            // without it: the savepoint keeps the refusal from them.
+            let mut mark = conn.begin().await.context("failed to mark the draft")?;
+            let marked = sqlx::query(
+                "UPDATE item_translation SET machine_draft = $3 \
+                 WHERE item_id = $1 AND language = $2",
+            )
+            .bind(write.item_id)
+            .bind(write.language)
+            .bind(machine)
+            .execute(&mut *mark)
+            .await;
+            match marked {
+                Ok(_) => mark.commit().await.context("failed to mark the draft")?,
+                Err(e) => {
+                    warn!(error = %e, item_id = %write.item_id, language = write.language, "could not record the machine draft flag");
+                    mark.rollback().await.context("failed to mark the draft")?;
+                }
+            }
+        }
+
+        Ok(TranslationWritten {
+            changed: before.is_none_or(|(old_title, old_fields)| {
+                old_title != row.title || old_fields != row.fields
+            }),
+            translation: Some(row),
+        })
+    }
+
+    /// Refuse a save of `write` that nobody may make ([`translation::refusal`]).
     ///
-    /// # Not validated here
-    ///
-    /// That `language` is a language the site knows, and that `item_id` names an
-    /// item, are the caller's to check. The route checks both, and says which
-    /// one failed; this would only be able to return a foreign-key error, and
-    /// `item_translation` has no foreign keys to give one.
+    /// In a transaction the item's row is held until it ends, so that the item
+    /// is not deleted under words that would then belong to nothing.
+    async fn refuse_translation(
+        conn: &mut sqlx::PgConnection,
+        write: &TranslationWrite<'_>,
+    ) -> Result<()> {
+        let TranslationChange::Save { title, fields, .. } = write.change else {
+            return Ok(());
+        };
+        let original: Option<translation::Original> =
+            sqlx::query_as("SELECT language, kind FROM item WHERE id = $1 FOR KEY SHARE")
+                .bind(write.item_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .context("failed to read the translated item")?;
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM language WHERE id = $1)")
+                .bind(write.language)
+                .fetch_one(conn)
+                .await
+                .context("failed to look up the translation's language")?;
+        match translation::refusal(original.as_ref(), known, write.language, title, fields) {
+            Some(
+                refused @ (TranslationRefused::NoItem
+                | TranslationRefused::Comment
+                | TranslationRefused::Kind),
+            ) => Err(refused.into()),
+            Some(refused) if !write.copied => Err(refused.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Write a translation as `user` ([`Self::write_translation`]): the fields
+    /// this user may not edit and the page builder layouts are decided first.
+    /// Whether `user` may translate the item at all is the caller's to decide.
+    async fn store_translation(
+        &self,
+        write: TranslationWrite<'_>,
+        user: &UserContext,
+    ) -> Result<ItemTranslation> {
+        // Before a tap is asked about the fields.
+        let mut conn = self.inner.pool.acquire().await?;
+        Self::refuse_translation(&mut conn, &write).await?;
+        drop(conn);
+
+        // A translation writes field values, so field-level edit access applies
+        // to it like to any other write ([`Self::gate_field_writes`] has the
+        // rules), keyed on the item's type.
+        let mut gated = None;
+        let mut unseen = HashSet::new();
+        if let TranslationChange::Save { fields, .. } = write.change {
+            let Some(item) = self.load(write.item_id).await? else {
+                return Err(TranslationRefused::NoItem.into());
+            };
+            // Another site's menu or tile, or a caller that did not ask first.
+            if (item.kind == MENU_LINK_CODE || item.kind == crate::content::kind::TILE_CODE)
+                && !self.check_access(&item, "edit", user).await?
+            {
+                return Err(TranslationRefused::Denied.into());
+            }
+            let stored = self
+                .load_translation(item.id, write.language)
+                .await?
+                .map(|t| t.fields);
+            let block = self.field_access_block(item.id, user).await;
+            gated = self
+                .gate_field_writes_for(
+                    user,
+                    &item.item_type,
+                    Some(fields),
+                    stored.as_ref(),
+                    block.as_ref(),
+                )
+                .await?;
+            // A first translation starts from the item's own layout, so
+            // carrying it over unchanged is not a change to it.
+            self.validate_page_builder_fields(
+                &item.item_type,
+                gated.as_mut(),
+                stored.as_ref(),
+                Some(&item.fields),
+                user,
+            )
+            .await?;
+            if !write.copied {
+                let mut conn = self.inner.pool.acquire().await?;
+                let (definitions, _, _, _) =
+                    file_refs::load_type_checks(&mut conn, &item.item_type).await?;
+                drop(conn);
+                unseen = self
+                    .unseen_new_media(
+                        gated.as_ref().unwrap_or(fields),
+                        &definitions,
+                        stored.as_ref().or(Some(&item.fields)),
+                        user,
+                    )
+                    .await?;
+            }
+        }
+        let mut write = write;
+        if let (TranslationChange::Save { fields, .. }, Some(gated)) = (&mut write.change, &gated) {
+            *fields = gated;
+        }
+
+        let mut tx = self.inner.pool.begin().await?;
+        let written = Self::write_translation(&mut tx, &write, &unseen).await?;
+        tx.commit()
+            .await
+            .context("failed to save item translation")?;
+        // A translated title is what a localized menu label is read from.
+        crate::menu::invalidate_config_menus();
+        let row = written
+            .translation
+            .context("the saved translation was not stored")?;
+        self.audit(
+            "translate",
+            row.item_id,
+            Some(user),
+            serde_json::json!({ "language": row.language, "title": row.title }),
+        )
+        .await;
+        Ok(row)
+    }
+
+    /// Create or replace an item's translation in one language, deciding the
+    /// fields `user` may edit but not whether `user` may translate the item,
+    /// and firing no tap: [`Self::translate`] is the whole write.
     pub async fn save_translation(
         &self,
         item_id: Uuid,
@@ -2809,112 +3155,18 @@ impl ItemService {
         fields: &serde_json::Value,
         user: &UserContext,
     ) -> Result<ItemTranslation> {
-        // A translation writes field values, so field-level edit access applies
-        // to it like to any other write ([`Self::gate_field_writes`] has the
-        // rules). The decision is keyed on the item's type; an item that is not
-        // there has no type to decide against, and whether `item_id` names an
-        // item stays the caller's to check, as documented above.
-        let gated = match self.load(item_id).await? {
-            Some(item) if item.kind == crate::content::kind::COMMENT_CODE => {
-                return Err(TranslationRefused::Denied.into());
-            }
-            // Another site's menu, or a caller that did not ask first.
-            Some(item)
-                if item.kind == crate::content::kind::MENU_LINK_CODE
-                    && !self.check_access(&item, "edit", user).await? =>
-            {
-                return Err(TranslationRefused::Denied.into());
-            }
-            Some(item) => {
-                let stored = self
-                    .load_translation(item_id, language)
-                    .await?
-                    .map(|t| t.fields);
-                let block = self.field_access_block(item.id, user).await;
-                let mut gated = self
-                    .gate_field_writes_for(
-                        user,
-                        &item.item_type,
-                        Some(fields),
-                        stored.as_ref(),
-                        block.as_ref(),
-                    )
-                    .await?;
-                // A first translation starts from the item's own layout, so
-                // carrying it over unchanged is not a change to it.
-                self.validate_page_builder_fields(
-                    &item.item_type,
-                    gated.as_mut(),
-                    stored.as_ref(),
-                    Some(&item.fields),
-                    user,
-                )
-                .await?;
-                // Its links are judged as the item's own are.
-                let mut checked = gated.unwrap_or_else(|| fields.clone());
-                let mut conn = self.inner.pool.acquire().await?;
-                let (definitions, _, _, _) =
-                    file_refs::load_type_checks(&mut conn, &item.item_type).await?;
-                super::field_values::check_links(
-                    &mut conn,
-                    &mut checked,
-                    &definitions,
-                    // A first translation starts from the item's own values.
-                    stored.as_ref().or(Some(&item.fields)),
-                    &Default::default(),
-                )
-                .await?;
-                Some(checked)
-            }
-            None => None,
-        };
-        let fields = gated.as_ref().unwrap_or(fields);
-
-        let row = sqlx::query_as::<_, ItemTranslation>(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (item_id, language) DO UPDATE \
-                SET title = EXCLUDED.title, \
-                    fields = EXCLUDED.fields, \
-                    changed = EXTRACT(EPOCH FROM NOW())::bigint \
-             RETURNING item_id, language, title, fields, created, changed",
-        )
-        .bind(item_id)
-        .bind(language)
-        .bind(title)
-        .bind(fields)
-        .fetch_one(&self.inner.pool)
-        .await
-        .context("failed to save item translation")?;
-        // A translated title is what a localized menu label is read from.
-        crate::menu::invalidate_config_menus();
-        self.audit(
-            "translate",
+        let write = TranslationWrite {
             item_id,
-            Some(user),
-            serde_json::json!({ "language": language, "title": title }),
-        )
-        .await;
-
-        Ok(row)
-    }
-
-    /// Record whether the `language` translation of `item_id` started from a
-    /// machine draft (B319). The flag is a column the translation plugin's
-    /// second migration adds; where it is not there yet this does nothing.
-    pub async fn set_machine_draft(&self, item_id: Uuid, language: &str, machine: bool) {
-        let result = sqlx::query(
-            "UPDATE item_translation SET machine_draft = $3 \
-             WHERE item_id = $1 AND language = $2",
-        )
-        .bind(item_id)
-        .bind(language)
-        .bind(machine)
-        .execute(&self.inner.pool)
-        .await;
-        if let Err(e) = result {
-            tracing::warn!(error = %e, %item_id, language, "could not record the machine draft flag");
-        }
+            language,
+            change: TranslationChange::Save {
+                title,
+                fields,
+                machine_draft: None,
+            },
+            copied: false,
+            at: None,
+        };
+        self.store_translation(write, user).await
     }
 
     /// Whether the `language` translation of `item_id` started from a machine
@@ -2932,23 +3184,24 @@ impl ItemService {
         .unwrap_or(false)
     }
 
-    /// Remove an item's translation in one language.
+    /// Remove an item's translation in one language, deciding nothing and
+    /// firing no tap: [`Self::withdraw_translation`] is the whole write.
     ///
-    /// Returns whether a row was there to remove. The counterpart of
-    /// [`Self::save_translation`]: a screen that can add a translation and not
-    /// take it back leaves a wrong translation on the site with no way to
-    /// withdraw it short of SQL, which is the situation this whole path exists
-    /// to end.
+    /// Returns whether a row was there to remove.
     pub async fn delete_translation(&self, item_id: Uuid, language: &str) -> Result<bool> {
-        let result =
-            sqlx::query("DELETE FROM item_translation WHERE item_id = $1 AND language = $2")
-                .bind(item_id)
-                .bind(language)
-                .execute(&self.inner.pool)
-                .await
-                .context("failed to delete item translation")?;
+        let write = TranslationWrite {
+            item_id,
+            language,
+            change: TranslationChange::Remove,
+            copied: false,
+            at: None,
+        };
+        let mut conn = self.inner.pool.acquire().await?;
+        let removed = Self::write_translation(&mut conn, &write, &HashSet::new())
+            .await?
+            .changed;
+        drop(conn);
         crate::menu::invalidate_config_menus();
-        let removed = result.rows_affected() > 0;
         if removed {
             self.audit(
                 "delete_translation",
@@ -2998,9 +3251,11 @@ impl ItemService {
     /// it and nothing else: `translate content` is a content grant, which the
     /// media rule never lets reach a media item (BG15 part 4). A comment is not
     /// translated: it is in the words of whoever wrote it, and a translation
-    /// would be text no comment tap heard of.
+    /// would be text no comment tap heard of; nor is a form submission, nor a
+    /// translation. The access rule of a translation item says the same
+    /// ([`crate::access::translation::translation_write`]).
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
-        if item.kind == crate::content::kind::COMMENT_CODE {
+        if !crate::content::kind::translatable(item.kind) {
             return false;
         }
         if self.check_access(item, "edit", user).await.unwrap_or(false) {
@@ -3034,13 +3289,27 @@ impl ItemService {
         Ok(())
     }
 
+    /// A config import wrote or removed a translation of `item_id` and has
+    /// committed it: what [`Self::translation_written`] does, as the background
+    /// principal, since an import has no acting user. The item is read from the
+    /// database: the import may have written it a moment ago, past this
+    /// process's cache.
+    pub(crate) async fn translation_imported(&self, item_id: Uuid) -> Result<()> {
+        let Some(item) = Item::find_by_id(&self.inner.pool, item_id).await? else {
+            return Ok(());
+        };
+        let user = crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
+        self.translation_written(&item, &user).await
+    }
+
     /// Write `item_id`'s translation into `language` as `user`: decided as an
-    /// edit ([`Self::may_translate`]), field-gated by [`Self::save_translation`],
+    /// edit ([`Self::may_translate`]), field-gated by `store_translation`,
     /// then the item cache is dropped and `tap_item_update` fires.
     ///
-    /// Refuses, as a [`TranslationRefused`] error, an item that is not there,
-    /// a user who may not translate it, and a language that is not one of the
-    /// site's or is the item's own.
+    /// Refuses, as a [`TranslationRefused`] error, a user who may not translate
+    /// the item, and what nobody may store ([`translation::refusal`]): an item
+    /// that is not there, a language that is not one of the site's or is the
+    /// item's own, words without a title.
     pub async fn translate(
         &self,
         item_id: Uuid,
@@ -3049,16 +3318,47 @@ impl ItemService {
         fields: &serde_json::Value,
         user: &UserContext,
     ) -> Result<ItemTranslation> {
+        self.translate_as(item_id, language, title, fields, None, user)
+            .await
+    }
+
+    /// [`Self::translate`], saying whether the words started from a machine
+    /// draft (B319). A write that does not say leaves the mark as it is.
+    pub async fn translate_marked(
+        &self,
+        item_id: Uuid,
+        language: &str,
+        title: &str,
+        fields: &serde_json::Value,
+        machine_draft: bool,
+        user: &UserContext,
+    ) -> Result<ItemTranslation> {
+        self.translate_as(item_id, language, title, fields, Some(machine_draft), user)
+            .await
+    }
+
+    async fn translate_as(
+        &self,
+        item_id: Uuid,
+        language: &str,
+        title: &str,
+        fields: &serde_json::Value,
+        machine_draft: Option<bool>,
+        user: &UserContext,
+    ) -> Result<ItemTranslation> {
         let item = self.translatable(item_id, user).await?;
-        let known = crate::models::Language::find_by_id(&self.inner.pool, language)
-            .await?
-            .is_some();
-        if !known || language == item.language {
-            return Err(TranslationRefused::Language.into());
-        }
-        let row = self
-            .save_translation(item_id, language, title, fields, user)
-            .await?;
+        let write = TranslationWrite {
+            item_id,
+            language,
+            change: TranslationChange::Save {
+                title,
+                fields,
+                machine_draft,
+            },
+            copied: false,
+            at: None,
+        };
+        let row = self.store_translation(write, user).await?;
         self.translation_written(&item, user).await?;
         Ok(row)
     }
@@ -3606,7 +3906,7 @@ impl ItemService {
         let row_status = existing.status;
         let in_stage = Self::revision_stage(&existing, stage, input.stage_id.is_some());
         self.refuse_stage(&existing, stage, input.stage_id).await?;
-        let link = existing.kind == crate::content::kind::MENU_LINK_CODE;
+        let link = existing.kind == MENU_LINK_CODE;
         if let Some(stage) = in_stage {
             self.overlay_pending(&mut existing, stage).await?;
         }
@@ -3836,7 +4136,7 @@ impl ItemService {
                         Some(fields),
                         Some(stored),
                         titles,
-                        LinkTargets::Now,
+                        LinkTargets::Now(Some(user)),
                     )
                     .await?;
                 let had = file_refs::extract_file_references(stored, locked.definitions());
@@ -3972,6 +4272,7 @@ impl ItemService {
         // Update the item, at the address its type's pattern gives when the
         // save keeps the address.
         let alias = &self.address_of_update(&existing, &input, alias).await?;
+        let moves = input.stage_id.is_some();
         let item = Item::update_with_file_refs(
             &self.inner.pool,
             id,
@@ -4009,6 +4310,16 @@ impl ItemService {
 
             // Invalidate cache
             self.invalidate(id);
+            if moves {
+                match Item::translation_ids(&self.inner.pool, id).await {
+                    Ok(translations) => self.forget_translations(&translations),
+                    // The move is committed: forget everything instead.
+                    Err(e) => {
+                        warn!(item_id = %id, error = %e, "translations not read; clearing the item cache");
+                        self.clear_local();
+                    }
+                }
+            }
 
             info!(item_id = %id, "item updated");
             self.audit("update", id, Some(user), Self::audit_details(i))
@@ -4030,7 +4341,7 @@ impl ItemService {
     ///
     async fn index_item(&self, item: &Item, user: &UserContext) {
         // A menu link is in no search and no report of content.
-        if item.kind == crate::content::kind::MENU_LINK_CODE {
+        if item.kind == MENU_LINK_CODE {
             return;
         }
         // Fire the indexing tap (plugins may react to reindex).
@@ -4162,12 +4473,14 @@ impl ItemService {
         };
 
         // Delete from database
-        let deleted = Item::delete(&self.inner.pool, id).await?;
+        let translations = Item::delete_with_translations(&self.inner.pool, id).await?;
+        let deleted = translations.is_some();
 
-        if deleted {
+        if let Some(translations) = translations {
             crate::edge_cache::purge(files);
             // Invalidate cache
             self.invalidate(id);
+            self.forget_translations(&translations);
             self.forget_deleted_group(&item.item_type).await;
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
@@ -4195,14 +4508,16 @@ impl ItemService {
     /// read gives the type's media settings when it is a media type.
     /// ([`crate::content::media`]), returned third, and the name of its kind,
     /// fourth (`None` for a type that is not there, or a write of no fields).
-    /// `links` says whether the items its `Link` fields name are looked up now.
+    /// `links` says whether the items its `Link` and `Media` fields name are
+    /// looked up now, and who writes: a media item the write adds to a `Media`
+    /// field must be one that writer may view ([`Self::unseen_new_media`]).
     pub(super) async fn checked_file_references(
         &self,
         item_type: &str,
         fields: Option<&mut serde_json::Value>,
         previous: Option<&serde_json::Value>,
         titles: Titles<'_>,
-        links: LinkTargets,
+        links: LinkTargets<'_>,
     ) -> Result<(
         FileReferences,
         LockedCheck,
@@ -4222,6 +4537,24 @@ impl ItemService {
             file_refs::load_type_checks(&mut conn, item_type).await?;
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
+        // Decided before the check, which then answers for them as for ids that
+        // name nothing, with whatever else it refuses.
+        let (conn, unseen) = match links {
+            LinkTargets::Now(Some(writer))
+                if crate::content::media_field::ids_in(fields, &definitions)
+                    .next()
+                    .is_some() =>
+            {
+                // Not held while the decision takes one of its own.
+                drop(conn);
+                let unseen = self
+                    .unseen_new_media(fields, &definitions, previous, writer)
+                    .await?;
+                (self.inner.pool.acquire().await?, Some(unseen))
+            }
+            LinkTargets::Now(_) => (conn, Some(HashSet::new())),
+            LinkTargets::Later => (conn, None),
+        };
         let locked = crate::content::item_checks::check_item(
             &self.inner.pool,
             conn,
@@ -4233,7 +4566,7 @@ impl ItemService {
             fields,
             previous,
             titles,
-            links,
+            unseen.as_ref(),
         )
         .await?;
         Ok((
@@ -4242,6 +4575,50 @@ impl ItemService {
             media,
             kind,
         ))
+    }
+
+    /// The items a write adds to its `Media` fields that `writer` may not view.
+    /// The check refuses them as ids that name nothing: whether one exists, and
+    /// what it is, is not theirs to learn. One the field names already in
+    /// `previous` is not decided again ([`super::field_values::link_targets`]):
+    /// losing sight of a picture does not make its page unsaveable.
+    ///
+    /// No statement for a write that adds none, or for a writer who sees every
+    /// media item of the site; else one for the items and those
+    /// [`Self::access_batch`] decides them with.
+    ///
+    /// # Errors
+    ///
+    /// The lookup's failure.
+    async fn unseen_new_media(
+        &self,
+        fields: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+        previous: Option<&serde_json::Value>,
+        writer: &UserContext,
+    ) -> Result<HashSet<Uuid>> {
+        let added: Vec<Uuid> = super::field_values::link_targets(fields, definitions, previous)
+            .into_iter()
+            .filter(|target| target.media.is_some())
+            .map(|target| target.item)
+            .collect();
+        if added.is_empty()
+            || writer.is_admin()
+            || crate::access::media::sees_all_media(&crate::access::ViewerFacts::of(writer))
+        {
+            return Ok(HashSet::new());
+        }
+        let items = Item::find_by_ids(&self.inner.pool, &added).await?;
+        let allowed = self.access_batch(&items, "view", writer).await;
+        let unseen: HashSet<Uuid> = items
+            .iter()
+            .zip(allowed)
+            .filter_map(|(item, allowed)| (!allowed).then_some(item.id))
+            .collect();
+        if !unseen.is_empty() {
+            warn!(user_id = %writer.id, "write refused: it names media the user may not view");
+        }
+        Ok(unseen)
     }
 
     /// Refuse a write that adds a reference to a file `user` may not be served
@@ -5017,7 +5394,57 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<bool> {
-        self.check_access_inner(item, operation, user, None).await
+        let facts = self
+            .gather_access_facts(item, operation, user, None, None, None)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
+    }
+
+    /// Whether group rules let `user` do `operation` to `item`: false where
+    /// they deny it or cannot be read, true where they allow it or do not
+    /// govern it. No other step of the access rule is asked, so the answer
+    /// asks no plugin and may be had while one decides access. Of a translation
+    /// it is the answer of its original, which the groups hold, and false when
+    /// that one is gone.
+    ///
+    /// # Errors
+    ///
+    /// A failed read of the group types.
+    pub async fn groups_allow(
+        &self,
+        item: &Item,
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<bool> {
+        use crate::access::{AccessFacts, ItemFacts, StageFacts, ViewerFacts, decide};
+        // A translation is in no group: its original is.
+        let original;
+        let item = if item.kind == crate::content::kind::TRANSLATION_CODE {
+            match self.original_of(item.id).await? {
+                Some(found) => {
+                    original = found;
+                    &original
+                }
+                None => return Ok(false),
+            }
+        } else {
+            item
+        };
+        let facts = AccessFacts {
+            operation: operation.to_string(),
+            viewer: ViewerFacts::of(user),
+            item: ItemFacts::of(item),
+            stage: StageFacts::live(),
+            groups: self
+                .inner
+                .groups
+                .access_facts(item, operation, user)
+                .await?,
+            plugins: Vec::new(),
+        };
+        Ok(decide::step_bypass(&facts)
+            .or_else(|| decide::step_groups(&facts))
+            .is_none_or(|d| d.allowed))
     }
 
     /// The group access rule source (B298a) this service checks with.
@@ -5249,28 +5676,93 @@ impl ItemService {
         Some(self.media_used_by_viewable(&media, user).await)
     }
 
+    /// What the media items and the comments of `items` are viewed through.
+    async fn viewed_through(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> ViewedThrough {
+        let refs: Vec<&Item> = items.iter().collect();
+        ViewedThrough {
+            media: self.media_used_prefetch(items, operation, user).await,
+            comments: self.comments_prefetch(&refs, operation, user).await,
+        }
+    }
+
+    /// What the comments among a gather's candidates are viewed through: the
+    /// items they are on, read and decided once for the batch.
+    pub(crate) async fn comments_viewed_through(
+        &self,
+        items: &[Option<Item>],
+        user: &UserContext,
+    ) -> ViewedThrough {
+        let refs: Vec<&Item> = items.iter().flatten().collect();
+        ViewedThrough {
+            media: None,
+            comments: self.comments_prefetch(&refs, "view", user).await,
+        }
+    }
+
+    /// The comments among `items` that `user` may view as far as the item each
+    /// is on and the comments above it say, for a batch that views. `None` when
+    /// there is at most one, when the viewer sees them all, or when it could not
+    /// be read: each is then read on its own.
+    ///
+    /// Boxed: the items they are on are a batch of their own, and no comment.
+    fn comments_prefetch<'a>(
+        &'a self,
+        items: &[&Item],
+        operation: &str,
+        user: &'a UserContext,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<HashSet<Uuid>>> + Send + 'a>> {
+        let ids: Vec<Uuid> = items
+            .iter()
+            .filter(|i| i.kind == crate::content::kind::COMMENT_CODE)
+            .map(|i| i.id)
+            .collect();
+        if operation != "view" || user.is_admin() || ids.len() < 2 {
+            return Box::pin(std::future::ready(None));
+        }
+        Box::pin(async move {
+            match self.comments_on_viewable(&ids, user).await {
+                Ok(seen) => Some(seen),
+                Err(e) => {
+                    warn!(error = %e, "the items of a batch of comments could not be read");
+                    None
+                }
+            }
+        })
+    }
+
     /// [`Self::check_access`] with the group facts of the batch `item` came
-    /// in already fetched by [`Self::group_prefetch`].
+    /// in already fetched by [`Self::group_prefetch`], and what its comments
+    /// are viewed through by [`Self::comments_viewed_through`].
     pub(crate) async fn check_access_prefetched(
         &self,
         item: &Item,
         operation: &str,
         user: &UserContext,
         groups: &GroupPrefetch,
+        through: Option<&ViewedThrough>,
     ) -> Result<bool> {
-        self.check_access_inner(item, operation, user, Some(groups))
-            .await
+        let facts = self
+            .gather_access_facts(item, operation, user, Some(groups), None, through)
+            .await?;
+        Ok(crate::access::decide_item_access(&facts).allowed)
     }
 
-    async fn check_access_inner(
+    /// [`Self::check_access`] with what the comments of the batch `item` came in
+    /// are viewed through already read.
+    pub(crate) async fn check_access_through(
         &self,
         item: &Item,
         operation: &str,
         user: &UserContext,
-        groups: Option<&GroupPrefetch>,
+        through: &ViewedThrough,
     ) -> Result<bool> {
         let facts = self
-            .gather_access_facts(item, operation, user, groups, None, None)
+            .gather_access_facts(item, operation, user, None, None, Some(through))
             .await?;
         Ok(crate::access::decide_item_access(&facts).allowed)
     }
@@ -5311,7 +5803,7 @@ impl ItemService {
             .group_prefetch_of(&mut conn, &refs, operation, user)
             .await;
         drop(conn);
-        let used = self.media_used_prefetch(items, operation, user).await;
+        let through = self.viewed_through(items, operation, user).await;
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
@@ -5321,12 +5813,65 @@ impl ItemService {
                     user,
                     Some(&groups),
                     Some(&stages),
-                    used.as_ref(),
+                    Some(&through),
                 )
                 .await?,
             );
         }
         Ok(all)
+    }
+
+    /// The item that translation `id` is of, `None` when either is gone.
+    async fn original_of(&self, id: Uuid) -> Result<Option<Item>> {
+        let original: Option<Uuid> = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .context("failed to read a translation's original")?
+            .flatten();
+        match original {
+            Some(id) => self.load(id).await,
+            None => Ok(None),
+        }
+    }
+
+    /// What the translation rule reads of translation `item` beyond the item
+    /// itself: what `user` may do with its original, by the item check. Only what
+    /// the operation needs is asked; nothing is read for an original that is gone
+    /// or of a kind that is not translated.
+    async fn translation_facts(
+        &self,
+        item: &Item,
+        user: &UserContext,
+        facts: &mut crate::access::AccessFacts,
+    ) -> Result<()> {
+        let original = self.original_of(item.id).await?;
+        let Some(original) = original.filter(|o| crate::content::kind::translatable(o.kind)) else {
+            return Ok(());
+        };
+        let may = async |operation| Box::pin(self.check_access(&original, operation, user)).await;
+        let mut found = crate::access::OriginalFacts {
+            content: original.kind == crate::content::kind::CONTENT_CODE,
+            ..Default::default()
+        };
+        match facts.operation.as_str() {
+            "view" => {
+                found.viewable = may("view").await?;
+                if !(found.viewable && facts.item.published) {
+                    found.editable = may("edit").await?;
+                }
+            }
+            "delete" => found.deletable = may("delete").await?,
+            write if crate::access::translation::TRANSLATION_WRITES.contains(&write) => {
+                found.editable = may("edit").await?;
+                if !found.editable && found.content && user.can(TRANSLATE_CONTENT) {
+                    found.viewable = may("view").await?;
+                }
+            }
+            _ => {}
+        }
+        facts.item.original = Some(found);
+        Ok(())
     }
 
     async fn gather_access_facts(
@@ -5336,7 +5881,7 @@ impl ItemService {
         user: &UserContext,
         groups: Option<&GroupPrefetch>,
         stages: Option<&StageView>,
-        media_used: Option<&HashSet<Uuid>>,
+        through: Option<&ViewedThrough>,
     ) -> Result<crate::access::AccessFacts> {
         use crate::access::{
             AccessFacts, GroupAccessFacts, ItemFacts, StageFacts, ViewerFacts, decide,
@@ -5367,8 +5912,17 @@ impl ItemService {
         // rule reads: its host's own answer, or the comment plugins'.
         let comment = item.kind == crate::content::kind::COMMENT_CODE;
         // And a menu link item, then its site and where it leads.
-        let link = item.kind == crate::content::kind::MENU_LINK_CODE;
-        if !media && !comment && !link && decide::step_kind(&facts).is_some() {
+        let link = item.kind == MENU_LINK_CODE;
+        // And a translation item, then what the viewer may do with its original.
+        let translation = item.kind == crate::content::kind::TRANSLATION_CODE;
+        // A tile item reads the permission that opens its site's tile screens
+        // here, before the Kind step decides it.
+        if item.kind == crate::content::kind::TILE_CODE {
+            // Boxed: this future is part of every access check's, and so of
+            // every write's and page's, whatever the kind.
+            Box::pin(self.tile_facts(item, &mut facts)).await;
+        }
+        if !media && !comment && !link && !translation && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
 
@@ -5404,7 +5958,7 @@ impl ItemService {
         }
         if media {
             if operation == "view" && !crate::access::media::step_media(&facts).allowed {
-                facts.item.used_by_viewable = match media_used {
+                facts.item.used_by_viewable = match through.and_then(|t| t.media.as_ref()) {
                     Some(used) => used.contains(&item.id),
                     None => {
                         let used = self.media_used_by_viewable(&[item.id], user).await;
@@ -5420,10 +5974,21 @@ impl ItemService {
             }
             return Ok(facts);
         }
+        if translation {
+            if decide::step_stage(&facts).is_none() {
+                self.translation_facts(item, user, &mut facts).await?;
+            }
+            return Ok(facts);
+        }
         if comment {
             // The stage alone may close it, before anything else is asked.
             if decide::step_stage(&facts).is_none() {
-                self.comment_access_facts(item, user, &mut facts).await?;
+                match through.and_then(|t| t.comments.as_ref()) {
+                    Some(seen) if operation == "view" => {
+                        facts.item.host_viewable = seen.contains(&item.id);
+                    }
+                    _ => self.comment_access_facts(item, user, &mut facts).await?,
+                }
             }
             return Ok(facts);
         }
@@ -5707,6 +6272,8 @@ impl ItemService {
                 host_viewable: false,
                 menu_permission: None,
                 target_viewable: false,
+                original: None,
+                tile_permission: None,
             },
             stage,
             groups: GroupAccessFacts::none(),
@@ -6726,6 +7293,63 @@ impl ItemService {
         }
     }
 
+    /// `requested` as the address `id` (or an item about to be made) could
+    /// have on `stage`, checked before the write it goes with: refused when it
+    /// is no path, a kernel path, or another page's address there.
+    ///
+    /// Who may ask is who may write the item: the item form's own address
+    /// field asks nothing more.
+    pub async fn check_address(
+        &self,
+        id: Option<Uuid>,
+        stage: Uuid,
+        requested: &str,
+    ) -> Result<String> {
+        use crate::models::UrlAlias;
+        use crate::services::{reserved_path, url_alias};
+
+        let address = url_alias::normalize_path(requested);
+        if address == "/"
+            || address.chars().count() > 255
+            || address
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
+        {
+            return Err(AddressRefused::NotAPath.into());
+        }
+        let pool = &self.inner.pool;
+        let source = id.map(|id| format!("/item/{id}"));
+        if reserved_path::is_reserved_alias(pool, &address).await?
+            || UrlAlias::taken_by_another(pool, &address, stage, source.as_deref()).await?
+        {
+            return Err(AddressRefused::Taken.into());
+        }
+        Ok(address)
+    }
+
+    /// Make `address`, which [`Self::check_address`] answered, the address of
+    /// `item`, a write already decided and made. Another request may have taken
+    /// it since the check: then the item is saved and has no new address.
+    pub async fn set_address(&self, item: &Item, address: &str) -> Result<()> {
+        let audit = self.inner.audit.get().cloned().unwrap_or_default();
+        crate::services::url_alias::UrlAliasService::new(self.inner.pool.clone(), audit)
+            .set_for_item(item, address)
+            .await
+            .map_err(|e| {
+                let taken = e.chain().any(|c| {
+                    c.downcast_ref::<sqlx::Error>()
+                        .and_then(sqlx::Error::as_database_error)
+                        .is_some_and(|d| d.is_unique_violation())
+                });
+                if taken {
+                    AddressRefused::Taken.into()
+                } else {
+                    e
+                }
+            })?;
+        Ok(())
+    }
+
     /// Set `id`'s own comment override: `"open"`, `"closed"`, `"hidden"`, or
     /// anything else (including `"inherit"`) to clear it back to the type's
     /// own setting (B239). `Ok(None)` when no item answers `id`; the write
@@ -6946,7 +7570,7 @@ impl ItemService {
                 GroupPrefetch::Failed
             }
         };
-        let used = self.media_used_prefetch(items, operation, user).await;
+        let through = self.viewed_through(items, operation, user).await;
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
@@ -6956,7 +7580,7 @@ impl ItemService {
                     user,
                     Some(&groups),
                     stages.as_deref(),
-                    used.as_ref(),
+                    Some(&through),
                 )
                 .await
                 .map(|facts| crate::access::decide_item_access(&facts).allowed);
@@ -7229,7 +7853,7 @@ impl ItemService {
         let kind = if content_only {
             format!(" AND {}", crate::content::kind::listable_predicate())
         } else {
-            format!(" AND kind <> {}", crate::content::kind::MENU_LINK_CODE)
+            format!(" AND {}", crate::content::kind::referable_predicate())
         };
         let pattern = format!(
             "{}%",
@@ -7561,6 +8185,15 @@ impl ItemService {
         // A media item a site's theme prints: its header changed with it.
         if self.theme_prints(|items| items.contains(&id)) {
             crate::theme::choice::announce();
+        }
+    }
+
+    /// Drop the translations `ids` from this server's cache, after the item
+    /// they are of was deleted or moved: they went with it. [`Self::invalidate`]
+    /// of that item tells the other servers.
+    fn forget_translations(&self, ids: &[Uuid]) {
+        for id in ids {
+            self.inner.cache.invalidate(id);
         }
     }
 
@@ -8338,6 +8971,8 @@ mod tests {
                     host_viewable: false,
                     menu_permission: None,
                     target_viewable: false,
+                    original: None,
+                    tile_permission: None,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),

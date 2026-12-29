@@ -347,17 +347,24 @@ impl KernelAiSource {
     pub(crate) const fn entry(self) -> (&'static str, super::ai_switch::AiFeature) {
         use super::ai_switch::AiFeature;
         match self {
-            Self::VisitorChat => ("kernel_chat", AiFeature::VisitorChat),
-            Self::Assistant => ("kernel_assistant", AiFeature::Assistant),
-            Self::WritingAssist => ("trovato_ai", AiFeature::Generation),
-            Self::Search => ("kernel_search", AiFeature::Search),
-            Self::Sentiment => ("kernel_search_sentiment", AiFeature::Search),
-            Self::SemanticFilter => ("kernel_semantic_search", AiFeature::Search),
-            Self::Translate => ("translate", AiFeature::Generation),
+            Self::VisitorChat => (crate::plugin::names::KERNEL_CHAT, AiFeature::VisitorChat),
+            Self::Assistant => (crate::plugin::names::KERNEL_ASSISTANT, AiFeature::Assistant),
+            Self::WritingAssist => (crate::plugin::names::AI, AiFeature::Generation),
+            Self::Search => (crate::plugin::names::KERNEL_SEARCH, AiFeature::Search),
+            Self::Sentiment => (
+                crate::plugin::names::KERNEL_SEARCH_SENTIMENT,
+                AiFeature::Search,
+            ),
+            Self::SemanticFilter => (
+                crate::plugin::names::KERNEL_SEMANTIC_SEARCH,
+                AiFeature::Search,
+            ),
+            Self::Translate => (crate::plugin::names::TRANSLATE, AiFeature::Generation),
         }
     }
 
-    const ALL: [Self; 7] = [
+    /// Every source.
+    pub(crate) const ALL: [Self; 7] = [
         Self::VisitorChat,
         Self::Assistant,
         Self::WritingAssist,

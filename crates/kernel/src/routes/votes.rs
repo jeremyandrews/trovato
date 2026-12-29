@@ -7,18 +7,14 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tower_sessions::Session;
 use uuid::Uuid;
 
 use super::helpers::{get_user_context, require_csrf_header, user_context_for};
 use crate::error::AppError;
 use crate::state::AppState;
-use crate::tap::UserContext;
-use crate::votes::VoteKind;
-use crate::votes::service::{self, VoteError};
-use crate::votes::store::{Ballot, Outcome, Tally};
+use crate::votes::service::{self, Ballots, VoteError, body, write_body};
 
 /// The routes.
 pub fn api() -> super::api::ApiRoutes {
@@ -42,75 +38,18 @@ pub fn api() -> super::api::ApiRoutes {
         )
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Ballots {
-    #[serde(default)]
-    value: Option<f64>,
-    #[serde(default)]
-    reaction: Option<String>,
-}
-
 fn map(e: VoteError) -> AppError {
     match e {
         VoteError::NotFound(what) => AppError::with_status(StatusCode::NOT_FOUND, what),
         VoteError::Anonymous => AppError::unauthorized("Sign in to vote"),
         VoteError::Forbidden(why) => AppError::forbidden(why),
+        VoteError::InsideTap => AppError::forbidden("A vote cannot be cast while one is reported"),
         VoteError::Invalid(why) => AppError::bad_request(why),
         VoteError::RateLimited(_) => {
             AppError::with_status(StatusCode::TOO_MANY_REQUESTS, "Too many votes; slow down")
         }
         VoteError::Internal(e) => AppError::internal(e),
     }
-}
-
-fn body(
-    kind: &VoteKind,
-    target_type: &str,
-    target_id: Uuid,
-    tally: &Tally,
-    mine: Option<&Ballot>,
-) -> Value {
-    let reactions: Value = if kind.reactions.is_empty() {
-        json!({})
-    } else {
-        kind.reactions
-            .iter()
-            .map(|r| {
-                (
-                    r.key.clone(),
-                    json!(tally.reactions.get(&r.key).copied().unwrap_or(0)),
-                )
-            })
-            .collect::<serde_json::Map<_, _>>()
-            .into()
-    };
-    json!({
-        "kind": kind.name,
-        "target_type": target_type,
-        "target_id": target_id,
-        "aggregate": tally.aggregate,
-        "reactions": reactions,
-        "mine": mine,
-    })
-}
-
-/// The answer to a write: the caller's own ballot always, the totals only to
-/// a caller who may read this kind's results.
-fn write_body(
-    ctx: &UserContext,
-    kind: &VoteKind,
-    target_type: &str,
-    target_id: Uuid,
-    outcome: &Outcome,
-    mine: Option<&Ballot>,
-) -> Value {
-    let tally = if ctx.can(&kind.results_permission()) {
-        outcome.tally.clone()
-    } else {
-        Tally::default()
-    };
-    body(kind, target_type, target_id, &tally, mine)
 }
 
 async fn read_votes(

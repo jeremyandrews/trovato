@@ -590,10 +590,13 @@ fn item_create() -> Tool {
             .get("content_type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        // A media create permission passes here too; the tool itself then
-        // decides by the type's kind (`ItemService::may_create_type`).
+        // A media create permission passes here too, and the tile rule's
+        // (BG15 part 13); the tool itself then decides by the type's kind
+        // (`ItemService::may_create_type`).
+        let viewer = crate::access::ViewerFacts::of(user);
         if user.can(&format!("create {kind} content"))
-            || crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user))
+            || crate::access::media::may_create_media(&viewer)
+            || crate::access::tile::manages_tiles_here(&viewer)
         {
             Ok(())
         } else if user.authenticated {

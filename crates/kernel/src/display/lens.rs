@@ -510,14 +510,15 @@ pub fn body_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
         })
 }
 
-/// The type's first image field: the first File field whose name says it
-/// holds images, else its first File field. The image looks draw only the
+/// The type's first image field: the first Media or File field whose name says
+/// it holds images, else its first Media or File field. The image looks draw only the
 /// image files of whichever it is.
 pub fn image_field(fields: &[FieldDefinition]) -> Option<&FieldDefinition> {
     let files = || {
-        fields
-            .iter()
-            .filter(|f| matches!(f.field_type, FieldType::File))
+        fields.iter().filter(|f| {
+            crate::content::file_refs::is_file_field(f)
+                || crate::content::media_field::is_media_field(f)
+        })
     };
     files()
         .find(|f| {
@@ -718,6 +719,8 @@ fn generated_config(lens: &str, fields: &[FieldDefinition]) -> LensConfig {
 
 /// The settings schema's name for a field type, as `field` and `look`
 /// settings name types (`text`, `text_long`, `file`, …).
+// `File` is deprecated for new fields; its values are drawn for all of 1.x.
+#[allow(deprecated)]
 pub fn field_type_name(field_type: &FieldType) -> &'static str {
     match field_type {
         FieldType::Text { .. } => "text",
@@ -737,6 +740,7 @@ pub fn field_type_name(field_type: &FieldType) -> &'static str {
         FieldType::List => "list",
         FieldType::Telephone => "telephone",
         FieldType::DateTime => "datetime",
+        FieldType::Media => "media",
         FieldType::Plugin { .. } => "plugin",
         _ => "other",
     }
@@ -1259,6 +1263,8 @@ pub fn read_lenient(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x.
+#[allow(deprecated)]
 mod tests {
     use super::*;
 

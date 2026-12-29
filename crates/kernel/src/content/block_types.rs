@@ -97,7 +97,7 @@ impl BlockTypeRegistry {
                 "required": ["text"]
             }),
             allowed_formats: vec!["filtered_html".to_string(), "plain_text".to_string()],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
 
         self.register(BlockTypeDefinition {
@@ -112,7 +112,7 @@ impl BlockTypeRegistry {
                 "required": ["text", "level"]
             }),
             allowed_formats: vec!["filtered_html".to_string(), "plain_text".to_string()],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
 
         self.register(BlockTypeDefinition {
@@ -134,7 +134,7 @@ impl BlockTypeRegistry {
                 "required": ["file", "alt"]
             }),
             allowed_formats: vec![],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
 
         self.register(BlockTypeDefinition {
@@ -152,7 +152,7 @@ impl BlockTypeRegistry {
                 "required": ["style", "items"]
             }),
             allowed_formats: vec!["filtered_html".to_string(), "plain_text".to_string()],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
 
         self.register(BlockTypeDefinition {
@@ -167,7 +167,7 @@ impl BlockTypeRegistry {
                 "required": ["text"]
             }),
             allowed_formats: vec!["filtered_html".to_string(), "plain_text".to_string()],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
 
         self.register(BlockTypeDefinition {
@@ -182,7 +182,7 @@ impl BlockTypeRegistry {
                 "required": ["code"]
             }),
             allowed_formats: vec![],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
 
         self.register(BlockTypeDefinition {
@@ -193,7 +193,7 @@ impl BlockTypeRegistry {
                 "properties": {}
             }),
             allowed_formats: vec![],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
 
         self.register(BlockTypeDefinition {
@@ -211,7 +211,7 @@ impl BlockTypeRegistry {
                 "required": ["service", "source"]
             }),
             allowed_formats: vec![],
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
         });
     }
 

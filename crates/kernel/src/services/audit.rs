@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::audit::{SecurityAudit, SecurityEvent};
 
 /// The plugin whose `audit_log` table content rows are written to.
-pub const AUDIT_LOG_PLUGIN: &str = "trovato_audit_log";
+pub const AUDIT_LOG_PLUGIN: &str = crate::plugin::names::AUDIT_LOG;
 
 /// Audit logging service.
 #[derive(Clone)]

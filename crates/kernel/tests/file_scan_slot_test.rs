@@ -48,8 +48,13 @@ const EICAR: &[u8] = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TES
 /// mutex never saw.
 static TURN: SiteLock = SiteLock::new("plugin:test_file_scan");
 
+/// This file's turn, then `test_plugin_api`'s: each test enables that plugin too
+/// and puts its row back at the end, and other targets load it or switch it off.
 async fn take_turn() {
     TURN.hold().await;
+    common::plugin_turns::plugin_status_turn("test_plugin_api")
+        .hold()
+        .await;
 }
 
 /// Set a plugin variable for the test, and remove it (and the call record) after.
@@ -120,14 +125,53 @@ fn policy(on_error: ScanOnError, oversize: ScanOversize, max_bytes: u64) -> File
     }
 }
 
-/// A site whose `file.scan` slot is `setting`, with the scripted providers enabled.
+/// The plugins these tests use.
+const PLUGINS: [&str; 3] = [BYTES, HASH, "test_plugin_api"];
+
+/// A plugins directory that holds only [`PLUGINS`], for the tests of the
+/// slot's own rules. An app compiles every enabled plugin it finds, and the
+/// tests build an app each, one after the other: with the whole `plugins/`
+/// directory each new plugin of the kernel made every one of them slower.
+fn plugins_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for name in PLUGINS {
+        let built = common::project_root().join("plugins").join(name);
+        assert!(
+            built.join(format!("{name}.wasm")).exists(),
+            "'{name}' is not built: ./scripts/ci-build-plugins.sh"
+        );
+        std::os::unix::fs::symlink(built, dir.path().join(name)).unwrap();
+    }
+    dir
+}
+
+/// A site whose `file.scan` slot is `setting`, with the scripted providers
+/// enabled and no plugin but [`PLUGINS`].
 async fn site(setting: &'static str, scan: FileScanConfig) -> TestApp {
+    let plugins = plugins_dir();
+    let path = plugins.path().to_path_buf();
+    let app = site_in(path, setting, scan).await;
+    defer_cleanup(move || async move { drop(plugins) });
+    app
+}
+
+/// [`site`] with every enabled plugin of `plugins/`, as a real site runs them:
+/// for the tests that upload through the routes, where other plugins act too.
+async fn full_site(setting: &'static str, scan: FileScanConfig) -> TestApp {
+    site_in(common::project_root().join("plugins"), setting, scan).await
+}
+
+async fn site_in(
+    plugins: std::path::PathBuf,
+    setting: &'static str,
+    scan: FileScanConfig,
+) -> TestApp {
     let shared = shared_app().await;
-    for name in [BYTES, HASH, "test_plugin_api"] {
+    for name in PLUGINS {
         enable(&shared.db, name).await;
     }
     let app = TestApp::with_config(move |c| {
-        c.plugins_dirs = vec![common::project_root().join("plugins")];
+        c.plugins_dirs = vec![plugins];
         c.slots =
             SlotChoices::from_settings(|k| (k == "SLOT_FILE_SCAN").then(|| setting.to_string()))
                 .unwrap();
@@ -335,7 +379,7 @@ fn assert_refusal(status: StatusCode, body: &Value, path: &str) {
 fn a_clean_file_is_stored_and_its_verdict_recorded() {
     run_test(async {
         take_turn().await;
-        let app = site("plugin:test_file_scan", default_scan()).await;
+        let app = full_site("plugin:test_file_scan", default_scan()).await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
         let name = unique("b321a-clean", "txt");
         forget(&app, &name);
@@ -401,7 +445,7 @@ fn with_the_builtin_provider_nothing_changes() {
 fn an_infected_file_is_refused_on_the_upload_route() {
     run_test(async {
         take_turn().await;
-        let app = site("plugin:test_file_scan", default_scan()).await;
+        let app = full_site("plugin:test_file_scan", default_scan()).await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
         let name = unique("b321a-upload", "txt");
         forget(&app, &name);
@@ -433,7 +477,7 @@ fn an_infected_file_is_refused_on_the_upload_route() {
 fn an_infected_file_is_refused_by_the_block_editor_upload() {
     run_test(async {
         take_turn().await;
-        let app = site("plugin:test_file_scan", default_scan()).await;
+        let app = full_site("plugin:test_file_scan", default_scan()).await;
         app.ensure_plugin_enabled("trovato_block_editor").await;
         // An image cannot carry the string through the metadata stripper, so
         // the scripted provider calls this one infected whatever it holds.
@@ -476,7 +520,7 @@ fn an_infected_file_is_refused_by_the_block_editor_upload() {
 fn an_infected_file_is_refused_by_a_plugin_multipart_route() {
     run_test(async {
         take_turn().await;
-        let app = site("plugin:test_file_scan", default_scan()).await;
+        let app = full_site("plugin:test_file_scan", default_scan()).await;
         app.ensure_plugin_enabled("test_plugin_api").await;
         set_var(&app.db, BYTES, "verdict", "eicar").await;
         let name = unique("b321a-plugin", "txt");

@@ -167,6 +167,48 @@ host_interfaces = ["logging"]  # Absent table: no host interface at all
 | `[config.settings.<key>]` | No | One setting an operator sets on this plugin's own admin screen, declared through the shared settings schema and stored under `plugin.{plugin}.{key}` (API 0.107). See [Settings](#settings) |
 | `[[config.settings_constraints]]`, `[config].settings_summary` | No | Rules between the declared settings, and the sentence shown above Save. See [Settings](#settings) |
 
+### Plugin names
+
+A plugin's name is its identity: its status, its migrations, its settings, its
+permissions and its queue jobs are kept under it. So a name belongs to one
+plugin, and a plugin whose name breaks a rule below **does not load**. Nothing
+else stops: the server starts, the other plugins run, and what the plugin stored
+stays. **Plugins** (`/admin/plugins`), `trovato plugin list` and the log say why.
+
+- The name is 2 to 40 lowercase letters, digits and underscores, starting with a
+  letter: `[a-z][a-z0-9_]{1,39}`.
+- The directory is called `<name>`, the manifest in it `<name>.info.toml`, and the
+  manifest says `name = "<name>"`. Case counts, on every file system.
+- It is not a name the kernel uses for itself: `kernel`, `core`, `system`, `admin`,
+  `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
+  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
+  `reports`, `structure`, `v1`, or anything that starts with `_` or
+  `kernel_`. No setting allows one.
+- It does not start with `trovato_` or `test_`, and is not `ritrovo_importer`,
+  unless the plugin is in the **first** directory of `PLUGINS_DIR`, the one with
+  the plugins that ship with Trovato. The kernel gives several of those names a
+  table, a path or a feature that no other plugin has.
+- No other directory on `PLUGINS_DIR` has a manifest with that name, also not a
+  backup copy. When two do, neither loads.
+
+An operator who means to replace a shipped plugin, or to run a copy with such a
+name from another directory, lists the name in `PLUGIN_OVERRIDES`, comma
+separated. The plugin then loads from there, and of two copies the later
+directory on `PLUGINS_DIR` wins. The setting is the operator's word that this
+code may act as that plugin, with everything the kernel gives the name.
+
+```sh
+PLUGINS_DIR=/app/plugins:/srv/site-plugins
+PLUGIN_OVERRIDES=trovato_blog
+```
+
+A link to a directory counts where the link is, not where it points. A directory
+that the path reaches twice under one name is one plugin.
+
+`trovato plugin check` applies the rules to `PLUGINS_DIR` and `PLUGIN_OVERRIDES`
+without a database, prints each plugin that would not load, and fails when there
+is one.
+
 ### Configuration Tables
 
 A table your migrations create that holds site configuration (a list of
@@ -703,7 +745,7 @@ See [Field kinds a plugin declares](#field-kinds-a-plugin-declares).
 | `tap_item_view_alter` | | | Declared in the WIT, not called by the kernel yet |
 | `tap_item_presave` | `{item_type, title, fields, status}` | `{"fields": {...}}` or `{}` | Before a create or update is written: the one tap that can change a write. Returned fields are merged into the item, last plugin wins per field |
 | `tap_item_insert` | the created item | ignored | Notification after the row exists. It cannot refuse the write, and what it returns, an error included, is logged at most and never read |
-| `tap_item_update` | the updated item | ignored | Notification after the update, as `tap_item_insert` |
+| `tap_item_update` | the updated item | ignored | Notification after the update, as `tap_item_insert`. Also after a translation of the item was saved or removed: on the screen, by a plugin, or by a config import that changed it, which runs as the background `system` account |
 | `tap_item_update_index` | the saved item | ignored | Notification after a create or update, for a plugin that keeps its own index |
 | `tap_item_delete` | the item being deleted | ignored | Notification before the row is removed. It cannot abort the delete |
 | `tap_item_access` | `ItemAccessInput` | `AccessResult` | Control item visibility |
@@ -820,7 +862,12 @@ Uninstall drops only the tables the plugin's applied migrations created that
 no kernel migration and no other plugin's migrations create, without
 `CASCADE`; it is refused before anything runs when those tables cannot be
 known (the plugin's files are gone, or a migration file is missing from its
-manifest or cannot be read). Use these taps to set up what the plugin needs
+manifest or cannot be read). It also takes the plugin's permissions from every
+role, on hosted sites too, and frees their names
+([Defining Permissions](#defining-permissions)); a permission of a content type
+that is still there stays with its roles, and one of a shipped plugin's with the
+`system` roles. Enabling the plugin again gives a role back only what the plugin's
+own migrations grant. Use these taps to set up what the plugin needs
 when it is turned on, to stop timers and release what it holds when it is
 turned off, and to remove its settings when it is uninstalled (its tables the
 kernel drops itself). None is given a user.
@@ -928,7 +975,8 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Boolean | `FieldType::Boolean` | True/false |
 | Date | `FieldType::Date` | Date value |
 | Email | `FieldType::Email` | Email address |
-| File | `FieldType::File` | File upload |
+| Media | `FieldType::Media` | Media items (images, documents, video, audio): a media item id string, or an array of them when the cardinality is not 1, stored and filtered exactly as a `RecordReference`. `settings.media_types` lists the media types it takes (none for every type) and `settings.image_style` names the image style its images are drawn through. Every write refuses an id that is no media item of an allowed type, of the item's site, that the writer may view. See [The Media field](media.md#the-media-field). Added in 0.108. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| File | `FieldType::File` | File upload. **Deprecated** for new fields since 0.108: use `Media`. Its values are written, served and drawn as before for all of 1.x, and the kind is removed in 2.0. A plugin that still declares one compiles with a warning; `#[allow(deprecated)]` on the declaration silences it |
 | Reference | `FieldType::RecordReference(target_type)` | Reference to another item, of one content type |
 | Category reference | `FieldType::CategoryReference(category_id)` | Tags of one category: a JSON array of tag uuid strings, whatever the cardinality. Every write refuses a value that is not a tag of that category. Added in B72 (0.105.0). `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Since 0.108 a value may name an item in place of an address: `{"target_item": "<uuid>"}`, with the same `title` and `new_tab`. See [Links that name an item](#links-that-name-an-item). Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
@@ -1326,6 +1374,13 @@ host::log("info", "my_plugin", "Processing item");
 host::log("error", "my_plugin", "Something went wrong");
 ```
 
+The second argument is ignored: the line carries the name the kernel knows the
+plugin by. It stays so that plugins already built keep working. A message is one
+line of at most 8 KB. A longer one is cut and ends in `[cut: 12000 bytes]`, with
+the length it had. A line break or another control character is written out
+(`\n`, `\u{1b}`), and `plugin=` in a message as `plugin\=`, so nothing a plugin
+logs reads as another plugin's line.
+
 ### Persistent Variables
 
 Store configuration that persists across requests:
@@ -1563,6 +1618,12 @@ let moved = host::save_item(&json!({ "id": id, "stage": "curated" }))?;
 let judged = item.current_revision_id;
 let verdict = host::save_item(&json!({ "id": id, "status": 1, "expected_revision_id": judged }))?;
 
+// Give an item its web address, on a create or an update, as the item form's
+// address field does: a path on the item's stage and in its language. A kernel
+// path or another page's address is `ERR_ITEM_ADDRESS_TAKEN`, and what is no
+// path `ERR_ITEM_INVALID_FIELDS`, both before anything is written.
+let named = host::save_item(&json!({ "id": id, "address": "/my-topic" }))?;
+
 // Delete: `Err(ERR_ITEM_NOT_FOUND)` when no item has that id.
 host::delete_item(&id)?;
 
@@ -1662,6 +1723,21 @@ and a definition carries at most 32 filters, 8 sorts and 3 relationships.
 From cron or a queue worker an item query needs `item_background`. Every error
 code is in [plugin-error-codes.md](plugin-error-codes.md#query-errors), and
 the design is [plugin-query-surface.md](design/plugin-query-surface.md).
+
+Two columns of an item query are not in the `item` table. `comment_count` is
+how many comments a visitor of the item sees. `last_activity` is when the item
+was last changed or, if later, when the newest of those comments was made, so a
+"recent posts" list sorts by it instead of reading comments:
+`"sorts": [{"field": "last_activity", "direction": "desc"}]`. Either can be a
+field, a sort or a filter; `last_activity` is returned only when `fields` names
+it.
+
+An item query lists content. `"kinds": ["comment"]` lists comments instead: their
+`host_id` is the item each is on, `created` when it was made and `fields.body` its
+text. The reader gets the comments the item's own page would show them: published,
+on an item they may view, and under no deleted comment. Ask for them alone: beside
+`content` they are left out. A filter or an `exists` on
+`host_id` narrows them to one item, or to the items of one group.
 
 `filter_groups` add `or` (and nested `and`) to a definition, at most three deep.
 Every grouped filter counts toward the 32. Over the plugin's own table,
@@ -2118,6 +2194,33 @@ fn tap_perm() -> Vec<PermissionDefinition> {
 ```
 
 <!-- /guard -->
+
+A role holds a permission by its name alone, so a name belongs to one plugin:
+the first that declared it on the site. Choose names that say which plugin they
+are for (`approve payments`, not `approve`). Another plugin that declares the
+name is refused that permission and keeps its others. The log and
+`/admin/plugins` ("Declarations dropped at startup") say which plugin was
+refused what, and why.
+
+- The name stays the owner's while the owner is disabled, fails to load or is
+  gone from the disk, and when it no longer declares the permission but a role
+  still holds it.
+- Uninstalling the owner (`trovato plugin uninstall <name>`) takes its
+  permissions from every role, on hosted sites too, and frees their names.
+- A permission of a plugin that ships with Trovato is that plugin's even where
+  it was never enabled.
+- The kernel's own permissions are no plugin's. Neither are the ones it reads for
+  a content type or field of the network's that another plugin or an administrator
+  added (`edit page content`, `edit any page`, `view field page body`), for a text format
+  (`use full_html`), for a vote kind, or for a moderation workflow
+  (`use <workflow> transition <transition>`). A plugin may declare the ones of a
+  content type it added itself, and may ask for any of the kernel's in a tool
+  without declaring it. (A hosted site's own content types are not looked at: a
+  member of one site must not decide what a plugin may declare.)
+
+A shipped plugin's permissions are listed in
+`crates/kernel/src/plugin/shipped_permissions.rs`, which also says how to move or
+rename one. A test compares the list with what the plugins declare.
 
 For plugins with multiple content types, use the `crud_for_type` helper to generate
 standard create/edit/delete permissions matching the kernel's fallback format:
@@ -2734,6 +2837,10 @@ let affected = host::execute_raw(
 )?;
 ```
 
+A statement that lists content from `item` says `kind = 0`: the indexes that serve
+listings hold no translations, and PostgreSQL uses one only where the statement
+itself leaves them out.
+
 A plugin that lists items it found with `query_raw` must filter them before it
 shows a title, a link or a count: pass the ids to
 `host::visible_items(&ids, "view")`, which returns the ones the current viewer
@@ -2872,8 +2979,8 @@ if host::invoke_caller().as_deref() != Some("payments") {
 ```
 
 `invoke_caller` is the direct caller, so in a chain from A to B to C, C sees B.
-It is `None` in a tap the kernel dispatched. The kernel sets it, so the callee
-cannot be told a different name.
+It is `None` in a tap the kernel dispatched, and the caller's name in a tap
+reached through `invoke`. The kernel sets it: nothing the caller sends changes it.
 
 ---
 
@@ -3337,6 +3444,27 @@ terms from site-wide vocabularies only. Either way, suggestions go only to a use
 who may edit the field.
 
 ---
+
+### Tags of the site's own vocabularies
+
+The same interface finds and adds tags, in the site's own vocabularies and in
+those of the owners the plugin declares. No plugin reads the tag tables.
+
+```rust
+use trovato_sdk::types::{AddTagRequest, FindTagsRequest};
+
+// By id, slug or label; a label matches whatever its case.
+let tags = host::find_tags(&FindTagsRequest::new("topics").slugs(["rust"]))?;
+// As the acting user. The tag there is, or a new one.
+let added = host::add_tag(&AddTagRequest::new("topics", "Garbage collection"))?;
+let (id, new) = (&added.tag.id, added.created);
+```
+
+Finding needs no permission, as a term's page needs none. Adding is decided as
+the add-term screen decides it: the user holds `administer categories`, or, for
+a vocabulary of the site's own, `create category terms`; else `-93`. The new tag
+is audited, clears the caches and runs `tap_categories_term_insert` as one added on
+the screen does. The workflow stages are never reached.
 
 ## Page builder components
 
@@ -3827,7 +3955,7 @@ The kernel automatically loads plugins on startup:
 
 ### Enabling/Disabling
 
-Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded. A disabled plugin is uninstalled with the Uninstall button at `/admin/plugins` or `trovato plugin uninstall <name>`, which drops the tables its migrations created; it is refused while the plugin is enabled. Each of these calls the plugin's lifecycle tap ([Plugin Lifecycle](#plugin-lifecycle)).
+Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded. A disabled plugin is uninstalled with the Uninstall button at `/admin/plugins` or `trovato plugin uninstall <name>`, which drops the tables its migrations created and takes its permissions from every role; it is refused while the plugin is enabled. Each of these calls the plugin's lifecycle tap ([Plugin Lifecycle](#plugin-lifecycle)).
 
 ---
 

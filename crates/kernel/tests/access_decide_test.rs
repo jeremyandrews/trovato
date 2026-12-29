@@ -2,9 +2,10 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 80 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 99 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
-//! eleven by the menu link rule),
+//! eleven by the menu link rule, nine by the tile rule, ten by the translation
+//! rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
 //! assistant reads the same file, so the facts' JSON is part of the
@@ -16,8 +17,8 @@
 use serde::Deserialize;
 use trovato_kernel::access::{
     AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupRoleFacts, GroupStanding,
-    GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
-    Standing, ViewerFacts, decide_item_access,
+    GroupTypeFacts, ItemFacts, Membership, OriginalFacts, PluginVerdict, StageFacts,
+    StageVisibilityFact, Standing, ViewerFacts, decide_item_access,
 };
 use trovato_kernel::group::RoleScope;
 use uuid::Uuid;
@@ -44,7 +45,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 80, "the fixture holds 80 cases");
+    assert_eq!(cases.len(), 99, "the fixture holds 99 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -107,6 +108,13 @@ fn the_cases_reach_every_step_but_none() {
         AccessStep::LinkAdminister,
         AccessStep::LinkFollow,
         AccessStep::LinkDeny,
+        AccessStep::TileAdminister,
+        AccessStep::TileDeny,
+        AccessStep::TranslationPublished,
+        AccessStep::TranslationEdit,
+        AccessStep::TranslationTranslate,
+        AccessStep::TranslationDelete,
+        AccessStep::TranslationDeny,
     ] {
         assert!(
             reached.contains(&format!("{step:?}")),
@@ -223,6 +231,8 @@ fn every_variant_round_trips_through_json() {
                 host_viewable: false,
                 menu_permission: None,
                 target_viewable: false,
+                original: None,
+                tile_permission: None,
             },
             stage,
             groups,
@@ -264,15 +274,16 @@ fn an_item_without_a_kind_is_content() {
     assert_eq!(parsed, cases[0].facts);
 }
 
-/// Every kind but content, media, comment and menu link is denied at the Kind
-/// step, whatever the viewer holds, unless the administrator asks; content is
-/// decided as before. Media (kind 5), comments (kind 1) and menu links (kind 7)
-/// have their own rules, below.
+/// Every kind but content, media, comment, menu link, tile and translation is
+/// denied at the Kind step, whatever the viewer holds, unless the administrator
+/// asks; content is decided as before. Media (kind 5), comments (kind 1), menu
+/// links (kind 7), tiles (kind 6) and translations (kind 8) have their own
+/// rules, below.
 #[test]
-fn the_kind_step_closes_every_kind_but_content_media_and_comment() {
+fn the_kind_step_closes_every_kind_but_content_media_comment_and_tile() {
     let (_, cases) = cases();
     for case in &cases {
-        for kind in [2_i16, 3, 4, 6, 42] {
+        for kind in [2_i16, 3, 4, 42] {
             let mut facts = case.facts.clone();
             facts.item.kind = kind;
             let got = decide_item_access(&facts);
@@ -471,4 +482,148 @@ fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
             }
         }
     }
+}
+
+/// A tile item (kind 6) is decided by the tile rule alone (BG15 part 13):
+/// every case's facts, as a tile item, are allowed only to the administrator
+/// and to a holder of the permission the facts name as the one that opens
+/// the tile screens here (`administer site tiles` or `administer site`; none
+/// for a tile of another site), for view, create, update and delete; no content grant, group, plugin answer or
+/// authorship reaches it. The stage step holds for it as for content.
+#[test]
+fn a_tile_item_is_decided_by_the_tile_rule_alone() {
+    let (_, cases) = cases();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 6) {
+        for (here, extra) in [None, Some("administer site tiles"), Some("administer site")]
+            .into_iter()
+            .flat_map(|here| {
+                [None, Some("administer site tiles"), Some("administer site")]
+                    .map(move |extra| (here, extra))
+            })
+        {
+            let mut facts = case.facts.clone();
+            facts.item.kind = 6;
+            facts.item.tile_permission = here.map(str::to_string);
+            facts
+                .viewer
+                .permissions
+                .retain(|p| p != "administer site tiles" && p != "administer site");
+            if let Some(p) = extra {
+                facts.viewer.permissions.push(p.to_string());
+            }
+            let got = decide_item_access(&facts);
+            let stage_open = !matches!(facts.stage, StageFacts::Missing)
+                && !(matches!(
+                    facts.stage,
+                    StageFacts::Found {
+                        visibility: StageVisibilityFact::Internal,
+                        ..
+                    }
+                ) && !facts.viewer.authenticated);
+            let operation = matches!(
+                facts.operation.as_str(),
+                "view" | "create" | "update" | "edit" | "delete"
+            );
+            let expected = if facts.viewer.admin {
+                AccessDecision {
+                    allowed: true,
+                    step: AccessStep::Bypass,
+                }
+            } else if stage_open && operation && extra.is_some() && extra == here {
+                AccessDecision {
+                    allowed: true,
+                    step: AccessStep::TileAdminister,
+                }
+            } else {
+                AccessDecision {
+                    allowed: false,
+                    step: AccessStep::TileDeny,
+                }
+            };
+            assert_eq!(
+                got, expected,
+                "{} as a tile with {extra:?} where {here:?} opens the tile screens",
+                case.name
+            );
+        }
+    }
+}
+
+/// A translation (kind 8) is decided by the translation rule alone. Every case's
+/// facts are read as a translation, for each thing the viewer may do with the
+/// original, by a viewer with and without `translate content`: the administrator
+/// is allowed, and anybody else views, writes and deletes the translation as they
+/// may view, translate and delete the original. No content grant, group,
+/// authorship or plugin answer reaches it, and the stage step holds for it as for
+/// content.
+#[test]
+fn a_translation_is_decided_by_the_translation_rule_alone() {
+    let (_, cases) = cases();
+    let mut allowed_by = std::collections::BTreeSet::new();
+    for case in cases.iter().filter(|c| c.facts.item.kind != 8) {
+        for bits in 0..64_u8 {
+            let bit = |n: u8| bits & (1 << n) != 0;
+            let original = OriginalFacts {
+                content: bit(0),
+                viewable: bit(1),
+                editable: bit(2),
+                deletable: bit(3),
+            };
+            let (published, translator) = (bit(4), bit(5));
+            for operation in ["view", "create", "edit", "update", "delete", "publish"] {
+                let mut facts = case.facts.clone();
+                facts.operation = operation.to_string();
+                facts.item.kind = 8;
+                facts.item.published = published;
+                facts.item.original = Some(original);
+                if translator {
+                    facts
+                        .viewer
+                        .permissions
+                        .push("translate content".to_string());
+                }
+                let stage_closed = facts.stage == StageFacts::Missing
+                    || (matches!(
+                        facts.stage,
+                        StageFacts::Found {
+                            visibility: StageVisibilityFact::Internal,
+                            ..
+                        }
+                    ) && !facts.viewer.authenticated);
+                let writes = if original.editable {
+                    AccessStep::TranslationEdit
+                } else if original.content && original.viewable && translator {
+                    AccessStep::TranslationTranslate
+                } else {
+                    AccessStep::TranslationDeny
+                };
+                let step = match operation {
+                    _ if facts.viewer.admin => AccessStep::Bypass,
+                    _ if stage_closed => AccessStep::TranslationDeny,
+                    "view" if published && original.viewable => AccessStep::TranslationPublished,
+                    "view" | "create" | "edit" | "update" => writes,
+                    "delete" if original.deletable => AccessStep::TranslationDelete,
+                    _ => AccessStep::TranslationDeny,
+                };
+                let allowed = step != AccessStep::TranslationDeny;
+                assert_eq!(
+                    decide_item_access(&facts),
+                    AccessDecision { allowed, step },
+                    "{} as a translation, {operation}, {original:?}, published {published}, \
+                     translator {translator}",
+                    case.name
+                );
+                allowed_by.insert(format!("{step:?}"));
+                // An original that could not be read opens nothing.
+                facts.item.original = None;
+                let unread = decide_item_access(&facts);
+                assert_eq!(unread.allowed, facts.viewer.admin, "{}", case.name);
+            }
+        }
+    }
+    assert_eq!(
+        allowed_by.len(),
+        6,
+        "every answer was reached: {allowed_by:?}"
+    );
 }

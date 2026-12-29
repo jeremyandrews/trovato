@@ -560,10 +560,11 @@ impl Stage {
     /// refusal is a raw constraint error naming a constraint instead of a count.
     /// Pending revisions are counted too: their pointers are `RESTRICT` like
     /// the rest, and a stage holding one keeps unpublished edits that a
-    /// delete must not drop.
+    /// delete must not drop. A translation is on a stage only beside its
+    /// original, which is counted.
     pub async fn reference_counts(pool: &PgPool, id: Uuid) -> Result<StageReferences> {
         let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1), \
+            "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind <> 8), \
                     (SELECT COUNT(*) FROM url_alias WHERE stage_id = $1), \
                     (SELECT COUNT(*) FROM menu_link WHERE stage_id = $1), \
                     (SELECT COUNT(*) FROM tile WHERE stage_id = $1), \

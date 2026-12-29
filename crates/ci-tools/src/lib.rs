@@ -30,10 +30,18 @@
 //!   file by hand, and names the command beside a changed generated file
 //!   ([`shared_files`]); it never fails.
 //!
+//! And one that decides rather than checks: `ci-changed-jobs`, whether a pull
+//! request needs the Coverage job and the theme checks ([`changed_jobs`]).
+//!
+//! And one that is only a unit test, on the repository's own files:
+//! `database_role`, that no CI job or Compose file connects as a superuser.
+//!
 //! Nothing here ships: the crate is not a default member, and no release
 //! build or image builds it.
 
 pub mod cache_env;
+pub mod changed_jobs;
+pub mod database_role;
 pub mod flake_gate;
 pub mod flake_lint;
 pub mod image_registries;

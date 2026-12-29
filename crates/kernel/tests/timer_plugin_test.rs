@@ -407,6 +407,10 @@ const FIXTURE_LOCK: i64 = 0x0040_0000_0001;
 /// An app that loads scheduled publishing, alone, from a directory of its
 /// own, enabled before boot so its taps are registered.
 async fn publisher_app() -> common::TestApp {
+    common::plugin_turns::in_plugin_status_turns(&[PUBLISHER], publisher_app_in_turn()).await
+}
+
+async fn publisher_app_in_turn() -> common::TestApp {
     let source = plugins_dir().join(PUBLISHER);
     let dir = std::env::temp_dir().join(format!("trovato-b278-{}", Uuid::new_v4().simple()));
     let target = dir.join(PUBLISHER);
@@ -752,13 +756,10 @@ fn a_failed_scheduled_publish_keeps_its_date_and_is_tried_again() {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        // Lift the refusal before the retry.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP TRIGGER {function} ON item"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap();
+        // No attempt runs from here until the refusal is lifted: each one takes
+        // the date off the item before its save fails and puts it back after, so
+        // a read during a retry would miss it.
+        stop(token, handle).await;
         let error = failed.last_error.clone().unwrap();
         assert!(error.contains("its date is kept"), "{error}");
         assert_eq!(failed.status, "scheduled", "to be tried again, not done");
@@ -768,13 +769,20 @@ fn a_failed_scheduled_publish_keeps_its_date_and_is_tried_again() {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        // Read well before the retry (a second away) could take it again.
         assert_eq!(
             date,
             Some(json!(publish_at)),
             "the date is back on the item"
         );
+        // Lift the refusal, then let the retry publish it.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER {function} ON item"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
 
+        let (token, handle) = start(&timers);
         let until = tokio::time::Instant::now() + Duration::from_secs(15);
         while item_status(&pool, item.id).await == 0 && tokio::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;

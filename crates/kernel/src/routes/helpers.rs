@@ -1723,7 +1723,7 @@ pub async fn breadcrumb_trail(
         // A translated title lives in the content translation plugin's table,
         // which exists only where that plugin is on.
         let translate_to = (language != state.default_language()
-            && state.is_plugin_enabled("trovato_content_translation"))
+            && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION))
         .then_some(language);
         let pages = crate::models::UrlAlias::pages_at_aliases(
             state.db(),
@@ -2046,28 +2046,16 @@ pub async fn available_translations(
 
 /// Apply a translation overlay to an item's title and fields.
 ///
-/// If a translation exists for `language`, the item's title is replaced
-/// (when the translated title is non-empty) and translated JSONB fields
-/// are merged into the item's existing fields. Errors are logged and
-/// silently ignored so the caller falls back to the default language.
+/// If a translation exists for `language`, its words are put over the item's
+/// ([`crate::content::translation::overlay`]). Errors are logged and ignored,
+/// so the caller falls back to the default language.
 pub async fn apply_translation_overlay(
     items: &crate::content::ItemService,
     item: &mut crate::models::Item,
     language: &str,
 ) {
     match items.load_translation(item.id, language).await {
-        Ok(Some(translation)) => {
-            if !translation.title.is_empty() {
-                item.title = translation.title;
-            }
-            if let Some(translated_fields) = translation.fields.as_object()
-                && let Some(item_fields) = item.fields.as_object_mut()
-            {
-                for (key, value) in translated_fields {
-                    item_fields.insert(key.clone(), value.clone());
-                }
-            }
-        }
+        Ok(Some(translation)) => crate::content::translation::overlay(item, &translation),
         Ok(None) => {}
         Err(e) => {
             tracing::warn!(

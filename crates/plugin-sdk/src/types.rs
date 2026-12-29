@@ -249,6 +249,15 @@ pub enum FieldType {
     Float,
     Boolean,
     RecordReference(String),
+    /// A file, named by its id.
+    ///
+    /// Use [`FieldType::Media`] for a new field: it names a media item, which
+    /// has the file, its alternative text and its own access rule. A `File`
+    /// value keeps working, and keeps its shape, for all of 1.x.
+    #[deprecated(
+        note = "use `FieldType::Media` for new fields; `File` values keep working for all of 1.x, \
+                and the variant is removed in 2.0"
+    )]
     File,
     Date,
     Email,
@@ -335,6 +344,23 @@ pub enum FieldType {
     /// Added in the next release. Additive: a plugin that matches on
     /// `FieldType` needs a `_` arm or this one.
     DateTime,
+    /// Media items (an image, a document, a video, audio, a remote video), each
+    /// named by its id.
+    ///
+    /// Storage format: a media item's id as a JSON string, or an array of them
+    /// when the field's cardinality is not 1, exactly as a `RecordReference`,
+    /// so the JSON API, gathers and plugins read it like any reference. Every
+    /// write is checked: a value the write adds must be a media item of the
+    /// site, of a type the field allows, that the writer may view.
+    ///
+    /// Two settings (`FieldDefinition::settings`), both optional: `media_types`,
+    /// the machine names of the media types the field takes (none or an empty
+    /// array: every type), and `image_style`, the image style its images are
+    /// drawn through.
+    ///
+    /// Added in the next release. Additive: a plugin that matches on
+    /// `FieldType` needs a `_` arm or this one.
+    Media,
     /// A kind of field a plugin declares (an address, a geographic point, a
     /// rating scale): `kind` is `<plugin machine name>:<name>`, and the
     /// kernel looks up its parts in the declaring plugin's [`FieldKind`]
@@ -3769,6 +3795,106 @@ pub fn assert_tools_describe_without_changing_anything<S, H, O>(
 }
 
 // =============================================================================
+// Votes (BG172): `vote` host interface
+// =============================================================================
+
+/// What a plugin sends `vote::cast` and `vote::retract`: the kind, the target
+/// and, to cast, the ballot. The voter is always the acting user.
+///
+/// `#[non_exhaustive]`: build it with [`VoteRequest::item`] or
+/// [`VoteRequest::comment`] and a setter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteRequest {
+    /// The vote kind, `<name>` of `vote_kind.<name>`.
+    pub kind: String,
+    /// `item` or `comment`.
+    pub target_type: String,
+    pub target_id: String,
+    /// Stars, or -1 or 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// The key of one of the kind's reactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<String>,
+}
+
+impl VoteRequest {
+    fn on(kind: impl Into<String>, target_type: &str, id: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            target_type: target_type.to_string(),
+            target_id: id.into(),
+            value: None,
+            reaction: None,
+        }
+    }
+
+    /// A vote of `kind` on the item `id`.
+    pub fn item(kind: impl Into<String>, id: impl Into<String>) -> Self {
+        Self::on(kind, "item", id)
+    }
+
+    /// A vote of `kind` on the comment `id`.
+    pub fn comment(kind: impl Into<String>, id: impl Into<String>) -> Self {
+        Self::on(kind, "comment", id)
+    }
+
+    /// Cast this many stars, or -1 or 1.
+    #[must_use]
+    pub fn value(mut self, value: f64) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    /// Cast this reaction.
+    #[must_use]
+    pub fn reaction(mut self, reaction: impl Into<String>) -> Self {
+        self.reaction = Some(reaction.into());
+        self
+    }
+}
+
+/// One vote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteBallot {
+    /// Stars, -1 or 1, or 1 for a reaction.
+    pub value: f64,
+    #[serde(default)]
+    pub reaction: Option<String>,
+}
+
+/// The totals of one target and kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteTotals {
+    pub count: i64,
+    pub sum: f64,
+    pub average: f64,
+    pub bayesian: f64,
+}
+
+/// What `vote::cast` and `vote::retract` return.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VoteAnswer {
+    pub kind: String,
+    pub target_type: String,
+    pub target_id: String,
+    /// `None` when nobody has voted, and for a user without `view <kind>
+    /// results`.
+    #[serde(default)]
+    pub aggregate: Option<VoteTotals>,
+    /// Votes per reaction, all zero for that user.
+    #[serde(default)]
+    pub reactions: std::collections::BTreeMap<String, i64>,
+    /// The acting user's vote now.
+    #[serde(default)]
+    pub mine: Option<VoteBallot>,
+}
+
+// =============================================================================
 // Owned vocabularies (B108): `vocabulary` host interface and
 // `tap_vocabulary_owner_access`
 // =============================================================================
@@ -3856,6 +3982,123 @@ pub struct Vocabulary {
     pub owner_type: Option<String>,
     #[serde(default)]
     pub owner_id: Option<String>,
+}
+
+/// What a plugin sends `vocabulary::find-tags`: which tags of one vocabulary.
+/// A tag that has any of the ids, slugs or labels is found.
+///
+/// `#[non_exhaustive]`: build it with [`FindTagsRequest::new`] and the setters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct FindTagsRequest {
+    /// The vocabulary's machine name.
+    pub vocabulary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slugs: Vec<String>,
+    /// Matched whatever their case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+}
+
+impl FindTagsRequest {
+    /// Nothing yet, of `vocabulary`.
+    pub fn new(vocabulary: impl Into<String>) -> Self {
+        Self {
+            vocabulary: vocabulary.into(),
+            ids: Vec::new(),
+            slugs: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    /// Find the tags with these ids.
+    #[must_use]
+    pub fn ids(mut self, ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.ids = ids.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Find the tags with these slugs.
+    #[must_use]
+    pub fn slugs(mut self, slugs: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.slugs = slugs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Find the tags with these labels, whatever their case.
+    #[must_use]
+    pub fn labels(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.labels = labels.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+/// What a plugin sends `vocabulary::add-tag`.
+///
+/// `#[non_exhaustive]`: build it with [`AddTagRequest::new`] and the setters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AddTagRequest {
+    /// The vocabulary's machine name.
+    pub vocabulary: String,
+    pub label: String,
+    /// Lowercase letters, digits and hyphens. The kernel makes one from the
+    /// label when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl AddTagRequest {
+    /// A tag labelled `label` in `vocabulary`.
+    pub fn new(vocabulary: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            vocabulary: vocabulary.into(),
+            label: label.into(),
+            slug: None,
+            description: None,
+        }
+    }
+
+    /// Choose the slug.
+    #[must_use]
+    pub fn slug(mut self, slug: impl Into<String>) -> Self {
+        self.slug = Some(slug.into());
+        self
+    }
+
+    /// Set the description.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+/// A tag as `vocabulary::find-tags` returns it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Tag {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// What `vocabulary::add-tag` returns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AddedTag {
+    #[serde(flatten)]
+    pub tag: Tag,
+    /// Whether this call added it: false when the vocabulary had one under the
+    /// label.
+    pub created: bool,
 }
 
 /// What the kernel sends `tap_vocabulary_owner_access` when a request reaches
@@ -4062,6 +4305,8 @@ mod tests {
     /// `check_json`, `type_name`) and `content::form` (`widget`), then add it
     /// here.
     #[test]
+    // `File` is deprecated and still a kind the kernel handles.
+    #[allow(deprecated)]
     fn every_field_kind_is_handled_by_the_kernel() {
         fn handled(kind: &FieldType) {
             match kind {
@@ -4082,6 +4327,7 @@ mod tests {
                 | FieldType::List
                 | FieldType::Telephone
                 | FieldType::DateTime
+                | FieldType::Media
                 | FieldType::Plugin { .. } => {}
             }
         }
@@ -4090,6 +4336,7 @@ mod tests {
         handled(&FieldType::List);
         handled(&FieldType::Telephone);
         handled(&FieldType::DateTime);
+        handled(&FieldType::Media);
         handled(&FieldType::Plugin {
             kind: "plugin:kind".into(),
         });

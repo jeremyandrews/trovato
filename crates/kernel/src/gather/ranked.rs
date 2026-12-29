@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 /// The name of the semantic provider, which is the name of the plugin that
 /// supplies it.
-pub const SEMANTIC_PROVIDER: &str = "trovato_semantic";
+pub const SEMANTIC_PROVIDER: &str = crate::plugin::names::SEMANTIC;
 
 /// What the usage log records a semantic filter's query embedding as.
 const SEMANTIC_SEARCH_USAGE_SOURCE: &str = KernelAiSource::SemanticFilter.entry().0;

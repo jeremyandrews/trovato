@@ -409,6 +409,9 @@ impl Default for UserContext {
     }
 }
 
+/// The running state, while there is one.
+pub(crate) type VoteState = Arc<dyn Fn() -> Option<crate::state::AppState> + Send + Sync>;
+
 /// Services available to plugins during tap execution.
 ///
 /// Services are shared via Arc for efficient cloning into each Store.
@@ -515,6 +518,13 @@ pub struct RequestServices {
     pub(crate) doc_convert_service:
         Arc<std::sync::OnceLock<std::sync::Weak<crate::services::doc_convert::DocConvertService>>>,
 
+    /// The running state, for the `vote` host interface and for nothing else: a
+    /// vote is decided by `votes::service`, the same code the REST routes run,
+    /// and it needs the comments, the limiter and the dispatcher at once. The
+    /// closure holds the state weakly, for the reason [`Self::item_service`] is
+    /// weak.
+    pub(crate) vote_state: Arc<std::sync::OnceLock<VoteState>>,
+
     /// The site's rate limiter, for the per-plugin `mail` bucket.
     ///
     /// Carried on **every** dispatch path rather than only the request one,
@@ -563,6 +573,7 @@ impl RequestServices {
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
             doc_convert_service: Arc::new(std::sync::OnceLock::new()),
+            vote_state: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -594,6 +605,7 @@ impl RequestServices {
             group_service: Arc::new(std::sync::OnceLock::new()),
             geo_service: Arc::new(std::sync::OnceLock::new()),
             doc_convert_service: Arc::new(std::sync::OnceLock::new()),
+            vote_state: Arc::new(std::sync::OnceLock::new()),
             crypto_keys: None,
         }
     }
@@ -690,6 +702,16 @@ impl RequestServices {
         service: &Arc<crate::services::doc_convert::DocConvertService>,
     ) {
         let _ = self.doc_convert_service.set(Arc::downgrade(service));
+    }
+
+    /// Late-bind the state the `vote` host interface runs with.
+    pub(crate) fn set_vote_state(&self, state: VoteState) {
+        let _ = self.vote_state.set(state);
+    }
+
+    /// The state votes are decided with, if one was bound and is still alive.
+    pub(crate) fn vote_state(&self) -> Option<crate::state::AppState> {
+        self.vote_state.get().and_then(|state| state())
     }
 
     /// The conversion service, if one was bound and is still alive.

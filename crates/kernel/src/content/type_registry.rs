@@ -356,6 +356,7 @@ fn parse_field_type(
         "blocks" => FieldType::Blocks,
         "page_builder" => FieldType::PageBuilder,
         "link" => FieldType::Link,
+        "media" => FieldType::Media,
         "list" => FieldType::List,
         "telephone" => FieldType::Telephone,
         "datetime" => FieldType::DateTime,
@@ -548,7 +549,7 @@ impl ContentTypeRegistry {
         }
         // A stock Landing page is an install default. Existing sites may
         // already use this machine name for an unrelated content model.
-        if plugin_name == "trovato_page_builder"
+        if plugin_name == crate::plugin::names::PAGE_BUILDER
             && let Some(row) = ItemType::find_by_type(&self.inner.pool, &def.machine_name).await?
             && row.plugin != plugin_name
         {
@@ -852,8 +853,9 @@ impl ContentTypeRegistry {
     }
 
     /// List all content types: every type an editor makes items of. The
-    /// comment type is none, nor is the menu link type; each is found by its name
-    /// ([`Self::get`]).
+    /// comment type is none, nor is the menu link type or the translation type,
+    /// nor a tile type (BG15 part 13), drawn in regions; each is found by its
+    /// name ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let mut all: Vec<ContentTypeDefinition> = self
             .inner
@@ -861,8 +863,8 @@ impl ContentTypeRegistry {
             .iter()
             .filter(|(name, _v)| {
                 let kind = self.kind_of(name);
-                kind != crate::content::kind::COMMENT_KIND
-                    && kind != crate::content::kind::MENU_LINK_KIND
+                !crate::content::kind::is_kernels_own(&kind)
+                    && kind != crate::content::kind::TILE_KIND
             })
             .map(|(_k, v)| v.def)
             .collect();
@@ -963,7 +965,7 @@ impl ContentTypeRegistry {
                 settings.get("title_label").and_then(|v| v.as_str()),
                 None,
             ),
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(settings),
             kind,
         }

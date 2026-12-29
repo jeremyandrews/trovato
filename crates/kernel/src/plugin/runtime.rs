@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use super::db_policy::DbPolicy;
+use super::discovery::{self, Discovery, Found, PluginPath};
 use super::info_parser::PluginInfo;
 use super::limits::{PluginResourceLimiter, ResourceLimits};
 use crate::host::guest_range;
@@ -404,7 +405,7 @@ impl CompiledPlugin {
 /// A plugin that failed to load.
 #[derive(Debug, Clone)]
 pub struct PluginLoadError {
-    /// Plugin directory or name.
+    /// The plugin's name.
     pub plugin: String,
     /// Error description.
     pub error: String,
@@ -466,124 +467,40 @@ impl PluginRuntime {
         self.limits
     }
 
-    /// Load all plugins from a directory.
+    /// Load every plugin in one plugins directory, taken for the bundled one.
     ///
-    /// Each plugin is expected to be in a subdirectory with:
+    /// Each plugin is expected to be in a subdirectory of its name with:
     /// - `{name}.info.toml` - plugin metadata
     /// - `{name}.wasm` - compiled WASM module
     pub async fn load_all(&mut self, plugins_dir: &Path) -> Result<()> {
-        if !plugins_dir.exists() {
-            info!(?plugins_dir, "plugins directory does not exist, skipping");
-            return Ok(());
-        }
-
-        let mut entries = Vec::new();
-        let mut read_dir = tokio::fs::read_dir(plugins_dir).await.with_context(|| {
-            format!(
-                "failed to read plugins directory: {}",
-                plugins_dir.display()
-            )
-        })?;
-        while let Ok(Some(entry)) = read_dir.next_entry().await {
-            if entry.path().is_dir() {
-                entries.push(entry);
-            }
-        }
-
-        // Sort for deterministic load order
-        entries.sort_by_key(|e| e.file_name());
-
-        for entry in entries {
-            let plugin_dir = entry.path();
-            match self.load_plugin(&plugin_dir) {
-                Ok(()) => {}
+        let discovery = discovery::discover(&(&[plugins_dir.to_path_buf()]).into()).await;
+        discovery.log();
+        let mut found: Vec<(&String, &PathBuf)> = discovery
+            .found
+            .iter()
+            .map(|(name, (_, dir))| (name, dir))
+            .collect();
+        found.sort();
+        for (name, dir) in found {
+            match compile_plugin_from_dir(&self.engine, dir, Some(name)) {
+                Ok((name, compiled)) => {
+                    self.plugins.insert(name, compiled);
+                }
                 Err(e) => {
-                    warn!(
-                        plugin_dir = %plugin_dir.display(),
-                        error = %e,
-                        "failed to load plugin, skipping"
-                    );
+                    warn!(plugin_dir = %dir.display(), error = %e, "failed to load plugin, skipping");
                 }
             }
         }
-
         info!(count = self.plugins.len(), "loaded plugins");
         Ok(())
     }
 
-    /// Load a single plugin from its directory.
+    /// Load a single plugin from a directory the caller vouches for: what a
+    /// test does with a fixture. A plugin's name is judged where plugins are
+    /// found on the search path ([`discovery`]), which this does not search.
     pub fn load_plugin(&mut self, plugin_dir: &Path) -> Result<()> {
-        // Find the .info.toml file
-        let info_files: Vec<_> = std::fs::read_dir(plugin_dir)?
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path().extension().is_some_and(|ext| ext == "toml")
-                    && e.path()
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(".info.toml"))
-            })
-            .collect();
-
-        let info_path = match info_files.len() {
-            0 => anyhow::bail!("no .info.toml file found in {}", plugin_dir.display()),
-            1 => info_files[0].path(),
-            _ => anyhow::bail!(
-                "multiple .info.toml files found in {}",
-                plugin_dir.display()
-            ),
-        };
-
-        // Parse plugin info
-        let info = PluginInfo::parse(&info_path)?;
-        let plugin_name = info.name.clone();
-
-        // Find and compile WASM module
-        let wasm_path = plugin_dir.join(format!("{plugin_name}.wasm"));
-        if !wasm_path.exists() {
-            anyhow::bail!(
-                "plugin '{}' WASM file not found at {}",
-                plugin_name,
-                wasm_path.display()
-            );
-        }
-
-        let wasm_bytes = std::fs::read(&wasm_path)
-            .with_context(|| format!("failed to read WASM file: {}", wasm_path.display()))?;
-
-        let mtime = std::fs::metadata(&wasm_path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-
-        let module = Module::new(&self.engine, &wasm_bytes)
-            .into_anyhow()
-            .with_context(|| format!("failed to compile WASM module for plugin '{plugin_name}'"))?;
-
-        // Build the per-plugin linker (WASM-1): exposes only the host interfaces
-        // this plugin declares, after a load-time import-vs-declaration pre-check.
-        let linker = build_plugin_linker(&self.engine, &module, &info)?;
-
-        // Derive the effective DB-scoping policy (WASM-2): migration-owned tables
-        // ∪ manifest db_tables, plus the raw_sql gate.
-        let db_policy = Arc::new(DbPolicy::derive(&info, plugin_dir));
-
-        debug!(
-            plugin = %plugin_name,
-            taps = ?info.taps.implements,
-            "compiled plugin"
-        );
-
-        self.plugins.insert(
-            plugin_name.clone(),
-            Arc::new(CompiledPlugin {
-                info,
-                module,
-                mtime,
-                linker,
-                db_policy,
-            }),
-        );
-
+        let (name, compiled) = compile_plugin_from_dir(&self.engine, plugin_dir, None)?;
+        self.plugins.insert(name, compiled);
         Ok(())
     }
 
@@ -623,150 +540,36 @@ impl PluginRuntime {
         &self.load_errors
     }
 
-    /// Discover plugins across the whole plugin search path.
-    ///
-    /// Directories are scanned in order and a later directory wins on a name
-    /// collision, so an application can ship a plugin that shadows one of the
-    /// same name earlier on the path. Shadowing is logged, because silently
-    /// running a different plugin than the operator expects is the kind of
-    /// thing that only surfaces at 3am.
-    pub async fn discover_plugins(
-        plugins_dirs: &[PathBuf],
-    ) -> HashMap<String, (PluginInfo, PathBuf)> {
-        let mut discovered: HashMap<String, (PluginInfo, PathBuf)> = HashMap::new();
-
-        for dir in plugins_dirs {
-            for (name, (info, plugin_dir)) in Self::discover_plugins_in(dir).await {
-                if let Some((_, previous_dir)) = discovered.get(&name) {
-                    warn!(
-                        plugin = %name,
-                        shadowed = %previous_dir.display(),
-                        used = %plugin_dir.display(),
-                        "plugin name found in more than one plugins directory; \
-                         the later directory on the search path wins"
-                    );
-                }
-                discovered.insert(name, (info, plugin_dir));
-            }
-        }
-
-        discovered
+    /// The plugins on the search path that may load, logging each one refused
+    /// ([`discovery::discover`], which also says why).
+    pub async fn discover_plugins(path: impl Into<PluginPath>) -> Found {
+        let discovery = discovery::discover(&path.into()).await;
+        discovery.log();
+        discovery.found
     }
 
-    /// Discover plugins in a single directory without compiling WASM.
-    ///
-    /// Parses each plugin's `info.toml` and returns a map of plugin name to
-    /// `(PluginInfo, plugin_dir_path)`. Useful for CLI commands and startup
-    /// status sync.
-    pub async fn discover_plugins_in(plugins_dir: &Path) -> HashMap<String, (PluginInfo, PathBuf)> {
-        Self::discover_parsed_by(plugins_dir, PluginInfo::parse).await
-    }
-
-    /// The plugins in `plugins_dirs` as an uninstall sees them: also the ones
-    /// that do not load because their manifest names a table closed to plugins.
-    pub(crate) async fn discover_to_uninstall(
-        plugins_dirs: &[PathBuf],
-    ) -> HashMap<String, (PluginInfo, PathBuf)> {
-        let mut discovered = HashMap::new();
-        for dir in plugins_dirs {
-            discovered.extend(Self::discover_parsed_by(dir, PluginInfo::parse_to_uninstall).await);
-        }
-        discovered
-    }
-
-    /// The plugins in one directory whose manifest `parse` accepts.
-    async fn discover_parsed_by(
-        plugins_dir: &Path,
-        parse: fn(&Path) -> Result<PluginInfo>,
-    ) -> HashMap<String, (PluginInfo, PathBuf)> {
-        let mut discovered = HashMap::new();
-
-        if !plugins_dir.exists() {
-            info!(
-                ?plugins_dir,
-                "plugins directory does not exist, nothing to discover"
-            );
-            return discovered;
-        }
-
-        let mut read_dir = match tokio::fs::read_dir(plugins_dir).await {
-            Ok(rd) => rd,
-            Err(e) => {
-                warn!(error = %e, "failed to read plugins directory");
-                return discovered;
-            }
-        };
-
-        let mut dirs = Vec::new();
-        while let Ok(Some(entry)) = read_dir.next_entry().await {
-            if entry.path().is_dir() {
-                dirs.push(entry);
-            }
-        }
-
-        dirs.sort_by_key(|e| e.file_name());
-
-        for entry in dirs {
-            let plugin_dir = entry.path();
-
-            // Find the .info.toml file
-            let mut inner_read_dir = match tokio::fs::read_dir(&plugin_dir).await {
-                Ok(rd) => rd,
-                Err(e) => {
-                    warn!(dir = %plugin_dir.display(), error = %e, "failed to read plugin dir");
-                    continue;
-                }
-            };
-
-            let mut info_files = Vec::new();
-            while let Ok(Some(inner_entry)) = inner_read_dir.next_entry().await {
-                let path = inner_entry.path();
-                if path.extension().is_some_and(|ext| ext == "toml")
-                    && path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(".info.toml"))
-                {
-                    info_files.push(path);
-                }
-            }
-
-            let info_path = match info_files.len() {
-                0 => {
-                    warn!(dir = %plugin_dir.display(), "no .info.toml file found, skipping");
-                    continue;
-                }
-                1 => info_files[0].clone(),
-                _ => {
-                    warn!(dir = %plugin_dir.display(), "multiple .info.toml files found, skipping");
-                    continue;
-                }
-            };
-
-            match parse(&info_path) {
-                Ok(info) => {
-                    let name = info.name.clone();
-                    discovered.insert(name, (info, plugin_dir));
-                }
-                Err(e) => {
-                    warn!(path = %info_path.display(), error = %e, "failed to parse plugin info");
-                }
-            }
-        }
-
-        discovered
+    /// The plugins in one plugins directory, taken for the bundled one.
+    pub async fn discover_plugins_in(plugins_dir: &Path) -> Found {
+        Self::discover_plugins(&[plugins_dir.to_path_buf()]).await
     }
 
     /// Compile the plugin in `plugin_dir` with this runtime's engine without
     /// adding it to the runtime: what enabling a plugin no server has loaded
-    /// yet calls its lifecycle taps on ([`crate::plugin::lifecycle`]).
-    pub async fn compile_detached(&self, plugin_dir: &Path) -> Result<Arc<CompiledPlugin>> {
+    /// yet calls its lifecycle taps on ([`crate::plugin::lifecycle`]). Fails
+    /// unless it is the plugin `name`.
+    pub async fn compile_detached(
+        &self,
+        name: &str,
+        plugin_dir: &Path,
+    ) -> Result<Arc<CompiledPlugin>> {
         let engine = self.engine.clone();
         let dir = plugin_dir.to_path_buf();
-        let (_, compiled) =
-            tokio::task::spawn_blocking(move || compile_plugin_from_dir(&engine, &dir))
-                .await
-                .context("plugin compilation task panicked")??;
+        let name = name.to_string();
+        let (_, compiled) = tokio::task::spawn_blocking(move || {
+            compile_plugin_from_dir(&engine, &dir, Some(&name))
+        })
+        .await
+        .context("plugin compilation task panicked")??;
         Ok(compiled)
     }
 
@@ -809,27 +612,52 @@ impl PluginRuntime {
         Ok(())
     }
 
-    /// Load only plugins whose names are in the enabled set.
-    ///
-    /// Similar to `load_all` but skips plugins not in the provided set.
+    /// Find the plugins on the search path and load the ones in `enabled`.
     pub async fn load_enabled(
         &mut self,
-        plugins_dirs: &[PathBuf],
+        path: impl Into<PluginPath>,
         enabled: &HashSet<String>,
     ) -> Result<()> {
-        // Phase 1: Determine which plugin directories to load (skip disabled).
-        //
-        // Discovery already walks the whole search path and resolves name
-        // collisions, so this works from its output rather than re-reading the
-        // directories. A shadowed plugin therefore gets loaded once, from the
-        // winning directory, instead of twice.
-        let discovered = Self::discover_plugins(plugins_dirs).await;
+        let discovery = discovery::discover(&path.into()).await;
+        discovery.log();
+        self.load_discovered(&discovery, enabled).await
+    }
 
-        let mut dirs_to_load: Vec<PathBuf> = discovered
+    /// Load the plugins of `discovery` in `enabled`. One that was refused is
+    /// among [`Self::load_errors`], and stops no other.
+    pub async fn load_discovered(
+        &mut self,
+        discovery: &Discovery,
+        enabled: &HashSet<String>,
+    ) -> Result<()> {
+        let mut refused: Vec<&str> = enabled
+            .iter()
+            .filter_map(|name| discovery.refusal(name))
+            .map(|refusal| refusal.plugin.as_str())
+            .collect();
+        refused.sort_unstable();
+        for refusal in refused
             .into_iter()
+            .filter_map(|name| discovery.refusal(name))
+        {
+            tracing::error!(
+                plugin = %refusal.plugin,
+                error = %refusal.error,
+                "an enabled plugin was refused and does not run; its status and its data are kept"
+            );
+            self.load_errors.push(PluginLoadError {
+                plugin: refusal.plugin.clone(),
+                error: refusal.error.clone(),
+            });
+        }
+
+        // Phase 1: Determine which plugin directories to load (skip disabled).
+        let mut dirs_to_load: Vec<(String, PathBuf)> = discovery
+            .found
+            .iter()
             .filter_map(|(name, (_, plugin_dir))| {
-                if enabled.contains(&name) {
-                    Some(plugin_dir)
+                if enabled.contains(name) {
+                    Some((name.clone(), plugin_dir.clone()))
                 } else {
                     debug!(plugin = %name, "skipping disabled plugin");
                     None
@@ -839,40 +667,39 @@ impl PluginRuntime {
 
         // HashMap iteration order is arbitrary; sort so plugin load order is
         // reproducible across runs.
-        dirs_to_load.sort();
+        dirs_to_load.sort_by(|a, b| a.1.cmp(&b.1));
 
         // Phase 2: Compile WASM modules concurrently using blocking tasks.
         // Module::new() is CPU-bound so we use spawn_blocking for each plugin.
         let engine = self.engine.clone();
         let mut compile_handles = Vec::new();
 
-        for plugin_dir in dirs_to_load {
+        for (name, dir) in dirs_to_load {
             let engine = engine.clone();
-            let dir = plugin_dir.clone();
-            let handle =
-                tokio::task::spawn_blocking(move || compile_plugin_from_dir(&engine, &dir));
-            compile_handles.push((plugin_dir, handle));
+            let expected = name.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                compile_plugin_from_dir(&engine, &dir, Some(&expected))
+            });
+            compile_handles.push((name, handle));
         }
 
         // Phase 3: Collect results, store successes and errors.
-        for (plugin_dir, handle) in compile_handles {
+        for (plugin, handle) in compile_handles {
             match handle.await {
                 Ok(Ok((name, compiled))) => {
                     self.plugins.insert(name, compiled);
                 }
                 Ok(Err(e)) => {
-                    let dir_str = plugin_dir.display().to_string();
-                    warn!(plugin_dir = %dir_str, error = %e, "failed to load plugin, skipping");
+                    warn!(plugin = %plugin, error = %e, "failed to load plugin, skipping");
                     self.load_errors.push(PluginLoadError {
-                        plugin: dir_str,
+                        plugin,
                         error: format!("{e:#}"),
                     });
                 }
                 Err(e) => {
-                    let dir_str = plugin_dir.display().to_string();
-                    warn!(plugin_dir = %dir_str, error = %e, "plugin compilation task panicked");
+                    warn!(plugin = %plugin, error = %e, "plugin compilation task panicked");
                     self.load_errors.push(PluginLoadError {
-                        plugin: dir_str,
+                        plugin,
                         error: format!("compilation task panicked: {e}"),
                     });
                 }
@@ -891,34 +718,34 @@ impl PluginRuntime {
 /// Compile a single plugin from its directory (runs on a blocking thread).
 ///
 /// Reads the `.info.toml` and `.wasm` files, compiles the module, and
-/// returns the plugin name and compiled module.
+/// returns the plugin name and compiled module. `expected` is the name the
+/// search of the plugin path gave it: a manifest that has changed since is
+/// refused rather than loaded under another name.
 fn compile_plugin_from_dir(
     engine: &Engine,
     plugin_dir: &Path,
+    expected: Option<&str>,
 ) -> Result<(String, Arc<CompiledPlugin>)> {
-    // Find the .info.toml file
-    let info_files: Vec<_> = std::fs::read_dir(plugin_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path().extension().is_some_and(|ext| ext == "toml")
-                && e.path()
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".info.toml"))
-        })
-        .collect();
-
-    let info_path = match info_files.len() {
-        0 => anyhow::bail!("no .info.toml file found in {}", plugin_dir.display()),
-        1 => info_files[0].path(),
+    let info_files = discovery::manifests_in(plugin_dir)?;
+    let info_path = match info_files.as_slice() {
+        [] => anyhow::bail!("no .info.toml file found in {}", plugin_dir.display()),
+        [one] => one,
         _ => anyhow::bail!(
             "multiple .info.toml files found in {}",
             plugin_dir.display()
         ),
     };
 
-    let info = PluginInfo::parse(&info_path)?;
+    let info = PluginInfo::parse(info_path)?;
     let plugin_name = info.name.clone();
+    if let Some(expected) = expected
+        && plugin_name != expected
+    {
+        anyhow::bail!(
+            "the manifest in {} names '{plugin_name}', and '{expected}' was expected",
+            plugin_dir.display()
+        );
+    }
 
     let wasm_path = plugin_dir.join(format!("{plugin_name}.wasm"));
     if !wasm_path.exists() {
@@ -1275,12 +1102,11 @@ fn add_wasi_stubs(linker: &mut Linker<PluginState>) -> Result<()> {
         )
         .into_anyhow()?;
 
-    // proc_exit(code) -> never returns
-    // Stub that panics (shouldn't be called)
+    // proc_exit(code)
+    // Does nothing and returns: a plugin cannot end the server, and the code a
+    // compiler puts after the call (an `unreachable`) traps in the plugin alone.
     linker
-        .func_wrap("wasi_snapshot_preview1", "proc_exit", |_code: i32| {
-            // Can't actually exit from a plugin
-        })
+        .func_wrap("wasi_snapshot_preview1", "proc_exit", |_code: i32| {})
         .into_anyhow()?;
 
     Ok(())
@@ -1291,6 +1117,17 @@ fn add_wasi_stubs(linker: &mut Linker<PluginState>) -> Result<()> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// Who invoked a plugin is that call's alone: what the plugin's request
+    /// starts next (a tap the kernel runs for it) has no caller.
+    #[test]
+    fn a_caller_is_not_passed_on_with_the_request() {
+        let mut request = RequestState::without_services(crate::tap::UserContext::anonymous());
+        request.invoked_by = Some("the_caller".to_string());
+        let state = PluginState::new(request, "the_callee".to_string());
+        assert_eq!(state.invoked_by.as_deref(), Some("the_caller"));
+        assert_eq!(state.request.clone().invoked_by, None);
+    }
 
     #[test]
     fn create_runtime_with_default_config() {
@@ -1392,8 +1229,9 @@ mod tests {
         std::fs::remove_dir_all(&app).ok();
     }
 
-    /// A later directory wins a name collision, so an app can shadow a plugin
-    /// of the same name that appears earlier on the path.
+    /// A later directory wins a name `PLUGIN_OVERRIDES` lists, so an app can
+    /// shadow a plugin of the same name that appears earlier on the path;
+    /// without the entry neither loads.
     #[tokio::test]
     async fn later_directory_wins_a_name_collision() {
         let kernel = scratch_plugins_root("kernel_shadow");
@@ -1401,7 +1239,10 @@ mod tests {
         write_plugin(&kernel, "shared", "1.0.0");
         write_plugin(&app, "shared", "9.9.9");
 
-        let found = PluginRuntime::discover_plugins(&[kernel.clone(), app.clone()]).await;
+        let mut path = PluginPath::from(&[kernel.clone(), app.clone()]);
+        assert!(PluginRuntime::discover_plugins(&path).await.is_empty());
+        path.overrides.push("shared".to_string());
+        let found = PluginRuntime::discover_plugins(&path).await;
 
         let (info, dir) = found
             .get("shared")

@@ -632,7 +632,7 @@ pub fn responsive_image(
         .unwrap_or_default();
     let file = PictureFile::of_entry(entry).filter(|f| {
         image_style::serving()
-            && crate::plugin::site_plugins::active_here("trovato_image_styles")
+            && crate::plugin::site_plugins::active_here(crate::plugin::names::IMAGE_STYLES)
             && crate::routes::file::is_original_upload_path(f.path)
             && !f.path.contains("..")
     });

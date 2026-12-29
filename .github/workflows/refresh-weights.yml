@@ -20,6 +20,9 @@ jobs:
       BRANCH: ci/refresh-weights
     steps:
       - uses: actions/checkout@v4
+      # Successful runs only, so a commit whose run was dropped because a newer
+      # one arrived (cancelled, ci.yml's `concurrency`) is passed over: the
+      # eight reach further back instead.
       - name: Measure recent main runs
         run: |
           gh run list --workflow ci.yml --event push --branch main --status success --limit 8 --json databaseId --jq '.[].databaseId' > candidates

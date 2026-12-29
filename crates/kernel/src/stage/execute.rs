@@ -9,7 +9,9 @@
 //! between the plan and the commit, and a `FOR SHARE` lock on every Live item
 //! the stage has a pending revision of (B441), so none can be edited in that
 //! time either. The stage's pending
-//! revision pointers (`stage_item_revision`) are locked `FOR UPDATE`.
+//! revision pointers (`stage_item_revision`) are locked `FOR UPDATE`. The
+//! translations of the stage's items and of the items it deletes are locked
+//! after them ([`super::hosted`]), and move and go with them.
 //! Conflict detection reads without locks.
 
 use std::collections::{BTreeSet, HashMap};
@@ -22,6 +24,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use super::PublishPhase;
+use super::hosted::{self, ItemDeletion};
 use super::plan::{
     Deletion, LiveAlias, LiveConfig, LiveCurrent, LiveItem, LiveMenuLink, OtherStageTouch,
     OtherTouch, ParentLink, PendingRevision, PublishSnapshot, PublishStep, StagedAlias,
@@ -86,9 +89,11 @@ pub(crate) async fn load_snapshot(
         ..PublishSnapshot::default()
     };
 
-    // The stage's own rows.
+    // The stage's own rows. A translation is no entry of its own: it is read
+    // with the item it is of, once that one is locked.
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, item_group_id, created, title FROM item WHERE stage_id = $1 ORDER BY id{}",
+        "SELECT id, item_group_id, created, title FROM item \
+         WHERE stage_id = $1 AND kind <> 8 ORDER BY id{}",
         for_update(lock)
     )))
     .bind(source)
@@ -104,6 +109,8 @@ pub(crate) async fn load_snapshot(
             title: r.get("title"),
         })
         .collect();
+    let staged: Vec<Uuid> = snapshot.items.iter().map(|i| i.id).collect();
+    hosted::load(tx, &mut snapshot, &staged, &[], lock).await?;
 
     // The stage's pending revisions of existing items (B441), the pointers
     // locked for the publish that consumes them. The items come first, as
@@ -113,7 +120,8 @@ pub(crate) async fn load_snapshot(
     if lock {
         sqlx::query(
             "SELECT id FROM item WHERE id IN \
-             (SELECT item_id FROM stage_item_revision WHERE stage_id = $1) ORDER BY id FOR SHARE",
+             (SELECT item_id FROM stage_item_revision WHERE stage_id = $1) \
+             ORDER BY kind = 8, id FOR SHARE",
         )
         .bind(source)
         .fetch_all(&mut **tx)
@@ -219,6 +227,7 @@ pub(crate) async fn load_snapshot(
     // A record of a kind the publish applies must name a row by UUID; one
     // that does not fails the publish and stays recorded, rather than being
     // discarded unapplied.
+    let mut item_deletions: Vec<ItemDeletion> = Vec::new();
     snapshot.deletions = rows
         .iter()
         .map(|r| {
@@ -233,11 +242,20 @@ pub(crate) async fn load_snapshot(
                 })
             };
             Ok(match entity_type.as_str() {
-                "item" => Deletion::Item {
-                    id: id()?,
-                    deleted_at,
-                    base,
-                },
+                "item" => {
+                    let id = id()?;
+                    item_deletions.push(ItemDeletion {
+                        item: id,
+                        deleted_at,
+                        based: base.is_some(),
+                        translations: version,
+                    });
+                    Deletion::Item {
+                        id,
+                        deleted_at,
+                        base,
+                    }
+                }
                 "url_alias" => Deletion::UrlAlias {
                     id: id()?,
                     base: version,
@@ -273,7 +291,7 @@ pub(crate) async fn load_snapshot(
         })
         .collect();
 
-    load_live(tx, &mut snapshot, target, lock).await?;
+    load_live(tx, &mut snapshot, &item_deletions, target, lock).await?;
     load_other_stages(tx, &mut snapshot, target).await?;
     Ok(snapshot)
 }
@@ -284,17 +302,11 @@ pub(crate) async fn load_snapshot(
 async fn load_live(
     tx: &mut Transaction<'_, Postgres>,
     snapshot: &mut PublishSnapshot,
+    item_deletions: &[ItemDeletion],
     target: Uuid,
     lock: bool,
 ) -> Result<()> {
-    let deleted: Vec<Uuid> = snapshot
-        .deletions
-        .iter()
-        .filter_map(|d| match d {
-            Deletion::Item { id, .. } => Some(*id),
-            _ => None,
-        })
-        .collect();
+    let deleted: Vec<Uuid> = item_deletions.iter().map(|d| d.item).collect();
     let referenced: Vec<Uuid> = snapshot
         .aliases
         .iter()
@@ -314,6 +326,8 @@ async fn load_live(
     .fetch_all(&mut **tx)
     .await
     .context("failed to load the deleted items")?;
+    // Now that those are locked, what goes with them.
+    hosted::load(tx, snapshot, &deleted, item_deletions, lock).await?;
     // A deletion recorded against a Live revision (B432) is checked by the
     // item's current revision, read here under the delete's lock.
     let based: BTreeSet<Uuid> = snapshot
@@ -534,6 +548,16 @@ async fn load_other_stages(
     let mut groups: Vec<Uuid> = snapshot.items.iter().map(|i| i.group).collect();
     groups.extend(snapshot.live.items.iter().map(|i| i.group));
     groups.extend(snapshot.revisions.iter().map(|r| r.group));
+    // A deletion takes the item's translations, so another stage's revision
+    // of one of them is a change to the item it deletes.
+    let deleted: Vec<Uuid> = snapshot
+        .deletions
+        .iter()
+        .filter_map(|d| match d {
+            Deletion::Item { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
 
     let rows = sqlx::query(
         "SELECT DISTINCT p.stage_id, i.item_group_id FROM stage_item_revision p \
@@ -543,10 +567,16 @@ async fn load_other_stages(
          SELECT DISTINCT sd.stage_id, i.item_group_id FROM stage_deletion sd \
          JOIN item i ON i.id::text = sd.entity_id \
          WHERE sd.entity_type = 'item' AND i.item_group_id = ANY($1) AND sd.stage_id <> ALL($2) \
+         UNION \
+         SELECT DISTINCT p.stage_id, o.item_group_id FROM stage_item_revision p \
+         JOIN item t ON t.id = p.item_id AND t.kind = 8 \
+         JOIN item o ON o.id = t.host_id \
+         WHERE t.host_id = ANY($3) AND p.stage_id <> ALL($2) \
          ORDER BY 1, 2",
     )
     .bind(&groups)
     .bind(&excluded)
+    .bind(&deleted)
     .fetch_all(&mut **tx)
     .await
     .context("failed to load other stages' items")?;
@@ -774,6 +804,8 @@ async fn execute_batch(
             .await
             .context("failed to move staged items to the target stage")?;
             debug!(rows = %moved.rows_affected(), "moved items");
+            let translations = hosted::move_with(tx, &ids, source, target).await?;
+            debug!(rows = %translations.len(), "moved translations");
             // Their unique claims and references, made in the stage, are the
             // target's now.
             crate::content::item_write::move_claims(tx, &ids, source, target).await?;

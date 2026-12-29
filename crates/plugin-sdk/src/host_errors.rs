@@ -106,7 +106,9 @@
 //!     `-61`: background call without `item_background`, `-63`: nested too
 //!     deep, `-64`: no item service on this dispatch path, `-65`: a field value
 //!     the field value check refused (too many values for the field's
-//!     cardinality, or not a tag of a category reference's category)
+//!     cardinality, or not a tag of a category reference's category) or an
+//!     `address` that is no path, `-78`: the `address` is taken
+//!     ([`ERR_ITEM_ADDRESS_TAKEN`])
 //!   - `≥ 0`: bytes written: the saved item's JSON, or `null` for an update of
 //!     an id that names no item
 //!
@@ -273,6 +275,20 @@
 //!   - `-81`: the definition exceeds a bound ([`ERR_QUERY_BOUND`])
 //!   - `≥ 0`: bytes written (a JSON `GatherResult`)
 //!
+//! ## Votes (`trovato:kernel/vote`)
+//!
+//! - **`cast(req_ptr, req_len, out_ptr, out_max_len) → i32`** and
+//!   **`retract(…) → i32`** (BG172)
+//!   - `-1`: memory missing, `-2`: request read failed, `-3`: output write failed
+//!   - `-10`: no services in this context
+//!   - `-12`: the write failed
+//!   - `-14`: the request is not valid JSON of its shape
+//!   - `-116`: no such kind or target ([`ERR_VOTE_NOT_FOUND`])
+//!   - `-117`: the user may not vote here ([`ERR_VOTE_DENIED`])
+//!   - `-118`: the ballot or the target does not fit the kind ([`ERR_VOTE_INVALID`])
+//!   - `-119`: over the rate limit ([`ERR_VOTE_RATE_LIMITED`])
+//!   - `≥ 0`: bytes written (the vote and the totals as JSON)
+//!
 //! ## Vocabulary (`trovato:kernel/vocabulary`)
 //!
 //! - **`create-owned(req_ptr, req_len, out_ptr, out_max_len) → i32`** (B108)
@@ -289,6 +305,19 @@
 //!   - `-1`, `-10`, `-12` as above; `-2`: owner type read failed, `-3`: owner id read or output write failed
 //!   - `-90`: the owner type is not one this plugin declared
 //!   - `≥ 0`: bytes written (a JSON array of vocabularies)
+//!
+//! - **`find-tags(req_ptr, req_len, out_ptr, out_max_len) → i32`** (BG172)
+//!   - `-1`, `-2`, `-3`, `-10`, `-12`, `-14` as for `create-owned`
+//!   - `-90`: the vocabulary is another owner type's
+//!   - `-91`: more than 1,000 ids, slugs and labels
+//!   - `-94`: no such vocabulary on this site ([`ERR_VOCABULARY_NOT_FOUND`])
+//!   - `≥ 0`: bytes written (a JSON array of tags)
+//!
+//! - **`add-tag(req_ptr, req_len, out_ptr, out_max_len) → i32`** (BG172)
+//!   - as `find-tags`, but `-91`: the label or the slug is not valid
+//!   - `-93`: the acting user may not add a tag here ([`ERR_VOCABULARY_DENIED`])
+//!   - `-115`: another tag has this slug ([`ERR_VOCABULARY_TAG_EXISTS`])
+//!   - `≥ 0`: bytes written (the tag as JSON, with `created`)
 //!
 //! ## Crypto API JWT signing (`trovato:kernel/crypto-api` `sign-jwt-es256`)
 //!
@@ -557,6 +586,14 @@ pub const ERR_ITEM_VISIBLE_IDS_TOO_MANY: i32 = -68;
 /// Added by BG11p9 in 0.108.0.
 pub const ERR_ITEM_CHANGED: i32 = -69;
 
+/// A `save-item` asked for an `address` that is one of the kernel's own paths
+/// or another page's address on the item's stage. Nothing was written, unless
+/// another request took the address between the check and the write: then the
+/// item is saved, without it.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_ITEM_ADDRESS_TAKEN: i32 = -78;
+
 // =============================================================================
 // Text format errors (`trovato:kernel/text-format`)
 // =============================================================================
@@ -601,6 +638,34 @@ pub const ERR_QUERY_INVALID: i32 = -80;
 pub const ERR_QUERY_BOUND: i32 = -81;
 
 // =============================================================================
+// Vote errors (`trovato:kernel/vote`)
+// =============================================================================
+
+/// There is no such vote kind or target, or the user may not view the target:
+/// the two answers are one, so a vote does not tell that a target exists.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_NOT_FOUND: i32 = -116;
+
+/// The user may not cast this vote: not signed in, without `vote <kind>`, or on
+/// their own content where the kind blocks that. Also a call from cron or a
+/// queue worker, which act for no person, and one made while `tap_vote` runs.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_DENIED: i32 = -117;
+
+/// The value or the reaction does not fit the kind, or the kind takes no votes
+/// on this target.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_INVALID: i32 = -118;
+
+/// The user is over the rate limit: 60 casts, changes and retracts a minute.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOTE_RATE_LIMITED: i32 = -119;
+
+// =============================================================================
 // Vocabulary errors (`trovato:kernel/vocabulary`)
 // =============================================================================
 
@@ -622,6 +687,24 @@ pub const ERR_VOCABULARY_INVALID: i32 = -91;
 ///
 /// Added by B108 in 0.105.0.
 pub const ERR_VOCABULARY_EXISTS: i32 = -92;
+
+/// The acting user may not add a tag to this vocabulary: they hold neither
+/// `administer categories` nor, for one of the site's own, `create category
+/// terms`.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOCABULARY_DENIED: i32 = -93;
+
+/// This site has no vocabulary with this id, or it is the workflow stages',
+/// whose tags are not a plugin's to read or add.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOCABULARY_NOT_FOUND: i32 = -94;
+
+/// Another tag of the vocabulary has the slug asked for.
+///
+/// Added by BG172 in 0.108.0.
+pub const ERR_VOCABULARY_TAG_EXISTS: i32 = -115;
 
 // =============================================================================
 // Crypto API JWT signing errors (`trovato:kernel/crypto-api` `sign-jwt-es256`)

@@ -32,6 +32,7 @@
                         {{ list::status(label=t(s="On, locked"), kind="done") }}
                         <br><span class="description">{{ t(s="The network requires this plugin on every site.") }}</span>
                     {% endif %}
+                    {% if not plugin.loaded %}<br><span class="description">{{ t(s="It is not running: it did not load on this server. The network's operator can see why.") }}</span>{% endif %}
                 </td>
                 <td class="operations">
                     {% if plugin.switchable %}

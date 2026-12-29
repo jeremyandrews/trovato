@@ -355,14 +355,21 @@ pub fn static_index_off(resolution: crate::middleware::TenantResolution) -> bool
 /// that later leaves `host` mode rebuilds its index from the items rather
 /// than applying a partial set of changes. Returns how many rows went.
 ///
+/// A row that another transaction is writing is left for the next cycle.
+/// Waiting for it would deadlock with a write of several items at once, which
+/// holds one row of the queue and asks for the next in an order of its own.
+///
 /// # Errors
 ///
 /// A database failure.
 pub async fn discard_static_index_queue(pool: &PgPool) -> anyhow::Result<u64> {
-    let discarded = sqlx::query("DELETE FROM search_index_queue")
-        .execute(pool)
-        .await?
-        .rows_affected();
+    let discarded = sqlx::query(
+        "DELETE FROM search_index_queue WHERE item_id IN \
+         (SELECT item_id FROM search_index_queue FOR UPDATE SKIP LOCKED)",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
     if discarded > 0 {
         pagefind::request_rebuild(pool).await;
     }
@@ -1475,7 +1482,8 @@ impl CronService {
     }
 
     /// Set the group service the run sweeps lapsed invitations through
-    /// (B599). Wired from `AppState`, which owns the one the site uses.
+    /// (B599), and `tap_cron` and `tap_queue_worker` reach the `group-api` host
+    /// interface with. Wired from `AppState`, which owns the one the site uses.
     pub fn set_group_service(&mut self, groups: Arc<crate::group::GroupService>) {
         self.groups = Some(groups);
     }
@@ -3375,6 +3383,14 @@ impl CronService {
         // viewer and `item_background` before it reads this.
         if let Some(gather) = &self.gather {
             services.set_gather_service(gather);
+        }
+        // The `group-api` host functions decide with this. Unbound, every one
+        // of them answered `ERR_NO_SERVICES` from `tap_cron` and
+        // `tap_queue_worker`. The background principal acts as itself there,
+        // as it does in a tap the kernel runs in the background: it reads, and
+        // may change no membership.
+        if let Some(groups) = &self.groups {
+            services.set_group_service(groups);
         }
         if let Some(doc_convert) = &self.doc_convert {
             services.set_doc_convert_service(doc_convert);

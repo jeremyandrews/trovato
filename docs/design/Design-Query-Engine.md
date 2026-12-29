@@ -44,7 +44,7 @@ A `QueryDefinition` has these parts. Every one but `base_table` is optional.
 | `stage_aware` | Whether the base table has a `stage_id` column. True by default; false for tables such as `users` or `role`. |
 | `access` | A permission needed to run the gather at all. |
 | `network_wide` | On a hosted network, marks a gather that deliberately lists every site's rows. |
-| `kinds` | The kinds of item a gather over `item` lists, by name: `content`, `comment`, `tag`, `form`, `profile`. Absent or empty is `["content"]`, so a stored gather without the key lists content only. A name of an invalid shape is refused when the definition is validated and an unregistered name (not a row of `item_kind`) when the gather is saved. A gather over another base table ignores it. The query builder adds the predicate as literal SQL (`item.kind = 0`, or `item.kind IN (SELECT code FROM item_kind WHERE name IN (...))` for an explicit list), beside the stage and status conditions. |
+| `kinds` | The kinds of item a gather over `item` lists, by name: `content`, `comment`, `tag`, `form`, `profile`. Absent or empty is `["content"]`, so a stored gather without the key lists content only. A name of an invalid shape is refused when the definition is validated and an unregistered name (not a row of `item_kind`) when the gather is saved. A row of another kind than content is decided by its kind's own access rule: a gather of `comment` alone shows each comment its item's page would show, and beside `content` it adds none. A gather over another base table ignores it. The query builder adds the predicate as literal SQL (`item.kind = 0`, or `item.kind IN (SELECT code FROM item_kind WHERE name IN (...))` for an explicit list), beside the stage and status conditions. |
 
 A filter has a `field`, an `operator`, a `value`, and optionally `exposed`
 with an `exposed_label` and `widget`, which turn it into a control the visitor
@@ -760,7 +760,7 @@ one owner's gets it. A deeper page, a count, an `exists` named by a filter
 users and 500 follows each: [Relationship gathers at
 scale](../benchmarks/gather-relationships.md). A relationship gather that sorts
 and filters on `item.author_id` is served by the migration's
-`idx_item_author_published_created`; a plugin's own base table needs the matching index.
+`idx_item_listed_author_published`; a plugin's own base table needs the matching index.
 
 **Page two and the count** of the follow feed: page two is the same keyed page
 (`LIMIT 40` per key, `LIMIT 20 OFFSET 20`), and the count is:

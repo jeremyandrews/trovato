@@ -136,7 +136,8 @@ FieldType::Float                            // Decimal numbers
 FieldType::Boolean                          // True/false
 FieldType::Date                             // Date
 FieldType::Email                            // Email address
-FieldType::File                             // File upload
+FieldType::Media                            // media item ids; media_types, image_style in settings
+FieldType::File                             // File upload (deprecated: use Media)
 FieldType::RecordReference("speaker".into())       // Reference to an item type
 FieldType::CategoryReference("topics".into())      // Tags of one category
 FieldType::Link                             // {"uri" or "target_item", "title"?, "new_tab"?}
@@ -318,6 +319,8 @@ falls back to role permissions: `{op} any content`, `{op} any {type}`,
 host::log("info", "plugin", "message");   // trace, debug, info, warn, error
 host::log("error", "plugin", "error");
 ```
+The line carries the plugin's real name, whatever the second argument says. A
+message is one line, cut at 8 KB.
 
 ### Variables (Persistent)
 ```rust

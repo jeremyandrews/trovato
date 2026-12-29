@@ -27,8 +27,8 @@ use crate::content::submission::PostedForm;
 use crate::form::{FormElement, ValidationError};
 use crate::models::{SiteConfig, User};
 use crate::plugin::PluginInfo;
+use crate::plugin::discovery::{self, Discovery};
 use crate::plugin::lifecycle::{self, LifecycleError};
-use crate::plugin::runtime::PluginRuntime;
 use crate::plugin::status::{self, STATUS_ENABLED};
 use crate::settings_schema::form::{build_form, form_errors, posted_values, values_from_post};
 use crate::settings_schema::{FieldKind, SettingsSchema, ValidationContext};
@@ -57,8 +57,8 @@ struct PluginRow {
     status: String,
     is_installed: bool,
     /// Installed and set up (enabled at least once since it was installed or
-    /// last uninstalled, or holding applied migrations): something to
-    /// uninstall, so a disabled one offers Uninstall.
+    /// last uninstalled, or holding applied migrations or permissions):
+    /// something to uninstall, so a disabled one offers Uninstall.
     set_up: bool,
     default_enabled: bool,
     /// The manifest grants `raw_sql`; the listing marks it.
@@ -84,6 +84,43 @@ struct DroppedDeclaration {
     plugin: String,
     declaration: String,
     reason: String,
+}
+
+/// A plugin on the disk or enabled that does not load, and why.
+#[derive(Debug, Serialize)]
+struct RefusedPlugin {
+    plugin: String,
+    reason: String,
+}
+
+/// Every plugin that does not load: refused where plugins are found, then the
+/// enabled ones this server could not load when it started.
+fn refused_plugins(state: &AppState, discovery: &Discovery) -> Vec<RefusedPlugin> {
+    let mut refused: Vec<RefusedPlugin> = discovery
+        .refused
+        .iter()
+        .map(|refusal| RefusedPlugin {
+            plugin: refusal.plugin.clone(),
+            reason: refusal.error.clone(),
+        })
+        .collect();
+    for failed in state.plugin_runtime().load_errors() {
+        if refused.iter().all(|r| r.plugin != failed.plugin) {
+            // A refusal names its directories; a module that fails need not.
+            let mut reason = failed.error.clone();
+            if let Some((_, dir)) = discovery.found.get(&failed.plugin) {
+                let dir = dir.display().to_string();
+                if !reason.contains(&dir) {
+                    reason = format!("{dir}: {reason}");
+                }
+            }
+            refused.push(RefusedPlugin {
+                plugin: failed.plugin.clone(),
+                reason,
+            });
+        }
+    }
+    refused
 }
 
 /// What a toggle submission asks: the plugin and `enable` or `disable`.
@@ -145,6 +182,17 @@ fn dropped_declarations(state: &AppState) -> Vec<DroppedDeclaration> {
                 reason: r.reason.clone(),
             }),
     );
+    dropped.extend(
+        state
+            .plugin_permissions()
+            .rejections()
+            .iter()
+            .map(|r| DroppedDeclaration {
+                plugin: r.plugin.clone(),
+                declaration: format!("permission {}", r.name),
+                reason: r.reason.clone(),
+            }),
+    );
     // The plugin routes the router skipped: at a kernel path, under a kernel
     // reserved prefix (B364), or beside a gather, network wide or on a site.
     let skips = state.plugin_route_skips();
@@ -172,7 +220,8 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
         Err(redirect) => return redirect,
     };
 
-    let discovered = PluginRuntime::discover_plugins(state.plugins_dirs()).await;
+    let discovery = discovery::discover(state.plugin_path()).await;
+    let discovered = &discovery.found;
     let statuses = match status::get_all_statuses(state.db()).await {
         Ok(s) => s,
         Err(e) => {
@@ -182,17 +231,18 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     };
     let status_map: std::collections::HashMap<String, &status::PluginStatus> =
         statuses.iter().map(|s| (s.name.clone(), s)).collect();
-    let migrated: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT DISTINCT plugin FROM plugin_migration")
-            .fetch_all(state.db())
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "failed to read the plugins' applied migrations");
-                Vec::new()
-            })
-            .into_iter()
-            .collect();
-    let set_up = |s: &status::PluginStatus| s.tap_install_called || migrated.contains(&s.name);
+    let holding: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT plugin FROM plugin_migration UNION SELECT plugin FROM plugin_permission",
+    )
+    .fetch_all(state.db())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to read the plugins' migrations and permissions");
+        Vec::new()
+    })
+    .into_iter()
+    .collect();
+    let set_up = |s: &status::PluginStatus| s.tap_install_called || holding.contains(&s.name);
 
     let live_tools = state.plugin_tools().live_names_by_plugin();
     let mut rows: Vec<PluginRow> = Vec::new();
@@ -247,7 +297,11 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             };
             rows.push(PluginRow {
                 name: ps.name.clone(),
-                description: "Not found on disk".to_string(),
+                description: if discovery.refusal(&ps.name).is_some() {
+                    "Not loaded: the reason is at the top of this page".to_string()
+                } else {
+                    "Not found on disk".to_string()
+                },
                 version: ps.version.clone(),
                 dependencies: "?".to_string(),
                 state: super::admin_list::ListState::of_plugin(true, status_str == "Enabled")
@@ -280,6 +334,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
 
     let dropped = dropped_declarations(&state);
     let mut context = tera::Context::new();
+    context.insert("refused", &refused_plugins(&state, &discovery));
     context.insert("dropped", &dropped);
     let raw_sql_count = rows.iter().filter(|row| row.raw_sql).count();
     context.insert("plugins", &rows);

@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! B337: Gather against the ordinary listings a content site needs.
 //!
 //! Proof, against a real database, for the rows of the checklist in

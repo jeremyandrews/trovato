@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
+use crate::content::translation::{TranslationChange, TranslationWrite};
 use crate::display::lens::{self, LabelPosition, LensField};
 use crate::file::service::{FileStatus, MetadataChoice, StoreFile};
 use crate::state::AppState;
@@ -234,12 +235,15 @@ pub fn fields() -> Vec<FieldDefinition> {
         field.settings = serde_json::json!({ "constraints": constraints });
         field
     };
+    // The demo's pictures are files (`generate`), as sites of 1.x have them.
+    #[allow(deprecated)]
+    let image = FieldType::File;
     vec![
         FieldDefinition::new("field_body", FieldType::TextLong)
             .required()
             .label("Body"),
         FieldDefinition::new("field_blocks", FieldType::Blocks).label("Blocks"),
-        FieldDefinition::new("field_image", FieldType::File).label("Image"),
+        FieldDefinition::new("field_image", image).label("Image"),
         text("field_place", "Place", 120, serde_json::json!({})),
         text("field_conditions", "Conditions", 60, serde_json::json!({})),
         text(
@@ -368,7 +372,7 @@ pub async fn seed(
             description: Some("A post of the theme demo sites".to_string()),
             has_title: Some(true),
             title_label: None,
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(serde_json::json!({ "fields": definitions })),
         },
     )
@@ -384,7 +388,7 @@ pub async fn seed(
             description: Some("A row of a venue's price list".to_string()),
             has_title: Some(true),
             title_label: None,
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(serde_json::json!({ "fields": prices })),
         },
     )
@@ -707,18 +711,24 @@ pub async fn seed(
             if let Some(it) = &post.it
                 && translations
             {
-                sqlx::query(
-                    "INSERT INTO item_translation (item_id, language, title, fields, created, \
-                     changed, tenant_id) VALUES ($1, 'it', $2, $3, $4, $4, $5)",
+                // The table's trigger gives the row its item's site.
+                crate::content::ItemService::write_translation(
+                    &mut tx,
+                    &TranslationWrite {
+                        item_id: item,
+                        language: "it",
+                        change: TranslationChange::Save {
+                            title: &it.title,
+                            fields: &serde_json::json!({
+                                "field_body": { "value": it.body.trim(), "format": post.format },
+                            }),
+                            machine_draft: None,
+                        },
+                        copied: false,
+                        at: Some(created),
+                    },
+                    &Default::default(),
                 )
-                .bind(item)
-                .bind(&it.title)
-                .bind(serde_json::json!({
-                    "field_body": { "value": it.body.trim(), "format": post.format },
-                }))
-                .bind(created)
-                .bind(tenant)
-                .execute(&mut *tx)
                 .await
                 .with_context(|| format!("the Italian of {key}"))?;
             }

@@ -128,7 +128,10 @@ parallel and every binary shares one database, so a plain `EXISTS` check before
 an insert is a race that silently duplicates fixtures. Use a Postgres advisory
 lock, as the existing seeders do.
 
-Integration tests need PostgreSQL and Redis. `docker compose up` starts both.
+Integration tests need PostgreSQL and Redis. `docker compose up` starts both, and
+`docker compose exec postgres createdb -U trovato trovato_test` makes a database on
+it. The tests connect as a role that is not a superuser, there and in CI, and must
+not need one ([docs/docker-development.md](docs/docker-development.md#the-database-roles)).
 
 The database does not have to be fresh, and you do not have to migrate it:
 `createdb trovato_test`, point `DATABASE_URL` at it, and `cargo test --all` does

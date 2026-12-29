@@ -135,6 +135,69 @@ pub(super) async fn grants_event_in(
         .await
 }
 
+/// What `revoke_everywhere_in` took from one role.
+#[derive(Debug, Clone)]
+pub struct RevokedGrants {
+    role_id: Uuid,
+    name: String,
+    diff: GrantDiff,
+}
+
+/// Take `permissions` from every role of the network and of every site, but
+/// not one in `kept` from a role of the site beside it, nor one in `systems`
+/// from a `system` role. Writes
+/// `role.permissions_changed` for each role that lost one, all on `conn`.
+/// Call [`RoleService::revoked`] with the result once it has committed.
+///
+/// # Errors
+///
+/// When a grant cannot be taken or an event cannot be written; the caller's
+/// transaction must then roll back.
+pub(crate) async fn revoke_everywhere_in(
+    audit: &AuditTrail,
+    conn: &mut sqlx::PgConnection,
+    permissions: &[String],
+    kept: &[(Uuid, String)],
+    systems: &[String],
+) -> Result<Vec<RevokedGrants>> {
+    let (sites, names): (Vec<Uuid>, Vec<String>) = kept.iter().cloned().unzip();
+    let taken: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "DELETE FROM role_permissions rp USING roles r \
+         WHERE r.id = rp.role_id AND rp.permission = ANY($1) \
+           AND NOT EXISTS (SELECT 1 FROM unnest($2::uuid[], $3::text[]) AS k(site, permission) \
+                           WHERE k.site = r.tenant_id AND k.permission = rp.permission) \
+           AND NOT (r.machine_name = $4 AND rp.permission = ANY($5)) \
+         RETURNING r.id, r.name, rp.permission",
+    )
+    .bind(permissions)
+    .bind(&sites)
+    .bind(&names)
+    .bind(site_roles::SYSTEM)
+    .bind(systems)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut by_role: std::collections::BTreeMap<Uuid, RevokedGrants> =
+        std::collections::BTreeMap::new();
+    for (role_id, name, permission) in taken {
+        by_role
+            .entry(role_id)
+            .or_insert_with(|| RevokedGrants {
+                role_id,
+                name,
+                diff: GrantDiff::default(),
+            })
+            .diff
+            .revoked
+            .push(permission);
+    }
+    let mut revoked: Vec<RevokedGrants> = by_role.into_values().collect();
+    for role in &mut revoked {
+        role.diff.revoked.sort();
+        grants_event_in(audit, conn, role.role_id, &role.name, &role.diff).await?;
+    }
+    Ok(revoked)
+}
+
 /// Record a committed role write as a content audit row.
 pub(super) async fn record_role(audit: &AuditTrail, action: &str, role_id: Uuid, name: &str) {
     audit
@@ -254,6 +317,20 @@ impl RoleService {
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
         self.record_grants(role_id, change).await;
         Ok(())
+    }
+
+    /// After a committed [`revoke_everywhere_in`]: every server drops the
+    /// access it has cached, and each role that lost a permission has its
+    /// audit row.
+    pub(crate) async fn revoked(&self, roles: &[RevokedGrants]) {
+        if roles.is_empty() {
+            return;
+        }
+        self.inner.permissions.invalidate_all();
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+        for role in roles {
+            record_grants(&self.inner.audit, role.role_id, &role.name, &role.diff).await;
+        }
     }
 
     /// Find a role by ID.

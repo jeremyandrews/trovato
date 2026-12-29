@@ -60,7 +60,8 @@ telling someone where the directory is.
 an application can keep its plugins, templates and assets in its own repository
 rather than inside a Trovato checkout. That is the mechanism a package format
 would eventually build on. Each directory still has to be named in the search
-path by hand. A plugin's own `static/` and `templates/` subdirectories are
+path by hand, and a plugin in any but the first one that takes the name of a
+plugin shipped with Trovato loads only when `PLUGIN_OVERRIDES` lists it. A plugin's own `static/` and `templates/` subdirectories are
 discovered automatically for every plugin enabled at startup.
 
 ### Languages are configuration import only, on purpose

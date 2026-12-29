@@ -321,7 +321,8 @@ inductive ChangedInTwoStages (s : PublishSnapshot) : Key → Prop
 /-- The entity changed on Live after the stage recorded its own change: a
 deletion by time with a Live change at or after it; a deletion against a
 revision that is not Live's current one, or that would take an alias or menu
-link changed or added since; an alias or menu link deletion whose Live row is of
+link changed or added since; a deletion that would take a translation changed or
+added since; an alias or menu link deletion whose Live row is of
 another version; a pending revision whose base is not Live's current one; a
 config entity with a newer Live revision. -/
 inductive ChangedOnLiveSince (s : PublishSnapshot) : Key → Prop
@@ -335,6 +336,9 @@ inductive ChangedOnLiveSince (s : PublishSnapshot) : Key → Prop
   | byDependents (id : Uuid) (deleted_at : Int) (base : Uuid) :
       .Item id deleted_at (some base) ∈ s.deletions → based_dependents_changed s id = true →
       ChangedOnLiveSince s (rowKey ITEM id)
+  | byTranslation (id : Uuid) (deleted_at : Int) (base : Option Uuid) (t : HostedTranslation) :
+      .Item id deleted_at base ∈ s.deletions → t ∈ s.translations → t.original = id →
+      t.since_deletion = true → ChangedOnLiveSince s (rowKey ITEM id)
   | row (d : Deletion) (entity : String) (id : Uuid) (base : String) (l : LiveRow) :
       d ∈ s.deletions → based_deletion d = some (entity, id, base) →
       lastWhere (fun r => r.entity_type == entity && r.id == id) s.live.rows = some l →
@@ -435,17 +439,23 @@ theorem every_change_elsewhere_is_reported (s : PublishSnapshot) (r : ConflictRe
       simp only [item_live_modified, List.mem_filterMap]
       exact ⟨_, hd, by dsimp only; rw [ite_eq_left hm]⟩
     cases h with
-    | byTime id at_ l hd hl hc => exact item hd (by simp only [item_modified, hl]; simpa using hc)
+    | byTime id at_ l hd hl hc => exact item hd (by
+        simp only [item_modified, item_itself_modified, hl, Bool.or_eq_true]
+        exact .inl (by simpa using hc))
     | byRevision id at_ base l hd hl hc =>
       refine item hd ?_
-      simp only [item_modified, hl]
+      simp only [item_modified, item_itself_modified, hl]
       cases hcur : live_current s id with
-      | none => rfl
+      | none => simp
       | some c => simp [hc c hcur]
     | byDependents id at_ base hd hb =>
       refine item hd ?_
-      unfold item_modified
+      unfold item_modified item_itself_modified
       cases live_item s id <;> simp [hb]
+    | byTranslation id at_ base t hd ht ho hs =>
+      refine item hd ?_
+      simp only [item_modified, translated_since, Bool.or_eq_true, List.any_eq_true]
+      exact .inr ⟨t, ht, by simp [ho, hs]⟩
     | row d entity id base l hd hb hl hv =>
       have hm := lastWhere_some hl
       simp only [Bool.and_eq_true, beq_iff_eq] at hm
@@ -526,6 +536,13 @@ theorem every_reported_change_has_a_cause (s : PublishSnapshot) (r : ConflictRes
         cases h
         refine ⟨fun _ h => (nomatch h), fun _ _ _ => ?_⟩
         unfold item_modified at hm
+        rw [Bool.or_eq_true] at hm
+        rcases hm with hm | hm
+        rotate_left
+        · simp only [translated_since, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at hm
+          obtain ⟨t, ht, ho, hs⟩ := hm
+          exact .byTranslation id at_ base t hd ht ho hs
+        unfold item_itself_modified at hm
         split at hm
         · rename_i l b hl
           rw [Bool.or_eq_true] at hm

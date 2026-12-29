@@ -88,7 +88,7 @@ Helpers read and write fields without leaving Rust types: `get_field::<T>`, `set
 
 `ContentTypeDefinition` has a machine name, a label, a description, an optional title label and a list of `FieldDefinition`. A `FieldDefinition` has a name, a `FieldType`, a label, `required`, `cardinality` (1 for one value, `-1` for unlimited), a free `settings` value and a `personal_data` flag that marks it for privacy exports. A builder style `new`, `label`, `required` and `cardinality` keeps definitions short.
 
-`FieldType` is `#[non_exhaustive]`, so a match needs a `_` arm and a new kind never breaks a plugin. It has these kinds: `Text`, `TextLong`, `Integer`, `Float`, `Boolean`, `RecordReference`, `File`, `Date`, `Email`, `Compound`, `Blocks`, `PageBuilder`, `CategoryReference`, `Link`, `List`, `Telephone`, `DateTime` and `Plugin { kind }`, a kind a plugin declares (`tap_field_kinds`).
+`FieldType` is `#[non_exhaustive]`, so a match needs a `_` arm and a new kind never breaks a plugin. It has these kinds: `Text`, `TextLong`, `Integer`, `Float`, `Boolean`, `RecordReference`, `File`, `Date`, `Email`, `Compound`, `Blocks`, `PageBuilder`, `CategoryReference`, `Link`, `List`, `Telephone`, `DateTime`, `Media` and `Plugin { kind }`, a kind a plugin declares (`tap_field_kinds`). `File` is deprecated for new fields in favour of `Media`; its values work for all of 1.x.
 
 ### Access results
 
@@ -148,7 +148,7 @@ A plugin can call a host function only if its manifest lists the interface in `h
 | `crypto-api` | `crypto_sha256`, `crypto_hmac_sha256`, `crypto_random_bytes`, `crypto_constant_time_eq`, `crypto_sign_jwt_es256` |
 | `text-format` | `filter_text` |
 | `ai-api` | `ai_request` |
-| `plugin-api` | `invoke`, `plugin_exists` |
+| `plugin-api` | `invoke`, `plugin_exists`, `invoke_caller` |
 | `vocabulary` | `create_owned_vocabulary`, `list_owned_vocabularies` |
 | `cache-api`, `request-context` | None. The kernel implements both, and a plugin that wants them declares the imports itself. |
 

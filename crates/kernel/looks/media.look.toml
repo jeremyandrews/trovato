@@ -1,0 +1,22 @@
+# The `media` look (docs/design/display.md, section 2).
+label = "Media"
+accepts = ["media"]
+
+[[settings]]
+name = "image_style"
+label = "Image style"
+help = "For images. Empty uses the image style of the field."
+type = "text"
+max_length = 64
+default = ""
+
+[[settings]]
+name = "link"
+label = "Link images to"
+type = "select"
+default = "nothing"
+options = [
+  { value = "nothing", label = "Nothing" },
+  { value = "item", label = "The item" },
+  { value = "file", label = "The file" },
+]

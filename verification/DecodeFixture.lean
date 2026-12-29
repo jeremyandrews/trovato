@@ -14,7 +14,8 @@ private def steps : Array AccessStep := #[
   .RoleOwnUnpublished, .NoGrant, .MediaAdminister, .MediaAny, .MediaOwn, .MediaUsedBy,
   .MediaCreate, .MediaDeny, .CommentPublished, .CommentOwn, .CommentAdminister, .CommentAny,
   .CommentCreate, .CommentPluginGrant, .CommentPluginDeny, .CommentDeny,
-  .LinkAdminister, .LinkFollow, .LinkDeny]
+  .LinkAdminister, .LinkFollow, .LinkDeny, .TileAdminister, .TileDeny, .TranslationPublished,
+  .TranslationEdit, .TranslationTranslate, .TranslationDelete, .TranslationDeny]
 
 private def memberships : Array Trovato.Access.Membership := #[.NotMember, .Pending, .Invited, .Active]
 private def visibilities : Array StageVisibilityFact := #[.Public, .Accessible, .Internal]
@@ -41,6 +42,10 @@ private def checkFixture (i : Nat) (j : Json) : Except String Unit := do
   field "item.menu_permission" f.item.menu_permission
     (if i == 13 then some "menu permission" else none)
   field "item.target_viewable" f.item.target_viewable (i == 14)
+  field "item.original" f.item.original
+    (if 15 ≤ i && i ≤ 18 then some ⟨i == 15, i == 16, i == 17, i == 18⟩ else none)
+  field "item.tile_permission" f.item.tile_permission
+    (if i == 19 then some "tile permission" else none)
   field "plugins" f.plugins [.Neutral, .Deny, .GrantUnpublished, .Grant]
   field "decision.allowed" d.allowed (i == 7)
   field "decision.step" d.step steps[i]!

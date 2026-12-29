@@ -502,9 +502,16 @@ editorial stage must be made a full superuser, which also hands them
 from `tap_perm`, dispatched at boot and persisted to `plugin_permission`
 (`plugin/permission_registry.rs`). That table is a **cache of declarations,
 never a grant**: `role_permissions` remains the only place a permission is held.
-Three rejections stop collision or escalation at declaration time: a name in
-`KERNEL_PERMISSIONS`, a name another plugin already declared, and an empty or
-over long name. A rejection is logged and skipped, never fatal.
+A permission belongs to the plugin that first declared it, by that table's
+`plugin` column (`settle` decides, under an advisory lock), also while its owner
+is disabled, removed or no longer declares it with a role still holding it. An
+uninstall takes the grants and frees the name in one transaction. The names of
+the shipped plugins are theirs from the start (`plugin/shipped_permissions.rs`).
+Refused at declaration time: a name of another plugin's, a name in
+`KERNEL_PERMISSIONS` or one the kernel derives (content types, fields, text
+formats, vote kinds, workflows), and an empty or over long name or one with a
+control character. A rejection is logged, listed at `/admin/plugins` and skipped,
+never fatal.
 
 *Note:* `crates/kernel/src/plugin/gate.rs` is **not** part of the permission
 model despite the name. It is plugin auto enablement and conditional route
@@ -1209,6 +1216,7 @@ complete), and it does not run again once installed.
 
 Environment variables all live in `.env.example`, loaded by `dotenvy`. The ones
 that matter: `PORT`, `DATABASE_URL`, `REDIS_URL`, `SITE_URL`, `PLUGINS_DIR`,
+`PLUGIN_OVERRIDES`,
 `CRON_KEY`, `JWT_SECRET` (required by the OAuth2 plugin, minimum 32 bytes),
 `TRUSTED_PROXIES` (empty by default, and section 1.9 explains why that matters),
 and `TROVATO_RATE_LIMIT_<BUCKET>`.
@@ -1221,8 +1229,13 @@ following `INSTALL.md` verbatim gets a server with zero plugins and no error
 explaining why. The prebuilt container image does carry them; the clone does
 not.
 
-The loader expects `PLUGINS_DIR/<dir>/<name>.wasm` where `<name>` matches the
-`.info.toml` in that directory. There is **no single documented command** that
+The loader expects `PLUGINS_DIR/<name>/<name>.wasm` beside `<name>.info.toml`,
+which names the same `<name>`. A name belongs to one plugin and never to the
+kernel (`crates/kernel/src/plugin/names.rs` lists the kernel's own and the
+plugins it treats specially, `plugin/discovery.rs` applies the rules): a
+`trovato_` or `test_` name loads from the first directory of `PLUGINS_DIR` only,
+and a name in two directories from neither, unless the operator lists it in
+`PLUGIN_OVERRIDES`. There is **no single documented command** that
 builds and installs them all for a native run; the following is assembled from
 the `Dockerfile`'s own list and copy step:
 

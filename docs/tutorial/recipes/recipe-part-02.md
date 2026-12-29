@@ -80,6 +80,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e COOKIE_SECURE=never \
   -e CRON_INTERVAL_SECS=30 \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -e TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates \
   -e STATIC_DIR=/var/lib/ritrovo/index:/app/static:/ritrovo/docs/tutorial/static \
   -e UPLOADS_DIR=/var/lib/ritrovo/uploads \

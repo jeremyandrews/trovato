@@ -1,0 +1,1 @@
+A plugin can give an item its web address: `save-item` takes an `address`, set as the item form's address field sets it. A kernel path or another page's address is refused with `ERR_ITEM_ADDRESS_TAKEN` before anything is written.

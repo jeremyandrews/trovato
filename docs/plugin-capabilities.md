@@ -38,7 +38,7 @@ item_background = false
 
 `item-api`, `db`, `variables`, `request-context`, `user-api`, `cache-api`,
 `plugin-api`, `logging`, `ai-api`, `crypto-api`, `http`, `queue`, `mail`,
-`text-format`, `query`, `vocabulary`, `timer`, `group-api`, `geo`, `doc-convert`, `message`. What each holds is in `crates/wit/kernel.wit` and
+`text-format`, `query`, `vocabulary`, `timer`, `group-api`, `geo`, `doc-convert`, `message`, `vote`. What each holds is in `crates/wit/kernel.wit` and
 [plugin-development.md](plugin-development.md#host-functions).
 
 Two of them are how a plugin does ordinary website work without `raw_sql`:
@@ -85,8 +85,9 @@ table is refused as writing one is.
 | Settings | `variables`, and `[config.settings]` in the manifest |
 | Background work and precise times | `queue`, `timer` |
 | Mail | `mail` |
+| The acting user's votes on items and comments | `vote` |
 | Groups and their members | `group-api` |
-| Vocabularies the plugin owns | `vocabulary` |
+| Tags, and the vocabularies the plugin owns | `vocabulary` |
 
 A manifest that names a kernel table in `db_tables` or under `[config] tables`
 is refused when it is read, with an error that names the plugin and the table. A

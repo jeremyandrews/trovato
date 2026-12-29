@@ -141,10 +141,11 @@ async fn summaries<'a>(
     let mut allowed = items.access_batch(&pages, "view", viewer).await.into_iter();
     pages.retain(|_| allowed.next().unwrap_or(false));
     for page in &mut pages {
-        if let Some(fields) = page.fields.as_object_mut() {
-            let texts = translated[&page.id].iter();
-            fields.extend(texts.map(|(name, text)| (name.clone(), text.as_str().into())));
-        }
+        let texts = translated[&page.id].iter();
+        crate::content::translation::overlay_fields(
+            &mut page.fields,
+            texts.map(|(name, text)| (name.clone(), text.as_str().into())),
+        );
         items.filter_fields_outside_groups(page, viewer).await;
     }
     pages
@@ -171,7 +172,7 @@ async fn linked_pages<'a>(
     language: &str,
 ) -> Option<&'a HashMap<String, LinkedPage>> {
     let translates = language != state.default_language()
-        && state.is_plugin_enabled("trovato_content_translation");
+        && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
     menus
         .docs_pages
         .get_or_try_init(|| async {

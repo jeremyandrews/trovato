@@ -102,6 +102,9 @@ impl ItemType {
         if self.kind == crate::content::kind::MEDIA_KIND {
             crate::content::media::check_type_settings(&self.type_name, &self.settings)?;
         }
+        if self.kind == crate::content::kind::TILE_KIND {
+            crate::content::tile_kind::check_type_settings(&self.type_name, &self.settings)?;
+        }
         Ok(())
     }
 }
@@ -135,6 +138,14 @@ impl CreateItemType {
                 .clone()
                 .unwrap_or_else(|| serde_json::json!({}));
             crate::content::media::check_type_settings(&self.type_name, &settings)?;
+        }
+        // A tile type names a kernel renderer (BG15 part 13).
+        if self.kind == crate::content::kind::TILE_KIND {
+            let settings = self
+                .settings
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            crate::content::tile_kind::check_type_settings(&self.type_name, &settings)?;
         }
         Ok(())
     }
@@ -384,6 +395,31 @@ impl ItemType {
     /// input's).
     pub async fn upsert_keeping_kind(pool: &PgPool, input: CreateItemType) -> Result<Self> {
         Self::upsert_with(pool, input, false).await
+    }
+
+    /// Why config may not write the type `type_name` with `kind`: the type is
+    /// one of the kernel's own ([`crate::content::kind::is_kernels_own`]),
+    /// which holds what the kernel puts there, and the file gives it another
+    /// kind (a file that names none means `content`). `None` when it may.
+    ///
+    /// Asked of the stored type, not of the name alone: a network that used
+    /// the name `comment` for a content type before comments were items keeps
+    /// that type, and imports its own export.
+    pub async fn kernels_own_problem(
+        pool: &PgPool,
+        type_name: &str,
+        kind: &str,
+    ) -> Result<Option<String>> {
+        if kind == type_name || !crate::content::kind::is_kernels_own(type_name) {
+            return Ok(None);
+        }
+        let stored = Self::find_network(pool, type_name).await?;
+        Ok(stored.filter(|t| t.kind == type_name).map(|_| {
+            format!(
+                "item type '{type_name}' is the kernel's own, of kind '{type_name}', and cannot \
+                 become one of kind '{kind}': give your type another name"
+            )
+        }))
     }
 
     async fn upsert_with(pool: &PgPool, input: CreateItemType, set_kind: bool) -> Result<Self> {

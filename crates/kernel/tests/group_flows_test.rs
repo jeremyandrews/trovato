@@ -787,6 +787,62 @@ fn host_calls_act_as_the_user() {
 }
 
 #[test]
+fn a_plugin_asks_whether_an_items_groups_let_the_user_act_on_it() {
+    run_test(async {
+        let app = common::shared_app().await;
+        let f = fixture(app, "allows").await;
+        let groups = app.state.groups();
+        // Outsiders see the group and nothing in it, and its rules govern
+        // viewing alone.
+        let mut t = group_type(&f, JoinPolicy::Open, None);
+        t.governs = vec!["view".to_string()];
+        t.roles[0] = role("visitor", RoleScope::Outsider, false, &["view group"]);
+        groups.save_type(&t).await.unwrap();
+        let (manager, _) = f.user("mgr").await;
+        let (member, _) = f.user("member").await;
+        let (outsider, _) = f.user("outsider").await;
+        let g = f.group(&manager).await;
+        groups.join(g, &member).await.unwrap();
+        let doc = groups
+            .create_content_as(
+                g,
+                &f.doc,
+                &format!("{} note", f.marker),
+                serde_json::json!({}),
+                1,
+                &member,
+            )
+            .await
+            .unwrap()
+            .id
+            .to_string();
+        let services = app.state.tap_services();
+        let asks = async |user: &UserContext, item: &str, op: &str| {
+            host_group::allows(services, user, item, op).await
+        };
+
+        assert_eq!(asks(&member, &doc, "view").await, Ok(true));
+        assert_eq!(asks(&outsider, &doc, "view").await, Ok(false));
+        assert_eq!(asks(&outsider, &g.to_string(), "view").await, Ok(true));
+        // The rules do not govern an update: they do not stop it.
+        assert_eq!(asks(&outsider, &doc, "edit").await, Ok(true));
+        // They do once the type governs it.
+        t.governs.push("update".to_string());
+        groups.save_type(&t).await.unwrap();
+        assert_eq!(asks(&outsider, &doc, "update").await, Ok(false));
+        assert_eq!(asks(&manager, &doc, "update").await, Ok(true));
+
+        // An item that is not there is one nobody may touch.
+        let gone = Uuid::now_v7().to_string();
+        assert_eq!(asks(&member, &gone, "view").await, Ok(false));
+        assert_eq!(
+            asks(&member, &doc, "publish").await,
+            Err(trovato_sdk::host_errors::ERR_GROUP_INVALID)
+        );
+    });
+}
+
+#[test]
 fn an_unpublished_group_is_hidden_from_a_viewer_who_may_only_view_published_ones() {
     run_test(async {
         let app = common::shared_app().await;

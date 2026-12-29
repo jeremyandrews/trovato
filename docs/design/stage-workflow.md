@@ -838,10 +838,11 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   the answers in `stage_publish.undo` as `[{kind, key, before}]`
   (`stage::undo::UndoEntry`). Items keep the Live revision a pending revision
   replaced (revisions are kept, so no copy) and the revision a new item was
-  published at; URL aliases and menu links moved to Live keep their ids; a
+  published at, with the current version of each translation that went with it;
+  URL aliases and menu links moved to Live keep their ids; a
   deletion keeps the whole row (`to_jsonb`), and for an item its revisions,
-  its `stage_published_revision` rows, its translations (rows today, items
-  with their versions after part T3 of
+  its `stage_published_revision` rows, its translations (the rows of
+  `item_translation`, and those that are items with every version, part T3 of
   [translations-as-items.md](translations-as-items.md)), the Live alias
   and menu link rows its delete took (not those the stage deleted itself,
   which are entries of their own), and the items whose references name it.
@@ -874,7 +875,10 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   pending revision, instead of by time, so a Live edit in the same second as
   the publish is still a conflict. A based item deletion is also a conflict
   when its cascade would take a Live alias or menu link the stage does not
-  delete itself, as it was. `Deletion::UrlAlias` and `Deletion::MenuLink`
+  delete itself, as it was. So is any item deletion that would take a
+  translation added or changed since it was recorded
+  (`HostedTranslation::since_deletion`): a based one lists the translations and
+  their versions in `stage_deletion.base_version`. `Deletion::UrlAlias` and `Deletion::MenuLink`
   may carry `base` too (`stage_deletion.base_version`), with the current
   versions in `LiveState::rows`: a row whose version differs is a
   `live_modified` conflict of its own, and Skip keeps it, with the item it

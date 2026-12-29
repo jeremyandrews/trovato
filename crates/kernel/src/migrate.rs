@@ -28,7 +28,7 @@ use sqlx::{Connection, PgConnection, PgPool, Row};
 use tracing::info;
 
 use crate::migration_rule::{is_incompatible_description, is_incompatible_name};
-use crate::plugin::PluginInfo;
+use crate::plugin::{PluginInfo, PluginPath};
 
 /// The advisory lock key every Trovato migrator takes ("trovatoM").
 ///
@@ -307,32 +307,7 @@ impl Watch {
     async fn observe(&self, poll: Duration, seen: &mut Option<String>) -> Infallible {
         tokio::time::sleep(poll).await;
         if let Ok(mut conn) = PgConnection::connect_with(&self.options).await {
-            // Every kind of lock counts, not only a table's: a wait for a row
-            // is one for the transaction that wrote it, and its table is that
-            // of the row lock the waiter took first. `pg_blocking_pids` lists
-            // the sessions queued ahead beside the holders, so a session that
-            // is itself waiting for the same lock sorts last.
-            while let Ok(row) = sqlx::query_as::<_, (Option<String>, i32, Option<String>, bool)>(
-                "SELECT c.relname::text, b.pid, a.query, \
-                        EXISTS (SELECT 1 FROM pg_locks q \
-                                WHERE q.pid = b.pid AND NOT q.granted \
-                                  AND (q.locktype, q.relation, q.page, q.tuple, q.transactionid) \
-                                      IS NOT DISTINCT FROM \
-                                      (w.locktype, w.relation, w.page, w.tuple, w.transactionid) \
-                               ) AS queued \
-                 FROM pg_locks w \
-                 CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS b(pid) \
-                 LEFT JOIN pg_stat_activity a ON a.pid = b.pid \
-                 LEFT JOIN pg_class c ON c.oid = COALESCE(w.relation, \
-                     (SELECT t.relation FROM pg_locks t \
-                      WHERE t.pid = w.pid AND t.locktype = 'tuple' AND t.granted LIMIT 1)) \
-                 WHERE w.pid = $1 AND NOT w.granted \
-                 ORDER BY queued, a.xact_start NULLS LAST LIMIT 1",
-            )
-            .bind(self.pid)
-            .fetch_optional(&mut conn)
-            .await
-            {
+            while let Ok(row) = blocker_of(&mut conn, self.pid).await {
                 if let Some((table, pid, query, queued)) = row {
                     *seen = Some(describe_wait(
                         table.as_deref(),
@@ -347,6 +322,49 @@ impl Watch {
         }
         std::future::pending().await
     }
+}
+
+/// What the backend `waiter` waits for: the table, the backend in its way, that
+/// one's statement, and whether it only queues for the same lock.
+///
+/// PostgreSQL shows another session's statement only to a member of the role that
+/// logged it in. The kernel's role may act as an owner role that is no such member
+/// (`ALTER ROLE ... SET role`, as deploy/aws makes it), so this asks as the role
+/// that logged in, for one transaction: behind a pooler the session is another
+/// client's next.
+async fn blocker_of(
+    conn: &mut PgConnection,
+    waiter: i32,
+) -> sqlx::Result<Option<(Option<String>, i32, Option<String>, bool)>> {
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET LOCAL ROLE NONE").execute(&mut *tx).await?;
+    // Every kind of lock counts, not only a table's: a wait for a row
+    // is one for the transaction that wrote it, and its table is that
+    // of the row lock the waiter took first. `pg_blocking_pids` lists
+    // the sessions queued ahead beside the holders, so a session that
+    // is itself waiting for the same lock sorts last.
+    let row = sqlx::query_as(
+        "SELECT c.relname::text, b.pid, a.query, \
+                EXISTS (SELECT 1 FROM pg_locks q \
+                        WHERE q.pid = b.pid AND NOT q.granted \
+                          AND (q.locktype, q.relation, q.page, q.tuple, q.transactionid) \
+                              IS NOT DISTINCT FROM \
+                              (w.locktype, w.relation, w.page, w.tuple, w.transactionid) \
+                       ) AS queued \
+         FROM pg_locks w \
+         CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS b(pid) \
+         LEFT JOIN pg_stat_activity a ON a.pid = b.pid \
+         LEFT JOIN pg_class c ON c.oid = COALESCE(w.relation, \
+             (SELECT t.relation FROM pg_locks t \
+              WHERE t.pid = w.pid AND t.locktype = 'tuple' AND t.granted LIMIT 1)) \
+         WHERE w.pid = $1 AND NOT w.granted \
+         ORDER BY queued, a.xact_start NULLS LAST LIMIT 1",
+    )
+    .bind(waiter)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 /// What a migration waits for, for its error. `queued` says that backend `pid`
@@ -641,10 +659,10 @@ fn plugin_report(name: &str, info: &PluginInfo, applied: Option<&HashSet<String>
 /// there that `serve` will auto-enable. Writes nothing.
 pub async fn plugins_to_migrate(
     conn: &mut PgConnection,
-    plugins_dirs: &[PathBuf],
+    path: impl Into<PluginPath>,
     disabled_plugins: &[String],
 ) -> Result<PluginSet> {
-    let discovered = crate::plugin::PluginRuntime::discover_plugins(plugins_dirs).await;
+    let discovered = crate::plugin::PluginRuntime::discover_plugins(path).await;
     let recorded: HashMap<String, i16> = if table_exists(conn, "plugin_status").await? {
         sqlx::query("SELECT name, status FROM plugin_status")
             .fetch_all(conn)
@@ -805,12 +823,13 @@ pub(crate) async fn refuse_plugin_problems<'a>(
 pub async fn run(
     lock: &mut MigrationLock,
     migrator: &Migrator,
-    plugins_dirs: &[PathBuf],
+    path: impl Into<PluginPath>,
     disabled_plugins: &[String],
 ) -> Result<Applied> {
     // Plugin problems first, so a refusal changes nothing, kernel half
     // included. (On a fresh database there is nothing applied to refuse.)
-    let before = plugins_to_migrate(lock.conn(), plugins_dirs, disabled_plugins).await?;
+    let path = path.into();
+    let before = plugins_to_migrate(lock.conn(), &path, disabled_plugins).await?;
     refuse_plugin_problems(
         lock.conn(),
         before.iter().map(|(name, (info, _))| (name.as_str(), info)),
@@ -819,7 +838,7 @@ pub async fn run(
     let kernel = run_kernel(lock, migrator).await?;
     // Read after the kernel half: on a fresh database `plugin_status` exists
     // only now.
-    let plugins = plugins_to_migrate(lock.conn(), plugins_dirs, disabled_plugins).await?;
+    let plugins = plugins_to_migrate(lock.conn(), &path, disabled_plugins).await?;
     let plugins = run_plugins(lock, &plugins)
         .await?
         .values()
@@ -832,13 +851,13 @@ pub async fn run(
 pub async fn read_report(
     database_url: &str,
     migrator: &Migrator,
-    plugins_dirs: &[PathBuf],
+    path: impl Into<PluginPath>,
     disabled_plugins: &[String],
 ) -> Result<Report> {
     let mut conn = PgConnection::connect(database_url)
         .await
         .context("failed to connect to PostgreSQL")?;
-    let plugins = plugins_to_migrate(&mut conn, plugins_dirs, disabled_plugins).await?;
+    let plugins = plugins_to_migrate(&mut conn, path, disabled_plugins).await?;
     let report = Report::read(&mut conn, migrator, &plugins).await;
     let _ = conn.close().await;
     report

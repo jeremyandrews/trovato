@@ -178,6 +178,7 @@ impl MediaSource {
     }
 
     /// Whether a field of type `field_type` can be this source's field.
+    #[allow(deprecated)] // A media type names its file by a `File` field, for all of 1.x.
     fn takes(&self, field_type: &FieldType) -> bool {
         match self.field {
             SourceField::File => matches!(field_type, FieldType::File),
@@ -607,7 +608,7 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
 
 /// The fields that hold a media item's alternative text, in the order they are
 /// read: `alt`, and what the old type `media` calls it.
-const ALT_FIELDS: [&str; 2] = ["alt", "field_alt_text"];
+pub(crate) const ALT_FIELDS: [&str; 2] = ["alt", "field_alt_text"];
 
 /// What the media item row `alias` says its picture shows, as SQL: its words;
 /// `''` when it is marked decorative; NULL when nobody has said. An empty text

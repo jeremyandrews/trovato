@@ -44,6 +44,11 @@ interface item-api {
     /// returned it): it is written only while that is still the item's latest
     /// revision, compared under the save's own row lock, else -69
     /// (ERR_ITEM_CHANGED) with nothing written. Added by BG11p9.
+    /// Either may name the item's web address in `address`, a path of the site
+    /// (`/my-topic`), set on the item's stage and in its language as the item
+    /// form's address field sets it. A kernel path and another page's address
+    /// are -78 (ERR_ITEM_ADDRESS_TAKEN), and what is no path -65, checked before
+    /// the write, with nothing written. Added by BG172.
     save-item: func(item-json: string) -> result<string, string>;
 
     /// Delete an item by ID. An id that names no item is -62
@@ -311,6 +316,10 @@ interface plugin-api {
 
 /// Structured logging.
 interface logging {
+    /// Write one line to the server's log. The line carries the plugin's own
+    /// name as the kernel knows it; `plugin` is ignored, and stays for the
+    /// plugins already built. `message` is cut at 8 KB, with a marker, and its
+    /// control characters are written out.
     log: func(level: string, plugin: string, message: string);
 }
 
@@ -626,6 +635,25 @@ interface doc-convert {
     convert-file: func(file-id: string, options-json: string) -> result<string, string>;
 }
 
+/// Votes (BG172): the acting user's own vote on an item or a comment, by the
+/// rules of `docs/votes.md`, the ones the REST routes apply.
+///
+/// `cast` takes `{kind, target_type, target_id, value | reaction}` and casts or
+/// changes the vote; `retract` takes `{kind, target_type, target_id}`. Both
+/// return what the REST routes answer: `{kind, target_type, target_id,
+/// aggregate, reactions, mine}`, the totals only for a user who holds `view
+/// <kind> results`. Errors: -116 no such kind or target, or one the user may not
+/// view; -117 not signed in, no `vote <kind>`, the user's own target, a call
+/// from cron or the queue, or one made while `tap-vote` runs; -118 the ballot or
+/// the target does not fit the kind; -119 over the rate limit. Totals and the
+/// user's own votes are read through `query`.
+///
+/// Added by BG172 in 0.108.0: a new interface; no existing signature changed.
+interface vote {
+    cast: func(request-json: string) -> result<string, string>;
+    retract: func(request-json: string) -> result<string, string>;
+}
+
 /// Owned vocabularies: vocabularies that belong to an owner the plugin
 /// declares under `[[vocabulary_owners]]` in its manifest (a group, a club).
 /// `create-owned` takes `{owner_type, owner_id, id, label, description?,
@@ -633,10 +661,25 @@ interface doc-convert {
 /// this plugin declared (-90), the id a new machine name (-91 invalid, -92
 /// taken). `list-owned` returns the owner's vocabularies as a JSON array.
 ///
+/// `find-tags` takes `{vocabulary, ids?, slugs?, labels?}` (1,000 names at
+/// most) and returns the tags with one of them as a JSON array of `{id, label,
+/// slug, description}`, by label; a label matches whatever its case. `add-tag`
+/// takes `{vocabulary, label, slug?, description?}` and returns the tag with
+/// `created`; a tag the vocabulary has under that label is returned with
+/// `created` false. Both reach the site's own vocabularies and those of the
+/// owners the plugin declares (-90; -94 when there is none), never the workflow
+/// stages. `add-tag` needs of the acting user what the add-term screen needs:
+/// `administer categories`, or `create category terms` in a vocabulary of the
+/// site's own (-93); a slug another tag has is -115.
+///
 /// Added by B108 in 0.105.0: a new interface; no existing signature changed.
+/// `find-tags` and `add-tag` added by BG172 in 0.108.0; no existing signature
+/// changed.
 interface vocabulary {
     create-owned: func(request-json: string) -> result<string, string>;
     list-owned: func(owner-type: string, owner-id: string) -> result<string, string>;
+    find-tags: func(request-json: string) -> result<string, string>;
+    add-tag: func(request-json: string) -> result<string, string>;
 }
 
 /// Geocoding (B320): an address to coordinates, through the `geo.geocode`
@@ -723,6 +766,10 @@ interface group-api {
     is-member: func(group-id: string) -> result<bool, string>;
     member-roles: func(group-id: string) -> result<string, string>;
     has-permission: func(group-id: string, permission: string) -> result<bool, string>;
+    /// Whether the groups an item is in (or the group it is) let the user `view`,
+    /// `update` or `delete` it, by their rules alone: true where none governs the
+    /// operation. A `tap_item_access` handler may ask it, and no item call.
+    allows: func(item-id: string, operation: string) -> result<bool, string>;
     my-groups: func(offset: u32, limit: u32) -> result<string, string>;
     group-members: func(group-id: string, offset: u32, limit: u32) -> result<string, string>;
     add-relationship: func(group-id: string, request-json: string) -> result<string, string>;
@@ -801,6 +848,7 @@ world plugin {
     import message;
     import geo;
     import doc-convert;
+    import vote;
 
     // --- Tap export naming convention (PF-3 / D-1, sub-decision 1) ----------
     // Host *import* fields above are kebab-case and match these WIT identifiers
@@ -908,6 +956,8 @@ world plugin {
     // than asked for per request. `tap-perm`'s result is also written to
     // `plugin_permission`, because `config import` validates a role file's
     // permission list from a separate process that has no AppState to read.
+    // A permission belongs to the plugin that first declared it: another that
+    // declares the name is refused that one, until the first is uninstalled.
     export tap-menu: func() -> string;
     export tap-perm: func() -> string;
 
