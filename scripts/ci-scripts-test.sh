@@ -2849,6 +2849,14 @@ expect "registries: a comment passes" 0 reg '        # image: postgres:16 was he
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
 
+# ── flake-gate --manifest-from with no git repository (B575by) ───────────────
+# As in the self hosted Build tests job, whose tree is a copy without .git.
+echo '{"reason":"compiler-artifact","manifest_path":"'"$ROOT"'/crates/kernel/Cargo.toml","package_id":"path+file://'"$ROOT"'/crates/kernel#trovato-kernel@0.1.0","target":{"kind":["test"],"name":"cluster_test"},"profile":{"test":true},"executable":"/t/cluster_test-1"}' > "$WORK/cargo.json"
+no_git_manifest() { (cd "${1:-$ROOT}" && GIT_DIR="$WORK/no-such-repository" "$FLAKE_GATE" --manifest-from "$WORK/cargo.json"); }
+expect "manifest: written from the checkout's root with no git repository" 0 no_git_manifest
+has "manifest: and names the test and its package's directory" "$WORK/out" "test trovato-kernel cluster_test /t/cluster_test-1 $ROOT/crates/kernel"
+expect "manifest: from a directory that is no checkout it fails" 1 no_git_manifest "$WORK"
+
 # ── ci-check-cache-env (B575an, B575az) ─────────────────────────────────────
 # The Flake gate's rust-cache step sees the CARGO and RUST
 # variables Build tests' does, or its key is one nothing saves. Each case

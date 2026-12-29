@@ -624,12 +624,15 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
 /// `--manifest-from`: the manifest lines of the test binaries cargo reported
 /// in `json`, for the jobs that build them to hand the gate. Fails when it
 /// names none, so a job that built nothing does not upload an empty manifest
-/// the gate would trust.
+/// the gate would trust. Run from the checkout's root where there is no git
+/// repository: the self hosted runner builds in a copy of one (ci.yml, Build
+/// tests).
 fn write_manifest(json: &str, out: &mut dyn Write) -> Result<i32, Fail> {
     let text = std::fs::read_to_string(json).map_err(|e| Fail::msg(format!("{json}: {e}")))?;
     let cwd =
         std::env::current_dir().map_err(|e| Fail::msg(format!("the working directory: {e}")))?;
-    let root = PathBuf::from(select::git(&cwd, &["rev-parse", "--show-toplevel"])?.trim());
+    let root = select::git(&cwd, &["rev-parse", "--show-toplevel"])
+        .map_or_else(|_| cwd.clone(), |top| PathBuf::from(top.trim()));
     let lines = manifest_lines(&root, &cargo_artifacts(&text)?)?;
     if lines.is_empty() {
         return Err(Fail::msg(format!(
