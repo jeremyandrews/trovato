@@ -418,8 +418,6 @@ async fn confirm(
         second_factor::confirm(state.db(), secret_box, audit, user.id, &code, &ip.0).await;
     let outcome = match confirmed {
         Ok(Confirmed::Now(codes)) => {
-            super::admin_form::submitted(&state, &user, &form, &posted).await;
-            tracing::info!(user_id = %user.id, "two factor authentication turned on");
             // Whoever else holds a session got it without a code. As after a
             // changed password, the one that asked is kept.
             let own_device = session
@@ -435,6 +433,8 @@ async fn confirm(
                 "second_factor_on",
             )
             .await;
+            tracing::info!(user_id = %user.id, "two factor authentication turned on");
+            super::admin_form::submitted(&state, &user, &form, &posted).await;
             Outcome::Enrolled(codes, others_ended > 0)
         }
         Ok(Confirmed::WrongCode) => {

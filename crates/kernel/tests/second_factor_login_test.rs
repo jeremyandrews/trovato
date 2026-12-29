@@ -821,11 +821,79 @@ fn turning_the_factor_on_ends_the_other_sessions() {
 fn a_factor_confirmed_during_a_sign_in_stops_it() {
     run_test(async {
         let app = app();
+        let provider = Provider::start(true).await;
         let account = Account::new("b352_late").await;
-        // The sign in reads the account's passkeys after it was decided, so
-        // holding that table stops it in between.
+        // An external sign in links the identity after it was decided and
+        // before it makes a session. Another transaction that is linking the
+        // same one makes it wait there, and nobody else. It links it to
+        // somebody else, whose row that holds.
+        let other = Account::new("b352_linking").await;
         let mut hold = app.db.begin().await.unwrap();
-        sqlx::query("LOCK TABLE webauthn_credentials IN ACCESS EXCLUSIVE MODE")
+        sqlx::query(
+            "INSERT INTO external_identity (tenant_id, provider, issuer, subject, user_id) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .bind(&provider.key)
+        .bind(&provider.issuer)
+        .bind("late")
+        .bind(other.id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *hold)
+            .await
+            .unwrap();
+        let mut browser = Browser::new(app);
+        let sign_in = async {
+            let answer = provider.sign_in(&mut browser, "late", &account.mail).await;
+            (browser, answer)
+        };
+        let confirm = async {
+            let mut waits = false;
+            for _ in 0..400 {
+                waits = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+                if waits {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            account.enrol().await;
+            hold.rollback().await.unwrap();
+            waits
+        };
+        let ((browser, answer), waited) = tokio::join!(sign_in, confirm);
+        assert!(waited, "the sign in never came to the link");
+        assert!(answer.status.is_client_error(), "{}", answer.html);
+        browser.is_nobody().await;
+        assert!(!account.login_recorded().await);
+        assert!(account.methods().await.is_empty());
+        let failed = account.events(FAILED).await;
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["reason"], "second_factor");
+    });
+}
+
+/// A session is in the account's device list before the sign in is recorded:
+/// what ends the account's sessions while the rest of it runs ends it too.
+#[test]
+fn a_sign_in_is_listed_before_it_is_finished() {
+    run_test(async {
+        let app = app();
+        let account = Account::new("b352_listed").await;
+        // Recording the sign in writes the account's row, so holding that row
+        // stops it there.
+        let mut hold = app.db.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(account.id)
             .execute(&mut *hold)
             .await
             .unwrap();
@@ -834,26 +902,63 @@ fn a_factor_confirmed_during_a_sign_in_stops_it() {
             let answer = browser.sign_in(&account.name, PASSWORD, "").await;
             (browser, answer)
         };
-        let confirm = async {
-            let stopped = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
-                           AND relation = 'webauthn_credentials'::regclass)";
+        let end = async {
+            let mut ended = 0;
             for _ in 0..200 {
-                if sqlx::query_scalar::<_, bool>(stopped)
-                    .fetch_one(&app.db)
-                    .await
-                    .unwrap()
-                {
+                ended = trovato_kernel::services::session_registry::end_user_sessions(
+                    &app.state,
+                    account.id,
+                    None,
+                    None,
+                    "second_factor_on",
+                )
+                .await;
+                if ended > 0 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            account.enrol().await;
             hold.commit().await.unwrap();
+            ended
         };
-        let ((browser, answer), ()) = tokio::join!(sign_in, confirm);
-        assert!(!answer.status.is_server_error(), "{}", answer.html);
+        let ((browser, _), ended) = tokio::join!(sign_in, end);
+        assert_eq!(ended, 1, "not listed while the sign in still ran");
         browser.is_nobody().await;
-        assert!(!account.login_recorded().await);
+    });
+}
+
+/// Starting another sign in moves the session of whoever is signed in to a new
+/// id: it is still listed under it, and the id from before is worth nothing.
+#[test]
+fn a_moved_session_can_still_be_ended() {
+    run_test(async {
+        let app = app();
+        let owner = Account::new("b352_moved").await;
+        let other = Account::new("b352_mover").await;
+        other.enrol().await;
+        let mut browser = Browser::new(app);
+        browser
+            .sign_in(&owner.name, PASSWORD, "")
+            .await
+            .goes_to("/");
+        let copy = browser.clone();
+        browser
+            .sign_in(&other.name, PASSWORD, "")
+            .await
+            .goes_to(VERIFY);
+        assert!(browser.signed_in().await);
+        copy.is_nobody().await;
+        trovato_kernel::services::session_registry::end_user_sessions(
+            &app.state,
+            owner.id,
+            None,
+            None,
+            "second_factor_on",
+        )
+        .await;
+        // Not one more request: this one changes something.
+        let page = browser.get("/user/sessions").await;
+        assert_ne!(page.status, StatusCode::OK, "{}", page.html);
     });
 }
 
@@ -1152,9 +1257,8 @@ fn the_json_login_takes_a_code() {
         let answer = browser.post_json(JSON_LOGIN, body).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
 
-        let answer = browser
-            .post_json(JSON_LOGIN, login(Some(&factor.code(0))))
-            .await;
+        let code = factor.code(0);
+        let answer = browser.post_json(JSON_LOGIN, login(Some(&code))).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
         assert_eq!(answer.json()["success"], true);
         assert!(browser.signed_in().await);
@@ -1162,9 +1266,7 @@ fn the_json_login_takes_a_code() {
 
         // Spent: not a second time, from anywhere.
         let mut other = Browser::new(app());
-        let answer = other
-            .post_json(JSON_LOGIN, login(Some(&factor.code(0))))
-            .await;
+        let answer = other.post_json(JSON_LOGIN, login(Some(&code))).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
 
         // Its wrong codes reach the same lockout.
@@ -1334,6 +1436,8 @@ fn account_recovery_stops_at_the_code() {
 /// A provider on this machine whose answer the test chooses.
 struct Provider {
     key: String,
+    /// What names this provider beside a subject.
+    issuer: String,
     claims: Arc<Mutex<Value>>,
 }
 
@@ -1387,7 +1491,11 @@ impl Provider {
                 .execute(&db)
                 .await;
         });
-        Self { key, claims }
+        Self {
+            key,
+            issuer: format!("{base}/user"),
+            claims,
+        }
     }
 
     /// Come back from the provider as `subject`, whose address is `mail`.

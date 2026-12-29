@@ -402,7 +402,10 @@ removes it, spent in the same transaction; every checked code counts in the
 account's `password` limit, refused when Redis cannot be read; no form tap is
 handed a typed code (`Form::rendered_inputs`); starting a setup asks for the
 account's current password, when it has one; turning the factor on ends every other
-session of the account, which was made without a code. *Known:* an account without a password
+session of the account, which was made without a code, and a sign in is in the
+account's device list before it looks for a factor once more, so one that overlaps is
+stopped or ended. *Known:* the browser that turns the factor on keeps its session id,
+so a copy of its cookie lives on as its session does; an account without a password
 is not asked for one, so whoever holds an open session of it can set a factor up.
 Registering a passkey asks for neither a password nor a code, on any account: whoever
 holds an open session of one can add a passkey of their own and later sign in with it

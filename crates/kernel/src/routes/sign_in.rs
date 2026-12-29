@@ -293,7 +293,10 @@ async fn refused(state: &AppState, user: &User, by: By, client: Client<'_>, reas
 pub(crate) async fn wait(session: &Session, waiting: &Waiting) -> Result<(), LoginError> {
     let kept = async {
         session.cycle_id().await?;
-        session.insert(SESSION_PENDING, waiting).await
+        session.insert(SESSION_PENDING, waiting).await?;
+        // With an id by the end of the request, so the device list of whoever
+        // is still signed in here follows it and can end it.
+        session.save().await
     };
     kept.await.map_err(|e| {
         tracing::error!(error = %e, "failed to keep a sign in that waits for its code");
@@ -519,16 +522,23 @@ pub(crate) async fn sign_in(
             require_password_change(session, user.id).await?;
         }
         // Stored now, not when the response leaves: what follows is recorded
-        // for a session that exists, and it has an id, so this same request
-        // puts it in the account's device list (`middleware::session_tracking`)
-        // and ending the account's sessions ends one never used since.
+        // for a session that exists.
         session.save().await.map_err(|e| {
             tracing::error!(error = %e, user_id = %user.id, "failed to store a signed in session");
             internal()
         })?;
-        // A factor confirmed since `decide` looked ended the sessions there
-        // were by then, and this one came too late for that. So it is looked
-        // for once more, now that whoever confirms one after this finds it.
+        // In the account's device list before anything else, so whatever ends
+        // the account's sessions from here on ends this one.
+        crate::middleware::session_tracking::index_session(
+            state,
+            session,
+            user.id,
+            client.ip,
+            client.user_agent,
+        )
+        .await;
+        // A factor confirmed since `decide` looked ended the sessions listed
+        // by then. One confirmed after this look finds this session listed.
         if second.is_none() && passkey.is_none() {
             let on = second_factor::is_on(state.db(), user.id).await;
             if on.map_err(|e| {
@@ -638,6 +648,8 @@ async fn after_session(
 pub(crate) async fn sign_out_ended(session: &Session) {
     let _ = session.remove_value(SESSION_USER_ID).await;
     forget_device(session).await;
+    // Its record is gone from the store: it can only be kept under a new id.
+    let _ = session.cycle_id().await;
 }
 
 /// Drop what ties the session to an entry of a device list, and say which.
@@ -653,6 +665,10 @@ async fn forget_device(session: &Session) -> Option<Uuid> {
 async fn leave_other_account(state: &AppState, session: &Session, user_id: Uuid) {
     let before = session.get::<Uuid>(SESSION_USER_ID).await.ok().flatten();
     let Some(before) = before.filter(|before| *before != user_id) else {
+        // The same device signs in anew, whatever was ended before.
+        let _ = session
+            .remove_value(crate::services::session_registry::SESSION_REGISTERED)
+            .await;
         return;
     };
     let device = forget_device(session).await;
