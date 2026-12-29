@@ -1877,18 +1877,24 @@ pub fn item_service_with_ref_plugin(pool: PgPool) -> trovato_kernel::content::It
     // The HTTP client below takes the process default TLS provider, and these
     // tests start no app that installs it.
     trovato_kernel::tls::install_crypto_provider();
-    let name = "trovato_field_access_ref";
-    let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
-    runtime
-        .load_plugin(&project_root().join("plugins").join(name))
-        .unwrap_or_else(|e| {
-            panic!(
-                "failed to load fixture '{name}': {e:#}\n\
-                 build it first: cargo build -p {name} --target wasm32-wasip1 --release \
-                 && cp target/wasm32-wasip1/release/{name}.wasm plugins/{name}/"
-            )
-        });
-    let runtime = Arc::new(runtime);
+    // One runtime for the whole test process. A runtime's timer thread keeps its
+    // engine for as long as the process lives, and an engine reserves about
+    // 4 TB of address space, so some thirty of them are all that fit.
+    static RUNTIME: std::sync::OnceLock<Arc<PluginRuntime>> = std::sync::OnceLock::new();
+    let runtime = Arc::clone(RUNTIME.get_or_init(|| {
+        let name = "trovato_field_access_ref";
+        let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
+        runtime
+            .load_plugin(&project_root().join("plugins").join(name))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to load fixture '{name}': {e:#}\n\
+                     build it first: cargo build -p {name} --target wasm32-wasip1 --release \
+                     && cp target/wasm32-wasip1/release/{name}.wasm plugins/{name}/"
+                )
+            });
+        Arc::new(runtime)
+    }));
     let registry = Arc::new(TapRegistry::from_plugins(&runtime));
     let dispatcher = Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry));
 
