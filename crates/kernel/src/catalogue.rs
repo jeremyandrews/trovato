@@ -28,6 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 
+use crate::plugin::names;
+
 /// The owner of the kernel's own definitions.
 pub const KERNEL: &str = "kernel";
 
@@ -72,29 +74,38 @@ impl DefinitionKind {
     }
 }
 
-/// The generated files, one per owner, compiled in.
+/// The generated files, one per owner, compiled in: each is the owner's name
+/// (a constant of [`crate::plugin::names`], or [`KERNEL`]) and its file's
+/// name without `.tsv`, written as a word because `concat!` needs it written
+/// out. A unit test checks that the two agree.
 macro_rules! shipped_files {
-    ($($owner:literal),* $(,)?) => {
-        &[$(($owner, include_str!(concat!("../catalogue/", $owner, ".tsv")))),*]
+    ($(($owner:expr, $file:ident)),* $(,)?) => {
+        /// `(owner, contents)` of every `crates/kernel/catalogue/<owner>.tsv`.
+        /// An owner whose definitions appear or go is added here or taken
+        /// away; the generating test names it.
+        pub const SHIPPED_FILES: &[(&str, &str)] = &[$((
+            $owner,
+            include_str!(concat!("../catalogue/", stringify!($file), ".tsv")),
+        )),*];
+        /// `(owner, file name without .tsv)` of each of [`SHIPPED_FILES`].
+        #[cfg(test)]
+        const SHIPPED_FILE_NAMES: &[(&str, &str)] = &[$(($owner, stringify!($file))),*];
     };
 }
 
-/// `(owner, contents)` of every `crates/kernel/catalogue/<owner>.tsv`. An
-/// owner whose definitions appear or go is added here or taken away; the
-/// generating test names it.
-pub const SHIPPED_FILES: &[(&str, &str)] = shipped_files![
-    "kernel",
-    "trovato_audit_log",
-    "trovato_blog",
-    "trovato_categories",
-    "trovato_comments",
-    "trovato_display_example",
-    "trovato_media",
-    "trovato_oauth2",
-    "trovato_page_builder",
-    "trovato_redirects",
-    "trovato_scheduled_publishing",
-    "trovato_webhooks",
+shipped_files![
+    (KERNEL, kernel),
+    (names::AUDIT_LOG, trovato_audit_log),
+    (names::BLOG, trovato_blog),
+    (names::CATEGORIES, trovato_categories),
+    (names::COMMENTS, trovato_comments),
+    (names::DISPLAY_EXAMPLE, trovato_display_example),
+    (names::MEDIA, trovato_media),
+    (names::OAUTH2, trovato_oauth2),
+    (names::PAGE_BUILDER, trovato_page_builder),
+    (names::REDIRECTS, trovato_redirects),
+    (names::SCHEDULED_PUBLISHING, trovato_scheduled_publishing),
+    (names::WEBHOOKS, trovato_webhooks),
 ];
 
 /// One definition the code ships.
@@ -406,6 +417,17 @@ mod tests {
             }
         }
         assert!(owners().contains(KERNEL));
+    }
+
+    #[test]
+    fn each_owner_has_the_file_of_its_name() {
+        for (owner, file) in SHIPPED_FILE_NAMES {
+            assert_eq!(
+                owner, file,
+                "the owner {owner} is given the file {file}.tsv"
+            );
+        }
+        assert_eq!(SHIPPED_FILE_NAMES.len(), SHIPPED_FILES.len());
     }
 
     #[test]
