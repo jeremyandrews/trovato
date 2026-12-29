@@ -551,8 +551,11 @@ pub(crate) async fn sign_in(
         Ok(())
     };
     if let Err(e) = made.await {
-        // Nothing half written may be kept by whatever answer follows.
+        // Nothing half written may be kept by whatever answer follows, and no
+        // device listed that is not signed in.
+        let device = forget_device(session).await;
         let _ = session.flush().await;
+        crate::services::session_registry::forget_ended_session(state, user.id, device).await;
         let reason = match e {
             LoginError::Ended => "second_factor",
             _ => "internal_error",

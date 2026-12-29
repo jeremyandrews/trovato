@@ -879,6 +879,8 @@ fn a_factor_confirmed_during_a_sign_in_stops_it() {
         let failed = account.events(FAILED).await;
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0]["reason"], "second_factor");
+        let listed = app.state.session_registry().list(account.id).await;
+        assert!(listed.unwrap().is_empty(), "a device that is not signed in");
     });
 }
 
@@ -946,7 +948,6 @@ fn a_moved_session_can_still_be_ended() {
             .sign_in(&other.name, PASSWORD, "")
             .await
             .goes_to(VERIFY);
-        assert!(browser.signed_in().await);
         copy.is_nobody().await;
         trovato_kernel::services::session_registry::end_user_sessions(
             &app.state,

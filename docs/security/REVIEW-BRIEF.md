@@ -405,7 +405,11 @@ account's current password, when it has one; turning the factor on ends every ot
 session of the account, which was made without a code, and a sign in is in the
 account's device list before it looks for a factor once more, so one that overlaps is
 stopped or ended. *Known:* the browser that turns the factor on keeps its session id,
-so a copy of its cookie lives on as its session does; an account without a password
+so a copy of its cookie lives on as its session does. Ending sessions goes by the
+device list, one session id for each device, looked at after a request is handled: an
+older session forked by two sign ins at once, or under an id the list has not seen yet,
+has one more request, as after a password change. In it, as before the factor was on,
+it could add a passkey or a token. Further, an account without a password
 is not asked for one, so whoever holds an open session of it can set a factor up.
 Registering a passkey asks for neither a password nor a code, on any account: whoever
 holds an open session of one can add a passkey of their own and later sign in with it

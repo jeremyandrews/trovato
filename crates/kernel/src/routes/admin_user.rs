@@ -646,7 +646,7 @@ async fn add_factor_reset(
         form = form.element(
             "remove_passkeys",
             FormElement::checkbox()
-                .title("Remove this person's passkeys too")
+                .title("Remove their passkeys too")
                 .description(
                     "For a lost or stolen device. Without a password or another way in, they \
                      need a password reset before they can sign in again.",
