@@ -23,6 +23,9 @@
 //!   without it and not decorative, the rows a "missing alt text" listing
 //!   finds. With `--media 0` (the default) the marker is the
 //!   one a site generated before the option holds;
+//! - `--tiles` tile items (BG15 part 13), one of each of the eight tile types in
+//!   turn, each published on Live with one revision; with `--tiles 0` (the
+//!   default) the marker is the one a site generated before the option holds;
 //! - `--menu-links` menu link items in the `main` menu, ten to a branch: one at
 //!   the top and nine under it. Of every four, three lead to a post and one to a
 //!   path; one in twenty is disabled. Pages draw their menus from the
@@ -69,6 +72,10 @@ pub struct GenerateOptions {
     /// the marker it was written with.
     #[serde(skip_serializing_if = "is_zero")]
     pub media: u64,
+    /// Tile items of the eight tile types (BG15 part 13), one of each in
+    /// turn. Left out of the marker when 0, as `media` is.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tiles: u64,
     /// Menu link items in the `main` menu. Left out of the marker when 0, as
     /// `media` is.
     #[serde(skip_serializing_if = "is_zero")]
@@ -245,6 +252,64 @@ fn media_sql(seed: u64, users: u64, words: &str) -> String {
     )
 }
 
+/// The tile types (BG15 part 13) in the order tile item `n` takes them, by
+/// `(n - 1) % 8`: one of each seeded type in turn.
+const TILE_ROTATION: [&str; 8] = [
+    "basic",
+    "menu",
+    "gather_query",
+    "language_switcher",
+    "user_login",
+    "search_form",
+    "section_menu",
+    "chat",
+];
+
+/// The statement writing tile items `$1..=$3` (`$2` the generator's clock),
+/// each published on Live with its one revision, of type
+/// `TILE_ROTATION[(n - 1) % 8]`, by member `1 + (n * 3) % users`. A basic
+/// tile's body is two words in `filtered_html`; a menu tile shows `main`; a
+/// gather tile the generated posts' listing, 1 to 10 rows; a section menu
+/// needs 2 to 4 sections; a login tile's title is an `h3`; a search form has
+/// its own words. Every value comes from the seed and `n`.
+fn tiles_sql(seed: u64, users: u64, words: &str) -> String {
+    let rotation = sql_array(&TILE_ROTATION);
+    format!(
+        "WITH src AS ( \
+           SELECT n, {item_id} AS id, {rev_id} AS rev, {author} AS author, \
+             ({rotation})[1 + (n - 1) % 8] AS type, \
+             'Tile ' || n || ': ' || w[1 + (n * 13 + 5) % 64] || ' ' || w[1 + (n * 29 + 1) % 64] \
+               AS title, \
+             w[1 + (n * 7) % 64] || ' ' || w[1 + (n * 11 + 2) % 64] AS words, \
+             $2::bigint - n * 60 AS created \
+           FROM generate_series($1::bigint, $3::bigint) n, (SELECT {words} AS w) lists \
+         ), rows AS ( \
+           SELECT src.*, CASE type \
+             WHEN 'basic' THEN jsonb_build_object('body', jsonb_build_object( \
+               'value', '<p>' || words || '</p>', 'format', 'filtered_html')) \
+             WHEN 'menu' THEN jsonb_build_object('menu', 'main') \
+             WHEN 'gather_query' THEN jsonb_build_object('gather', 'blog_listing', \
+               'items', 1 + n % 10) \
+             WHEN 'user_login' THEN jsonb_build_object('title_heading', 'h3') \
+             WHEN 'search_form' THEN jsonb_build_object('search_label', 'Find ' || words, \
+               'search_placeholder', words) \
+             WHEN 'section_menu' THEN jsonb_build_object('min_sections', 2 + n % 3) \
+             ELSE '{{}}'::jsonb END AS fields \
+           FROM src \
+         ), rev AS ( \
+           INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+           SELECT rev, id, author, title, 1, fields, created, 'generated' FROM rows \
+         ) \
+         INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                           changed, promote, sticky, fields, language, item_group_id) \
+         SELECT id, rev, type, title, author, 1, created, created, 0, 0, fields, 'en', id \
+         FROM rows",
+        item_id = id_sql(seed, "tile", "n"),
+        rev_id = id_sql(seed, "tile_rev", "n"),
+        author = id_sql(seed, "user", &format!("1 + (n * 3) % {users}")),
+    )
+}
+
 /// The statement writing menu links `$1..=$3` (`$2` the generator's clock) in
 /// the default site's `main` menu, with their one revision each.
 ///
@@ -323,6 +388,17 @@ pub async fn generate(
             "the `blog` item type is missing: install and enable the trovato_blog plugin \
              (`trovato plugin install trovato_blog && trovato plugin enable trovato_blog`)"
         );
+    }
+    if options.tiles > 0 {
+        let tile_types: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM item_type WHERE kind = 'tile' AND type = ANY($1)",
+        )
+        .bind(&TILE_ROTATION[..])
+        .fetch_one(pool)
+        .await?;
+        if tile_types != i64::try_from(TILE_ROTATION.len())? {
+            bail!("--tiles needs the eight tile types the kernel's migrations install");
+        }
     }
     if options.media > 0 {
         let media_types: i64 = sqlx::query_scalar(
@@ -604,6 +680,27 @@ pub async fn generate(
         report.phases.push(PhaseReport {
             name: "media items (with their files)",
             rows: options.media,
+            seconds: started.elapsed().as_secs_f64(),
+        });
+    }
+
+    // Tile items (BG15 part 13), one statement per batch.
+    if options.tiles > 0 {
+        let started = Instant::now();
+        run_batches(
+            pool,
+            "tiles",
+            options.tiles,
+            options,
+            &progress,
+            tiles_sql(seed, options.users, &words),
+            vec![now],
+        )
+        .await
+        .context("writing tile items")?;
+        report.phases.push(PhaseReport {
+            name: "tile items",
+            rows: options.tiles,
             seconds: started.elapsed().as_secs_f64(),
         });
     }

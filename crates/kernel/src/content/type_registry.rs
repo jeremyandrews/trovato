@@ -853,15 +853,19 @@ impl ContentTypeRegistry {
     }
 
     /// List all content types: every type an editor makes items of. The
-    /// comment type is none, nor is the menu link type or the translation type;
-    /// each is found by its name
-    /// ([`Self::get`]).
+    /// comment type is none, nor is the menu link type or the translation type,
+    /// nor a tile type (BG15 part 13), drawn in regions; each is found by its
+    /// name ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let mut all: Vec<ContentTypeDefinition> = self
             .inner
             .types
             .iter()
-            .filter(|(name, _v)| !crate::content::kind::is_kernels_own(&self.kind_of(name)))
+            .filter(|(name, _v)| {
+                let kind = self.kind_of(name);
+                !crate::content::kind::is_kernels_own(&kind)
+                    && kind != crate::content::kind::TILE_KIND
+            })
             .map(|(_k, v)| v.def)
             .collect();
         if let Some(site) = crate::tenant_scope::site_host_tenant() {

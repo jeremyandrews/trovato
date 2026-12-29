@@ -620,7 +620,7 @@ next request. How the strings are used:
 
 ```
 trovato generate --items <N> [--comments <N>] [--tags <N>] [--users <N>]
-                 [--media <N>] [--menu-links <N>] [--seed <N>]
+                 [--media <N>] [--menu-links <N>] [--tiles <N>] [--seed <N>]
                  [--batch <ROWS>] [--parallel <N>]
                  --admin-password <PASSWORD>
 ```
@@ -647,6 +647,10 @@ dates, authors and tags all come from the seed and the row number. It writes:
   without it. It needs `trovato_media` installed and enabled.
 - `--menu-links` menu link items (default 0) in the `main` menu, each with one
   revision. No page draws them yet: menus still come from the `menu_link` table.
+- `--tiles` tile items (default 0), one of each of the eight tile types in
+  turn (`basic`, `menu`, `gather_query`, `language_switcher`, `user_login`,
+  `search_form`, `section_menu`, `chat`), each published on Live with one
+  revision. Pages do not draw them yet: no placement names them.
 
 It then sets the front page to `/blog` and analyses the tables. Every
 generated account has the `--admin-password` password, at least 12 characters.
@@ -667,7 +671,8 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 `trovato_blog` must be on the plugin path: the posts are its `blog` type.
-`--demo` refuses every size option, `--media` and `--menu-links` included.
+`--demo` refuses every size option, `--media`, `--menu-links` and `--tiles`
+included.
 
 ### Demo content
 

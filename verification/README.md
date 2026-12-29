@@ -196,6 +196,16 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
     plugin answer or authorship reaches it
     (`no_other_grant_reaches_a_translation`). What the viewer may do with the
     original are facts the kernel gathers, by the same check on the original.
+13. **The tile rule** (BG15 part 13). Outside rendering, a tile item is decided
+    by the tile rule alone (`tile_decided_by_its_rule`). It is visible only to
+    the administrator or a holder of the permission the facts name
+    (`tile_permission`, the one that opens its site's tile screens where the
+    request is: `administer site tiles` on a hosted site's own host,
+    `administer site` elsewhere), and that permission is always one of those
+    two (`tile_visible_only_with_the_permission_here`, and `tile_visible_only_if`
+    whatever the host). A tile of another site names none and is closed to
+    everybody but the administrator. Which permission that is, is a fact the
+    kernel gathers.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.

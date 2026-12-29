@@ -77,6 +77,7 @@ def stepReads (op itemType : String) : AccessStep → String → Prop
   | .CommentAny, perm => commentAnyReads op perm
   | .CommentOwn, perm => commentOwnReads op perm
   | .CommentCreate, perm => perm = POST_COMMENTS
+  | .TileAdminister, perm => perm = ADMINISTER_SITE_TILES ∨ perm = ADMINISTER_SITE
   | .TranslationTranslate, perm => perm = TRANSLATE_CONTENT
   | _, _ => False
 
@@ -215,6 +216,18 @@ theorem step_link_reads (f : AccessFacts) (h : (step_link f).allowed = true) :
             exact Or.inr ⟨rfl, hf.1.1, hf.1.2, hf.2⟩
           · simp [AccessDecision.deny] at h
 
+/-- When the tile rule allows, the step read a site permission the viewer
+holds: `administer site tiles` or `administer site`. -/
+theorem step_tile_reads (f : AccessFacts) (h : (step_tile f).allowed = true) :
+    ∃ perm, stepReads f.operation f.item.item_type (step_tile f).step perm
+        ∧ has_permission f.viewer perm = true := by
+  rcases step_tile_allowed h with h1 | h1
+  · rcases step_tile_answers f with ht | ht
+    · rw [ht]; exact ⟨_, Or.inl rfl, h1⟩
+    · rw [ht] at h; simp [AccessDecision.deny] at h
+  · rcases step_tile_answers f with ht | ht
+    · rw [ht]; exact ⟨_, Or.inr rfl, h1⟩
+    · rw [ht] at h; simp [AccessDecision.deny] at h
 /-- When the translation rule allows, either it read `translate content`, which
 the viewer holds, on content they may view, or it is one of its three grants that
 read no permission of its own: what the viewer may do with the original. -/
@@ -330,7 +343,7 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
         ⟨perm, hs, viewer_has hh⟩))))))))))
   rw [allowed_iff_step] at allowed
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rcases step_kind_some h with ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
+  · rcases step_kind_some h with ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩ | ⟨hdec, _⟩
     · rw [hdec] at allowed; cases allowed
     · have hm : (step_media f).allowed = true := by
         rw [step_media_allowing, ← hdec]; exact allowed
@@ -356,6 +369,11 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           ⟨hs, perm, hp, viewer_has hh⟩))))))))
       · exact .inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inr (.inl
           ⟨hs, hv, hp, ht⟩)))))))))
+    · have ht : (step_tile f).allowed = true := by
+        rw [step_tile_allowing, ← hdec]; exact allowed
+      rw [hdec]
+      obtain ⟨perm, hs, hh⟩ := step_tile_reads f ht
+      rw [← hdec] at hs ⊢; exact site perm hs hh
     · have hm : (step_translation f).allowed = true := by
         rw [step_translation_allowing, ← hdec]; exact allowed
       rw [hdec]
