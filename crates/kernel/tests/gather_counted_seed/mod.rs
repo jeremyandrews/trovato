@@ -740,15 +740,10 @@ pub async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
         .execute(&app.db)
         .await
         .expect("insert an item");
-        if rng.gen_bool(0.2) {
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title, fields) \
-                 VALUES ($1, 'it', 'tradotto', '{}')",
-            )
-            .bind(id)
-            .execute(&app.db)
-            .await
-            .expect("translate an item");
+        // An item is not translated into its own language, nor a comment at all.
+        if rng.gen_bool(0.2) && *item_type != comment {
+            let other = if language == "it" { "en" } else { "it" };
+            common::translate(&app.db, id, other, "tradotto", serde_json::json!({})).await;
         }
         if *item_type != comment && rng.gen_bool(0.5) {
             groups

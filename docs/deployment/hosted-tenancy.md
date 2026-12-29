@@ -932,7 +932,7 @@ finds it. A plugin's migrations still run once per install, since the code is
 shared.
 
 A plugin's own table that holds one site's content (`book_page`,
-`item_translation`, `editing_lock`, `doc_ingest_status`) names its site in
+`editing_lock`, `doc_ingest_status`) names its site in
 `tenant_id`, taken from the item each row is about, whatever writes the row.
 The owning plugin reads and writes those rows by item, so it works on a
 site's own host as it did before. Plugin cache entries, variables and jobs

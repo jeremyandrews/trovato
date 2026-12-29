@@ -4,9 +4,8 @@
 //! stages, published, discarded, deleted, or when a publish is undone (BG167,
 //! `docs/design/translations-as-items.md`, "Deleting things" and "On a stage").
 //!
-//! A translation is an item on its original. Nothing in the kernel writes one
-//! yet, so the tests put the rows there, each with more than one version, and
-//! then do to the original what an editor does. What they hold: no version of a
+//! A translation is an item on its original. The tests put the rows there, each
+//! with more than one version, and then do to the original what an editor does. What they hold: no version of a
 //! translation is lost by a deletion that is undone, by an undo, by a publish
 //! or by one that fails halfway; a deletion on a stage is in conflict when a
 //! translation was added or saved since; and a translation saved at the same
@@ -723,6 +722,60 @@ fn a_record_from_before_is_undone_as_before() {
         assert_eq!(conflicts(&review), live_modified(made));
         site.undo(making, &[]).await;
         assert_eq!(stage_of(db, words).await, Some(LIVE_STAGE_ID));
+    });
+}
+
+/// A record made while translations were rows of a table holds those rows. Its
+/// undo makes items of them, with the words, the times and the mark of a
+/// machine draft, and the undo of that undo takes them away again.
+#[test]
+fn a_record_that_holds_rows_brings_the_words_back() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        let item = site.item(LIVE_STAGE_ID, "Deleted").await;
+        let deletion = site.publish_deletion(item).await;
+        let rows = json!([
+            { "item_id": item, "language": "it", "title": "Cancellato",
+              "fields": { "note": "parole" }, "created": 5, "changed": 9, "machine_draft": true,
+              "tenant_id": Uuid::now_v7() },
+            { "item_id": item, "language": "he", "title": "", "fields": {},
+              "created": 5, "changed": 6 }
+        ]);
+        sqlx::query(
+            "UPDATE stage_publish SET undo = (SELECT jsonb_agg(jsonb_set(e, '{before}', \
+             (e -> 'before') - 'translation_items' - 'after_translations' \
+             || jsonb_build_object('translations', $2::jsonb))) \
+             FROM jsonb_array_elements(undo) e) WHERE id = $1",
+        )
+        .bind(deletion)
+        .bind(&rows)
+        .execute(db)
+        .await
+        .unwrap();
+        let undone = site.undo_clean(deletion).await;
+        let back: Vec<(String, String, Value, i64, i64, bool)> = sqlx::query_as(
+            "SELECT language, title, fields, created, changed, machine_draft \
+             FROM item_translation WHERE item_id = $1 ORDER BY language DESC",
+        )
+        .bind(item)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        let it = (
+            "it".to_string(),
+            "Cancellato".to_string(),
+            json!({ "note": "parole" }),
+        );
+        assert_eq!(
+            back,
+            [
+                (it.0, it.1, it.2, 5, 9, true),
+                ("he".to_string(), String::new(), json!({}), 5, 6, false)
+            ]
+        );
+        site.undo_clean(undone).await;
+        assert_eq!(words_of(db, item).await, json!([]), "deleted once more");
     });
 }
 

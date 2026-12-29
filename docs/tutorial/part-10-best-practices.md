@@ -188,8 +188,7 @@ bumps the `Items` generation in Redis; every server polls the counters every
 `crates/kernel/src/cache/generation.rs`).
 
 **A plugin's database write counts as writing through the kernel.** A plugin's
-structured write, or its raw SQL, to `item`, `item_revision` or
-`item_translation` clears the writing server's cached items before the call returns and bumps the `Items` generation, so every other server clears its
+structured write, or its raw SQL, to `item` or `item_revision` clears the writing server's cached items before the call returns and bumps the `Items` generation, so every other server clears its
 cached items within the 250 ms poll (`clear_and_bump_tables` in
 `crates/kernel/src/host/db.rs`, `CacheKind::for_table` in
 `crates/kernel/src/cache/generation.rs`). Other tables map to their own kinds
@@ -267,7 +266,7 @@ so its `it.po` changes only the kernel's own strings
 built from the item's own title and fields, with the `english` configuration
 whatever its language (`item_search_vector` in
 `crates/kernel/migrations/20261128000001_comment_subject.sql`), and the browser
-index reads the same item rows. Neither reads `item_translation`, so a word that
+index reads the same item rows. Neither reads the translations, so a word that
 appears only in a translation is not found: on this site `Parigi`, from
 EuroRust 2027's Italian title, finds nothing. Server search finds Italian text
 stored on an item by its exact words, not by their stems. The browser index

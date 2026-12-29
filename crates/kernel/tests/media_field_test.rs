@@ -104,7 +104,7 @@ async fn build_site() -> TestApp {
 
     let photos = json!({
         "field_name": "field_photos", "label": "Photos", "field_type": "Media",
-        "cardinality": 2, "settings": { "media_types": ["image"], "image_style": "w400" }
+        "cardinality": 2, "settings": { "media_types": ["image"], "image_style": "w400", "translatable": true }
     });
     let any = json!({ "field_name": "field_any", "label": "Attachment", "field_type": "Media" });
     let lead = json!({
@@ -794,6 +794,53 @@ fn a_translation_refuses_media_its_writer_may_not_view() {
         assert!(missing.contains("Photos: ID"), "{missing}");
         assert_eq!(translate(hidden).await, Err(missing), "hidden media");
         assert_eq!(translate(mine).await, Ok(json!([mine.to_string()])));
+    });
+}
+
+/// A picture that only a translation holds shows on the translated page to
+/// whoever may read that page, a visitor too, and its file with it. Taken off
+/// the site, the translation leaves the file as it was, and its uploader reads
+/// it all along.
+#[test]
+fn a_picture_only_a_translation_holds_shows_to_the_readers_of_the_page() {
+    run_test(async {
+        let app = site();
+        let (author, own_cookies) = common::user_holding(app, "bg15k", &["access content"]).await;
+        let (_, admin_cookies) = common::owned_login(app, "bg15k", true).await;
+        let picture = image(app, author, true, Some("Una casa")).await;
+        let id = create(app, PAGE, &own("bg15k"), Uuid::nil(), true, json!({}))
+            .await
+            .unwrap();
+        let answers = async || {
+            let mut out = Vec::new();
+            for cookies in ["", own_cookies.as_str(), admin_cookies.as_str()] {
+                out.push(file_status(app, &picture.path, cookies).await);
+            }
+            out
+        };
+        let before = answers().await;
+        assert_eq!(before[0], StatusCode::NOT_FOUND, "nothing shows it");
+        assert_eq!(before[1], StatusCode::OK, "its uploader reads it");
+        let fields = json!({ "field_photos": [picture.id.to_string()] });
+        app.state
+            .items()
+            .save_translation(id, "it", "Tradotto", &fields, &admin())
+            .await
+            .unwrap();
+        assert_eq!(answers().await, [StatusCode::OK; 3]);
+        for cookies in ["", admin_cookies.as_str()] {
+            let shown = page(app, &format!("/it/item/{id}"), cookies).await;
+            assert!(shown.contains(picture.file_name()), "{shown}");
+        }
+        let original = page(app, &format!("/item/{id}"), &admin_cookies).await;
+        assert!(!original.contains(picture.file_name()), "{original}");
+        // Taken off the site, the translation takes nothing with it.
+        app.state
+            .items()
+            .delete_translation(id, "it")
+            .await
+            .unwrap();
+        assert_eq!(answers().await, before);
     });
 }
 

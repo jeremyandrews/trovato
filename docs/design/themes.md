@@ -3321,9 +3321,10 @@ it.
 
 The last job, `Theme accessibility`, is the one result to look for. It fails
 unless every part passed and the parts' own reports hold every test of the
-theme's full list exactly once. The one exception is a pull request whose every
-changed file is on the list of paths proven unable to change a theme: the parts
-are skipped, and that job passes and says so
+theme's full list exactly once. A pull request checks two standing themes and any
+theme it changes, not every theme, and that job names what was left to `main`;
+one whose every changed file is on the list of paths proven unable to change a
+theme skips the parts, and that job passes and says so
 ([testing-ci.md](../testing-ci.md#what-a-pull-request-may-skip)).
 
 What the time went on, measured on GitHub's runners on 2026-12-22 (Rivista,
