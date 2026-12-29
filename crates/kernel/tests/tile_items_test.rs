@@ -6,10 +6,9 @@
 //! document, sitemap and dashboard count is `item_kinds_listing_test`'s, which
 //! seeds a tile type beside the other kinds and counts content beside it.
 //!
-//! Nothing a visitor sees changes in this part: pages still draw from the
-//! `tile` table. So each rendering test compares a tile item with a row of
-//! `tile` of the same settings, drawn through today's code
-//! (`TileService::render_regions`), byte for byte.
+//! A tile item draws what a tile of the same settings draws: each rendering
+//! test compares the item with a `Tile` held in memory, drawn as a page draws
+//! its tiles (`TileService::render_regions`), byte for byte.
 //!
 //! Every item, type and user a test makes is its own, named for it, and
 //! removed when the test ends.
@@ -114,7 +113,7 @@ async fn tile_item(app: &TestApp, item_type: &str, title: &str, fields: Value) -
     item
 }
 
-/// A row of `tile` held in memory only, as `render_regions` draws it.
+/// A `Tile` held in memory only, as `render_regions` draws it.
 fn legacy_tile(id: Uuid, machine_name: &str, label: &str, tile_type: &str, config: Value) -> Tile {
     Tile {
         id,
@@ -479,7 +478,7 @@ fn cases(gather: &str) -> Vec<Case> {
 }
 
 /// One tile item of each of the eight types, with each config key set,
-/// draws byte for byte what a row of `tile` with the same config draws, for
+/// draws byte for byte what a `Tile` with the same config draws, for
 /// an anonymous visitor and for a signed in person.
 #[test]
 fn a_tile_item_draws_what_the_same_tile_draws() {

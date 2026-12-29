@@ -935,8 +935,8 @@ async fn render_gather_tile(
 
 /// A `custom_html` tile (the text renderer): its body, through the text format
 /// it names, or, when a template `elements/tile--{type}--{machine_name}` or
-/// `elements/tile--{type}` is on the search path (`custom_html` for a row of
-/// `tile` and a `basic` tile item, a site's own type's name for its items), that template's
+/// `elements/tile--{type}` is on the search path (`custom_html` for a
+/// `basic` tile item, a site's own type's name for its items), that template's
 /// rendering of it, with `tile`, `body` (the filtered HTML) and `page_root`.
 ///
 /// A template is how a sitewide tile follows a page's settings: a footer
@@ -1574,7 +1574,7 @@ mod tests {
         let mut context = tera::Context::new();
         context.insert("tile", &tile);
         assert_eq!(tera.render("t", &context).unwrap(), "Big news|Promo");
-        // A row of `tile` serializes as it always has: no `fields` key.
+        // A tile with no fields of its own serializes as it always has: no `fields` key.
         let row = make_tile("custom_html", serde_json::json!({}));
         assert!(serde_json::to_value(&row).unwrap().get("fields").is_none());
         // A seeded type keeps today's drawn type.

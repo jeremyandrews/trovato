@@ -80,7 +80,7 @@ pub const DEFAULT_MENU: &str = "main";
 /// The `audience` values a tile may have, besides none for everyone.
 pub const AUDIENCE_VALUES: [&str; 2] = ["anonymous", "authenticated"];
 
-/// The longest machine name and label the `tile` table holds.
+/// The longest machine name and label a tile may have.
 const MACHINE_NAME_MAX: usize = 128;
 const LABEL_MAX: usize = 255;
 

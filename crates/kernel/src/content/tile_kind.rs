@@ -4,8 +4,8 @@
 //! A tile type is a network item type of kind `tile` whose
 //! `settings.tile.renderer` names one of the kernel's renderers
 //! ([`TileRenderer`]). `20270101110847_tile_kind.sql` seeds one type per tile
-//! type the `tile` table knows ([`TILE_TYPES`]), and a type's fields hold what
-//! a tile row keeps in its untyped `config`, one field per key
+//! type [`crate::models::tile::Tile`] knows ([`TILE_TYPES`]), and a type's fields hold what
+//! a tile keeps in its untyped `config`, one field per key
 //! ([`CONFIG_FIELDS`]):
 //!
 //! | Config key | Field | Tile types |
@@ -97,7 +97,7 @@ impl TileRenderer {
         Self::ALL.into_iter().find(|r| r.name() == name)
     }
 
-    /// The `tile_type` a row of `tile` draws with this renderer, whose CSS
+    /// The `tile_type` a tile has that this renderer draws, whose CSS
     /// class and templates a tile item of a seeded type keeps.
     pub const fn tile_type(self) -> &'static str {
         match self {
@@ -112,7 +112,7 @@ impl TileRenderer {
         }
     }
 
-    /// The renderer that draws a row of `tile` of `tile_type`, `None` for a
+    /// The renderer that draws a tile of `tile_type`, `None` for a
     /// type no renderer draws.
     pub fn of_tile_type(tile_type: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|r| r.tile_type() == tile_type)
@@ -130,7 +130,7 @@ impl TileRenderer {
 }
 
 /// The tile types `20270101110847_tile_kind.sql` seeds, each with its
-/// renderer: one for every `tile_type` a row of `tile` can have.
+/// renderer: one for every `tile_type` a tile can have.
 pub const TILE_TYPES: [(&str, TileRenderer); 8] = [
     ("basic", TileRenderer::Text),
     ("menu", TileRenderer::Menu),
@@ -150,7 +150,7 @@ pub fn seeded_renderer(item_type: &str) -> Option<TileRenderer> {
         .map(|(_, r)| *r)
 }
 
-/// The seeded tile type a row of `tile` of `tile_type` becomes.
+/// The seeded tile type a tile of `tile_type` is an item of.
 pub fn seeded_type_of(tile_type: &str) -> Option<&'static str> {
     let renderer = TileRenderer::of_tile_type(tile_type)?;
     TILE_TYPES
@@ -313,7 +313,7 @@ fn texts_of(value: &Value) -> Vec<String> {
         .collect()
 }
 
-/// The config a row of `tile` of the same settings holds, read from a tile
+/// The config a tile of the same settings holds, read from a tile
 /// item's `fields` for `renderer`: what today's renderers read. A field left
 /// empty is a key left out, which each renderer reads as its default. A value
 /// a renderer cannot read (a write that bypassed the field checks) is kept as
