@@ -87,7 +87,8 @@ fixed order:
    field called `author_id` or `id` is a value the row shows and nothing more.
 2. **From and overlays.** Read the base table. When a language other than the
    default is read and the content translation plugin is enabled, left join
-   `item_translation` and prefer the translated title and fields. When a stage
+   the published translation items of that language and prefer the translated title
+   and fields. When a stage
    other than Live is read, left join that stage's pending revisions.
 3. **Joins and relationships.**
 4. **Filters.** Each filter and filter group becomes a condition. A value that

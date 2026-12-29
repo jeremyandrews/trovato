@@ -1075,11 +1075,7 @@ fn a_first_translation_may_carry_the_layout_unchanged() {
         let id = create(page.clone()).await.unwrap();
         let pool = app.db.clone();
         common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .ok();
+            common::remove_translations(&pool, id).await;
         });
         let (user_id, _) =
             common::user_holding(app, "layout-translator", &["edit any content"]).await;

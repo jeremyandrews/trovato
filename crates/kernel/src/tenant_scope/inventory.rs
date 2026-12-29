@@ -594,16 +594,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "item_translation",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V25"),
-        lists: Lists {
-            plugin_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "item_type",
         kind: TableKind::Operator,
         export: ExportKey::CatalogueHash,
@@ -1304,7 +1294,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_revision",
     "item_tag_index",
     "item_tag_parent",
-    "item_translation",
     "item_unique",
     "lens_config",
     "locale_string",
@@ -1526,7 +1515,15 @@ mod tests {
         static SCAN: OnceLock<Scan> = OnceLock::new();
         SCAN.get_or_init(|| {
             let files: Vec<&str> = sources().iter().map(String::as_str).collect();
-            scan_sql(&files)
+            let (mut live, mut refs) = scan_sql(&files);
+            // A table the kernel replaced by a view stays one: the migrations
+            // of the plugin that made it, read after the kernel's, do nothing
+            // where the view is.
+            for view in crate::tenant_scope::PER_SITE_VIEWS {
+                live.remove(*view);
+                refs.remove(*view);
+            }
+            (live, refs)
         })
     }
 
@@ -1769,10 +1766,10 @@ mod tests {
         // `oauth_client` (B419g); `menu` (BG100) is one
         // beside `menu_link`; `write_probe` and `trovato_release` (B552) are
         // operator tables; `ai_provider_key` (B607) is a both table. `file_reference`
-        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9;
-        // `tile_placement` (BG15 part 14) is a site table beside `tile`,
-        // and `item_tag_parent` (BG11 part 12) one too.
-        assert_eq!(count(TableKind::Site), 92);
+        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9; so did
+        // `item_translation` with BG167. `tile_placement` (BG15 part 14) is a site
+        // table beside `tile`, and `item_tag_parent` (BG11 part 12) one too.
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 20);
         assert_eq!(count(TableKind::Fixture), 10);

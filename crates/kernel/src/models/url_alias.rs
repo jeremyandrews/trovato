@@ -679,8 +679,7 @@ impl UrlAlias {
     /// comes with empty `fields` (the caller asks only whether the viewer may
     /// open it and what it is called) and, when `translate_to` names a
     /// language, with its non-empty title in that language if it has one.
-    /// `translate_to` is `None` in the default language: `item_translation`
-    /// belongs to the content translation plugin and need not exist then.
+    /// `translate_to` is `None` in the default language.
     /// Aliases that resolve to nothing are absent.
     pub async fn pages_at_aliases(
         pool: &PgPool,
@@ -700,7 +699,8 @@ impl UrlAlias {
         let (translated, translation) = if translate_to.is_some() {
             (
                 "t.title",
-                "LEFT JOIN item_translation t ON t.item_id = i.id AND t.language = $4",
+                "LEFT JOIN item t ON t.host_id = i.id AND t.language = $4 AND t.kind = 8 \
+                  AND t.status = 1",
             )
         } else {
             ("NULL::text", "")

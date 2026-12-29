@@ -617,9 +617,6 @@ fn stamped_check_sql(table: &str) -> Option<&'static str> {
         "book_page" => {
             "SELECT EXISTS (SELECT 1 FROM book_page WHERE tenant_id <> $1 AND xmin::text = (txid_current() % 4294967296)::text)"
         }
-        "item_translation" => {
-            "SELECT EXISTS (SELECT 1 FROM item_translation WHERE tenant_id <> $1 AND xmin::text = (txid_current() % 4294967296)::text)"
-        }
         "editing_lock" => {
             "SELECT EXISTS (SELECT 1 FROM editing_lock WHERE tenant_id <> $1 AND xmin::text = (txid_current() % 4294967296)::text)"
         }

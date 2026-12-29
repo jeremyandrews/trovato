@@ -332,8 +332,8 @@ with a plugin chosen, only withholding `translate content` or returning the
 setting to `builtin` does.
 
 **What the editor sees.** A note on the prefilled form names the provider and
-model; the saved translation carries one flag (`item_translation.machine_draft`,
-a column of `trovato_content_translation`) that the translation screen shows.
+model; the saved translation carries one flag (`item_revision.ai_generated`
+of its version, `machine_draft` in the view `item_translation`) that the translation screen shows.
 
 The fixture provider is `plugins/test_text_translate`; the suite is
 `crates/kernel/tests/text_translate_slot_test.rs`. No vendor plugin ships.

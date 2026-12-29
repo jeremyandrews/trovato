@@ -107,10 +107,7 @@ async fn page(app: &TestApp, stage: Uuid, author: Uuid, title: &str) -> Item {
             .bind(id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
+        common::remove_translations(&pool, id).await;
         let _ = Item::delete(&pool, id).await;
     });
     item
@@ -725,14 +722,14 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         .await
         .expect("give the file its media item");
         drop(conn);
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'b4', 'b441 translated', '{}')",
+        common::translate(
+            &app.db,
+            item.id,
+            "it",
+            "b441 translated",
+            serde_json::json!({}),
         )
-        .bind(item.id)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
 
         let staged_title = format!("b441 pub staged {marker}");
         app.state
@@ -818,7 +815,7 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         .unwrap();
         assert_eq!(referenced, 1, "the file reference is the item's");
         let translated: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM item_translation WHERE item_id = $1 AND language = 'b4'",
+            "SELECT COUNT(*) FROM item_translation WHERE item_id = $1 AND language = 'it'",
         )
         .bind(item.id)
         .fetch_one(&app.db)
@@ -1308,14 +1305,14 @@ fn the_copy_migration_bases_on_what_live_showed_and_keeps_translations() {
         .unwrap();
         let same_second = insert_copy(app, s, original.id, user, "b441 same second", t0).await;
         let after_draft = insert_copy(app, t, original.id, user, "b441 after draft", t0 + 2).await;
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'b4', 'b441 copy translated', '{\"x\": 1}')",
+        common::translate(
+            &app.db,
+            same_second,
+            "it",
+            "b441 copy translated",
+            serde_json::json!({"x": 1}),
         )
-        .bind(same_second)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
 
         for stage in [s, t] {
             let report: serde_json::Value =
@@ -1356,10 +1353,21 @@ fn the_copy_migration_bases_on_what_live_showed_and_keeps_translations() {
             (
                 original.id,
                 s,
-                "b4".to_string(),
+                "it".to_string(),
                 "b441 copy translated".to_string()
             )
         );
+        // With every version the copy's translation had, and as readers saw it.
+        let (status, titles): (i16, serde_json::Value) = sqlx::query_as(
+            "SELECT status, jsonb_path_query_array(versions, '$[*].title') \
+             FROM stage_retired_copy_translation WHERE copy_id = $1",
+        )
+        .bind(same_second)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(status, 1);
+        assert_eq!(titles, serde_json::json!(["b441 copy translated"]));
         let _ = after_draft;
     });
 }

@@ -128,11 +128,11 @@ rows that each belong to one site, and the kernel keeps them apart:
   only and may not set `tenant_id` (-14), and an upsert's conflict is the
   site's row of the key. Off a site's host nothing changes.
 - On a site's own host, raw SQL naming the table is refused (-16) until raw
-  SQL is scoped too (BG54b). The exception is the four tables whose triggers
-  store each row's item's site (`book_page`, `item_translation`,
-  `editing_lock`, `doc_ingest_status`): their plugins' raw SQL reads and
+  SQL is scoped too (BG54b). The exception is the three tables whose triggers
+  store each row's item's site (`book_page`, `editing_lock`,
+  `doc_ingest_status`): their plugins' raw SQL reads and
   writes them by item on a site's host as it did before they were declared.
-- On a site's own host, a structured write to one of those four tables that
+- On a site's own host, a structured write to one of those three tables that
   names an item the site does not hold is refused (-60): the trigger would
   store that item's site.
 

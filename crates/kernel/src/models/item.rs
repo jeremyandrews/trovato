@@ -1211,7 +1211,7 @@ impl Item {
 
     /// [`Self::delete_in`], saying which translations went with the item:
     /// `None` when the request's site has no such item.
-    async fn delete_taking_in(
+    pub(crate) async fn delete_taking_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<Option<Vec<Uuid>>> {
@@ -2369,8 +2369,8 @@ impl Item {
     ///
     /// The filters are optional: the type, the status, `title_like`, an
     /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`), and a
-    /// language. With `translations` (`trovato_content_translation` keeps its
-    /// table) the title and the language match an item's translations too.
+    /// language. With `translations` (`trovato_content_translation` is on) the
+    /// title and the language match an item's translations too.
     /// `changed_in` keeps the items a stage changes (B431): those created on
     /// it, those it holds a pending revision of, and those it records a
     /// deletion of.
@@ -2403,8 +2403,9 @@ impl Item {
             n += 1;
             if translations {
                 conditions.push_str(&format!(
-                    " AND (title ILIKE ${n} OR EXISTS (SELECT 1 FROM item_translation t \
-                     WHERE t.item_id = item.id AND t.title ILIKE ${n}))"
+                    " AND (title ILIKE ${n} OR EXISTS (SELECT 1 FROM item t \
+                     WHERE t.host_id = item.id AND t.kind = 8 AND t.status = 1 \
+                       AND t.title ILIKE ${n}))"
                 ));
             } else {
                 conditions.push_str(&format!(" AND title ILIKE ${n}"));
@@ -2414,8 +2415,9 @@ impl Item {
             n += 1;
             if translations {
                 conditions.push_str(&format!(
-                    " AND (language = ${n} OR EXISTS (SELECT 1 FROM item_translation t \
-                     WHERE t.item_id = item.id AND t.language = ${n}))"
+                    " AND (language = ${n} OR EXISTS (SELECT 1 FROM item t \
+                     WHERE t.host_id = item.id AND t.kind = 8 AND t.status = 1 \
+                       AND t.language = ${n}))"
                 ));
             } else {
                 conditions.push_str(&format!(" AND language = ${n}"));

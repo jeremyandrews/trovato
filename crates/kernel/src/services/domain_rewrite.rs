@@ -86,9 +86,11 @@ const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' |
 const ITEM_IDS: &str = "SELECT id FROM item WHERE /*WORDS*/ AND fields::text ~* $1 \
      ORDER BY kind = 8, id FOR UPDATE";
 const ITEM_REVISION: &str = "INSERT INTO item_revision \
-     (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
+     (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, \
+      ai_generated, source_revision_id) \
      SELECT $3, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, \
-            regexp_replace(i.fields::text, $1, $2, 'gi')::jsonb, $4, $5, r.moderation_state, i.tenant_id, i.retention_days \
+            regexp_replace(i.fields::text, $1, $2, 'gi')::jsonb, $4, $5, r.moderation_state, i.tenant_id, i.retention_days, \
+            r.ai_generated, r.source_revision_id \
      FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $6";
 const ITEM_UPDATE: &str = "UPDATE item SET fields = regexp_replace(fields::text, $1, $2, 'gi')::jsonb, \
      current_revision_id = $3, changed = $4 WHERE id = $5";
