@@ -319,6 +319,8 @@ falls back to role permissions: `{op} any content`, `{op} any {type}`,
 host::log("info", "plugin", "message");   // trace, debug, info, warn, error
 host::log("error", "plugin", "error");
 ```
+The line carries the plugin's real name, whatever the second argument says. A
+message is one line, cut at 8 KB.
 
 ### Variables (Persistent)
 ```rust

@@ -1250,8 +1250,9 @@ enum PluginAction {
         name: String,
     },
     /// Uninstall a disabled plugin: its `tap_uninstall` runs, then the
-    /// tables its migrations created are dropped and its migrations and
-    /// status forgotten. Refused while it is enabled. Its files stay.
+    /// tables its migrations created are dropped, its migrations and status
+    /// forgotten, and its permissions taken from every role. Refused while it
+    /// is enabled. Its files stay.
     Uninstall {
         /// Plugin machine name.
         name: String,

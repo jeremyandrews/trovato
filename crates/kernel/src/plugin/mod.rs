@@ -24,6 +24,7 @@ pub mod migration;
 pub mod names;
 pub mod permission_registry;
 pub mod runtime;
+pub mod shipped_permissions;
 pub mod site_plugins;
 pub mod site_tables;
 pub mod status;
