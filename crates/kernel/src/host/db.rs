@@ -553,7 +553,7 @@ fn enforce_table(
         let instead = policy
             .is_closed(table, access)
             .then_some(crate::plugin::db_policy::INSTEAD);
-        warn!(denied = %msg, instead, "plugin db call rejected: table outside allowlist");
+        warn!(denied = ?msg, instead, "plugin db call rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
     })
 }
@@ -838,7 +838,7 @@ fn authorize_semantic_table(
     access: TableAccess,
 ) -> std::result::Result<(), i32> {
     policy.check_access(table, access).map_err(|msg| {
-        warn!(denied = %msg, "plugin vector call rejected: table outside allowlist");
+        warn!(denied = ?msg, "plugin vector call rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
     })?;
     if policy.plugin_name() != crate::gather::ranked::SEMANTIC_PROVIDER {
@@ -2386,7 +2386,7 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     // WASM-2 raw-SQL gate (D-19 §3): query-raw requires the
                     // declared raw_sql capability. Checked before any read/pool work.
                     if let Err(msg) = caller.data().db_policy.check_raw_sql() {
-                        warn!(denied = %msg, "plugin query-raw rejected: raw_sql not declared");
+                        warn!(denied = ?msg, "plugin query-raw rejected: raw_sql not declared");
                         return host_errors::ERR_RAW_SQL_NOT_DECLARED;
                     }
 
@@ -2443,7 +2443,7 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                     // WASM-2 raw-SQL gate (D-19 §3): execute-raw requires the
                     // declared raw_sql capability. Checked before any read/pool work.
                     if let Err(msg) = caller.data().db_policy.check_raw_sql() {
-                        warn!(denied = %msg, "plugin execute-raw rejected: raw_sql not declared");
+                        warn!(denied = ?msg, "plugin execute-raw rejected: raw_sql not declared");
                         return i64::from(host_errors::ERR_RAW_SQL_NOT_DECLARED);
                     }
 

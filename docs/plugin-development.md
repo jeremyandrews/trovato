@@ -862,7 +862,12 @@ Uninstall drops only the tables the plugin's applied migrations created that
 no kernel migration and no other plugin's migrations create, without
 `CASCADE`; it is refused before anything runs when those tables cannot be
 known (the plugin's files are gone, or a migration file is missing from its
-manifest or cannot be read). Use these taps to set up what the plugin needs
+manifest or cannot be read). It also takes the plugin's permissions from every
+role, on hosted sites too, and frees their names
+([Defining Permissions](#defining-permissions)); a permission of a content type
+that is still there stays with its roles, and one of a shipped plugin's with the
+`system` roles. Enabling the plugin again gives a role back only what the plugin's
+own migrations grant. Use these taps to set up what the plugin needs
 when it is turned on, to stop timers and release what it holds when it is
 turned off, and to remove its settings when it is uninstalled (its tables the
 kernel drops itself). None is given a user.
@@ -1230,6 +1235,36 @@ FieldDefinition::new("cfp_closes", FieldType::Date)
           - compare: { left: cfp_closes, op: lt, right: event_ends }
 ```
 
+#### What a plugin update can change afterwards
+
+A site builder may edit any type or field a plugin declares: its label,
+`required`, constraints, visibility, `filterable` and the rest, on the admin
+forms. The kernel keeps those edits. At every boot it merges the plugin's
+declaration into the stored type setting by setting, against the declaration
+the plugin made last (kept in each field's `settings.declared`, and the type's):
+
+- a setting nobody changed since the last declaration takes your new value, so
+  a new version of the plugin reaches it;
+- a setting an administrator changed keeps the administrator's value: a new
+  version of the plugin cannot change it back, and its new declaration of
+  that setting is ignored;
+- your change to one setting and an administrator's change to another setting
+  of the same field both arrive;
+- a field you add is added; a field you stop declaring stays on the type, with
+  its values, and the plugins page lists it for the administrator to delete;
+- the type's label, description and title label follow the same rule.
+
+A setting is a top-level key of the field definition, one key of its
+`settings`, or one constraint of `settings.constraints`. The first boot of a
+site on 0.108 has no record of your last declaration, so a stored setting that
+differs from your declaration is taken as an administrator's and kept, and
+the log says so once for each. A declaration whose merge with an
+administrator's settings gives a field the kernel cannot hold (your new
+`max_length` below their `min_length`) leaves that field as it is, with a
+warning, and is tried again at the next boot. A config import replaces a
+type with the file's definition and keeps the record, so the file's values are
+kept like an administrator's.
+
 ### Working with Items
 
 ```rust
@@ -1368,6 +1403,13 @@ use trovato_sdk::host;
 host::log("info", "my_plugin", "Processing item");
 host::log("error", "my_plugin", "Something went wrong");
 ```
+
+The second argument is ignored: the line carries the name the kernel knows the
+plugin by. It stays so that plugins already built keep working. A message is one
+line of at most 8 KB. A longer one is cut and ends in `[cut: 12000 bytes]`, with
+the length it had. A line break or another control character is written out
+(`\n`, `\u{1b}`), and `plugin=` in a message as `plugin\=`, so nothing a plugin
+logs reads as another plugin's line.
 
 ### Persistent Variables
 
@@ -2183,6 +2225,33 @@ fn tap_perm() -> Vec<PermissionDefinition> {
 
 <!-- /guard -->
 
+A role holds a permission by its name alone, so a name belongs to one plugin:
+the first that declared it on the site. Choose names that say which plugin they
+are for (`approve payments`, not `approve`). Another plugin that declares the
+name is refused that permission and keeps its others. The log and
+`/admin/plugins` ("Declarations dropped at startup") say which plugin was
+refused what, and why.
+
+- The name stays the owner's while the owner is disabled, fails to load or is
+  gone from the disk, and when it no longer declares the permission but a role
+  still holds it.
+- Uninstalling the owner (`trovato plugin uninstall <name>`) takes its
+  permissions from every role, on hosted sites too, and frees their names.
+- A permission of a plugin that ships with Trovato is that plugin's even where
+  it was never enabled.
+- The kernel's own permissions are no plugin's. Neither are the ones it reads for
+  a content type or field of the network's that another plugin or an administrator
+  added (`edit page content`, `edit any page`, `view field page body`), for a text format
+  (`use full_html`), for a vote kind, or for a moderation workflow
+  (`use <workflow> transition <transition>`). A plugin may declare the ones of a
+  content type it added itself, and may ask for any of the kernel's in a tool
+  without declaring it. (A hosted site's own content types are not looked at: a
+  member of one site must not decide what a plugin may declare.)
+
+A shipped plugin's permissions are listed in
+`crates/kernel/src/plugin/shipped_permissions.rs`, which also says how to move or
+rename one. A test compares the list with what the plugins declare.
+
 For plugins with multiple content types, use the `crud_for_type` helper to generate
 standard create/edit/delete permissions matching the kernel's fallback format:
 
@@ -2940,8 +3009,8 @@ if host::invoke_caller().as_deref() != Some("payments") {
 ```
 
 `invoke_caller` is the direct caller, so in a chain from A to B to C, C sees B.
-It is `None` in a tap the kernel dispatched. The kernel sets it, so the callee
-cannot be told a different name.
+It is `None` in a tap the kernel dispatched, and the caller's name in a tap
+reached through `invoke`. The kernel sets it: nothing the caller sends changes it.
 
 ---
 
@@ -3916,7 +3985,7 @@ The kernel automatically loads plugins on startup:
 
 ### Enabling/Disabling
 
-Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded. A disabled plugin is uninstalled with the Uninstall button at `/admin/plugins` or `trovato plugin uninstall <name>`, which drops the tables its migrations created; it is refused while the plugin is enabled. Each of these calls the plugin's lifecycle tap ([Plugin Lifecycle](#plugin-lifecycle)).
+Plugins can be enabled or disabled at `/admin/plugins` or with `trovato plugin enable <name>` and `trovato plugin disable <name>`. Disabled plugins are not loaded. A disabled plugin is uninstalled with the Uninstall button at `/admin/plugins` or `trovato plugin uninstall <name>`, which drops the tables its migrations created and takes its permissions from every role; it is refused while the plugin is enabled. Each of these calls the plugin's lifecycle tap ([Plugin Lifecycle](#plugin-lifecycle)).
 
 ---
 

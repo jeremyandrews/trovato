@@ -221,6 +221,14 @@ pub(super) async fn item_refusal(
     )
 }
 
+/// A stored type as config holds it: without the record of what a plugin
+/// last declared ([`crate::content::declared`]), which is the kernel's
+/// bookkeeping and never leaves the database.
+fn config_item_type(mut item_type: ItemType) -> ItemType {
+    crate::content::declared::strip_type_settings(&mut item_type.settings);
+    item_type
+}
+
 impl DirectConfigStorage {
     /// What the import running now brings.
     fn coming(&self) -> std::sync::MutexGuard<'_, ComingItems> {
@@ -637,7 +645,7 @@ impl DirectConfigStorage {
 
     async fn load_item_type(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let item_type = ItemType::find_by_type(&self.pool, id).await?;
-        Ok(item_type.map(ConfigEntity::ItemType))
+        Ok(item_type.map(config_item_type).map(ConfigEntity::ItemType))
     }
 
     async fn save_item_type(&self, item_type: &ItemType) -> Result<()> {
@@ -680,7 +688,7 @@ impl DirectConfigStorage {
             kind: item_type.kind.clone(),
         };
 
-        ItemType::upsert(&self.pool, input).await?;
+        ItemType::import_replace(&self.pool, input).await?;
         Ok(())
     }
 
@@ -703,11 +711,12 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        // The comment, menu link and translation types are the kernel's own,
-        // seeded on every site.
+        // The comment, tag, menu link and translation types are the kernel's
+        // own, seeded on every site.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
             .filter(|t| !crate::content::kind::is_kernels_own(&t.kind))
+            .map(config_item_type)
             .map(ConfigEntity::ItemType)
             .collect();
 
@@ -1670,6 +1679,11 @@ impl DirectConfigStorage {
         .execute(&mut *tx)
         .await
         .context("failed to lock the item's id")?;
+        // A stored tag's category before its row, as every tag write locks
+        // them (BG11 part 12): the parents its fields name are judged under
+        // the category's lock, and an edit holding it waits for no row this
+        // import holds.
+        crate::content::tag_kind::lock_category_first(&mut tx, item.id).await?;
         let row: Option<Item> =
             sqlx::query_as(AssertSqlSafe(format!("{STORED_ITEM_SQL} FOR UPDATE")))
                 .bind(item.id)
@@ -1914,20 +1928,24 @@ impl DirectConfigStorage {
         crate::models::Item::delete(&self.pool, uuid).await
     }
 
-    /// List all items (optionally filtered by type).
+    /// List all items (optionally filtered by type). No comment and no tag is
+    /// among them: neither can be imported back without its host or its
+    /// category (BG11 parts 8 and 12).
     async fn list_items(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let item_type_filter = filter
             .and_then(|f| f.field.as_deref())
             .filter(|f| *f == "type")
             .and(filter.and_then(|f| f.value.as_deref()));
 
-        // A comment is its host's, and a translation has a file of its own.
+        // A comment is its host's, a tag its category's, and a translation has a
+        // file of its own.
         let alone = crate::content::kind::standalone_predicate();
+        let tag_code = crate::content::kind::TAG_CODE;
         let rows: Vec<crate::models::Item> = if let Some(item_type) = item_type_filter {
             sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 AND {alone} ORDER BY created",
+                 FROM item WHERE type = $1 AND {alone} AND kind <> {tag_code} ORDER BY created",
             )))
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1937,7 +1955,7 @@ impl DirectConfigStorage {
             sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE {alone} ORDER BY created",
+                 FROM item WHERE {alone} AND kind <> {tag_code} ORDER BY created",
             )))
             .fetch_all(&self.pool)
             .await

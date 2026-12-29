@@ -82,6 +82,7 @@ async fn build_app_in_turn() -> TestApp {
     // The enabled plugin set is resolved when the state is built, so the
     // fixtures must be installed first. See `plugin_api_test.rs`.
     let app = TestApp::with_config(|config| {
+        config.encryption_key = Some([7; 32].into());
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
@@ -3546,5 +3547,83 @@ fn a_plugin_cannot_change_a_forms_method() {
         );
         assert!(form.contains(r#"method="get""#), "{form}");
         assert!(!form.contains("_token"), "{form}");
+    });
+}
+
+/// The two factor forms go through the pipeline, so plugins hear them, but the
+/// typed code is taken out first: what a plugin was handed is no code.
+#[test]
+fn plugins_never_hear_a_two_factor_code() {
+    run_refusing(|app| async move {
+        use trovato_kernel::services::totp;
+
+        const PAGE: &str = "/user/two-factor";
+        let (uid, cookies) = admin(app, "two_factor_taps").await;
+        let ip = common::test_ip_for("two_factor_taps");
+        let post = async |form_id: &str, code: Option<&str>| {
+            let (_, html) = visit(app, &cookies, PAGE, &ip).await;
+            let uri = format!("{PAGE}/{}", form_id.trim_start_matches("user_two_factor_"));
+            let fields: Vec<(&str, &str)> = code.map(|c| ("code", c)).into_iter().collect();
+            let (before, _) = last_submit(app, form_id).await;
+            let (status, html) = submit(app, &cookies, &uri, &ip, &html, form_id, &fields).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {html}");
+            let (after, heard) = last_submit(app, form_id).await;
+            assert_eq!(after, before + 1, "{form_id} was heard");
+            assert!(heard.get("code").is_none(), "{form_id}: {heard}");
+            if let Some(code) = code {
+                assert!(!heard.to_string().contains(code), "{form_id}: {heard}");
+            }
+            html
+        };
+        post("user_two_factor_setup", None).await;
+        let row = trovato_kernel::models::UserTotp::find(&app.db, uid)
+            .await
+            .unwrap()
+            .unwrap();
+        let sealed_box = app.state.secret_box().unwrap();
+        let secret = totp::unseal_secret(sealed_box, uid, &row.secret).unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let code = totp::build_totp(Some(secret), "x", "x")
+            .unwrap()
+            .generate(now)
+            .to_string();
+        let html = post("user_two_factor_confirm", Some(&code)).await;
+        let list = html.split(r#"id="two-factor-codes""#).nth(1).unwrap();
+        let recovery = list.split("<code>").nth(1).unwrap();
+        let recovery = recovery.split('<').next().unwrap().to_string();
+
+        // Nor when it is sent by AJAX, which the page never does, or to
+        // another form's address, whose refusal still asks
+        // `tap_form_validate`: both go by what the saved form lists.
+        let (_, html) = visit(app, &cookies, PAGE, &ip).await;
+        let form = form_of(&html, "user_two_factor_remove");
+        let build_id = input_value(form, "_form_build_id").unwrap();
+        let token = input_value(form, "_token").unwrap();
+        let payload = json!({
+            "form_build_id": build_id,
+            "trigger": "b350d_echo",
+            "values": {"code": recovery, "code[]": recovery},
+        });
+        let response = app
+            .request_with_cookies(
+                Request::post("/system/ajax")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-CSRF-Token", token)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let echo = body_string(response).await;
+        assert!(echo.contains("heard {}"), "{echo}");
+        let state: Value =
+            sqlx::query_scalar("SELECT state FROM form_state_cache WHERE form_build_id = $1")
+                .bind(&build_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(state["rendered_fields"], json!([]), "{state}");
+        post("user_two_factor_remove", Some(&recovery)).await;
     });
 }

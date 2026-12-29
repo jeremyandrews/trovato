@@ -361,6 +361,18 @@ passkey and a non password recovery path both exist. The kernel sets no
 explicit user verification policy, so whatever `webauthn-rs` 0.5.5 defaults to
 applies.
 
+**Two factor.** An account can set up an authenticator app at
+`/user/two-factor` (`routes/two_factor.rs`, `services/second_factor.rs`); sign
+in does not ask for its code yet. *Invariants:* the secret is sealed under
+`ENCRYPTION_KEY` and shown only in the answer to the post that made it, the ten
+recovery codes only in the answer to the post that confirmed; a confirmed
+factor is never replaced, and only a current code or an unused recovery code
+removes it, spent in the same transaction; every checked code counts in the
+account's `password` limit, refused when Redis cannot be read; no form tap is
+handed a typed code (`Form::rendered_inputs`). *Known:* setting a factor up asks
+for no password, so whoever holds an open session of an account without a factor
+can set up their own.
+
 **API tokens.** 32 random bytes hex, SHA-256 at rest, raw value returned once,
 maximum 25 per user, optional expiry enforced in the lookup query, revocation a
 hard delete scoped to the owner. **Tokens carry no scopes**: a token grants the
@@ -502,9 +514,16 @@ editorial stage must be made a full superuser, which also hands them
 from `tap_perm`, dispatched at boot and persisted to `plugin_permission`
 (`plugin/permission_registry.rs`). That table is a **cache of declarations,
 never a grant**: `role_permissions` remains the only place a permission is held.
-Three rejections stop collision or escalation at declaration time: a name in
-`KERNEL_PERMISSIONS`, a name another plugin already declared, and an empty or
-over long name. A rejection is logged and skipped, never fatal.
+A permission belongs to the plugin that first declared it, by that table's
+`plugin` column (`settle` decides, under an advisory lock), also while its owner
+is disabled, removed or no longer declares it with a role still holding it. An
+uninstall takes the grants and frees the name in one transaction. The names of
+the shipped plugins are theirs from the start (`plugin/shipped_permissions.rs`).
+Refused at declaration time: a name of another plugin's, a name in
+`KERNEL_PERMISSIONS` or one the kernel derives (content types, fields, text
+formats, vote kinds, workflows), and an empty or over long name or one with a
+control character. A rejection is logged, listed at `/admin/plugins` and skipped,
+never fatal.
 
 *Note:* `crates/kernel/src/plugin/gate.rs` is **not** part of the permission
 model despite the name. It is plugin auto enablement and conditional route

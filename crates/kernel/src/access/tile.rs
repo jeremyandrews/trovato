@@ -110,6 +110,8 @@ mod tests {
                 kind: crate::content::kind::TILE_CODE,
                 used_by_viewable: false,
                 host_viewable: false,
+                tag_owned: false,
+                owner_permission: false,
                 menu_permission: None,
                 target_viewable: false,
                 original: None,

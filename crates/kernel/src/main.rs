@@ -1250,8 +1250,9 @@ enum PluginAction {
         name: String,
     },
     /// Uninstall a disabled plugin: its `tap_uninstall` runs, then the
-    /// tables its migrations created are dropped and its migrations and
-    /// status forgotten. Refused while it is enabled. Its files stay.
+    /// tables its migrations created are dropped, its migrations and status
+    /// forgotten, and its permissions taken from every role. Refused while it
+    /// is enabled. Its files stay.
     Uninstall {
         /// Plugin machine name.
         name: String,
@@ -4943,6 +4944,13 @@ fn print_config_summary(
     }
     for (entity_type, count) in &result.remapped {
         println!("  remapped {entity_type} ids: {count}");
+    }
+    // A dry run lists what it would replace in each item type it names.
+    if !result.changes.is_empty() {
+        println!("Changes to item types:");
+        for change in &result.changes {
+            println!("  {change}");
+        }
     }
     if !warnings.is_empty() {
         println!("{} warning(s):", warnings.len());

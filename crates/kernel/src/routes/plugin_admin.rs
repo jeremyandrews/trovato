@@ -57,8 +57,8 @@ struct PluginRow {
     status: String,
     is_installed: bool,
     /// Installed and set up (enabled at least once since it was installed or
-    /// last uninstalled, or holding applied migrations): something to
-    /// uninstall, so a disabled one offers Uninstall.
+    /// last uninstalled, or holding applied migrations or permissions):
+    /// something to uninstall, so a disabled one offers Uninstall.
     set_up: bool,
     default_enabled: bool,
     /// The manifest grants `raw_sql`; the listing marks it.
@@ -84,6 +84,53 @@ struct DroppedDeclaration {
     plugin: String,
     declaration: String,
     reason: String,
+}
+
+/// A field a plugin declared on one of its types and no longer declares: the
+/// type keeps it, with its values ([`crate::content::declared`]).
+#[derive(Debug, Serialize)]
+struct UndeclaredField {
+    plugin: String,
+    item_type: String,
+    field: String,
+    label: String,
+}
+
+/// Every field a plugin stopped declaring, by plugin, type and field.
+async fn undeclared_fields(state: &AppState) -> Vec<UndeclaredField> {
+    let types = match crate::models::ItemType::list_network(state.db()).await {
+        Ok(types) => types,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read the item types for the plugin page");
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for row in types {
+        for field in crate::content::declared::undeclared_fields(&row.settings) {
+            let label = row
+                .settings
+                .get("fields")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|f| f.get("field_name").and_then(serde_json::Value::as_str) == Some(&field))
+                .and_then(|f| f.get("label"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            out.push(UndeclaredField {
+                plugin: row.plugin.clone(),
+                item_type: row.type_name.clone(),
+                field,
+                label,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        (&a.plugin, &a.item_type, &a.field).cmp(&(&b.plugin, &b.item_type, &b.field))
+    });
+    out
 }
 
 /// A plugin on the disk or enabled that does not load, and why.
@@ -182,6 +229,17 @@ fn dropped_declarations(state: &AppState) -> Vec<DroppedDeclaration> {
                 reason: r.reason.clone(),
             }),
     );
+    dropped.extend(
+        state
+            .plugin_permissions()
+            .rejections()
+            .iter()
+            .map(|r| DroppedDeclaration {
+                plugin: r.plugin.clone(),
+                declaration: format!("permission {}", r.name),
+                reason: r.reason.clone(),
+            }),
+    );
     // The plugin routes the router skipped: at a kernel path, under a kernel
     // reserved prefix (B364), or beside a gather, network wide or on a site.
     let skips = state.plugin_route_skips();
@@ -220,17 +278,18 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     };
     let status_map: std::collections::HashMap<String, &status::PluginStatus> =
         statuses.iter().map(|s| (s.name.clone(), s)).collect();
-    let migrated: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT DISTINCT plugin FROM plugin_migration")
-            .fetch_all(state.db())
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "failed to read the plugins' applied migrations");
-                Vec::new()
-            })
-            .into_iter()
-            .collect();
-    let set_up = |s: &status::PluginStatus| s.tap_install_called || migrated.contains(&s.name);
+    let holding: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT plugin FROM plugin_migration UNION SELECT plugin FROM plugin_permission",
+    )
+    .fetch_all(state.db())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to read the plugins' migrations and permissions");
+        Vec::new()
+    })
+    .into_iter()
+    .collect();
+    let set_up = |s: &status::PluginStatus| s.tap_install_called || holding.contains(&s.name);
 
     let live_tools = state.plugin_tools().live_names_by_plugin();
     let mut rows: Vec<PluginRow> = Vec::new();
@@ -324,6 +383,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     let mut context = tera::Context::new();
     context.insert("refused", &refused_plugins(&state, &discovery));
     context.insert("dropped", &dropped);
+    context.insert("undeclared", &undeclared_fields(&state).await);
     let raw_sql_count = rows.iter().filter(|row| row.raw_sql).count();
     context.insert("plugins", &rows);
     context.insert("raw_sql_count", &raw_sql_count);
