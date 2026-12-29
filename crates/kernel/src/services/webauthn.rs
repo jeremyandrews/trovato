@@ -321,6 +321,17 @@ pub fn build_webauthn_with(settings: &RelyingPartySettings, rp_name: &str) -> Re
         .context("failed to finalize the WebAuthn relying party")
 }
 
+/// Whether a host is one of the addresses of the site `here`: `routed` is the
+/// site the directory routes it to, if any. The network and a single site
+/// (`here` is the default tenant) are also at `SITE_URL`'s host. An allowed
+/// origin may be neither: a domain the site left, or another application's.
+pub fn is_host_of(here: uuid::Uuid, routed: Option<uuid::Uuid>, is_site_url_host: bool) -> bool {
+    match routed {
+        Some(site) => site == here,
+        None => is_site_url_host && here == crate::models::tenant::DEFAULT_TENANT_ID,
+    }
+}
+
 /// Where a browser runs a passkey ceremony for a site: its `own` address, else
 /// another origin the relying party allows whose host is one of the site's
 /// (`ours`), whatever scheme and port `SITE_URL` has. Over HTTPS or on this
@@ -497,6 +508,38 @@ mod tests {
         assert_eq!(passkey_address(&webauthn, address, |_| false), None);
         let local = "http://localhost:3000";
         assert_eq!(at(local, &[], local, &[]).as_deref(), Some(local));
+    }
+
+    /// Behind a proxy that speaks HTTPS `SITE_URL` may be `http://`. Passkeys
+    /// work at the site's own host, never at a domain it left, another
+    /// application's or another site's.
+    #[test]
+    fn only_a_sites_own_hosts_are_its_addresses() {
+        let network = crate::models::tenant::DEFAULT_TENANT_ID;
+        let (here, there) = (uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(8));
+        assert!(is_host_of(network, None, true));
+        assert!(is_host_of(network, Some(network), false));
+        assert!(!is_host_of(network, None, false));
+        assert!(!is_host_of(network, Some(here), true));
+        assert!(is_host_of(here, Some(here), false));
+        assert!(!is_host_of(here, Some(there), false));
+        assert!(!is_host_of(here, None, true));
+
+        let at = |rp_id: &str, others: &[&str]| {
+            let site = "http://new.example";
+            let settings =
+                RelyingPartySettings::resolve(site, Some(rp_id), &related(others)).unwrap();
+            let webauthn = build_webauthn_with(&settings, "Test").unwrap();
+            passkey_address(&webauthn, site, |host| {
+                is_host_of(network, None, host == "new.example")
+            })
+        };
+        let new = "https://new.example";
+        assert_eq!(at("new.example", &["https://other.example"]), None);
+        assert_eq!(at("new.example", &[new]).as_deref(), Some(new));
+        let moved = at("old.example", &[new]);
+        assert_eq!(moved.as_deref(), Some(new), "not where it was before");
+        assert_eq!(at("old.example", &["https://x.example"]), None);
     }
 
     #[test]

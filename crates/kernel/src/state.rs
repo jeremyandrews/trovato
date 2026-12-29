@@ -3061,20 +3061,13 @@ impl AppState {
     /// they were given: an allowed origin may also be one they left, or
     /// another application's.
     pub fn passkey_address(&self) -> Option<String> {
-        let here = crate::tenant_scope::tenant()
-            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID);
-        let domains = &self.inner.tenant_domains;
+        let here =
+            crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
         let site_url = url::Url::parse(&self.inner.runtime.site_url).ok();
         let site_host = site_url.as_ref().and_then(url::Url::host_str);
         services::webauthn::passkey_address(self.webauthn()?, &self.base_url(), |host| {
-            let site = domains.lookup(host).map(|site| site.id);
-            match here {
-                Some(here) => site == Some(here),
-                None => {
-                    site == Some(crate::models::tenant::DEFAULT_TENANT_ID)
-                        || (site.is_none() && Some(host) == site_host)
-                }
-            }
+            let routed = self.inner.tenant_domains.lookup(host).map(|site| site.id);
+            services::webauthn::is_host_of(here, routed, Some(host) == site_host)
         })
     }
 

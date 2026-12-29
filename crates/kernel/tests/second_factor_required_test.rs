@@ -211,16 +211,25 @@ async fn passkey_ids(account: &Account) -> Vec<Uuid> {
 }
 
 /// An app of the test's own, on a database of its own, for a rule about a role
-/// every account holds.
-async fn own_app(label: &str, key: Option<[u8; 32]>) -> &'static TestApp {
+/// every account holds or a server set up another way. One at a time, also
+/// beside a second copy of this file, and its connections end with the test:
+/// each app has a pool, and the server has few connections.
+async fn own_app(
+    label: &str,
+    customize: impl FnOnce(&mut trovato_kernel::config::Config),
+) -> &'static TestApp {
+    static TURN: SiteLock = SiteLock::new("b353_own_app");
+    TURN.hold().await;
     let db = common::migrated_db::migrated_scratch_db(label).await;
     let url = db.url();
     defer_cleanup(move || async move { drop(db) });
     let app = Box::pin(TestApp::with_config(move |config| {
         config.database_url = url;
-        config.encryption_key = key.map(Into::into);
+        customize(config);
     }))
     .await;
+    let pool = app.db.clone();
+    defer_cleanup(move || async move { pool.close().await });
     Box::leak(Box::new(app))
 }
 
@@ -1165,7 +1174,7 @@ fn a_hold_ends_when_no_role_requires_a_factor() {
 #[test]
 fn built_in_roles_count_and_nobody_is_locked_out_for_good() {
     run_test(async {
-        let app = own_app("b353_builtin", None).await;
+        let app = own_app("b353_builtin", |config| config.encryption_key = None).await;
         let admin = Account::on(app, "b353_only", true).await;
         let plain = Account::on(app, "b353_member", false).await;
         let mut boss = Browser::new(app);
@@ -1631,18 +1640,12 @@ fn an_app_that_cannot_be_checked_does_not_count_as_one_left() {
 #[test]
 fn it_cannot_be_turned_on_where_no_factor_can_be_set_up() {
     run_test(async {
-        let db = common::migrated_db::migrated_scratch_db("b353_plain").await;
-        let url = db.url();
-        defer_cleanup(move || async move { drop(db) });
-        let app: &'static TestApp = Box::leak(Box::new(
-            Box::pin(TestApp::with_config(move |config| {
-                config.database_url = url;
-                config.encryption_key = None;
-                config.site_url = "http://intranet.example".to_string();
-                config.runtime.site_url = "http://intranet.example".to_string();
-            }))
-            .await,
-        ));
+        let app = own_app("b353_plain", |config| {
+            config.encryption_key = None;
+            config.site_url = "http://intranet.example".to_string();
+            config.runtime.site_url = "http://intranet.example".to_string();
+        })
+        .await;
         let admin = Account::on(app, "b353_plain", true).await;
         let mut boss = Browser::new(app);
         boss.sign_in(&admin.name, PASSWORD, "").await.goes_to("/");
@@ -1668,38 +1671,6 @@ fn it_cannot_be_turned_on_where_no_factor_can_be_set_up() {
     });
 }
 
-/// Behind a proxy that speaks HTTPS `SITE_URL` may be `http://`. Passkeys then
-/// work at the site's own host where that is a related origin, and never at a
-/// domain the site left or at another application's.
-#[test]
-fn passkeys_work_at_the_sites_own_host_alone() {
-    run_test(async {
-        let at = async |rp_id: Option<&str>, related: &[&str]| {
-            let rp_id = rp_id.map(str::to_string);
-            let related: Vec<String> = related.iter().map(ToString::to_string).collect();
-            let app = Box::pin(TestApp::with_config(move |config| {
-                config.site_url = "http://new.example".to_string();
-                config.runtime.site_url = "http://new.example".to_string();
-                config.webauthn_rp_id = rp_id;
-                config.webauthn_related_origins = related;
-            }))
-            .await;
-            assert_eq!(
-                app.state.factors_here().rp_id.is_some(),
-                app.state.passkey_address().is_some()
-            );
-            app.state.passkey_address()
-        };
-        let new = "https://new.example";
-        assert_eq!(at(None, &[]).await, None);
-        assert_eq!(at(None, &["https://other.example"]).await, None);
-        assert_eq!(at(None, &[new]).await.as_deref(), Some(new));
-        let moved = at(Some("old.example"), &[new]).await;
-        assert_eq!(moved.as_deref(), Some(new), "not where it was before");
-        assert_eq!(at(Some("old.example"), &["https://x.example"]).await, None);
-    });
-}
-
 /// A config export carries the setting and an import sets it, both ways. A file
 /// from before it existed leaves the role as it is, and none gives it to
 /// `anonymous`.
@@ -1707,7 +1678,19 @@ fn passkeys_work_at_the_sites_own_host_alone() {
 fn config_files_keep_the_setting() {
     use trovato_kernel::config_storage::yaml::{export_config, import_config};
     run_test(async {
-        let app = own_app("b353_config", Some(KEY)).await;
+        // Behind a proxy that speaks HTTPS: passkeys work at the site's own host,
+        // not at the other allowed origin, which is listed first.
+        let app = own_app("b353_config", |config| {
+            config.encryption_key = Some(KEY.into());
+            config.site_url = "http://new.example".to_string();
+            config.runtime.site_url = "http://new.example".to_string();
+            config.webauthn_related_origins = ["https://a.example", "https://new.example"]
+                .map(str::to_string)
+                .to_vec();
+        })
+        .await;
+        let address = app.state.passkey_address();
+        assert_eq!(address.as_deref(), Some("https://new.example"));
         let role = strict_role(app).await;
         let storage = app.config_storage().as_ref();
         let dir = tempfile::tempdir().unwrap();

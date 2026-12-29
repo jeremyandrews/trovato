@@ -4,7 +4,8 @@
 //!
 //! A scratch database is migrated to the version before the move (the
 //! migrator cut off there), with `trovato_media`'s own migrations and its old
-//! `media` content type as that release left them. It is seeded with SQL
+//! `media` content type as that release left them, and one later column that
+//! today's `create_site` reads. It is seeded with SQL
 //! against that schema: files of every kind, a `media` item with two
 //! revisions, items that use files through a `File` field and through an
 //! embedded `/files/` path, and roles holding the old permissions. The rest of
@@ -85,6 +86,22 @@ async fn before_the_move(label: &str, default_types: bool) -> ScratchDb {
     let db = ScratchDb::create(label).await;
     let pool = db.pool();
     previous_release().await.run(pool).await.unwrap();
+    // The fixture makes its site with today's code, which reads this column.
+    // The upgrade adds it again, which changes nothing.
+    let column = std::fs::read_dir(migrations_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.to_string_lossy()
+                .ends_with("_role_requires_second_factor.sql")
+        })
+        .expect("the migration that adds the column");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        std::fs::read_to_string(column).unwrap(),
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
     // The type as `tap_item_info` declared it and the registry stored it.
     item_type(
         pool,
