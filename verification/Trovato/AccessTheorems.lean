@@ -43,15 +43,17 @@ theorem step_bypass_none {f} : step_bypass f = none ↔ f.viewer.admin = false :
   unfold step_bypass; split <;> rename_i h <;> cases ha : f.viewer.admin <;> simp_all
 
 /-- The Kind step decides a media item by the media rule, a comment by the
-comment rule, a menu link by the menu link rule, a translation by the translation
-rule, and every other kind but content by its deny. -/
+comment rule, a menu link by the menu link rule, a tile by the tile rule, a
+translation by the translation rule, and every other kind but content by its
+deny. -/
 theorem step_kind_some {f d} (h : step_kind f = some d) :
     (d = deny .KindDeny ∧ f.item.kind ≠ CONTENT_CODE ∧ f.item.kind ≠ MEDIA_CODE
-      ∧ f.item.kind ≠ COMMENT_CODE ∧ f.item.kind ≠ MENU_LINK_CODE
+      ∧ f.item.kind ≠ COMMENT_CODE ∧ f.item.kind ≠ MENU_LINK_CODE ∧ f.item.kind ≠ TILE_CODE
       ∧ f.item.kind ≠ TRANSLATION_CODE)
     ∨ (d = step_media f ∧ f.item.kind = MEDIA_CODE)
     ∨ (d = step_comment f ∧ f.item.kind = COMMENT_CODE)
     ∨ (d = step_link f ∧ f.item.kind = MENU_LINK_CODE)
+    ∨ (d = step_tile f ∧ f.item.kind = TILE_CODE)
     ∨ (d = step_translation f ∧ f.item.kind = TRANSLATION_CODE) := by
   unfold step_kind at h
   split at h
@@ -62,7 +64,9 @@ theorem step_kind_some {f d} (h : step_kind f = some d) :
       · simp_all
       · split at h
         · simp_all
-        · split at h <;> simp_all
+        · split at h
+          · simp_all
+          · split at h <;> simp_all
 
 theorem step_kind_none {f} : step_kind f = none ↔ f.item.kind = CONTENT_CODE := by
   unfold step_kind; split
@@ -73,7 +77,9 @@ theorem step_kind_none {f} : step_kind f = none ↔ f.item.kind = CONTENT_CODE :
       · simp_all
       · split
         · simp_all
-        · split <;> simp_all
+        · split
+          · simp_all
+          · split <;> simp_all
 
 theorem step_kind_media {f} (h : f.item.kind = MEDIA_CODE) : step_kind f = some (step_media f) := by
   unfold step_kind; simp [h, MEDIA_CODE, CONTENT_CODE]
@@ -86,15 +92,57 @@ theorem step_kind_link {f} (h : f.item.kind = MENU_LINK_CODE) :
     step_kind f = some (step_link f) := by
   unfold step_kind; simp [h, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE, CONTENT_CODE]
 
+theorem step_kind_tile {f} (h : f.item.kind = TILE_CODE) :
+    step_kind f = some (step_tile f) := by
+  unfold step_kind; simp [h, TILE_CODE, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE, CONTENT_CODE]
+
 theorem step_kind_translation {f} (h : f.item.kind = TRANSLATION_CODE) :
     step_kind f = some (step_translation f) := by
   unfold step_kind
-  simp [h, TRANSLATION_CODE, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE, CONTENT_CODE]
+  simp [h, TRANSLATION_CODE, TILE_CODE, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE, CONTENT_CODE]
 
 theorem step_kind_other {f} (hc : f.item.kind ≠ CONTENT_CODE) (hm : f.item.kind ≠ MEDIA_CODE)
     (hn : f.item.kind ≠ COMMENT_CODE) (hl : f.item.kind ≠ MENU_LINK_CODE)
-    (ht : f.item.kind ≠ TRANSLATION_CODE) : step_kind f = some (deny .KindDeny) := by
-  unfold step_kind; simp [hc, hm, hn, hl, ht]
+    (ht : f.item.kind ≠ TILE_CODE) (hr : f.item.kind ≠ TRANSLATION_CODE) :
+    step_kind f = some (deny .KindDeny) := by
+  unfold step_kind; simp [hc, hm, hn, hl, ht, hr]
+
+/-- What the tile rule needs to allow anything: the facts name the permission
+that opens the site's tile screens here, `administer site tiles` or
+`administer site`, and the viewer holds it. -/
+theorem step_tile_allowed_here {f : AccessFacts} (h : (step_tile f).allowed = true) :
+    ∃ p, f.item.tile_permission = some p
+      ∧ (p = ADMINISTER_SITE_TILES ∨ p = ADMINISTER_SITE)
+      ∧ has_permission f.viewer p = true := by
+  unfold step_tile at h
+  split at h
+  · simp [deny] at h
+  · split at h
+    · rename_i hg
+      have hman := (Bool.and_eq_true_iff.mp hg).2
+      unfold manages_tiles at hman
+      cases hp : f.item.tile_permission with
+      | none => simp [hp] at hman
+      | some p =>
+        simp only [hp, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hman
+        exact ⟨p, rfl, hman.1, hman.2⟩
+    · simp [deny] at h
+
+/-- What the tile rule needs to allow anything, whatever the host:
+`administer site tiles` or `administer site`. -/
+theorem step_tile_allowed {f : AccessFacts} (h : (step_tile f).allowed = true) :
+    has_permission f.viewer ADMINISTER_SITE_TILES = true
+    ∨ has_permission f.viewer ADMINISTER_SITE = true := by
+  obtain ⟨p, _, hp, hh⟩ := step_tile_allowed_here h
+  rcases hp with rfl | rfl
+  · exact Or.inl hh
+  · exact Or.inr hh
+
+/-- The two answers of the tile rule. -/
+theorem step_tile_answers (f : AccessFacts) :
+    step_tile f = allow .TileAdminister ∨ step_tile f = deny .TileDeny := by
+  unfold step_tile; repeat' split
+  all_goals simp
 
 /-- The steps the media rule answers with. -/
 def media_step : AccessStep → Bool
@@ -513,7 +561,7 @@ def allowing : AccessStep → Bool
   | .MediaAdminister | .MediaAny | .MediaOwn | .MediaUsedBy | .MediaCreate
   | .CommentPublished | .CommentOwn | .CommentAdminister | .CommentAny | .CommentCreate
   | .CommentPluginGrant
-  | .LinkAdminister | .LinkFollow
+  | .LinkAdminister | .LinkFollow | .TileAdminister
   | .TranslationPublished | .TranslationEdit | .TranslationTranslate | .TranslationDelete => true
   | _ => false
 
@@ -535,6 +583,9 @@ theorem step_link_allowing (f : AccessFacts) :
   simp only [List.mem_cons, List.mem_nil_iff, or_false] at h
   rcases h with h | h | h <;> rw [h] <;> rfl
 
+theorem step_tile_allowing (f : AccessFacts) :
+    (step_tile f).allowed = allowing (step_tile f).step := by
+  rcases step_tile_answers f with h | h <;> rw [h] <;> rfl
 theorem step_translation_allowing (f : AccessFacts) :
     (step_translation f).allowed = allowing (step_translation f).step := by
   have h := step_translation_answers f
@@ -544,11 +595,12 @@ theorem step_translation_allowing (f : AccessFacts) :
 theorem allowed_iff_step (f : AccessFacts) :
     (decide_item_access f).allowed = allowing (decide_item_access f).step := by
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩
+  · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩
     · rw [h]; rfl
     · rw [h]; exact step_media_allowing f
     · rw [h]; exact step_comment_allowing f
     · rw [h]; exact step_link_allowing f
+    · rw [h]; exact step_tile_allowing f
     · rw [h]; exact step_translation_allowing f
   · obtain ⟨h, _⟩ := step_bypass_some h; rw [h]; rfl
   · rcases step_stage_some h with h | h <;> rw [h] <;> rfl
@@ -712,11 +764,14 @@ theorem default_deny (f : AccessFacts)
       ¬((f.operation = "view" ∧ comment_view_open f)
         ∨ (f.operation ≠ "view" ∧ comment_write_open f)))
     (no_link_grant : f.item.kind = MENU_LINK_CODE → ¬ link_open f)
+    (no_tile_grant : f.item.kind = TILE_CODE →
+      ¬(has_permission f.viewer ADMINISTER_SITE_TILES = true
+        ∨ has_permission f.viewer ADMINISTER_SITE = true))
     (no_translation_grant : f.item.kind = TRANSLATION_CODE → ¬ translation_open f) :
     (decide_item_access f).allowed = false := by
   rw [allowed_iff_step]
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, hm⟩ | ⟨h, hm⟩ | ⟨h, hm⟩ | ⟨h, hm⟩
+  · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, hm⟩ | ⟨h, hm⟩ | ⟨h, hm⟩ | ⟨h, hm⟩ | ⟨h, hm⟩
     · rw [h]; rfl
     · rw [h, ← step_media_allowing]
       cases hx : (step_media f).allowed
@@ -730,6 +785,10 @@ theorem default_deny (f : AccessFacts)
       cases hx : (step_link f).allowed
       · rfl
       · exact absurd (step_link_allowed f hx) (no_link_grant hm)
+    · rw [h, ← step_tile_allowing]
+      cases hx : (step_tile f).allowed
+      · rfl
+      · exact absurd (step_tile_allowed hx) (no_tile_grant hm)
     · rw [h, ← step_translation_allowing]
       cases hx : (step_translation f).allowed
       · rfl
@@ -755,8 +814,8 @@ theorem default_deny (f : AccessFacts)
 /-- The anonymous visitor is denied every operation on an item on an Internal
 stage: by the stage step on content, by the media rule's own stage step on a
 media item, by the comment rule's on a comment, by the menu link rule's on a
-menu link, by the translation rule's on a translation, and by the Kind step,
-which decides first, on any other kind. -/
+menu link, by the tile rule's on a tile, by the translation rule's on a
+translation, and by the Kind step, which decides first, on any other kind. -/
 theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.viewer)
     (internal : stage_is_internal f.stage = true) :
     decide_item_access f =
@@ -764,6 +823,7 @@ theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.
         else if f.item.kind = MEDIA_CODE then .MediaDeny
         else if f.item.kind = COMMENT_CODE then .CommentDeny
         else if f.item.kind = MENU_LINK_CODE then .LinkDeny
+        else if f.item.kind = TILE_CODE then .TileDeny
         else if f.item.kind = TRANSLATION_CODE then .TranslationDeny else .KindDeny) := by
   obtain ⟨hauth, hadmin, hbg⟩ := anon
   have hb : step_bypass f = none := step_bypass_none.mpr hadmin
@@ -788,16 +848,22 @@ theorem anonymous_never_on_internal_stage (f : AccessFacts) (anon : anonymous f.
             unfold step_link; simp [internal, hauth]
           rw [decide_eq, hb, step_kind_link hl, hld]
           simp [hl, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE, CONTENT_CODE]
-        · by_cases ht : f.item.kind = TRANSLATION_CODE
-          · have htd : step_translation f = deny .TranslationDeny := by
-              unfold step_translation; simp [internal, hauth]
-            rw [decide_eq, hb, step_kind_translation ht, htd]
-            simp [ht, TRANSLATION_CODE, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE, CONTENT_CODE]
-          · rw [decide_eq, hb, step_kind_other hk hm hn hl ht]; simp [hk, hm, hn, hl, ht]
+        · by_cases ht : f.item.kind = TILE_CODE
+          · have htd : step_tile f = deny .TileDeny := by
+              unfold step_tile; simp [internal, hauth]
+            rw [decide_eq, hb, step_kind_tile ht, htd]
+            simp [ht, TILE_CODE, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE, CONTENT_CODE]
+          · by_cases hr : f.item.kind = TRANSLATION_CODE
+            · have hrd : step_translation f = deny .TranslationDeny := by
+                unfold step_translation; simp [internal, hauth]
+              rw [decide_eq, hb, step_kind_translation hr, hrd]
+              simp [hr, TRANSLATION_CODE, TILE_CODE, MENU_LINK_CODE, COMMENT_CODE, MEDIA_CODE,
+                CONTENT_CODE]
+            · rw [decide_eq, hb, step_kind_other hk hm hn hl ht hr]; simp [hk, hm, hn, hl, ht, hr]
 
 /-! ## Theorem 3: unpublished items -/
 
-/-- Viewing an unpublished item: the fast path never decides it, and it is allowed exactly when one of six steps decides it with its condition holding, or, for a media item, the media rule allows it, or, for a comment, the comment rule does, or, for a menu link, the menu link rule does, or, for a translation, the translation rule does. -/
+/-- Viewing an unpublished item: the fast path never decides it, and it is allowed exactly when one of six steps decides it with its condition holding, or, for a media item, the media rule allows it, or, for a comment, the comment rule does, or, for a menu link, the menu link rule does, or, for a tile, the tile rule does, or, for a translation, the translation rule does. -/
 theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
     (unpublished : f.item.published = false) :
     (decide_item_access f).step ≠ .PublishedFastPath ∧
@@ -828,16 +894,19 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
         ∧ f.viewer.admin = false ∧ (step_comment f).allowed = true)
       ∨ (decide_item_access f = step_link f ∧ f.item.kind = MENU_LINK_CODE
         ∧ f.viewer.admin = false ∧ (step_link f).allowed = true)
+      ∨ (decide_item_access f = step_tile f ∧ f.item.kind = TILE_CODE
+        ∧ f.viewer.admin = false ∧ (step_tile f).allowed = true)
       ∨ (decide_item_access f = step_translation f ∧ f.item.kind = TRANSLATION_CODE
         ∧ f.viewer.admin = false ∧ (step_translation f).allowed = true)) := by
   have cases' := decide_cases f
   constructor
   · rcases cases' with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-    · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩
+    · rcases step_kind_some h with ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩
       · rw [h]; decide
       · rw [h]; intro he; have := (step_media_step f).1; rw [he] at this; simp [media_step] at this
       · rw [h]; intro he; have := (step_comment_step f).1; rw [he] at this; simp [comment_step] at this
       · rw [h]; intro he; have := (step_link_step f).1; rw [he] at this; simp [link_step] at this
+      · rw [h]; rcases step_tile_answers f with ht | ht <;> rw [ht] <;> decide
       · rw [h]; intro he; have := step_translation_step f; rw [he] at this
         simp [translation_step] at this
     · rw [(step_bypass_some h).1]; decide
@@ -849,7 +918,7 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
   constructor
   · intro hallowed
     rcases cases' with ⟨hb0, h⟩ | h | ⟨_, h⟩ | ⟨_, hs, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, hg, _, h⟩ | ⟨_, _, _, _, _, h⟩
-    · rcases step_kind_some h with ⟨hd, _⟩ | ⟨hd, hm⟩ | ⟨hd, hm⟩ | ⟨hd, hm⟩ | ⟨hd, hm⟩
+    · rcases step_kind_some h with ⟨hd, _⟩ | ⟨hd, hm⟩ | ⟨hd, hm⟩ | ⟨hd, hm⟩ | ⟨hd, hm⟩ | ⟨hd, hm⟩
       · rw [hd] at hallowed; simp [deny] at hallowed
       · right; right; right; right; right; right; left
         rw [hd] at hallowed
@@ -860,7 +929,10 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
       · right; right; right; right; right; right; right; right; left
         rw [hd] at hallowed
         exact ⟨hd, hm, step_bypass_none.mp hb0, hallowed⟩
-      · right; right; right; right; right; right; right; right; right
+      · right; right; right; right; right; right; right; right; right; left
+        rw [hd] at hallowed
+        exact ⟨hd, hm, step_bypass_none.mp hb0, hallowed⟩
+      · right; right; right; right; right; right; right; right; right; right
         rw [hd] at hallowed
         exact ⟨hd, hm, step_bypass_none.mp hb0, hallowed⟩
     · obtain ⟨hd, hc⟩ := step_bypass_some h; left; rw [hd]; exact ⟨rfl, hc⟩
@@ -881,11 +953,11 @@ theorem unpublished_view (f : AccessFacts) (view : f.operation = "view")
       · right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hbg, hid, (own_grant_view view).mp ho⟩
       · right; right; right; right; right; left; rw [hr]; exact ⟨rfl, hau, hbg, hid, hv⟩
       · rw [hr] at hallowed; simp [deny] at hallowed
-  · rintro (⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _, _, ha⟩ | ⟨h, _, _, ha⟩ | ⟨h, _, _, ha⟩
-      | ⟨h, _, _, ha⟩)
+  · rintro (⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _⟩ | ⟨h, _, _, ha⟩ | ⟨h, _, _, ha⟩
+      | ⟨h, _, _, ha⟩ | ⟨h, _, _, ha⟩ | ⟨h, _, _, ha⟩)
     all_goals first | exact allowed_of_step h rfl | (rw [h]; exact ha)
 
-/-- An anonymous visitor with no plugin unpublished grant, no group allow and no `view any` permission never sees an unpublished item. On a media item, nor without `administer media`, `access media overview`, `edit any media` or an item using it that they may view; on a comment, nor without `administer comments`; on a menu link, nor without the permission that changes its site's menus; on a translation, nor when they may not translate the original. -/
+/-- An anonymous visitor with no plugin unpublished grant, no group allow and no `view any` permission never sees an unpublished item. On a media item, nor without `administer media`, `access media overview`, `edit any media` or an item using it that they may view; on a comment, nor without `administer comments`; on a menu link, nor without the permission that changes its site's menus; on a tile, nor without `administer site tiles` or `administer site`; on a translation, nor when they may not translate the original. -/
 theorem anonymous_never_sees_unpublished (f : AccessFacts) (view : f.operation = "view")
     (unpublished : f.item.published = false) (anon : anonymous f.viewer)
     (no_plugin_grant : .GrantUnpublished ∉ f.plugins) (no_group_allow : group_decision f ≠ .Allow)
@@ -900,6 +972,9 @@ theorem anonymous_never_sees_unpublished (f : AccessFacts) (view : f.operation =
     (no_comment : f.item.kind = COMMENT_CODE →
       has_permission f.viewer ADMINISTER_COMMENTS = false)
     (no_link : f.item.kind = MENU_LINK_CODE → ¬ edits_links f)
+    (no_tile : f.item.kind = TILE_CODE →
+      has_permission f.viewer ADMINISTER_SITE_TILES = false
+      ∧ has_permission f.viewer ADMINISTER_SITE = false)
     (no_translation : f.item.kind = TRANSLATION_CODE →
       ∀ o, f.item.original = some o → ¬ translates f o) :
     (decide_item_access f).allowed = false := by
@@ -908,8 +983,10 @@ theorem anonymous_never_sees_unpublished (f : AccessFacts) (view : f.operation =
   · rfl
   · rcases ((unpublished_view f view unpublished).2.mp hd) with
       ⟨_, h⟩ | ⟨_, h, _⟩ | ⟨_, h, _⟩ | ⟨_, h⟩ | ⟨_, h, _⟩ | ⟨_, h, _⟩ | ⟨_, hm, _, ha⟩
-      | ⟨_, hm, _, ha⟩ | ⟨_, hm, _, ha⟩ | ⟨_, hm, _, ha⟩
+      | ⟨_, hm, _, ha⟩ | ⟨_, hm, _, ha⟩ | ⟨_, hm, _, ha⟩ | ⟨_, hm, _, ha⟩
     all_goals first
+      | (have ht : (step_tile f).allowed = true := by assumption
+         rcases step_tile_allowed ht with h | h <;> simp_all; done)
       | (simp_all; done)
       | (rcases step_media_view_allowed view ha with h | h | h | h | h <;>
           simp_all [viewer_is_author]; done)
@@ -1112,7 +1189,8 @@ with the item it is on (`comment_hidden_with_its_host`), and a translation with
 its original (`translation_hidden_with_its_original`). -/
 theorem private_groups (f : AccessFacts) (view : f.operation = "view")
     (not_media : f.item.kind ≠ MEDIA_CODE) (not_comment : f.item.kind ≠ COMMENT_CODE)
-    (not_link : f.item.kind ≠ MENU_LINK_CODE) (not_translation : f.item.kind ≠ TRANSLATION_CODE)
+    (not_link : f.item.kind ≠ MENU_LINK_CODE) (not_tile : f.item.kind ≠ TILE_CODE)
+    (not_translation : f.item.kind ≠ TRANSLATION_CODE)
     (own_type : Option GroupTypeFacts) (own_standing : Standing) (listed : Bool)
     (gs : List GroupStanding)
     (facts : f.groups = .Read own_type own_standing listed gs) :
@@ -1169,11 +1247,12 @@ theorem private_groups (f : AccessFacts) (view : f.operation = "view")
     have hgs : step_groups f ≠ none := fun h => by
       have := step_groups_none h; rcases key.1 with k | k <;> rw [k] at this <;> cases this
     rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩ | ⟨_, _, hn, _⟩
-    · rcases step_kind_some h with ⟨hd, _⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩
+    · rcases step_kind_some h with ⟨hd, _⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩
       · rw [hd] at hallowed; cases hallowed
       · exact absurd hm not_media
       · exact absurd hm not_comment
       · exact absurd hm not_link
+      · exact absurd hm not_tile
       · exact absurd hm not_translation
     · have := (step_bypass_some h).2; simp_all
     · rcases step_stage_some h with hd | hd <;> rw [hd] at hallowed <;> cases hallowed
@@ -1210,6 +1289,8 @@ is a group they are an active member of: whether or not the item is itself
 a group. -/
 theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "view")
     (not_media : f.item.kind ≠ MEDIA_CODE) (not_comment : f.item.kind ≠ COMMENT_CODE)
+    (not_link : f.item.kind ≠ MENU_LINK_CODE)
+    (not_tile : f.item.kind ≠ TILE_CODE)
     (not_link : f.item.kind ≠ MENU_LINK_CODE) (not_translation : f.item.kind ≠ TRANSLATION_CODE)
     (own_type : Option GroupTypeFacts) (own_standing : Standing) (gs : List GroupStanding)
     (facts : f.groups = .Read own_type own_standing true gs)
@@ -1222,7 +1303,8 @@ theorem private_group_content_hidden (f : AccessFacts) (view : f.operation = "vi
     (not_own_member : own_type.isSome = true → own_standing.membership ≠ .Active) :
     (decide_item_access f).allowed = false := by
   obtain ⟨rule, _, _, _⟩ :=
-    private_groups f view not_media not_comment not_link not_translation own_type own_standing true gs facts
+    private_groups f view not_media not_comment not_link not_tile not_translation own_type
+      own_standing true gs facts
   obtain ⟨only_group, _⟩ := rule ha hbp rfl governed
   cases hallowed : (decide_item_access f).allowed
   · rfl
@@ -1262,13 +1344,14 @@ theorem bypass_never_denies (f : AccessFacts)
     group_decision f ≠ .Deny ∧ (decide_item_access f).step ≠ .GroupDeny := by
   refine ⟨group_decision_ne_deny_of_bypass bypass, fun hstep => ?_⟩
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, h⟩ | ⟨_, _, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rcases step_kind_some h with ⟨hd, _⟩ | ⟨hd, _⟩ | ⟨hd, _⟩ | ⟨hd, _⟩ | ⟨hd, _⟩
+  · rcases step_kind_some h with ⟨hd, _⟩ | ⟨hd, _⟩ | ⟨hd, _⟩ | ⟨hd, _⟩ | ⟨hd, _⟩ | ⟨hd, _⟩
     · rw [hd] at hstep; cases hstep
     · rw [hd] at hstep; have := (step_media_step f).1; rw [hstep] at this; simp [media_step] at this
     · rw [hd] at hstep; have := (step_comment_step f).1; rw [hstep] at this
       simp [comment_step] at this
     · rw [hd] at hstep; have := (step_link_step f).1; rw [hstep] at this
       simp [link_step] at this
+    · rw [hd] at hstep; rcases step_tile_answers f with ht | ht <;> rw [ht] at hstep <;> cases hstep
     · rw [hd] at hstep; have := step_translation_step f; rw [hstep] at this
       simp [translation_step] at this
   · rw [(step_bypass_some h).1] at hstep; cases hstep
@@ -1558,6 +1641,8 @@ theorem MoreGrants.kind_comment (h : f.item.kind = COMMENT_CODE) :
 theorem MoreGrants.kind_link (h : f.item.kind = MENU_LINK_CODE) :
     step_kind f' = some (step_link f') := step_kind_link (by rw [m.item]; exact h)
 
+theorem MoreGrants.kind_tile (h : f.item.kind = TILE_CODE) :
+    step_kind f' = some (step_tile f') := step_kind_tile (by rw [m.item]; exact h)
 theorem MoreGrants.kind_translation (h : f.item.kind = TRANSLATION_CODE) :
     step_kind f' = some (step_translation f') :=
   step_kind_translation (by rw [m.item]; exact h)
@@ -1689,6 +1774,28 @@ theorem MoreGrants.link_mono (h : (step_link f).allowed = true) :
           split
           · rfl
           · exact h
+
+theorem MoreGrants.tile_mono (h : (step_tile f).allowed = true) :
+    (step_tile f').allowed = true := by
+  unfold step_tile at h ⊢
+  rw [m.stage, m.authenticated, m.operation]
+  split at h
+  · simp [deny] at h
+  · rename_i hopen
+    simp only [hopen, Bool.false_eq_true, ite_false]
+    split at h
+    · rename_i hg
+      have ⟨hop, hman⟩ := Bool.and_eq_true_iff.mp hg
+      have hman' : manages_tiles f' = true := by
+        unfold manages_tiles at hman ⊢
+        rw [m.item]
+        cases hp : f.item.tile_permission with
+        | none => simp [hp] at hman
+        | some p =>
+          simp only [hp, Bool.and_eq_true] at hman ⊢
+          exact ⟨hman.1, m.has_mono hman.2⟩
+      simp [hop, hman', allow]
+    · simp [deny] at h
 
 theorem MoreGrants.translation_mono (h : (step_translation f).allowed = true) :
     (step_translation f').allowed = true := by
@@ -1822,13 +1929,23 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
       rw [hd] at allowed; rw [hd']; exact m.link_mono allowed
     · have : step_bypass f' = some (allow .Bypass) := by simp [step_bypass, m.admin, ha]
       rw [decide_eq, this]; rfl
+  -- A tile: the tile rule decides both, and it is monotone.
+  by_cases htk : f.item.kind = TILE_CODE
+  · cases ha : f.viewer.admin
+    · have hd : decide_item_access f = step_tile f := by
+        rw [decide_eq, step_bypass_none.mpr ha, step_kind_tile htk]
+      have hd' : decide_item_access f' = step_tile f' := by
+        rw [decide_eq, step_bypass_none.mpr (by rw [m.admin, ha]), m.kind_tile htk]
+      rw [hd] at allowed; rw [hd']; exact m.tile_mono allowed
+    · have : step_bypass f' = some (allow .Bypass) := by simp [step_bypass, m.admin, ha]
+      rw [decide_eq, this]; rfl
   -- A translation: the translation rule decides both, and it is monotone.
-  by_cases htk : f.item.kind = TRANSLATION_CODE
+  by_cases hrk : f.item.kind = TRANSLATION_CODE
   · cases ha : f.viewer.admin
     · have hd : decide_item_access f = step_translation f := by
-        rw [decide_eq, step_bypass_none.mpr ha, step_kind_translation htk]
+        rw [decide_eq, step_bypass_none.mpr ha, step_kind_translation hrk]
       have hd' : decide_item_access f' = step_translation f' := by
-        rw [decide_eq, step_bypass_none.mpr (by rw [m.admin, ha]), m.kind_translation htk]
+        rw [decide_eq, step_bypass_none.mpr (by rw [m.admin, ha]), m.kind_translation hrk]
       rw [hd] at allowed; rw [hd']; exact m.translation_mono allowed
     · have : step_bypass f' = some (allow .Bypass) := by simp [step_bypass, m.admin, ha]
       rw [decide_eq, this]; rfl
@@ -1840,12 +1957,13 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
     | none => rfl
     | some d =>
       have : decide_item_access f = d := by rw [decide_eq, hb, hk]
-      rcases step_kind_some hk with ⟨hd, _⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩
+      rcases step_kind_some hk with ⟨hd, _⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩
       · rw [this, hd] at allowed; cases allowed
       · exact absurd hm hmk
       · exact absurd hm hck
       · exact absurd hm hlk
       · exact absurd hm htk
+      · exact absurd hm hrk
   -- Once `f` passes steps 1 to 3, `f'` passes steps 1 and 2 and group rules
   -- either allow it or pass it on; if the fast path then allows `f'`, it is
   -- allowed.
@@ -1864,12 +1982,13 @@ theorem more_grants_never_deny (f f' : AccessFacts) (more : MoreGrants f f')
         rw [decide_eq, m.bypass_eq, hb, m.kind_none (kind_none hb), m.stage_eq, hs, hg']
       rw [this]; rfl
   rcases decide_cases f with ⟨_, h⟩ | h | ⟨hb, h⟩ | ⟨hb, hs, h⟩ | ⟨hb, hs, hg, h⟩ | ⟨hb, hs, hg, hp, h⟩ | ⟨hb, hs, hg, hp, hpl, h⟩
-  · rcases step_kind_some h with ⟨hd, _⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩
+  · rcases step_kind_some h with ⟨hd, _⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩ | ⟨_, hm⟩
     · rw [hd] at allowed; cases allowed
     · exact absurd hm hmk
     · exact absurd hm hck
     · exact absurd hm hlk
     · exact absurd hm htk
+    · exact absurd hm hrk
   · have : decide_item_access f' = decide_item_access f := by rw [decide_eq f', m.bypass_eq, h]
     rw [this]; exact allowed
   · rcases step_stage_some h with hd | hd <;> rw [hd] at allowed <;> cases allowed
@@ -2069,23 +2188,25 @@ theorem group_floor (f : AccessFacts) (anon : ViewerFacts) (ha : anon.authentica
   all_goals rw [group_decision_of_skip (by simp [hfa])]; simp
 
 /-! ## Theorem 8: the Kind step (BG11 part 6), the media rule (BG15 part 4),
-the comment rule (BG11 part 8), the menu link rule (BG15 part 18) and the
-translation rule (BG167) -/
+the comment rule (BG11 part 8), the menu link rule (BG15 part 18), the tile
+rule (BG15 part 13) and the translation rule (BG167) -/
 
-/-- Every item of a kind but content, media, comment, menu link and translation is denied, at the Kind step,
+/-- Every item of a kind but content, media, comment, menu link, tile and
+translation is denied, at the Kind step,
 to every viewer but the administrator, whom the bypass lets through: whatever
 they hold, no role grant for content (`view any content`, `edit any content`,
 `{op} any {type}`), no plugin, no group and no stage reaches it, and the
 background principal is no exception. A form submission is such an item, so it
 is never visible to a viewer without a grant on its form, the administrator
-aside: no kind but media, comment, menu link and translation has a grant yet. -/
+aside: no kind but media, comment, menu link, tile and translation has a grant
+yet. -/
 theorem non_content_denied (f : AccessFacts) (not_admin : f.viewer.admin = false)
     (other_kind : f.item.kind ≠ CONTENT_CODE) (not_media : f.item.kind ≠ MEDIA_CODE)
     (not_comment : f.item.kind ≠ COMMENT_CODE) (not_link : f.item.kind ≠ MENU_LINK_CODE)
-    (not_translation : f.item.kind ≠ TRANSLATION_CODE) :
+    (not_tile : f.item.kind ≠ TILE_CODE) (not_translation : f.item.kind ≠ TRANSLATION_CODE) :
     decide_item_access f = deny .KindDeny := by
   rw [decide_eq, step_bypass_none.mpr not_admin,
-    step_kind_other other_kind not_media not_comment not_link not_translation]
+    step_kind_other other_kind not_media not_comment not_link not_tile not_translation]
 
 /-- A media item is decided by the media rule alone, for every viewer but the
 administrator: no content grant, group, plugin answer or later step reaches it. -/
@@ -2509,12 +2630,13 @@ theorem no_other_grant_reaches_a_translation (f f' : AccessFacts)
   rw [same_operation, same_stage, same_published, same_original, same_authenticated, same_grant]
 
 /-- Whatever the rule allows is the administrator's, a content item's, a media
-item's by the media rule, a comment's by the comment rule, a menu link's by the
-menu link rule, or a translation's by the translation rule. -/
+item's by the media rule, a comment's by the comment rule, a menu link's by
+the menu link rule, a tile's by the tile rule, or a translation's by the
+translation rule. -/
 theorem allowed_only_admin_or_content (f : AccessFacts)
     (allowed : (decide_item_access f).allowed = true) :
     f.viewer.admin = true ∨ f.item.kind = CONTENT_CODE ∨ f.item.kind = MEDIA_CODE
-    ∨ f.item.kind = COMMENT_CODE ∨ f.item.kind = MENU_LINK_CODE
+    ∨ f.item.kind = COMMENT_CODE ∨ f.item.kind = MENU_LINK_CODE ∨ f.item.kind = TILE_CODE
     ∨ f.item.kind = TRANSLATION_CODE := by
   cases ha : f.viewer.admin
   · right
@@ -2526,9 +2648,11 @@ theorem allowed_only_admin_or_content (f : AccessFacts)
         · exact Or.inr (Or.inr (Or.inl hn))
         · by_cases hl : f.item.kind = MENU_LINK_CODE
           · exact Or.inr (Or.inr (Or.inr (Or.inl hl)))
-          · by_cases ht : f.item.kind = TRANSLATION_CODE
-            · exact Or.inr (Or.inr (Or.inr (Or.inr ht)))
-            · rw [non_content_denied f ha hk hm hn hl ht] at allowed; cases allowed
+          · by_cases ht : f.item.kind = TILE_CODE
+            · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ht))))
+            · by_cases hr : f.item.kind = TRANSLATION_CODE
+              · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr hr))))
+              · rw [non_content_denied f ha hk hm hn hl ht hr] at allowed; cases allowed
   · left; rfl
 
 /-- On a content item the Kind step decides nothing: the rule is the six steps
@@ -2536,4 +2660,46 @@ it was before the Kind step. -/
 theorem content_passes_the_kind_step (f : AccessFacts) (content : f.item.kind = CONTENT_CODE) :
     step_kind f = none := step_kind_none.mpr content
 
+
+/-! ## Theorem 10: the tile rule (BG15 part 13) -/
+
+/-- A tile item is decided by the tile rule alone, for every viewer but the
+administrator: no content grant, group, plugin answer or later step reaches
+it. -/
+theorem tile_decided_by_its_rule (f : AccessFacts) (not_admin : f.viewer.admin = false)
+    (tile : f.item.kind = TILE_CODE) :
+    decide_item_access f = step_tile f := by
+  rw [decide_eq, step_bypass_none.mpr not_admin, step_kind_tile tile]
+
+/-- Outside rendering, a tile item is never visible to a viewer without
+`administer site tiles` or `administer site`, the administrator aside: no
+content grant (`access content`, `view any content`), plugin answer, group or
+authorship opens one, and the same holds for every other operation. -/
+theorem tile_visible_only_if (f : AccessFacts) (tile : f.item.kind = TILE_CODE)
+    (allowed : (decide_item_access f).allowed = true) :
+    f.viewer.admin = true
+    ∨ has_permission f.viewer ADMINISTER_SITE_TILES = true
+    ∨ has_permission f.viewer ADMINISTER_SITE = true := by
+  cases ha : f.viewer.admin
+  · right
+    rw [tile_decided_by_its_rule f ha tile] at allowed
+    exact step_tile_allowed allowed
+  · left; rfl
+
+/-- The same, where the request is: outside rendering, a tile item is never
+visible to a viewer, the administrator aside, unless the facts name the one
+permission that opens its site's tile screens here (`administer site tiles` on a
+hosted site's own host, `administer site` elsewhere) and the viewer holds
+it. A tile of a site the request is not on names none, and so is nobody's. -/
+theorem tile_visible_only_with_the_permission_here (f : AccessFacts)
+    (tile : f.item.kind = TILE_CODE) (allowed : (decide_item_access f).allowed = true) :
+    f.viewer.admin = true
+    ∨ ∃ p, f.item.tile_permission = some p
+      ∧ (p = ADMINISTER_SITE_TILES ∨ p = ADMINISTER_SITE)
+      ∧ has_permission f.viewer p = true := by
+  cases ha : f.viewer.admin
+  · right
+    rw [tile_decided_by_its_rule f ha tile] at allowed
+    exact step_tile_allowed_here allowed
+  · left; rfl
 end Trovato.Access

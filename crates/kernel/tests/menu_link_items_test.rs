@@ -2574,6 +2574,7 @@ fn generated_menu_links_are_the_same_for_one_seed() {
                 users: 2,
                 media: 0,
                 menu_links: 40,
+                tiles: 0,
                 seed: 5,
                 // Smaller than a branch, so a link's parent is in another batch.
                 batch: 7,

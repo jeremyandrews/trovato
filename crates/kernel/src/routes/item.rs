@@ -3496,9 +3496,10 @@ async fn list_items_by_type(
 ///
 /// GET /api/v1/item/{id}?include=author
 ///
-/// A content item, or a media item to whoever may see it. A comment redirects
-/// to its own resource, a tag and a profile to their pages ([`own_address`]);
-/// any other kind is a 404.
+/// A content item, or a media or tile item to whoever may see it (a tile item
+/// to who may open the tile screens, BG15 part 13). A comment redirects to its
+/// own resource, a tag and a profile to their pages ([`own_address`]); any
+/// other kind is a 404.
 async fn get_item_api(
     State(state): State<AppState>,
     session: Session,
@@ -3518,6 +3519,7 @@ async fn get_item_api(
         .ok_or_else(|| AppError::not_found_id("item", id))?;
     if item.kind != crate::content::kind::CONTENT_CODE
         && item.kind != crate::content::kind::MEDIA_CODE
+        && item.kind != crate::content::kind::TILE_CODE
     {
         return match own_address(&state, &user, &item, ItemAddress::Json).await {
             Some(address) => Ok(moved_to(address)),

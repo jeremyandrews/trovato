@@ -1136,30 +1136,31 @@ impl ItemService {
     /// tools and the item host API ask before calling [`Self::create`]: for a
     /// media type, the media rule's create
     /// ([`crate::access::media::may_create_media`]), which no content grant
-    /// reaches; for any other type, `create {item_type} content` and nothing
-    /// else (B656). One statement.
+    /// reaches; for a tile type, the tile rule's create
+    /// ([`crate::access::tile::manages_tiles_here`]); for any other type, `create
+    /// {item_type} content` and nothing else (B656). One statement.
     ///
     /// # Errors
     ///
     /// The type's kind could not be read.
     pub async fn may_create_type(&self, item_type: &str, user: &UserContext) -> Result<bool> {
-        if self.is_media_type(item_type).await? {
-            return Ok(crate::access::media::may_create_media(
-                &crate::access::ViewerFacts::of(user),
-            ));
+        match &*crate::content::kind::name_of_type(&self.inner.pool, item_type)
+            .await
+            .context("failed to read the item type's kind")?
+        {
+            crate::content::kind::MEDIA_KIND => {
+                return Ok(crate::access::media::may_create_media(
+                    &crate::access::ViewerFacts::of(user),
+                ));
+            }
+            crate::content::kind::TILE_KIND => {
+                return Ok(crate::access::tile::manages_tiles_here(
+                    &crate::access::ViewerFacts::of(user),
+                ));
+            }
+            _ => {}
         }
         Ok(user.can(&format!("create {item_type} content")))
-    }
-
-    /// Whether `item_type` is a network type of kind media (a site's own
-    /// types are content). One statement.
-    async fn is_media_type(&self, item_type: &str) -> Result<bool> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1 AND kind = $2)")
-            .bind(item_type)
-            .bind(crate::content::kind::MEDIA_KIND)
-            .fetch_one(&self.inner.pool)
-            .await
-            .context("failed to read the item type's kind")
     }
 
     /// The field kinds this service checks plugin kind fields against.
@@ -1775,6 +1776,15 @@ impl ItemService {
         Self::gate_status(input.status)?;
         self.authorize_new_file_references(None, &refs, user)
             .await?;
+        // A tile item is made by the tile rule's create alone (BG15 part 13),
+        // whatever the route checked before; on Live only, as every kind but
+        // content below.
+        if kind.as_deref() == Some(crate::content::kind::TILE_KIND)
+            && !crate::access::tile::manages_tiles_here(&crate::access::ViewerFacts::of(user))
+        {
+            warn!(user_id = %user.id, item_type = %input.item_type, "create refused: no tile permission");
+            anyhow::bail!("access denied");
+        }
         // A media item is created by the media rule's create alone, whatever
         // the route checked before: no content grant (`create content`,
         // `create {type} content`) makes one.
@@ -2794,19 +2804,38 @@ impl ItemService {
         .context("failed to read the stored translation")?;
         let mut checked = None;
         if !write.copied {
-            let (item_type, own): (String, serde_json::Value) =
-                sqlx::query_as("SELECT type, fields FROM item WHERE id = $1")
+            let (item_type, own, kind): (String, serde_json::Value, i16) =
+                sqlx::query_as("SELECT type, fields, kind FROM item WHERE id = $1")
                     .bind(write.item_id)
                     .fetch_one(&mut *conn)
                     .await
                     .context("failed to read the translated item's fields")?;
             let (definitions, _, _, _) = file_refs::load_type_checks(conn, &item_type).await?;
+            // A first translation starts from the item's own values.
+            let previous = before.as_ref().map(|(_, stored)| stored).or(Some(&own));
+            // A tile item's translated values are drawn as its own are, so they
+            // are held to the same constraints and tile value checks (BG15 part
+            // 13): a gather count past its bound, a text format that is not
+            // there.
+            if kind == crate::content::kind::TILE_CODE {
+                let mut errors: Vec<_> = definitions
+                    .iter()
+                    .flat_map(|d| super::constraints::check(d, previous, fields))
+                    .collect();
+                errors.extend(crate::content::tile_kind::check_values(
+                    &definitions,
+                    fields,
+                    previous,
+                ));
+                if !errors.is_empty() {
+                    return Err(super::field_values::InvalidFieldValues(errors).into());
+                }
+            }
             super::field_values::check_links(
                 conn,
                 checked.insert(fields.clone()),
                 &definitions,
-                // A first translation starts from the item's own values.
-                before.as_ref().map(|(_, stored)| stored).or(Some(&own)),
+                previous,
                 &Default::default(),
                 unseen,
             )
@@ -2920,8 +2949,10 @@ impl ItemService {
             let Some(item) = self.load(write.item_id).await? else {
                 return Err(TranslationRefused::NoItem.into());
             };
-            // Another site's menu, or a caller that did not ask first.
-            if item.kind == MENU_LINK_CODE && !self.check_access(&item, "edit", user).await? {
+            // Another site's menu or tile, or a caller that did not ask first.
+            if (item.kind == MENU_LINK_CODE || item.kind == crate::content::kind::TILE_CODE)
+                && !self.check_access(&item, "edit", user).await?
+            {
                 return Err(TranslationRefused::Denied.into());
             }
             let stored = self
@@ -4058,6 +4089,7 @@ impl ItemService {
         }
 
         // Update the item
+        let moves = input.stage_id.is_some();
         let item = Item::update_with_file_refs(
             &self.inner.pool,
             id,
@@ -4096,6 +4128,16 @@ impl ItemService {
 
             // Invalidate cache
             self.invalidate(id);
+            if moves {
+                match Item::translation_ids(&self.inner.pool, id).await {
+                    Ok(translations) => self.forget_translations(&translations),
+                    // The move is committed: forget everything instead.
+                    Err(e) => {
+                        warn!(item_id = %id, error = %e, "translations not read; clearing the item cache");
+                        self.clear_local();
+                    }
+                }
+            }
 
             info!(item_id = %id, "item updated");
             self.audit("update", id, Some(user), Self::audit_details(i))
@@ -4249,12 +4291,14 @@ impl ItemService {
         };
 
         // Delete from database
-        let deleted = Item::delete(&self.inner.pool, id).await?;
+        let translations = Item::delete_with_translations(&self.inner.pool, id).await?;
+        let deleted = translations.is_some();
 
-        if deleted {
+        if let Some(translations) = translations {
             crate::edge_cache::purge(files);
             // Invalidate cache
             self.invalidate(id);
+            self.forget_translations(&translations);
             self.forget_deleted_group(&item.item_type).await;
             info!(item_id = %id, "item deleted");
             self.audit("delete", id, Some(user), Self::audit_details(&item))
@@ -5177,7 +5221,9 @@ impl ItemService {
     /// Whether group rules let `user` do `operation` to `item`: false where
     /// they deny it or cannot be read, true where they allow it or do not
     /// govern it. No other step of the access rule is asked, so the answer
-    /// asks no plugin and may be had while one decides access.
+    /// asks no plugin and may be had while one decides access. Of a translation
+    /// it is the answer of its original, which the groups hold, and false when
+    /// that one is gone.
     ///
     /// # Errors
     ///
@@ -5189,6 +5235,19 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<bool> {
         use crate::access::{AccessFacts, ItemFacts, StageFacts, ViewerFacts, decide};
+        // A translation is in no group: its original is.
+        let original;
+        let item = if item.kind == crate::content::kind::TRANSLATION_CODE {
+            match self.original_of(item.id).await? {
+                Some(found) => {
+                    original = found;
+                    &original
+                }
+                None => return Ok(false),
+            }
+        } else {
+            item
+        };
         let facts = AccessFacts {
             operation: operation.to_string(),
             viewer: ViewerFacts::of(user),
@@ -5580,6 +5639,20 @@ impl ItemService {
         Ok(all)
     }
 
+    /// The item that translation `id` is of, `None` when either is gone.
+    async fn original_of(&self, id: Uuid) -> Result<Option<Item>> {
+        let original: Option<Uuid> = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.inner.pool)
+            .await
+            .context("failed to read a translation's original")?
+            .flatten();
+        match original {
+            Some(id) => self.load(id).await,
+            None => Ok(None),
+        }
+    }
+
     /// What the translation rule reads of translation `item` beyond the item
     /// itself: what `user` may do with its original, by the item check. Only what
     /// the operation needs is asked; nothing is read for an original that is gone
@@ -5590,16 +5663,7 @@ impl ItemService {
         user: &UserContext,
         facts: &mut crate::access::AccessFacts,
     ) -> Result<()> {
-        let original: Option<Uuid> = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
-            .bind(item.id)
-            .fetch_optional(&self.inner.pool)
-            .await
-            .context("failed to read a translation's original")?
-            .flatten();
-        let original = match original {
-            Some(id) => self.load(id).await?,
-            None => None,
-        };
+        let original = self.original_of(item.id).await?;
         let Some(original) = original.filter(|o| crate::content::kind::translatable(o.kind)) else {
             return Ok(());
         };
@@ -5669,6 +5733,13 @@ impl ItemService {
         let link = item.kind == MENU_LINK_CODE;
         // And a translation item, then what the viewer may do with its original.
         let translation = item.kind == crate::content::kind::TRANSLATION_CODE;
+        // A tile item reads the permission that opens its site's tile screens
+        // here, before the Kind step decides it.
+        if item.kind == crate::content::kind::TILE_CODE {
+            // Boxed: this future is part of every access check's, and so of
+            // every write's and page's, whatever the kind.
+            Box::pin(self.tile_facts(item, &mut facts)).await;
+        }
         if !media && !comment && !link && !translation && decide::step_kind(&facts).is_some() {
             return Ok(facts);
         }
@@ -6020,6 +6091,7 @@ impl ItemService {
                 menu_permission: None,
                 target_viewable: false,
                 original: None,
+                tile_permission: None,
             },
             stage,
             groups: GroupAccessFacts::none(),
@@ -7883,6 +7955,15 @@ impl ItemService {
         }
     }
 
+    /// Drop the translations `ids` from this server's cache, after the item
+    /// they are of was deleted or moved: they went with it. [`Self::invalidate`]
+    /// of that item tells the other servers.
+    fn forget_translations(&self, ids: &[Uuid]) {
+        for id in ids {
+            self.inner.cache.invalidate(id);
+        }
+    }
+
     /// Whether `used` holds of the media items the sites' themes print.
     fn theme_prints(&self, used: impl Fn(&std::collections::HashSet<Uuid>) -> bool) -> bool {
         self.inner
@@ -8658,6 +8739,7 @@ mod tests {
                     menu_permission: None,
                     target_viewable: false,
                     original: None,
+                    tile_permission: None,
                 },
                 stage: StageFacts::live(),
                 groups: GroupAccessFacts::none(),
