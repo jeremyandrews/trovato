@@ -524,10 +524,14 @@ fn plugin_registration_keeps_admin_settings_and_fields_across_boots() {
     });
 }
 
-/// A plugin reads and writes its own fields by name, so on a field name it
-/// declares, its definition wins over an admin edit at the next boot.
+/// An administrator's edit of a field a plugin declares survives the next
+/// boot: the declaration is merged setting by setting against the plugin's
+/// last one (`content::declared`), so the label and `required` the admin set
+/// stay, every setting nobody changed is the plugin's, and the field order is
+/// kept. Before that merge (B34 to BG11p3) the plugin's definition replaced
+/// the admin's edit at every boot.
 #[test]
-fn plugin_registration_wins_on_its_own_field_names() {
+fn plugin_registration_keeps_an_admin_edit_of_its_own_field() {
     run_test(async {
         let app = shared_app().await;
         SITE.hold().await;
@@ -551,16 +555,6 @@ fn plugin_registration_wins_on_its_own_field_names() {
             .update_field(TYPE, "field_body", "Edited by an admin", false, 1)
             .await
             .expect("edit field_body through the admin path");
-        let (_, edited) = site_settings(app).await;
-        assert_ne!(
-            edited["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|f| f["field_name"] == "field_body"),
-            Some(&declared_body),
-            "the admin edit must have changed field_body before the next boot"
-        );
 
         register_through_the_real_writer(app).await;
 
@@ -570,11 +564,20 @@ fn plugin_registration_wins_on_its_own_field_names() {
             .unwrap()
             .iter()
             .find(|f| f["field_name"] == "field_body")
-            .cloned();
+            .cloned()
+            .expect("field_body stays");
+        assert_eq!(body["label"], "Edited by an admin", "{text}");
+        assert_eq!(body["required"], false, "{text}");
+        let mut rest = body.clone();
+        let mut declared_rest = declared_body.clone();
+        for field in [&mut rest, &mut declared_rest] {
+            let object = field.as_object_mut().unwrap();
+            object.remove("label");
+            object.remove("required");
+        }
         assert_eq!(
-            body,
-            Some(declared_body),
-            "field_body must be the plugin's declared definition again: {text}"
+            rest, declared_rest,
+            "every setting the admin did not change is the plugin's: {text}"
         );
         assert_eq!(
             field_names(&settings),
