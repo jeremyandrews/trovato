@@ -718,3 +718,103 @@ fn every_refusal_reads_the_same_on_every_path() {
         );
     });
 }
+
+// =============================================================================
+// Writers that come late to the lock
+// =============================================================================
+
+/// `trovato import` locks a link's menu before the link it deletes, as every
+/// writer of links does: while another write holds the menu, the import waits
+/// for it holding no lock on the link, so that write can still take what it
+/// needs of the link (a key share, as a new link under it takes) and finish.
+#[test]
+fn an_import_locks_the_menu_before_the_link_it_deletes() {
+    run_test(async {
+        let site = site("bg15t-import-delete").await;
+        site.menu("side", 9).await;
+        let link = site.link("side", "Gone", None).await;
+
+        // A write to the menu's links is under way.
+        let mut other = pool().begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM menu WHERE tenant_id = $1 AND name = 'side' \
+             FOR NO KEY UPDATE",
+        )
+        .bind(site.own.tenant)
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+        let line = format!(
+            "{}\n",
+            json!({ "type": "delete", "kind": "item", "id": link })
+        );
+        let importing = site.own.within(trovato_kernel::import::import(
+            &host_app().state,
+            line.as_bytes(),
+            false,
+        ));
+        let writing = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(pool())
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE NOWAIT")
+                .bind(link)
+                .execute(&mut *other)
+                .await;
+            let _ = other.rollback().await;
+            free.map(|_| ())
+        };
+        let (report, free) = tokio::join!(importing, writing);
+        free.expect("the import has not locked the link before its menu");
+        assert_eq!(report.expect("imports").of("item").deleted, 1);
+        assert_eq!(site.count("side").await, 0, "the link is deleted");
+    });
+}
+
+/// A write of a link through a path that does not lock the menu first (the
+/// model's own `Item::update`) is checked under the lock all the same.
+#[test]
+fn a_link_written_past_item_service_is_still_checked() {
+    run_test(async {
+        let site = site("bg15t-unlocked").await;
+        site.menu("side", 9).await;
+        let top = site.link("side", "Top", None).await;
+        let under = site.link("side", "Under", Some(top)).await;
+        let change = site.move_edit(top, Some(under)).await;
+        let looped = site
+            .own
+            .within(Item::update(pool(), top, site.owner, change))
+            .await;
+        assert_eq!(parent_code(&looped), "cycle");
+        assert_eq!(parent_of(top).await, None, "the loop is not stored");
+    });
+}
+
+/// Deleting a link of a two link loop stored past the checks moves the other
+/// to the top: never under itself.
+#[test]
+fn deleting_a_link_of_a_loop_leaves_no_link_its_own_parent() {
+    run_test(async {
+        let site = site("bg15t-loop-delete").await;
+        site.menu("side", 9).await;
+        let a = site.link("side", "A", None).await;
+        let b = site.link("side", "B", Some(a)).await;
+        force_parent(a, b).await;
+        assert!(in_a_loop(b).await);
+        assert!(site.delete(a).await.expect("the delete is applied"));
+        assert_eq!(parent_of(b).await, None, "B is at the top");
+        // The tree is whole again: B takes a link under it.
+        site.link("side", "Under B", Some(b)).await;
+    });
+}
