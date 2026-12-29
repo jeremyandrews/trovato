@@ -1581,6 +1581,10 @@ fn the_type_write_waits_for_a_value_being_written_and_then_keeps_its_field() {
             .execute(&mut *writer)
             .await
             .unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
 
         let mut without_legacy = stored_type(name);
         without_legacy.label = "Renamed probe".to_string();
@@ -1596,16 +1600,21 @@ fn the_type_write_waits_for_a_value_being_written_and_then_keeps_its_field() {
                     .await
             }
         });
-        // Until the type's write waits on a lock, or ends without waiting.
+        // Until the type's write waits on the writer, or ends without
+        // waiting. `pg_blocking_pids` sees every session's locks, while the
+        // wait columns of `pg_stat_activity` are blank for another role's
+        // session: in CI the app role acts as its owner role, and the loop
+        // never saw the write wait.
         loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
             )
+            .bind(holder)
             .fetch_one(&pool)
             .await
             .unwrap();
-            if waiting > 0 || import.is_finished() {
+            if waiting || import.is_finished() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
