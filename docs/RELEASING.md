@@ -31,6 +31,22 @@ The sweep commit lands before the changes it versions, or after them. Either
 works. What matters is that the tag goes on a commit where the declared version,
 the changelog section and the code all say the same thing.
 
+`scripts/sync-version.sh` also writes the releases before this one, from the
+tags, into the binary and the image's labels, so run `git fetch --tags` first. A
+site upgrades only from the newest of them while its servers run
+([UPGRADING.md](../UPGRADING.md#skipping-releases)).
+
+**A release that fixes a security hole is a rollback floor.** Put the line
+`Rollback floor: yes`, alone, in its `UPGRADING.md` entry and run
+`scripts/sync-version.sh` again: servers older than it then refuse to serve once
+it has migrated the schema.
+
+**Upgrade notes are short.** An `UPGRADING.md` entry says only what an operator
+must do by hand, as commands, in a few lines, or "Nothing to do". Work a
+migration can do belongs in the migration, never in the notes. No migration
+released in a major version is deleted or edited within it, so a stopped site can
+take every release of the major at once.
+
 ## 2. The changelog section
 
 Every entry names a root cause, not a symptom. The section heading is

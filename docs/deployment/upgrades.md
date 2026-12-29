@@ -25,6 +25,10 @@ To see what it will do before you start it:
 trovato migrate --dry-run
 ```
 
+If the site is more than one release behind, the new binary refuses to start.
+With the server stopped, take a backup, run `trovato migrate --servers-stopped`,
+and start it ([Skipping releases](../../UPGRADING.md#skipping-releases)).
+
 **Rolling back:** install the previous binary and start it. It accepts the
 migrations the newer release applied and serves. Do not touch the database.
 
@@ -59,6 +63,12 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    sed 's/0.107.0/0.107.1/g' deploy/kubernetes/migrate-job.yaml | kubectl apply -f -
    kubectl wait --for=condition=complete --timeout=15m job/trovato-migrate-0.107.1
    ```
+
+   A release that would skip others is refused, changing nothing. Go through the
+   releases the log names, or stop the site and take them in one step: take a
+   backup, `kubectl scale deployment/trovato --replicas=0`, wait until no server
+   is left, and run the Job with `"migrate", "--servers-stopped"` as its command.
+   Scale up again after step 4.
 
    If it fails, read `kubectl logs job/trovato-migrate-0.107.1`. A failed
    migration rolls back its own transaction and the old pods are unaffected.
@@ -105,6 +115,10 @@ Redeploy the previous image. Never roll back the schema.
 kubectl rollout undo deployment/trovato
 kubectl rollout status deployment/trovato
 ```
+
+An image older than a security release (`Rollback floor: yes` in its
+[UPGRADING.md](../../UPGRADING.md#rolling-back) entry) does not become ready on
+that release's schema: go forward to a fixed release instead.
 
 The previous image runs on the newer schema. When the fix ships, upgrade again
 from step 1. Its migrations are already applied, so the Job finds nothing to do.

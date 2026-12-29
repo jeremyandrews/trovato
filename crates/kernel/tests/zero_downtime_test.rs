@@ -2599,53 +2599,66 @@ async fn a_stopped_site_skips_releases_and_keeps_its_content() {
 
     let old_plugins = old_root.join("plugins");
     assert!(migrate(&old, &url, &[], Some(&old_plugins)).await.0);
-    let work = TempDir::new("upgrade-generate");
-    let generated = command(&old, &url, &work)
-        .args(["generate", "--items", "3", "--users", "1", "--tags", "2"])
-        .args(["--admin-password", "upgrade-admin-password"])
-        .output()
-        .await
-        .unwrap();
-    assert!(generated.status.success(), "{generated:?}");
-    let posts: Vec<(uuid::Uuid, String)> =
-        sqlx::query_as("SELECT id, title FROM item WHERE type = 'blog' AND status = 1")
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-    assert!(!posts.is_empty());
-
     let templates = old_root.join("templates");
     let statics = old_root.join("static");
     let old_env = [
         ("TEMPLATES_DIR", templates.to_str().unwrap()),
         ("STATIC_DIR", statics.to_str().unwrap()),
     ];
-    serves_posts(&old, &url, &old_env, &posts).await;
+    let mut server = Server::start(&old, &url, &old_env).await;
+    server
+        .wait_for("/health/ready", 200, Duration::from_secs(120))
+        .await;
+    install(&server.base(), "upgradeadmin", "upgrade-admin-password").await;
+    server.stop().await;
+
+    let work = TempDir::new("upgrade-import");
+    let author = uuid::Uuid::now_v7();
+    let page = uuid::Uuid::now_v7();
+    let records = [
+        serde_json::json!({"type": "user", "id": author, "name": "upgradeauthor",
+            "mail": "author@upgrade.test", "created": "2019-03-04T09:00:00Z"}),
+        serde_json::json!({"type": "item", "id": page, "item_type": "page", "title": "Kept page",
+            "author_id": author, "status": 1,
+            "created": "2019-03-04T09:00:00Z", "changed": "2019-03-04T09:00:00Z",
+            "fields": {"body": {"value": "<p>Kept words.</p>", "format": "filtered_html"}}}),
+    ];
+    let file = work.0.join("content.jsonl");
+    std::fs::write(&file, records.map(|r| r.to_string()).join("\n")).unwrap();
+    let imported = command(&old, &url, &work)
+        .args(["import", "--in-process"])
+        .arg(&file)
+        .output()
+        .await
+        .unwrap();
+    assert!(imported.status.success(), "{imported:?}");
+
+    let path = format!("/item/{page}");
+    serves_page(&old, &url, &old_env, &path).await;
 
     let new_plugins = repo_root().join("plugins");
-    let (ok, out, _) = migrate(
-        &this_bin(),
-        &url,
-        &["--servers-stopped"],
-        Some(&new_plugins),
-    )
-    .await;
-    assert!(ok, "migrate --servers-stopped");
-    serves_posts(&this_bin(), &url, &[], &posts).await;
-    println!("upgraded, and all content served: {}", out.trim());
+    let flag = ["--servers-stopped"];
+    assert!(
+        migrate(&this_bin(), &url, &flag, Some(&new_plugins))
+            .await
+            .0
+    );
+    serves_page(&this_bin(), &url, &[], &path).await;
+    println!("upgraded, and the page is served");
 }
 
-/// `bin` serves every one of `posts` at its own address, with its title.
-async fn serves_posts(bin: &Path, url: &str, env: &[(&str, &str)], posts: &[(uuid::Uuid, String)]) {
+/// `bin` serves the item at `path`, with its words.
+async fn serves_page(bin: &Path, url: &str, env: &[(&str, &str)], path: &str) {
     let mut server = Server::start(bin, url, env).await;
     server
         .wait_for("/health/ready", 200, Duration::from_secs(120))
         .await;
-    for (id, title) in posts {
-        let (status, body) = server.get(&format!("/item/{id}"), &[]).await.unwrap();
-        assert_eq!(status, 200, "{title}");
-        assert!(body.contains(title.as_str()), "{title} is not on its page");
-    }
+    let (status, body) = server.get(path, &[]).await.unwrap();
+    assert_eq!(status, 200, "{path}");
+    assert!(
+        body.contains("Kept page") && body.contains("Kept words."),
+        "{body}"
+    );
     server.stop().await;
 }
 
