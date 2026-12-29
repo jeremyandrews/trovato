@@ -28,6 +28,16 @@ says="$(ask_image "$site" "$image" check '"migrate", "--check"')" ||
     die "$image may not migrate $site's schema (above); nothing has changed. If it skips releases, deploy each one named above in order, or stop the site and migrate first (README, Deploying and rolling back)"
 floor="$(sed -n 's/^Rollback floor: //p' <<<"$says")"
 [[ -n "$floor" ]] || die "$image did not say its rollback floor; nothing has changed"
+# After a rollback the servers are older than the schema, which is all that the
+# check above goes by.
+if site_has "$site" deployment; then
+    running="$(kubectl -n "$site" get deployment trovato -o jsonpath='{.status.replicas} {.spec.template.spec.containers[0].image}')"
+    if [[ "$running" == [1-9]* && "${running#* }" != "$image" ]]; then
+        release="$(image_release "$site" "${running#* }")" || die "the running ${running#* } did not say which release it is; nothing has changed"
+        grep -qxE "(Release|Previous release): ${release//./\\.}" <<<"$says" ||
+            die "$site's servers run $release, which cannot run on the schema of $image. Nothing has changed. Deploy the releases between them in order, or stop the site first (README, Deploying and rolling back)"
+    fi
+fi
 
 echo "== migrating with $image"
 # A Job that failed before is deleted, so a retry of the same release runs

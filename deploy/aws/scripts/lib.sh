@@ -114,10 +114,18 @@ ask_image() { # ask_image <site> <image> <job name> <arguments, as JSON strings>
         sed -E -e "s/^  name: migrate-.*/  name: $job/" -e "s#^( *command: ).*#\1$command#" -e 's/^( *backoffLimit: ).*/\10/')"
     # Never run the template's own command, which migrates.
     grep -qF "command: $command" <<<"$manifest" || die "no command to replace in $SITES_DIR/$site/migrate-job.yaml.template"
-    kubectl -n "$site" delete job "$job" --ignore-not-found --wait=true >/dev/null
-    kubectl apply -f - <<<"$manifest" >/dev/null
+    kubectl -n "$site" delete job "$job" --ignore-not-found --wait=true >/dev/null || return 1
+    kubectl apply -f - <<<"$manifest" >/dev/null || return 1
     wait_job "$site" "$job" 900 || return 1
     kubectl -n "$site" logs "job/$job"
+}
+
+# The release number of an image, from its own `trovato --version`.
+image_release() { # image_release <site> <image>
+    local says
+    says="$(ask_image "$1" "$2" version '"--version"')" || return 1
+    [[ "${says##* }" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    echo "${says##* }"
 }
 
 # The RDS certificate authorities for this region, as ConfigMap rds-ca in

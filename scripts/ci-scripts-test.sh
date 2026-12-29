@@ -1186,8 +1186,8 @@ case "$1 $2" in
     esac ;;
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
   "get secret") printf token | openssl base64 -A ;;
-  "logs job/check-"*) cat "$s/check-says" 2>/dev/null || echo "Rollback floor: none" ;;
-  "logs job/version-"*) cat "$s/version-says" ;;
+  "logs job/check-"*) cat "$s/check-says" 2>/dev/null || printf 'Release: 2.0.0\nPrevious release: 1.10.0\nRollback floor: none\n' ;;
+  "logs job/version-"*) cat "$s/version-says" 2>/dev/null || echo "trovato 1.10.0" ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
     if [ "$3" = - ]; then
@@ -1211,6 +1211,7 @@ case "$1 $2" in
       *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
       *rollback-floor*) cat "$s/floor" 2>/dev/null || true ;;
       *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
+      *status.replicas*) echo "$(cat "$s/replicas" 2>/dev/null || echo 3) $(cat "$s/image")" ;;
       *jsonpath*) cat "$s/image" ;;
     esac ;;
   "set image") echo "${4#trovato=}" > "$s/image"; revision; log "set image ${4#trovato=}" ;;
@@ -1348,7 +1349,7 @@ has "deploy: and leaves the running image" "$WORK/dep/refused" "image: $V1"
 expect "deploy: and migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/refused"
 rm "$WORK/dep/state/fail-check"
 expect "floor: with none recorded, a rollback asks the image nothing" 1 grep -q "version-" "$WORK/dep/finished"
-echo "Rollback floor: 1.9.0" > "$WORK/dep/state/check-says"
+printf 'Release: 1.10.0\nPrevious release: 1.9.0\nRollback floor: 1.9.0\n' > "$WORK/dep/state/check-says"
 expect "floor: a security release deploys" 0 dep deploy.sh site "$V3"
 expect "floor: and is recorded on the Deployment" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"
 dep_state floor
@@ -1369,6 +1370,16 @@ echo "trovato 1.10.0" > "$WORK/dep/state/version-says"
 expect "floor: a rollback to a release above it" 0 dep rollback.sh site
 dep_state above
 has "floor: runs that release" "$WORK/dep/above" "image: $V1"
+# After that rollback the servers are behind the schema: a release after it
+# would pass its own check and still migrate two releases past them.
+echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
+expect "deploy: a release two past the running servers is refused" 1 dep deploy.sh site "$V2"
+dep_state behind
+expect "deploy: and it migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/behind"
+echo 0 > "$WORK/dep/state/replicas"
+expect "deploy: with the servers stopped it deploys" 0 dep deploy.sh site "$V2"
+rm "$WORK/dep/state/replicas" "$WORK/dep/state/version-says" "$WORK/dep/state/check-says"
+dep rollback.sh site >/dev/null 2>&1 # to V1, for the cases below
 touch "$WORK/dep/state/stuck"
 dep rollback.sh site >/dev/null 2>&1 || true
 rm "$WORK/dep/state/stuck"

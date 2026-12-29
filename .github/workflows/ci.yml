@@ -2991,6 +2991,8 @@ jobs:
       # As in the Rollback job: built first and copied out of the shared
       # target/, and the workspace crates' fingerprints dropped after it.
       - name: Build that release
+        # Both limits only catch a hang, which must fail to open the issue.
+        timeout-minutes: 120
         run: |
           git worktree add "$RUNNER_TEMP/previous" "$START"
           (cd "$RUNNER_TEMP/previous" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
@@ -2998,6 +3000,7 @@ jobs:
           cp target/debug/trovato "$RUNNER_TEMP/trovato-previous"
           rm -rf target/debug/.fingerprint/trovato-*
       - name: Upgrade a stopped site and check its content
+        timeout-minutes: 120
         env:
           TROVATO_PREVIOUS_BIN: ${{ runner.temp }}/trovato-previous
           TROVATO_PREVIOUS_ROOT: ${{ runner.temp }}/previous

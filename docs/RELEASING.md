@@ -34,7 +34,8 @@ the changelog section and the code all say the same thing.
 `scripts/sync-version.sh` also writes the releases before this one, from the
 tags, into the binary and the image's labels, so run `git fetch --tags` first. A
 site upgrades only from the newest of them while its servers run
-([UPGRADING.md](../UPGRADING.md#skipping-releases)).
+([UPGRADING.md](../UPGRADING.md#skipping-releases)). So never tag a patch of an
+older line once a later release is out: that release would refuse its sites.
 
 **A release that fixes a security hole is a rollback floor.** Put the line
 `Rollback floor: yes`, alone, in its `UPGRADING.md` entry and run
@@ -91,6 +92,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --all -- --test-threads=1     # needs Postgres and Redis
 scripts/security-audit.sh --live        # live fetch: a release gates on today
+git fetch --tags && scripts/sync-version.sh && git diff --exit-code   # knows every earlier tag
 scripts/semver-check.sh                 # the SDK against the newest v* tag, as CI runs it
 ```
 

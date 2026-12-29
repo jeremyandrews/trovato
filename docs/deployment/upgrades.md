@@ -121,7 +121,8 @@ An image older than a security release (`Rollback floor: yes` in its
 that release's schema: go forward to a fixed release instead.
 
 The previous image runs on the newer schema. When the fix ships, upgrade again
-from step 1. Its migrations are already applied, so the Job finds nothing to do.
+from step 1. If it is a later release than the one you rolled back, stop the
+servers for it, as for skipped releases: they are two releases behind it.
 
 ### Probes
 

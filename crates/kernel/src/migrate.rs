@@ -494,16 +494,17 @@ impl Report {
     }
 
     /// Fail when [`run`] would refuse the schema; otherwise the
-    /// `trovato migrate --check` text. `deploy.sh` reads its last line.
+    /// `trovato migrate --check` text. `deploy.sh` reads all lines but the first.
     pub fn check(&self, servers_stopped: bool) -> Result<String> {
         refuse(&self.problems())?;
         release::check(self.release.as_deref(), servers_stopped)?;
         Ok(format!(
-            "Release {} may migrate this schema (release {}): {} migration(s) pending.\n\
-             Rollback floor: {}\n",
-            release::VERSION,
+            "This release may migrate the schema (release {}): {} migration(s) pending.\n\
+             Release: {}\nPrevious release: {}\nRollback floor: {}\n",
             self.release.as_deref().unwrap_or("not recorded"),
             self.pending(),
+            release::VERSION,
+            release::PREVIOUS_RELEASE,
             release::ROLLBACK_FLOORS.last().unwrap_or(&"none"),
         ))
     }
@@ -877,7 +878,7 @@ pub async fn run(
         .values()
         .map(Vec::len)
         .sum();
-    release::record(lock.conn()).await?;
+    release::record(lock.conn(), release::VERSION, release::ROLLBACK_FLOORS).await?;
     Ok(Applied { kernel, plugins })
 }
 

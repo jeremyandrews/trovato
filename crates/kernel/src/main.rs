@@ -1682,6 +1682,7 @@ async fn check_schema_for_cli(config: &Config) -> Result<()> {
         &config.disabled_plugins,
     )
     .await?;
+    trovato_kernel::release::check_at_start(report.release.as_deref())?;
     let kernel = &report.kernel;
     if !kernel.problems.is_empty() {
         anyhow::bail!(

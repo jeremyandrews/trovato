@@ -1568,14 +1568,14 @@ accepts migrations it does not know unless one is marked incompatible.
 - One server: reinstall the previous binary and restart it. With the default
   `MIGRATE_ON_START=true` it finds nothing to apply and starts.
 
-When the newer release is fixed, upgrade again. Its migrations are already
-applied, so `trovato migrate` finds nothing to do. When the fix is a later
-release, stop the servers before you migrate: the rule above goes by the
-schema's release, and the servers run an older one.
+When the newer release is fixed, upgrade again. If the fix is a later release,
+stop the servers before you migrate: the rule above goes by the schema's release,
+and the servers run an older one. `deploy.sh` refuses this by itself.
 
 **Not past a security release.** The entry of a release that fixes a security
-hole has the line `Rollback floor: yes`, alone. Once that release has migrated the schema, a server older than it does not become
-ready, and `rollback.sh` refuses its image. Go forward to a fixed release instead.
+hole has the line `Rollback floor: yes`, alone. Once that release has migrated
+the schema, an older server, from 0.108.0 on, does not become ready, and
+`rollback.sh` refuses its image. Go forward to a fixed release instead.
 
 ## v0.107.0 — 2026-12-16
 

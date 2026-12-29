@@ -1504,6 +1504,7 @@ async fn binary_without_newest_migration_serves_on_newer_schema() {
     let url = db.url();
     migrated(&db).await;
     add_unknown_migration(db.pool(), "add item summary column").await;
+    add_release(db.pool(), "999.0.0", false).await;
 
     for mode in ["true", "false"] {
         let mut server = Server::start(&this_bin(), &url, &[("MIGRATE_ON_START", mode)]).await;
@@ -1709,6 +1710,33 @@ async fn a_run_is_recorded_only_once_it_is_complete() {
     assert_eq!(recorded_releases(db.pool()).await, [own, own], "by migrate");
 }
 
+/// Skipping over a security release leaves its floor behind, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_records_the_floors_it_skipped_over() {
+    let db = ScratchDb::create("b552_floors").await;
+    let table = trovato_kernel::db::migrator()
+        .iter()
+        .find(|m| m.sql.as_str().contains("CREATE TABLE trovato_release"))
+        .unwrap();
+    sqlx::raw_sql(table.sql.clone())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let mut conn = db.pool().acquire().await.unwrap();
+    for (version, floors) in [("1.2.0", &["1.1.0"][..]), ("1.3.0", &["1.1.0", "1.3.0"])] {
+        trovato_kernel::release::record(&mut conn, version, floors)
+            .await
+            .unwrap();
+    }
+    let rows: Vec<(String, bool)> =
+        sqlx::query_as("SELECT version, rollback_floor FROM trovato_release ORDER BY id")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    let expected = [("1.1.0", true), ("1.2.0", false), ("1.3.0", true)];
+    assert_eq!(rows, expected.map(|(v, floor)| (v.to_string(), floor)));
+}
+
 /// A binary older than a security release does not serve on its schema; that
 /// release itself does.
 #[tokio::test(flavor = "multi_thread")]
@@ -1733,8 +1761,8 @@ async fn a_binary_below_the_rollback_floor_is_not_ready() {
         .wait_for_log("999.0.0", Duration::from_secs(30))
         .await;
     assert_eq!(server.status("/health/ready").await, Some(503));
-    // Two more looks at the schema, which say nothing new.
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Another look at the schema, which says nothing new.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let errors = strip_ansi(&server.log.lock())
         .lines()
         .filter(|l| l.contains("ERROR") && l.contains("999.0.0"))

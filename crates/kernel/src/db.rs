@@ -42,7 +42,8 @@ pub async fn create_pool(config: &Config) -> Result<PgPool> {
 /// behind, as `trovato migrate` does (`crate::release`).
 pub async fn run_migrations(pool: &PgPool) -> Result<()> {
     let mut lock = crate::migrate::MigrationLock::acquire(pool).await?;
-    crate::release::check_at_start(lock.conn()).await?;
+    let schema = crate::release::of_schema(lock.conn()).await?;
+    crate::release::check_at_start(schema.as_deref())?;
     lock.set_policy(crate::migrate::Policy::default()).await?;
     crate::migrate::run_kernel(&mut lock, &MIGRATOR)
         .await

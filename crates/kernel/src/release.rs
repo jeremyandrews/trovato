@@ -146,14 +146,13 @@ pub(crate) async fn below_floor(conn: &mut PgConnection) -> Result<Option<String
         }))
 }
 
-/// Fail when the server must not migrate the schema as it starts. A schema of
+/// [`check`] for a server or a command that migrates as it starts. A schema of
 /// a newer release is accepted: that is a rollback, and nothing is pending.
-pub(crate) async fn check_at_start(conn: &mut PgConnection) -> Result<()> {
-    let schema = of_schema(conn).await?;
-    if schema.as_deref().is_some_and(|s| is_newer(s, VERSION)) {
+pub fn check_at_start(schema: Option<&str>) -> Result<()> {
+    if schema.is_some_and(|s| is_newer(s, VERSION)) {
         return Ok(());
     }
-    check(schema.as_deref(), false)
+    check(schema, false)
 }
 
 /// Fail when this release must not migrate a schema of release `schema`.
@@ -164,14 +163,15 @@ pub(crate) fn check(schema: Option<&str>, servers_stopped: bool) -> Result<()> {
     }
 }
 
-/// Record that every migration of this release is applied.
+/// Record that every migration of release `version`, whose rollback floors are
+/// `floors`, is applied.
 ///
 /// A floor this run skipped over is recorded first: its fix is in this release
 /// too, so a rollback to before it reopens the same hole.
-pub(crate) async fn record(conn: &mut PgConnection) -> Result<()> {
+pub async fn record(conn: &mut PgConnection, version: &str, floors: &[&str]) -> Result<()> {
     let now = chrono::Utc::now().timestamp();
     let mut tx = conn.begin().await?;
-    for floor in ROLLBACK_FLOORS.iter().filter(|floor| **floor != VERSION) {
+    for floor in floors.iter().filter(|floor| **floor != version) {
         sqlx::query(
             "INSERT INTO trovato_release (version, applied_at, rollback_floor) \
              SELECT $1, $2, true \
@@ -186,9 +186,9 @@ pub(crate) async fn record(conn: &mut PgConnection) -> Result<()> {
     sqlx::query(
         "INSERT INTO trovato_release (version, applied_at, rollback_floor) VALUES ($1, $2, $3)",
     )
-    .bind(VERSION)
+    .bind(version)
     .bind(now)
-    .bind(ROLLBACK_FLOORS.contains(&VERSION))
+    .bind(floors.contains(&version))
     .execute(&mut *tx)
     .await
     .context("failed to record the release")?;
@@ -201,7 +201,7 @@ pub(crate) async fn record(conn: &mut PgConnection) -> Result<()> {
 pub(crate) async fn record_at_start(conn: &mut PgConnection) -> Result<()> {
     match of_schema(conn).await? {
         Some(schema) if schema == VERSION || is_newer(&schema, VERSION) => Ok(()),
-        _ => record(conn).await,
+        _ => record(conn, VERSION, ROLLBACK_FLOORS).await,
     }
 }
 
