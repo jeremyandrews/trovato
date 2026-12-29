@@ -7,83 +7,6 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
-## A plugin whose name is not its own does not load
-
-**Who this affects:** a site that runs plugins of its own, or a changed copy of a
-plugin that ships with Trovato. A site with only the shipped plugins changes
-nothing.
-
-**What changed:** a plugin's name is checked where it is found, and a plugin is
-refused when
-
-- its name is not 2 to 40 lowercase letters, digits and underscores starting with
-  a letter, or its directory, its manifest file and the `name` in the manifest are
-  not one name;
-- its name is one the kernel uses for itself (`kernel`, `core`, `system`, `admin`,
-  `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
-  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
-  `reports`, `structure`, `v1`, or anything starting with `_` or
-  `kernel_`);
-- its name starts with `trovato_` or `test_`, or is `ritrovo_importer`, and it is
-  not in the **first** directory of `PLUGINS_DIR`;
-- another directory of `PLUGINS_DIR` has a plugin of the same name. Then **both**
-  are refused, also when one of them shipped with Trovato. The later one used to
-  win. A directory holds the name its manifest says, so a backup copy beside a
-  plugin (`notes.bak` with `name = "notes"`) counts: move it out of `PLUGINS_DIR`.
-
-Two more things follow a name. An admin page or API path named for a shipped
-plugin (`/admin/config/locale`) is not served by a plugin of its short name
-(`locale`) while the shipped one runs, and a tool belongs to the plugin with the
-longest name it starts with. The log names each one that is left out.
-
-A refused plugin does not run: its own pages and taps are gone. (What the kernel
-itself serves for an enabled plugin, such as comments, stays.) The server starts, the
-other plugins run, and the plugin stays installed and enabled with its data, so it
-works again once the cause is gone. `/admin/plugins`, `trovato plugin list` and the
-log say why each one was refused. When the refused plugin fills a provider slot
-(`SLOT_...`), that slot does not work until then.
-
-**Find out before you upgrade.** The new release can check your plugins without a
-database and without changing anything. Give it your own `PLUGINS_DIR`:
-
-```sh
-PLUGINS_DIR=/path/to/plugins:/path/to/site-plugins trovato plugin check
-```
-
-With the container image, mount your plugins where your install does:
-
-```sh
-docker run --rm -v /path/to/site-plugins:/plugins-extra:ro \
-  -e PLUGINS_DIR=/app/plugins:/plugins-extra \
-  ghcr.io/jeremyandrews/trovato:<new version> ./trovato plugin check
-```
-
-It prints each plugin that would not load with its directory and what to do, and
-fails when there is one.
-
-**What to do:**
-
-- **You replace a shipped plugin on purpose,** or run one with a `trovato_`,
-  `test_` or `ritrovo_importer` name from your own directory: list the names in
-  the new setting, comma separated. The later directory then wins, as before.
-  Give the command above the setting too, to see that it is enough. The release
-  you run now ignores it, so you can set it before the upgrade.
-
-  ```sh
-  PLUGIN_OVERRIDES=trovato_blog,ritrovo_importer
-  ```
-
-- **`PLUGINS_DIR` lists your directory first:** put the directory of the shipped
-  plugins first. The first one counts as the shipped one.
-- **Only the directory or the file has another name:** rename it to the `name` in
-  the manifest. Nothing stored changes.
-- **The name itself is refused:** the plugin needs another one, and what it stored
-  is kept under the old one. Its status, migrations, settings, permissions and
-  waiting queue jobs do not move by themselves, so rename it on a copy of the
-  site first. To remove such a plugin with its tables instead, uninstall it
-  **before** the upgrade: the new release does not uninstall a plugin by a name
-  the kernel uses.
-
 ## Translations are items: planned downtime
 
 **Who this affects:** every site. A site with translations needs planned downtime,
@@ -207,6 +130,130 @@ WHERE f -> 'settings' -> 'translatable' = 'true';
 - **For plugin authors:** drop `item_translation` from `db_tables` where you only wrote
   to it. Reading it still needs the line. A query over `item` that names no kind now
   finds translations too: say `kind = 0`, which is content.
+
+## A permission belongs to the plugin that first declared it
+
+**Who this affects:** a site that runs plugins of its own. A site with only the
+shipped plugins loses no permission and no grant.
+
+**What changed:**
+
+- A role holds a permission by its name. That name now belongs to the plugin that
+  first declared it, as `plugin_permission` has it at the upgrade. Another plugin
+  that declares it is refused that one permission and keeps its others. It used to
+  take the permission over at the next start, with every grant.
+- The permissions of the plugins that ship with Trovato are theirs, enabled or
+  not. A plugin of your own that has one today keeps it until the shipped plugin
+  declares it. A new one is refused. The kernel's permissions, and the ones it
+  makes for another's content type, are never given to a plugin that does not have
+  them already.
+- `trovato plugin uninstall <name>`, and Uninstall at `/admin/plugins`, now take the
+  plugin's permissions from every role, hosted sites' roles included. Enabling the
+  plugin again gives back only what the plugin's own migrations grant
+  (`trovato_contact` opens the contact form to visitors again, for one): grant the
+  others again. Disabling still takes nothing. After an uninstall, `config import`
+  refuses a role file that still names one of the permissions, as it does for any
+  permission nothing on the site declares.
+- An uninstall needs the plugin's files when it ever ran migrations. If you deleted
+  or renamed the directory of a plugin of your own, put the old one back,
+  uninstall it, and then remove it: until then its permissions stay its own.
+- A log line from a plugin carries the plugin's real name, whatever name the
+  plugin sent. A message is cut at 8 KB and line breaks in it are written as `\n`.
+  Every event in the server's log is now one line, a long error included. A log
+  filter or alert that matches a name a plugin made up, or the unquoted `key`,
+  `resolved_key`, `queue`, `owner`, `timer`, `role`, `owner_type`, `denied`,
+  `permission`, `reason` (of a lifecycle tap) or `error` (of a failed tap) field of
+  a kernel message about a plugin, needs a change: those fields are now in quotes.
+
+**Before you upgrade,** list the permissions two plugins may both declare. Search
+your own plugins' `tap_perm` for a name the site already has:
+
+```sql
+SELECT name, plugin FROM plugin_permission ORDER BY name;
+```
+
+**After you upgrade,** `/admin/plugins` lists each refused permission under
+"Declarations dropped at startup", with its owner and what to do, and the log has
+`a plugin was refused a permission that is not its own`. Give the refused plugin's
+permission another name and grant that, or uninstall the owner when it is no longer
+used.
+
+## A plugin whose name is not its own does not load
+
+**Who this affects:** a site that runs plugins of its own, or a changed copy of a
+plugin that ships with Trovato. A site with only the shipped plugins changes
+nothing.
+
+**What changed:** a plugin's name is checked where it is found, and a plugin is
+refused when
+
+- its name is not 2 to 40 lowercase letters, digits and underscores starting with
+  a letter, or its directory, its manifest file and the `name` in the manifest are
+  not one name;
+- its name is one the kernel uses for itself (`kernel`, `core`, `system`, `admin`,
+  `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
+  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
+  `reports`, `structure`, `v1`, or anything starting with `_` or
+  `kernel_`);
+- its name starts with `trovato_` or `test_`, or is `ritrovo_importer`, and it is
+  not in the **first** directory of `PLUGINS_DIR`;
+- another directory of `PLUGINS_DIR` has a plugin of the same name. Then **both**
+  are refused, also when one of them shipped with Trovato. The later one used to
+  win. A directory holds the name its manifest says, so a backup copy beside a
+  plugin (`notes.bak` with `name = "notes"`) counts: move it out of `PLUGINS_DIR`.
+
+Two more things follow a name. An admin page or API path named for a shipped
+plugin (`/admin/config/locale`) is not served by a plugin of its short name
+(`locale`) while the shipped one runs, and a tool belongs to the plugin with the
+longest name it starts with. The log names each one that is left out.
+
+A refused plugin does not run: its own pages and taps are gone. (What the kernel
+itself serves for an enabled plugin, such as comments, stays.) The server starts, the
+other plugins run, and the plugin stays installed and enabled with its data, so it
+works again once the cause is gone. `/admin/plugins`, `trovato plugin list` and the
+log say why each one was refused. When the refused plugin fills a provider slot
+(`SLOT_...`), that slot does not work until then.
+
+**Find out before you upgrade.** The new release can check your plugins without a
+database and without changing anything. Give it your own `PLUGINS_DIR`:
+
+```sh
+PLUGINS_DIR=/path/to/plugins:/path/to/site-plugins trovato plugin check
+```
+
+With the container image, mount your plugins where your install does:
+
+```sh
+docker run --rm -v /path/to/site-plugins:/plugins-extra:ro \
+  -e PLUGINS_DIR=/app/plugins:/plugins-extra \
+  ghcr.io/jeremyandrews/trovato:<new version> ./trovato plugin check
+```
+
+It prints each plugin that would not load with its directory and what to do, and
+fails when there is one.
+
+**What to do:**
+
+- **You replace a shipped plugin on purpose,** or run one with a `trovato_`,
+  `test_` or `ritrovo_importer` name from your own directory: list the names in
+  the new setting, comma separated. The later directory then wins, as before.
+  Give the command above the setting too, to see that it is enough. The release
+  you run now ignores it, so you can set it before the upgrade.
+
+  ```sh
+  PLUGIN_OVERRIDES=trovato_blog,ritrovo_importer
+  ```
+
+- **`PLUGINS_DIR` lists your directory first:** put the directory of the shipped
+  plugins first. The first one counts as the shipped one.
+- **Only the directory or the file has another name:** rename it to the `name` in
+  the manifest. Nothing stored changes.
+- **The name itself is refused:** the plugin needs another one, and what it stored
+  is kept under the old one. Its status, migrations, settings, permissions and
+  waiting queue jobs do not move by themselves, so rename it on a copy of the
+  site first. To remove such a plugin with its tables instead, uninstall it
+  **before** the upgrade: the new release does not uninstall a plugin by a name
+  the kernel uses.
 
 ## Translations get an item type named `translation`, and a comment must have an item
 

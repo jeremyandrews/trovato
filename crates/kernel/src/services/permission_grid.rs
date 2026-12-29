@@ -118,7 +118,23 @@ pub async fn grid_permissions(state: &AppState) -> Vec<GridPermission> {
         }
     }
 
+    // A plugin uninstalled since this server started, here or on another, owns
+    // nothing any more, whatever it declared then.
+    let stored: Option<std::collections::HashSet<(String, String)>> =
+        match crate::plugin::permission_registry::load_all(state.db()).await {
+            Ok(stored) => Some(stored.into_iter().map(|p| (p.plugin, p.name)).collect()),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to read the stored plugin permissions for the permission grid");
+                None
+            }
+        };
     for declared in state.plugin_permissions().permissions() {
+        if stored
+            .as_ref()
+            .is_some_and(|s| !s.contains(&(declared.plugin.clone(), declared.name.clone())))
+        {
+            continue;
+        }
         rows.push(GridPermission {
             name: declared.name.clone(),
             provider: declared.plugin.clone(),

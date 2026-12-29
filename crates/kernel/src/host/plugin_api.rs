@@ -13,18 +13,18 @@
 //!   invocable surface (a deliberate divergence from the `host_interfaces`
 //!   None-grants-all default — invocation has no pre-existing consumers to
 //!   preserve).
-//! - **Caller gate (NOT enforced yet):** the design relies on the WASM-1
-//!   per-plugin linker (D-18) to gate whether a plugin even receives the
-//!   `plugin-api` imports (`host_interfaces = ["plugin-api"]`). Until WASM-1
-//!   lands, the shared linker grants every plugin every host import, so the
-//!   caller side is open. This is acceptable for 1.0 (no plugin invokes another
-//!   today; the irreversible callee consent gate ships here), but it is **not**
-//!   complete caller-side enforcement.
+//! - **Caller gate (enforced by the linker):** each plugin is linked to the
+//!   host interfaces its manifest asks for (`crate::plugin::runtime`). One whose
+//!   `host_interfaces` leaves out `plugin-api` has no `invoke` to call and does
+//!   not load if it imports it. A manifest with no `[capabilities]` list gets
+//!   every interface, as before there was one. Who may call whom beyond that is
+//!   the callee's to decide, by the name `caller` gives it.
 //! - **No user/role awareness:** `invoke` is plugin-to-plugin trust. The target
 //!   function receives this request's `RequestState` (same user/context/services)
 //!   and performs its own user-level checks. It does learn which plugin called it,
 //!   through `caller`: the kernel carries the invoking plugin's name into the
-//!   callee's `PluginState`, where the callee cannot set it.
+//!   callee's `PluginState`, where neither the caller nor the callee can set
+//!   it. A tap the kernel runs for the callee has no caller.
 //!
 //! # Recursion
 //!
