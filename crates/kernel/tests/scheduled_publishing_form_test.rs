@@ -41,7 +41,7 @@ fn app() -> &'static TestApp {
 /// and each test switches it off after, so a build holds this alone and a
 /// switch-off holds it shared, in both copies of this target.
 static PLUGIN_STATUS: common::SiteLock =
-    common::SiteLock::new("plugin:trovato_scheduled_publishing");
+    common::SiteLock::new("plugin:trovato_scheduled_publishing:status");
 
 /// Held by a test that runs the timer scheduler for the plugin's timers: the
 /// other copy's scheduler, scoped to the same plugin, claims the same due
