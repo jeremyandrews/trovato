@@ -70,7 +70,7 @@
 
   document.getElementById("reset").addEventListener("click", function () {
     post("/user/recover/reset", { new_password: document.getElementById("new-password").value })
-      .then(function () { window.location.href = "/"; })
+      .then(function (body) { window.location.href = body.location || "/"; })
       .catch(function (err) { show(err.message, false); });
   });
 })();
