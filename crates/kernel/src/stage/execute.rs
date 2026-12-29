@@ -120,7 +120,8 @@ pub(crate) async fn load_snapshot(
     if lock {
         sqlx::query(
             "SELECT id FROM item WHERE id IN \
-             (SELECT item_id FROM stage_item_revision WHERE stage_id = $1) ORDER BY id FOR SHARE",
+             (SELECT item_id FROM stage_item_revision WHERE stage_id = $1) \
+             ORDER BY kind = 8, id FOR SHARE",
         )
         .bind(source)
         .fetch_all(&mut **tx)

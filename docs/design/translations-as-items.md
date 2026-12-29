@@ -283,7 +283,12 @@ have one order: an original before its translations. Whoever holds the
 original may lock them, a save of a translation locks its own row and never the
 original after it, and a translation that is being added waits for the
 original (the trigger takes it `FOR SHARE`), so none is left on the wrong
-stage. A migration that writes translations and then
+stage. Whoever locks items by a list or a condition orders them `kind = 8, id`,
+and a rebuild writes the translations of a page in a transaction of their own:
+by id alone it could take a translation and then wait for whoever deletes its
+original, who waits for the translation. A new reference takes its target
+`FOR KEY SHARE`, so a save that makes a translation refer to its own original
+locks the original first. A migration that writes translations and then
 alters `item` in the same transaction runs `SET CONSTRAINTS ALL IMMEDIATE` between the
 two, because PostgreSQL alters no table that has checks waiting. Changing an item's
 language to one it already has a translation in is refused with a message that says so.

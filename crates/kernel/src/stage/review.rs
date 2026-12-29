@@ -543,6 +543,12 @@ pub struct DiscardPreview {
     /// The translations that go with the staged item.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub translations: Vec<Uuid>,
+    /// The current version of the staged item and of each translation that goes
+    /// with it, as one text: words saved since are another version, so a
+    /// discard expecting this preview refuses them. A preview without it, from
+    /// before it was kept, is compared by the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<String>,
 }
 
 /// A discard refused because the stage no longer holds what was previewed:
@@ -1016,6 +1022,8 @@ struct Lookup<'a> {
     live_parents: HashMap<Uuid, &'a str>,
     /// Translations by the item they are of, in the order of their language.
     translations: HashMap<Uuid, Vec<&'a HostedTranslation>>,
+    /// Deleted items in conflict for their translations alone.
+    only_translated: BTreeSet<Uuid>,
 }
 
 impl<'a> Lookup<'a> {
@@ -1041,6 +1049,7 @@ impl<'a> Lookup<'a> {
                 .map(|l| (l.id, l.title.as_str()))
                 .collect(),
             translations: HashMap::new(),
+            only_translated: super::plan::only_translated_since(snapshot),
         };
         for t in &snapshot.translations {
             lookup.translations.entry(t.original).or_default().push(t);
@@ -1564,8 +1573,9 @@ fn describe_conflict(
                 Some(who) => format!("the Live edit {who} made on {when}"),
                 None => format!("the Live edit made on {when}"),
             };
-            // A deletion in conflict for the item's translations: they are what
-            // is lost, and the item's own author did not write them.
+            // A deletion in conflict for the item's translations loses them,
+            // beside the item's own edit when there is one. When and by whom
+            // the item was edited says nothing of a translation.
             let translated: Vec<&HostedTranslation> = item_id
                 .and_then(|id| lookup.translations.get(&id))
                 .into_iter()
@@ -1574,14 +1584,16 @@ fn describe_conflict(
                 .filter(|t| t.since_deletion)
                 .collect();
             if let Some(last) = translated.iter().map(|t| t.changed).max() {
-                let at = last.max(*live_changed);
-                conflict.live_changed_at = Some(at);
-                conflict.live_changed_by = None;
+                let alone = item_id.is_some_and(|id| lookup.only_translated.contains(&id));
+                if alone {
+                    conflict.live_changed_at = Some(last);
+                    conflict.live_changed_by = None;
+                }
                 let named: Vec<String> = translated
                     .iter()
                     .map(|t| format!("\u{201c}{}\u{201d} ({})", t.title, t.language))
                     .collect();
-                edit = format!(
+                let words = format!(
                     "{} {}, last changed on {}",
                     if named.len() == 1 {
                         "the translation"
@@ -1589,8 +1601,13 @@ fn describe_conflict(
                         "the translations"
                     },
                     named.join(", "),
-                    spoken_date(at, now)
+                    spoken_date(last, now)
                 );
+                edit = if alone {
+                    words
+                } else {
+                    format!("{edit} and {words}")
+                };
             }
             (conflict.skip_keeps, conflict.overwrite_loses) = match c.entity_type.as_str() {
                 ITEM if revised.is_some() => (

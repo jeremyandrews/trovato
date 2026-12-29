@@ -703,6 +703,8 @@ pub async fn move_dependents(
     item: Option<Uuid>,
 ) -> Result<i64> {
     if let Some(id) = item {
+        // By id, as everyone takes them: the update takes them as they lie.
+        hosted::of(tx, id, true).await?;
         hosted::move_with(tx, &[id], source, target).await?;
     }
     let path = item.map(|id| format!("/item/{id}"));

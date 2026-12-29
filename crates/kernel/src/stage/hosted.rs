@@ -9,10 +9,21 @@
 //!
 //! # Lock order
 //!
-//! An original before its translations, always. Whoever holds an original
-//! `FOR UPDATE` may lock its translations; nobody asks for an original while
-//! holding one of its translations, and a save of a translation locks that
-//! row alone. No translation of an item held so can be added either: its
+//! An original before its translations, always, and translations by id. Whoever
+//! holds an original `FOR UPDATE` may lock its translations; nobody asks for an
+//! original while holding one of its translations, and a save of a translation
+//! locks that row alone. Whoever locks items by a list or a condition orders
+//! them `kind = 8, id`, or takes the translations in a transaction of their
+//! own, as a rebuild does ([`in_lock_order`]); an order by id alone can take a
+//! translation first and then wait for whoever deletes its original, who waits
+//! for the translation.
+//!
+//! A reference locks too: writing an `item_reference` row takes its target
+//! `FOR KEY SHARE`. A translation that comes to refer to its own original does
+//! so while its own row is held, so a writer of translations locks the
+//! original first.
+//!
+//! No translation of an item held so can be added either: its
 //! insert takes the original `FOR SHARE` (the `item_translation_of` trigger).
 //! So a second statement that reads the translations of an item already locked
 //! reads all of them.
@@ -156,16 +167,46 @@ pub(crate) async fn move_with(
     Ok(moved)
 }
 
-/// The ids of the translations of item `original`, locked `FOR UPDATE` with
-/// `lock`.
-pub(crate) async fn ids_of(
+/// A page of items, each with whether it is a translation, as the two lists a
+/// rebuild writes one after the other, a transaction for each: the originals
+/// and everything else, then the translations. So it never holds both, and
+/// nobody waits for it in a circle, whatever they hold.
+pub(crate) fn in_lock_order(page: &[(Uuid, bool)]) -> impl Iterator<Item = Vec<Uuid>> {
+    let of = |translation: bool| -> Vec<Uuid> {
+        page.iter()
+            .filter(|(_, is)| *is == translation)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    [of(false), of(true)]
+        .into_iter()
+        .filter(|ids| !ids.is_empty())
+}
+
+/// Lock the originals of the translations among `ids`, before `ids` themselves
+/// are locked by a caller that may come to lock more items after them.
+pub(crate) async fn lock_originals_of(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
+    sqlx::query(
+        "SELECT 1 FROM item WHERE id IN \
+         (SELECT host_id FROM item WHERE id = ANY($1) AND kind = 8) ORDER BY id FOR UPDATE",
+    )
+    .bind(ids)
+    .execute(conn)
+    .await
+    .context("failed to lock the translations' originals")?;
+    Ok(())
+}
+
+/// The translations of item `original`, each with its current version, by id;
+/// locked `FOR UPDATE` with `lock`.
+pub(crate) async fn of(
     conn: &mut PgConnection,
     original: Uuid,
     lock: bool,
-) -> Result<Vec<Uuid>> {
+) -> Result<Vec<(Uuid, Option<Uuid>)>> {
     // The only text spliced is a constant lock clause.
-    sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT id FROM item WHERE kind = 8 AND host_id = $1 ORDER BY id{}",
+    sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT id, current_revision_id FROM item WHERE kind = 8 AND host_id = $1 ORDER BY id{}",
         if lock { " FOR UPDATE" } else { "" }
     )))
     .bind(original)

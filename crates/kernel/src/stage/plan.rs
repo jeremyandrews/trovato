@@ -807,19 +807,8 @@ fn item_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<
         .into_iter()
         .filter_map(|(id, deleted_at, base)| {
             let live = index.live_items.get(&id);
-            let modified = match (live, base) {
-                (Some(_), Some(base)) => {
-                    index
-                        .live_current
-                        .get(&id)
-                        .is_none_or(|current| *current != Some(base))
-                        || based_dependents_changed(snapshot, id)
-                }
-                // Not on Live, its delete still takes what points at it.
-                (None, Some(_)) => based_dependents_changed(snapshot, id),
-                (Some(live), None) => live.changed >= deleted_at,
-                (None, None) => false,
-            } || translated_since(snapshot, id);
+            let modified = item_itself_modified(snapshot, index, id, deleted_at, base)
+                || translated_since(snapshot, id);
             modified.then(|| {
                 let (title, live_changed) = match live {
                     Some(live) => (live.title.as_str(), live.changed),
@@ -842,6 +831,49 @@ fn item_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<
                 )
             })
         })
+        .collect()
+}
+
+/// Whether deleted item `id` itself, or what points at it, changed on Live
+/// after its deletion was recorded: [`item_live_modified`] without its
+/// translations.
+fn item_itself_modified(
+    snapshot: &PublishSnapshot,
+    index: &SnapshotIndex,
+    id: Uuid,
+    deleted_at: i64,
+    base: Option<Uuid>,
+) -> bool {
+    match (index.live_items.get(&id), base) {
+        (Some(_), Some(base)) => {
+            index
+                .live_current
+                .get(&id)
+                .is_none_or(|current| *current != Some(base))
+                || based_dependents_changed(snapshot, id)
+        }
+        // Not on Live, its delete still takes what points at it.
+        (None, Some(_)) => based_dependents_changed(snapshot, id),
+        (Some(live), None) => live.changed >= deleted_at,
+        (None, None) => false,
+    }
+}
+
+/// The deleted items in conflict for a translation and not for a change of
+/// their own: when Live says they changed is then no edit anyone made, as a
+/// publish sets it too.
+pub(super) fn only_translated_since(snapshot: &PublishSnapshot) -> BTreeSet<Uuid> {
+    if !snapshot.translations.iter().any(|t| t.since_deletion) {
+        return BTreeSet::new();
+    }
+    let index = SnapshotIndex::of(snapshot);
+    item_deletions_with_base(snapshot)
+        .into_iter()
+        .filter(|(id, deleted_at, base)| {
+            translated_since(snapshot, *id)
+                && !item_itself_modified(snapshot, &index, *id, *deleted_at, *base)
+        })
+        .map(|(id, ..)| id)
         .collect()
 }
 

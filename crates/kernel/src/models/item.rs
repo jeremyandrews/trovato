@@ -1171,7 +1171,7 @@ impl Item {
         .execute(&mut **tx)
         .await
         .context("failed to lock the item to delete")?;
-        let translations = crate::stage::hosted::ids_of(tx, id, false).await?;
+        let translations = Self::ids(crate::stage::hosted::of(tx, id, true).await?);
 
         // It leaves the counts first, in this transaction.
         let freed = crate::aggregate::release(tx, &[id]).await?;
@@ -1195,7 +1195,14 @@ impl Item {
     /// The ids of the translations of item `id`.
     pub(crate) async fn translation_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
         let mut conn = pool.acquire().await?;
-        crate::stage::hosted::ids_of(&mut conn, id, false).await
+        Ok(Self::ids(
+            crate::stage::hosted::of(&mut conn, id, false).await?,
+        ))
+    }
+
+    /// The ids of items with their versions.
+    fn ids(of: Vec<(Uuid, Option<Uuid>)>) -> Vec<Uuid> {
+        of.into_iter().map(|(id, _)| id).collect()
     }
 
     /// The item's Live history, newest first: every revision made on Live

@@ -323,6 +323,7 @@ fn status_of(item_ids: &[Uuid], rows: &[Row_], named: bool, now: i64) -> ItemSta
             continue;
         };
         let snapshot = snapshot_of(stage, &mine, rows, &live_items);
+        let only_translated = plan::only_translated_since(&snapshot);
         let conflicts = plan::detect_conflicts(&snapshot);
         let mut codes: HashMap<Uuid, Vec<(ConflictCode, Option<Vec<Uuid>>)>> = HashMap::new();
         for c in conflicts.iter().filter(|c| c.entity_type == ITEM) {
@@ -365,8 +366,13 @@ fn status_of(item_ids: &[Uuid], rows: &[Row_], named: bool, now: i64) -> ItemSta
                 .flatten()
                 .map(|live| {
                     // The item's own author did not make a later translation.
-                    let translated = r.translated_since.iter().map(|(_, at)| *at).max();
-                    let at = translated.map_or(live.changed, |t| t.max(live.changed));
+                    let translated = r
+                        .translated_since
+                        .iter()
+                        .map(|(_, at)| *at)
+                        .max()
+                        .filter(|_| only_translated.contains(&r.item_id));
+                    let at = translated.unwrap_or(live.changed);
                     LiveChange {
                         at,
                         on: spoken_date(at, now),

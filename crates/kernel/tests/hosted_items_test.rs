@@ -792,6 +792,77 @@ fn a_translation_changed_since_is_a_conflict_of_the_deletion() {
     });
 }
 
+/// What Overwrite would lose is all named: the translation when only it
+/// changed, and the edit of the original beside it when both did, by the
+/// review and by the status an item page shows. A publish sets when its items
+/// changed, which is no edit.
+#[test]
+fn a_conflict_names_the_edit_of_the_original_and_the_translation() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        // By version, as an undo deletes, and by time, as an editor does.
+        for by_version in [true, false] {
+            for both in [false, true] {
+                let stage = site.stage().await;
+                let (page, review) = if by_version {
+                    let page = site.item(stage, "Page").await;
+                    let words = site.words(page, "it", None).await;
+                    let published = site.publish(stage).await;
+                    save(db, words, "it, third", None).await;
+                    if both {
+                        save(db, page, "Page, edited", None).await;
+                    }
+                    let review = site.undo_review(published, &[]).await;
+                    (page, review)
+                } else {
+                    let page = site.item(LIVE_STAGE_ID, "Page").await;
+                    let words = site.words(page, "it", None).await;
+                    site.delete_on(stage, page, 1_000).await;
+                    let changed: &[Uuid] = if both { &[words, page] } else { &[words] };
+                    save(db, words, "it, third", None).await;
+                    sqlx::query("UPDATE item SET changed = 2000 WHERE id = ANY($1)")
+                        .bind(changed)
+                        .execute(db)
+                        .await
+                        .unwrap();
+                    let review = site
+                        .stages()
+                        .review(stage, &editor(), &resolution_from(&[], false))
+                        .await
+                        .unwrap();
+                    (page, serde_json::to_value(review).unwrap())
+                };
+                let what = format!("by version: {by_version}, both: {both}");
+                assert_eq!(conflicts(&review), live_modified(page), "{what}");
+                let conflict = &review["conflicts"][0];
+                let loses = conflict["overwrite_loses"].as_str().unwrap();
+                assert!(
+                    loses.contains("\u{201c}it, third\u{201d} (it)"),
+                    "{what}: {loses}"
+                );
+                assert_eq!(loses.contains("the Live edit"), both, "{what}: {loses}");
+                assert_eq!(
+                    conflict["live_changed_by"].is_string(),
+                    both,
+                    "{what}: the author of the original's edit, not of the translation"
+                );
+                let status = site
+                    .stages()
+                    .item_stage_status(&[page], &editor())
+                    .await
+                    .unwrap();
+                let status = serde_json::to_value(status.of(page)).unwrap();
+                assert_eq!(
+                    status[0]["live_changed"]["by"].is_string(),
+                    both,
+                    "{what}: {status}"
+                );
+            }
+        }
+    });
+}
+
 /// A deletion with no revision to go by is compared by time, its item's
 /// translations as the item is.
 #[test]
@@ -1007,6 +1078,43 @@ fn a_discard_names_the_translations_it_takes() {
         assert_eq!(words_of(db, page).await.as_array().unwrap().len(), 2);
         site.stages().discard(stage, &editor(), &key).await.unwrap();
         assert_eq!(words_of(db, page).await, json!([]));
+    });
+}
+
+/// A discard removes what its preview showed, and nothing said later: an edit
+/// of the staged item, or of a translation that goes with it, since the preview
+/// is refused. A preview from before that names no versions is taken as it was.
+#[test]
+fn a_discard_refuses_words_saved_since_its_preview() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        let stage = site.stage().await;
+        let page = site.item(stage, "Page").await;
+        let words = site.words(page, "it", None).await;
+        let key = format!("item:{page}");
+        for (edited, title) in [(words, "it, third"), (page, "Page, edited")] {
+            let preview = site.stages().discard_preview(stage, &key).await.unwrap();
+            save(db, edited, title, None).await;
+            let error = site
+                .stages()
+                .discard_expecting(stage, &editor(), &key, Some(&preview))
+                .await
+                .expect_err(title);
+            assert!(error.is::<DiscardChanged>(), "{title}: {error:#}");
+            assert_eq!(stage_of(db, words).await, Some(stage), "nothing removed");
+        }
+        // As a client of the release before sends it.
+        let preview = site.stages().discard_preview(stage, &key).await.unwrap();
+        let mut older = serde_json::to_value(preview).unwrap();
+        older.as_object_mut().unwrap().remove("versions");
+        let older = serde_json::from_value(older).unwrap();
+        save(db, page, "Page, edited again", None).await;
+        site.stages()
+            .discard_expecting(stage, &editor(), &key, Some(&older))
+            .await
+            .expect("a preview that names no version");
+        assert_eq!(stage_of(db, words).await, None);
     });
 }
 
@@ -1335,6 +1443,153 @@ fn a_rebuild_keeps_the_references_of_a_translation() {
                 .await
                 .unwrap();
         assert_eq!(found, [(ids[0], "field_ref".to_string())]);
+    });
+}
+
+/// Whoever locks several items takes an original before a translation, and
+/// translations by id: while one waits for the first row, it holds none of the
+/// others, so whoever has that row can go on to the rest. The translations here
+/// have the lower ids, which an order by id alone takes first.
+#[test]
+fn whoever_locks_several_items_waits_before_it_holds_a_translation() {
+    use common::own_site::{host_app, own_site};
+    use trovato_kernel::aggregate::{self, MEDIA_PUBLIC_USES, TAGGED};
+    use trovato_kernel::content::references;
+    run_test(async {
+        let db = &host_app().db;
+        let own = own_site("bg167c2-locks").await;
+        let mark = suffix();
+        let page = format!("bg167c2_{mark}");
+        let (pool, owned) = (db.clone(), page.clone());
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                sqlx::query(sql)
+                    .bind(&owned)
+                    .execute(&pool)
+                    .await
+                    .expect("clean up");
+            }
+        });
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings) \
+             VALUES ($1, $1, 'core', '{\"fields\": []}')",
+        )
+        .bind(&page)
+        .execute(db)
+        .await
+        .unwrap();
+        let from = format!("https://{mark}.example");
+        let mut ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        ids.sort();
+        let [low, high, original] = ids[..] else {
+            unreachable!("three ids")
+        };
+        // The translation with the higher id is stored first.
+        for (id, language) in [(original, "en"), (high, "he"), (low, "it")] {
+            sqlx::query(
+                "INSERT INTO item (id, type, title, status, author_id, created, changed, \
+                 stage_id, fields, language, host_id, tenant_id) \
+                 VALUES ($1, $2, 'one', 1, $3, 1, 1, $4, $5, $6, $7, $8)",
+            )
+            .bind(id)
+            .bind(if id == original { &page } else { "translation" })
+            .bind(NOBODY)
+            .bind(LIVE_STAGE_ID)
+            .bind(json!({ "field_link": format!("{from}/a") }))
+            .bind(language)
+            .bind((id != original).then_some(original))
+            .bind(own.tenant)
+            .execute(db)
+            .await
+            .unwrap();
+            // What the rebuild of the uses of media looks for.
+            sqlx::query(
+                "INSERT INTO item_reference (target_id, source_id, field, stage_id, \
+                 source_live_published, tenant_id) VALUES ($1, $2, 'field_ref', $3, TRUE, $4)",
+            )
+            .bind(original)
+            .bind(id)
+            .bind(LIVE_STAGE_ID)
+            .bind(own.tenant)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        let tenant = own.tenant;
+        let mut out_of_order: Vec<String> = Vec::new();
+        for (what, held) in [
+            ("tags", original),
+            ("media", original),
+            ("references", original),
+            ("rewrite", original),
+            // The delete of the original, which takes them all.
+            ("delete", low),
+        ] {
+            let mut holder = db.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+                .bind(held)
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+            let (pool, from) = (db.clone(), from.clone());
+            let working = tokio::spawn(async move {
+                match what {
+                    "tags" => aggregate::rebuild(&pool, Some(TAGGED), Some(tenant))
+                        .await
+                        .map(drop),
+                    "media" => aggregate::rebuild(&pool, Some(MEDIA_PUBLIC_USES), Some(tenant))
+                        .await
+                        .map(drop),
+                    "references" => references::rebuild(&pool, tenant).await.map(drop),
+                    "rewrite" => trovato_kernel::services::domain_rewrite::run(
+                        &pool,
+                        &from,
+                        "https://moved.example",
+                        true,
+                    )
+                    .await
+                    .map(drop),
+                    _ => Item::delete(&pool, original).await.map(drop),
+                }
+            });
+            until_blocked(db, pid).await;
+            // The holder goes on to the other rows, as a delete does.
+            let others: Vec<Uuid> = ids
+                .iter()
+                .copied()
+                .filter(|id| *id != held && (what != "delete" || *id != original))
+                .collect();
+            if let Err(e) = sqlx::query("SELECT 1 FROM item WHERE id = ANY($1) FOR UPDATE NOWAIT")
+                .bind(&others)
+                .execute(&mut *holder)
+                .await
+            {
+                out_of_order.push(format!("{what}: {e}"));
+            }
+            holder.rollback().await.unwrap();
+            working
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        }
+        assert_eq!(
+            out_of_order,
+            Vec::<String>::new(),
+            "these hold a translation while they wait"
+        );
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM item WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "the delete took them all");
     });
 }
 

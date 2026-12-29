@@ -972,6 +972,8 @@ async fn restore_item_row(
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
     if !referred.is_empty() {
+        // An entry after this one may lock the original of one of these.
+        super::hosted::lock_originals_of(conn, &referred).await?;
         crate::content::references::rewrite(conn, &referred, false).await?;
     }
     for alias in before
