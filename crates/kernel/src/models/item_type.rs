@@ -102,6 +102,9 @@ impl ItemType {
         if self.kind == crate::content::kind::MEDIA_KIND {
             crate::content::media::check_type_settings(&self.type_name, &self.settings)?;
         }
+        if self.kind == crate::content::kind::TILE_KIND {
+            crate::content::tile_kind::check_type_settings(&self.type_name, &self.settings)?;
+        }
         Ok(())
     }
 }
@@ -135,6 +138,14 @@ impl CreateItemType {
                 .clone()
                 .unwrap_or_else(|| serde_json::json!({}));
             crate::content::media::check_type_settings(&self.type_name, &settings)?;
+        }
+        // A tile type names a kernel renderer (BG15 part 13).
+        if self.kind == crate::content::kind::TILE_KIND {
+            let settings = self
+                .settings
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            crate::content::tile_kind::check_type_settings(&self.type_name, &settings)?;
         }
         Ok(())
     }

@@ -513,9 +513,16 @@ impl GatherQueryBuilder {
                         } else {
                             groups.deciding_governed_rows(rule.content_sql())
                         };
-                        match rule.media_sql() {
-                            Some(media) => format!("({content} OR {media})"),
-                            None => content,
+                        // A tile row by the tile part alone, as a media row.
+                        let others: Vec<&str> = rule
+                            .media_sql()
+                            .into_iter()
+                            .chain(rule.tile_sql())
+                            .collect();
+                        if others.is_empty() {
+                            content
+                        } else {
+                            format!("({content} OR {})", others.join(" OR "))
                         }
                     }
                 };

@@ -797,6 +797,49 @@ fn a_translation_refuses_media_its_writer_may_not_view() {
     });
 }
 
+/// A picture that only a translation holds shows on the translated page, and
+/// its file answers each reader as it did before the translation: the words of
+/// a page neither open a file nor close it.
+#[test]
+fn a_picture_only_a_translation_holds_is_as_public_as_before() {
+    run_test(async {
+        let app = site();
+        let (author, own_cookies) = common::user_holding(app, "bg15k", &["access content"]).await;
+        let (_, admin_cookies) = common::owned_login(app, "bg15k", true).await;
+        let picture = image(app, author, true, Some("Una casa")).await;
+        let id = create(app, PAGE, &own("bg15k"), Uuid::nil(), true, json!({}))
+            .await
+            .unwrap();
+        let answers = async || {
+            let mut out = Vec::new();
+            for cookies in ["", own_cookies.as_str(), admin_cookies.as_str()] {
+                out.push(file_status(app, &picture.path, cookies).await);
+            }
+            out
+        };
+        let before = answers().await;
+        assert_eq!(before[1], StatusCode::OK, "its uploader reads it");
+        let fields = json!({ "field_photos": [picture.id.to_string()] });
+        app.state
+            .items()
+            .save_translation(id, "it", "Tradotto", &fields, &admin())
+            .await
+            .unwrap();
+        assert_eq!(answers().await, before);
+        let shown = page(app, &format!("/it/item/{id}"), &admin_cookies).await;
+        assert!(shown.contains(picture.file_name()), "{shown}");
+        let original = page(app, &format!("/item/{id}"), &admin_cookies).await;
+        assert!(!original.contains(picture.file_name()), "{original}");
+        // Taken off the site, the translation still takes nothing with it.
+        app.state
+            .items()
+            .delete_translation(id, "it")
+            .await
+            .unwrap();
+        assert_eq!(answers().await, before);
+    });
+}
+
 /// A value is stored as the one id or as a list, as its field holds one or
 /// several, whichever it was sent as.
 #[test]

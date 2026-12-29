@@ -102,7 +102,9 @@ translations needs the stop too, and it is over at once.
   languages**, for a photo with words in it, or an address for each language.
 - **No page changes on the day you upgrade.** Where a translation shows another
   photo or price than its item today, the upgrade sets that choice for the field,
-  so it still does, and names the field in its output.
+  so it still does, and names the field in its output. One listing is
+  mended: beside a translation whose stored fields are JSON `null`, it now shows
+  the item's own picture and summary, as the item's page did.
 - Deleting an item deletes its translations, and undoing the deletion brings them
   back with every version. They used to stay behind in the database.
 - Erasing the account of a translator keeps the translations of other people's items.

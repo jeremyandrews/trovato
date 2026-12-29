@@ -685,10 +685,7 @@ fn a_field_that_would_hide_a_translated_value_asks_first() {
         let same = [("label", "Tagline"), ("translated", "same")];
         let (status, _, body) = browser.submit(form, &path, &same).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            body.contains("1 translation has a value of its own"),
-            "{body}"
-        );
+        assert!(body.contains("1 translation has its own value"), "{body}");
         let link = format!("/admin/content/{item}/translate/it");
         assert!(body.contains(&link) && body.contains("Il casale"), "{body}");
         assert!(

@@ -145,6 +145,7 @@ fn rust_schema() -> Schema {
             menu_permission: Some("administer menus".to_string()),
             target_viewable: true,
             original: Some(OriginalFacts::default()),
+            tile_permission: Some("administer site tiles".to_string()),
         },
         stage: StageFacts::live(),
         groups: read.clone(),
@@ -226,7 +227,7 @@ fn rust_schema() -> Schema {
                 MediaUsedBy, MediaCreate, MediaDeny, CommentPublished, CommentOwn,
                 CommentAdminister, CommentAny, CommentCreate, CommentPluginGrant,
                 CommentPluginDeny, CommentDeny, LinkAdminister, LinkFollow, LinkDeny,
-                TranslationPublished, TranslationEdit, TranslationTranslate, TranslationDelete,
+                TileAdminister, TileDeny, TranslationPublished, TranslationEdit, TranslationTranslate, TranslationDelete,
                 TranslationDeny,
             )
             .iter()

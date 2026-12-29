@@ -8,3 +8,4 @@ Uninstalling `trovato_content_translation` no longer deletes the translations.
 `trovato domain rewrite-links` rewrites links in translations too. A file of a config export about a translation has a `status`, 1 when it is missing.
 An import by config of a translation is refused a title of more than 255 characters, as the translate screen is.
 A saved translation is judged by the constraints of the item's fields, except `required`.
+A listing in another language shows an item's own picture and summary when the translation has no fields at all. It showed the title alone.

@@ -12,6 +12,10 @@ renders = 1
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind from item where (fields @> $?::jsonb or fields @> $?::jsonb) and kind = ? and type = $? order by changed desc"
 
+["media_field_page.anonymous.cold".statements."select:item:21ad37c3"]
+count = 1
+sql = "select language from item where host_id = $? and kind = ? and status = ? order by language"
+
 ["media_field_page.anonymous.cold".statements."select:item:dfae91ca"]
 count = 1
 sql = "select id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind, tenant_id from item where id = $?"
@@ -19,10 +23,6 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 ["media_field_page.anonymous.cold".statements."select:item_aggregate:3f4f4359"]
 count = 1
 sql = "select r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, r.changed, r.thread, coalesce((select n.value from item_aggregate n where n.name = ? and n.key = $?::uuid::text and n.scope = ?), ?) as total from item r where r.host_id = $? and r.kind = ? and r.thread > $?::text and r.status = ? order by r.thread limit $?"
-
-["media_field_page.anonymous.cold".statements."select:item_translation:fc36d24f"]
-count = 1
-sql = "select language from item_translation where item_id = $? order by language"
 
 ["media_field_page.anonymous.cold".statements."select:item_type:eaa6ff1f"]
 count = 1
