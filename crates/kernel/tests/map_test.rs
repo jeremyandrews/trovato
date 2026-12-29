@@ -39,7 +39,7 @@ static MAINTENANCE: common::SiteLock = common::SiteLock::new("maintenance_mode")
 /// reads which plugins are enabled once, as it is built, and keeps what it
 /// read, so a turn here is only as long as one build (see [`with_plugin`]):
 /// the tests then run beside each other on the apps they built.
-static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin_api");
+static PLUGIN_API: common::SiteLock = common::SiteLock::new("plugin:test_plugin_api:status");
 
 /// Every change this process makes to the lens registry, one at a time: an
 /// app's build, which loads the stored lenses, and a lens saved or deleted.

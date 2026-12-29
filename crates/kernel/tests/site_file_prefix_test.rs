@@ -71,22 +71,27 @@ fn single() -> &'static Fixture {
 /// (`common::boot_with_plugins_enabled`): `AppState` builds its image style
 /// service only for a plugin enabled when it is made. The helper takes the
 /// suites' boot lock, so no other process sees the plugin's status change or
-/// changes it under this boot, and puts the status back once the app exists.
+/// changes it under this boot, and puts the status back once the app exists; the
+/// plugin's status turn does the same for the targets that enable it without the
+/// helper.
 async fn build_fixtures() -> Fixtures {
     let build = |mode: TenantResolution| async move {
         let uploads = std::env::temp_dir().join(format!("trovato-bg57s16-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&uploads).expect("the files directory");
         let dir = uploads.clone();
-        let app = common::boot_with_plugins_enabled(&[IMAGE_STYLES], move |config| {
-            config.database_max_connections = 8;
-            config.runtime.tenant_resolution = mode;
-            if mode == TenantResolution::Host {
-                config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-            }
-            config.runtime.serve_unmanaged_files = true;
-            config.uploads_dir = dir;
-        })
+        let app = common::plugin_turns::in_plugin_status_turns(
+            &[IMAGE_STYLES],
+            common::boot_with_plugins_enabled(&[IMAGE_STYLES], move |config| {
+                config.database_max_connections = 8;
+                config.runtime.tenant_resolution = mode;
+                if mode == TenantResolution::Host {
+                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                }
+                config.runtime.serve_unmanaged_files = true;
+                config.uploads_dir = dir;
+            }),
+        )
         .await;
         assert!(
             app.state.image_styles().is_some(),

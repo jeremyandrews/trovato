@@ -64,7 +64,8 @@ fn app() -> &'static TestApp {
 /// The reference plugin's `plugin_status` row: a build installs it and then
 /// loads it, and each test switches it off after, so a build holds this alone
 /// and a switch-off holds it shared, in both copies of this target.
-static PLUGIN_STATUS: common::SiteLock = common::SiteLock::new("plugin:trovato_field_access_ref");
+static PLUGIN_STATUS: common::SiteLock =
+    common::SiteLock::new("plugin:trovato_field_access_ref:status");
 
 async fn build_app() -> TestApp {
     PLUGIN_STATUS.hold_while(build_app_in_turn()).await
