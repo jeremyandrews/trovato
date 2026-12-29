@@ -1,0 +1,269 @@
+//! An account's second factor as one thing (B350d): start a setup, confirm it,
+//! prove it, remove it.
+//!
+//! The parts are [`crate::services::totp`] (codes and their storage form) and
+//! the two models. This module is the order they go in, and the transaction
+//! around them: [`confirm`] and [`remove`] lock the account's row first, so of
+//! two requests that arrive together one is decided after the other, and the
+//! security event commits with the change.
+//!
+//! [`prove`] is the only place a typed code is held against a confirmed
+//! factor. It spends what it accepts. The caller counts the attempt in the
+//! account's rate limit before it asks.
+//!
+//! No function here logs or records a secret, a code or a hash.
+
+use anyhow::{Context, Result};
+use sqlx::{PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::audit::{SecurityAudit, SecurityEvent, SecurityEventKind};
+use crate::models::{UserRecoveryCode, UserTotp};
+use crate::secret_box::SecretBox;
+use crate::services::totp;
+
+/// A setup just started: what the setup page shows, once.
+pub struct Setup {
+    /// The key to type, base32 in groups of four.
+    pub key: String,
+    /// The same key, the site's name and the account's as an `<svg>` QR code.
+    pub qr_svg: String,
+}
+
+/// What [`confirm`] decided.
+pub enum Confirmed {
+    /// The factor is on. The recovery codes as shown, which exist in the clear
+    /// here and nowhere else.
+    Now(Vec<String>),
+    /// The code is not one the current setup accepts.
+    WrongCode,
+    /// The factor was on already: nothing changed. Whether the code is one of
+    /// that factor's is not looked at, since the answer would tell.
+    AlreadyOn,
+    /// There is no setup to confirm, or none this server's key opens.
+    NoSetup,
+}
+
+/// What proved a confirmed factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    /// A current code from the authenticator app.
+    Totp,
+    /// A recovery code.
+    RecoveryCode,
+}
+
+impl Proof {
+    /// The word a security event records it under.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Totp => "totp",
+            Self::RecoveryCode => "recovery_code",
+        }
+    }
+}
+
+/// What [`prove`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checked {
+    /// The code was right and is spent now.
+    Proved(Proof),
+    /// The code was wrong, or was spent before.
+    WrongCode,
+    /// The account has no confirmed factor.
+    NoFactor,
+    /// The stored secret does not open under this server's `ENCRYPTION_KEY`,
+    /// so no code can be checked. Never a pass; the log says why.
+    KeyMismatch,
+}
+
+/// Whether `user_id` has a confirmed factor.
+///
+/// # Errors
+///
+/// When the database cannot be read: the caller must not take that for "no".
+pub async fn is_on(pool: &PgPool, user_id: Uuid) -> Result<bool> {
+    Ok(UserTotp::find_confirmed(pool, user_id).await?.is_some())
+}
+
+/// Whether `secret_box` opens the stored secret of `factor`. When it does not,
+/// the log names the account and the setting, never a value.
+pub fn opens(secret_box: &SecretBox, factor: &UserTotp) -> bool {
+    open(secret_box, factor).is_some()
+}
+
+fn open(secret_box: &SecretBox, factor: &UserTotp) -> Option<Vec<u8>> {
+    match totp::unseal_secret(secret_box, factor.user_id, &factor.secret) {
+        Ok(secret) => Some(secret),
+        Err(_) => {
+            tracing::error!(
+                user_id = %factor.user_id,
+                "a stored second factor does not open under this server's ENCRYPTION_KEY: \
+                 set the key it was made under"
+            );
+            None
+        }
+    }
+}
+
+/// Start (or start again) a setup for `user_id`, shown in the authenticator
+/// app as `account` at `site`. `None` when the account has a confirmed factor,
+/// which a setup never replaces.
+///
+/// # Errors
+///
+/// When the setup cannot be stored or drawn.
+pub async fn start(
+    pool: &PgPool,
+    secret_box: &SecretBox,
+    user_id: Uuid,
+    site: &str,
+    account: &str,
+) -> Result<Option<Setup>> {
+    let factor = totp::build_totp(None, site, account)?;
+    let setup = Setup {
+        key: totp::grouped_secret(&factor),
+        qr_svg: totp::qr_svg(&factor)?,
+    };
+    let sealed = totp::seal_secret(secret_box, user_id, &factor);
+    let started = UserTotp::start_setup(pool, user_id, &sealed)
+        .await
+        .context("failed to store the setup")?;
+    Ok(started.then_some(setup))
+}
+
+/// Confirm the current setup of `user_id` with `code`. On success the factor,
+/// the time step of the code, ten recovery codes and the `totp.enrolled` event
+/// are stored together.
+///
+/// # Errors
+///
+/// When the database fails; nothing is stored then.
+pub async fn confirm(
+    pool: &PgPool,
+    secret_box: &SecretBox,
+    audit: &SecurityAudit,
+    user_id: Uuid,
+    code: &str,
+    ip: &str,
+) -> Result<Confirmed> {
+    let mut tx = pool.begin().await?;
+    lock_account(&mut tx, user_id).await?;
+    let Some(row) = UserTotp::find(&mut *tx, user_id).await? else {
+        return Ok(Confirmed::NoSetup);
+    };
+    if row.confirmed_at.is_some() {
+        return Ok(Confirmed::AlreadyOn);
+    }
+    let Some(secret) = open(secret_box, &row) else {
+        return Ok(Confirmed::NoSetup);
+    };
+    let factor = totp::build_totp(Some(secret), "", "")?;
+    let Some(step) = totp::checked_step(&factor, code, row.last_used_step) else {
+        return Ok(Confirmed::WrongCode);
+    };
+    // The setup was started again since it was read: this code was the old
+    // one's.
+    if !UserTotp::confirm(&mut *tx, user_id, &row.secret).await? {
+        return Ok(Confirmed::WrongCode);
+    }
+    // The code is spent, so it cannot also remove the factor or sign in.
+    anyhow::ensure!(
+        UserTotp::advance_step(&mut *tx, user_id, &row.secret, step).await?,
+        "the confirming code's step was not stored"
+    );
+    let codes = totp::generate_recovery_codes(secret_box, user_id);
+    let (shown, hashes): (Vec<String>, Vec<Vec<u8>>) = codes
+        .into_iter()
+        .map(|(code, hash)| (totp::format_recovery_code(&code), hash))
+        .unzip();
+    UserRecoveryCode::replace_all_in(&mut tx, user_id, &hashes).await?;
+    let event = SecurityEvent::new(SecurityEventKind::TotpEnrolled)
+        .user(user_id)
+        .ip(ip)
+        .detail("recovery_codes_issued", hashes.len());
+    audit.record_in(&mut tx, event).await?;
+    tx.commit().await?;
+    Ok(Confirmed::Now(shown))
+}
+
+/// Hold `typed`, a code from the app or a recovery code, against the confirmed
+/// factor of `user_id`, and spend it when it is right.
+///
+/// On `conn`, so that a caller whose change depends on the proof commits the
+/// two together: a code is not spent on a change that did not happen.
+///
+/// # Errors
+///
+/// When the database fails, which is never a pass.
+pub async fn prove(
+    conn: &mut PgConnection,
+    secret_box: &SecretBox,
+    user_id: Uuid,
+    typed: &str,
+) -> Result<Checked> {
+    let Some(row) = UserTotp::find_confirmed(&mut *conn, user_id).await? else {
+        return Ok(Checked::NoFactor);
+    };
+    let Some(secret) = open(secret_box, &row) else {
+        return Ok(Checked::KeyMismatch);
+    };
+    let factor = totp::build_totp(Some(secret), "", "")?;
+    if let Some(step) = totp::checked_step(&factor, typed, row.last_used_step) {
+        let spent = UserTotp::advance_step(&mut *conn, user_id, &row.secret, step).await?;
+        return Ok(if spent {
+            Checked::Proved(Proof::Totp)
+        } else {
+            Checked::WrongCode
+        });
+    }
+    let unused = UserRecoveryCode::find_unused(&mut *conn, user_id).await?;
+    let hashes = unused.iter().map(|code| code.code_hash.as_slice());
+    if let Some(at) = totp::first_recovery_match(secret_box, user_id, typed, hashes)
+        && UserRecoveryCode::mark_used(&mut *conn, unused[at].id).await?
+    {
+        return Ok(Checked::Proved(Proof::RecoveryCode));
+    }
+    Ok(Checked::WrongCode)
+}
+
+/// Remove the factor of `user_id` and its recovery codes, given `typed` as
+/// proof. The codes go and `totp.removed` is recorded only when the answer is
+/// [`Checked::Proved`].
+///
+/// # Errors
+///
+/// When the database fails; the factor stays then.
+pub async fn remove(
+    pool: &PgPool,
+    secret_box: &SecretBox,
+    audit: &SecurityAudit,
+    user_id: Uuid,
+    typed: &str,
+    ip: &str,
+) -> Result<Checked> {
+    let mut tx = pool.begin().await?;
+    lock_account(&mut tx, user_id).await?;
+    let checked = prove(&mut tx, secret_box, user_id, typed).await?;
+    if let Checked::Proved(proof) = checked {
+        UserTotp::delete_in(&mut tx, user_id).await?;
+        let event = SecurityEvent::new(SecurityEventKind::TotpRemoved)
+            .user(user_id)
+            .ip(ip)
+            .detail("proof", proof.as_str());
+        audit.record_in(&mut tx, event).await?;
+        tx.commit().await?;
+    }
+    Ok(checked)
+}
+
+/// Take the account's row, so requests that change its factor go one after
+/// the other. Before any lock on the factor itself, the order an erasure of
+/// the account takes them in.
+async fn lock_account(conn: &mut PgConnection, user_id: Uuid) -> Result<()> {
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
