@@ -405,6 +405,7 @@ pub mod test_hooks {
         static BARRIER: Arc<tokio::sync::Barrier>;
         static PAUSE: (Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>);
         static NO_LOCKED_RECHECK: ();
+        static NO_MENU_LOCK: Arc<tokio::sync::Barrier>;
     }
 
     /// Run `f` (an item update) holding it at `barrier` once it has passed
@@ -456,6 +457,30 @@ pub mod test_hooks {
     pub(crate) fn locked_recheck_disabled() -> bool {
         NO_LOCKED_RECHECK.try_with(|_| ()).is_ok()
     }
+
+    /// Run `f` (a write of a menu link) with the lock on its menu switched off
+    /// ([`crate::content::menu_tree::lock_menus`]), holding it at
+    /// `barrier` once it has checked its menu and before it commits: two such
+    /// writes then each check what the other has not written yet.
+    pub async fn without_menu_lock<F: Future>(
+        barrier: Arc<tokio::sync::Barrier>,
+        f: F,
+    ) -> F::Output {
+        NO_MENU_LOCK.scope(barrier, f).await
+    }
+
+    /// Whether the menu lock is switched off.
+    pub(crate) fn menu_lock_disabled() -> bool {
+        NO_MENU_LOCK.try_with(|_| ()).is_ok()
+    }
+
+    /// Wait, once a menu is checked, at the barrier [`without_menu_lock`] was
+    /// given, if any.
+    pub(crate) async fn after_menu_check() {
+        if let Ok(barrier) = NO_MENU_LOCK.try_with(Arc::clone) {
+            barrier.wait().await;
+        }
+    }
 }
 
 /// The inert switches of a build without the `test-hooks` feature.
@@ -468,6 +493,14 @@ pub(crate) mod test_hooks {
     pub(crate) fn locked_recheck_disabled() -> bool {
         false
     }
+
+    /// The menu lock is always taken.
+    pub(crate) fn menu_lock_disabled() -> bool {
+        false
+    }
+
+    /// Nothing to wait for.
+    pub(crate) async fn after_menu_check() {}
 }
 
 #[cfg(test)]
