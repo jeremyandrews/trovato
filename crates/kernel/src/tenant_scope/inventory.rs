@@ -1053,6 +1053,17 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "tile_placement",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            per_site: true,
+            kernel_written: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "tlt_marker",
         kind: TableKind::Fixture,
         export: ExportKey::None,
@@ -1320,6 +1331,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "stage_retired_copy_translation",
     "tenant_domain",
     "tile",
+    "tile_placement",
     "tool_invocation",
     "tool_proposal",
     "url_alias",
@@ -1748,8 +1760,9 @@ mod tests {
         // beside `menu_link`; `write_probe` is an operator
         // table; `ai_provider_key` (B607) is a both table. `file_reference`
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9; so did
-        // `item_translation` with BG167. `item_tag_parent` (BG11 part 12) is a site table.
-        assert_eq!(count(TableKind::Site), 90);
+        // `item_translation` with BG167. `tile_placement` (BG15 part 14) is a site
+        // table beside `tile`, and `item_tag_parent` (BG11 part 12) one too.
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);
