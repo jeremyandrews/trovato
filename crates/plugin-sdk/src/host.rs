@@ -2216,6 +2216,9 @@ pub fn variables_set(_name: &str, _value: &str) -> Result<(), i32> {
 /// Log a message through the kernel's tracing system.
 ///
 /// Valid levels: `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"`.
+///
+/// The line carries the name the kernel knows the plugin by; `plugin_name` is
+/// ignored. A message is one line, cut at 8 KB.
 #[cfg(target_arch = "wasm32")]
 pub fn log(level: &str, plugin_name: &str, message: &str) {
     unsafe {

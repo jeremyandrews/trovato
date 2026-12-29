@@ -560,7 +560,9 @@ pub async fn delete(pool: &PgPool, name: &str) -> Result<bool> {
         .bind(name)
         .execute(&mut *tx)
         .await
-        .context("failed to delete the vote kind")?;
+        .context("failed to delete the vote kind")?
+        .rows_affected()
+        > 0;
     sqlx::query("DELETE FROM vote WHERE kind = $1")
         .bind(name)
         .execute(&mut *tx)
@@ -573,11 +575,20 @@ pub async fn delete(pool: &PgPool, name: &str) -> Result<bool> {
         .bind(name)
         .execute(&mut *tx)
         .await?;
+    // As a deleted text format's: a grant left under the name would come to
+    // whatever has the name next.
+    if done {
+        sqlx::query("DELETE FROM role_permissions WHERE permission = ANY($1)")
+            .bind([format!("vote {name}"), format!("view {name} results")])
+            .execute(&mut *tx)
+            .await
+            .context("failed to revoke the deleted vote kind's permissions")?;
+    }
     tx.commit().await?;
-    if done.rows_affected() > 0 {
+    if done {
         changed(pool).await;
     }
-    Ok(done.rows_affected() > 0)
+    Ok(done)
 }
 
 async fn changed(pool: &PgPool) {

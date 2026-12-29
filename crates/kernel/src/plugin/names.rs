@@ -133,6 +133,21 @@ pub const WEBHOOKS: &str = "trovato_webhooks";
 /// own repository and has none of the [`BUNDLED_PREFIXES`].
 pub const RITROVO_IMPORTER: &str = "ritrovo_importer";
 
+// --- Named only for the permissions they declare (`super::shipped_permissions`) ---
+
+/// Declares `administer captcha`.
+pub const CAPTCHA: &str = "trovato_captcha";
+/// Declares `translate configuration`.
+pub const CONFIG_TRANSLATION: &str = "trovato_config_translation";
+/// Declares `access site-wide contact form`.
+pub const CONTACT: &str = "trovato_contact";
+/// Declares the permissions of its example fields.
+pub const FIELD_ACCESS_REF: &str = "trovato_field_access_ref";
+/// Declares the media permissions.
+pub const MEDIA: &str = "trovato_media";
+/// Declares the search engine permissions.
+pub const SEO: &str = "trovato_seo";
+
 /// The name `plugin_db_batch_test` gives its probe, which writes
 /// `lens_config`.
 pub const TEST_DB_BATCH: &str = "test_db_batch";
