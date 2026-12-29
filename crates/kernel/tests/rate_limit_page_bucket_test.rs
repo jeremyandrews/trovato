@@ -74,3 +74,28 @@ fn a_reader_browses_past_the_api_limit_and_the_api_does_not() {
         );
     });
 }
+
+/// The sign in forms are counted as sign ins under a language prefix too: the
+/// layer runs before the language is taken off the path.
+#[test]
+fn a_language_prefix_is_no_way_out_of_the_login_bucket() {
+    run_test(async {
+        let app = TestApp::with_rate_limits(|_| {}).await;
+        let (limit, _) = app.state.rate_limiter().config().bucket("login").unwrap();
+        for path in ["/en/user/login", "/en/user/login/verify"] {
+            let ip = fresh_ip();
+            let mut refused = 0;
+            for _ in 0..limit + 3 {
+                let post = Request::post(path)
+                    .header("x-forwarded-for", &ip)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::empty())
+                    .unwrap();
+                if app.request(post).await.status() == StatusCode::TOO_MANY_REQUESTS {
+                    refused += 1;
+                }
+            }
+            assert_eq!(refused, 3, "{path}");
+        }
+    });
+}

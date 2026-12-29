@@ -688,6 +688,13 @@ fn task_split(path: &str) -> Option<(&str, &str)> {
     (parent.len() > 1 && ITEM_TASKS.contains(&task)).then_some((parent, task))
 }
 
+/// The route a path names, without a language prefix: what a gate that runs
+/// before the language is negotiated has to judge, or `/it/user/login` would
+/// pass for another page than `/user/login`.
+pub(crate) fn without_language_prefix(state: &AppState, path: &str) -> String {
+    strip_language_prefix(path, &state.known_languages()).0
+}
+
 /// Strip a language prefix from the path if it matches a known language, the
 /// default included (`/en/about` is `/about` in English; whether that address
 /// is served or redirected is `negotiate_language`'s decision).

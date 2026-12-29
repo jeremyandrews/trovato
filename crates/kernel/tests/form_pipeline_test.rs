@@ -3563,16 +3563,17 @@ fn plugins_never_hear_a_two_factor_code() {
         let post = async |form_id: &str, code: Option<&str>| {
             let (_, html) = visit(app, &cookies, PAGE, &ip).await;
             let uri = format!("{PAGE}/{}", form_id.trim_start_matches("user_two_factor_"));
-            let fields: Vec<(&str, &str)> = code.map(|c| ("code", c)).into_iter().collect();
+            let secret = code.map_or(("current_password", "correct-horse-battery-staple"), |c| {
+                ("code", c)
+            });
+            let fields = [secret];
             let (before, _) = last_submit(app, form_id).await;
             let (status, html) = submit(app, &cookies, &uri, &ip, &html, form_id, &fields).await;
             assert_eq!(status, StatusCode::OK, "{uri}: {html}");
             let (after, heard) = last_submit(app, form_id).await;
             assert_eq!(after, before + 1, "{form_id} was heard");
-            assert!(heard.get("code").is_none(), "{form_id}: {heard}");
-            if let Some(code) = code {
-                assert!(!heard.to_string().contains(code), "{form_id}: {heard}");
-            }
+            assert!(heard.get(secret.0).is_none(), "{form_id}: {heard}");
+            assert!(!heard.to_string().contains(secret.1), "{form_id}: {heard}");
             html
         };
         post("user_two_factor_setup", None).await;
@@ -3625,5 +3626,62 @@ fn plugins_never_hear_a_two_factor_code() {
                 .unwrap();
         assert_eq!(state["rendered_fields"], json!([]), "{state}");
         post("user_two_factor_remove", Some(&recovery)).await;
+    });
+}
+
+/// Nor the code of a sign in: the plugin hears that the form was sent, once
+/// somebody is signed in, and no code.
+#[test]
+fn plugins_never_hear_the_code_of_a_sign_in() {
+    run_refusing(|app| async move {
+        use trovato_kernel::models::UserTotp;
+        use trovato_kernel::services::totp;
+
+        const VERIFY: &str = "/user/login/verify";
+        const FORM: &str = "user_login_verify";
+        let (id, _, name) = b83b_user(app, "b352heard", &[]).await;
+        let factor = totp::build_totp(None, "x", "x").unwrap();
+        let sealed = totp::seal_secret(app.state.secret_box().unwrap(), id, &factor);
+        assert!(UserTotp::start_setup(&app.db, id, &sealed).await.unwrap());
+        assert!(UserTotp::confirm(&app.db, id, &sealed).await.unwrap());
+
+        let ip = common::test_ip_for(&name);
+        let (cookies, html) = visit(app, "", "/user/login", &ip).await;
+        let tokens = form_tokens(form_of(&html, "user_login"));
+        let response = app
+            .request_with_cookies(
+                Request::post("/user/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(format!(
+                        "{tokens}&username={}&password=test-password-123",
+                        urlencoding::encode(&name)
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), VERIFY);
+        let cookies = common::extract_cookies(&response);
+
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let code = factor.generate(now).to_string();
+        let wrong = if code == "123456" { "654321" } else { "123456" };
+        let (before, _) = last_submit(app, FORM).await;
+        let (_, html) = visit(app, &cookies, VERIFY, &ip).await;
+        assert_not_altered(&html, FORM);
+        let sent = [("code", wrong)];
+        let (status, _) = submit(app, &cookies, VERIFY, &ip, &html, FORM, &sent).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(last_submit(app, FORM).await.0, before, "heard too early");
+
+        let (_, html) = visit(app, &cookies, VERIFY, &ip).await;
+        let sent = [("code", code.as_str())];
+        let (status, html) = submit(app, &cookies, VERIFY, &ip, &html, FORM, &sent).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        let (after, heard) = last_submit(app, FORM).await;
+        assert_eq!(after, before + 1);
+        assert!(heard.get("code").is_none(), "{heard}");
+        assert!(!heard.to_string().contains(&code), "{heard}");
     });
 }

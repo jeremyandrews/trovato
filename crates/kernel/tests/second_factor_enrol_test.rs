@@ -126,10 +126,25 @@ impl Person {
         .await
     }
 
-    /// Press the start button and answer with the page that shows the secret.
+    /// Press the start button, with the account's password when the form asks
+    /// for it, and answer with the page that shows the secret.
     async fn start(&self) -> Answer {
-        let form = common::form_fields(&self.page().await.html, SETUP_FORM);
-        let answer = self.post(SETUP, form).await;
+        let html = self.page().await.html;
+        let form = common::form_in(&html, SETUP_FORM).expect("the setup form");
+        let password = if form.contains("current_password") {
+            PASSWORD
+        } else {
+            ""
+        };
+        self.start_with(&html, password).await
+    }
+
+    /// Press the start button of `html` with `password` typed.
+    async fn start_with(&self, html: &str, password: &str) -> Answer {
+        let form = common::form_fields(html, SETUP_FORM);
+        let answer = self
+            .post(SETUP, format!("{form}&current_password={password}"))
+            .await;
         answer.never_stored();
         answer
     }
@@ -597,9 +612,8 @@ fn wrong_codes_share_the_password_limit_and_lock_nobody_out() {
         };
         let refused = StatusCode::UNPROCESSABLE_ENTITY;
         let bad = wrong(&secret);
-        for n in 1..=2 {
-            assert_eq!(attempt(CONFIRM, CONFIRM_FORM, &bad, n).await, refused);
-        }
+        // The password the setup asked for was the first of the five.
+        assert_eq!(attempt(CONFIRM, CONFIRM_FORM, &bad, 2).await, refused);
         let right = code(&secret, 0);
         assert_eq!(
             attempt(CONFIRM, CONFIRM_FORM, &right, 3).await,
@@ -620,7 +634,7 @@ fn wrong_codes_share_the_password_limit_and_lock_nobody_out() {
             .await;
         assert!(limited.is_err(), "a budget of its own");
 
-        // Signing in still works, by password, with no code asked.
+        // The password still signs in, as far as the code.
         let locked = person
             .app
             .state
@@ -629,7 +643,90 @@ fn wrong_codes_share_the_password_limit_and_lock_nobody_out() {
             .await
             .unwrap();
         assert!(!locked);
-        assert!(!person.app.login(&person.name, PASSWORD).await.is_empty());
+        let body = serde_json::json!({"username": person.name, "password": PASSWORD});
+        let response = person
+            .app
+            .request(
+                Request::post("/user/login/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-forwarded-for", common::test_ip_for(&person.name))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["code"], "second_factor_required", "{answer}");
+    });
+}
+
+/// Starting a setup asks for the current password: somebody at an open session
+/// could otherwise enrol an app of their own and lock the owner out. A wrong
+/// one starts nothing, counts toward the lockout and in the password limit.
+#[test]
+fn a_setup_asks_for_the_current_password() {
+    run_test(async {
+        let person = Person::new(app(), "b352_setup").await;
+        let page = person.page().await.html;
+        let form = common::form_in(&page, SETUP_FORM).unwrap();
+        assert!(
+            form.contains(r#"autocomplete="current-password""#),
+            "{form}"
+        );
+        for (typed, said) in [
+            ("", "Current password is required"),
+            ("not-the-password", "Current password is incorrect"),
+        ] {
+            let html = person.page().await.html;
+            let answer = person.start_with(&html, typed).await;
+            assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(answer.html.contains(said), "{}", answer.html);
+            assert!(!answer.html.contains("two-factor-key"));
+            assert!(!answer.html.contains("not-the-password"));
+            assert!(person.row().await.is_none());
+        }
+
+        // With a setup waiting for its code, the refusal is at the password.
+        person.secret().await;
+        let before = person.row().await.unwrap().secret;
+        let html = person.page().await.html;
+        let answer = person.start_with(&html, "not-the-password").await;
+        let form = common::form_in(&answer.html, SETUP_FORM).unwrap();
+        assert!(form.contains("Current password is incorrect"), "{form}");
+        assert_eq!(person.row().await.unwrap().secret, before);
+
+        // Four wrong or missing ones and a right one are spent: the fifth in a
+        // minute was the last that is looked at.
+        let html = person.page().await.html;
+        let answer = person.start_with(&html, PASSWORD).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        let html = person.page().await.html;
+        let answer = person.start_with(&html, PASSWORD).await;
+        assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+
+        // Five wrong passwords lock, as they do on the password form.
+        let ip = common::test_ip_for(&person.name);
+        for _ in 0..3 {
+            let lockout = person.app.state.lockout();
+            lockout
+                .record_failed_attempt(&person.name, &ip)
+                .await
+                .unwrap();
+        }
+        let id = person.id.to_string();
+        let limits = person.app.state.rate_limiter();
+        limits.reset("password", &id).await.unwrap();
+        let html = person.page().await.html;
+        let answer = person.start_with(&html, PASSWORD).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            answer.html.contains("temporarily locked"),
+            "{}",
+            answer.html
+        );
     });
 }
 

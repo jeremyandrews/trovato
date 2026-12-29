@@ -552,6 +552,7 @@ fn is_sign_in_route(path: &str) -> bool {
     const EXACT: &[&str] = &[
         "/user/login",
         "/user/login/json",
+        "/user/login/verify",
         "/user/logout",
         "/user/webauthn/login/start",
         "/user/webauthn/login/finish",
@@ -691,6 +692,7 @@ mod tests {
         for open in [
             "/user/login",
             "/user/login/json",
+            "/user/login/verify",
             "/user/logout",
             "/user/webauthn/login/start",
             "/user/webauthn/login/finish",
@@ -702,6 +704,7 @@ mod tests {
         for closed in [
             "/user/login/promo",
             "/user/login/json/x",
+            "/user/login/verify/x",
             "/user/logoutx",
             "/user/external//start",
             "/user/external/github/start/x",
