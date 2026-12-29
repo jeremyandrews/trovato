@@ -11,7 +11,7 @@
 //! factor. It spends what it accepts. The caller counts the attempt in the
 //! account's rate limit before it asks.
 //!
-//! [`owed`] and [`last_required`] answer what a role that requires a second
+//! [`owed`] and `last_required` answer what a role that requires a second
 //! factor asks of an account (B353): the first at sign in, the second before
 //! a removal. Both read what counts as a factor from one place: a confirmed
 //! app, or a passkey that works where the request is.

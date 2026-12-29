@@ -51,11 +51,12 @@
     <div class="notice notice--ok notice--spaced">{{ t(s="Two-factor authentication is on.") }}</div>
     <p>
         {% if codes_left == 1 %}{{ t(s="You have 1 recovery code left.") }}{% else %}{{ t(s="You have {count} recovery codes left.", count=codes_left) }}{% endif %}
-        {{ t(s="If you did not save them, turn two-factor authentication off with a code from your app and set it up again to get new ones.") }}
+        {% if not required %}{{ t(s="If you did not save them, turn two-factor authentication off with a code from your app and set it up again to get new ones.") }}{% endif %}
     </p>
     {% if required %}
     <p>{{ t(s="One of your roles requires a second factor, and this is your only one, so it cannot be turned off.") }}
-    {% if passkeys_here %}{{ t(s="To use a passkey instead, add the passkey first.") }}{% endif %}</p>
+    {% if passkeys_here %}{{ t(s="Add a passkey first. Then you can turn it off, and set it up again for new recovery codes or another phone.") }}
+    {% else %}{{ t(s="For new recovery codes or another phone, ask the site's administrator to reset your second factor.") }}{% endif %}</p>
     {% elif remove_form %}
     <h2 class="account-page__section">{{ t(s="Turn it off") }}</h2>
     <p>{{ t(s="This deletes the key your app uses and your recovery codes.") }}</p>

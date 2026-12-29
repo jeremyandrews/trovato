@@ -3055,21 +3055,27 @@ impl AppState {
     }
 
     /// The address of the current request's site at which a browser can use a
-    /// passkey: its own ([`Self::base_url`]), else another of its hosts that
-    /// the relying party allows. `None` when there is none, as on a hosted
-    /// site whose hosts are not related origins.
+    /// passkey ([`services::webauthn::passkey_address`]). `None` when there is
+    /// none, as on a hosted site none of whose hosts is a related origin. A
+    /// single site and the network are at `SITE_URL`'s host and the domains
+    /// they were given: an allowed origin may also be one they left, or
+    /// another application's.
     pub fn passkey_address(&self) -> Option<String> {
-        let webauthn = self.webauthn()?;
-        let hosts = crate::tenant_scope::tenant()
-            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
-            .map(|tenant| self.inner.tenant_domains.hosts_of(tenant))
-            .unwrap_or_default();
-        let site_url = &self.inner.runtime.site_url;
-        let others = hosts
-            .iter()
-            .map(|host| crate::tenant_scope::base_url_for(site_url, Some(host)).into_owned());
-        let addresses = std::iter::once(self.base_url().into_owned()).chain(others);
-        services::webauthn::first_passkey_address(webauthn, addresses)
+        let here = crate::tenant_scope::tenant()
+            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID);
+        let domains = &self.inner.tenant_domains;
+        let site_url = url::Url::parse(&self.inner.runtime.site_url).ok();
+        let site_host = site_url.as_ref().and_then(url::Url::host_str);
+        services::webauthn::passkey_address(self.webauthn()?, &self.base_url(), |host| {
+            let site = domains.lookup(host).map(|site| site.id);
+            match here {
+                Some(here) => site == Some(here),
+                None => {
+                    site == Some(crate::models::tenant::DEFAULT_TENANT_ID)
+                        || (site.is_none() && Some(host) == site_host)
+                }
+            }
+        })
     }
 
     /// Encryption at rest for small secrets (B350), or `None` when

@@ -70,8 +70,9 @@ answer is `200` and the session opens nothing yet:
 }
 ```
 
-Every other request of that session answers `403` with
-`"code": "second_factor_setup_required"` until a person has set one up at `location`. An
+When the password has expired too, that comes first: the answer has neither field, and every
+other request answers `403` until it is changed. After that, every other request of the
+session answers `403` with `"code": "second_factor_setup_required"` until a person has set one up at `location`. An
 account whose only second factor is a passkey answers `403` with
 `"code": "passkey_required"`: it signs in through `/user/webauthn/login/start`.
 

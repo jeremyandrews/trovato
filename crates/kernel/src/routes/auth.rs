@@ -117,13 +117,16 @@ pub(crate) enum LoginError {
 }
 
 impl LoginError {
-    /// The refusal of an account that signs in with its passkey, which works
-    /// at `address`: somebody at another address of the site is told where.
-    pub(crate) fn passkey_only(address: Option<&str>) -> Self {
-        let place = address.map_or_else(String::new, |at| format!("Passkeys work at {at}. "));
+    /// The refusal of the account named `name`, which signs in with its
+    /// passkey, at `address`. A passkey sign in takes the name and not the
+    /// email address (it answers whether there is such an account), so
+    /// somebody who proved the password is told the name; and somebody at
+    /// another address of the site is told where.
+    pub(crate) fn passkey_only(name: &str, address: Option<&str>) -> Self {
+        let place = address.map_or_else(String::new, |at| format!(" Passkeys work at {at}."));
         Self::PasskeyOnly(format!(
-            "This account signs in with its passkey. {place}If you no longer have it, contact the \
-             site's administrator."
+            "This account signs in with its passkey. Its username is {name}.{place} If you no \
+             longer have the passkey, contact the site's administrator."
         ))
     }
 
@@ -542,10 +545,7 @@ async fn audit_refused_password(
 /// identifier looks like an e-mail address, the one with this address. An
 /// account found by address is still held to the username access rules, as
 /// if its name had been typed; one they deny is not found.
-pub(super) async fn find_login_account(
-    state: &AppState,
-    identifier: &str,
-) -> anyhow::Result<Option<User>> {
+async fn find_login_account(state: &AppState, identifier: &str) -> anyhow::Result<Option<User>> {
     if let Some(user) = state.users().find_by_name(identifier).await? {
         return Ok(Some(user));
     }

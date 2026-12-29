@@ -541,7 +541,7 @@ fn role_create() -> Tool {
             let created = as_caller(&ctx, async {
                 match site() {
                     Some(site) => {
-                        site_roles::create_site_role(
+                        site_roles::create_site_role_requiring(
                             state.db(),
                             state.audit_trail(),
                             site,

@@ -865,15 +865,30 @@ async fn lock_labels(conn: &mut sqlx::PgConnection, tenant: Uuid) -> Result<()> 
     Ok(())
 }
 
-/// Create a role of the site's own, holding nothing, with its `role.created`,
-/// requiring a second factor of its holders when `requires_second_factor`
-/// says so. `label` is trimmed.
+/// Create a role of the site's own, holding nothing, with its `role.created`.
+/// `label` is trimmed.
+///
+/// # Errors
+///
+/// As [`create_site_role_requiring`].
+pub async fn create_site_role(
+    pool: &PgPool,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    machine_name: &str,
+    label: &str,
+) -> Result<Role> {
+    create_site_role_requiring(pool, audit, tenant, machine_name, label, false).await
+}
+
+/// [`create_site_role`], requiring a second factor of its holders when
+/// `requires_second_factor` says so.
 ///
 /// # Errors
 ///
 /// [`RoleRefused`] when either name cannot be the role's, or a statement's
 /// failure; then nothing is written.
-pub async fn create_site_role(
+pub async fn create_site_role_requiring(
     pool: &PgPool,
     audit: &AuditTrail,
     tenant: Uuid,

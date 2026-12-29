@@ -318,8 +318,8 @@ account with such a role:
 
 - **with an authenticator app** is asked for its code, as always.
 - **with a passkey that works on this site and no app** is refused with "This
-  account signs in with its passkey.", and told at which address passkeys work. It signs
-  in with the passkey, which is never held up.
+  account signs in with its passkey.", and told its username, which a passkey sign in asks
+  for, and the address where passkeys work. A passkey sign in is never held up.
 - **with neither** gets a session that opens `/user/two-factor` and `/user/passkeys`
   and nothing else, until it has set up an app or registered a passkey there. A page
   leads there, anything else answers 403 `second_factor_setup_required`. Signing out
@@ -334,7 +334,9 @@ work only where one is a related origin
 need `https://`, or `localhost`.
 
 The last factor stays: while a role requires one, its owner cannot turn off the app or
-remove the passkey that is the only one, and the page says so. An administrator's
+remove the passkey that is the only one, and the page says so. Somebody with an app alone
+who wants new recovery codes or has a new phone adds a passkey first, then turns the app
+off and sets it up again; where passkeys do not work, an administrator resets it. An administrator's
 reset, and `trovato user reset-second-factor`, still take it off.
 
 **What a server needs.** An authenticator app needs `ENCRYPTION_KEY`. Without it people
@@ -346,7 +348,10 @@ form in a browser; anybody else sees the box and cannot change it. The same goes
 deleting a role that has it, which takes the requirement away. No API token, MCP client or
 assistant can do either, or propose to. Taking the role away from an account is still
 whoever manages that account's to do. A change is recorded as
-`role.changed` with `requires_second_factor_was` and `requires_second_factor_now`.
+`role.changed` with `requires_second_factor_was` and `requires_second_factor_now`; for a
+new role with the box ticked, look for the second, on its `role.created` or on a
+`role.changed` beside it. A config import, which
+takes a shell, records neither.
 
 **Config files** carry it as `requires_second_factor` in `role.<id>.yml`. A file that
 does not say, such as one exported before the setting existed, leaves the role as it is:

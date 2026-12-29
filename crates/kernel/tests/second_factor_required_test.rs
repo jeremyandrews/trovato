@@ -116,18 +116,11 @@ async fn by_passkey(
     account: &Account,
     passkey: &mut WebauthnAuthenticator<SoftPasskey>,
 ) -> Answer {
-    by_passkey_as(browser, account, &account.name, passkey).await
-}
-
-/// The same, with `typed` in the field of the sign in form.
-async fn by_passkey_as(
-    browser: &mut Browser,
-    account: &Account,
-    typed: &str,
-    passkey: &mut WebauthnAuthenticator<SoftPasskey>,
-) -> Answer {
     let challenge = browser
-        .post_json("/user/webauthn/login/start", json!({"username": typed}))
+        .post_json(
+            "/user/webauthn/login/start",
+            json!({"username": account.name}),
+        )
         .await;
     assert_eq!(challenge.status, StatusCode::OK, "{}", challenge.html);
     let assertion = passkey
@@ -488,6 +481,37 @@ fn a_held_session_ends_when_the_owner_sets_a_factor_up_first() {
         assert!(start.status.is_client_error(), "{}", start.html);
         assert_ne!(thief.get(TWO_FACTOR).await.status, StatusCode::OK);
         assert_eq!(passkeys(&account).await, 1);
+    });
+}
+
+/// Nor finish a passkey it started before the owner registered one, in a
+/// browser signed in since before the role required it. It is answered, which
+/// a refusal that waits for its own lock on the account is not.
+#[test]
+fn a_held_session_cannot_finish_a_passkey_after_the_owners() {
+    run_test(async {
+        let app = app();
+        let (account, role) = bound(app, "b353_finish").await;
+        require(app, role, false).await;
+        let mut owner = Browser::new(app);
+        owner
+            .sign_in(&account.name, PASSWORD, "")
+            .await
+            .goes_to("/");
+        require(app, role, true).await;
+        let mut thief = held(&account).await;
+        let (_, token, body) = start_passkey(&mut thief).await;
+        register_passkey(&mut owner).await;
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            finish_passkey(&mut thief, &token, body),
+        )
+        .await
+        .expect("the refusal waits for itself");
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.html);
+        assert_eq!(passkeys(&account).await, 1);
+        assert!(is_held(&thief).await);
+        thief.get("/").await.goes_to(TWO_FACTOR);
     });
 }
 
@@ -1547,10 +1571,11 @@ fn a_form_opened_earlier_does_not_undo_the_setting() {
     });
 }
 
-/// Somebody who signs in with their address finds their passkey by it too: the
-/// password is refused, so it is the only way in.
+/// Somebody who signs in with their email address is told the username, which
+/// is what a passkey sign in takes, and where passkeys work: the password is
+/// refused, so the passkey is the only way in.
 #[test]
-fn a_passkey_is_found_by_the_address() {
+fn the_passkey_refusal_says_how_to_use_it() {
     run_test(async {
         let app = app();
         let (account, role) = bound(app, "b353_mail").await;
@@ -1560,15 +1585,22 @@ fn a_passkey_is_found_by_the_address() {
             .fetch_one(&app.db)
             .await
             .unwrap();
+        assert_ne!(mail, account.name);
         let mut browser = Browser::new(app);
-        let refused = browser.sign_in(&mail, PASSWORD, "").await;
-        assert!(refused.html.contains(PASSKEY_ONLY), "{}", refused.html);
-        assert!(
-            refused.html.contains("Passkeys work at http"),
-            "{}",
-            refused.html
-        );
-        let done = by_passkey_as(&mut browser, &account, &mail, &mut passkey).await;
+        let refused = browser.sign_in(&mail, PASSWORD, "").await.html;
+        assert!(refused.contains(PASSKEY_ONLY), "{refused}");
+        let named = format!("Its username is {}.", account.name);
+        assert!(refused.contains(&named), "{refused}");
+        assert!(refused.contains("Passkeys work at http"), "{refused}");
+        // A wrong password is told nothing.
+        let wrong = Browser::new(app).sign_in(&mail, "not it", "").await.html;
+        assert!(!wrong.contains("username is"), "{wrong}");
+        // Whether an address has an account is still nobody's to ask.
+        let asked = browser
+            .post_json("/user/webauthn/login/start", json!({"username": mail}))
+            .await;
+        assert_eq!(asked.status, StatusCode::UNAUTHORIZED, "{}", asked.html);
+        let done = by_passkey(&mut browser, &account, &mut passkey).await;
         assert_eq!(done.status, StatusCode::OK, "{}", done.html);
         assert!(browser.signed_in().await);
     });
@@ -1633,6 +1665,38 @@ fn it_cannot_be_turned_on_where_no_factor_can_be_set_up() {
             refused.html
         );
         assert!(!required(app, role).await);
+    });
+}
+
+/// Behind a proxy that speaks HTTPS `SITE_URL` may be `http://`. Passkeys then
+/// work at the site's own host where that is a related origin, and never at a
+/// domain the site left or at another application's.
+#[test]
+fn passkeys_work_at_the_sites_own_host_alone() {
+    run_test(async {
+        let at = async |rp_id: Option<&str>, related: &[&str]| {
+            let rp_id = rp_id.map(str::to_string);
+            let related: Vec<String> = related.iter().map(ToString::to_string).collect();
+            let app = Box::pin(TestApp::with_config(move |config| {
+                config.site_url = "http://new.example".to_string();
+                config.runtime.site_url = "http://new.example".to_string();
+                config.webauthn_rp_id = rp_id;
+                config.webauthn_related_origins = related;
+            }))
+            .await;
+            assert_eq!(
+                app.state.factors_here().rp_id.is_some(),
+                app.state.passkey_address().is_some()
+            );
+            app.state.passkey_address()
+        };
+        let new = "https://new.example";
+        assert_eq!(at(None, &[]).await, None);
+        assert_eq!(at(None, &["https://other.example"]).await, None);
+        assert_eq!(at(None, &[new]).await.as_deref(), Some(new));
+        let moved = at(Some("old.example"), &[new]).await;
+        assert_eq!(moved.as_deref(), Some(new), "not where it was before");
+        assert_eq!(at(Some("old.example"), &["https://x.example"]).await, None);
     });
 }
 

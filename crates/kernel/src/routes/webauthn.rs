@@ -279,7 +279,12 @@ async fn register_finish(
     // happens.
     let mut tx = match opened.await {
         Ok((tx, false)) => tx,
-        Ok((_, true)) => {
+        Ok((tx, true)) => {
+            // Over before the event is written: that one names the account
+            // on another connection, and would wait for the lock held here.
+            if let Err(e) = tx.rollback().await {
+                warn!(error = %e, "failed to end a refused registration");
+            }
             state
                 .security_audit()
                 .emit(audit_failure("account_has_a_factor"))
@@ -314,6 +319,10 @@ async fn register_finish(
             // is how "this authenticator is already registered (possibly to
             // another account)" is detected rather than silently rebound.
             warn!(error = %e, user_id = %user.id, "failed to store registered passkey");
+            // As above: no lock is held while the event is written.
+            if let Err(e) = tx.rollback().await {
+                warn!(error = %e, "failed to end a refused registration");
+            }
             state
                 .security_audit()
                 .emit(audit_failure("credential_already_registered"))
@@ -424,8 +433,7 @@ async fn login_start(
         .into_response()
     };
 
-    // By name or by address, as the password form finds it.
-    let user = match super::auth::find_login_account(&state, &body.username).await {
+    let user = match state.users().find_by_name(&body.username).await {
         Ok(Some(u)) if u.is_active() => u,
         Ok(_) => return generic(),
         Err(e) => {

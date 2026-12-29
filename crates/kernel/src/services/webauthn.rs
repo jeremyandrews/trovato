@@ -321,27 +321,35 @@ pub fn build_webauthn_with(settings: &RelyingPartySettings, rp_name: &str) -> Re
         .context("failed to finalize the WebAuthn relying party")
 }
 
-/// The first of `addresses` a browser runs a passkey ceremony at: one whose
-/// origin the relying party allows, over HTTPS or on this machine. A browser
-/// has no passkeys on another plain `http://` address, which building the
-/// relying party does not refuse.
-pub fn first_passkey_address(
+/// Where a browser runs a passkey ceremony for a site: its `own` address, else
+/// another origin the relying party allows whose host is one of the site's
+/// (`ours`), whatever scheme and port `SITE_URL` has. Over HTTPS or on this
+/// machine alone: a browser has no passkeys on another plain `http://`
+/// address, which building the relying party does not refuse.
+pub fn passkey_address(
     webauthn: &Webauthn,
-    addresses: impl IntoIterator<Item = String>,
+    own: &str,
+    ours: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    addresses.into_iter().find(|address| {
-        url::Url::parse(address).is_ok_and(|url| {
-            let secure = url.scheme() == "https"
-                || url
-                    .host_str()
-                    .is_some_and(|host| host == "localhost" || host.ends_with(".localhost"));
-            secure
-                && webauthn
-                    .get_allowed_origins()
-                    .iter()
-                    .any(|allowed| allowed.origin() == url.origin())
+    let allowed = webauthn.get_allowed_origins();
+    let secure = |url: &&Url| {
+        // Nor at an IP address, which cannot be under a relying party id.
+        url.domain().is_some_and(|host| {
+            url.scheme() == "https" || host == "localhost" || host.ends_with(".localhost")
         })
-    })
+    };
+    let own = Url::parse(own).ok().map(|url| url.origin());
+    allowed
+        .iter()
+        .filter(secure)
+        .find(|url| Some(url.origin()) == own)
+        .or_else(|| {
+            allowed
+                .iter()
+                .filter(secure)
+                .find(|url| url.host_str().is_some_and(&ours))
+        })
+        .map(|url| url.origin().ascii_serialization())
 }
 
 #[cfg(test)]
@@ -454,27 +462,41 @@ mod tests {
         );
     }
 
-    /// The site's own address first, then any other of its hosts; never a
-    /// plain `http://` one, where a browser has no passkeys.
+    /// The site's own address first, then any other of its hosts, whatever
+    /// `SITE_URL`'s scheme and port; never a plain `http://` one, where a
+    /// browser has no passkeys, and never another site's.
     #[test]
     fn passkeys_work_at_an_allowed_and_secure_address() {
-        let at = |site: &str, others: &[&str], addresses: &[&str]| {
+        let at = |site: &str, others: &[&str], own: &str, hosts: &[&str]| {
             let settings = RelyingPartySettings::resolve(site, None, &related(others)).unwrap();
             let webauthn = build_webauthn_with(&settings, "Test").unwrap();
-            first_passkey_address(&webauthn, related(addresses))
+            passkey_address(&webauthn, own, |host| hosts.contains(&host))
         };
         let net = "https://net.example";
-        assert_eq!(at(net, &[], &[net]).as_deref(), Some(net));
-        assert_eq!(at(net, &[], &["https://site.example"]), None);
-        let second = "https://b.example";
+        assert_eq!(at(net, &[], net, &["net.example"]).as_deref(), Some(net));
         assert_eq!(
-            at(net, &[second], &["https://a.example", second]).as_deref(),
-            Some(second)
+            at(net, &[], "https://site.example", &["site.example"]),
+            None
         );
-        let plain = "http://intranet.example";
-        assert_eq!(at(plain, &[], &[plain]), None);
+        let second = "https://b.example";
+        let hosts = ["a.example", "b.example"];
+        let own = "https://a.example";
+        assert_eq!(at(net, &[second], own, &hosts).as_deref(), Some(second));
+        assert_eq!(at(net, &[second], own, &["a.example"]), None);
+        // Behind a proxy that speaks HTTPS, or with a port of its own.
+        for site in ["http://intranet.example", "http://intranet.example:3000"] {
+            let hosts = ["intranet.example"];
+            assert_eq!(at(site, &[], site, &hosts), None);
+            let public = "https://intranet.example";
+            assert_eq!(at(site, &[public], site, &hosts).as_deref(), Some(public));
+        }
+        let address = "https://192.0.2.7";
+        let settings =
+            RelyingPartySettings::resolve(address, Some("old.example"), &related(&[net])).unwrap();
+        let webauthn = build_webauthn_with(&settings, "Test").unwrap();
+        assert_eq!(passkey_address(&webauthn, address, |_| false), None);
         let local = "http://localhost:3000";
-        assert_eq!(at(local, &[], &[local]).as_deref(), Some(local));
+        assert_eq!(at(local, &[], local, &[]).as_deref(), Some(local));
     }
 
     #[test]

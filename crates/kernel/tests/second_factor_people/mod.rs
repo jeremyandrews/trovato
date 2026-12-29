@@ -537,19 +537,27 @@ impl Provider {
 
 /// Register a passkey for the account signed in at `browser`.
 pub async fn register_passkey(browser: &mut Browser) -> WebauthnAuthenticator<SoftPasskey> {
+    let (passkey, token, body) = start_passkey(browser).await;
+    let done = finish_passkey(browser, &token, body).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.html);
+    passkey
+}
+
+/// The first half of a registration: the passkey, and the token and the body
+/// that [`finish_passkey`] sends.
+pub async fn start_passkey(
+    browser: &mut Browser,
+) -> (WebauthnAuthenticator<SoftPasskey>, String, Value) {
     let page = browser.get("/user/passkeys").await.html;
     let marker = r#"name="csrf-token" content=""#;
     let from = page.find(marker).unwrap() + marker.len();
     let token = page[from..].split('"').next().unwrap().to_string();
-    let send = |path: &str, token: &str, body: Value| {
-        Request::post(path)
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("x-csrf-token", token)
-            .body(Body::from(body.to_string()))
-            .unwrap()
-    };
     let started = browser
-        .send(send("/user/webauthn/register/start", &token, json!({})))
+        .send(passkey_request(
+            "/user/webauthn/register/start",
+            &token,
+            &json!({}),
+        ))
         .await;
     assert_eq!(started.status, StatusCode::OK, "{}", started.html);
     let started = started.json();
@@ -560,15 +568,26 @@ pub async fn register_passkey(browser: &mut Browser) -> WebauthnAuthenticator<So
             serde_json::from_value(started["options"].clone()).unwrap(),
         )
         .unwrap();
-    let done = browser
-        .send(send(
+    let token = started["csrf_token"].as_str().unwrap().to_string();
+    (passkey, token, json!({"credential": credential}))
+}
+
+pub async fn finish_passkey(browser: &mut Browser, token: &str, body: Value) -> Answer {
+    browser
+        .send(passkey_request(
             "/user/webauthn/register/finish",
-            started["csrf_token"].as_str().unwrap(),
-            json!({"credential": credential}),
+            token,
+            &body,
         ))
-        .await;
-    assert_eq!(done.status, StatusCode::OK, "{}", done.html);
-    passkey
+        .await
+}
+
+fn passkey_request(path: &str, token: &str, body: &Value) -> Request<Body> {
+    Request::post(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-csrf-token", token)
+        .body(Body::from(body.to_string()))
+        .unwrap()
 }
 
 pub fn relying_party(app: &TestApp) -> url::Url {

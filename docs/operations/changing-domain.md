@@ -37,14 +37,15 @@ allows the ceremony. This needs:
   later, Safari 18 and later. Firefox does not yet; there the old passkeys do
   not work, and neither does registering a new one while the old RP ID is kept
   (it is the old RP ID that the browser refuses on the new origin). Those users
-  sign in another way, and need the other choice below to get a passkey again.
+  sign in another way, and need the other choice below to get a passkey again. When a
+  role requires a second factor of them and the passkey is the only one, the password is
+  refused, so they need another browser, or `trovato user reset-second-factor <user>
+  --passkeys`: have them add an app before the move.
 
 A passkey sign in asks for no code, also when the account has two-factor
 authentication. Somebody whose passkey stops working signs in with the password and
 is then asked for the code from their app, so tell them before the move to have the
-app or their recovery codes at hand. When a role requires a second factor of them and
-their passkey was the only one, the password then signs in to the pages that set up a new
-one: whoever knows the password can do that, so have them add an app before the move.
+app or their recovery codes at hand.
 
 The kernel also accepts a ceremony whose page origin is `https://<old RP ID>`
 itself, because the WebAuthn library always allows the RP ID's own origin.
@@ -56,6 +57,10 @@ origins, so list only the origins you need. Origins must be `https://`.
 registered under the new host. Old passkeys cannot be used; every user with a
 passkey adds a new one. Before the move, make sure each passwordless account
 keeps some other way in (the check lists the ones that do not).
+
+When a role requires a second factor of somebody whose passkey was the only one, the
+password then signs in to the pages that set up a new one, and to nothing else. Whoever
+knows the password can do that, so have them add an app before the move.
 
 ## What users see
 

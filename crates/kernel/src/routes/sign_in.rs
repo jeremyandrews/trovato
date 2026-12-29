@@ -252,7 +252,7 @@ pub(crate) async fn decide(
                 Ok(Owed::Passkey) => {
                     refused(state, &user, asked.by, client, "passkey_required").await;
                     let address = state.passkey_address();
-                    return Err(LoginError::passkey_only(address.as_deref()));
+                    return Err(LoginError::passkey_only(&user.name, address.as_deref()));
                 }
                 Err(e) => {
                     tracing::error!(error = %e, user_id = %user.id, "failed to read whether an account must have a second factor");
