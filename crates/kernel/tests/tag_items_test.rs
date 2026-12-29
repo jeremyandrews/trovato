@@ -690,7 +690,7 @@ fn deleting_a_tag_leaves_its_children_and_the_items_holding_it() {
         let holder_type = format!("bg11p12h_{}", suffix());
         let owned = holder_type.clone();
         defer_cleanup(move || async move {
-            let app = crate::app();
+            let app = self::app();
             let _ = sqlx::query("DELETE FROM item WHERE type = $1")
                 .bind(&owned)
                 .execute(&app.db)
