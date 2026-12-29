@@ -594,7 +594,7 @@ pub async fn set(
     .ok_or(TimerRefused::NameTaken)?;
     notify(&mut tx, timer.run_at).await?;
     tx.commit().await?;
-    wake_local(timer.run_at.timestamp_millis());
+    wake_local(owner, timer.run_at.timestamp_millis());
     Ok(timer)
 }
 
@@ -602,9 +602,10 @@ pub async fn set(
 // Waking the loops in this process
 // =============================================================================
 
-/// A running scheduler loop in this process: its wake-up and the time it
-/// will next look.
+/// A running scheduler loop in this process: its wake-up, the time it will
+/// next look, and the owners it claims for (`None`: every owner).
 struct LocalLoop {
+    owners: Option<Vec<String>>,
     notify: Weak<Notify>,
     wake_at_ms: Weak<AtomicI64>,
 }
@@ -612,14 +613,15 @@ struct LocalLoop {
 /// Every scheduler loop running in this process.
 static LOCAL_LOOPS: Mutex<Vec<LocalLoop>> = Mutex::new(Vec::new());
 
-/// Wake each loop in this process that would next look after `at_ms`.
+/// Wake each loop in this process that claims `owner`'s timers and would next
+/// look after `at_ms`.
 ///
 /// Every write that can move a timer earlier calls this after its commit, so
 /// a timer set on this server (a plugin's, through the host interface, or an
 /// administrator's) wakes this server's loop at once even when its `LISTEN`
 /// connection is down. The `NOTIFY` in the same write reaches the other
 /// servers.
-fn wake_local(at_ms: i64) {
+fn wake_local(owner: &str, at_ms: i64) {
     let Ok(mut loops) = LOCAL_LOOPS.lock() else {
         return;
     };
@@ -627,7 +629,11 @@ fn wake_local(at_ms: i64) {
         let (Some(notify), Some(wake_at)) = (l.notify.upgrade(), l.wake_at_ms.upgrade()) else {
             return false;
         };
-        if at_ms < wake_at.load(Ordering::SeqCst) {
+        let claims = l
+            .owners
+            .as_ref()
+            .is_none_or(|owners| owners.iter().any(|o| o == owner));
+        if claims && at_ms < wake_at.load(Ordering::SeqCst) {
             notify.notify_one();
         }
         true
@@ -907,7 +913,7 @@ pub async fn admin_change_recorded(
     }
     tx.commit().await?;
     if let Some(t) = &after {
-        wake_local(t.run_at.timestamp_millis());
+        wake_local(&t.owner, t.run_at.timestamp_millis());
     }
     Ok((before, after))
 }
@@ -985,6 +991,11 @@ pub struct TimerService {
     /// Whether the loop listens for other servers' writes (tests turn it off
     /// to show what the in-process wake-up does alone).
     listen: AtomicBool,
+    /// The channel to listen on instead of [`NOTIFY_CHANNEL`] (tests).
+    notify_channel: RwLock<Option<String>>,
+    /// The longest sleep, milliseconds: [`SAFETY_RECHECK`] unless a test
+    /// changed it.
+    safety_recheck_ms: AtomicI64,
     /// Called just before each claim (tests use it to land a shutdown there).
     before_claim: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -1016,6 +1027,8 @@ impl TimerService {
             retry: RwLock::new((RETRY_BASE_SECS, RETRY_CAP_SECS)),
             fired: AtomicU64::new(0),
             listen: AtomicBool::new(true),
+            notify_channel: RwLock::new(None),
+            safety_recheck_ms: AtomicI64::new(SAFETY_RECHECK.as_millis() as i64),
             before_claim: RwLock::new(None),
         }
     }
@@ -1063,7 +1076,8 @@ impl TimerService {
         })
     }
 
-    /// Restrict claims to these owners (tests that share a database).
+    /// Restrict claims to these owners (tests that share a database). A loop
+    /// started afterwards is not woken by this process's writes for others.
     pub fn set_owner_scope(&self, owners: Option<Vec<String>>) {
         if let Ok(mut scope) = self.owner_scope.write() {
             *scope = owners;
@@ -1088,6 +1102,22 @@ impl TimerService {
     /// for a loop started afterwards.
     pub fn set_listen(&self, on: bool) {
         self.listen.store(on, Ordering::SeqCst);
+    }
+
+    /// Listen on this channel instead of [`NOTIFY_CHANNEL`], so other tests'
+    /// writes to a shared database do not wake the loop (tests). Takes effect
+    /// for a loop started afterwards.
+    pub fn set_notify_channel(&self, channel: Option<String>) {
+        if let Ok(mut current) = self.notify_channel.write() {
+            *current = channel;
+        }
+    }
+
+    /// Sleep at most this long instead of [`SAFETY_RECHECK`] (tests put it out
+    /// of reach, so it cannot stand in for the wake-up they are about).
+    pub fn set_safety_recheck(&self, most: Duration) {
+        let ms = i64::try_from(most.as_millis()).unwrap_or(i64::MAX);
+        self.safety_recheck_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Run `hook` just before each claim (tests).
@@ -1470,6 +1500,11 @@ impl TimerService {
         let listener = self.listen.load(Ordering::SeqCst).then(|| {
             tokio::spawn(listen(
                 self.pool.clone(),
+                self.notify_channel
+                    .read()
+                    .ok()
+                    .and_then(|c| c.clone())
+                    .unwrap_or_else(|| NOTIFY_CHANNEL.to_string()),
                 self.notify.clone(),
                 self.wake_at_ms.clone(),
                 shutdown.clone(),
@@ -1477,6 +1512,7 @@ impl TimerService {
         });
         if let Ok(mut loops) = LOCAL_LOOPS.lock() {
             loops.push(LocalLoop {
+                owners: self.scope(),
                 notify: Arc::downgrade(&self.notify),
                 wake_at_ms: Arc::downgrade(&self.wake_at_ms),
             });
@@ -1504,9 +1540,8 @@ impl TimerService {
                 }
             };
 
-            let mut sleep_ms = delay
-                .map_or(SAFETY_RECHECK.as_millis() as i64, |ms| ms.max(0))
-                .min(SAFETY_RECHECK.as_millis() as i64);
+            let recheck_ms = self.safety_recheck_ms.load(Ordering::SeqCst);
+            let mut sleep_ms = delay.map_or(recheck_ms, |ms| ms.max(0)).min(recheck_ms);
             if delay.is_some_and(|ms| ms <= 0) {
                 if max_concurrent.is_none_or(|(_, read)| read.elapsed() >= SETTINGS_REREAD) {
                     let cap = self
@@ -1552,7 +1587,7 @@ impl TimerService {
                     }
                 } else {
                     // Full: wait for a timer to finish (or the safety recheck).
-                    sleep_ms = SAFETY_RECHECK.as_millis() as i64;
+                    sleep_ms = recheck_ms;
                 }
             } else {
                 // Reread the throttles next time something is due.
@@ -1591,6 +1626,7 @@ impl TimerService {
 /// safety recheck covers what is missed meanwhile.
 async fn listen(
     pool: PgPool,
+    channel: String,
     notify: Arc<Notify>,
     wake_at_ms: Arc<AtomicI64>,
     shutdown: CancellationToken,
@@ -1598,7 +1634,7 @@ async fn listen(
     loop {
         let connected = async {
             let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
-            listener.listen(NOTIFY_CHANNEL).await?;
+            listener.listen(&channel).await?;
             Ok::<_, sqlx::Error>(listener)
         };
         let mut listener = tokio::select! {
