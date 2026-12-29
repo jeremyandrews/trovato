@@ -261,14 +261,16 @@ async fn release_where(conn: &mut PgConnection, ids: &[Uuid], filter: &str) -> R
         "SELECT i.id FROM item i WHERE i.id IN (SELECT gc.target_id FROM group_relationship gc \
              WHERE gc.group_id = ANY($1) AND gc.kind = 'content' AND gc.target_type = 'item') \
          AND EXISTS (SELECT 1 FROM item_reference r WHERE r.source_id = i.id) \
-         ORDER BY i.id FOR NO KEY UPDATE",
+         ORDER BY i.kind = 8, i.id FOR NO KEY UPDATE",
     )
     .bind(ids)
     .fetch_all(&mut *conn)
     .await
     .context("failed to lock the content of the groups to delete")?;
+    // Their translations go with them, after them (`stage::hosted`).
     let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM item WHERE id = ANY($1){filter} ORDER BY id FOR UPDATE"
+        "SELECT id FROM item WHERE (id = ANY($1) OR (kind = 8 AND host_id = ANY($1))){filter} \
+         ORDER BY kind = 8, id FOR UPDATE"
     )))
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -431,14 +433,15 @@ pub struct RebuildReport {
 /// The next items after `$1`, on every site, that have comments or a count of
 /// the name `$3`: at most `$2`, in id order. Each half is a walk of an index:
 /// one probe for each item with comments, however many it has, and the counts
-/// by key, a UUID as text sorting as the UUID does.
+/// by key, a UUID as text sorting as the UUID does. `kind = 1` names the index
+/// of comments alone: the items with translations have a host key too.
 const HOSTS_SQL: &str = "WITH RECURSIVE commented(id, n) AS ( \
          (SELECT host_id, 1 FROM item \
-          WHERE host_id IS NOT NULL AND host_id > $1 ORDER BY host_id LIMIT 1) \
+          WHERE kind = 1 AND host_id > $1 ORDER BY host_id LIMIT 1) \
          UNION ALL \
          SELECT next.host_id, c.n + 1 FROM commented c CROSS JOIN LATERAL ( \
              SELECT host_id FROM item \
-             WHERE host_id IS NOT NULL AND host_id > c.id ORDER BY host_id LIMIT 1) next \
+             WHERE kind = 1 AND host_id > c.id ORDER BY host_id LIMIT 1) next \
          WHERE c.n < $2 \
      ) \
      SELECT id FROM ( \

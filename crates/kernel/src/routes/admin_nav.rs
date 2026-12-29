@@ -490,19 +490,19 @@ use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports
 /// has, so Comments and Categories were hidden from everyone; its own tests
 /// passed the same wrong names and passed. A test below holds every plugin
 /// named here to the list the route gate is registered from.
-const COMMENTS: &str = "trovato_comments";
+const COMMENTS: &str = crate::plugin::names::COMMENTS;
 /// The categories plugin, as [`COMMENTS`].
-const CATEGORIES: &str = "trovato_categories";
+const CATEGORIES: &str = crate::plugin::names::CATEGORIES;
 /// The redirects plugin, as [`COMMENTS`].
-const REDIRECTS: &str = "trovato_redirects";
+const REDIRECTS: &str = crate::plugin::names::REDIRECTS;
 /// The webhooks plugin, as [`COMMENTS`].
-const WEBHOOKS: &str = "trovato_webhooks";
+const WEBHOOKS: &str = crate::plugin::names::WEBHOOKS;
 /// The OAuth plugin, as [`COMMENTS`].
-const OAUTH2: &str = "trovato_oauth2";
+const OAUTH2: &str = crate::plugin::names::OAUTH2;
 /// The audit log plugin, as [`COMMENTS`].
-const AUDIT_LOG: &str = "trovato_audit_log";
+const AUDIT_LOG: &str = crate::plugin::names::AUDIT_LOG;
 /// The image styles plugin, as [`COMMENTS`].
-const IMAGE_STYLES: &str = "trovato_image_styles";
+const IMAGE_STYLES: &str = crate::plugin::names::IMAGE_STYLES;
 
 /// The address of the Dashboard.
 pub const DASHBOARD: &str = "/admin";

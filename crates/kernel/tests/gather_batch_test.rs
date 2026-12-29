@@ -91,9 +91,12 @@ async fn build_field_app() -> TestApp {
     // Enabled for the boot and put back as it was, on a pool of its own: the
     // shared app is not built only to lend this its pool.
     let dir = plugins_dir.clone();
-    let app = common::boot_with_plugins_enabled(&[FIELD_PLUGIN], move |config| {
-        config.plugins_dirs = vec![dir];
-    })
+    let app = common::plugin_turns::in_plugin_status_turns(
+        &[FIELD_PLUGIN],
+        common::boot_with_plugins_enabled(&[FIELD_PLUGIN], move |config| {
+            config.plugins_dirs = vec![dir];
+        }),
+    )
     .await;
     std::fs::remove_dir_all(&plugins_dir).ok();
     app
@@ -178,19 +181,17 @@ async fn seed_items(
 /// `count` items of `item_type` with `status`, titled `"{title} {n}"`, in one
 /// statement, removed when the test ends.
 ///
-/// The rows are written in a transaction of their own as a replica session
-/// (`SET LOCAL`, so no other connection is touched), which skips `item`'s
-/// row triggers. Those triggers cost about a millisecond a row: 25,000 rows
+/// The rows are written in a transaction of their own with `item`'s row triggers
+/// off ([`common::triggers`]). Those triggers cost about a millisecond a row: 25,000 rows
 /// took 28 s alone and 60 s with the file's other tests running, which was
 /// most of what the two 25,000 row tests spent, and the export never reads
 /// what they write (`search_vector`, `filter_values`, the search queue). The
 /// one column a trigger sets that the export does read, `kind`, is written
-/// here as `item_set_kind` would write it, and every reference is to a row
-/// that exists, as the skipped key checks would require.
+/// here as `item_set_kind` would write it.
 ///
 /// They are removed the same way, by a cleanup registered here: nothing
 /// refers to a seeded row (the export writes only `gather_export_job`), so
-/// the skipped cascades have nothing to delete, and the deletes do not queue
+/// the skipped triggers have nothing to delete, and the deletes do not queue
 /// 25,000 search removals either.
 async fn seed_rows(
     app: &TestApp,
@@ -201,11 +202,7 @@ async fn seed_rows(
     status: i16,
     title: &str,
 ) {
-    let mut tx = app.db.begin().await.expect("begin the seed");
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *tx)
-        .await
-        .expect("a replica session for the seed");
+    let mut tx = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
     sqlx::query(
         "INSERT INTO item (id, type, kind, title, author_id, status, created, changed, fields, language, tenant_id) \
          SELECT gen_random_uuid(), $1, \
@@ -223,16 +220,13 @@ async fn seed_rows(
     .execute(&mut *tx)
     .await
     .expect("seed items");
-    tx.commit().await.expect("commit the seed");
+    common::triggers::commit_with_triggers(tx, &["item"]).await;
 
     let db = app.db.clone();
     let item_type = item_type.to_string();
     let title = format!("{title} %");
     defer_cleanup(move || async move {
-        let Ok(mut tx) = db.begin().await else { return };
-        let _ = sqlx::query("SET LOCAL session_replication_role = replica")
-            .execute(&mut *tx)
-            .await;
+        let mut tx = common::triggers::begin_without_triggers(&db, &["item"]).await;
         let _ =
             sqlx::query("DELETE FROM item WHERE type = $1 AND author_id = $2 AND title LIKE $3")
                 .bind(&item_type)
@@ -240,7 +234,7 @@ async fn seed_rows(
                 .bind(&title)
                 .execute(&mut *tx)
                 .await;
-        let _ = tx.commit().await;
+        common::triggers::commit_with_triggers(tx, &["item"]).await;
     });
 }
 

@@ -7,6 +7,10 @@ namespace Trovato.JsonTheorems
 open Lean (toJson fromJson? FromJson ToJson)
 open Trovato.Access Trovato.Json Trovato.Schema
 
+-- The proofs below take a case for each step of the rule and for each shape of an
+-- item's facts, more than one theorem's default budget holds.
+set_option maxHeartbeats 1000000
+
 theorem canonicalUuid_idem {s c : String} (h : canonicalUuid s = .ok c) :
     canonicalUuid c = .ok c := by
   suffices hc : isCanonicalUuid c = true by simp [canonicalUuid, hc, pure, Except.pure]
@@ -84,6 +88,15 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
     site_roles := ← fromJson? (toJson f.site_roles) } : Except String ViewerFacts) = _
   simp [h0] <;> rfl
 
+@[simp] private theorem OriginalFacts_roundtrip (f : OriginalFacts) :
+    fromJson? (toJson f) = .ok f := by
+  change (do return {
+    content := ← fromJson? (toJson f.content)
+    viewable := ← fromJson? (toJson f.viewable)
+    editable := ← fromJson? (toJson f.editable)
+    deletable := ← fromJson? (toJson f.deletable) } : Except String OriginalFacts) = _
+  simp <;> rfl
+
 -- An object's fields read through `List.lookup` on the pairs it was made of,
 -- when no two of them have one key.
 private theorem raw_get_ofList (L : List (String × Lean.Json))
@@ -143,12 +156,15 @@ private def itemPairs (f : ItemFacts) : List (String × Lean.Json) := [
       | some p => [("menu_permission", toJson p)]
       | none => [])
     ++ (if f.target_viewable then [("target_viewable", toJson true)] else [])
+    ++ (match f.original with
+      | some o => [("original", toJson o)]
+      | none => [])
 
 private theorem toJson_item (f : ItemFacts) : toJson f = Lean.Json.mkObj (itemPairs f) := rfl
 
 private def itemKeys : List String := ["id", "item_type", "author_id", "published", "kind",
   "used_by_viewable", "host_viewable", "tag_owned", "owner_permission", "menu_permission",
-  "target_viewable"]
+  "target_viewable", "original"]
 
 private theorem itemKeys_distinct : itemKeys.Pairwise (fun a b => ¬ compare a b = .eq) := by
   decide
@@ -170,15 +186,22 @@ private theorem menu_keys (m : Option String) :
       | none => []).map Prod.fst) ["menu_permission"] := by
   cases m <;> simp
 
+private theorem original_keys (o : Option OriginalFacts) :
+    List.Sublist ((match o with
+      | some w => [("original", toJson w)]
+      | none => []).map Prod.fst) ["original"] := by
+  cases o <;> simp
+
 private theorem itemPairs_keys (f : ItemFacts) :
     List.Sublist ((itemPairs f).map Prod.fst) itemKeys := by
   unfold itemPairs itemKeys
   simp only [List.map_append]
-  have h := ((((((List.Sublist.refl ((["id", "item_type", "author_id", "published", "kind"] :
+  have h := (((((((List.Sublist.refl ((["id", "item_type", "author_id", "published", "kind"] :
       List String))).append
     (ite_keys (f.used_by_viewable = true) "used_by_viewable" (toJson true))).append (ite_keys (f.host_viewable = true) "host_viewable" (toJson true))).append
     (ite_keys (f.tag_owned = true) "tag_owned" (toJson true))).append (ite_keys (f.owner_permission = true) "owner_permission" (toJson true))).append
-    (menu_keys f.menu_permission)).append (ite_keys (f.target_viewable = true) "target_viewable" (toJson true))
+    (menu_keys f.menu_permission)).append (ite_keys (f.target_viewable = true) "target_viewable" (toJson true))).append
+    (original_keys f.original)
   simpa using h
 
 private theorem itemPairs_distinct (f : ItemFacts) :
@@ -198,10 +221,22 @@ private theorem lookup_menu (m : Option String) (k : String) :
     · have hb : (k == "menu_permission") = false := by simpa using h
       simp [List.lookup_cons, hb, h]
 
+private theorem lookup_original (o : Option OriginalFacts) (k : String) :
+    (match o with
+      | some w => [("original", toJson w)]
+      | none => []).lookup k = if k = "original" then o.map toJson else none := by
+  cases o with
+  | none => simp
+  | some w =>
+    by_cases h : k = "original"
+    · simp [h]
+    · have hb : (k == "original") = false := by simpa using h
+      simp [List.lookup_cons, hb, h]
+
 -- The lookup of `k` in an item's pairs.
 local macro "item_lookup" : tactic => `(tactic| (
   unfold itemPairs
-  simp only [lookup_append, lookup_ite, lookup_menu, List.lookup_cons, List.lookup_nil]
+  simp only [lookup_append, lookup_ite, lookup_menu, lookup_original, List.lookup_cons, List.lookup_nil]
   simp))
 
 private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (Except.ok a >>= g) = g a := rfl
@@ -228,18 +263,30 @@ private theorem ok_bind {ε α β : Type} (a : α) (g : α → Except ε β) : (
     item_lookup
   have l_target : (itemPairs f).lookup "target_viewable"
       = if f.target_viewable then some (toJson true) else none := by item_lookup
+  have l_original : (itemPairs f).lookup "original" = f.original.map toJson := by
+    item_lookup
   have flag : ∀ (c : Bool), (Option.elim (if c then some (toJson true) else none)
       (pure false) fromJson? : Except String Bool) = .ok c := by
     intro c; cases c <;> rfl
   have menu : (Option.elim (f.menu_permission.map toJson) (pure none) fromJson?
       : Except String (Option String)) = .ok f.menu_permission := by
     cases f.menu_permission <;> rfl
+  have original : (Option.elim (f.original.map toJson) (pure none) fromJson?
+      : Except String (Option OriginalFacts)) = .ok f.original := by
+    cases f.original with
+    | none => rfl
+    | some w =>
+      show (fromJson? (toJson w) : Except String (Option OriginalFacts)) = .ok (some w)
+      have hw : (fromJson? (toJson w) : Except String (Option OriginalFacts))
+          = some <$> (fromJson? (toJson w) : Except String OriginalFacts) := rfl
+      rw [hw, OriginalFacts_roundtrip]
+      rfl
   rw [toJson_item]
   unfold fromJson? instFromJsonItemFacts
   simp only [getUuid, Lean.Json.getObjValAs?, getObjValD_mkObj _ hd, getOptD_mkObj _ hd,
     l_id, l_type, l_author, l_pub, l_kind, l_used, l_host, l_owned, l_perm, l_menu, l_target,
-    flag, menu, Option.getD_some]
-  obtain ⟨id, item_type, author_id, published, kind, u, h, t, o, m, tv⟩ := f
+    l_original, flag, menu, original, Option.getD_some]
+  obtain ⟨id, item_type, author_id, published, kind, u, h, t, o, m, tv, w⟩ := f
   simp only at h0 h1 ⊢
   simp only [Option.elim_some, string_roundtrip, bool_roundtrip, int_roundtrip, ok_bind, h0, h1]
   rfl

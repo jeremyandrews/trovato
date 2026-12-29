@@ -4774,5 +4774,507 @@
       "allowed": false,
       "step": "link_deny"
     }
+  },
+  {
+    "name": "published_translation_seen_with_its_original",
+    "why": "a published translation is shown to whoever may view the original",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": true,
+          "editable": false,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "translation_published"
+    }
+  },
+  {
+    "name": "translation_hidden_with_its_original",
+    "why": "an original the viewer may not view hides its translations, whatever they hold for content",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content",
+          "view any content",
+          "translate content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": false,
+          "editable": false,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "translation_deny"
+    }
+  },
+  {
+    "name": "draft_translation_hidden_from_a_reader",
+    "why": "a translation that is not published is not for who may only read the original",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": true,
+          "editable": false,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "translation_deny"
+    }
+  },
+  {
+    "name": "draft_translation_seen_by_a_translator",
+    "why": "who may translate the original sees the translation that is not published",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "translate content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": true,
+          "editable": false,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "translation_translate"
+    }
+  },
+  {
+    "name": "translator_writes_a_translation",
+    "why": "translate content lets one write the words of content one may view",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "translate content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": true,
+          "editable": false,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "translation_translate"
+    }
+  },
+  {
+    "name": "translate_content_reaches_content_alone",
+    "why": "translate content is a content grant: an original of another kind asks for edit access",
+    "facts": {
+      "operation": "edit",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "translate content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": false,
+          "viewable": true,
+          "editable": false,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "translation_deny"
+    }
+  },
+  {
+    "name": "editor_of_the_original_writes_a_translation",
+    "why": "whoever may edit the original may translate it",
+    "facts": {
+      "operation": "update",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": false,
+          "viewable": true,
+          "editable": true,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "translation_edit"
+    }
+  },
+  {
+    "name": "translation_deleted_by_who_may_delete_the_original",
+    "why": "deleting for good follows the delete access on the original",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": true,
+          "editable": false,
+          "deletable": true
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "translation_delete"
+    }
+  },
+  {
+    "name": "translator_does_not_delete",
+    "why": "a translator takes words off the site by an update, and does not delete them for good; nor does the author of the translation",
+    "facts": {
+      "operation": "delete",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "translate content",
+          "delete own content",
+          "delete any content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000007",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": true,
+          "editable": true,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "live",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": [
+        "grant"
+      ]
+    },
+    "expected": {
+      "allowed": false,
+      "step": "translation_deny"
+    }
+  },
+  {
+    "name": "translation_on_internal_stage_hidden_from_anonymous",
+    "why": "the stage step holds for a translation as for content",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "translation",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 8,
+        "original": {
+          "content": true,
+          "viewable": true,
+          "editable": false,
+          "deletable": false
+        }
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "draft",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "translation_deny"
+    }
   }
 ]

@@ -32,7 +32,7 @@ use crate::state::AppState;
 use crate::tap::UserContext;
 
 /// The plugin name of a link a person made, the only kind changed here.
-pub const CORE_PLUGIN: &str = "core";
+pub const CORE_PLUGIN: &str = crate::plugin::names::CORE;
 
 /// The longest machine name, label, title and description a menu or a link
 /// may have.

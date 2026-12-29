@@ -74,19 +74,13 @@ async fn every_is_admin_account_becomes_an_administrator_role_holder() {
             .expect("create a scratch database");
         let name = other.clone();
         others.push(tokio::spawn(async move { run(&name, existing).await }).await);
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {other} WITH (FORCE)"
-        )))
-        .execute(&admin)
-        .await
-        .ok();
+        trovato_test_utils::login_role::drop_database(&admin, &other)
+            .await
+            .expect("drop the scratch database");
     }
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS {database} WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await
-    .ok();
+    trovato_test_utils::login_role::drop_database(&admin, &database)
+        .await
+        .expect("drop the scratch database");
     for outcome in std::iter::once(outcome).chain(others) {
         if let Err(error) = outcome {
             std::panic::resume_unwind(error.into_panic());

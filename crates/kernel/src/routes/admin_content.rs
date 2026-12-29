@@ -127,7 +127,8 @@ async fn list_content(
     // (Drupal's content overview). A one-language site pays nothing for it.
     let known_languages = state.known_languages();
     let multilingual = known_languages.len() > 1;
-    let translations = multilingual && state.is_plugin_enabled("trovato_content_translation");
+    let translations =
+        multilingual && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
     let language_filter = params
         .get("language")
         .map(String::as_str)
@@ -886,6 +887,7 @@ async fn render_content_form_page(
         item,
         &path,
         extra,
+        posted,
         preview_html.is_some(),
     )
     .await
@@ -1091,6 +1093,7 @@ async fn add_content_submit(
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
+            super::item_form::flash_hidden_media(&state, &session, &user_ctx, &item).await;
 
             // On the new item, as Drupal lands an editor on the post they made.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item.id).await)
@@ -1463,6 +1466,7 @@ async fn edit_content_submit(
                 .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, updated.stage_id).await;
+            super::item_form::flash_hidden_media(&state, &session, &user_ctx, &updated).await;
 
             // On the item, as Drupal lands an editor on the post they saved.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item_id).await)
@@ -2041,11 +2045,11 @@ mod tests {
         uuid::Uuid::parse_str(s).unwrap()
     }
 
-    /// The title sort is the expression idx_item_title_natural indexes, so the
+    /// The title sort is the expression idx_item_listed_title indexes, so the
     /// first page of a large site reads from the index in either direction.
     #[test]
     fn the_title_sort_is_the_natural_index_expression() {
-        let index = include_str!("../../migrations/20261218000003_item_title_natural_index.sql");
+        let index = include_str!("../../migrations/20270101064312_item_listed_title_index.sql");
         let title_sql = CONTENT_SORTS
             .iter()
             .find(|(k, _)| *k == "title")
@@ -2055,7 +2059,8 @@ mod tests {
         assert!(index.starts_with("-- no-transaction\n"), "{index}");
         assert!(
             index.contains(&format!(
-                "CREATE INDEX CONCURRENTLY idx_item_title_natural ON item (({title_sql}));"
+                "CREATE INDEX CONCURRENTLY idx_item_listed_title\n    \
+                 ON item (({title_sql})) WHERE kind <> 8;"
             )),
             "{index}"
         );

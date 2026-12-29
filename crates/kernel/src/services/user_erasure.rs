@@ -293,19 +293,19 @@ pub(crate) async fn plugin_rows(
 ) -> anyhow::Result<()> {
     for (owner, column, table, statement) in [
         (
-            "trovato_content_locking",
+            crate::plugin::names::CONTENT_LOCKING,
             "editing_lock.user_id",
             "public.editing_lock",
             "DELETE FROM editing_lock WHERE user_id=$1",
         ),
         (
-            "trovato_record_ref",
+            crate::plugin::names::RECORD_REF,
             "record_event.author_id",
             "public.record_event",
             "DELETE FROM record_event WHERE author_id=$1",
         ),
         (
-            "trovato_audit_log",
+            crate::plugin::names::AUDIT_LOG,
             "audit_log.entity_id",
             "public.audit_log",
             "",
@@ -442,24 +442,38 @@ async fn remove_file_values(
     owner: uuid::Uuid,
 ) -> anyhow::Result<()> {
     use crate::content::file_refs;
-    let mut last = None::<uuid::Uuid>;
+    // The account's own items are locked after this. Those that somebody else
+    // translated are locked now: an original before its translations
+    // (`stage::hosted`), here and from page to page.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM item WHERE author_id=$1 AND {}
+           AND EXISTS (SELECT 1 FROM item t WHERE t.host_id=item.id AND t.kind=8 AND t.author_id<>$1)
+         ORDER BY id FOR UPDATE",
+        crate::content::kind::standalone_predicate(),
+    )))
+    .bind(owner)
+    .execute(&mut **tx)
+    .await?;
+    let mut last = None::<(bool, uuid::Uuid)>;
     loop {
-        let rows: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT i.id,i.type,i.fields FROM item i WHERE ($2::uuid IS NULL OR i.id>$2)
+        let rows: Vec<(uuid::Uuid, String, serde_json::Value, bool)> = sqlx::query_as(
+            "SELECT i.id,i.type,i.fields,i.kind=8 FROM item i
+             WHERE ($2::uuid IS NULL OR (i.kind=8,i.id)>($3::bool,$2))
              AND i.author_id<>$1 AND i.id IN
                (SELECT f.media_id FROM file_managed f WHERE f.owner_id=$1
                 UNION SELECT r.source_id FROM file_managed f
                       JOIN item_reference r ON r.target_id=f.media_id WHERE f.owner_id=$1)
-             ORDER BY i.id LIMIT 128 FOR UPDATE",
+             ORDER BY i.kind=8,i.id LIMIT 128 FOR UPDATE",
         )
         .bind(owner)
-        .bind(last)
+        .bind(last.map(|(_, id)| id))
+        .bind(last.map(|(translation, _)| translation))
         .fetch_all(&mut **tx)
         .await?;
         if rows.is_empty() {
             return Ok(());
         }
-        last = rows.last().map(|r| r.0);
+        last = rows.last().map(|r| (r.3, r.0));
         let ids: Vec<_> = rows.iter().map(|r| r.0).collect();
         let refs: Vec<(uuid::Uuid, uuid::Uuid, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -474,7 +488,7 @@ async fn remove_file_values(
             .await?;
         let mut definitions = std::collections::HashMap::new();
         let mut updated = Vec::new();
-        for (id, kind, mut fields) in rows {
+        for (id, kind, mut fields, _) in rows {
             if !definitions.contains_key(&kind) {
                 definitions.insert(
                     kind.clone(),

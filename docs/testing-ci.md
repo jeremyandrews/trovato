@@ -762,6 +762,10 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    `common::create_test_role` for a role, and `common::defer_cleanup` to
    remove what the test made (registered where it makes it). Count or list
    only the rows the test made, never every row in a table.
+   A plugin's `plugin_status` row is such a shared state: an app reads it as it
+   is built. Enable the plugin and build the app inside
+   `common::plugin_turns::in_plugin_status_turns(&[PLUGIN], …)`, and switch it off with
+   `common::plugin_turns::switch_plugins_off`.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two
@@ -787,6 +791,15 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    function that names no such switch, and an extension probe outside one.
    It reads the source, so it is a backstop: a skip that prints nothing, or
    says it otherwise, it cannot see, and the rule still holds.
+
+And no test needs a superuser. The tests connect as a production site does: as a
+role that is not one and acts as the owner of the database
+([docker-development.md](docker-development.md#the-database-roles)).
+`scripts/ci-database-role.sh` makes it in each CI job and fails if it is a
+superuser, and so do `database_role_test` and a unit test over the workflows
+(`crates/ci-tools/src/database_role.rs`). To write rows past a table's triggers use
+`common::triggers`; to read what other sessions run or wait for, or to drop a
+database that is in use, `trovato_test_utils::login_role`.
 
 ### The flake gate
 
@@ -1422,7 +1435,7 @@ numbers.
 Locally, with Postgres and Redis up (`docker compose up -d postgres redis`):
 
 ```sh
-createdb trovato_test   # once; the harness migrates it
+docker compose exec postgres createdb -U trovato trovato_test   # once; the harness migrates it
 export DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato_test
 export REDIS_URL=redis://127.0.0.1:6379
 

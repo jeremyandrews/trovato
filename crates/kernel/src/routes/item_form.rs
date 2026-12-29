@@ -34,6 +34,9 @@ pub(crate) fn tap_state(state: &AppState, user: &UserContext) -> RequestState {
 /// Build the item form for `item` (or a new item of `content_type`), with the
 /// route's own `extra` elements, through `FormService::build`.
 ///
+/// `posted` is the submission the form is shown again for: the media it chose
+/// are listed though they are not stored.
+///
 /// `previewed` says the form is shown again under a preview of what was
 /// submitted, which is what lets a type whose preview is required offer Save.
 #[allow(clippy::too_many_arguments)]
@@ -45,6 +48,7 @@ pub(crate) async fn build(
     item: Option<&Item>,
     action: &str,
     extra: Vec<(String, FormElement)>,
+    posted: Option<&PostedForm>,
     previewed: bool,
 ) -> anyhow::Result<Form> {
     let type_name = &content_type.machine_name;
@@ -60,10 +64,13 @@ pub(crate) async fn build(
         None => HashMap::new(),
     };
     let language = active_language(state, session).await;
+    let media_choices =
+        media_choices(state, user, content_type, item, posted, &modes, &language).await?;
     let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
         .with_permitted_formats(permitted_text_formats(user))
         .with_reference_titles(titles)
+        .with_media_choices(media_choices)
         .with_item_id(item.map(|i| i.id))
         .with_placeholders(record_reference_placeholders(
             state,
@@ -80,10 +87,8 @@ pub(crate) async fn build(
     // still enforces the limit on the upload.
     // Only a form with a file field has anywhere to show it.
     let has_file_field = content_type.fields.iter().any(|f| {
-        matches!(
-            f.field_type,
-            trovato_sdk::types::FieldType::File | trovato_sdk::types::FieldType::Compound { .. }
-        )
+        crate::content::file_refs::is_file_field(f)
+            || matches!(f.field_type, trovato_sdk::types::FieldType::Compound { .. })
     });
     if has_file_field && let Ok(limit) = state.files().upload_limit_summary(user.id).await {
         builder = builder.with_upload_limit(limit);
@@ -299,6 +304,97 @@ async fn reference_titles(
         }
     }
     titles
+}
+
+/// What each `Media` field on the form lists: the media sent and stored, then the
+/// newest the user may use, each unpublished one marked. A field the user may
+/// not see is not read.
+async fn media_choices(
+    state: &AppState,
+    user: &UserContext,
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
+    posted: Option<&PostedForm>,
+    modes: &HashMap<String, FieldMode>,
+    language: &str,
+) -> anyhow::Result<HashMap<String, Vec<(String, String)>>> {
+    let fields: Vec<&trovato_sdk::types::FieldDefinition> = content_type
+        .fields
+        .iter()
+        .filter(|f| crate::content::media_field::is_media_field(f))
+        .filter(|f| modes.get(&f.field_name) != Some(&FieldMode::Hidden))
+        .collect();
+    if fields.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let chosen = fields
+        .iter()
+        .map(|field| {
+            let name = &field.field_name;
+            let sent = posted.map_or_else(Vec::new, |p| p.checkbox_values(name));
+            let mut ids: Vec<Uuid> = sent
+                .iter()
+                .filter_map(|id| id.trim().parse().ok())
+                .collect();
+            ids.extend(crate::content::file_refs::distinct_uuids(
+                item.and_then(|i| i.fields.get(name)),
+            ));
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(*id));
+            (name.clone(), ids)
+        })
+        .collect();
+    let unseen = translate(state, "A media item you may not see", language);
+    let hidden = translate(state, "not shown to visitors", language);
+    let choices = state.items().media_choices(user, &fields, &chosen).await?;
+    Ok(choices
+        .into_iter()
+        .map(|(field, listed)| {
+            let options = listed
+                .into_iter()
+                .map(|choice| {
+                    let name = choice.name.unwrap_or_else(|| unseen.clone());
+                    let label = if choice.shown {
+                        name
+                    } else {
+                        format!("{name} ({hidden})")
+                    };
+                    (choice.id.to_string(), label)
+                })
+                .collect();
+            (field, options)
+        })
+        .collect())
+}
+
+/// After `item` was saved published: a warning naming the media it holds that
+/// its visitors are not shown, so nobody finds the gap on the page first. The
+/// save itself is never refused for it.
+pub(crate) async fn flash_hidden_media(
+    state: &AppState,
+    session: &Session,
+    user: &UserContext,
+    item: &Item,
+) {
+    let Some(content_type) = state.content_types().get(&item.item_type) else {
+        return;
+    };
+    let ids: Vec<Uuid> =
+        crate::content::media_field::ids_in(&item.fields, &content_type.fields).collect();
+    if !item.is_published() || ids.is_empty() {
+        return;
+    }
+    match state.items().media_hidden_from_visitors(user, &ids).await {
+        Ok(names) if names.is_empty() => {}
+        Ok(names) => {
+            let message = crate::i18n::UiMessage::new(
+                "Media not shown to visitors, because it is not published or is in a group: {names}",
+            )
+            .arg("names", names.join(", "));
+            super::flash::set(session, super::flash::Level::Warning, message).await;
+        }
+        Err(e) => tracing::warn!(error = %e, item_id = %item.id, "hidden media not checked"),
+    }
 }
 
 /// The language a `RecordReference` placeholder or hint is translated into:
@@ -669,6 +765,21 @@ pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
                 | ElementType::Markup { .. }
                 | ElementType::Hidden
                 | ElementType::Password => {}
+                // None selected posts nothing, which is what the user last saw.
+                // Those selected come first, in the order they were sent.
+                ElementType::Select {
+                    multiple: true,
+                    ref mut options,
+                } => {
+                    let sent = posted.checkbox_values(name);
+                    let mut place = HashMap::new();
+                    for (at, value) in sent.iter().enumerate() {
+                        place.entry(value.to_string()).or_insert(at);
+                    }
+                    options
+                        .sort_by_key(|(value, _)| place.get(value).copied().unwrap_or(sent.len()));
+                    element.default_value = Some(serde_json::json!(sent));
+                }
                 _ => {
                     if let Some(value) = posted.get(name) {
                         element.default_value = Some(Value::String(value.to_string()));
@@ -1294,7 +1405,8 @@ async fn menu_choices(
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
-        link.plugin == "core" && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
+        link.plugin == crate::plugin::names::CORE
+            && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
     };
     let named = crate::services::menu_edit::menus_of_type(settings);
     let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())

@@ -146,6 +146,7 @@ fn rust_schema() -> Schema {
             owner_permission: true,
             menu_permission: Some("administer menus".to_string()),
             target_viewable: true,
+            original: Some(OriginalFacts::default()),
         },
         stage: StageFacts::live(),
         groups: read.clone(),
@@ -161,6 +162,10 @@ fn rust_schema() -> Schema {
     put("struct AccessFacts".into(), keys(&json(&facts)));
     put("struct ViewerFacts".into(), keys(&json(&facts.viewer)));
     put("struct ItemFacts".into(), keys(&json(&facts.item)));
+    put(
+        "struct OriginalFacts".into(),
+        keys(&json(&facts.item.original)),
+    );
     put(
         "enum StageVisibilityFact".into(),
         names(
@@ -224,6 +229,8 @@ fn rust_schema() -> Schema {
                 CommentAdminister, CommentAny, CommentCreate, CommentPluginGrant,
                 CommentPluginDeny, CommentDeny, TagSiteWide, TagAdminister, TagTermPermission,
                 TagOwnerPermission, TagOwnerGrant, TagOwnerDeny, TagDeny, LinkAdminister, LinkFollow, LinkDeny,
+                TranslationPublished, TranslationEdit, TranslationTranslate, TranslationDelete,
+                TranslationDeny,
             )
             .iter()
             .map(name)

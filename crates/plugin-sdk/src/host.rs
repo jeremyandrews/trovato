@@ -256,6 +256,8 @@ unsafe extern "C" {
     fn __group_is_member(g_ptr: i32, g_len: i32) -> i32;
     #[link_name = "has-permission"]
     fn __group_has_permission(g_ptr: i32, g_len: i32, p_ptr: i32, p_len: i32) -> i32;
+    #[link_name = "allows"]
+    fn __group_allows(i_ptr: i32, i_len: i32, o_ptr: i32, o_len: i32) -> i32;
     #[link_name = "member-roles"]
     fn __group_member_roles(g_ptr: i32, g_len: i32, out_ptr: i32, out_max: i32) -> i32;
     #[link_name = "my-groups"]
@@ -306,6 +308,10 @@ unsafe extern "C" {
         out_ptr: i32,
         out_max_len: i32,
     ) -> i32;
+    #[link_name = "find-tags"]
+    fn __find_tags(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+    #[link_name = "add-tag"]
+    fn __add_tag(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1696,6 +1702,27 @@ pub fn group_has_permission(group_id: &str, permission: &str) -> Result<bool, i3
     if r < 0 { Err(r) } else { Ok(r == 1) }
 }
 
+/// Whether the groups an item is in, or the group it is, let the acting user
+/// `"view"`, `"update"` or `"delete"` it, by their rules alone: `true` where
+/// none governs the operation, `false` for an item that is not there. Needs the
+/// `group-api` host interface.
+///
+/// It asks no plugin, so a `tap_item_access` handler may call it, where every
+/// `item-api` call is refused: one that grants an edit by its own rule asks
+/// first whether the user may see the item at all.
+#[cfg(target_arch = "wasm32")]
+pub fn group_allows(item_id: &str, operation: &str) -> Result<bool, i32> {
+    let r = unsafe {
+        __group_allows(
+            item_id.as_ptr() as i32,
+            item_id.len() as i32,
+            operation.as_ptr() as i32,
+            operation.len() as i32,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn group_out(call: impl FnOnce(i32, i32) -> i32) -> Result<String, i32> {
     let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
@@ -1774,6 +1801,11 @@ pub fn group_is_member(_group_id: &str) -> Result<bool, i32> {
 /// Native stub: there is no kernel.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn group_has_permission(_group_id: &str, _permission: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_allows(_item_id: &str, _operation: &str) -> Result<bool, i32> {
     Err(crate::host_errors::ERR_NO_SERVICES)
 }
 /// Native stub: there is no kernel.
@@ -1983,6 +2015,59 @@ pub fn list_owned_vocabularies(
             owner_type.len() as i32,
             owner_id.as_ptr() as i32,
             owner_id.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// The tags of one vocabulary with the ids, slugs or labels `request` names,
+/// by label. Needs the `vocabulary` host interface.
+///
+/// It reaches the site's own vocabularies and those of the owners this plugin
+/// declares: any other owner's is
+/// [`ERR_VOCABULARY_OWNER_UNDECLARED`](crate::host_errors::ERR_VOCABULARY_OWNER_UNDECLARED),
+/// none at all
+/// [`ERR_VOCABULARY_NOT_FOUND`](crate::host_errors::ERR_VOCABULARY_NOT_FOUND).
+#[cfg(target_arch = "wasm32")]
+pub fn find_tags(request: &crate::types::FindTagsRequest) -> Result<Vec<crate::types::Tag>, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __find_tags(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Add a tag to a vocabulary, as the acting user, or find the one it has under
+/// this label. Needs the `vocabulary` host interface.
+///
+/// The user needs what the add-term screen needs, else
+/// [`ERR_VOCABULARY_DENIED`](crate::host_errors::ERR_VOCABULARY_DENIED); a slug
+/// another tag has is
+/// [`ERR_VOCABULARY_TAG_EXISTS`](crate::host_errors::ERR_VOCABULARY_TAG_EXISTS).
+#[cfg(target_arch = "wasm32")]
+pub fn add_tag(request: &crate::types::AddTagRequest) -> Result<crate::types::AddedTag, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __add_tag(
+            json.as_ptr() as i32,
+            json.len() as i32,
             buf.as_mut_ptr() as i32,
             buf.len() as i32,
         )
@@ -2349,6 +2434,19 @@ pub fn list_owned_vocabularies(
     _owner_id: &str,
 ) -> Result<Vec<crate::types::Vocabulary>, i32> {
     Ok(Vec::new())
+}
+
+/// Find tags (stub for native testing): none.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_tags(_request: &crate::types::FindTagsRequest) -> Result<Vec<crate::types::Tag>, i32> {
+    Ok(Vec::new())
+}
+
+/// Add a tag (stub for native testing): there is no kernel, so nothing is
+/// added.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn add_tag(_request: &crate::types::AddTagRequest) -> Result<crate::types::AddedTag, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
 /// Set a timer (stub for native testing): there is no kernel, so nothing is

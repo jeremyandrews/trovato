@@ -66,6 +66,8 @@ case "$1 $2" in
     for p in "$S"/plugin/*; do
         if grep -qx "$(basename "$p")" "$S/not_on_disk" 2>/dev/null; then
             printf '%-20s %-12s %-14s %-13s ? (not on disk)\n' "$(basename "$p")" 0.1.0 "$(cat "$p")" "?"
+        elif grep -qx "$(basename "$p")" "$S/refused" 2>/dev/null; then
+            printf '%-20s %-12s %-14s %-13s ? (not loaded, see below)\n' "$(basename "$p")" 0.1.0 "$(cat "$p")" "?"
         else
             printf '%-20s %-12s %-14s %-13s %s\n' "$(basename "$p")" 0.1.0 "$(cat "$p")" no 0
         fi
@@ -413,6 +415,14 @@ if ! setup && grep -q 'trovato_search is not on this install' "$WORK/log" && [ !
     pass "a plugin whose module is not on disk is not assigned"
 else
     fail "a plugin whose module is not on disk is not assigned"
+fi
+
+fresh
+echo enabled >"$STUB_STATE/plugin/trovato_search"; echo trovato_search >"$STUB_STATE/refused"
+if ! setup && grep -q 'trovato_search is not on this install' "$WORK/log" && [ ! -e "$STUB_STATE/policy/trovato_search" ]; then
+    pass "a plugin the server refused is not assigned"
+else
+    fail "a plugin the server refused is not assigned"
 fi
 
 fresh

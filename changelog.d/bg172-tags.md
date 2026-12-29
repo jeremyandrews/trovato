@@ -1,0 +1,1 @@
+A plugin can find the tags of a vocabulary by id, slug or label, and add one for the acting user: `find-tags` and `add-tag` in the `vocabulary` host interface. Adding follows the rule of the add-term screen, returns the tag the vocabulary already has under that label, and never reaches the workflow stages.

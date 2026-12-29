@@ -1723,7 +1723,7 @@ pub async fn breadcrumb_trail(
         // A translated title lives in the content translation plugin's table,
         // which exists only where that plugin is on.
         let translate_to = (language != state.default_language()
-            && state.is_plugin_enabled("trovato_content_translation"))
+            && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION))
         .then_some(language);
         let pages = crate::models::UrlAlias::pages_at_aliases(
             state.db(),

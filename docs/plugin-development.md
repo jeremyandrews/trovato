@@ -167,6 +167,48 @@ host_interfaces = ["logging"]  # Absent table: no host interface at all
 | `[config.settings.<key>]` | No | One setting an operator sets on this plugin's own admin screen, declared through the shared settings schema and stored under `plugin.{plugin}.{key}` (API 0.107). See [Settings](#settings) |
 | `[[config.settings_constraints]]`, `[config].settings_summary` | No | Rules between the declared settings, and the sentence shown above Save. See [Settings](#settings) |
 
+### Plugin names
+
+A plugin's name is its identity: its status, its migrations, its settings, its
+permissions and its queue jobs are kept under it. So a name belongs to one
+plugin, and a plugin whose name breaks a rule below **does not load**. Nothing
+else stops: the server starts, the other plugins run, and what the plugin stored
+stays. **Plugins** (`/admin/plugins`), `trovato plugin list` and the log say why.
+
+- The name is 2 to 40 lowercase letters, digits and underscores, starting with a
+  letter: `[a-z][a-z0-9_]{1,39}`.
+- The directory is called `<name>`, the manifest in it `<name>.info.toml`, and the
+  manifest says `name = "<name>"`. Case counts, on every file system.
+- It is not a name the kernel uses for itself: `kernel`, `core`, `system`, `admin`,
+  `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
+  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
+  `reports`, `structure`, `v1`, or anything that starts with `_` or
+  `kernel_`. No setting allows one.
+- It does not start with `trovato_` or `test_`, and is not `ritrovo_importer`,
+  unless the plugin is in the **first** directory of `PLUGINS_DIR`, the one with
+  the plugins that ship with Trovato. The kernel gives several of those names a
+  table, a path or a feature that no other plugin has.
+- No other directory on `PLUGINS_DIR` has a manifest with that name, also not a
+  backup copy. When two do, neither loads.
+
+An operator who means to replace a shipped plugin, or to run a copy with such a
+name from another directory, lists the name in `PLUGIN_OVERRIDES`, comma
+separated. The plugin then loads from there, and of two copies the later
+directory on `PLUGINS_DIR` wins. The setting is the operator's word that this
+code may act as that plugin, with everything the kernel gives the name.
+
+```sh
+PLUGINS_DIR=/app/plugins:/srv/site-plugins
+PLUGIN_OVERRIDES=trovato_blog
+```
+
+A link to a directory counts where the link is, not where it points. A directory
+that the path reaches twice under one name is one plugin.
+
+`trovato plugin check` applies the rules to `PLUGINS_DIR` and `PLUGIN_OVERRIDES`
+without a database, prints each plugin that would not load, and fails when there
+is one.
+
 ### Configuration Tables
 
 A table your migrations create that holds site configuration (a list of
@@ -928,7 +970,8 @@ fn tap_item_info() -> Vec<ContentTypeDefinition> {
 | Boolean | `FieldType::Boolean` | True/false |
 | Date | `FieldType::Date` | Date value |
 | Email | `FieldType::Email` | Email address |
-| File | `FieldType::File` | File upload |
+| Media | `FieldType::Media` | Media items (images, documents, video, audio): a media item id string, or an array of them when the cardinality is not 1, stored and filtered exactly as a `RecordReference`. `settings.media_types` lists the media types it takes (none for every type) and `settings.image_style` names the image style its images are drawn through. Every write refuses an id that is no media item of an allowed type, of the item's site, that the writer may view. See [The Media field](media.md#the-media-field). Added in 0.108. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
+| File | `FieldType::File` | File upload. **Deprecated** for new fields since 0.108: use `Media`. Its values are written, served and drawn as before for all of 1.x, and the kind is removed in 2.0. A plugin that still declares one compiles with a warning; `#[allow(deprecated)]` on the declaration silences it |
 | Reference | `FieldType::RecordReference(target_type)` | Reference to another item, of one content type |
 | Category reference | `FieldType::CategoryReference(category_id)` | Tags of one category: a JSON array of tag uuid strings, whatever the cardinality. Every write refuses a value that is not a tag of that category. Added in B72 (0.105.0). `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
 | Link | `FieldType::Link` | A hyperlink: `{"uri": "<url>", "title": "<text>", "new_tab": true}`, `title` omitted when empty and `new_tab` omitted when false. `uri` is an absolute `http`/`https` URL or a local path (`/item/<uuid>` included); anything else (`javascript:`, `data:`, `mailto:`, a protocol-relative `//host`) is refused. Since 0.108 a value may name an item in place of an address: `{"target_item": "<uuid>"}`, with the same `title` and `new_tab`. See [Links that name an item](#links-that-name-an-item). Added in B302. `FieldType` is `#[non_exhaustive]`, so a plugin that matches on it needs a `_` arm |
@@ -1676,6 +1719,13 @@ was last changed or, if later, when the newest of those comments was made, so a
 `"sorts": [{"field": "last_activity", "direction": "desc"}]`. Either can be a
 field, a sort or a filter; `last_activity` is returned only when `fields` names
 it.
+
+An item query lists content. `"kinds": ["comment"]` lists comments instead: their
+`host_id` is the item each is on, `created` when it was made and `fields.body` its
+text. The reader gets the comments the item's own page would show them: published,
+on an item they may view, and under no deleted comment. Ask for them alone: beside
+`content` they are left out. A filter or an `exists` on
+`host_id` narrows them to one item, or to the items of one group.
 
 `filter_groups` add `or` (and nested `and`) to a definition, at most three deep.
 Every grouped filter counts toward the 32. Over the plugin's own table,
@@ -2748,6 +2798,10 @@ let affected = host::execute_raw(
 )?;
 ```
 
+A statement that lists content from `item` says `kind = 0`: the indexes that serve
+listings hold no translations, and PostgreSQL uses one only where the statement
+itself leaves them out.
+
 A plugin that lists items it found with `query_raw` must filter them before it
 shows a title, a link or a count: pass the ids to
 `host::visible_items(&ids, "view")`, which returns the ones the current viewer
@@ -3351,6 +3405,27 @@ terms from site-wide vocabularies only. Either way, suggestions go only to a use
 who may edit the field.
 
 ---
+
+### Tags of the site's own vocabularies
+
+The same interface finds and adds tags, in the site's own vocabularies and in
+those of the owners the plugin declares. No plugin reads the tag tables.
+
+```rust
+use trovato_sdk::types::{AddTagRequest, FindTagsRequest};
+
+// By id, slug or label; a label matches whatever its case.
+let tags = host::find_tags(&FindTagsRequest::new("topics").slugs(["rust"]))?;
+// As the acting user. The tag there is, or a new one.
+let added = host::add_tag(&AddTagRequest::new("topics", "Garbage collection"))?;
+let (id, new) = (&added.tag.id, added.created);
+```
+
+Finding needs no permission, as a term's page needs none. Adding is decided as
+the add-term screen decides it: the user holds `administer categories`, or, for
+a vocabulary of the site's own, `create category terms`; else `-93`. The new tag
+is audited, clears the caches and runs `tap_categories_term_insert` as one added on
+the screen does. The workflow stages are never reached.
 
 ## Page builder components
 

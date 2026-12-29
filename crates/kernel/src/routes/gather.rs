@@ -46,7 +46,7 @@ pub fn query_language(state: &AppState, language: &str) -> Option<String> {
 }
 
 /// The plugin that owns `item_translation`.
-const TRANSLATION_PLUGIN: &str = "trovato_content_translation";
+const TRANSLATION_PLUGIN: &str = crate::plugin::names::CONTENT_TRANSLATION;
 
 /// [`query_language`] without the state it reads.
 fn overlay_language(language: &str, default: &str, translation_enabled: bool) -> Option<String> {

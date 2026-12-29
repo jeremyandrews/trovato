@@ -786,7 +786,16 @@ async fn view_item(
     // viewer may fetch, under the rule `/files/{path}` applies, in a fixed
     // number of statements. The rendered fields, `referenced_files` and
     // `referenced_items` all read it.
-    let page = resolve_page(&state, &user, &item.fields, &content_type_fields).await;
+    // Its media likewise, read once from the stage the page reads.
+    let page = resolve_page(
+        &state,
+        &user,
+        Some(item.id),
+        &item.fields,
+        &content_type_fields,
+        stage.as_slice(),
+    )
+    .await;
 
     // Render fields through filter pipeline
     // The item's fields through the display plan and the `full` lens.
@@ -1217,7 +1226,15 @@ pub(crate) async fn render_item_fields(
     viewer: &UserContext,
     request: crate::display::load::Request<'_>,
 ) -> crate::display::load::Rendered {
-    let page = resolve_page(state, viewer, request.fields, request.definitions).await;
+    let page = resolve_page(
+        state,
+        viewer,
+        request.id,
+        request.fields,
+        request.definitions,
+        request.stage.as_slice(),
+    )
+    .await;
     crate::display::load::render(state, viewer, request, &page).await
 }
 
@@ -1243,10 +1260,14 @@ pub(crate) type ReferencedItems = std::collections::HashMap<String, Vec<serde_js
 #[derive(Debug, Default)]
 pub(crate) struct PageResolution {
     /// Every file the page may show the viewer: its own File fields' files
-    /// and its referenced items' files.
+    /// and its referenced items' files; and every media item its Media fields
+    /// and theirs name that the viewer may see, by the media item's id
+    /// ([`crate::content::ItemService::media_for_rows`]).
     pub files: PageFiles,
     /// The `referenced_items` the template reads.
     pub references: ReferencedItems,
+    /// What the page's one read of its media looked for.
+    pub media: crate::content::media_load::PageMedia,
 }
 
 /// Resolve what `fields` point at for `viewer` ([`PageResolution`]), in a
@@ -1261,7 +1282,12 @@ pub(crate) struct PageResolution {
 ///   resolve together in one lookup through the rule `/files/{path}` applies
 ///   ([`crate::content::ItemService::servable_files_by_id`]): a file the
 ///   viewer may not be served is left out, for a referenced item exactly as
-///   for the page's own fields.
+///   for the page's own fields;
+/// - the media items of the page's Media fields and of those items' resolve
+///   together in one statement ([`crate::content::ItemService::media_for_rows`]).
+///
+/// `id` is the page's own item, `None` when it is not saved; `stages` the stages
+/// the page reads its media from, none for Live alone.
 ///
 /// No query is made when no such field has a value. A failed lookup is
 /// logged and resolves nothing, so the page renders without it rather than
@@ -1269,8 +1295,10 @@ pub(crate) struct PageResolution {
 pub(crate) async fn resolve_page(
     state: &AppState,
     viewer: &UserContext,
+    id: Option<Uuid>,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    stages: &[Uuid],
 ) -> PageResolution {
     // The stored ids of each RecordReference field, in field order.
     let reference_fields: Vec<(String, Vec<Uuid>)> = content_type_fields
@@ -1344,7 +1372,7 @@ pub(crate) async fn resolve_page(
     }
     file_ids.sort();
     file_ids.dedup();
-    let files = if file_ids.is_empty() {
+    let mut files = if file_ids.is_empty() {
         PageFiles::new()
     } else {
         let storage = state.files().storage();
@@ -1357,6 +1385,21 @@ pub(crate) async fn resolve_page(
                 PageFiles::new()
             })
     };
+
+    // One more for every media item they name.
+    let mut media_ids: Vec<Uuid> =
+        crate::content::media_field::ids_in(fields, content_type_fields).collect();
+    for item in referenced.values() {
+        media_ids.extend(crate::content::media_field::ids_in(
+            &item.fields,
+            &definitions[&item.item_type],
+        ));
+    }
+    let shown_on: Vec<Uuid> = id.into_iter().chain(referenced.keys().copied()).collect();
+    let mut media = crate::content::media_load::PageMedia::on(stages);
+    media
+        .read(state, viewer, media_ids, &shown_on, &mut files)
+        .await;
 
     // Each viewable target's entry, built once however often it is named.
     let entries: std::collections::HashMap<Uuid, serde_json::Value> = referenced
@@ -1379,12 +1422,17 @@ pub(crate) async fn resolve_page(
         })
         .collect();
 
-    PageResolution { files, references }
+    PageResolution {
+        files,
+        references,
+        media,
+    }
 }
 
 /// One referenced item as the template reads it (see [`ReferencedItems`]):
 /// `{id, title, type, url, files, image, caption, credit}`, its files those of `files` its own
-/// File fields name, in field order.
+/// File and Media fields name, in field order. A media item keeps the alt text
+/// it has: none says its image is decorative.
 fn referenced_item_entry(
     item: &crate::models::Item,
     definitions: &[trovato_sdk::types::FieldDefinition],
@@ -1403,10 +1451,18 @@ fn referenced_item_entry(
         .filter(|a| !a.is_empty());
     let entries: Vec<serde_json::Value> = definitions
         .iter()
-        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
-        .flat_map(|d| crate::content::file_refs::file_field_ids(item.fields.get(&d.field_name)))
-        .filter_map(|id| files.get(&id).cloned())
-        .map(|mut file| {
+        .filter(|d| draws_files(d))
+        .flat_map(|d| {
+            let own_alt = crate::content::media_field::is_media_field(d);
+            crate::content::file_refs::file_field_ids(item.fields.get(&d.field_name))
+                .into_iter()
+                .map(move |id| (id, own_alt))
+        })
+        .filter_map(|(id, own_alt)| Some((files.get(&id).cloned()?, own_alt)))
+        .map(|(mut file, own_alt)| {
+            if own_alt {
+                return file;
+            }
             let file_alt = file
                 .get("alt")
                 .and_then(|v| v.as_str())
@@ -1461,7 +1517,14 @@ fn referenced_item_entry(
     })
 }
 
-/// The File field values of `fields` as a template reads them
+/// Whether `field` names what a page's files hold: a File field's files, or a
+/// Media field's media items.
+fn draws_files(field: &trovato_sdk::types::FieldDefinition) -> bool {
+    crate::content::file_refs::is_file_field(field)
+        || crate::content::media_field::is_media_field(field)
+}
+
+/// The File and Media field values of `fields` as a template reads them
 /// (`referenced_files`): keyed by field name, each the field's servable files
 /// from `files`, in the field's order. A field with none is left out.
 fn files_by_field(
@@ -1471,7 +1534,7 @@ fn files_by_field(
 ) -> std::collections::HashMap<String, Vec<serde_json::Value>> {
     content_type_fields
         .iter()
-        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
+        .filter(|d| draws_files(d))
         .filter_map(|d| {
             let entries: Vec<serde_json::Value> =
                 crate::content::file_refs::file_field_ids(fields.get(&d.field_name))
@@ -1618,6 +1681,7 @@ async fn item_form_page(
         item,
         &action,
         extra,
+        posted,
         preview_html.is_some(),
     )
     .await
@@ -1947,6 +2011,7 @@ async fn create_item(
     // client gets the item as JSON, as it always has.
     if request.posted.is_some() {
         super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
+        super::item_form::flash_hidden_media(&state, &session, &user, &item).await;
         return Ok(saved_landing(
             &state,
             &session,
@@ -1974,7 +2039,7 @@ const LOCK_ENTITY: &str = "item";
 fn edit_locks(state: &AppState) -> Option<&crate::services::content_lock::ContentLockService> {
     state
         .content_lock()
-        .filter(|_| state.is_plugin_enabled("trovato_content_locking"))
+        .filter(|_| state.is_plugin_enabled(crate::plugin::names::CONTENT_LOCKING))
         .map(AsRef::as_ref)
 }
 
@@ -2352,6 +2417,7 @@ async fn update_item(
                 && let Some(content_type) = state.content_types().get(&item.item_type)
             {
                 super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
+                super::item_form::flash_hidden_media(&state, &session, &user, &item).await;
                 return Ok(saved_landing(
                     &state,
                     &session,
@@ -3675,6 +3741,8 @@ mod api_gate_tests {
 }
 
 #[cfg(test)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x.
+#[allow(deprecated)]
 mod tests {
     use super::{PageFiles, referenced_item_entry};
     use serde_json::json;

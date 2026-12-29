@@ -657,10 +657,25 @@ interface vote {
 /// this plugin declared (-90), the id a new machine name (-91 invalid, -92
 /// taken). `list-owned` returns the owner's vocabularies as a JSON array.
 ///
+/// `find-tags` takes `{vocabulary, ids?, slugs?, labels?}` (1,000 names at
+/// most) and returns the tags with one of them as a JSON array of `{id, label,
+/// slug, description}`, by label; a label matches whatever its case. `add-tag`
+/// takes `{vocabulary, label, slug?, description?}` and returns the tag with
+/// `created`; a tag the vocabulary has under that label is returned with
+/// `created` false. Both reach the site's own vocabularies and those of the
+/// owners the plugin declares (-90; -94 when there is none), never the workflow
+/// stages. `add-tag` needs of the acting user what the add-term screen needs:
+/// `administer categories`, or `create category terms` in a vocabulary of the
+/// site's own (-93); a slug another tag has is -115.
+///
 /// Added by B108 in 0.105.0: a new interface; no existing signature changed.
+/// `find-tags` and `add-tag` added by BG172 in 0.108.0; no existing signature
+/// changed.
 interface vocabulary {
     create-owned: func(request-json: string) -> result<string, string>;
     list-owned: func(owner-type: string, owner-id: string) -> result<string, string>;
+    find-tags: func(request-json: string) -> result<string, string>;
+    add-tag: func(request-json: string) -> result<string, string>;
 }
 
 /// Geocoding (B320): an address to coordinates, through the `geo.geocode`
@@ -747,6 +762,10 @@ interface group-api {
     is-member: func(group-id: string) -> result<bool, string>;
     member-roles: func(group-id: string) -> result<string, string>;
     has-permission: func(group-id: string, permission: string) -> result<bool, string>;
+    /// Whether the groups an item is in (or the group it is) let the user `view`,
+    /// `update` or `delete` it, by their rules alone: true where none governs the
+    /// operation. A `tap_item_access` handler may ask it, and no item call.
+    allows: func(item-id: string, operation: string) -> result<bool, string>;
     my-groups: func(offset: u32, limit: u32) -> result<string, string>;
     group-members: func(group-id: string, offset: u32, limit: u32) -> result<string, string>;
     add-relationship: func(group-id: string, request-json: string) -> result<string, string>;

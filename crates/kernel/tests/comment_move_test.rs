@@ -163,11 +163,7 @@ async fn seed_old(pool: &PgPool) -> Old {
     .expect("the root");
     // Without the table's triggers, which fold the whole thread into the item's
     // search vector once for every reply; so `depth` is said here.
-    let mut tx = pool.begin().await.expect("begin");
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *tx)
-        .await
-        .expect("no triggers");
+    let mut tx = common::triggers::begin_without_triggers(pool, &["comment"]).await;
     sqlx::query(
         "INSERT INTO comment (id, item_id, parent_id, author_id, body, status, created, changed, \
          depth) SELECT ('03' || lpad(to_hex(n), 30, '0'))::uuid, $1, $2, $3, 'Reply ' || n, 1, \
@@ -179,7 +175,7 @@ async fn seed_old(pool: &PgPool) -> Old {
     .execute(&mut *tx)
     .await
     .expect("the replies");
-    tx.commit().await.expect("commit the replies");
+    common::triggers::commit_with_triggers(tx, &["comment"]).await;
     sqlx::query("UPDATE comment SET tombstone = true, body = '', subject = NULL WHERE id = $1")
         .bind(id(2, 999))
         .execute(pool)

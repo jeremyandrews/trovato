@@ -204,7 +204,8 @@ async fn moderated_state(
     }
 }
 
-/// Check that every item a record's `Link` field names is one the site has, with
+/// Check that every item a record's `Link` or `Media` field names is one the
+/// site has and the field takes, with
 /// every record of the import stored: a record may name an item a later one
 /// brings. One query for each batch of links.
 ///
@@ -214,17 +215,20 @@ async fn moderated_state(
 pub(crate) async fn verify_links(
     run: &mut Run<'_>,
 ) -> std::result::Result<(), super::ImportFailed> {
-    use crate::content::field_values::{InvalidFieldValues, linkable_items};
+    use crate::content::field_values::{InvalidFieldValues, named_items};
 
     let links = std::mem::take(&mut run.link_targets);
     for batch in links.chunks(1_000) {
         let ids: Vec<Uuid> = batch.iter().map(|(_, link)| link.item).collect();
         let failed = |line: usize, message: String| super::ImportFailed { line, message };
-        let found = linkable_items(&mut run.tx, &ids)
+        let found = named_items(&mut run.tx, &ids)
             .await
             .map_err(|e| failed(batch[0].0, format!("{e:#}")))?;
-        if let Some((line, link)) = batch.iter().find(|(_, link)| !found.contains(&link.item)) {
-            let refusal = InvalidFieldValues(vec![link.refusal()]);
+        let refused = batch
+            .iter()
+            .find_map(|(line, link)| Some((line, link.problem(found.get(&link.item))?)));
+        if let Some((line, problem)) = refused {
+            let refusal = InvalidFieldValues(vec![problem]);
             return Err(failed(*line, refusal.to_string()));
         }
     }
@@ -288,6 +292,15 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     {
         anyhow::bail!(
             "item {} is a comment, which an import does not change",
+            r.id
+        );
+    }
+    if stored
+        .as_ref()
+        .is_some_and(|s| s.kind == crate::content::kind::TRANSLATION_CODE)
+    {
+        anyhow::bail!(
+            "item {} is a translation, which an import writes with the item it is of",
             r.id
         );
     }

@@ -15,5 +15,5 @@ weight = 0
 # the logging import on its error paths. The suite also loads a renamed copy of
 # this plugin with `item_background` removed, to see the refusal.
 [capabilities]
-host_interfaces = ["logging", "item-api", "query", "variables"]
+host_interfaces = ["logging", "item-api", "query", "group-api", "variables"]
 item_background = true

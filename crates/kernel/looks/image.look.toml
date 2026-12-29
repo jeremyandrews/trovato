@@ -1,6 +1,6 @@
 # The `image` look (docs/design/display.md, section 2).
 label = "Image"
-accepts = ["file"]
+accepts = ["file", "media"]
 
 [[settings]]
 name = "image_style"

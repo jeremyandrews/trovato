@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! `common::SiteLock`: a turn taken with `hold_while` is the turn of any code
-//! that runs inside it, and the advisory lock is free again when it ends.
+//! that runs inside it, and the advisory lock is free again when it ends. A plugin's
+//! status turn (`common::plugin_turns`) is such a lock, and puts the row back.
 
 mod common;
 
@@ -113,4 +114,86 @@ fn an_exclusive_request_inside_hold_shared_while_is_rejected_not_deadlocked() {
         lock.hold_while(async {}).await;
         assert!(free_elsewhere(lock.name()).await);
     });
+}
+
+/// The stored status of `plugin`, `None` without a row.
+async fn status_of(db: &sqlx::PgPool, plugin: &str) -> Option<i16> {
+    sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
+        .bind(plugin)
+        .fetch_optional(db)
+        .await
+        .expect("read the plugin status")
+}
+
+/// Two apps built at once each enable a plugin and put its row back: whatever
+/// the row was (absent, off or on), it is that again when both are done, and
+/// neither build ever sees the plugin off after enabling it.
+#[test]
+fn builds_that_enable_a_plugin_at_once_leave_its_row_as_it_was() {
+    run_test(async {
+        let db = common::shared_app().await.db.clone();
+        for was in [None, Some(0_i16), Some(1_i16)] {
+            // A name of this test's own: no plugin has it, so nothing loads it.
+            let plugin: &'static str =
+                Box::leak(common::owned_name("plugin_turns_test").into_boxed_str());
+            let cleanup = db.clone();
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                    .bind(plugin)
+                    .execute(&cleanup)
+                    .await;
+            });
+            if let Some(status) = was {
+                trovato_kernel::plugin::status::install_plugin(&db, plugin, "1.0.0")
+                    .await
+                    .unwrap();
+                trovato_kernel::plugin::status::set_status(&db, plugin, status)
+                    .await
+                    .unwrap();
+            }
+            let builds: Vec<_> = (0..2)
+                .map(|_| {
+                    let (handle, db) = (common::shared_runtime_handle(), db.clone());
+                    // As a target builds its app: on a thread of its own.
+                    std::thread::spawn(move || {
+                        handle.block_on(common::plugin_turns::in_plugin_status_turns_put_back(
+                            &[plugin],
+                            async {
+                                trovato_kernel::plugin::status::install_plugin(
+                                    &db, plugin, "1.0.0",
+                                )
+                                .await
+                                .unwrap();
+                                for _ in 0..20 {
+                                    tokio::task::yield_now().await;
+                                    assert_eq!(status_of(&db, plugin).await, Some(1));
+                                }
+                            },
+                        ));
+                    })
+                })
+                .collect();
+            for build in builds {
+                build.join().expect("a build saw its plugin off");
+            }
+            assert_eq!(status_of(&db, plugin).await, was, "the row as it was");
+        }
+    });
+}
+
+/// `boot_with_plugins_enabled` and the targets that take its lock themselves
+/// (`plugin_turns::PLUGIN_BOOT_ADVISORY_KEY`) use one advisory key.
+#[test]
+fn the_boot_lock_has_one_key() {
+    let fixture = include_str!("../../kernel-test-common/src/lib.rs");
+    let literal = fixture
+        .split("const BOOT_PLUGIN_LOCK: i64 = 0x")
+        .nth(1)
+        .and_then(|rest| rest.split(';').next())
+        .expect("the boot helper's key")
+        .replace('_', "");
+    assert_eq!(
+        i64::from_str_radix(&literal, 16).expect("a hexadecimal key"),
+        common::plugin_turns::PLUGIN_BOOT_ADVISORY_KEY
+    );
 }

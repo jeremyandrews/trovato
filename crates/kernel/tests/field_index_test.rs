@@ -1116,12 +1116,13 @@ async fn a_save_during_the_fill_keeps_its_value() {
     let pool = site.pool.clone();
     let drain = tokio::spawn(async move { field_index::drain_with(&pool, 0).await });
     let mut waited = 0;
+    let mut watch = trovato_test_utils::login_role::activity_watcher(&site.pool).await;
     loop {
         let fill_waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
              AND query LIKE 'UPDATE item SET filter_values%')",
         )
-        .fetch_one(&site.pool)
+        .fetch_one(&mut watch)
         .await
         .unwrap();
         if fill_waiting {
@@ -1147,6 +1148,50 @@ async fn a_save_during_the_fill_keeps_its_value() {
         .await
         .unwrap();
     assert_eq!(matching(&site.gather, "note", "saved").await, vec![id]);
+}
+
+/// While PostgreSQL builds an index, the admin page shows PostgreSQL's own phase
+/// of the build, also when the kernel acts as an owner role it did not log in as:
+/// PostgreSQL shows another session's progress only to the role that logged in.
+#[tokio::test]
+async fn a_build_shows_postgresqls_own_phase() {
+    let site = site("field_index_phase").await;
+    site.build_indexes().await;
+    site.set_note_filterable(Some(true)).await;
+    field_index::reconcile_with(&site.pool, &site.types.list(), &HashSet::new())
+        .await
+        .unwrap();
+
+    // The build waits for this open write before it reads the table.
+    let mut write = site.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, language) \
+         VALUES (gen_random_uuid(), $1, 'Open', '00000000-0000-0000-0000-000000000000', 1, \
+                 1800000000, 1800000000, '{}', 'en')",
+    )
+    .bind(TYPE)
+    .execute(&mut *write)
+    .await
+    .unwrap();
+    let pool = site.pool.clone();
+    let drain = tokio::spawn(async move { field_index::drain_with(&pool, 0).await });
+    let mut seen = HashSet::new();
+    let mut waited = 0;
+    while !seen.contains("waiting for writers before build") {
+        waited += 1;
+        assert!(waited < 600, "no phase of PostgreSQL's in {seen:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rows = field_index::statuses(&site.pool, TYPE).await.unwrap();
+        seen.extend(rows.into_iter().filter_map(|row| row.phase));
+    }
+    write.rollback().await.unwrap();
+    drain.await.unwrap().unwrap();
+    let rows = field_index::statuses(&site.pool, TYPE).await.unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.state == "ready" && row.phase.is_none()),
+        "{rows:?}"
+    );
 }
 
 /// An unmarked field's index and copy stay whole until its drop runs, a

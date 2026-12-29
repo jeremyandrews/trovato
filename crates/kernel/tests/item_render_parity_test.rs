@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! The item page's HTML, pinned as golden snapshots (B478c).
 //!
 //! The item page moved from `render_item_fields`, which wrote HTML strings

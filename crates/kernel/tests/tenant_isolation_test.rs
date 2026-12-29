@@ -617,15 +617,12 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     // tenant: it stands for a vocabulary every site uses, B's tag in it is
     // still B's alone.
     // `item_revision` rows are immutable to a normal session (a trigger
-    // refuses every update), so the move runs as a replica session, which
-    // skips that trigger, in one transaction of its own.
+    // refuses every update), so the move runs with the triggers off, in one
+    // transaction of its own.
     // The rows are written as `author` and move to B as B's own account.
     let b_author = app.account_on(tenant, author).await;
-    let mut tx = app.db.begin().await.expect("begin move onto B");
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *tx)
-        .await
-        .expect("replica session");
+    let mut tx =
+        common::triggers::begin_without_triggers(&app.db, &["item", "item_revision"]).await;
     for sql in [
         "UPDATE item SET tenant_id = $1, created = $3, changed = $3 WHERE id = $2",
         "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2 AND $3 > 0",
@@ -661,7 +658,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .execute(&mut *tx)
         .await
         .expect("second revision current");
-    tx.commit().await.expect("commit move onto B");
+    common::triggers::commit_with_triggers(tx, &["item", "item_revision"]).await;
     sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
         .bind(tenant)
         .bind(&category)
@@ -6429,6 +6426,63 @@ fn the_static_index_queue_is_emptied_where_the_index_is_off() {
             .execute(&mut *turn)
             .await
             .expect("give the discard's turn back");
+    });
+}
+
+/// The queue is emptied around a row that another transaction is writing, which
+/// stays for the next cycle. Waiting for it is a deadlock when that transaction
+/// then asks for a row the discard has taken, as the delete of a site's items does.
+#[test]
+fn emptying_the_static_index_queue_waits_for_no_one() {
+    run_test(async {
+        let app = host_app();
+        let ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let (db, cleanup) = (app.db.clone(), ids.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&cleanup)
+                .execute(&db)
+                .await;
+        });
+        // One discard at a time, as in the test above. Of the transaction, so a
+        // failure here gives the turn back.
+        let mut turn = app.db.begin().await.expect("a transaction for the turn");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind("tenant_isolation_test static index discard")
+            .execute(&mut *turn)
+            .await
+            .expect("take the discard's turn");
+        sqlx::query(
+            "INSERT INTO search_index_queue (item_id, op, reason) \
+             SELECT id, 2, 'item' FROM unnest($1::uuid[]) AS q(id)",
+        )
+        .bind(&ids)
+        .execute(&app.db)
+        .await
+        .expect("queue three deleted items");
+        let mut writing = app.db.begin().await.expect("another transaction");
+        sqlx::query("UPDATE search_index_queue SET op = 1 WHERE item_id = $1")
+            .bind(ids[1])
+            .execute(&mut *writing)
+            .await
+            .expect("hold one of them");
+        // The limit only ends a discard that waits for the row held here.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            trovato_kernel::cron::discard_static_index_queue(&app.db),
+        )
+        .await
+        .expect("the discard waited for a row another transaction holds")
+        .expect("empty the queue");
+        writing.commit().await.expect("finish the other write");
+        let left: Vec<Uuid> =
+            sqlx::query_scalar("SELECT item_id FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&app.db)
+                .await
+                .expect("read the queue");
+        assert_eq!(left, [ids[1]], "the one that was being written");
+        turn.commit().await.expect("give the discard's turn back");
     });
 }
 
@@ -13603,54 +13657,60 @@ static MAIL_APP: std::sync::OnceLock<MailFixture> = std::sync::OnceLock::new();
 static MAIL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A host mode app that mails through a sink, with the mail plugin installed
-/// (a catalogue plugin is `required` by default: it runs on every blog).
+/// (a catalogue plugin is `required` by default: it runs on every blog). Its
+/// row is put back once the app is built; a test that needs it there takes it
+/// with [`hold_mail_plugin`].
 fn mail_fixture() -> &'static MailFixture {
     MAIL_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(async {
-                trovato_test_utils::env::load_dotenv();
-                let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-                common::ensure_database_migrated(&database_url).await;
-                let pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(2)
-                    .connect(&database_url)
-                    .await
-                    .expect("connect for fixture setup");
-                trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
-                    .await
-                    .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
-                pool.close().await;
-                let sink = SmtpSink::start().await;
-                let port = sink.port;
-                let app = TestApp::with_config(move |config| {
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                    if std::env::var_os("PLUGINS_DIR").is_none() {
-                        config.plugins_dirs = vec![common::project_root().join("plugins")];
+            handle.block_on(common::plugin_turns::in_plugin_status_turns_put_back(
+                &[MAIL_PLUGIN],
+                async {
+                    trovato_test_utils::env::load_dotenv();
+                    let database_url =
+                        std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                    common::ensure_database_migrated(&database_url).await;
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(2)
+                        .connect(&database_url)
+                        .await
+                        .expect("connect for fixture setup");
+                    trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
+                        .await
+                        .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
+                    pool.close().await;
+                    let sink = SmtpSink::start().await;
+                    let port = sink.port;
+                    let app = TestApp::with_config(move |config| {
+                        config.runtime.tenant_resolution = TenantResolution::Host;
+                        config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                        config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        if std::env::var_os("PLUGINS_DIR").is_none() {
+                            config.plugins_dirs = vec![common::project_root().join("plugins")];
+                        }
+                        // Beside the other apps of this file in two processes at once,
+                        // a small pool keeps the database under its connection limit.
+                        config.database_max_connections = 3;
+                        config.smtp_host = Some("127.0.0.1".to_string());
+                        config.smtp_port = port;
+                        config.smtp_encryption = "none".to_string();
+                        config.smtp_from_email = "no-reply@bg39.example.test".to_string();
+                        // A public address, so account mail is sent on a blog's host.
+                        config.site_url = format!("http://{NETWORK_HOST}");
+                        config.runtime.site_url = format!("http://{NETWORK_HOST}");
+                    })
+                    .await;
+                    let network_name = trovato_kernel::models::SiteConfig::site_name(&app.db)
+                        .await
+                        .expect("the network's name");
+                    MailFixture {
+                        app,
+                        sink,
+                        network_name,
                     }
-                    // Beside the other apps of this file in two processes at once,
-                    // a small pool keeps the database under its connection limit.
-                    config.database_max_connections = 3;
-                    config.smtp_host = Some("127.0.0.1".to_string());
-                    config.smtp_port = port;
-                    config.smtp_encryption = "none".to_string();
-                    config.smtp_from_email = "no-reply@bg39.example.test".to_string();
-                    // A public address, so account mail is sent on a blog's host.
-                    config.site_url = format!("http://{NETWORK_HOST}");
-                    config.runtime.site_url = format!("http://{NETWORK_HOST}");
-                })
-                .await;
-                let network_name = trovato_kernel::models::SiteConfig::site_name(&app.db)
-                    .await
-                    .expect("the network's name");
-                MailFixture {
-                    app,
-                    sink,
-                    network_name,
-                }
-            })
+                },
+            ))
         })
         .join()
         .expect("mail fixture init thread panicked")
@@ -13658,10 +13718,13 @@ fn mail_fixture() -> &'static MailFixture {
 }
 
 /// Hold the mail plugin's catalogue row against every other process for the
-/// whole test: install it (it may have been removed or disabled by a copy of
-/// this binary that finished first) and put the row back as found at the end.
+/// whole test: install it ([`mail_fixture`] and every other target that uses
+/// the plugin leave it as they found it, or off) and put the row back as found
+/// at the end.
 async fn hold_mail_plugin(db: &sqlx::PgPool) {
-    common::hold_across_processes(db, "tenant_isolation_test:mail_plugin").await;
+    common::plugin_turns::plugin_status_turn(MAIL_PLUGIN)
+        .hold()
+        .await;
     let prior: Option<(i16,)> = sqlx::query_as("SELECT status FROM plugin_status WHERE name = $1")
         .bind(MAIL_PLUGIN)
         .fetch_optional(db)

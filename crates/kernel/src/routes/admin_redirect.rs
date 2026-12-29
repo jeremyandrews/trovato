@@ -825,5 +825,5 @@ pub fn api() -> super::api::ApiRoutes {
             api_delete_redirect,
             doc("Delete a redirect"),
         )
-        .plugin("trovato_redirects")
+        .plugin(crate::plugin::names::REDIRECTS)
 }

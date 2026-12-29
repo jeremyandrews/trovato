@@ -187,13 +187,24 @@ impl SourceRule {
 /// string anywhere in it is that item's id, in any form a uuid is written in.
 fn shown_by_use(media: &str, file: &str, reading: Reading) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM {items} WHERE w.id = {media} AND w.status = 1 \
-           AND w.stage_id = {live} AND NOT EXISTS (SELECT 1 FROM group_relationship wg \
-             WHERE wg.target_type = 'item' AND wg.target_id = w.id AND wg.kind = 'content')) \
+        "(EXISTS (SELECT 1 FROM {items} WHERE w.id = {media} AND {open}) \
           OR NOT {names})",
         items = reading.items("w", file),
-        live = live_stage(),
+        open = shown_to_readers("w"),
         names = names_uuid("item.fields -> r.field", media),
+    )
+}
+
+/// The media item row `media` is one every reader of an item naming it may see:
+/// published, on Live, and in no group. What the `Media` field's formatter asks
+/// too ([`crate::content::media_load`]), so a page and its files agree.
+pub(crate) fn shown_to_readers(media: &str) -> String {
+    format!(
+        "({media}.status = 1 AND {media}.stage_id = {live} \
+          AND NOT EXISTS (SELECT 1 FROM group_relationship wg \
+             WHERE wg.target_type = 'item' AND wg.target_id = {media}.id \
+             AND wg.kind = 'content'))",
+        live = live_stage(),
     )
 }
 
@@ -208,9 +219,15 @@ pub(crate) fn names_uuid(value: &str, id: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM jsonb_path_query({value}, '$.** ? (@.type() == \"string\")') v \
          WHERE CASE WHEN length(btrim(v #>> '{{}}', E' \\t\\n\\r')) <= {UUID_TEXT_MAX} \
-           THEN lower(regexp_replace(v #>> '{{}}', '[{{}}[:space:]-]|urn:uuid:', '', 'gi')) \
-                = replace({id}::text, '-', '') ELSE FALSE END)"
+           THEN {bare} = replace({id}::text, '-', '') ELSE FALSE END)",
+        bare = uuid_text("v #>> '{}'"),
     )
+}
+
+/// The text `text` with all but the digits of a uuid left out, whatever form it
+/// is written in ([`names_uuid`]): 32 hexadecimal digits when it is one.
+pub(crate) fn uuid_text(text: &str) -> String {
+    format!("lower(regexp_replace({text}, '[{{}}[:space:]-]|urn:uuid:', '', 'gi'))")
 }
 
 /// The items whose values use the media item `media` as the file row `file`

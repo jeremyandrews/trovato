@@ -666,18 +666,14 @@ fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
             None,
         )
         .await;
-        let mut tx = app.db.begin().await.unwrap();
-        sqlx::query("SET LOCAL session_replication_role = replica")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        let mut tx = common::triggers::begin_without_triggers(&app.db, &["menu_link"]).await;
         sqlx::query("UPDATE menu_link SET parent_id = $2 WHERE id = $1")
             .bind(child)
             .bind(parent)
             .execute(&mut *tx)
             .await
             .unwrap();
-        tx.commit().await.unwrap();
+        common::triggers::commit_with_triggers(tx, &["menu_link"]).await;
         let key = format!("menu_link:{parent}");
 
         for preview in [true, false] {

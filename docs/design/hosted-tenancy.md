@@ -306,7 +306,7 @@ row an operator can change once parts S4 to S11 land.
 | Stock templates | `TEMPLATES_DIR`, plugin `templates/`, `theme/engine.rs` `ThemeEngine` | operator | one Tera set for the install | V24 |
 | Static files | `STATIC_DIR`, `routes/static_files.rs` `serve_static` | operator | one tree for the install; plugin files filtered by `active_here`; a site's own images and documents are the row above | V24 |
 | Members' data exports | `services/data_export.rs` (`local://data-export/{random}/part-N.zip`) | site (not exported) | outside the site's prefix; a move expires the site's export jobs and their archives first (S28) | - |
-| Plugin code | `PLUGINS_DIR` | operator | the catalogue | - |
+| Plugin code | `PLUGINS_DIR`, `PLUGIN_OVERRIDES` | operator | the catalogue | - |
 | Static search index | `PAGEFIND_OUTPUT_DIR` | site (rebuilt) | one bundle; off in `host` mode | V16 |
 | Data directory | `DATA_DIR` | operator | writable scratch | - |
 

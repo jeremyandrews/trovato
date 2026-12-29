@@ -12,7 +12,7 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::kind::{COMMENT_CODE, TAG_CODE};
+use super::kind::{COMMENT_CODE, TAG_CODE, translatable};
 use super::{ItemTranslation, TranslationRefused};
 use crate::models::Item;
 
@@ -123,6 +123,8 @@ pub fn refusal(
         // Nor is a tag yet: a translation would be a label no term tap heard
         // of, and a tag of `category_tag` has none.
         Some(TranslationRefused::Denied)
+    } else if !translatable(original.kind) {
+        Some(TranslationRefused::Kind)
     } else if !known {
         Some(TranslationRefused::Language)
     } else if original.language == language {

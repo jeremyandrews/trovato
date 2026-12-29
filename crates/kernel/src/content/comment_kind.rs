@@ -49,7 +49,7 @@
 //! hides every reply at once, and the replies go in batches from the kernel
 //! queue ([`QUEUE_PLUGIN`], `CronService::drain_comment_deletes`).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,7 @@ const MAX_MOVED_KEY: usize = 2_600;
 const MAX_ROUNDS: usize = 10;
 
 /// The reserved queue owner of the deletes a request leaves behind.
-pub const QUEUE_PLUGIN: &str = "__kernel_comment_delete";
+pub const QUEUE_PLUGIN: &str = crate::plugin::names::KERNEL_COMMENT_DELETE;
 /// The one queue of [`QUEUE_PLUGIN`].
 pub const QUEUE_NAME: &str = "comment_delete";
 
@@ -1683,7 +1683,7 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(None),
             )
             .await;
         match checked {
@@ -1723,7 +1723,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(None),
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -1755,7 +1755,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(None),
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -2110,7 +2110,7 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
-                LinkTargets::Now,
+                LinkTargets::Now(Some(user)),
             )
             .await?;
         let refs = input.fields.is_some().then_some(&refs);
@@ -2335,6 +2335,51 @@ impl ItemService {
             return Ok(ThreadPage::default());
         }
         read_thread(&self.inner.pool, host.id, order, after, limit).await
+    }
+
+    /// The comments of `ids` on an item `user` may view, with every comment
+    /// above them there: what [`Self::comment_access_facts`] reads to view one,
+    /// in one statement and one batch of access decisions for all of them.
+    ///
+    /// # Errors
+    ///
+    /// A statement's failure.
+    pub(super) async fn comments_on_viewable(
+        &self,
+        ids: &[Uuid],
+        user: &UserContext,
+    ) -> Result<HashSet<Uuid>> {
+        let on: Vec<(Uuid, Uuid)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT c.id, c.host_id FROM item c WHERE c.id = ANY($1) AND c.kind = {COMMENT_CODE} \
+             AND c.host_id IS NOT NULL AND c.thread IS NOT NULL{} AND (strpos(c.thread, '.') = 0 OR \
+             (SELECT count(*) FROM item a WHERE a.host_id = c.host_id AND a.kind = {COMMENT_CODE} \
+             AND a.thread >= split_part(c.thread, '.', 1) AND a.thread < c.thread \
+             AND starts_with(c.thread, a.thread || '.')) \
+             = length(c.thread) - length(replace(c.thread, '.', '')))",
+            crate::tenant_scope::sql_filter("c.tenant_id")
+        )))
+        .bind(ids)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to read the items comments are on")?;
+        let mut hosts: Vec<Uuid> = on.iter().map(|(_, host)| *host).collect();
+        hosts.sort_unstable();
+        hosts.dedup();
+        let mut hosts = self.load_many(&hosts).await?;
+        // Only an item with a page of its own takes comments.
+        hosts.retain(|h| stands_alone(h.kind));
+        let facts = self.access_facts_batch(&hosts, "view", user).await?;
+        let open: HashSet<Uuid> = hosts
+            .iter()
+            .zip(&facts)
+            .filter(|(_, facts)| crate::access::decide_item_access(facts).allowed)
+            .map(|(host, _)| host.id)
+            .collect();
+        Ok(on
+            .into_iter()
+            .filter(|(_, host)| open.contains(host))
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// What the comment rule reads of comment `item` beyond the item itself:

@@ -202,6 +202,8 @@ pub fn map_field_type(
                 ));
             }
             Outcome::Mapped {
+                // A Drupal file field's values are file ids, not media items.
+                #[allow(deprecated)]
                 field_type: FieldType::File,
                 settings: json!({}),
                 notes,

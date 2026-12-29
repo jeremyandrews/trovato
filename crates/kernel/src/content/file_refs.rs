@@ -103,15 +103,18 @@ pub(crate) fn extract_file_references(
 }
 
 /// The file ids one File field's value holds, in the field's order and
-/// without repeats: a uuid string, or an array of them. Anything else names
-/// no file. What the reference index and a file lookup read.
+/// without repeats ([`distinct_uuids`]). What the reference index and a file
+/// lookup read.
 pub(crate) fn file_field_ids(value: Option<&serde_json::Value>) -> Vec<Uuid> {
-    let mut ids: Vec<Uuid> = Vec::new();
-    for id in file_field_values(value) {
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
-    }
+    distinct_uuids(value)
+}
+
+/// The uuids a reference field's value holds ([`uuid_values`]), each once, in
+/// order. A field may hold any number of them, so the time taken grows with it.
+pub(crate) fn distinct_uuids(value: Option<&serde_json::Value>) -> Vec<Uuid> {
+    let mut ids = uuid_values(value);
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    ids.retain(|id| seen.insert(*id));
     ids
 }
 
@@ -137,6 +140,14 @@ pub(crate) fn uuid_values(value: Option<&serde_json::Value>) -> Vec<Uuid> {
         .collect()
 }
 
+/// Whether `field` is a `File` field. The one place the kernel asks: `File` is
+/// deprecated for new fields (use `Media`), and its values are read, served and
+/// drawn as ever for all of 1.x.
+#[allow(deprecated)]
+pub(crate) fn is_file_field(field: &FieldDefinition) -> bool {
+    matches!(field.field_type, FieldType::File)
+}
+
 /// Every file id the File fields of `fields` name, sorted and without
 /// repeats, given the item type's field definitions. Only File fields are
 /// read: unlike [`extract_file_references`], no string is scanned for file
@@ -147,7 +158,7 @@ pub(crate) fn file_field_ids_in(
 ) -> Vec<Uuid> {
     let ids: BTreeSet<Uuid> = definitions
         .iter()
-        .filter(|d| matches!(d.field_type, FieldType::File))
+        .filter(|d| is_file_field(d))
         .flat_map(|d| file_field_values(fields.get(&d.field_name)))
         .collect();
     ids.into_iter().collect()
@@ -373,10 +384,7 @@ pub(crate) fn remove_erased_references(
     let Some(map) = fields.as_object_mut() else {
         return;
     };
-    for definition in definitions
-        .iter()
-        .filter(|d| matches!(d.field_type, FieldType::File))
-    {
+    for definition in definitions.iter().filter(|d| is_file_field(d)) {
         let Some(value) = map.get_mut(&definition.field_name) else {
             continue;
         };
@@ -394,8 +402,22 @@ pub(crate) fn remove_erased_references(
 }
 
 #[cfg(test)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x.
+#[allow(deprecated)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_uuids_keeps_the_first_of_each_in_order() {
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        assert_eq!(
+            distinct_uuids(Some(&serde_json::json!([b, a, b, "x", 3]))),
+            [b, a]
+        );
+        assert_eq!(distinct_uuids(Some(&serde_json::json!(a.to_string()))), [a]);
+        assert!(distinct_uuids(Some(&serde_json::json!(null))).is_empty());
+        assert!(distinct_uuids(None).is_empty());
+    }
 
     #[test]
     fn extracts_local_uri_from_file_field() {

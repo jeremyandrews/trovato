@@ -255,12 +255,32 @@ const RESERVED_PATH: &str = "the path is under a kernel reserved prefix and not 
 /// prefix)`. Each plugin keeps these and nothing else; every other plugin
 /// path under a reserved prefix has to sit under a segment naming its plugin
 /// ([`names_plugin`]). The inventory is in the B364 pull request.
-const RESERVED_GRANTS: &[(&str, &str)] = &[
-    ("trovato_book", "/admin/structure/books"),
-    ("trovato_groups", "/admin/structure/group-types"),
-    ("trovato_oidc_login", "/admin/config/external-login"),
-    ("test_plugin_api", "/admin/tpa"),
+pub(crate) const RESERVED_GRANTS: &[(&str, &str)] = &[
+    (crate::plugin::names::BOOK, "/admin/structure/books"),
+    (crate::plugin::names::GROUPS, "/admin/structure/group-types"),
+    (
+        crate::plugin::names::OIDC_LOGIN,
+        "/admin/config/external-login",
+    ),
+    (crate::plugin::names::TEST_PLUGIN_API, "/admin/tpa"),
 ];
+
+/// Why a route named for a shipped plugin is skipped.
+const SHIPPED_PATH: &str = "the path is named for a plugin that ships with Trovato and runs here";
+
+/// Whether a segment of `path` names `plugin` only as the short name of a
+/// shipped plugin in `menus` (`locale` for `trovato_locale`): under a kernel
+/// reserved prefix the path is then the shipped plugin's.
+fn names_shipped_plugin(menus: &[MenuDefinition], plugin: &str, path: &str) -> bool {
+    use crate::plugin::names;
+    !names::is_bundled_only(plugin)
+        && crate::services::reserved_path::is_reserved_path(path)
+        && menus.iter().any(|menu| {
+            names::BUNDLED_PREFIXES
+                .iter()
+                .any(|prefix| menu.plugin.strip_prefix(prefix) == Some(plugin))
+        })
+}
 
 /// Whether `path` (declared or axum syntax) is `prefix` or below it.
 fn under(path: &str, prefix: &str) -> bool {
@@ -290,7 +310,9 @@ fn names_plugin(plugin: &str, path: &str) -> bool {
 /// Nothing under `/user` is a plugin's: the kernel's account routes live
 /// there. Under another prefix [`crate::services::reserved_path`] reserves
 /// (`/admin`, `/api` and the rest), a plugin path is served only under a
-/// segment naming the plugin, or when [`RESERVED_GRANTS`] grants it. A path
+/// segment naming the plugin, or when [`RESERVED_GRANTS`] grants it. The
+/// segments of a granted prefix are the grantee's: they name no other plugin
+/// (`books` does not get `/admin/structure/books`). A path
 /// the kernel itself serves is skipped before this, by the kernel probe.
 fn reserved_reason(menu: &MenuDefinition, path: &str) -> Option<&'static str> {
     // `/{section}/x` matches `/user/x` and `/admin/x` as well as a free path,
@@ -307,14 +329,17 @@ fn reserved_reason(menu: &MenuDefinition, path: &str) -> Option<&'static str> {
     if !crate::services::reserved_path::is_reserved_path(path) {
         return None;
     }
-    let granted = RESERVED_GRANTS
+    let grant = RESERVED_GRANTS
         .iter()
-        .any(|(plugin, prefix)| *plugin == menu.plugin && under(path, prefix));
-    if granted || names_plugin(&menu.plugin, path) {
-        None
-    } else {
-        Some(RESERVED_PATH)
-    }
+        .find(|(_, prefix)| under(path, prefix));
+    let own = match grant {
+        Some((plugin, _)) if *plugin == menu.plugin => true,
+        Some((_, prefix)) => {
+            names_plugin(&menu.plugin, path.strip_prefix(prefix).unwrap_or_default())
+        }
+        None => names_plugin(&menu.plugin, path),
+    };
+    if own { None } else { Some(RESERVED_PATH) }
 }
 
 /// Why a route axum refuses beside the gather, feed and vocabulary routes is
@@ -873,6 +898,10 @@ pub fn served_api_entries(
         // OpenAPI document, a site's enabling) sees the same routes.
         if let Some(reason) = reserved_reason(menu, &declared) {
             skipped.push((menu, reason));
+            continue;
+        }
+        if names_shipped_plugin(menus, &menu.plugin, &declared) {
+            skipped.push((menu, SHIPPED_PATH));
             continue;
         }
         let shape = route_shape(&declared);
@@ -3839,6 +3868,47 @@ mod tests {
             assert!(shapes_shared_with(&menus, "trovato_book", &built.skipped).is_empty());
             assert!(shapes_shared_with(&menus, "trovato_widgets", &built.skipped).is_empty());
         }
+    }
+
+    /// A plugin called by the short name of a shipped one, or by a word in
+    /// its path, gets none of its reserved paths (B366).
+    #[test]
+    fn a_bare_name_takes_no_shipped_plugins_path() {
+        for (plugin, path) in [
+            ("books", "/admin/structure/books/:book"),
+            ("group_types", "/admin/structure/group-types"),
+            ("external_login", "/admin/config/external-login/:provider"),
+        ] {
+            let menu = declared(plugin, "POST", path);
+            assert_eq!(
+                reserved_reason(&menu, path),
+                Some(RESERVED_PATH),
+                "{plugin}"
+            );
+        }
+        // Its own segment below a granted prefix is still its own.
+        let path = "/admin/structure/books/widgets";
+        assert_eq!(
+            reserved_reason(&declared("widgets", "GET", path), path),
+            None
+        );
+
+        let path = "/admin/config/content/doc-ingest";
+        let shipped = declared("trovato_doc_ingest", "GET", path);
+        let bare = declared("doc_ingest", "GET", path);
+        let free = declared("doc_ingest", "GET", "/doc-ingest");
+        let menus = [bare.clone(), shipped, free];
+        let (served, skipped) = served_api_entries(&menus);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].1, SHIPPED_PATH);
+        let serving: Vec<&str> = served
+            .iter()
+            .flat_map(|entry| &entry.entries)
+            .map(|menu| menu.plugin.as_str())
+            .collect();
+        assert_eq!(serving, ["trovato_doc_ingest", "doc_ingest"]);
+        // Where the shipped plugin does not run the path is the other's.
+        assert!(served_api_entries(&[bare]).1.is_empty());
     }
 
     /// Every in tree plugin route under a reserved prefix today is served:

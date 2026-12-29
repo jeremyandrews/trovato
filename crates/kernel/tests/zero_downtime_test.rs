@@ -320,6 +320,9 @@ async fn migrate(
 /// that try and which holds no advisory lock (or one blocked on a lock).
 async fn advisory_locks(database_url: &str) -> (i64, i64) {
     let mut conn = PgConnection::connect(database_url).await.unwrap();
+    trovato_test_utils::login_role::act_as_login_role(&mut conn)
+        .await
+        .unwrap();
     let row: (i64, i64) = sqlx::query_as(
         "WITH here AS (SELECT oid FROM pg_database WHERE datname = current_database()), \
               holders AS (SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND granted \
@@ -943,12 +946,13 @@ async fn lock_timeout_applies_to_the_migrations() {
         .unwrap();
     // Stuck on the table lock, not merely slow to start ...
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut watch = trovato_test_utils::login_role::activity_watcher(db.pool()).await;
     loop {
         let blocked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND wait_event_type = 'Lock'",
         )
-        .fetch_one(db.pool())
+        .fetch_one(&mut watch)
         .await
         .unwrap();
         if blocked > 0 {
@@ -2584,6 +2588,9 @@ async fn migrate_behind_a_reader(
 /// a read queued more than 1.5 s behind the migration fails on `lock_timeout`.
 async fn slowest_read(url: &str, window: Duration) -> Duration {
     let mut conn = PgConnection::connect(url).await.unwrap();
+    trovato_test_utils::login_role::act_as_login_role(&mut conn)
+        .await
+        .unwrap();
     sqlx::query("SET lock_timeout = '1500ms'")
         .execute(&mut conn)
         .await
@@ -2712,6 +2719,9 @@ async fn backend_pid(conn: &mut PgConnection) -> i32 {
 /// Wait until a statement starting with `statement` waits for a lock.
 async fn wait_until_blocked(url: &str, statement: &str) {
     let mut conn = PgConnection::connect(url).await.unwrap();
+    trovato_test_utils::login_role::act_as_login_role(&mut conn)
+        .await
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -2900,12 +2910,13 @@ async fn a_no_transaction_migration_is_not_watched() {
             .map(|applied| (applied, lock))
     });
     let mut most = 0;
+    let mut watch = trovato_test_utils::login_role::activity_watcher(db.pool()).await;
     while !run.is_finished() {
         let connections: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND application_name = 'b551_unwatched'",
         )
-        .fetch_one(db.pool())
+        .fetch_one(&mut watch)
         .await
         .unwrap();
         most = most.max(connections);

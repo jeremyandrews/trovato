@@ -1574,7 +1574,8 @@ pub(crate) async fn opens_for(
     viewer: &crate::tap::UserContext,
     id: Uuid,
 ) -> bool {
-    state.is_plugin_enabled("trovato_comments") && viewable_comment(state, viewer, id).await.is_ok()
+    state.is_plugin_enabled(crate::plugin::names::COMMENTS)
+        && viewable_comment(state, viewer, id).await.is_ok()
 }
 
 /// Load a comment the viewer may see on an item they may see.
@@ -2391,7 +2392,7 @@ pub fn api() -> super::api::ApiRoutes {
         .get("/comment/{id}", get_comment, doc("Get a comment"))
         .put("/comment/{id}", update_comment, doc("Edit a comment"))
         .delete("/comment/{id}", delete_comment, doc("Delete a comment"))
-        .plugin("trovato_comments")
+        .plugin(crate::plugin::names::COMMENTS)
 }
 
 #[cfg(test)]

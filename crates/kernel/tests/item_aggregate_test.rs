@@ -1318,9 +1318,9 @@ fn numbered_and_offset_tag_reads_keep_the_counted_path() {
 
 /// The tag page's whole statement, the keyset read with each entry's post read
 /// by its id, visits at most one page of index entries and one post per entry
-/// for a tag on 100,000 posts at a deep cursor, at production statistics: the
-/// rows and pages of far larger tables written into `pg_class` after the last
-/// `ANALYZE`, with autovacuum off so nothing writes them back. The seed skips
+/// for a tag on 100,000 posts at a deep cursor, with the statistics of those
+/// rows. A larger table only makes the plans refused here (a table read whole, a
+/// sort of all its rows) dearer beside this one. The seed skips
 /// the item table's own triggers (search text, field copies) to fit the time
 /// budget, so the post's query tests the tag in `fields`, where the gather
 /// tests it in the copy those triggers keep: the same row, read the same way,
@@ -1395,13 +1395,6 @@ fn the_keyset_read_visits_one_page_at_a_deep_cursor() {
             "ALTER TABLE item SET (autovacuum_enabled = false)",
             "ANALYZE item_tag_index",
             "ANALYZE item",
-            // A hundred times the rows in a hundred times the pages: what a
-            // site with ten million tagged posts reports.
-            "UPDATE pg_class SET reltuples = reltuples * 100, relpages = relpages * 100 \
-             WHERE oid IN (SELECT indexrelid FROM pg_index \
-                           WHERE indrelid IN ('item_tag_index'::regclass, 'item'::regclass) \
-                           UNION SELECT 'item_tag_index'::regclass \
-                           UNION SELECT 'item'::regclass)",
         ] {
             sqlx::query(sql).execute(pool).await.expect(sql);
         }

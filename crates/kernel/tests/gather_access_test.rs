@@ -668,7 +668,7 @@ fn app_with_field_access() -> &'static TestApp {
 /// reads at boot and puts back: one turn across both copies of this target,
 /// so neither puts back the other's value or switches it off mid-boot.
 static FIELD_ACCESS_STATUS: common::SiteLock =
-    common::SiteLock::new("plugin:trovato_field_access_ref");
+    common::SiteLock::new("plugin:trovato_field_access_ref:status");
 
 async fn build_app_with_field_access() -> TestApp {
     FIELD_ACCESS_STATUS
