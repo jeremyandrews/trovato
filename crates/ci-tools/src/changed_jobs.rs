@@ -1,12 +1,13 @@
-//! Whether a CI run needs the Coverage job and the Theme accessibility checks
-//! (B575bv).
+//! Whether a CI run needs the Coverage job, the Theme accessibility checks
+//! (B575bv) and a release image of its own (B575by).
 //!
-//! Both ran on every pull request, whatever it changed, and took about half of
-//! a run's job minutes. The `changes` job of `ci.yml` asks this module once,
-//! and the two groups of jobs read its answers. Every other job runs as
-//! before, and no other event skips either for what changed.
+//! All three ran on every pull request, whatever it changed: the first two
+//! took about half of a run's job minutes, and the image 19 to 27 minutes of
+//! the Cluster job. The `changes` job of `ci.yml` asks this module once,
+//! and the jobs read its answers. Every other job runs as
+//! before, and no other event skips any of them for what changed.
 //!
-//! The two rules fail in opposite directions, on purpose:
+//! The rules fail in different directions, on purpose:
 //!
 //! * Coverage runs only when a changed path is one that can break the Coverage
 //!   job itself ([`breaks_coverage`]): the tests it runs also run in the Test
@@ -14,9 +15,14 @@
 //! * The theme checks are skipped only when every changed path is one proven
 //!   unable to reach them ([`cannot_change_a_theme`]). A path nobody listed
 //!   runs them.
+//! * The release `Dockerfile` is built only when a changed path is one the
+//!   image build, or the job that tests the image, reads specially
+//!   ([`needs_release_image`]). Otherwise the Cluster job tests the kernel and
+//!   the plugins the run built anyway, in the same runtime stage: it runs on
+//!   every pull request either way, and `main` always builds the real image.
 //!
 //! A list of changed files that cannot be read, is empty or is cut short
-//! answers yes to both.
+//! answers yes to all three.
 
 use std::path::Path;
 
@@ -31,13 +37,15 @@ pub struct Answer {
     pub why: String,
 }
 
-/// The two answers for one run.
+/// The answers for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     /// Whether the Coverage shards run.
     pub coverage: Answer,
     /// Whether the Theme accessibility checks run.
     pub themes: Answer,
+    /// Whether the release image is built, for the Cluster job to test.
+    pub release_image: Answer,
 }
 
 /// Directories whose content the Coverage job itself runs on: the workflows,
@@ -71,6 +79,44 @@ const NO_THEME_DIRS: &[&str] = &[
     "docs/",
     "verification/",
 ];
+
+/// Directories the release image's build or the Cluster job reads specially:
+/// Cargo's settings, the workflows, the scripts either runs (all of `scripts/`,
+/// so a script one of them calls counts too), what the compose files mount, and
+/// these tools, which hold this rule.
+const RELEASE_IMAGE_DIRS: &[&str] = &[
+    ".cargo/",
+    ".github/",
+    "crates/ci-tools/",
+    "deploy/aws/scripts/",
+    "docker/",
+    "scripts/",
+    "tests/theme-a11y/scripts/",
+];
+
+/// Files the release image's build reads specially, wherever they are.
+const RELEASE_IMAGE_NAMES: &[&str] = &[
+    ".dockerignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "Dockerfile",
+    "build.rs",
+    "rust-toolchain.toml",
+];
+
+/// Whether a change to `path` is one the release image's build, or the job
+/// that tests the image, reads specially: the toolchain, the dependencies and
+/// profiles, the build itself, the compose files and the scripts. A change to
+/// anything else reaches the image only as source the run compiles anyway, or
+/// as a file both images copy.
+pub fn needs_release_image(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let compose = (name.starts_with("docker-compose") || name.starts_with("compose"))
+        && (name.ends_with(".yml") || name.ends_with(".yaml"));
+    compose
+        || RELEASE_IMAGE_DIRS.iter().any(|dir| path.starts_with(dir))
+        || RELEASE_IMAGE_NAMES.contains(&name)
+}
 
 /// Whether a change to `path` can break the Coverage job itself, rather than
 /// a test, which the Test shards run too.
@@ -123,20 +169,21 @@ fn shown(path: &str) -> String {
 /// The answers for a run on `event` that changes `files`, or `Err` with the
 /// reason the list could not be read.
 pub fn decide(event: &str, files: Result<&[String], &str>) -> Decision {
-    let both = |why: String| {
+    let all = |why: String| {
         let answer = Answer { run: true, why };
         Decision {
             coverage: answer.clone(),
-            themes: answer,
+            themes: answer.clone(),
+            release_image: answer,
         }
     };
     if event != "pull_request" {
-        return both(format!("a {event} run skips nothing for what changed"));
+        return all(format!("a {event} run skips nothing for what changed"));
     }
     let files = match files {
-        Ok([]) => return both("the list of changed files is empty".to_string()),
+        Ok([]) => return all("the list of changed files is empty".to_string()),
         Ok(files) => files,
-        Err(why) => return both(format!("the changed files could not be read: {why}")),
+        Err(why) => return all(format!("the changed files could not be read: {why}")),
     };
     let coverage = match files.iter().find(|f| breaks_coverage(f)) {
         Some(f) => Answer {
@@ -165,7 +212,26 @@ pub fn decide(event: &str, files: Result<&[String], &str>) -> Decision {
                 .to_string(),
         },
     };
-    Decision { coverage, themes }
+    let release_image = match files.iter().find(|f| needs_release_image(f)) {
+        Some(f) => Answer {
+            run: true,
+            why: format!(
+                "the image build or the Cluster job reads `{}` specially",
+                shown(f)
+            ),
+        },
+        None => Answer {
+            run: false,
+            why: "nothing changed is read specially by the image build; the Cluster job tests \
+                  the kernel and plugins this run built, and `main` builds the release image"
+                .to_string(),
+        },
+    };
+    Decision {
+        coverage,
+        themes,
+        release_image,
+    }
 }
 
 /// The paths in the output of `git diff --name-only -z`, held to the number of
@@ -394,6 +460,117 @@ mod tests {
         }
     }
 
+    /// Whether a pull request that changes `files` builds the release image.
+    fn builds_the_image(files: &[&str]) -> bool {
+        let files: Vec<String> = files.iter().map(|f| (*f).to_string()).collect();
+        decide("pull_request", Ok(&files)).release_image.run
+    }
+
+    #[test]
+    fn an_ordinary_change_builds_no_release_image() {
+        for path in [
+            "crates/kernel/src/state.rs",
+            "crates/kernel/migrations/2027_a.sql",
+            "crates/kernel/tests/cluster_test.rs",
+            "plugins/trovato_blog/src/lib.rs",
+            "plugins/trovato_blog/trovato_blog.info.toml",
+            "templates/page.html",
+            "themes/foglio/theme.toml",
+            "docs/groups.md",
+            "deploy/kubernetes/deployment.yaml",
+            // A name that only holds a listed one.
+            "docs/Dockerfile.md",
+            "crates/kernel/src/build.rs.txt",
+            "scripts-old/a.sh",
+        ] {
+            assert!(!builds_the_image(&[path]), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_the_image_build_reads_specially_builds_the_release_image() {
+        for path in [
+            "Dockerfile",
+            ".dockerignore",
+            "rust-toolchain.toml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/kernel/Cargo.toml",
+            "plugins/trovato_blog/Cargo.toml",
+            "crates/kernel/build.rs",
+            ".cargo/config.toml",
+            "docker-compose.yml",
+            "docker-compose.cluster.yml",
+            "compose.yaml",
+            "docker/cluster/haproxy.cfg",
+            ".github/workflows/ci.yml",
+            ".github/docker-compose.cluster.ci.yml",
+            "scripts/ci-check-image-contents.sh",
+            "scripts/docker-recipe-manifests.pl",
+            "deploy/aws/scripts/test-restore-drill.sh",
+            "tests/theme-a11y/scripts/unpack-kernel.sh",
+            "crates/ci-tools/src/changed_jobs.rs",
+        ] {
+            assert!(builds_the_image(&[path]), "{path}");
+            // Among ordinary paths too, and the reason names it.
+            let files = ["crates/kernel/src/state.rs".to_string(), path.to_string()];
+            let answer = decide("pull_request", Ok(&files)).release_image;
+            assert!(answer.run && answer.why.contains(path), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_is_empty_unreadable_or_cut_short_builds_the_release_image() {
+        assert!(builds_the_image(&[]));
+        assert!(decide("pull_request", Err("git failed")).release_image.run);
+        let short = paths_of(b"docs/a.md\0", 2).unwrap_err();
+        assert!(decide("pull_request", Err(&short)).release_image.run);
+    }
+
+    #[test]
+    fn every_other_event_builds_the_release_image() {
+        let docs = ["docs/groups.md".to_string()];
+        for event in ["push", "workflow_dispatch", "schedule", ""] {
+            assert!(decide(event, Ok(&docs)).release_image.run, "{event}");
+        }
+    }
+
+    /// Every script the two cluster jobs or the `Dockerfile` run is one whose
+    /// change builds the release image.
+    #[test]
+    fn every_script_of_the_cluster_jobs_and_the_dockerfile_is_on_the_list() {
+        let root = crate::paths::repo_root();
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let job = |from: &str, to: &str| {
+            let at = workflow.find(&format!("\n  {from}:\n")).expect(from);
+            let rest = &workflow[at..];
+            rest[..rest.find(&format!("\n  {to}:\n")).expect(to)].to_string()
+        };
+        let text = [
+            job("cluster", "cluster-image"),
+            job("cluster-image", "cluster-layer"),
+            std::fs::read_to_string(root.join("Dockerfile")).unwrap(),
+        ]
+        .join("\n");
+        let scripts: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split(|c: char| c.is_whitespace() || "\"';()".contains(c)))
+            .map(|w| w.trim_start_matches("./"))
+            .filter(|w| w.contains("scripts/") && (w.ends_with(".sh") || w.ends_with(".pl")))
+            .collect();
+        for expected in [
+            "scripts/ci-check-image-contents.sh",
+            "scripts/docker-recipe-manifests.pl",
+            "deploy/aws/scripts/test-restore-drill.sh",
+        ] {
+            assert!(scripts.contains(&expected), "{expected}: {scripts:?}");
+        }
+        for script in scripts {
+            assert!(needs_release_image(script), "{script}");
+        }
+    }
+
     #[test]
     fn a_list_cut_short_is_not_read() {
         assert_eq!(paths_of(b"a\0b c\n\0", 2).unwrap(), ["a", "b c\n"]);
@@ -448,7 +625,7 @@ mod tests {
         let name = "a\n::error::x\r##[add-mask]`**b**`<i>\u{202e}";
         for path in [name.to_string(), format!("scripts/{name}")] {
             let d = decide("pull_request", Ok(&[path]));
-            for why in [&d.coverage.why, &d.themes.why] {
+            for why in [&d.coverage.why, &d.themes.why, &d.release_image.why] {
                 assert!(
                     !why.contains(['\n', '\r', '#', '*', '<', '\u{202e}']),
                     "{why}"

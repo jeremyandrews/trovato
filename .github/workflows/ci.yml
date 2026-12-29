@@ -110,10 +110,11 @@ env:
 jobs:
   # Whether this run needs Coverage and the Theme accessibility checks, the
   # two costliest groups of jobs (111 and 143 of a full run's 552 job minutes,
-  # run 52307350749). The one place that decides: the rule, its reasons and its
+  # run 52307350749), and whether the Cluster job needs the release image
+  # built. The one place that decides: the rule, its reasons and its
   # tests are crates/ci-tools/src/changed_jobs.rs, and docs/testing-ci.md,
   # "What a pull request may skip", has the evidence. A list of files that
-  # cannot be read or is cut short answers yes to both. The jobs skip only on
+  # cannot be read or is cut short answers yes to all. The jobs skip only on
   # the answer `false` of a job that succeeded, so if this one fails, or is
   # skipped, as on every event but a pull request, nothing is skipped for it.
   changes:
@@ -127,6 +128,7 @@ jobs:
     outputs:
       coverage: ${{ steps.decide.outputs.coverage }}
       themes: ${{ steps.decide.outputs.themes }}
+      release_image: ${{ steps.decide.outputs.release_image }}
     steps:
       # A pull request's checkout is its merge commit; the base is its first
       # parent, one commit deeper.
@@ -361,15 +363,17 @@ jobs:
   #                rustc cannot keep them), so they cannot be prebuilt at all.
   #
   # THE FLAKE GATE (flake-gate.yml) compiles nothing either: it runs Build
-  # tests' artifact, and the binaries three other jobs already build, each
+  # tests' artifact, and three groups of binaries besides, each
   # handed over as an artifact of its own that only a selection needing it
-  # waits for: Unit tests (`prebuilt-unit-tests`), Cluster
-  # (`prebuilt-cluster-test`) and Pagefind Harness
-  # (`prebuilt-pagefind-harness`). Each job uploads before it runs its
+  # waits for: the unit tests from Unit tests (`prebuilt-unit-tests`),
+  # cluster_test from Build tests (`prebuilt-cluster-test`) and the Pagefind
+  # harness from Pagefind Harness (`prebuilt-pagefind-harness`). Each job
+  # uploads before it runs its
   # tests, a day's retention as `prebuilt-tests`, with the manifest lines the
   # gate reads (`flake-gate --manifest-from`, from cargo's own messages).
-  # None of them is in Build tests: that would lengthen the path every Test
-  # shard waits on.
+  # None of them is in `prebuilt-tests`: that would lengthen the path every
+  # Test shard waits on. Build tests makes cluster_test after that artifact is
+  # up.
   #
   # THE SHARD COUNT is the Test job's matrix, the one place it is set: the
   # partition, the job names and Test time budgets read it as
@@ -529,8 +533,8 @@ jobs:
       # (2026-11-30), so each pull request that saved its own copies evicted
       # main's, and the next main run started cold: the cause of five of the
       # six Test shards cancelled at 30 minutes on main on 2026-11-29 and 30
-      # (B371). The Pagefind Harness and Rollback jobs, off the critical path,
-      # keep only the registry for the same reason.
+      # (B371). The Pagefind Harness job, off the critical path,
+      # keeps only the registry for the same reason.
       #
       # `shared-key` names the key the Test job's shards saved before B219
       # (rust-cache's default is the job's id, `test`, after `key`), so this
@@ -574,11 +578,9 @@ jobs:
       # Every integration target a shard can be given, whatever the shard
       # count, in one cargo invocation: the kernel's as one bundle of all of
       # them, the rest as their own binaries, and the binaries the tests
-      # start (`trovato`, `trovato-mcp`). cluster_test is not among them: the
-      # Cluster job builds and runs it beside its image build, which is
-      # longer than this whole job, so taking it from here would only make it
-      # wait; that job hands it to the Flake gate. The manifest names each
-      # binary.
+      # start (`trovato`, `trovato-mcp`). cluster_test is not among them: no
+      # shard runs it, and this job builds it once the shards have what they
+      # wait for (below). The manifest names each binary.
       #
       # BUNDLE_PARTS: the kernel's targets as one bundle for each of the
       # runner's cores (`nproc`), four at most, rather than one bundle. rustc
@@ -636,6 +638,59 @@ jobs:
           compression-level: 0
           # A re-run of this job replaces the first attempt's, built from the
           # same commit.
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      # FOR THE CLUSTER JOB, which compiles nothing (B575by): its test
+      # program and the image's plugins. After the upload the shards poll for,
+      # so nothing on their path waits for it: they never look at whether this
+      # job has ended. What is left to compile here is cluster_test alone,
+      # against the kernel library built above, and the plugins of the image's
+      # list that ci-build-plugins.sh does not have.
+      #
+      # Prebuilt binary; see the sqlx-cli note in the Coverage job.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # `--workspace`, as the build above, for the same features and so the
+      # same library. Beside the program go the lines the Flake gate reads,
+      # and what `cargo nextest run` needs to run it with no Cargo build:
+      # nextest's own description of the program and Cargo's of the workspace.
+      # The self hosted tree has no .git, which flake-gate.sh does not need
+      # for this.
+      - name: Build and pack the cluster tests
+        working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-run --workspace --test cluster_test \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cluster-test-build.json"
+          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/cluster-test-build.json" > target/ci-prebuilt/prebuilt-cluster-test.txt
+          cargo nextest list --locked --workspace --test cluster_test \
+            --list-type binaries-only --message-format json > target/ci-prebuilt/cluster-test-binaries.json
+          cargo metadata --locked --format-version 1 > target/ci-prebuilt/cluster-test-cargo.json
+          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-cluster-test.txt "$RUNNER_TEMP/prebuilt-cluster-test.tar.zst" \
+            target/ci-prebuilt/cluster-test-binaries.json target/ci-prebuilt/cluster-test-cargo.json
+      - name: Build and pack the image's plugins
+        working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
+        run: ./scripts/ci-image-plugins.sh "$RUNNER_TEMP/image-plugins.tar"
+      # The Flake gate reads this one too, when a change touches cluster_test.
+      - name: Keep the cluster tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-cluster-test
+          path: ${{ runner.temp }}/prebuilt-cluster-test.tar.zst
+          # Already compressed.
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Keep the image's plugins
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-image-plugins
+          path: ${{ runner.temp }}/image-plugins.tar
           overwrite: true
           if-no-files-found: error
           retention-days: 1
@@ -2560,27 +2615,37 @@ jobs:
 
   # Two kernels behind a round robin proxy (docker-compose.cluster.yml), driven
   # over HTTP by crates/kernel/tests/cluster_test.rs. The test file skips itself
-  # unless TROVATO_CLUSTER_URL is set, so the Test shards above run it as a
-  # no-op; this is the one job that points it at a cluster. The image is the
-  # release Dockerfile, built here from the branch.
+  # unless TROVATO_CLUSTER_URL is set, and this is the one job that points it at
+  # a cluster. This job compiles nothing (B575by). It tests one of two images,
+  # and runs every check on whichever it is (docs/testing-ci.md, "The Cluster
+  # job's image"):
   #
-  # WHERE ITS TIME GOES (B575az, 45 runs on 2026-12-24 and 25). The kernel crate
-  # in release is most of it: 11 to 16 minutes, median 12.5, with the
-  # dependencies cached and the test binary compiling beside it for the first 6
-  # to 9. Loading the cached layer is 1.5, and what follows the image (the
-  # tests, the restore drill, packing) 4 to 5. Two caches keep it there, and a
-  # miss of either costs minutes: the dependency layer (see the
-  # Cluster dependency layer job), 9 to 20 to compile again, and Build tests' Rust cache
-  # for the test binary, without which its 683 crates compete with the release
-  # build for the runner's four cores: 13 to 22 minutes, median 16. Both missed
-  # on the runs cut off at 40. The binary goes to the Flake gate too, which no
-  # longer builds it (see "COMPILE ONCE").
+  #   release   the release Dockerfile's, built by Cluster image below: on every
+  #             push to main, every dispatched run, and a pull request that
+  #             changes something the image build reads specially, or whose
+  #             changed files could not be read.
+  #   prebuilt  on any other pull request, the Dockerfile's runtime stage around
+  #             the kernel of Accessibility kernel (dev profile) and the plugins
+  #             of Build tests (scripts/ci-cluster-image.sh).
   #
-  # On a push to main it waits for the Cluster dependency layer job, so a new layer
-  # is compiled once, there, and read here. A pull request skips that job, and
-  # this one runs all the same, as it does when that job fails.
+  # The `changes` job decides (crates/ci-tools/src/changed_jobs.rs), and
+  # scripts/ci-cluster-source.sh holds this job to it. A fault only the release
+  # build brings out can show on `main` alone.
+  #
+  # WHERE ITS TIME GOES. Until B575by it compiled the kernel in release, 11 to
+  # 16 minutes, and its test program beside it, and took 24 to 35 minutes in
+  # all. The rest, what it does now, is about 6.
+  #
+  # `needs`, not the poll of the Test shards ("COMPILE ONCE" above): a shard has
+  # two minutes of its own setup to overlap with the wait, and the run ends on
+  # the shards. This job has under one, its inputs take 7 to 13 minutes, and it
+  # ends long before the shards either way, so polling would hold a runner idle
+  # for most of that to save a minute nobody waits for. It runs whatever its
+  # `needs` ended as, and its first step fails it at once, naming the job, when
+  # one it takes something from did not succeed: a skipped job would count as
+  # passed.
   cluster:
-    needs: cluster-layer
+    needs: [changes, cluster-image, a11y-kernel, build-tests]
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
     name: Cluster (two nodes)
     runs-on: ubuntu-latest
@@ -2589,25 +2654,170 @@ jobs:
       contents: read
       actions: read
       packages: read
-    # BUDGET: to catch a hang, not to time a run. A change to a dependency always
-    # takes the long path, since the cached layer no longer matches: 24 to 37
-    # minutes in ten runs with the Rust cache restored, median 31, about two of
-    # it a disk reclaim that is gone (B575az); 31 and 35 without it (runs
-    # 51780774298 and 51768766078). With the layer, as on main, expect 19 (17 to
-    # 26 in seventeen such runs, median 21, reclaim included).
+    # To catch a hang, not to time a run: expect under 10.
     timeout-minutes: 40
     env:
       TROVATO_CLUSTER_URL: http://localhost:8095
       TROVATO_CLUSTER_DATABASE_URL: postgres://trovato:trovato@localhost:25432/trovato
-      # As in Build tests, and for the shared cache key.
       RUST_LOG: warn
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
-      # Only on a runner short of space, by the measure Build tests uses: a
-      # release image build and a debug test build do not both fit in the ~14 GB
-      # the runners once had free. They have over 80 now, and the deletion took
-      # 1.3 to 2.6 minutes of this job (B575az).
+      - name: Which image to test
+        id: image
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          WANTED: ${{ needs.changes.outputs.release_image }}
+          IMAGE: ${{ needs.cluster-image.result }}
+          KERNEL: ${{ needs.a11y-kernel.result }}
+          TESTS: ${{ needs.build-tests.result }}
+        run: ./scripts/ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"
+      # Prebuilt binary; see the sqlx-cli note in the Coverage job.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The base images and the cluster's images come from the CI mirror, a
+      # package of this repository (B620, .github/workflows/ci-image-mirror.yml),
+      # read with this workflow's token.
+      - name: Log in to the CI mirror
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch the release image
+        if: steps.image.outputs.source == 'release'
+        uses: actions/download-artifact@v4
+        with:
+          name: cluster-release-image
+          path: ${{ runner.temp }}
+      - name: Load the release image
+        if: steps.image.outputs.source == 'release'
+        run: |
+          set -o pipefail
+          zstd -d -q -c "$RUNNER_TEMP/cluster-release-image.tar.zst" | docker load
+          rm "$RUNNER_TEMP/cluster-release-image.tar.zst"
+
+      - name: Fetch the kernel this run built
+        if: steps.image.outputs.source == 'prebuilt'
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-a11y-kernel
+          path: ${{ runner.temp }}
+      - name: Fetch the image's plugins this run built
+        if: steps.image.outputs.source == 'prebuilt'
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-image-plugins
+          path: ${{ runner.temp }}
+      # The base is the runner's own release, whose C library the kernel was
+      # linked on: Debian bookworm's, the release image's, is older, and the
+      # kernel would not start there.
+      - name: Assemble the test image
+        if: steps.image.outputs.source == 'prebuilt'
+        env:
+          BASE_REGISTRY: ghcr.io/jeremyandrews/ci-mirror
+          RUNTIME_BASE: ghcr.io/jeremyandrews/ci-mirror/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+        run: ./scripts/ci-cluster-image.sh "$RUNNER_TEMP/a11y-kernel.tar.zst" "$RUNNER_TEMP/image-plugins.tar" trovato-cluster:local
+
+      # What the image is said to carry (B412): the field access reference and
+      # the Postmark mail plugins. Prints the image size too, so a
+      # change to what ships shows what it cost.
+      - name: Check the image contents
+        run: ./scripts/ci-check-image-contents.sh trovato-cluster:local
+      # The override names each pulled image's copy in the CI mirror; the
+      # compose file itself keeps public registries for a local run.
+      - name: Start the cluster
+        run: docker compose -f docker-compose.cluster.yml -f .github/docker-compose.cluster.ci.yml up -d --no-build
+      # Compose made the roles, on the cluster's new volume.
+      - name: Check the database role
+        run: |
+          for _ in $(seq 60); do psql "$TROVATO_CLUSTER_DATABASE_URL" -c 'SELECT 1' > /dev/null 2>&1 && break; sleep 1; done
+          DATABASE_URL="$TROVATO_CLUSTER_DATABASE_URL" ./scripts/ci-database-role.sh --check
+      # docker-compose.yml on a new volume, and the commands of UPGRADING.md on
+      # one from before the kernel's role was split from the superuser.
+      - name: Compose database roles, new volume and old
+        env:
+          POSTGRES_IMAGE: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg17
+        run: ./scripts/test-compose-database.sh
+      # cluster_test as Build tests built it, unpacked where it was built.
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-cluster-test
+          path: ${{ runner.temp }}
+      - name: Unpack the cluster tests
+        run: |
+          set -o pipefail
+          zstd -d -q -c "$RUNNER_TEMP/prebuilt-cluster-test.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/prebuilt-cluster-test.tar.zst"
+      # One process per test under nextest, so the static lock that kept the
+      # scenarios apart under libtest no longer can: the `cluster` test group
+      # in .config/nextest.toml (max-threads = 1) does it instead. The
+      # scenarios share one site and some restart its servers, so they do run
+      # one at a time; that is the resource, not a test-runner habit.
+      #
+      # The two files name the program and the workspace, so nextest asks Cargo
+      # nothing. It is run by its own name, and RUSTUP_TOOLCHAIN set, only so
+      # that rustup does not install rust-toolchain.toml's toolchain for it.
+      - name: Run the cluster tests
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          cargo-nextest nextest run --no-fail-fast --profile ci \
+            --binaries-metadata target/ci-prebuilt/cluster-test-binaries.json \
+            --cargo-metadata target/ci-prebuilt/cluster-test-cargo.json
+      - name: Slow test budget
+        run: ./scripts/ci-slow-tests.sh target/nextest/ci/junit.xml
+      # The restore drill (BG16e) against a PostgreSQL and a MinIO of its own,
+      # with the same image: two to four minutes.
+      - name: Restore drill
+        env:
+          POSTGRES_IMAGE: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
+          REDIS_IMAGE: ghcr.io/jeremyandrews/ci-mirror/redis:7-alpine
+        run: ./deploy/aws/scripts/test-restore-drill.sh trovato-cluster:local
+      - name: Kernel logs
+        if: failure()
+        run: |
+          docker compose -f docker-compose.cluster.yml ps -a
+          docker compose -f docker-compose.cluster.yml logs --no-color node-a
+          docker compose -f docker-compose.cluster.yml logs --no-color node-b
+          docker compose -f docker-compose.cluster.yml logs --no-color proxy
+      - name: Stop the cluster
+        if: always()
+        run: docker compose -f docker-compose.cluster.yml down -v
+
+  # The release image for the Cluster job, from the release Dockerfile: the one
+  # place CI compiles the kernel as it ships. A job of its own so that one
+  # Cluster job tests either image without waiting on a runner it does not use.
+  # Skipped only on a pull request whose changed files were read and hold
+  # nothing the image build reads specially: only on the answer `false` of a
+  # `changes` job that succeeded.
+  #
+  # The kernel crate in release is most of it: 11 to 16 minutes, with the
+  # dependencies cached (B575az), and 9 to 20 more without, when a dependency or
+  # the base image changed since main last saved them. On a push to main it
+  # waits for the Cluster dependency layer job, so a new layer is compiled once,
+  # there, and read here; it runs all the same when that job is skipped, as on
+  # a pull request, or fails.
+  cluster-image:
+    needs: [changes, cluster-layer]
+    if: ${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}
+    name: Cluster image (release build)
+    runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      packages: read
+    # BUDGET: to catch a hang, not to time a run. A change to a dependency always
+    # takes the long path: up to about 30 minutes.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      # Only on a runner short of space, by the measure Build tests uses: the
+      # runners once had ~14 GB free. They have over 80 now, and the deletion
+      # took 1.3 to 2.6 minutes (B575az).
       - name: Free up runner disk space, if short of it
         run: |
           df -h /
@@ -2617,44 +2827,8 @@ jobs:
             /usr/local/share/boost /usr/local/share/powershell || true
           sudo docker image prune --all --force || true
           df -h /
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # Keyed on the dev profile too; see the Test job.
-      - name: Key the cache on the dev profile
-        id: profile
-        run: echo "hash=$(awk '/^\[/ { p = /^\[profile\./ } p' Cargo.toml | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      # Build tests' cache, restored and never saved; see that job. This job
-      # kept a copy of its own until B575az, 1.25 GB more against the 10 GB the
-      # repository has. It came and went: 14 of 45 runs on 2026-12-24 and 25
-      # found none and compiled all 683 crates while the image built. Build
-      # tests' copy was there in 11 of those 14. ci-check-cache-env
-      # (crates/ci-tools) fails if this step stops asking for that job's key.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: false
-          shared-key: profile-${{ steps.profile.outputs.hash }}-test
-      # Prebuilt binary; see the sqlx-cli note in the Coverage job.
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      # Started here and waited for after the image build, so the two builds
-      # overlap instead of adding up. The `cargo test --no-run` that
-      # `cargo nextest run` runs itself, so the test step finds it built, with
-      # cargo's messages kept: they name the binary handed to the Flake gate.
-      # `--workspace`, as Build tests builds: with `-p trovato-kernel` three
-      # dependencies get other features, and are not the ones in its cache.
-      - name: Build the cluster tests (in the background)
-        run: |
-          # shellcheck disable=SC2016 # expanded by the inner shell, on purpose
-          nohup sh -c 'cargo test --locked --no-run --workspace --test cluster_test \
-            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cluster-test-build.json"; \
-            echo $? > "$RUNNER_TEMP/cluster-test-build.rc"' > "$RUNNER_TEMP/cluster-test-build.log" 2>&1 &
-      # The builder image, the Dockerfile's base images and the cluster's
-      # images all come from the CI mirror, a package of this repository
-      # (B620, .github/workflows/ci-image-mirror.yml), read with this
-      # workflow's token.
+      # The builder image and the Dockerfile's base images come from the CI
+      # mirror; see Cluster.
       - name: Log in to the CI mirror
         uses: docker/login-action@v3
         with:
@@ -2680,86 +2854,32 @@ jobs:
           load: true
           tags: trovato-cluster:local
           cache-from: type=gha,scope=cluster-cook
-      # What the image is said to carry (B412): the field access reference
-      # plugin and a working /app/trovato-mcp. Prints the image size too, so a
-      # change to what ships shows what it cost.
-      - name: Check the image contents
-        run: ./scripts/ci-check-image-contents.sh trovato-cluster:local
-      # The override names each pulled image's copy in the CI mirror; the
-      # compose file itself keeps public registries for a local run.
-      - name: Start the cluster
-        run: docker compose -f docker-compose.cluster.yml -f .github/docker-compose.cluster.ci.yml up -d --no-build
-      # Compose made the roles, on the cluster's new volume.
-      - name: Check the database role
+      - name: Pack the image
         run: |
-          for _ in $(seq 60); do psql "$TROVATO_CLUSTER_DATABASE_URL" -c 'SELECT 1' > /dev/null 2>&1 && break; sleep 1; done
-          DATABASE_URL="$TROVATO_CLUSTER_DATABASE_URL" ./scripts/ci-database-role.sh --check
-      # docker-compose.yml on a new volume, and the commands of UPGRADING.md on
-      # one from before the kernel's role was split from the superuser.
-      - name: Compose database roles, new volume and old
-        env:
-          POSTGRES_IMAGE: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg17
-        run: ./scripts/test-compose-database.sh
-      - name: Wait for the cluster test build
-        run: |
-          until [ -f "$RUNNER_TEMP/cluster-test-build.rc" ]; do sleep 2; done
-          cat "$RUNNER_TEMP/cluster-test-build.log"
-          df -h /
-          exit "$(cat "$RUNNER_TEMP/cluster-test-build.rc")"
-      # cluster_test for the Flake gate, which would otherwise build it (Build
-      # tests leaves it out; see there), before the tests run.
-      - name: Pack the cluster tests for the Flake gate
-        run: |
-          mkdir -p target/ci-prebuilt
-          ./scripts/flake-gate.sh --manifest-from "$RUNNER_TEMP/cluster-test-build.json" > target/ci-prebuilt/prebuilt-cluster-test.txt
-          ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-cluster-test.txt "$RUNNER_TEMP/prebuilt-cluster-test.tar.zst"
-      - name: Keep the cluster tests for the Flake gate
+          set -o pipefail
+          docker save trovato-cluster:local | zstd -T0 -3 -q -o "$RUNNER_TEMP/cluster-release-image.tar.zst"
+          ls -lh "$RUNNER_TEMP/cluster-release-image.tar.zst"
+      - name: Keep the image for the Cluster job
         uses: actions/upload-artifact@v4
         with:
-          name: prebuilt-cluster-test
-          path: ${{ runner.temp }}/prebuilt-cluster-test.tar.zst
+          name: cluster-release-image
+          path: ${{ runner.temp }}/cluster-release-image.tar.zst
           # Already compressed.
           compression-level: 0
           overwrite: true
           if-no-files-found: error
           retention-days: 1
-      # One process per test under nextest, so the static lock that kept the
-      # scenarios apart under libtest no longer can: the `cluster` test group
-      # in .config/nextest.toml (max-threads = 1) does it instead. The
-      # scenarios share one site and some restart its servers, so they do run
-      # one at a time; that is the resource, not a test-runner habit.
-      - name: Run the cluster tests
-        run: cargo nextest run --no-fail-fast --workspace --test cluster_test --profile ci
-      - name: Slow test budget
-        run: ./scripts/ci-slow-tests.sh target/nextest/ci/junit.xml
-      # The restore drill (BG16e) against a PostgreSQL and a MinIO of its own,
-      # with the image built above: about a minute.
-      - name: Restore drill
-        env:
-          POSTGRES_IMAGE: ghcr.io/jeremyandrews/ci-mirror/pgvector:pg16
-          REDIS_IMAGE: ghcr.io/jeremyandrews/ci-mirror/redis:7-alpine
-        run: ./deploy/aws/scripts/test-restore-drill.sh trovato-cluster:local
-      - name: Kernel logs
-        if: failure()
-        run: |
-          docker compose -f docker-compose.cluster.yml ps -a
-          docker compose -f docker-compose.cluster.yml logs --no-color node-a
-          docker compose -f docker-compose.cluster.yml logs --no-color node-b
-          docker compose -f docker-compose.cluster.yml logs --no-color proxy
-      - name: Stop the cluster
-        if: always()
-        run: docker compose -f docker-compose.cluster.yml down -v
 
   # The dependency layer (the Dockerfile's `cook` stage) is the one layer of the
-  # Cluster job's image worth caching, and this job, on its own, is what writes
+  # release image worth caching, and this job, on its own, is what writes
   # it: only that stage goes into the cache. On pushes to main alone, which
   # every pull request can read; a pull request writing its own copy would put
   # another gigabyte against the 10 GB the repository's caches share.
   #
-  # A job of its own, not a step of Cluster (B575az): compiling a new layer takes
-  # 10 to 20 minutes and saving it 4 to 5, which put main's runs of Cluster at
+  # A job of its own, not a step of Cluster image (B575az): compiling a new layer
+  # takes 10 to 20 minutes and saving it 4 to 5, which put main's image builds at
   # their limit, and a run cut off there had to start from nothing again.
-  # Cluster waits for this job and reads what it saved, so the layer is compiled
+  # Cluster image waits for this job and reads what it saved, so the layer is compiled
   # once; on every other push it is cached and this job ends in a minute or two.
   #
   # The layer is keyed on cargo-chef's recipe, so the Dockerfile's planner
@@ -2780,7 +2900,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
-      # As in Cluster: the mirror, and the builder's own image from it.
+      # As in Cluster image: the mirror, and the builder's own image from it.
       - name: Log in to the CI mirror
         uses: docker/login-action@v3
         with:
@@ -2808,8 +2928,18 @@ jobs:
   # contains crates/kernel/src/migrate.rs). Until one is tagged, it is the
   # first parent of the commit under test: the base branch tip for a pull
   # request's merge commit, the previous commit on a push to main.
+  #
+  # It compiles neither side (B575by). The test, and this change's kernel, are
+  # Build tests' (`prebuilt-tests`, as the Test shards run them), which it
+  # waits for with `needs`: with nothing of its own to do meanwhile, polling
+  # would hold a runner idle, and the run ends on the shards. The previous
+  # release's kernel is one commit for every run until the next tag, so it is
+  # in the Actions cache, saved on main alone and restored everywhere; each run
+  # used to build it, 9 to 13 minutes, and the test beside it as many again. A
+  # miss (the first run after a tag, or after an eviction) builds it here.
   rollback:
-    if: github.event_name != 'schedule'
+    needs: build-tests
+    if: ${{ !cancelled() && github.event_name != 'schedule' }}
     name: Rollback (previous binary on this schema)
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
@@ -2851,6 +2981,12 @@ jobs:
       REDIS_URL: redis://127.0.0.1:6379
       RUST_LOG: warn
     steps:
+      # It runs whatever Build tests ended as: skipped, it would count as passed.
+      - name: Build tests built the test
+        env:
+          TESTS: ${{ needs.build-tests.result }}
+        run: |
+          [ "$TESTS" = success ] || { echo "::error::Build tests ended $TESTS, so there is no rollback test to run"; exit 1; }
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -2859,17 +2995,12 @@ jobs:
         env:
           SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
         run: ./scripts/ci-database-role.sh
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # The registry only: its target directory was 1.2 GB of the 10 GB the
-      # repository's caches share, and this job is off the critical path
-      # (B371; see the Test job's rust-cache step).
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-targets: false
+      # `tag` only for a release: the first parent is another commit in every
+      # run, so it is never cached. `os` is the system the kernel is linked on.
+      # The previous source tree is what the test reads the templates, the
+      # static files and the migrations from, cached kernel or not.
       - name: Pick the previous binary
+        id: previous
         run: |
           previous=""
           for tag in $(git tag --list 'v*' --sort=-v:refname); do
@@ -2884,37 +3015,59 @@ jobs:
             echo "Using the first parent of the commit under test instead: $previous"
           else
             echo "Previous release: $previous"
+            echo "tag=$previous" >> "$GITHUB_OUTPUT"
           fi
-          echo "PREVIOUS_REF=$previous" >> "$GITHUB_ENV"
-      # Built first and copied out: both builds share target/ (and so the
-      # dependency cache), and both write target/debug/trovato.
-      - name: Build the previous binary
-        run: |
-          git worktree add "$RUNNER_TEMP/previous" "$PREVIOUS_REF"
-          (cd "$RUNNER_TEMP/previous" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
-            cargo build -p trovato-kernel --bin trovato)
-          cp target/debug/trovato "$RUNNER_TEMP/trovato-previous"
-          # Cargo hashes a path crate without its path, so the previous
-          # tree's trovato-sdk and the branch's share one artifact, and the
-          # previous build's newer mtime made the branch's look fresh: a
-          # branch adding an SDK constant failed to compile here. Drop the
-          # workspace crates' fingerprints; dependencies stay cached.
-          rm -rf target/debug/.fingerprint/trovato-*
-      - name: Previous binary on this branch's schema
-        env:
-          TROVATO_PREVIOUS_BIN: ${{ runner.temp }}/trovato-previous
-          TROVATO_PREVIOUS_ROOT: ${{ runner.temp }}/previous
+          git worktree add "$RUNNER_TEMP/previous" "$previous"
+          echo "commit=$(git -C "$RUNNER_TEMP/previous" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          . /etc/os-release
+          echo "os=$ID-$VERSION_ID-$(uname -m)" >> "$GITHUB_OUTPUT"
+      # Everything the program depends on: its commit (whose own Cargo.lock
+      # and rust-toolchain.toml Cargo and rustup read), the toolchain, the
+      # system, and the script that builds and strips it.
+      - name: Restore the previous kernel
+        id: cache
+        if: steps.previous.outputs.tag != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/previous-kernel
+          key: previous-kernel-${{ steps.previous.outputs.commit }}-${{ env.RUST_TOOLCHAIN }}-${{ steps.previous.outputs.os }}-${{ hashFiles('scripts/ci-build-previous.sh') }}
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Nothing to do when the cache had it. No rust-cache step: this compiles
+      # in one run of hundreds, and its registry copy took 115 MB of the 10 GB
+      # the repository's caches share.
+      - name: The previous kernel, built if it was not cached
+        run: ./scripts/ci-build-previous.sh "$RUNNER_TEMP/previous" "$RUNNER_TEMP/previous-kernel"
+      # Before the test, so a test that fails does not cost the next run a
+      # build. On main alone: a pull request's own copy would count against the
+      # 10 GB, and no other pull request could read it.
+      - name: Save the previous kernel
+        if: github.ref == 'refs/heads/main' && steps.previous.outputs.tag != '' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/previous-kernel
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      # As the Test shards do: where they were built, the paths being compiled
+      # into them.
+      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-tests
+          path: ${{ runner.temp }}
+      - name: Unpack the tests
         run: |
           set -o pipefail
-          cargo test -p trovato-kernel --test zero_downtime_test \
-            previous_release_serves_on_this_schema -- --exact --nocapture \
-            2>&1 | tee "$RUNNER_TEMP/rollback.log"
-          # The test skips itself without TROVATO_PREVIOUS_BIN, and a renamed
-          # test matches nothing; either would pass silently. Its last line of
-          # evidence must be there: the previous binary served and logged in,
-          # or, for a branch adding an `_incompatible_` kernel migration the
-          # previous release lacks, it refused to start on the new schema.
-          grep -qE "previous binary: (POST /user/login/json -> 200|refused the newer incompatible schema)" "$RUNNER_TEMP/rollback.log"
+          zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
+          mkdir -p target/tmp
+      # One test, by its exact name, and its evidence: the script fails when
+      # the log does not show that the previous kernel ran.
+      - name: Previous binary on this branch's schema
+        env:
+          TROVATO_PREVIOUS_BIN: ${{ runner.temp }}/previous-kernel/trovato
+          TROVATO_PREVIOUS_ROOT: ${{ runner.temp }}/previous
+        run: ./scripts/ci-rollback-test.sh target/ci-prebuilt/manifest.txt "$RUNNER_TEMP/rollback.log"
 
   # The example manifests under deploy/kubernetes/ against the Kubernetes API
   # schemas in deploy/kubernetes-schemas/, with no download but kubeconform

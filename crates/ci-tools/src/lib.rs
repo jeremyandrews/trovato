@@ -31,7 +31,8 @@
 //!   ([`shared_files`]); it never fails.
 //!
 //! And one that decides rather than checks: `ci-changed-jobs`, whether a pull
-//! request needs the Coverage job and the theme checks ([`changed_jobs`]).
+//! request needs the Coverage job, the theme checks and a release image
+//! ([`changed_jobs`]).
 //!
 //! And one that is only a unit test, on the repository's own files:
 //! `database_role`, that no CI job or Compose file connects as a superuser.

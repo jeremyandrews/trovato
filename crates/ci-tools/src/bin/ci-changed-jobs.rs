@@ -1,13 +1,13 @@
-//! Whether this CI run needs Coverage and the theme checks:
+//! Whether this CI run needs Coverage, the theme checks and a release image:
 //! `ci-changed-jobs EVENT [CHANGED_FILES]`, or `ci-changed-jobs --list FILE`.
 //!
 //! EVENT is the workflow's event name and CHANGED_FILES the number of files
 //! the pull request says it changes, which the list read from git is held to.
 //! Any other event needs everything; `ci.yml` asks on pull requests alone.
 //! `--list` answers for a pull request that changes the paths in FILE, one a
-//! line, to try the rule by hand. Prints `coverage=true|false` and
-//! `themes=true|false` with the reasons, and writes them to `$GITHUB_OUTPUT`
-//! and `$GITHUB_STEP_SUMMARY` when set. Exits 0 with an answer, 2 when it
+//! line, to try the rule by hand. Prints `coverage=true|false`,
+//! `themes=true|false` and `release_image=true|false` with the reasons, and
+//! writes them to `$GITHUB_OUTPUT` and `$GITHUB_STEP_SUMMARY` when set. Exits 0 with an answer, 2 when it
 //! cannot write one. See `trovato_ci_tools::changed_jobs`.
 
 use std::io::Write;
@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         for (jobs, output, a) in [
             ("Coverage", "coverage", &d.coverage),
             ("Theme accessibility", "themes", &d.themes),
+            ("The release image build", "release_image", &d.release_image),
         ] {
             println!("{output}={}  ({})", a.run, a.why);
             append("GITHUB_OUTPUT", &format!("{output}={}\n", a.run))?;

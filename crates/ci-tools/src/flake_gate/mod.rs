@@ -191,10 +191,11 @@ pub const UNIT_TESTS: PrebuiltGroup = PrebuiltGroup {
     artifact: "prebuilt-unit-tests",
     job: "Unit tests",
 };
-/// `cluster_test`, from the Cluster job (Build tests leaves it out).
+/// `cluster_test`, from the Build tests job, which builds it after the shards'
+/// artifact is up (`prebuilt-tests` leaves it out).
 pub const CLUSTER_TEST: PrebuiltGroup = PrebuiltGroup {
     artifact: "prebuilt-cluster-test",
-    job: "Cluster (two nodes)",
+    job: "Build tests",
 };
 /// The Pagefind harness's own workspace, from the Pagefind Harness job.
 pub const PAGEFIND_HARNESS: PrebuiltGroup = PrebuiltGroup {
@@ -237,10 +238,9 @@ pub fn prebuilt_groups(picks: &[Pick], pkgs: &[select::Package]) -> Vec<Prebuilt
 /// The groups a gate with a time budget waits for: those the tests the
 /// change adds or changes need, and the unit tests' whenever any pick needs
 /// them, since the Unit tests job ends before Build tests does (about five
-/// minutes before, on B575am's runs) and waiting costs nothing. Cluster's and
-/// the Pagefind harness's jobs end well after the Test shards start (Cluster
-/// about 27 minutes into the run), so a target selected only through a
-/// helper that needs them is left to the daily run.
+/// minutes before, on B575am's runs) and waiting costs nothing. `cluster_test`
+/// and the Pagefind harness are ready after the Test shards start, so a target
+/// selected only through a helper that needs them is left to the daily run.
 pub fn budget_groups(picks: &[Pick], pkgs: &[select::Package]) -> Vec<PrebuiltGroup> {
     let direct: Vec<Pick> = picks.iter().filter(|p| p.is_direct()).cloned().collect();
     let mut groups = prebuilt_groups(&direct, pkgs);
