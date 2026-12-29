@@ -413,6 +413,50 @@ fn a_link_deleted_while_its_child_is_edited_leaves_the_child_placed() {
 }
 
 // =============================================================================
+// Two menus
+// =============================================================================
+
+/// Two writes that each touch the same two menus, named in opposite orders,
+/// lock them in one order and so never wait for each other for ever: a move
+/// of a link between two menus is such a write.
+#[test]
+fn opposite_moves_between_two_menus_never_deadlock() {
+    use trovato_kernel::content::menu_tree::lock_menus;
+
+    run_test(async {
+        let site = site("bg15t-two").await;
+        site.menu("left", 9).await;
+        site.menu("right", 9).await;
+        let barrier = Arc::new(Barrier::new(2));
+        let writers = [["left", "right"], ["right", "left"]].map(|menus| {
+            let (site, barrier) = (Arc::clone(&site), Arc::clone(&barrier));
+            tokio::spawn(async move {
+                for _ in 0..20 {
+                    barrier.wait().await;
+                    let mut tx = pool().begin().await.expect("begin");
+                    site.own
+                        .within(lock_menus(&mut tx, &menus))
+                        .await
+                        .expect("lock both menus");
+                    tx.commit().await.expect("commit");
+                }
+            })
+        });
+        for writer in writers {
+            writer.await.expect("the writer ends");
+        }
+        let unknown = {
+            let mut tx = pool().begin().await.expect("begin");
+            site.own
+                .within(lock_menus(&mut tx, &["left", "nowhere"]))
+                .await
+        };
+        let refused = refusals(&unknown);
+        assert_eq!(refused[0].0, "parent", "{refused:?}");
+    });
+}
+
+// =============================================================================
 // Depth
 // =============================================================================
 
