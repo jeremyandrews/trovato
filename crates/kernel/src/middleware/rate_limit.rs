@@ -1230,7 +1230,7 @@ pub async fn check_rate_limit(
         return next.run(request).await;
     }
     let category = categorize_path_with(
-        request.uri().path(),
+        &super::path_alias::without_language_prefix(&state, request.uri().path()),
         request.method().as_str(),
         state.rate_limiter().static_prefixes(),
     );
@@ -1377,7 +1377,7 @@ pub async fn check_authenticated_rate_limit(
         .cloned();
     if let Some(uid) = session_user(session).await {
         let category = categorize_path_with(
-            request.uri().path(),
+            &super::path_alias::without_language_prefix(&state, request.uri().path()),
             request.method().as_str(),
             state.rate_limiter().static_prefixes(),
         );
@@ -1422,6 +1422,7 @@ mod tests {
     fn categorize_login_paths() {
         assert_eq!(categorize_path("/user/login", "POST"), "login");
         assert_eq!(categorize_path("/user/login/json", "POST"), "login");
+        assert_eq!(categorize_path("/user/login/verify", "POST"), "login");
         assert_eq!(categorize_path("/install/site", "POST"), "login");
         assert_eq!(categorize_path("/install/site", "GET"), "page");
     }

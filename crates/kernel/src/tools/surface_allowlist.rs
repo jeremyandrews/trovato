@@ -149,6 +149,11 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/user/login/verify",
+        "sign in: takes the second factor's code before a session exists, which no tool may take or record",
+    ),
+    (
+        "POST",
         "/user/webauthn/login/start",
         "WebAuthn sign in ceremony: the browser and the authenticator, before a session exists",
     ),

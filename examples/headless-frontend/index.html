@@ -110,7 +110,9 @@ async function api(path, opts) {
   const res = await fetch(API_BASE + path, opts || fetchOpts('GET'));
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(err.error || res.statusText);
+    const error = new Error(err.message || err.error || res.statusText);
+    error.code = err.code;
+    throw error;
   }
   if (res.status === 204) return null;
   return res.json();
@@ -132,7 +134,14 @@ async function doLogin() {
   const username = document.getElementById('login-user').value;
   const password = document.getElementById('login-pass').value;
   try {
-    await api('/user/login/json', fetchOpts('POST', { username, password }));
+    try {
+      await api('/user/login/json', fetchOpts('POST', { username, password }));
+    } catch (e) {
+      // An account with two-factor authentication: ask for its code.
+      if (e.code !== 'second_factor_required') throw e;
+      const code = prompt('Code from your authenticator app, or a recovery code');
+      await api('/user/login/json', fetchOpts('POST', { username, password, code }));
+    }
     document.getElementById('status').textContent = 'Logged in as ' + username;
     document.getElementById('login-fields').classList.add('hidden');
     document.getElementById('logout-btn').classList.remove('hidden');

@@ -10,7 +10,7 @@
 //!  → POST /user/recover/choose   dispatch `initiate` for one method
 //!  → POST /user/recover/verify   dispatch `verify`, apply the frozen fold
 //!  → RecoveryAuthenticated       a SCOPED credential-reset grant (D-38)
-//!  → POST /user/recover/reset    set the new credential, then setup_session
+//!  → POST /user/recover/reset    set the new credential, then routes::sign_in
 //!                                (so cycle_id fires) and burn the nonce
 //! ```
 //!
@@ -33,7 +33,8 @@
 //! blocked one, and is rate-limited per-IP before it looks anything up. What the
 //! method chooser reveals, it reveals only *after* the kernel's own gate.
 
-use super::flash;
+use super::auth::LoginError;
+use super::{flash, sign_in};
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -751,7 +752,7 @@ pub struct ResetRequest {
 /// `POST /user/recover/reset` — spend the scoped grant (AC-1, D-38).
 ///
 /// This is the only thing a recovery success authorizes. Afterwards the normal
-/// session is established through `setup_session`, so `cycle_id` fires, and the
+/// session is established through `routes::sign_in`, so `cycle_id` fires, and the
 /// flow nonce is burned.
 async fn recover_reset(
     State(state): State<AppState>,
@@ -818,8 +819,8 @@ async fn recover_reset(
     let completed = SecurityEvent::new(SecurityEventKind::RecoveryCompleted)
         .user(grant.user_id)
         .subject(&grant.flow_id)
-        .ip(ip)
-        .user_agent(ua)
+        .ip(ip.clone())
+        .user_agent(ua.clone())
         .detail("granted", "scoped_credential_reset");
     match state
         .users()
@@ -843,7 +844,7 @@ async fn recover_reset(
     }
 
     // A recovered account starts clean: every session it had before ends, and
-    // the only one left is the one `setup_session` establishes below.
+    // the only one left is the one `routes::sign_in` establishes below.
     crate::services::session_registry::end_user_sessions(
         &state,
         grant.user_id,
@@ -852,6 +853,14 @@ async fn recover_reset(
         "account_recovered",
     )
     .await;
+    // This browser's own among them, when it was signed in to the account: it
+    // must not come back with the sign in below, which may wait for a code.
+    let signed_in = session
+        .get::<Uuid>(crate::routes::auth::SESSION_USER_ID)
+        .await;
+    if signed_in.ok().flatten() == Some(grant.user_id) {
+        sign_in::sign_out_ended(&session).await;
+    }
 
     // Spend the grant and burn the nonce: both single-use.
     let _ = session
@@ -862,20 +871,6 @@ async fn recover_reset(
         warn!(error = %e, "failed to burn a completed recovery flow");
     }
 
-    // Only now does a real session exist, and it is established through the one
-    // seam, so `cycle_id` fires (D-38's closing clause).
-    if let Err(e) = crate::routes::auth::setup_session(&session, grant.user_id, false).await {
-        tracing::error!(error = %e, "failed to establish a session after recovery");
-        return crate::error::AppError::with_status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Password set, but sign-in failed. Try signing in.",
-        )
-        .into_response();
-    }
-
-    info!(user_id = %grant.user_id, "recovery completed");
-    crate::routes::webauthn::notify_stale_passkeys(&state, &session, grant.user_id).await;
-
     notify(
         &state,
         grant.user_id,
@@ -885,7 +880,63 @@ async fn recover_reset(
     )
     .await;
 
-    Json(serde_json::json!({ "success": true })).into_response()
+    // Only now does a real session exist, and only through the one seam
+    // (`routes::sign_in`), so `cycle_id` fires (D-38's closing clause). An
+    // account with a second factor gets a sign in that waits for its code: a
+    // way to recover the password does not replace the factor.
+    let client = sign_in::Client {
+        ip: &ip,
+        user_agent: &ua,
+    };
+    match sign_in_recovered(&state, &session, grant.user_id, client).await {
+        Ok(None) => Json(serde_json::json!({ "success": true })).into_response(),
+        Ok(Some(location)) => {
+            Json(serde_json::json!({ "success": true, "location": location })).into_response()
+        }
+        Err(LoginError::Unavailable) => crate::error::AppError::forbidden(format!(
+            "Your new password is set. {}",
+            LoginError::Unavailable.message()
+        ))
+        .into_response(),
+        Err(e) => {
+            tracing::error!(
+                user_id = %grant.user_id,
+                reason = e.message(),
+                "failed to establish a session after recovery"
+            );
+            crate::error::AppError::with_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Password set, but sign-in failed. Try signing in.",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// Sign the recovered account in, or say where its code is asked.
+async fn sign_in_recovered(
+    state: &AppState,
+    session: &Session,
+    user_id: Uuid,
+    client: sign_in::Client<'_>,
+) -> Result<Option<String>, LoginError> {
+    // As stored now, with the password just set.
+    let user = crate::models::User::find_by_id(state.db(), user_id)
+        .await
+        .map_err(|e| LoginError::Internal(e.to_string()))?
+        .filter(crate::models::User::is_active)
+        .ok_or(LoginError::Ended)?;
+    let asked = sign_in::Asked::plain(sign_in::By::Recovery, &user);
+    match sign_in::decide(state, user, asked, client).await? {
+        sign_in::Decision::Cleared(cleared) => {
+            sign_in::sign_in(state, session, *cleared, client).await?;
+            Ok(None)
+        }
+        sign_in::Decision::CodeNeeded(waiting) => {
+            sign_in::wait(session, &waiting).await?;
+            Ok(Some(sign_in::verify_url()))
+        }
+    }
 }
 
 // ─── Recovery-code self-service ──────────────────────────────────────────────

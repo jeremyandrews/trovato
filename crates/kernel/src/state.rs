@@ -255,6 +255,9 @@ struct AppStateInner {
     /// Tile rendering service.
     tiles: Arc<services::tile::TileService>,
 
+    /// Where tile items are placed (BG15 part 14).
+    tile_placements: services::tile_placement::TilePlacementService,
+
     /// URL alias writes.
     aliases: Arc<services::url_alias::UrlAliasService>,
 
@@ -1779,6 +1782,8 @@ impl AppState {
             db.clone(),
             audit_trail.clone(),
         ));
+        let tile_placements =
+            services::tile_placement::TilePlacementService::new(db.clone(), audit_trail.clone());
         let aliases = Arc::new(services::url_alias::UrlAliasService::new(
             db.clone(),
             audit_trail.clone(),
@@ -2123,6 +2128,7 @@ impl AppState {
                 users,
                 roles,
                 tiles,
+                tile_placements,
                 aliases,
                 redirects,
                 menu_links,
@@ -2915,6 +2921,11 @@ impl AppState {
     /// Get the tile service.
     pub fn tiles(&self) -> &Arc<services::tile::TileService> {
         &self.inner.tiles
+    }
+
+    /// Get the service that places tile items.
+    pub fn tile_placements(&self) -> &services::tile_placement::TilePlacementService {
+        &self.inner.tile_placements
     }
 
     /// Get the URL alias write service.

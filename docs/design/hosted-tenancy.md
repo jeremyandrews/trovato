@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 134 tables: 92 site, 22 both, 20 operator (trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 135 tables: 93 site, 22 both, 20 operator (trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -264,6 +264,7 @@ so 29 are open.
 | `tenant_domain` | site | `tenant_id` | `tenant_id` | - | domains travel; DNS moves |
 | `text_format` | operator | none (catalogue) | catalogue hash | V8 | read live by every site |
 | `tile` | site | `tenant_id` | `tenant_id` | V10 | `machine_name` install wide |
+| `tile_placement` | site | `tenant_id` | `tenant_id` | - | BG15 part 14: where a tile item is drawn; only the kernel writes it |
 | `tool_invocation` | site | none | via user | V29 | assistant tool calls |
 | `tool_proposal` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `trovato_release` | operator | none | - | - | the release each completed migration run brought the schema to |
@@ -2134,7 +2135,7 @@ sites and their active members with the hostnames, so the gate costs no
 query, and a disable, enable or membership change bumps
 `CacheKind::TenantDomains`. A member is any active `user_tenant` row of the
 site, whatever their roles. Exactly the sign in routes (`/user/login`,
-`/user/login/json`, the passkey login pair, an external provider's start and
+`/user/login/json`, `/user/login/verify`, the passkey login pair, an external provider's start and
 callback), sign out and `/static/` stay reachable, or a member could never
 sign in on the site's own host, where its session cookie lives; never a
 prefix, so nothing else stored under them (an owner's redirect) answers.
