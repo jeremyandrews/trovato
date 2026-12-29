@@ -1209,19 +1209,25 @@ fn uses_index(plan: &Value, index: &str) -> bool {
 
 /// The read of a page's placements goes by `tile_placement_region` and the
 /// cascade of a tile's deletion by `tile_placement_tile`, on a site with 500
-/// placements for each of 21 themes. Written in a transaction that is taken
-/// back, statistics and all.
+/// placements for each of 21 themes. On a temporary copy of the table with its
+/// indexes, which takes its name for this transaction: what other tests left in
+/// the real one, dead rows too, would sway the planner.
 #[test]
 fn the_reads_and_the_cascade_use_their_indexes() {
     run_test(async {
-        let site = own_site("bg15o-plan").await;
-        let many = tile(&site, "Many", "<p>x</p>").await;
-        let one = tile(&site, "One", "<p>x</p>").await;
-        place(&site, placement("one", one.id, "sidebar")).await;
+        let (site, many, one) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
         let mut tx = host_app().db.begin().await.unwrap();
-        fill(&mut tx, site.tenant, many.id, "", 500).await;
+        sqlx::query(
+            "CREATE TEMPORARY TABLE tile_placement \
+             (LIKE public.tile_placement INCLUDING ALL) ON COMMIT DROP",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("copy the table");
+        fill(&mut tx, site, one, "one", 1).await;
+        fill(&mut tx, site, many, "", 500).await;
         for n in 0..20 {
-            fill(&mut tx, site.tenant, many.id, &format!("t{n}"), 500).await;
+            fill(&mut tx, site, many, &format!("t{n}"), 500).await;
         }
         sqlx::query("ANALYZE tile_placement")
             .execute(&mut *tx)
@@ -1231,22 +1237,27 @@ fn the_reads_and_the_cascade_use_their_indexes() {
             "EXPLAIN (ANALYZE, FORMAT JSON) {}",
             tile_placement::PAGE_SQL
         )))
-        .bind(site.tenant)
+        .bind(site)
         .bind("stock")
         .bind(["header", "sidebar", "footer"].map(String::from).to_vec())
         .fetch_one(&mut *tx)
         .await
         .expect("explain the read");
-        assert!(uses_index(&read, "tile_placement_region"), "{read:#}");
+        // A copied index is named for its columns.
+        let region = "tile_placement_tenant_id_theme_region_weight_idx";
+        assert!(uses_index(&read, region), "{read:#}");
         // The statement the foreign key runs.
         let cascade: Value = sqlx::query_scalar(
             "EXPLAIN (FORMAT JSON) DELETE FROM ONLY tile_placement WHERE $1 = tile_id",
         )
-        .bind(one.id)
+        .bind(one)
         .fetch_one(&mut *tx)
         .await
         .expect("explain the cascade");
-        assert!(uses_index(&cascade, "tile_placement_tile"), "{cascade:#}");
+        assert!(
+            uses_index(&cascade, "tile_placement_tile_id_idx"),
+            "{cascade:#}"
+        );
         tx.rollback().await.unwrap();
     });
 }
