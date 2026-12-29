@@ -522,7 +522,7 @@ fn picture(state: &AppState, file: &FileInfo) -> Option<String> {
     if !file.filemime.starts_with("image/") {
         return None;
     }
-    let styled = state.is_plugin_enabled("trovato_image_styles")
+    let styled = state.is_plugin_enabled(crate::plugin::names::IMAGE_STYLES)
         && state.image_styles().is_some()
         && crate::services::image_style::Format::of_mime(&file.filemime).is_some();
     file.uri
