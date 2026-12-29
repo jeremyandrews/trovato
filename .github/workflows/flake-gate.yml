@@ -280,7 +280,8 @@ jobs:
       #
       # The daily run (and a dispatched `select=daily`) goes on without them
       # when they cannot be had: `main`'s head unchanged for more than the
-      # artifact's day, or a Markdown-only head with no CI run. It then
+      # artifact's day, a Markdown-only head with no CI run, or a run that was
+      # dropped or is still waiting behind another when the wait ends. It then
       # builds them here as Build tests does (the next step but one), so a
       # quiet day on `main` still runs its slice.
       - name: Wait for Build tests of the CI run
@@ -293,7 +294,10 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           # On `main` (dispatched, or the daily run), its push run of the
           # head, else one dispatched on it (a Markdown-only commit gets no
-          # push run).
+          # push run, and a push run still waiting when the next commit
+          # arrives is dropped: ci.yml's `concurrency`). A dropped run with
+          # none dispatched ends the wait at once, saying so; the daily run
+          # then builds the tests itself.
           EVENT: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && 'push,workflow_dispatch' || github.event_name }}
         run: ./scripts/ci-wait-prebuilt.sh --sha "$SHA" "$EVENT"
       # What the time budget is derived from (THE TIME BUDGET): when the
