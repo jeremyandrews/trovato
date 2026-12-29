@@ -122,6 +122,9 @@ instance : FromJson ItemFacts where
       | .error _ => pure false
     original := ← match j.getObjVal? "original" with
       | .ok o => fromJson? o
+      | .error _ => pure none
+    tile_permission := ← match j.getObjVal? "tile_permission" with
+      | .ok p => fromJson? p
       | .error _ => pure none }
 
 instance : FromJson StageFacts where
@@ -228,6 +231,9 @@ instance : ToJson ItemFacts where
     ++ (if f.target_viewable then [("target_viewable", toJson true)] else [])
     ++ (match f.original with
       | some o => [("original", toJson o)]
+      | none => [])
+    ++ (match f.tile_permission with
+      | some p => [("tile_permission", toJson p)]
       | none => [])
 
 instance : ToJson StageFacts where
