@@ -14,7 +14,9 @@
 --      first of them: a title of more than 255 characters, a language the site
 --      does not have, the item's own language, a comment or a form submission
 --      as the item. It reads the table, the translations of retired stage
---      copies and those inside undo records. Nothing is changed then.
+--      copies and those inside undo records. It stops too at a view, foreign
+--      key or other object of the site's own on the table, which would stop the
+--      third file after every translation had moved. Nothing is changed then.
 --   2. Makes the functions that turn a stored row into an item. An undo of a
 --      publish from before this upgrade uses them too, so they stay.
 --   3. Refuses writes to `item_translation` from here on, so that nothing is
@@ -93,6 +95,29 @@ BEGIN
                  ELSE 'the site does not have that language' END
             USING ERRCODE = 'check_violation',
                   HINT = 'Nothing was changed by this step. UPGRADING.md, under "Translations are items", has the query that lists every such translation, and the repair for each.';
+    END IF;
+END;
+$$;
+
+-- What the third file could not drop the table under. Never by `CASCADE`: the
+-- objects are the site's own.
+DO $$
+DECLARE
+    objects TEXT;
+BEGIN
+    SELECT string_agg(DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid), '; ') INTO objects
+    FROM pg_depend d
+    JOIN pg_class c ON c.oid = 'item_translation'::regclass
+    JOIN pg_type t ON t.oid = c.reltype
+    WHERE d.deptype = 'n'
+      AND ((d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid)
+           OR (d.refclassid = 'pg_type'::regclass AND d.refobjid IN (t.oid, t.typarray))
+           OR (d.refclassid = 'pg_constraint'::regclass
+               AND d.refobjid IN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = c.oid)));
+    IF objects IS NOT NULL THEN
+        RAISE EXCEPTION 'the table "item_translation" cannot become a view while these use it: %', objects
+            USING ERRCODE = 'dependent_objects_still_exist',
+                  HINT = 'Nothing was changed by this step. UPGRADING.md, under "Translations are items", has the query that lists them, and what to do with each.';
     END IF;
 END;
 $$;

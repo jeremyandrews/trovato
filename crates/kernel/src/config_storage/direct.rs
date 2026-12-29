@@ -2758,7 +2758,6 @@ fn held_elsewhere(saved: sqlx::postgres::PgQueryResult, what: &str, id: &str) ->
     Ok(())
 }
 
-/// Row type for variable queries.
 /// A translation with the fields of the item it translates.
 #[derive(sqlx::FromRow)]
 struct TranslationRow {
@@ -2783,6 +2782,7 @@ impl TranslationRow {
     }
 }
 
+/// Row type for variable queries.
 #[derive(sqlx::FromRow)]
 struct VariableRow {
     key: String,

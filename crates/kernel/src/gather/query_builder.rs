@@ -722,6 +722,30 @@ impl GatherQueryBuilder {
             if !shared.is_empty() {
                 sql.push_str(&format!(" - '{{{}}}'::text[]", shared.join(",")));
             }
+            // A link held whole from before its title alone was translated: its
+            // title goes with the other words ([`translation::title_sql`]).
+            let held = names(&parts.titles.intersection(&parts.shared).cloned().collect());
+            if !held.is_empty() {
+                let words = "\"_tr\".\"fields\"";
+                let titles: Vec<String> = held
+                    .iter()
+                    .map(|name| {
+                        let title = translation::title_sql(words, &format!("'{name}'"));
+                        format!("'{name}', jsonb_build_object('title', {title})")
+                    })
+                    .collect();
+                sql = format!(
+                    "CASE WHEN jsonb_exists_any({words}, '{{{names}}}'::text[]) \
+                     THEN {sql} || jsonb_build_object('{key}', \
+                          jsonb_strip_nulls(jsonb_build_object({titles})) \
+                          || COALESCE({words}->'{key}', '{{}}'::jsonb)) \
+                     ELSE {sql} END",
+                    names = held.join(","),
+                    key = translation::WORDS,
+                    titles = titles.join(", "),
+                );
+                sql = format!("({sql})");
+            }
             for name in names(&parts.untitled) {
                 sql.push_str(&format!(" #- '{{{},{name}}}'", translation::WORDS));
             }
@@ -767,10 +791,10 @@ impl GatherQueryBuilder {
         (!types.is_empty()).then(|| format!("\"{base}\".\"type\" IN ({})", types.join(", ")))
     }
 
-    /// What the translation has at `path` of `fields`, `value` being the value
-    /// it holds there itself: `None` of a field that is shared, and of a link
-    /// the original's with the translated title.
-    fn translated_path_sql(&self, table: &str, path: &str, value: String) -> Option<String> {
+    /// What is shown at `path` of `fields` in the language: `value`, what the
+    /// translation holds there itself, or else `base`. Of a field that is shared
+    /// it is `base`, and of a link the link with its translated title.
+    fn translated_path_sql(&self, table: &str, path: &str, value: String, base: String) -> String {
         let field = path.split('.').next().unwrap_or(path);
         let whole = match self.in_parts_sql(field, |p| &p.shared).as_deref() {
             None => Some(value),
@@ -781,26 +805,36 @@ impl GatherQueryBuilder {
             .in_parts_sql(field, |p| &p.titles)
             .filter(|_| is_safe_identifier(field))
             .and_then(|titled| {
-                let link = format!("{}->'{field}'", self.base_fields_sql(table));
-                let title = format!(
-                    "\"_tr\".\"fields\"->'{}'->'{field}'->'title'",
-                    translation::WORDS
+                let words = "\"_tr\".\"fields\"";
+                let original = format!("{}->'{field}'", self.base_fields_sql(table));
+                let own = format!(
+                    "CASE WHEN jsonb_exists({words}, '{field}') \
+                     THEN {words}->'{field}' ELSE {original} END"
                 );
+                let link = match self.in_parts_sql(field, |p| &p.shared).as_deref() {
+                    None => own,
+                    Some("TRUE") => original,
+                    Some(shared) => {
+                        format!("CASE WHEN {shared} THEN {original} ELSE {own} END")
+                    }
+                };
+                let title = translation::title_sql(words, &format!("'{field}'"));
                 // An empty title says the link has none in this language.
                 let merged = format!(
                     "jsonb_build_object('{field}', ({link}) - 'title' || \
-                     jsonb_strip_nulls(jsonb_build_object('title', NULLIF({title}, '\"\"'::jsonb))))"
+                     jsonb_strip_nulls(jsonb_build_object('title', NULLIF(({title}), '\"\"'::jsonb))))"
                 );
                 let text = Self::jsonb_path_of(&merged, path)?;
                 Some(format!(
                     "CASE WHEN {titled} AND jsonb_typeof({title}) = 'string' \
-                     AND jsonb_typeof({link}) = 'object' THEN {text} END"
+                     AND jsonb_typeof({link}) = 'object' THEN {text}"
                 ))
             });
-        match (whole, words) {
-            (Some(whole), Some(words)) => Some(Self::coalesce_overlay(&whole, &words)),
-            (whole, words) => whole.or(words),
-        }
+        let shown = whole.map_or_else(|| base.clone(), |w| Self::coalesce_overlay(&w, &base));
+        words.map_or_else(
+            || shown.clone(),
+            |words| format!("{words} ELSE {shown} END"),
+        )
     }
 
     /// The stage whose pending revisions (B441) a read of this item gather
@@ -2171,9 +2205,9 @@ impl GatherQueryBuilder {
         }
         if self.translation_applies_to(table)
             && let Some(tr_sql) = path_sql("_tr")
-            && let Some(tr_sql) = self.translated_path_sql(table, path, tr_sql)
         {
-            return Self::cust_or_null(Some(Self::coalesce_overlay(&tr_sql, &base_sql)));
+            let shown = self.translated_path_sql(table, path, tr_sql, base_sql);
+            return Self::cust_or_null(Some(shown));
         }
         Self::cust_or_null(Some(base_sql))
     }

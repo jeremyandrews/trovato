@@ -129,7 +129,7 @@ async fn build_site(voter: Option<&str>) -> TestApp {
     let media_field = json!({ "field_name": "field_media", "label": "Media",
                               "field_type": { "RecordReference": OLD_MEDIA } });
     let file_field = json!({ "field_name": "field_image", "label": "Image", "field_type": "File",
-                             "cardinality": -1 });
+                             "cardinality": -1, "settings": { "translatable": true } });
     let body = json!({ "field_name": "field_body", "label": "Body", "field_type": "TextLong" });
     let old_file = json!({ "field_name": "field_file", "label": "File", "field_type": "File" });
     for (name, kind, settings) in [
@@ -1096,6 +1096,158 @@ fn a_file_many_pages_embed_gets_its_owner_in_as_many_statements_as_one() {
             counts.push(statements.len());
         }
         assert_eq!(counts[1], counts[2], "{counts:?}");
+    });
+}
+
+/// A file only a published translation uses, in a field or in its text, is
+/// served to exactly who is served a file its original uses: whoever may view
+/// the original, by its own status, stage, group and the plugins' votes. A
+/// removed translation opens nothing, nor does one of an item taken down.
+#[test]
+fn a_translations_file_is_served_to_the_readers_of_its_original() {
+    run_test(async {
+        use trovato_kernel::file::{FileStatus, MediaScope};
+        for app in [plain_site(), voting_site()] {
+            let people = people(app).await;
+            let uploader = people[&Viewer::Uploader].0;
+            let author = people[&Viewer::Author].0;
+            let stage = common::create_test_stage(app, "bg167").await;
+            let mut group = None;
+            for (what, item_type, by, published, on) in [
+                ("published", PAGE, author, true, LIVE_STAGE_ID),
+                ("a draft", PAGE, author, false, LIVE_STAGE_ID),
+                ("a group's post", POST, Uuid::nil(), true, LIVE_STAGE_ID),
+                ("on an internal stage", PAGE, Uuid::nil(), true, stage),
+            ] {
+                for (how, uses) in [
+                    ("a field", shows as fn(&Uploaded) -> Value),
+                    ("text", embeds),
+                ] {
+                    let (its, translated) =
+                        (upload(app, uploader).await, upload(app, uploader).await);
+                    let page = create(app, item_type, by, published, on, uses(&its)).await;
+                    if item_type == POST {
+                        let of = in_private_group(app, page).await;
+                        app.state
+                            .groups()
+                            .add_member(of, people[&Viewer::Member].0, MemberState::Active)
+                            .await
+                            .expect("a member");
+                        group = Some(of);
+                    }
+                    let why = format!("{what}, in {how}");
+                    let answers = async |file: &Uploaded| {
+                        let mut out = Vec::new();
+                        for viewer in VIEWERS {
+                            let (status, cache, _) =
+                                ask(app, &file.url(), &people[&viewer].1).await;
+                            out.push((viewer, status, cache));
+                        }
+                        out
+                    };
+                    let alone = answers(&translated).await;
+                    assert_eq!(alone[0].1, StatusCode::NOT_FOUND, "{why}");
+                    let items = app.state.items();
+                    items
+                        .save_translation(page, "it", "Tradotto", &uses(&translated), &admin())
+                        .await
+                        .unwrap_or_else(|e| panic!("{why}: {e:#}"));
+                    assert!(owner_of(app, &translated).await.is_some(), "{why}");
+                    let original = answers(&its).await;
+                    assert_eq!(answers(&translated).await, original, "{why}");
+                    assert_eq!(
+                        original[0].1 == StatusCode::OK,
+                        what == "published",
+                        "{why}: {original:?}"
+                    );
+                    // The count may say less than the rule, and never more.
+                    assert_eq!(public_uses(app, &translated).await, 0, "{why}");
+
+                    let reader = signed_in(people[&Viewer::Reader].0, &[]);
+                    let scope = MediaScope::VisibleTo(
+                        app.state
+                            .items()
+                            .media_viewer(&reader, &[LIVE_STAGE_ID])
+                            .await,
+                    );
+                    let name = &translated.path.rsplit('/').next().unwrap()[33..];
+                    let listed = app
+                        .state
+                        .files()
+                        .list_filtered_media(
+                            Some(FileStatus::Permanent),
+                            None,
+                            Some(name),
+                            &scope,
+                            "name",
+                            5,
+                            0,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(!listed.is_empty(), what == "published", "{why}: listed");
+
+                    if what == "published" {
+                        let row = items
+                            .files_for_rows(&[translated.id], &[page], str::to_string)
+                            .await
+                            .unwrap();
+                        assert_eq!(row[&translated.id].referenced_by, [page], "{why}");
+                        publish(app, page, false).await;
+                        assert_eq!(visited(app, &translated).await, StatusCode::NOT_FOUND);
+                        assert!(!served(app, &translated, &reader).await, "taken down");
+                        publish(app, page, true).await;
+                        assert_eq!(visited(app, &translated).await, StatusCode::OK);
+                    }
+                    items.delete_translation(page, "it").await.unwrap();
+                    let removed = answers(&translated).await;
+                    assert_eq!(removed[0].1, StatusCode::NOT_FOUND, "{why}: removed");
+                    assert_eq!(removed[1].1, StatusCode::NOT_FOUND, "{why}: removed");
+                    assert_eq!(removed[2].1, StatusCode::OK, "{why}: its uploader");
+                }
+            }
+            assert!(group.is_some());
+        }
+    });
+}
+
+/// A translation takes a file from nobody: the uploader of one whose media
+/// item is another's, used by the translation of a draft alone, still reads it.
+/// And it opens none on another site.
+#[test]
+fn a_translation_takes_a_file_from_nobody_and_opens_it_nowhere_else() {
+    run_test(async {
+        use trovato_kernel::tenant_scope::{Scope, scope};
+        let app = plain_site();
+        let uploader = account(app).await;
+        let file = upload(app, uploader).await;
+        old_media(app, Uuid::nil(), &file).await;
+        let theirs = signed_in(uploader, &[]);
+        assert!(served(app, &file, &theirs).await);
+        let page = create(app, PAGE, Uuid::nil(), false, LIVE_STAGE_ID, json!({})).await;
+        let items = app.state.items();
+        items
+            .save_translation(page, "it", "Tradotto", &embeds(&file), &admin())
+            .await
+            .unwrap();
+        assert!(served(app, &file, &theirs).await, "still theirs to read");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+        publish(app, page, true).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK);
+
+        let there = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(there)
+            .bind(format!("bg167_{}", there.simple()))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let elsewhere = Scope {
+            tenant: there,
+            network_host: false,
+        };
+        let visitor = visitor(app).await;
+        assert!(!scope(elsewhere, served(app, &file, &visitor)).await);
     });
 }
 

@@ -654,8 +654,13 @@ async fn translation_save(
     let content_type = state.content_types().get(&item.item_type);
     let permitted = crate::content::submission::permitted_text_formats(&user_ctx);
     let definitions = content_type.as_ref().map_or(&[][..], |ct| &ct.fields);
-    // What this language has that the form does not ask for stays.
+    // What this language has that the form does not ask for stays, and so do
+    // the words of a translation that was removed: this save brings it back.
     let stored = match state.items().load_translation(id, &lang).await {
+        Ok(None) => state.items().removed_translation(id, &lang).await,
+        found => found,
+    };
+    let stored = match stored {
         Ok(stored) => stored.map(|t| t.fields).unwrap_or_default(),
         Err(e) => {
             tracing::error!(error = %e, item_id = %id, language = %lang, "failed to load translation");
@@ -667,26 +672,43 @@ async fn translation_save(
     let mut format_errors = Vec::new();
     // A translated link keeps the original's address (or item) and tab setting; only its
     // title is the translator's, from the box named for it. Where each language
-    // has its own address, it keeps this one's.
-    let link_boxes: Vec<(String, String)> = definitions
+    // has its own address, it keeps this one's. An empty box says that the title
+    // is not translated, unless it was empty: then it is as it was, a link that
+    // says it has no title or one nobody translated.
+    let link_boxes: Vec<(String, String, Part)> = definitions
         .iter()
         .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::Link))
-        .map(|f| (f.field_name.clone(), link_title_name(&f.field_name)))
+        .map(|f| {
+            let title_box = link_title_name(&f.field_name);
+            (f.field_name.clone(), title_box, Part::of(f))
+        })
         .collect();
-    for (name, title_box) in &link_boxes {
+    for (name, title_box, part) in &link_boxes {
         let title = posted.get(title_box).unwrap_or_default().trim();
-        let own = stored.get(name).filter(|_| {
-            let field = definitions.iter().find(|f| &f.field_name == name);
-            field.is_some_and(|f| Part::of(f) == Part::Whole)
-        });
+        let had = stored.get(name);
+        let own = had.filter(|_| *part == Part::Whole);
+        if title.is_empty() {
+            let had_title = !link_title(had).trim().is_empty();
+            match (had, part) {
+                (Some(link), Part::Whole) => {
+                    let mut link = link.clone();
+                    if had_title && let Some(link) = link.as_object_mut() {
+                        link.remove("title");
+                    }
+                    fields.insert(name.clone(), link);
+                }
+                (Some(link), Part::Title) if !had_title => {
+                    fields.insert(name.clone(), link.clone());
+                }
+                _ => {}
+            }
+            continue;
+        }
         let Some(original) = own.or_else(|| item.fields.get(name)).filter(|v| {
             v.get("uri").is_some() || crate::content::field_value::link_target(v).is_some()
         }) else {
             continue;
         };
-        if title.is_empty() {
-            continue;
-        }
         if title.chars().count() > crate::content::field_value::MAX_LINK_TITLE_LENGTH {
             format_errors.push(ValidationError::field(
                 title_box,
@@ -702,9 +724,16 @@ async fn translation_save(
         if key.starts_with('_')
             || key == "title"
             || key == SUBMIT_NAME
-            || link_boxes.iter().any(|(_, b)| b == key)
-            || value.trim().is_empty()
+            || link_boxes.iter().any(|(_, b, _)| b == key)
         {
+            continue;
+        }
+        if value.trim().is_empty() {
+            // Empty as it was: a value that shows nothing in this language
+            // goes on showing nothing.
+            if let Some(empty) = stored.get(key).filter(|v| as_text(v).trim().is_empty()) {
+                fields.insert(key.clone(), empty.clone());
+            }
             continue;
         }
         let long_text = content_type.as_ref().and_then(|ct| {

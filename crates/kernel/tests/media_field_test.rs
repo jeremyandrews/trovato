@@ -797,11 +797,12 @@ fn a_translation_refuses_media_its_writer_may_not_view() {
     });
 }
 
-/// A picture that only a translation holds shows on the translated page, and
-/// its file answers each reader as it did before the translation: the words of
-/// a page neither open a file nor close it.
+/// A picture that only a translation holds shows on the translated page to
+/// whoever may read that page, a visitor too, and its file with it. Taken off
+/// the site, the translation leaves the file as it was, and its uploader reads
+/// it all along.
 #[test]
-fn a_picture_only_a_translation_holds_is_as_public_as_before() {
+fn a_picture_only_a_translation_holds_shows_to_the_readers_of_the_page() {
     run_test(async {
         let app = site();
         let (author, own_cookies) = common::user_holding(app, "bg15k", &["access content"]).await;
@@ -818,6 +819,7 @@ fn a_picture_only_a_translation_holds_is_as_public_as_before() {
             out
         };
         let before = answers().await;
+        assert_eq!(before[0], StatusCode::NOT_FOUND, "nothing shows it");
         assert_eq!(before[1], StatusCode::OK, "its uploader reads it");
         let fields = json!({ "field_photos": [picture.id.to_string()] });
         app.state
@@ -825,12 +827,14 @@ fn a_picture_only_a_translation_holds_is_as_public_as_before() {
             .save_translation(id, "it", "Tradotto", &fields, &admin())
             .await
             .unwrap();
-        assert_eq!(answers().await, before);
-        let shown = page(app, &format!("/it/item/{id}"), &admin_cookies).await;
-        assert!(shown.contains(picture.file_name()), "{shown}");
+        assert_eq!(answers().await, [StatusCode::OK; 3]);
+        for cookies in ["", admin_cookies.as_str()] {
+            let shown = page(app, &format!("/it/item/{id}"), cookies).await;
+            assert!(shown.contains(picture.file_name()), "{shown}");
+        }
         let original = page(app, &format!("/item/{id}"), &admin_cookies).await;
         assert!(!original.contains(picture.file_name()), "{original}");
-        // Taken off the site, the translation still takes nothing with it.
+        // Taken off the site, the translation takes nothing with it.
         app.state
             .items()
             .delete_translation(id, "it")

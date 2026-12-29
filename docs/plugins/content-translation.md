@@ -63,6 +63,14 @@ translation has a value of its own there asks first, and lists them. The values
 stay stored, and come back when you change the field back. A config import that
 would do the same is refused.
 
+A link whose address was each language's own keeps its title in each language when
+only the title is translated from then on. On the translate screen, emptying the box
+of a link's title means that it is not translated: readers see the original's title,
+or, where the language has its own address, a link without one.
+
+A picture or file that only a translation uses is served to whoever may view the
+item. Removing the translation takes it off the site again.
+
 A translation is an item of its own beside the original, of the type
 `translation`. It has no page and is in no listing, search, count or sitemap of
 its own. It goes when the item is deleted, moves with it between stages, and stays

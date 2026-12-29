@@ -176,7 +176,7 @@ Every listing that says `kind = 0` is already safe. These say "not a comment"
 | `services/data_export.rs`, `routes/user_data_export.rs` | **includes** them: words a person wrote |
 | `services/domain_rewrite.rs` (three) | **includes** them |
 | `import/comment.rs`, `content/comment_kind.rs` | refuse a translation as the thing commented on |
-| `access/files.rs` | **includes** them: a file linked in translated text is used |
+| `access/files.rs` | **includes** them: a file linked in translated text is used. A published translation opens a file to who may view its original, judged on the original's row; one that is removed opens nothing. The count of public uses leaves them out |
 | `stage/execute.rs` | no change in this one, which only maps a comment's status; its snapshot of a stage's items takes translations with their original |
 | triggers `item_search_index_queue_*`, `vote_purge_target` | leave them out until T9 |
 
@@ -349,6 +349,16 @@ is the original's: the address, the item it leads to and whether it opens in a
 new tab. A translation that was sent the link without a title keeps an empty one,
 and the page shows none.
 
+A link that each language had its own address for, and that has one address now,
+stays in the translation whole, unseen but for its title. That is the language's
+title until a save writes one under `_words`; an entry there without a title says
+that the language has none of its own any more, and the original's shows. Turned
+back, the link has the language's address again, with the newest title.
+
+On the translate screen an empty title box means "not translated", unless the box
+was empty when the form was opened: a link that says it has no title, and one
+nobody translated, are both saved as they were.
+
 **A save carries forward what it does not show.** Words of a field that was
 removed from the type, was made shared, or belongs to a block that is gone, are
 copied into each new version, unseen. So they come back when the field does,
@@ -356,7 +366,8 @@ and content retention, which deletes old versions, never deletes the only copy.
 
 **Turning `settings.translatable` off**, in the field form or by a config
 import, is refused while a translation holds a value that differs from its
-original's, as an import that removes a field holding values is. The refusal
+original's, as an import that removes a field holding values is. For a link that
+keeps its title in each language, the value that counts is its address. The refusal
 lists them, and the person can then confirm on the form. An import cannot
 confirm: it names the field, and goes through once the form was confirmed.
 Confirming moves no value: they stay in the translations, unseen, and are
@@ -822,7 +833,13 @@ field in its output. `UPGRADING.md` says to export those types to the site's
 config files, and an import that would turn the setting off again stops, as
 above. An owner who finds a stale copy there turns the setting off by hand.
 
-So no page changes on the day of the upgrade and nothing is lost. This is also
+The first file also stops at anything of the site's own that depends on the table
+(a view, a foreign key), because the third could not drop the table under it, and
+nothing of the site's is removed for it.
+
+So no page loses anything on the day of the upgrade, and no words are lost. (A
+picture that only a translation uses starts to show to visitors, who were refused
+its file.) This is also
 why the rule about shared fields arrives **with** the move and not before it: a
 release that left shared values out while saves still overwrite would lose the
 ones that differ.
@@ -861,7 +878,8 @@ put every one of them back (its language was removed since, or its row is there
 again) puts nothing back and says why.
 
 **Config files** keep their name and format. A `status` key is added, 1 when
-it is missing. A link is exported whole, so a file reads the same as before.
+it is missing. A link is exported whole, so a file reads the same as before. One
+that is held whole beside a newer title is exported as those two, each as stored.
 
 ## Planned work checked for waste
 

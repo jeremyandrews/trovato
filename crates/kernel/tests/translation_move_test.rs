@@ -644,6 +644,93 @@ fn what_cannot_be_an_item_stops_the_move() {
     });
 }
 
+/// A view, a foreign key or a function of the site's own on the table would
+/// stop its removal, after every translation had moved. The first step finds
+/// them and names them, the query of `UPGRADING.md` lists them, and once they
+/// are gone the upgrade goes on.
+#[test]
+fn what_hangs_on_the_table_stops_the_move_at_once() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_hang").await;
+        let pool = db.pool();
+        migrate_to_before_the_move(pool).await;
+        seed(pool).await;
+        let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+        let ask = guide
+            .split("```sql\n")
+            .find(|q| q.contains("pg_describe_object"))
+            .and_then(|q| q.split("```").next())
+            .expect("the query of UPGRADING.md")
+            .to_string();
+        let listed = async || -> Vec<String> {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(ask.clone()))
+                .fetch_all(pool)
+                .await
+                .expect("the query runs")
+        };
+        assert_eq!(
+            listed().await,
+            Vec::<String>::new(),
+            "a stock site has none"
+        );
+        for (make, tells, undo) in [
+            (
+                "CREATE VIEW my_words AS SELECT item_id, title FROM item_translation",
+                "view my_words",
+                "DROP VIEW my_words",
+            ),
+            (
+                "CREATE MATERIALIZED VIEW my_titles AS SELECT title FROM item_translation",
+                "materialized view my_titles",
+                "DROP MATERIALIZED VIEW my_titles",
+            ),
+            (
+                "CREATE TABLE my_notes (item_id UUID, language VARCHAR(12), \
+                     FOREIGN KEY (item_id, language) REFERENCES item_translation)",
+                "on table my_notes",
+                "DROP TABLE my_notes",
+            ),
+            (
+                "CREATE FUNCTION my_title(t item_translation) RETURNS text \
+                     LANGUAGE sql AS 'SELECT t.title'",
+                "function my_title(item_translation)",
+                "DROP FUNCTION my_title(item_translation)",
+            ),
+            (
+                "CREATE TABLE my_child () INHERITS (item_translation)",
+                "table my_child",
+                "DROP TABLE my_child",
+            ),
+        ] {
+            sqlx::raw_sql(make).execute(pool).await.expect(make);
+            // Without `CASCADE` the table cannot go: what the check is for.
+            let error = sqlx::raw_sql("DROP TABLE item_translation")
+                .execute(pool)
+                .await
+                .expect_err(tells);
+            assert!(
+                error.to_string().contains("other objects depend"),
+                "{error}"
+            );
+            let named = listed().await;
+            assert_eq!(named.len(), 1, "{tells}: {named:?}");
+            assert!(named[0].contains(tells), "{tells}: {named:?}");
+            let before = (stored(pool).await, beside(pool).await);
+            let error = trovato_kernel::db::run_migrations(pool)
+                .await
+                .expect_err("the upgrade stops");
+            let message = format!("{error:#}");
+            assert!(message.contains(&named[0]), "{tells}: {message}");
+            assert_eq!((stored(pool).await, beside(pool).await), before);
+            sqlx::raw_sql(undo).execute(pool).await.expect(undo);
+        }
+        assert_eq!(listed().await, Vec::<String>::new());
+        trovato_kernel::db::run_migrations(pool)
+            .await
+            .expect("the upgrade goes on");
+    });
+}
+
 /// A move that stopped in its second batch keeps the first, loses nothing of
 /// the table, and goes on from there when the upgrade is started again.
 #[test]

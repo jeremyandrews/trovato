@@ -23,11 +23,15 @@ translations needs the stop too, and it is over at once.
   reference, the address of a link) is the item's own in every language. Change it
   once, and it changes everywhere. A field's form has a new choice, **In other
   languages**, for a photo with words in it, or an address for each language.
-- **No page changes on the day you upgrade.** Where a translation shows another
-  photo or price than its item today, the upgrade sets that choice for the field,
-  so it still does, and names the field in its output. One listing is
-  mended: beside a translation whose stored fields are JSON `null`, it now shows
-  the item's own picture and summary, as the item's page did.
+- **No page changes on the day you upgrade, but for two mends.** Where a translation
+  shows another photo or price than its item today, the upgrade sets that choice for
+  the field, so it still does, and names the field in its output. The mends:
+  - A picture or file that only a translation uses, in a field or in its text, is
+    served to everyone who may view the item. It was refused to visitors, who saw a
+    broken picture on the translated page. The item decides, not the translation: an
+    unpublished item, or one in a private group or on a stage, opens nothing.
+  - Beside a translation whose stored fields are JSON `null`, a listing now shows the
+    item's own picture and summary, as the item's page did.
 - Deleting an item deletes its translations, and undoing the deletion brings them
   back with every version. They used to stay behind in the database.
 - Erasing the account of a translator keeps the translations of other people's items.
@@ -75,7 +79,7 @@ Otherwise, by what the row says:
 
 | The row | Do this |
 |---|---|
-| `language` is not a language of the site | Add it under **Languages**. You can remove it again once its translations are gone |
+| `language` is not a language of the site | Add it under **Languages**. It has to stay: a language that has translations is not deleted, and one taken off the site counts, because its words are kept and nothing deletes them for good yet. If you want neither the words nor the language, delete these rows of `item_translation` before you upgrade |
 | `title_length` is over 255 | The script below cuts it. Or give it a shorter title on the **Translate** screen first |
 | `kind` is 1 (a comment) or 3 (a form submission), or `language` is `item_language` | Nobody could have written it on a screen. The script below takes it out of the way |
 | `what` is `undo record` | Add the language, if that is what is missing. Otherwise the publish can no longer be undone: `trovato stage prune-publishes` removes its record |
@@ -87,6 +91,27 @@ of the new release:
 copies each row it touches to a table of its own, `translation_set_aside`, which
 nothing reads. After it, or at once when the upgrade had already stopped, start the
 upgrade again.
+
+Then ask what of your own hangs on the table: a view, a foreign key, a function that
+takes its rows. The upgrade replaces the table by a view, and stops at once with "cannot
+become a view while these use it" rather than remove what is yours.
+
+```sql
+SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid) AS object
+FROM pg_depend d
+JOIN pg_class c ON c.oid = to_regclass('item_translation')
+JOIN pg_type t ON t.oid = c.reltype
+WHERE d.deptype = 'n'
+  AND ((d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid)
+       OR (d.refclassid = 'pg_type'::regclass AND d.refobjid IN (t.oid, t.typarray))
+       OR (d.refclassid = 'pg_constraint'::regclass
+           AND d.refobjid IN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = c.oid)));
+```
+
+A stock site has none. Keep the definition of each one it prints, drop it, and make it
+again after the upgrade: `item_translation` is there under its name and with its columns.
+A foreign key cannot be made again, because it would point at a view. Point it at the
+item (`item_id`) instead.
 
 **The words of items that were deleted** went on lying in the table. They are not
 moved, and this is the last time you can read them. Save what this prints if you
@@ -117,10 +142,17 @@ SELECT pg_size_pretty(pg_total_relation_size('item_translation'));
   refused while a translation holds a value of its own there.
 
 ```sql
-SELECT t.type, f ->> 'field_name' AS field
+SELECT t.type, NULL AS site, f ->> 'field_name' AS field
 FROM item_type t CROSS JOIN jsonb_array_elements(t.settings -> 'fields') f
+WHERE f -> 'settings' -> 'translatable' = 'true'
+UNION ALL
+SELECT t.type, t.tenant_id::text, f ->> 'field_name'
+FROM site_item_type t CROSS JOIN jsonb_array_elements(t.settings -> 'fields') f
 WHERE f -> 'settings' -> 'translatable' = 'true';
 ```
+
+  `site` is empty for the types every site shares, and the site's id for a type a
+  hosted site made or changed for itself.
 
   Where such a value is only an old copy, choose **The same in every language** on
   the field's form. It lists the translations, and asks.
@@ -128,7 +160,8 @@ WHERE f -> 'settings' -> 'translatable' = 'true';
   item reports a conflict, because its record does not say what the translations were.
   Look at the item, and choose **Overwrite**.
 - **For plugin authors:** drop `item_translation` from `db_tables` where you only wrote
-  to it. Reading it still needs the line. A query over `item` that names no kind now
+  to it. Reading it still needs the line. Drop it from `site_tables` in any case: a
+  manifest that has it there no longer loads, because a view is no plugin's table. A query over `item` that names no kind now
   finds translations too: say `kind = 0`, which is content.
 
 ## A permission belongs to the plugin that first declared it

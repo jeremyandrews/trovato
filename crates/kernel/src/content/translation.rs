@@ -19,7 +19,14 @@
 //! [`ItemService::write_translation`](super::ItemService), the only code that
 //! stores one, and [`compose`] decides what is stored of it. The design is
 //! `docs/design/translations-as-items.md`.
+//!
+//! A link that was translated whole, address and all, keeps its value under its
+//! own name when only its title is translated any more. Its title is the
+//! language's all the same ([`title_of`], in SQL [`title_sql`]), until a save
+//! writes one under [`WORDS`]. An entry there without a title says that the
+//! language has none of its own now, and the original's is shown.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
@@ -111,13 +118,15 @@ pub async fn values_held(
                        AND jsonb_typeof(o.fields -> $2) = 'object' \
                       THEN (t.fields -> $2) - 'title' <> (o.fields -> $2) - 'title' \
                       ELSE t.fields -> $2 IS DISTINCT FROM o.fields -> $2 END)";
-    let title = "(t.fields #> ARRAY['_words', $2, 'title'] IS NOT NULL \
-                  AND t.fields #> ARRAY['_words', $2, 'title'] \
-                      IS DISTINCT FROM COALESCE(o.fields -> $2 -> 'title', '\"\"'))";
+    let own = title_sql("t.fields", "$2::text");
+    let title = format!(
+        "(({own}) IS NOT NULL \
+          AND ({own}) IS DISTINCT FROM COALESCE(o.fields -> $2 -> 'title', '\"\"'))"
+    );
     let differs = match (before, after) {
         (Part::Whole, Part::Title) => address.to_string(),
         (Part::Whole, Part::Shared) => format!("({whole} OR {title})"),
-        (Part::Title, Part::Shared) => title.to_string(),
+        (Part::Title, Part::Shared) => title,
         _ => return Ok((0, Vec::new())),
     };
     let from = format!(
@@ -168,6 +177,54 @@ fn shown(definitions: &[FieldDefinition], name: &str) -> bool {
         && !matches!(part_of(definitions, name), Some(Part::Title | Part::Shared))
 }
 
+/// The title the words `words` have for their link `name`: the one under
+/// [`WORDS`], or else that of a whole link they hold, which is empty when the
+/// link has none. `None` where the original's is shown.
+fn title_of<'a>(words: &'a Value, name: &str) -> Option<&'a str> {
+    if let Some(part) = words.get(WORDS).and_then(|parts| parts.get(name)) {
+        return part.get("title").and_then(Value::as_str);
+    }
+    match words.get(name)?.as_object()?.get("title") {
+        None | Some(Value::Null) => Some(""),
+        Some(title) => title.as_str(),
+    }
+}
+
+/// [`title_of`] in SQL, as JSON: `fields` is an expression for the words and
+/// `name` one for the link's name, both written in code or validated.
+pub(crate) fn title_sql(fields: &str, name: &str) -> String {
+    format!(
+        "CASE WHEN jsonb_exists({fields}->'{WORDS}', {name}) \
+              THEN {fields}->'{WORDS}'->{name}->'title' \
+              WHEN jsonb_typeof({fields}->{name}) = 'object' \
+              THEN COALESCE(NULLIF({fields}->{name}->'title', 'null'::jsonb), '\"\"'::jsonb) END"
+    )
+}
+
+/// `words` with the title of each link that is held whole, of a field whose
+/// title alone is translated now, under [`WORDS`] too, where readers look.
+fn with_held_titles<'a>(words: &'a Value, definitions: &[FieldDefinition]) -> Cow<'a, Value> {
+    let held: Vec<(&str, &str)> = definitions
+        .iter()
+        .filter(|d| Part::of(d) == Part::Title && words.get(&d.field_name).is_some())
+        .filter_map(|d| Some((d.field_name.as_str(), title_of(words, &d.field_name)?)))
+        .collect();
+    if held.is_empty() {
+        return Cow::Borrowed(words);
+    }
+    let mut words = words.clone();
+    let mut titles = words
+        .get(WORDS)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (name, title) in held {
+        titles.insert(name.to_string(), json!({ "title": title }));
+    }
+    words[WORDS] = Value::Object(titles);
+    Cow::Owned(words)
+}
+
 /// Put the words of `translation` over `item`, whose fields `definitions` are:
 /// its title, and each field it has that is translated. What it does not have
 /// stays the original's, and so does a field that is the same in every
@@ -191,6 +248,7 @@ pub fn overlay_title(title: &mut String, translated: &str) {
 
 /// The fields' part of [`overlay`].
 pub fn overlay_words(fields: &mut Value, words: &Value, definitions: &[FieldDefinition]) {
+    let words = with_held_titles(words, definitions);
     let Some(words) = words.as_object() else {
         return;
     };
@@ -279,8 +337,15 @@ fn put_parts(fields: &mut Value, parts: &Value, definitions: &[FieldDefinition])
 
 /// `words`, the fields of a translation of an item that holds `original`, with
 /// the title of each link of [`WORDS`] in the whole link: how a config file has
-/// them. A title of a link the original does not have now stays where it is.
+/// them. A title of a link the original does not have now stays where it is, and
+/// so does one beside a whole link the words hold: the two can be of different
+/// times, and the file says what each of them is.
 pub fn whole_links(words: &Value, original: &Value) -> Value {
+    links_with_titles(words, original, false)
+}
+
+/// [`whole_links`]; `own`, with the title in a whole link the words hold too.
+fn links_with_titles(words: &Value, original: &Value, own: bool) -> Value {
     let mut out = words.clone();
     let Some(fields) = out.as_object_mut() else {
         return out;
@@ -290,7 +355,10 @@ pub fn whole_links(words: &Value, original: &Value) -> Value {
     };
     let mut left = Map::new();
     for (name, part) in parts {
-        let link = fields.get(&name).or_else(|| original.get(&name)).cloned();
+        let link = match fields.get(&name) {
+            Some(held) => own.then(|| held.clone()),
+            None => original.get(&name).cloned(),
+        };
         match (link, part.get("title").and_then(Value::as_str)) {
             (Some(Value::Object(mut link)), Some(title)) => {
                 link.insert("title".to_string(), json!(title));
@@ -308,21 +376,48 @@ pub fn whole_links(words: &Value, original: &Value) -> Value {
 }
 
 /// `words` as a caller that asks for a translation is given them, and may send
-/// them back: each link whole ([`whole_links`]), and nothing of a field that is
-/// the same in every language.
+/// them back: each link whole, as readers are shown it, and nothing of a field
+/// that is the same in every language.
 pub fn whole_words(words: &Value, original: &Value, definitions: &[FieldDefinition]) -> Value {
-    let mut out = words.clone();
+    let mut out = with_held_titles(words, definitions).into_owned();
     if let Some(fields) = out.as_object_mut() {
         fields.retain(|name, _| name == WORDS || shown(definitions, name));
         if let Some(parts) = fields.get_mut(WORDS).and_then(Value::as_object_mut) {
             parts.retain(|name, _| part_of(definitions, name) != Some(Part::Shared));
         }
     }
-    let mut out = whole_links(&out, original);
+    let mut out = links_with_titles(&out, original, true);
     if let Some(fields) = out.as_object_mut() {
         fields.remove(WORDS);
     }
     out
+}
+
+/// The value a writer sends of the field `name`: `value`, or for a link that
+/// has a title beside it under [`WORDS`] of `sent` too (an export has the two
+/// as they are stored), the link with that title, which is the one readers see.
+/// `None` for a link whose title is said not to be translated any more.
+pub(crate) fn sent_value<'a>(
+    definitions: &[FieldDefinition],
+    sent: &Map<String, Value>,
+    name: &str,
+    value: &'a Value,
+) -> Option<Cow<'a, Value>> {
+    let beside = sent.get(WORDS).and_then(|parts| parts.get(name));
+    let part = part_of(definitions, name);
+    let (Some(beside), Some(Part::Whole | Part::Title), true) = (beside, part, value.is_object())
+    else {
+        return Some(Cow::Borrowed(value));
+    };
+    match beside.get("title") {
+        Some(title) => {
+            let mut link = value.clone();
+            link["title"] = title.clone();
+            Some(Cow::Owned(link))
+        }
+        None if part == Some(Part::Title) => None,
+        None => Some(Cow::Borrowed(value)),
+    }
 }
 
 /// What [`compose`] makes of the fields of a write.
@@ -350,6 +445,10 @@ pub struct Composed {
 ///
 /// A link that is sent whole and has no title, where the original's has one,
 /// says so: an empty title is stored, and none is shown.
+///
+/// Of a link whose title alone is translated, and that a translation holds
+/// whole from before, not naming it says that its title is not translated any
+/// more: an entry of [`WORDS`] without a title, or the held one would show.
 pub fn compose(
     definitions: &[FieldDefinition],
     original: &Value,
@@ -360,7 +459,18 @@ pub fn compose(
     let mut titles = Map::new();
     let mut left_out = Vec::new();
     let sent = sent.as_object();
+    let untitled = |v: Option<&Value>| {
+        let mut v = v.cloned().unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("title");
+        }
+        v
+    };
     for (name, value) in sent.into_iter().flatten().filter(|(n, _)| *n != WORDS) {
+        let Some(value) = sent.and_then(|sent| sent_value(definitions, sent, name, value)) else {
+            continue;
+        };
+        let value = &*value;
         let part = part_of(definitions, name).unwrap_or(Part::Whole);
         let own = original.get(name);
         let mut link = None;
@@ -373,13 +483,6 @@ pub fn compose(
             Part::Title => {
                 link = value.as_object().map(|sent| {
                     let title = sent.get("title").and_then(Value::as_str);
-                    let untitled = |v: Option<&Value>| {
-                        let mut v = v.cloned().unwrap_or_default();
-                        if let Some(o) = v.as_object_mut() {
-                            o.remove("title");
-                        }
-                        v
-                    };
                     let had = own
                         .and_then(|o| o.get("title"))
                         .and_then(Value::as_str)
@@ -394,7 +497,9 @@ pub fn compose(
         }
         // A copy of what the original, or the translation, has already is no
         // loss.
-        let kept = stored.and_then(|s| s.get(name)) == Some(value);
+        let held = stored.and_then(|s| s.get(name));
+        let kept = held.is_some()
+            && (held == Some(value) || link.is_some() && untitled(held) == untitled(Some(value)));
         if !(link.unwrap_or(own == Some(value)) || kept) {
             left_out.push(name.clone());
         }
@@ -416,6 +521,13 @@ pub fn compose(
     for (name, part) in parts(stored.and_then(|s| s.get(WORDS))) {
         if matches!(part_of(definitions, name), None | Some(Part::Shared)) {
             titles.entry(name.clone()).or_insert_with(|| part.clone());
+        }
+    }
+    for held in definitions.iter().filter(|d| Part::of(d) == Part::Title) {
+        if fields.get(&held.field_name).is_some_and(Value::is_object) {
+            titles
+                .entry(held.field_name.clone())
+                .or_insert_with(|| json!({}));
         }
     }
     if !titles.is_empty() {

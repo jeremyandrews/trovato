@@ -67,7 +67,9 @@ async fn house(app: &'static TestApp) -> String {
                 {"field_name": "price", "label": "Price", "field_type": "Integer"},
                 {"field_name": "colour", "label": "Colour", "field_type": "Integer",
                  "settings": {"translatable": true}},
-                {"field_name": "booking", "label": "Booking", "field_type": "Link"}
+                {"field_name": "booking", "label": "Booking", "field_type": "Link"},
+                {"field_name": "map", "label": "Map", "field_type": "Link",
+                 "settings": {"translatable": true}}
             ]}),
         )
         .await
@@ -354,8 +356,19 @@ fn first_saves_at_once_are_versions_of_one_translation() {
     });
 }
 
+/// The fields the translation of `item` into `language` stores.
+async fn stored_words(app: &TestApp, item: Uuid, language: &str) -> Value {
+    sqlx::query_scalar("SELECT fields FROM item WHERE kind = 8 AND host_id = $1 AND language = $2")
+        .bind(item)
+        .bind(language)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
 /// Remove takes the language off the site and keeps its words: readers get the
-/// original, the form shows the words, and saving them brings them back.
+/// original, the form shows the words, and saving them brings them back, with
+/// the values the form has no box for.
 #[test]
 fn a_removed_translation_keeps_its_words_and_comes_back() {
     run_test(async {
@@ -366,8 +379,19 @@ fn a_removed_translation_keeps_its_words_and_comes_back() {
         let visitor = Browser::visitor(app);
         let path = format!("/admin/content/{item}/translate/it");
         let page = format!("/it/item/{item}");
-        let values = [("title", "Il casale"), ("tagline", "Quieto")];
-        browser.submit((&path, TRANSLATE), &path, &values).await;
+        let values = [
+            ("title", "Il casale"),
+            ("tagline", "Quieto"),
+            ("map_title", "Mappa"),
+        ];
+        // A number and an address of its own, which the form does not ask for.
+        let own = json!({"colour": 2, "tagline": "Quieto",
+                         "map": {"uri": "/mappa", "title": "Mappa"}});
+        app.state
+            .items()
+            .translate(item, "it", "Il casale", &own, &admin())
+            .await
+            .unwrap();
         assert!(visitor.get(&page).await.2.contains("Il casale"));
 
         let delete = (path.as_str(), "content_translation_delete_form");
@@ -405,6 +429,235 @@ fn a_removed_translation_keeps_its_words_and_comes_back() {
             1,
             "the same translation"
         );
+        assert_eq!(stored_words(app, item, "it").await, own);
+    });
+}
+
+/// A form saved as it was opened saves what was there: a link that says it has
+/// no title in this language, one with its own address and no title, one
+/// nobody translated, and a text that is empty here. Emptying the box of a
+/// title takes the title away, and leaves the address.
+#[test]
+fn an_untouched_form_saves_what_was_there() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let browser = Browser::administrator(app).await;
+        let visitor = Browser::visitor(app);
+        let untitled = json!({"tagline": "", "map": {"uri": "/mappa"},
+                              "_words": {"booking": {"title": ""}}});
+        for (words, booking) in [(untitled, false), (json!({}), true)] {
+            let item = casale(app, &house).await;
+            app.state
+                .items()
+                .translate(item, "it", "Il casale", &words, &admin())
+                .await
+                .unwrap();
+            assert_eq!(stored_words(app, item, "it").await, words);
+            let path = format!("/admin/content/{item}/translate/it");
+            let untouched = [
+                ("title", "Il casale"),
+                ("tagline", ""),
+                ("booking_title", ""),
+                ("map_title", ""),
+            ];
+            let (status, _, body) = browser.submit((&path, TRANSLATE), &path, &untouched).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            assert_eq!(stored_words(app, item, "it").await, words);
+            let shown = visitor.get(&format!("/it/item/{item}")).await.2;
+            assert_eq!(shown.contains(">Book<"), booking, "{shown}");
+        }
+
+        let item = casale(app, &house).await;
+        let path = format!("/admin/content/{item}/translate/it");
+        let titled = json!({"map": {"uri": "/mappa", "title": "Mappa"},
+                            "booking": {"uri": "/book", "title": "Prenota"}});
+        app.state
+            .items()
+            .translate(item, "it", "Il casale", &titled, &admin())
+            .await
+            .unwrap();
+        let emptied = [
+            ("title", "Il casale"),
+            ("booking_title", ""),
+            ("map_title", ""),
+        ];
+        browser.submit((&path, TRANSLATE), &path, &emptied).await;
+        assert_eq!(
+            stored_words(app, item, "it").await,
+            json!({"map": {"uri": "/mappa"}})
+        );
+    });
+}
+
+/// Give the type `house` the setting of its field `map`: every language has an
+/// address of its own, or one address and a title in each.
+async fn translate_the_map(app: &TestApp, house: &str, whole: bool) {
+    let mut fields = app.state.content_types().get(house).unwrap().fields;
+    let map = fields.iter_mut().find(|f| f.field_name == "map").unwrap();
+    map.settings = if whole {
+        json!({"translatable": true})
+    } else {
+        json!({})
+    };
+    app.state
+        .content_types()
+        .replace(house, "House", None, json!({ "fields": fields }))
+        .await
+        .expect("change the type");
+}
+
+/// The map of `item` in Italian: what the page, a listing's whole fields, a
+/// listing's columns and a plugin each say, which is one thing.
+async fn the_map(app: &TestApp, house: &str, item: Uuid) -> Value {
+    let items = app.state.items();
+    let definitions = app.state.content_types().get(house).unwrap().fields;
+    let mut shown = items.load(item).await.unwrap().unwrap();
+    let words = items.load_translation(item, "it").await.unwrap().unwrap();
+    trovato_kernel::content::translation::overlay(&mut shown, &words, &definitions);
+    let shown = shown.fields["map"].clone();
+
+    let context = trovato_kernel::gather::QueryContext {
+        viewer: Some(admin()),
+        language: Some("it".to_string()),
+        ..Default::default()
+    };
+    let columns = json!([{"field_name": "fields.map.uri", "label": "address"},
+                         {"field_name": "fields.map.title", "label": "title"}]);
+    // A listing of the type, and one of every type.
+    for (item_type, fields) in [
+        (json!(house), json!([])),
+        (Value::Null, json!([])),
+        (json!(house), columns.clone()),
+        (Value::Null, columns),
+    ] {
+        let projected = fields != json!([]);
+        let definition = serde_json::from_value(json!({
+            "base_table": "item", "item_type": item_type, "stage_aware": true, "fields": fields,
+            "filters": [{"field": "id", "operator": "equals", "value": item.to_string()}]
+        }))
+        .unwrap();
+        let rows = app
+            .state
+            .gather()
+            .execute_definition(
+                &definition,
+                &serde_json::from_value(json!({})).unwrap(),
+                1,
+                Default::default(),
+                LIVE_STAGE_ID,
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.items.len(), 1);
+        let row = &rows.items[0];
+        if projected {
+            assert_eq!(row["address"], shown["uri"], "{shown}: {row}");
+            assert_eq!(row["title"], shown["title"], "{shown}: {row}");
+        } else {
+            assert_eq!(row["fields"]["map"], shown, "a listing and the page");
+        }
+    }
+
+    let given = items
+        .translations_for_view(&[item], &admin())
+        .await
+        .unwrap();
+    let given = &given[0].fields["map"];
+    if given.is_object() {
+        let title = shown["title"].as_str().unwrap_or_default();
+        let given_title = given["title"].as_str().unwrap_or_default();
+        assert_eq!(given_title, title, "a plugin and the page");
+        assert_eq!(given["uri"], shown["uri"]);
+    }
+    shown
+}
+
+/// A link translated with its address, whose title alone is translated from
+/// then on, keeps its title in each language wherever it was stored: on the
+/// page, in a listing, in the form and for a plugin, and through a save. The
+/// address goes, which the question about the setting names, and comes back
+/// with the setting beside the newest title.
+#[test]
+fn a_link_keeps_its_title_when_only_that_is_translated() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let browser = Browser::administrator(app).await;
+        let mut made = Vec::new();
+        for (map, title) in [
+            (json!({"uri": "/map", "title": "Mappa"}), Some("Mappa")),
+            (json!({"uri": "/mappa", "title": "Pianta"}), Some("Pianta")),
+            // No title in this language.
+            (json!({"uri": "/mappa"}), None),
+        ] {
+            let item = casale(app, &house).await;
+            let input = edit(json!({"fields": {"tagline": "Quiet",
+                                               "map": {"uri": "/map", "title": "Map"}}}));
+            app.state
+                .items()
+                .update(item, input, &admin())
+                .await
+                .unwrap();
+            app.state
+                .items()
+                .translate(item, "it", "Il casale", &json!({ "map": map }), &admin())
+                .await
+                .unwrap();
+            assert_eq!(the_map(app, &house, item).await, map);
+            made.push((item, map, title));
+        }
+
+        translate_the_map(app, &house, true).await;
+        let path = format!("/admin/structure/types/{house}/fields/map/edit");
+        let form = (path.as_str(), "field_edit_form");
+        let title_only = [("label", "Map"), ("translated", "title")];
+        let (status, _, asked) = browser.submit(form, &path, &title_only).await;
+        assert_eq!(status, StatusCode::OK);
+        for (item, map, _) in &made {
+            let named = asked.contains(&format!("/admin/content/{item}/translate/it"));
+            assert_eq!(named, map["uri"] == "/mappa", "{map}: {asked}");
+        }
+
+        translate_the_map(app, &house, false).await;
+        for (item, map, title) in &made {
+            let item = *item;
+            let link = match title {
+                Some(title) => json!({"uri": "/map", "title": title}),
+                None => json!({"uri": "/map"}),
+            };
+            assert_eq!(the_map(app, &house, item).await, link);
+            let path = format!("/admin/content/{item}/translate/it");
+            let shown = browser.get(&path).await.2;
+            let form = common::form_in(&shown, TRANSLATE).unwrap();
+            let in_box = common::input_value_in(form, "map_title").unwrap_or_default();
+            assert_eq!(in_box, title.unwrap_or_default());
+
+            // A save of the form as it is, and then of another title.
+            let words = [("title", "Il casale"), ("map_title", in_box.as_str())];
+            browser.submit((&path, TRANSLATE), &path, &words).await;
+            assert_eq!(the_map(app, &house, item).await, link);
+            let words = [("title", "Il casale"), ("map_title", "Carta")];
+            browser.submit((&path, TRANSLATE), &path, &words).await;
+            let carta = json!({"uri": "/map", "title": "Carta"});
+            assert_eq!(the_map(app, &house, item).await, carta);
+            // Emptied, it is not translated, and the old title does not
+            // show in its place.
+            let words = [("title", "Il casale"), ("map_title", "")];
+            browser.submit((&path, TRANSLATE), &path, &words).await;
+            let original = json!({"uri": "/map", "title": "Map"});
+            assert_eq!(the_map(app, &house, item).await, original);
+
+            let words = [("title", "Il casale"), ("map_title", "Carta")];
+            browser.submit((&path, TRANSLATE), &path, &words).await;
+            translate_the_map(app, &house, true).await;
+            assert_eq!(
+                the_map(app, &house, item).await,
+                json!({"uri": map["uri"], "title": "Carta"})
+            );
+            translate_the_map(app, &house, false).await;
+        }
     });
 }
 

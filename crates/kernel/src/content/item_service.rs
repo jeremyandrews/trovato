@@ -231,10 +231,11 @@ fn whole_sent(
 ) -> serde_json::Value {
     let mut whole = translation::whole_words(sent, original, definitions);
     if let (Some(whole), Some(sent)) = (whole.as_object_mut(), sent.as_object()) {
-        for (name, value) in sent {
-            if name != translation::WORDS {
-                whole.entry(name.clone()).or_insert_with(|| value.clone());
-            }
+        for (name, value) in sent.iter().filter(|(n, _)| *n != translation::WORDS) {
+            match translation::sent_value(definitions, sent, name, value) {
+                Some(value) => whole.insert(name.clone(), value.into_owned()),
+                None => whole.remove(name),
+            };
         }
     }
     whole
@@ -5060,7 +5061,8 @@ impl ItemService {
     }
 
     /// The managed files `ids` name, for a gather's rows, keyed by file id,
-    /// each with those of the items `rows` that use it. One query, however many
+    /// each with those of the items `rows` that use it, themselves or in a
+    /// published translation. One query, however many
     /// rows and files. Which rows may show which file is the caller's to
     /// decide, from the items each row already passed access for. A file that
     /// waits on a stage is left out: a row shows what is Live.
@@ -5093,6 +5095,10 @@ impl ItemService {
                      SELECT r.target_id AS media_id, r.source_id AS item_id \
                      FROM item_reference r JOIN item s ON s.id = r.source_id \
                       AND s.stage_id = r.stage_id WHERE r.source_id = ANY($2) \
+                     UNION ALL SELECT r.target_id, s.host_id \
+                     FROM item s JOIN item_reference r ON r.source_id = s.id \
+                      AND s.stage_id = r.stage_id \
+                     WHERE s.host_id = ANY($2) AND s.kind = 8 AND s.status = 1 \
                      UNION ALL SELECT w.id, w.id FROM unnest($2) AS w(id)) u \
                  GROUP BY u.media_id) o ON o.media_id = f.media_id \
              WHERE f.id = ANY($1)",
