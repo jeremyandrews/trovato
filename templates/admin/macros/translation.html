@@ -5,7 +5,7 @@
     fields that did, whether the version it was written from is still there, and
     the address that compares the two, for who may read it. -#}
 {% macro original_changed(change) %}
-<div class="notice notice--warning" role="status">
+<div class="notice notice--warning translation-note" role="status">
     <p>
         {% if not change.kept %}{{ t(s="The original changed since this translation was written.") }}
         {% elif change.title and change.fields %}{{ t(s="The original changed since this translation was written: Title, {fields}.", fields=change.fields) }}

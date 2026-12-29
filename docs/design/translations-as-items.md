@@ -513,12 +513,12 @@ When the original's current version is another one, the translation's screens
 compare the two, and say so if something a translator translates differs: the
 title, a field that is translated whole, the title of a link. A new price is
 nobody's work, so it is not mentioned. A translation that does not say what it was
-made from, as those from before T3 do not, has no note.
+made from, as those from before T3 do not, has no note until it is saved again.
 
 A translator who finds that the words still fit **saves them as they are**. A save
 without changes makes no version, but for this one: the form names the version of
-the original it showed, and when the original's words changed between the two, the
-save makes a version with the same words that says it was made from the new one. It
+the original it showed, and when that is the current one and its words are not those
+the translation was made from, or that is not known, the save makes a version with the same words that says it was made from the new one. It
 is as old as the words were, and its log reads "Checked against the original". A
 plugin or an import that writes the words that are there does not say what it
 looked at, and still makes no version. We rejected a button of its own: it would

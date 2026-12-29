@@ -12,6 +12,7 @@
 {% block local_tasks %}{% if local_tasks is defined %}{{ tabs::tab_bar(local_tasks=local_tasks) }}{% endif %}{% endblock local_tasks %}
 
 {% block content %}
+{# SAFE: every address below is `base`, escaped here; only its slashes are put back #}
 {% if original_change %}{{ translation::original_changed(change=original_change) }}{% endif %}
 {# The compare form (routes::item::COMPARE_FORM_ID, a GET form) and the
    revert form stand alone, before the table: a form nested in another is
@@ -61,16 +62,16 @@
                 <td>{{ rev.author }}</td>
                 <td>{{ rev.title }}{% if rev.state %} <span class="badge">{{ t(s=rev.state) }}</span>{% endif %}{% if rev.off_site %} <span class="badge">{{ t(s="Not on the site") }}</span>{% endif %}</td>
                 <td>{{ rev.log | default(value="-") }}</td>
-                <td class="operations">
-                    <a href="{{ base }}/revisions/{{ rev.id }}" class="button button--small">{{ t(s="View the revision of {date}", date=date) }}</a>
+                <td class="operations operations--wrap">
+                    <a href="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}/revisions/{{ rev.id }}" class="button button--small">{{ t(s="View the revision of {date}", date=date) }}</a>
                     {% if rev.is_current %}
                     <em class="revision-current">{{ t(s="Current revision") }}</em>
                     {% else %}
                     {% if may_revert %}
-                    <button type="submit" form="{{ revert_form_id }}" formaction="{{ base }}/revert/{{ rev.id }}" class="button button--small">{{ t(s="Revert to the revision of {date}", date=date) }}</button>
+                    <button type="submit" form="{{ revert_form_id }}" formaction="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}/revert/{{ rev.id }}" class="button button--small">{{ t(s="Revert to the revision of {date}", date=date) }}</button>
                     {% endif %}
                     {% if may_delete %}
-                    <a href="{{ base }}/revisions/{{ rev.id }}/delete" class="button button--small button--danger">{{ t(s="Delete the revision of {date}", date=date) }}</a>
+                    <a href="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}/revisions/{{ rev.id }}/delete" class="button button--small button--danger">{{ t(s="Delete the revision of {date}", date=date) }}</a>
                     {% endif %}
                     {% endif %}
                     {% if may_revert and not rev.is_current %}

@@ -2870,7 +2870,9 @@ impl ItemService {
             original: translation::Original,
             #[sqlx(rename = "type")]
             item_type: String,
+            title: String,
             fields: serde_json::Value,
+            current_revision_id: Option<Uuid>,
         }
         /// The translation there is, published or not.
         #[derive(sqlx::FromRow)]
@@ -2885,7 +2887,8 @@ impl ItemService {
             source_revision_id: Option<Uuid>,
         }
         let held: Option<Held> = sqlx::query_as(
-            "SELECT language, kind, type, fields FROM item WHERE id = $1 FOR NO KEY UPDATE",
+            "SELECT language, kind, type, title, fields, current_revision_id FROM item \
+             WHERE id = $1 FOR NO KEY UPDATE",
         )
         .bind(write.item_id)
         .fetch_optional(&mut *conn)
@@ -2995,15 +2998,22 @@ impl ItemService {
             .as_ref()
             .is_some_and(|b| b.status == status && b.title == title && b.fields == fields);
         let still_fits = match (&before, write.source) {
-            (Some(b), Source::Shown(shown)) if words_stay && b.ai_generated == ai_generated => {
-                Self::original_changed(
-                    conn,
-                    write.item_id,
-                    b.source_revision_id,
-                    shown,
-                    &definitions,
-                )
-                .await?
+            // The one on the screen is still the current one: what the words are
+            // said to fit is what they are over.
+            (Some(b), Source::Shown(shown))
+                if words_stay
+                    && b.ai_generated == ai_generated
+                    && held.current_revision_id == Some(shown) =>
+            {
+                b.source_revision_id != Some(shown)
+                    && Self::original_changed(
+                        conn,
+                        write.item_id,
+                        b.source_revision_id,
+                        (&held.title, &held.fields),
+                        &definitions,
+                    )
+                    .await?
             }
             _ => false,
         };
@@ -3136,40 +3146,28 @@ impl ItemService {
         Ok(())
     }
 
-    /// Whether what a translator translates of item `id` differs between
-    /// `source`, the version of it a translation says it was made from, and
-    /// `shown`, a later one. Words that do not say, or whose version is gone, have
-    /// not been compared with any; a version that is not later, or not of this
-    /// item, says nothing.
+    /// Whether what a translator translates of item `id` differs between `source`,
+    /// the version of it a translation says it was made from, and the item `now`,
+    /// its title and fields. Words that do not say what they were made from, or
+    /// whose version is gone, have not been compared with any.
     async fn original_changed(
         conn: &mut sqlx::PgConnection,
         id: Uuid,
         source: Option<Uuid>,
-        shown: Uuid,
+        now: (&str, &serde_json::Value),
         definitions: &[trovato_sdk::types::FieldDefinition],
     ) -> Result<bool> {
-        if source == Some(shown) {
-            return Ok(false);
-        }
-        // Oldest first.
-        let versions: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT id, title, fields FROM item_revision \
-             WHERE item_id = $1 AND id = ANY($2) ORDER BY created, id",
+        let then: Option<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT title, fields FROM item_revision WHERE id = $1 AND item_id = $2",
         )
+        .bind(source)
         .bind(id)
-        .bind(source.into_iter().chain([shown]).collect::<Vec<_>>())
-        .fetch_all(conn)
+        .fetch_optional(conn)
         .await
         .context("failed to read what the translation was made from")?;
-        Ok(match versions.as_slice() {
-            [(only, ..)] => *only == shown,
-            [then, now] => {
-                now.0 == shown
-                    && (then.1 != now.1
-                        || !translation::changed_words(definitions, &then.2, &now.2).is_empty())
-            }
-            _ => false,
-        })
+        Ok(then.is_none_or(|(title, fields)| {
+            title != now.0 || !translation::changed_words(definitions, &fields, now.1).is_empty()
+        }))
     }
 
     /// Refuse a save of `write` that nobody may make ([`translation::refusal`]);

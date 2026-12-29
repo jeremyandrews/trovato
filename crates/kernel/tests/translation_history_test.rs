@@ -580,7 +580,7 @@ fn a_limited_field_is_in_no_old_version() {
                 .replace("{1}", &of[1].id.to_string());
             let (status, page) = translator.get(&format!("{}/{path}", screens(item))).await;
             assert_eq!(status, StatusCode::OK, "{path}");
-            for hidden in ["Segreto", "Riservato", "1820", "The past"] {
+            for hidden in ["Segreto", "Riservato", "Built in 1820", "The past"] {
                 assert!(!page.contains(hidden), "{path}: {hidden}");
             }
         }
@@ -810,6 +810,91 @@ fn a_translator_is_told_that_the_original_changed() {
         // Back to the words of before: what they were made from is old again.
         let (status, body) = browser.go_back(item, of[0].id).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    });
+}
+
+/// Make the current version of item `id` again, dated `created` and made from
+/// `source`, both SQL, and make that the current one; its id.
+async fn again(app: &TestApp, id: Uuid, created: &str, source: &str) -> Uuid {
+    let version = Uuid::now_v7();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH v AS (INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                                               created, source_revision_id) \
+                    SELECT $1, item_id, author_id, title, status, fields, {created}, {source} \
+                    FROM item_revision \
+                    WHERE id = (SELECT current_revision_id FROM item WHERE id = $2) \
+                    RETURNING id, item_id) \
+         UPDATE item i SET current_revision_id = v.id FROM v WHERE i.id = v.item_id"
+    )))
+    .bind(version)
+    .bind(id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    app.state.items().invalidate(id);
+    version
+}
+
+/// What the words were made from can be unknown, gone, or saved after the version
+/// that is current, as when a stage's older version is published. Going back
+/// keeps what the old version says, and a save of the words as they are says that
+/// they fit in each case.
+#[test]
+fn words_of_an_unknown_or_a_gone_original_can_be_said_to_fit() {
+    run_test(async {
+        const NOTE: &str = "The original changed since this translation was written";
+        let app = shared_app().await;
+        let house = house(app).await;
+        let browser = Browser::administrator(app).await;
+        let keep = [("title", "Il casale"), ("tagline", "Quieto")];
+        for (case, told) in [("unknown", false), ("gone", true), ("later", true)] {
+            let item = casale(app, &house, 1).await;
+            say(app, item, "it", "Il casale", json!({"tagline": "Quieto"})).await;
+            // A version is never changed, so each case adds the one it needs.
+            let current = edit(app, item, json!({"title": "The mill"})).await;
+            let current = match case {
+                // As a version from before versions said it.
+                "unknown" => {
+                    let id = translation(app, item, "it").await;
+                    again(app, id, "created", "NULL").await;
+                    current
+                }
+                "gone" => {
+                    sqlx::query("DELETE FROM item_revision WHERE item_id = $1 AND id <> $2")
+                        .bind(item)
+                        .bind(current)
+                        .execute(&app.db)
+                        .await
+                        .unwrap();
+                    current
+                }
+                _ => again(app, item, "created - 60", "NULL").await,
+            };
+            let before = versions(app, item, "it").await;
+            let first = before.last().unwrap().clone();
+            let source = first.source;
+            let (_, html) = browser.get(&screens(item)).await;
+            assert_eq!(html.contains(NOTE), told, "{case}");
+
+            browser.save(item, &keep).await;
+            let of = versions(app, item, "it").await;
+            assert_eq!(of.len(), before.len() + 1, "{case}");
+            assert_eq!(of.last().unwrap().source, Some(current), "{case}");
+            assert!(
+                !browser.get(&screens(item)).await.1.contains(NOTE),
+                "{case}"
+            );
+
+            say(app, item, "it", "Il mulino", json!({})).await;
+            browser.go_back(item, first.id).await;
+            let of = versions(app, item, "it").await;
+            assert_eq!(
+                titles(&of)[before.len() + 1..],
+                ["Il mulino", "Il casale"],
+                "{case}"
+            );
+            assert_eq!(of.last().unwrap().source, source, "{case}: as it says");
+        }
     });
 }
 

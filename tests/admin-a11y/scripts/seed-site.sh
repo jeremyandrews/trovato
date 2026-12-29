@@ -52,3 +52,7 @@ TROVATO="$TROVATO" "$(dirname "$0")/seed-b628.sh"
 
 # The places with driving routes the B629 checks draw (specs/b629.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-b629.sh"
+
+# A second language and an item translated into it, for the translation
+# screens (BG167d).
+"$(dirname "$0")/seed-translation.sh"

@@ -435,7 +435,8 @@ impl ItemService {
         let definitions = self.field_definitions(&item.item_type);
         let mut changed = HashMap::new();
         for revision in revisions.iter().filter(|r| r.id != current.id) {
-            let published = revision.status != current.status;
+            let status = |r: &ItemRevision| kind::status_of_item(item.kind, r.status);
+            let published = status(revision) != status(current);
             let of: Vec<LanguageChange> = translations
                 .iter()
                 .map(|(language, words)| LanguageChange {
