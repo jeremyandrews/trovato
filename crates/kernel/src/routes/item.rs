@@ -632,6 +632,22 @@ async fn own_address(
     }
 }
 
+/// Where the page of translation `id` is, for a `viewer` who may see it: its
+/// original's, in its language. `None` for anything else, a translation too that
+/// they may not see or whose language the site does not have now.
+async fn translation_address(state: &AppState, viewer: &UserContext, id: Uuid) -> Option<String> {
+    let shown = state.items().translation_shown_at(id, viewer).await;
+    let (original, language) = shown
+        .inspect_err(
+            |e| tracing::warn!(item_id = %id, error = %e, "a translation could not be read"),
+        )
+        .ok()??;
+    if original.stage_id != LIVE_STAGE_ID || !state.known_languages().contains(&language) {
+        return None;
+    }
+    Some(super::helpers::item_path_in(state, original.id, &language).await)
+}
+
 /// A permanent redirect to `address`.
 fn moved_to(address: String) -> Response {
     (
@@ -645,7 +661,7 @@ fn moved_to(address: String) -> Response {
 ///
 /// `/item/{id}` is content's address. An item of another kind answers 404, or
 /// redirects to its own address when it has one the viewer may open
-/// ([`own_address`]).
+/// ([`own_address`], [`translation_address`]).
 async fn view_item(
     State(state): State<AppState>,
     Extension(lang): Extension<ResolvedLanguage>,
@@ -680,7 +696,10 @@ async fn view_item(
             };
         }
         Ok(Some(item)) => state.items().view_loaded(item, &user).await,
-        Ok(None) => Ok(None),
+        Ok(None) => match translation_address(&state, &user, id).await {
+            Some(address) => return Ok(moved_to(address)),
+            None => Ok(None),
+        },
         Err(e) => Err(e),
     };
     let (mut item, render_outputs) = match viewed {

@@ -2008,7 +2008,7 @@ pub fn build_hreflang_links(
 /// The default language's address is the canonical alias verbatim; every other
 /// language is that same address behind a `/{lang}` prefix, which is how the
 /// language prefix negotiator reads it back. Existence comes from
-/// `item_translation` in one query, and a translation in a language the site no
+/// the published translations in one query, and a translation in a language the site no
 /// longer configures is dropped rather than offered.
 pub async fn available_translations(
     state: &crate::state::AppState,
@@ -2055,7 +2055,10 @@ pub async fn apply_translation_overlay(
     language: &str,
 ) {
     match items.load_translation(item.id, language).await {
-        Ok(Some(translation)) => crate::content::translation::overlay(item, &translation),
+        Ok(Some(translation)) => {
+            let definitions = items.field_definitions(&item.item_type);
+            crate::content::translation::overlay(item, &translation, &definitions);
+        }
         Ok(None) => {}
         Err(e) => {
             tracing::warn!(
@@ -2445,18 +2448,31 @@ pub async fn resolve_gather_reference(
 /// lands after saving the item, and where the comment pages link back to it.
 pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
     let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let alias = item_alias(state, item_id, &language).await;
+    alias.unwrap_or_else(|| format!("/item/{item_id}"))
+}
+
+/// The address of an item on the live site in `language`: [`item_path`], for a
+/// reader who is sent there from an address in no language.
+pub async fn item_path_in(state: &AppState, item_id: Uuid, language: &str) -> String {
+    let alias = item_alias(state, item_id, language).await;
+    alias.unwrap_or_else(|| {
+        let prefix = state.languages().prefix(language).to_string();
+        format!("{prefix}/item/{item_id}")
+    })
+}
+
+/// An item's canonical alias with the prefix of `language`, if it has one.
+async fn item_alias(state: &AppState, item_id: Uuid, language: &str) -> Option<String> {
     let id = item_id.to_string();
     let urls = crate::models::UrlAlias::canonical_urls_for_ids(
         state.db(),
         std::slice::from_ref(&id),
         &[LIVE_STAGE_ID],
-        &language,
+        language,
     )
     .await;
-    urls.get(&id)
-        .filter(|url| is_local_path(url))
-        .cloned()
-        .unwrap_or_else(|| format!("/item/{item_id}"))
+    urls.get(&id).filter(|url| is_local_path(url)).cloned()
 }
 
 /// Where `viewer` goes from a form about `item`, once it is saved or left:

@@ -104,17 +104,7 @@ async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
     // target in the same database had migrated the plugin, which is shard
     // order, not a fixture.
     common::ensure_translation_table(app);
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, $2, $3, '{}'::jsonb) \
-         ON CONFLICT (item_id, language) DO UPDATE SET title = EXCLUDED.title",
-    )
-    .bind(item)
-    .bind(language)
-    .bind(title)
-    .execute(&app.db)
-    .await
-    .expect("record translation");
+    common::translate(&app.db, item, language, title, serde_json::json!({})).await;
 }
 
 /// Ask the item route for `id` in `language`.

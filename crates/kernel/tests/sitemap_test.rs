@@ -155,20 +155,10 @@ async fn translate(item: Uuid, language: &'static str) {
     // target in the same database had migrated the plugin, which is shard
     // order, not a fixture.
     common::ensure_translation_table(app);
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, $2, 'Tradotto', '{}'::jsonb) \
-         ON CONFLICT (item_id, language) DO NOTHING",
-    )
-    .bind(item)
-    .bind(language)
-    .execute(&app.db)
-    .await
-    .expect("record translation");
-    // The table has no key to the item, so the item's removal leaves the row.
+    common::translate(&app.db, item, language, "Tradotto", serde_json::json!({})).await;
     let db = app.db.clone();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1 AND language = $2")
+        let _ = sqlx::query("DELETE FROM item WHERE kind = 8 AND host_id = $1 AND language = $2")
             .bind(item)
             .bind(language)
             .execute(&db)

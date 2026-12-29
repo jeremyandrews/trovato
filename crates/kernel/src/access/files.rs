@@ -42,7 +42,7 @@
 
 use super::decide::ViewerFacts;
 use super::sql::{content_rule, fast_path_on, live_stage};
-use crate::content::kind::{MEDIA_CODE, listable_predicate_on};
+use crate::content::kind::{MEDIA_CODE, TRANSLATION_CODE, listable_predicate_on};
 use crate::group::GroupPredicate;
 
 /// The row aliased `alias` is on Live, or on a stage that exists and, when
@@ -306,7 +306,9 @@ pub(crate) fn decide_sql(
         )
     };
     let held = held_by_others("f", reading);
-    let content = format!("item.kind <> {MEDIA_CODE}");
+    // What takes a file from its uploader: an item that shows it. A translation
+    // opens a file to nobody, so it takes none either.
+    let content = format!("item.kind NOT IN ({MEDIA_CODE}, {TRANSLATION_CODE})");
     let open = format!(
         "({owner_shown} AND {owner_used}) \
          OR EXISTS ({held} SELECT 1 FROM held h WHERE {holder_shown} \

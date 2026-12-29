@@ -500,7 +500,11 @@ impl ItemRows {
     }
 
     /// Add `row`, of `item`.
-    pub(crate) fn push(&mut self, row: serde_json::Value, item: RowItem) {
+    /// The words of a translation that are part of a field are put in place.
+    pub(crate) fn push(&mut self, mut row: serde_json::Value, item: RowItem) {
+        if let Some(fields) = row.get_mut("fields") {
+            crate::content::translation::put_words(fields);
+        }
         self.rows.push(row);
         self.items.push(item);
     }

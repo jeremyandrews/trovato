@@ -16,6 +16,7 @@ use super::types::{
     QueryAggregate, QueryDefinition, QueryFilter, QueryRelationship, RelationshipMode,
     SortDirection,
 };
+use crate::content::translation::{self, Parts};
 use crate::tap::UserContext;
 use sea_query::{
     Alias, Asterisk, Cond, Expr, ExprTrait, Func, Iden, Order, PostgresQueryBuilder, Query,
@@ -62,9 +63,12 @@ pub struct GatherQueryBuilder {
     extensions: Option<Arc<GatherExtensionRegistry>>,
     /// Optional language code for translation overlay.
     ///
-    /// When set, the builder LEFT JOINs `item_translation` and COALESCEs
+    /// When set, the builder LEFT JOINs the published translations and COALESCEs
     /// `title` and `fields` so translated content is returned when available.
     language: Option<String>,
+    /// The fields a translation does not hold whole, by item type
+    /// ([`Parts`]): read from the original in every language.
+    parts: std::collections::BTreeMap<String, Parts>,
     /// Optional tenant ID for multi-tenant filtering.
     ///
     /// When set, adds `WHERE tenant_id = $id` to all queries.
@@ -126,6 +130,7 @@ impl GatherQueryBuilder {
             stage_ids: vec![stage_id],
             extensions: None,
             language: None,
+            parts: std::collections::BTreeMap::new(),
             tenant_id: None,
             join_tenant_id: None,
             viewer: None,
@@ -149,6 +154,7 @@ impl GatherQueryBuilder {
             stage_ids,
             extensions: None,
             language: None,
+            parts: std::collections::BTreeMap::new(),
             tenant_id: None,
             join_tenant_id: None,
             viewer: None,
@@ -250,11 +256,20 @@ impl GatherQueryBuilder {
 
     /// Set the language for translation overlay.
     ///
-    /// When set, the query will LEFT JOIN `item_translation` on the base
+    /// When set, the query will LEFT JOIN the published translations on the base
     /// table's `id` column and COALESCE `title` and `fields` from the
     /// translation row, falling back to the original item values.
     pub fn with_language(mut self, language: Option<String>) -> Self {
         self.language = language;
+        self
+    }
+
+    /// Set what a translation does not hold whole, by item type.
+    pub(crate) fn with_translated_parts(
+        mut self,
+        parts: std::collections::BTreeMap<String, Parts>,
+    ) -> Self {
+        self.parts = parts;
         self
     }
 
@@ -353,7 +368,7 @@ impl GatherQueryBuilder {
         // FROM base table
         query.from(Alias::new(&self.definition.base_table));
 
-        // Translation overlay: LEFT JOIN item_translation when language is set
+        // Translation overlay: LEFT JOIN the translations when language is set
         self.add_translation_join(&mut query);
 
         // A stage's pending revisions (B441): one LEFT JOIN when a stage is
@@ -643,18 +658,18 @@ impl GatherQueryBuilder {
     }
 
     /// Returns `true` when the base table is `"item"` — the only table
-    /// that has a corresponding `item_translation` table.
+    /// whose rows have translations.
     pub(crate) fn is_item_table(&self) -> bool {
         self.definition.base_table == "item"
     }
 
-    /// Add a LEFT JOIN to `item_translation` when a language is set and the
-    /// base table is `item`.
+    /// Add a LEFT JOIN to the published translations, as `_tr`, when a language
+    /// is set and the base table is `item`.
     ///
-    /// The join matches on `item.id = item_translation.item_id` and the
-    /// requested language code. Because `(item_id, language)` is unique in
-    /// `item_translation`, this produces at most one translation row per
-    /// item and does not change result cardinality.
+    /// An item has at most one translation in a language
+    /// (`idx_item_translation_language`), so this does not change result
+    /// cardinality. Its own names (`item_id`) are the only new ones, so that a
+    /// predicate that names a column of `item` alone still means the base.
     fn add_translation_join(&self, query: &mut SelectStatement) {
         let Some(ref lang) = self.language else {
             return;
@@ -663,18 +678,122 @@ impl GatherQueryBuilder {
             return;
         }
 
-        // LEFT JOIN item_translation AS _tr
-        //   ON item.id = _tr.item_id AND _tr.language = '<lang>'
         let on_condition = Expr::col((Alias::new(&self.definition.base_table), Alias::new("id")))
             .equals((Alias::new("_tr"), Alias::new("item_id")))
             .and(Expr::col((Alias::new("_tr"), Alias::new("language"))).eq(lang.as_str()));
 
-        query.join_as(
+        let published = Query::select()
+            .expr_as(Expr::col(Alias::new("host_id")), Alias::new("item_id"))
+            .column(Alias::new("language"))
+            .column(Alias::new("title"))
+            .column(Alias::new("fields"))
+            .from(Alias::new("item"))
+            .and_where(Expr::cust("kind = 8"))
+            .and_where(Expr::cust("status = 1"))
+            .to_owned();
+        query.join_subquery(
             sea_query::JoinType::LeftJoin,
-            Alias::new("item_translation"),
+            published,
             Alias::new("_tr"),
             on_condition,
         );
+    }
+
+    /// The translation's fields as the read lays them over the original's:
+    /// without what is the same in every language now, which a translation can
+    /// still hold from before it was.
+    fn translated_fields_sql(&self) -> String {
+        let without = |parts: &Parts| {
+            let names = |set: &std::collections::BTreeSet<String>| -> Vec<String> {
+                set.iter()
+                    .filter(|n| is_safe_identifier(n))
+                    .cloned()
+                    .collect()
+            };
+            let mut sql = "\"_tr\".\"fields\"".to_string();
+            let shared = names(&parts.shared);
+            if !shared.is_empty() {
+                sql.push_str(&format!(" - '{{{}}}'::text[]", shared.join(",")));
+            }
+            for name in names(&parts.untitled) {
+                sql.push_str(&format!(" #- '{{{},{name}}}'", translation::WORDS));
+            }
+            format!("({sql})")
+        };
+        if let Some(item_type) = &self.definition.item_type {
+            return self
+                .parts
+                .get(item_type)
+                .map_or_else(|| "\"_tr\".\"fields\"".to_string(), without);
+        }
+        let arms: String = self
+            .parts
+            .iter()
+            .filter(|(item_type, _)| is_safe_identifier(item_type))
+            .map(|(item_type, parts)| format!(" WHEN '{item_type}' THEN {}", without(parts)))
+            .collect();
+        if arms.is_empty() {
+            return "\"_tr\".\"fields\"".to_string();
+        }
+        let base = &self.definition.base_table;
+        format!("CASE \"{base}\".\"type\"{arms} ELSE \"_tr\".\"fields\" END")
+    }
+
+    /// The SQL condition that the row's type is one whose `field` is among
+    /// what `of` picks of its parts: `None` for no type.
+    fn in_parts_sql(
+        &self,
+        field: &str,
+        of: impl Fn(&Parts) -> &std::collections::BTreeSet<String>,
+    ) -> Option<String> {
+        if let Some(item_type) = &self.definition.item_type {
+            let parts = self.parts.get(item_type)?;
+            return of(parts).contains(field).then(|| "TRUE".to_string());
+        }
+        let types: Vec<String> = self
+            .parts
+            .iter()
+            .filter(|(t, parts)| is_safe_identifier(t) && of(parts).contains(field))
+            .map(|(t, _)| format!("'{t}'"))
+            .collect();
+        let base = &self.definition.base_table;
+        (!types.is_empty()).then(|| format!("\"{base}\".\"type\" IN ({})", types.join(", ")))
+    }
+
+    /// What the translation has at `path` of `fields`, `value` being the value
+    /// it holds there itself: `None` of a field that is shared, and of a link
+    /// the original's with the translated title.
+    fn translated_path_sql(&self, table: &str, path: &str, value: String) -> Option<String> {
+        let field = path.split('.').next().unwrap_or(path);
+        let whole = match self.in_parts_sql(field, |p| &p.shared).as_deref() {
+            None => Some(value),
+            Some("TRUE") => None,
+            Some(shared) => Some(format!("CASE WHEN {shared} THEN NULL ELSE {value} END")),
+        };
+        let words = self
+            .in_parts_sql(field, |p| &p.titles)
+            .filter(|_| is_safe_identifier(field))
+            .and_then(|titled| {
+                let link = format!("{}->'{field}'", self.base_fields_sql(table));
+                let title = format!(
+                    "\"_tr\".\"fields\"->'{}'->'{field}'->'title'",
+                    translation::WORDS
+                );
+                // An empty title says the link has none in this language.
+                let merged = format!(
+                    "jsonb_build_object('{field}', ({link}) - 'title' || \
+                     jsonb_strip_nulls(jsonb_build_object('title', NULLIF({title}, '\"\"'::jsonb))))"
+                );
+                let text = Self::jsonb_path_of(&merged, path)?;
+                Some(format!(
+                    "CASE WHEN {titled} AND jsonb_typeof({title}) = 'string' \
+                     AND jsonb_typeof({link}) = 'object' THEN {text} END"
+                ))
+            });
+        match (whole, words) {
+            (Some(whole), Some(words)) => Some(Self::coalesce_overlay(&whole, &words)),
+            (whole, words) => whole.or(words),
+        }
     }
 
     /// The stage whose pending revisions (B441) a read of this item gather
@@ -776,6 +895,9 @@ impl GatherQueryBuilder {
     /// , COALESCE(_tr.title, item.title) AS title
     /// , COALESCE(item.fields || _tr.fields, item.fields) AS fields
     /// ```
+    /// (`_tr.fields` less what is shared, [`Self::translated_fields_sql`]). The
+    /// words of a part of a field are still under their own key: whoever reads
+    /// the rows puts them in place (`super::access::ItemRows::push`).
     ///
     /// The `item.fields || _tr.fields` merge uses PostgreSQL's `||`
     /// operator on JSONB, where the *right* operand wins on a duplicate
@@ -799,7 +921,7 @@ impl GatherQueryBuilder {
             let base_fields = self.base_fields_sql(base);
             let (title, fields) = if self.language.is_some() {
                 let title = Self::coalesce_overlay("\"_tr\".\"title\"", &base_title);
-                let merged_fields = format!("{base_fields} || \"_tr\".\"fields\"");
+                let merged_fields = format!("{base_fields} || {}", self.translated_fields_sql());
                 (title, Self::coalesce_overlay(&merged_fields, &base_fields))
             } else {
                 (base_title, base_fields)
@@ -1999,8 +2121,8 @@ impl GatherQueryBuilder {
 
     /// `true` when `table` is the base `item` table and a translation JOIN
     /// is active, i.e. when a `_tr` overlay is meaningful for an expression
-    /// read from `table`. A joined relationship table has no `item_translation`
-    /// row of its own, so its fields are never overlaid.
+    /// read from `table`. A joined relationship table's rows are read as
+    /// they are, so its fields are never overlaid.
     fn translation_applies_to(&self, table: &str) -> bool {
         self.language.is_some() && self.is_item_table() && table == self.definition.base_table
     }
@@ -2042,6 +2164,7 @@ impl GatherQueryBuilder {
         }
         if self.translation_applies_to(table)
             && let Some(tr_sql) = path_sql("_tr")
+            && let Some(tr_sql) = self.translated_path_sql(table, path, tr_sql)
         {
             return Self::cust_or_null(Some(Self::coalesce_overlay(&tr_sql, &base_sql)));
         }
@@ -2062,6 +2185,12 @@ impl GatherQueryBuilder {
             return None;
         }
 
+        Self::jsonb_path_of(&format!("{table}.fields"), path)
+    }
+
+    /// [`Self::jsonb_path_sql`] of `column`, a JSONB expression built from
+    /// validated identifiers.
+    fn jsonb_path_of(column: &str, path: &str) -> Option<String> {
         // The last hop reads through `field_value_text_sql`, which unwraps a
         // `{"value": …}` wrapper the way `scalar_of` does. Earlier hops stay
         // plain `->` — they are always objects to descend into, never a
@@ -2078,7 +2207,7 @@ impl GatherQueryBuilder {
                     return None;
                 }
             }
-            let mut expr = format!("{table}.fields");
+            let mut expr = column.to_string();
             for (i, part) in parts.iter().enumerate() {
                 if i == parts.len() - 1 {
                     expr = field_value_text_sql(&expr, &format!("'{part}'"));
@@ -2095,10 +2224,7 @@ impl GatherQueryBuilder {
                 );
                 return None;
             }
-            Some(field_value_text_sql(
-                &format!("{table}.fields"),
-                &format!("'{path}'"),
-            ))
+            Some(field_value_text_sql(column, &format!("'{path}'")))
         }
     }
 

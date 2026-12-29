@@ -1531,8 +1531,49 @@ pub fn test_ip_for(username: &str) -> String {
 /// Serializes the plugin migration below across tests, binaries and shards.
 const TRANSLATION_MIGRATION_LOCK: i64 = 0x_7A11_0000_0001;
 
-/// Apply `trovato_content_translation`'s own migrations, which create
-/// `item_translation`.
+/// Give `item` a translation into `language`, in place of one it has: the item
+/// beside its original that the kernel stores one as, made by the function of
+/// the database that moved the stored ones. No tap is fired and nothing cached
+/// is dropped, as with any row a test writes itself.
+pub async fn translate(
+    db: &sqlx::PgPool,
+    item: uuid::Uuid,
+    language: &str,
+    title: &str,
+    fields: serde_json::Value,
+) -> uuid::Uuid {
+    let mut tx = db.begin().await.expect("begin a translation");
+    sqlx::query("DELETE FROM item WHERE host_id = $1 AND kind = 8 AND language = $2")
+        .bind(item)
+        .bind(language)
+        .execute(&mut *tx)
+        .await
+        .expect("remove the translation before");
+    let made: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT translation_into_item($1, $2, $3, $4, t.now, t.now, false, t.now) \
+         FROM (SELECT extract(epoch FROM now())::bigint AS now) t",
+    )
+    .bind(item)
+    .bind(language)
+    .bind(title)
+    .bind(fields)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("translate an item");
+    tx.commit().await.expect("commit a translation");
+    made.expect("the item to translate")
+}
+
+/// Remove every translation of `item`, with its versions.
+pub async fn remove_translations(db: &sqlx::PgPool, item: uuid::Uuid) {
+    let _ = sqlx::query("DELETE FROM item WHERE host_id = $1 AND kind = 8")
+        .bind(item)
+        .execute(db)
+        .await;
+}
+
+/// Apply `trovato_content_translation`'s own migrations, which do nothing where
+/// the kernel has `item_translation`.
 ///
 /// Shared by every test that touches `item_translation`.
 ///

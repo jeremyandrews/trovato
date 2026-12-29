@@ -395,9 +395,6 @@ pub async fn seed(
     .await?;
     save_price_lens(pool, &prices).await?;
 
-    // The translation table is its plugin's: a network without it gets the
-    // demo's pages in English only.
-    let translations = has_table(pool, "item_translation").await?;
     let mut posts = 0u64;
     for site in &content.site {
         let owner = site
@@ -708,10 +705,7 @@ pub async fn seed(
                 .with_context(|| format!("writing comment {n} of {key}"))?;
                 parents.push(comment_id);
             }
-            if let Some(it) = &post.it
-                && translations
-            {
-                // The table's trigger gives the row its item's site.
+            if let Some(it) = &post.it {
                 crate::content::ItemService::write_translation(
                     &mut tx,
                     &TranslationWrite {
@@ -723,9 +717,11 @@ pub async fn seed(
                                 "field_body": { "value": it.body.trim(), "format": post.format },
                             }),
                             machine_draft: None,
+                            published: true,
                         },
                         copied: false,
                         at: Some(created),
+                        author: None,
                     },
                     &Default::default(),
                 )
@@ -903,14 +899,6 @@ async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Re
         }
     }
     Ok(())
-}
-
-/// Whether the database has the table `name` (a plugin's, installed or not).
-async fn has_table(pool: &sqlx::PgPool, name: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(name)
-        .fetch_one(pool)
-        .await?)
 }
 
 #[cfg(test)]

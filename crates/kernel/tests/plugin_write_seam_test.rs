@@ -327,10 +327,7 @@ async fn page(app: &TestApp, status: i16) -> Item {
     let pool = app.db.clone();
     let id = item.id;
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
+        common::remove_translations(&pool, id).await;
         let _ = sqlx::query("DELETE FROM tiw_log WHERE item_id = $1")
             .bind(id.to_string())
             .execute(&pool)

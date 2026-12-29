@@ -107,10 +107,7 @@ async fn page(app: &TestApp, stage: Uuid, author: Uuid, title: &str) -> Item {
             .bind(id)
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
+        common::remove_translations(&pool, id).await;
         let _ = Item::delete(&pool, id).await;
     });
     item
@@ -725,14 +722,14 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         .await
         .expect("give the file its media item");
         drop(conn);
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'b4', 'b441 translated', '{}')",
+        common::translate(
+            &app.db,
+            item.id,
+            "b4",
+            "b441 translated",
+            serde_json::json!({}),
         )
-        .bind(item.id)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
 
         let staged_title = format!("b441 pub staged {marker}");
         app.state
@@ -1308,14 +1305,14 @@ fn the_copy_migration_bases_on_what_live_showed_and_keeps_translations() {
         .unwrap();
         let same_second = insert_copy(app, s, original.id, user, "b441 same second", t0).await;
         let after_draft = insert_copy(app, t, original.id, user, "b441 after draft", t0 + 2).await;
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'b4', 'b441 copy translated', '{\"x\": 1}')",
+        common::translate(
+            &app.db,
+            same_second,
+            "b4",
+            "b441 copy translated",
+            serde_json::json!({"x": 1}),
         )
-        .bind(same_second)
-        .execute(&app.db)
-        .await
-        .unwrap();
+        .await;
 
         for stage in [s, t] {
             let report: serde_json::Value =

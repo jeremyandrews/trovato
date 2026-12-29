@@ -13,6 +13,7 @@ use axum::{Form, Json, Router};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
+use crate::content::translation::{self, Part};
 use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
@@ -1664,6 +1665,63 @@ struct FieldEditValues {
     editor: Option<String>,
     /// A Media field's types and image style, `None` for any other kind.
     media: Option<MediaSettings>,
+    /// How much of the field is translated.
+    translated: Part,
+    /// The translations a refused choice would hide a value of.
+    held: Option<HeldValues>,
+}
+
+/// The translations that hold a value of the field which the choice asked for
+/// would not show: their number, and the first few as the list shows them.
+struct HeldValues {
+    count: i64,
+    /// The address of each translation's screen, its title and its language.
+    first: Vec<(String, String, String)>,
+}
+
+/// The name of the choice how much of a field is translated.
+const TRANSLATED: &str = "translated";
+
+/// The box that confirms a choice which hides what translations hold.
+const TRANSLATED_CONFIRM: &str = "translated_confirm";
+
+/// The most translations the form names.
+const HELD_SHOWN: i64 = 10;
+
+/// `part` as the form names it.
+fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Whole => "each",
+        Part::Title => "title",
+        Part::Shared => "same",
+    }
+}
+
+/// The parts a field can be translated in, as the form offers them: the title
+/// alone of a link.
+fn part_options(field: &trovato_sdk::types::FieldDefinition) -> Vec<(Part, &'static str)> {
+    let mut options = Vec::new();
+    if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
+        options.push((
+            Part::Title,
+            "Each language has its own title, and the same address",
+        ));
+        options.push((Part::Whole, "Each language has its own address and title"));
+    } else {
+        options.push((Part::Whole, "Each language has its own value"));
+    }
+    options.push((Part::Shared, "The same in every language"));
+    options
+}
+
+/// What `field`'s settings hold for `part`: nothing where it is what a field of
+/// its type is anyway.
+fn part_setting(field: &trovato_sdk::types::FieldDefinition, part: Part) -> serde_json::Value {
+    if part == Part::by_type(&field.field_type) {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Bool(part == Part::Whole)
+    }
 }
 
 /// The settings of a Media field as its edit form shows them.
@@ -1800,6 +1858,71 @@ fn allowed_values_text(field: &trovato_sdk::types::FieldDefinition) -> String {
         .join("\n")
 }
 
+/// The translations that hold a value of `field` which readers would not be
+/// shown if `after` of it were translated, `None` when there are none.
+async fn held_values(
+    state: &AppState,
+    type_name: &str,
+    field: &trovato_sdk::types::FieldDefinition,
+    after: Part,
+) -> anyhow::Result<Option<HeldValues>> {
+    let mut conn = state.db().acquire().await?;
+    let (count, first) = translation::values_held(
+        &mut conn,
+        type_name,
+        crate::tenant_scope::site_host_tenant(),
+        &field.field_name,
+        (Part::of(field), after),
+        HELD_SHOWN,
+    )
+    .await?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let names: std::collections::HashMap<String, String> =
+        crate::models::Language::list_all(state.db())
+            .await?
+            .into_iter()
+            .map(|l| (l.id, l.label))
+            .collect();
+    let first = first
+        .into_iter()
+        .map(|held| {
+            (
+                format!(
+                    "/admin/content/{}/translate/{}",
+                    held.item_id, held.language
+                ),
+                held.title,
+                names.get(&held.language).cloned().unwrap_or(held.language),
+            )
+        })
+        .collect();
+    Ok(Some(HeldValues { count, first }))
+}
+
+/// The list of [`HeldValues`], each translation a link to its screen.
+fn held_values_markup(text: &super::admin_nav::AdminText, held: &HeldValues) -> String {
+    let mut out = String::from(r#"<ul class="held-translations">"#);
+    for (address, title, language) in &held.first {
+        out.push_str(&format!(
+            r#"<li><a href="{}">{}</a> ({})</li>"#,
+            html_escape(address),
+            crate::i18n::data_html(title),
+            crate::i18n::data_html(language),
+        ));
+    }
+    let rest = held.count - held.first.len() as i64;
+    if rest > 0 {
+        out.push_str(&format!(
+            "<li>{}</li>",
+            text.html("and {count} more", &[("count", &rest.to_string())])
+        ));
+    }
+    out.push_str("</ul>");
+    out
+}
+
 /// The field edit form of `field` of `type_name`, showing `values`.
 fn field_edit_form(
     type_name: &str,
@@ -1926,6 +2049,52 @@ fn field_edit_form(
                 .weight(2),
         );
     }
+    form = form.element(
+        TRANSLATED,
+        FormElement::radio(
+            part_options(field)
+                .into_iter()
+                .map(|(part, label)| (part_name(part).to_string(), label.to_string()))
+                .collect(),
+        )
+        .title("In other languages")
+        .description(
+            if matches!(
+                field.field_type,
+                trovato_sdk::types::FieldType::Text { .. }
+                    | trovato_sdk::types::FieldType::TextLong
+                    | trovato_sdk::types::FieldType::Link
+            ) {
+                "What translators are asked for. A value that is the same in every language is \
+                 changed once, on the item itself."
+            } else {
+                "A value that is the same in every language is changed once, on the item itself. \
+                 The translation form does not ask for this kind of value yet: a language gets \
+                 its own through an import, the API or a plugin."
+            },
+        )
+        .default_value(part_name(values.translated))
+        .required()
+        .weight(3),
+    );
+    if let Some(held) = &values.held {
+        form = form
+            .element(
+                "translated_held",
+                FormElement::markup(held_values_markup(text, held)).weight(3),
+            )
+            .element(
+                TRANSLATED_CONFIRM,
+                FormElement::checkbox()
+                    .title("Show the item's own value in these translations")
+                    .description(
+                        "The values stay in the translations and are shown again if you change \
+                         this back.",
+                    )
+                    .default_value(false)
+                    .weight(3),
+            );
+    }
     form = form
         .element(
             "required",
@@ -2014,6 +2183,8 @@ async fn render_field_edit(
         editor: matches!(field.field_type, trovato_sdk::types::FieldType::TextLong)
             .then(|| rich_text::editor_of(field).to_string()),
         media: MediaSettings::of(field),
+        translated: Part::of(field),
+        held: None,
     });
     let media_options = match MediaSettings::of(field) {
         Some(held) => MediaOptions::of(state, &held).await,
@@ -2227,6 +2398,53 @@ async fn edit_field_submit(
         None => None,
     };
 
+    // A form that did not offer the choice changes nothing.
+    let translated = match posted.get(TRANSLATED) {
+        None => Part::of(field),
+        Some(chosen) => {
+            let offered = part_options(field);
+            match offered.iter().find(|(part, _)| part_name(*part) == chosen) {
+                Some((part, _)) => *part,
+                None => {
+                    errors.push(ValidationError::field(
+                        TRANSLATED,
+                        "Choose what the field is in other languages.",
+                    ));
+                    Part::of(field)
+                }
+            }
+        }
+    };
+    // What readers would not be shown any more is named first, and hidden only
+    // when the person says so.
+    let mut held = None;
+    if !posted.contains(TRANSLATED_CONFIRM) {
+        match held_values(&state, &type_name, field, translated).await {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                errors.push(ValidationError::field(
+                    TRANSLATED,
+                    format!(
+                        "{} not shown any more. Tick the box below to do it anyway.",
+                        if found.count == 1 {
+                            "1 translation has a value of its own here, which would be".to_string()
+                        } else {
+                            format!(
+                                "{} translations have a value of their own here, which would be",
+                                found.count
+                            )
+                        }
+                    ),
+                ));
+                held = Some(found);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to look for translated values");
+                return render_server_error("Failed to update field.");
+            }
+        }
+    }
+
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await
         {
@@ -2242,6 +2460,8 @@ async fn edit_field_submit(
                     default_zone: is_datetime_field.then(|| default_zone_input.clone()),
                     editor,
                     media,
+                    translated,
+                    held,
                 };
                 return render_field_edit(
                     &state,
@@ -2298,6 +2518,9 @@ async fn edit_field_submit(
                 media.style.into()
             },
         ));
+    }
+    if translated != Part::of(field) {
+        settings_changes.push((translation::SETTING, part_setting(field, translated)));
     }
     let edit = crate::content::FieldEdit {
         label: &label,

@@ -126,11 +126,7 @@ async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
             .execute(&db)
             .await
             .ok();
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&db)
-            .await
-            .ok();
+        common::remove_translations(&db, id).await;
         items.delete(id, &admin()).await.ok();
         trovato_kernel::menu::navigation::invalidate_config_menus();
     });
@@ -154,17 +150,7 @@ async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
 }
 
 async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, $2, $3, '{}'::jsonb) \
-         ON CONFLICT (item_id, language) DO UPDATE SET title = EXCLUDED.title",
-    )
-    .bind(item)
-    .bind(language)
-    .bind(title)
-    .execute(&app.db)
-    .await
-    .expect("record translation");
+    common::translate(&app.db, item, language, title, serde_json::json!({})).await;
     // Raw SQL, past the model that would invalidate the menu cache, and a
     // translation changes a menu entry's label and address.
     trovato_kernel::menu::navigation::invalidate_config_menus();

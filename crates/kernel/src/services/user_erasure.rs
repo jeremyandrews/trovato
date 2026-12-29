@@ -396,6 +396,8 @@ pub struct Impact {
     pub other_comments: i64,
     /// Comments that must remain as placeholders on surviving items.
     pub tombstones: i64,
+    /// Translations the account wrote of other people's items, which stay.
+    pub translations: i64,
     /// Revisions retained on surviving items.
     pub revisions: i64,
     /// Files owned by the account.
@@ -415,6 +417,8 @@ pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Re
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND {alone}) AS items,
            {comments},
+           (SELECT count(*) FROM item t JOIN item o ON o.id=t.host_id
+            WHERE t.author_id=$1 AND t.kind=8 AND o.author_id<>$1) AS translations,
            (SELECT count(*) FROM item_revision r JOIN item i ON i.id=r.item_id
             WHERE r.author_id=$1 AND i.author_id<>$1 AND {words}) AS revisions,
            (SELECT count(*) FROM file_managed WHERE owner_id=$1) AS files,
@@ -422,7 +426,8 @@ pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Re
              (SELECT 1 FROM (SELECT f.media_id AS id UNION
                 SELECT r.source_id FROM item_reference r WHERE r.target_id=f.media_id) u
               JOIN item i ON i.id=u.id
-              WHERE i.author_id<>$1 AND {names})) AS shared_files",
+              LEFT JOIN item o ON o.id=i.host_id AND i.kind=8
+              WHERE COALESCE(o.author_id,i.author_id)<>$1 AND {names})) AS shared_files",
         alone = crate::content::kind::standalone_predicate(),
         words = crate::content::kind::not_comment_predicate_on("i"),
         comments = crate::models::comment::erasure_impact_sql(),
@@ -442,28 +447,18 @@ async fn remove_file_values(
     owner: uuid::Uuid,
 ) -> anyhow::Result<()> {
     use crate::content::file_refs;
-    // The account's own items are locked after this. Those that somebody else
-    // translated are locked now: an original before its translations
-    // (`stage::hosted`), here and from page to page.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT 1 FROM item WHERE author_id=$1 AND {}
-           AND EXISTS (SELECT 1 FROM item t WHERE t.host_id=item.id AND t.kind=8 AND t.author_id<>$1)
-         ORDER BY id FOR UPDATE",
-        crate::content::kind::standalone_predicate(),
-    )))
-    .bind(owner)
-    .execute(&mut **tx)
-    .await?;
     let mut last = None::<(bool, uuid::Uuid)>;
     loop {
+        // A translation's fields are its original's.
         let rows: Vec<(uuid::Uuid, String, serde_json::Value, bool)> = sqlx::query_as(
-            "SELECT i.id,i.type,i.fields,i.kind=8 FROM item i
+            "SELECT i.id,COALESCE(o.type,i.type),i.fields,i.kind=8 FROM item i
+             LEFT JOIN item o ON o.id=i.host_id AND i.kind=8
              WHERE ($2::uuid IS NULL OR (i.kind=8,i.id)>($3::bool,$2))
              AND i.author_id<>$1 AND i.id IN
                (SELECT f.media_id FROM file_managed f WHERE f.owner_id=$1
                 UNION SELECT r.source_id FROM file_managed f
                       JOIN item_reference r ON r.target_id=f.media_id WHERE f.owner_id=$1)
-             ORDER BY i.kind=8,i.id LIMIT 128 FOR UPDATE",
+             ORDER BY i.kind=8,i.id LIMIT 128 FOR UPDATE OF i",
         )
         .bind(owner)
         .bind(last.map(|(_, id)| id))
@@ -516,6 +511,36 @@ async fn remove_file_values(
     }
 }
 
+/// Make `deleted` the author of the translations `account` wrote: one of
+/// somebody else's item is that item's text, and stays, with every version of
+/// it. Those of the account's own items go with them.
+///
+/// The originals are locked first, and with them the account's own items that
+/// have translations, which it locks later: an original before its translations
+/// (`stage::hosted`), for the whole erasure.
+async fn release_translations(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+    deleted: uuid::Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM item WHERE id IN (SELECT host_id FROM item WHERE author_id=$1 AND kind=8)
+           OR (author_id=$1 AND {}
+               AND EXISTS (SELECT 1 FROM item t WHERE t.host_id=item.id AND t.kind=8))
+         ORDER BY id FOR UPDATE",
+        crate::content::kind::standalone_predicate(),
+    )))
+    .bind(account)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE item SET author_id=$2 WHERE author_id=$1 AND kind=8")
+        .bind(account)
+        .bind(deleted)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn erase(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
@@ -524,9 +549,6 @@ pub(crate) async fn erase(
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     let hosts = crate::content::comment_kind::hold_hosts_of_author(tx, id).await?;
-    if impact.shared_files > 0 {
-        remove_file_values(tx, id).await?;
-    }
     let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
         .bind(id)
         .fetch_one(&mut **tx)
@@ -537,6 +559,10 @@ pub(crate) async fn erase(
         crate::models::user::ServiceKind::Deleted,
     )
     .await?;
+    release_translations(tx, id, deleted).await?;
+    if impact.shared_files > 0 {
+        remove_file_values(tx, id).await?;
+    }
     // A menu is the site's, not the person's: its links stay, by nobody.
     sqlx::query("UPDATE item SET author_id=$2 WHERE author_id=$1 AND kind=$3")
         .bind(id)

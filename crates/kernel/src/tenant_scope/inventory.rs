@@ -583,16 +583,6 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "item_translation",
-        kind: TableKind::Site,
-        export: ExportKey::OwnTenantId,
-        violation: Some("V25"),
-        lists: Lists {
-            plugin_site: true,
-            ..Lists::NONE
-        },
-    },
-    TableEntry {
         name: "item_type",
         kind: TableKind::Operator,
         export: ExportKey::CatalogueHash,
@@ -1274,7 +1264,6 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_reference",
     "item_revision",
     "item_tag_index",
-    "item_translation",
     "item_unique",
     "lens_config",
     "locale_string",

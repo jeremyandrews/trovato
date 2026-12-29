@@ -241,19 +241,10 @@ async fn seed(pool: &PgPool) {
     .await
     .unwrap();
     // A translation of some items, for the language overlay.
-    let translation =
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../plugins/trovato_content_translation/migrations/001_create_item_translation.sql",
-        ))
-        .unwrap();
-    sqlx::raw_sql(AssertSqlSafe(translation))
-        .execute(pool)
-        .await
-        .unwrap();
     sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         SELECT id, 'de', 'Artikel', jsonb_build_object('city', 'stadt') FROM item \
-         WHERE type = 'fx_rec' AND created % 3 = 0",
+        "SELECT translation_into_item(id, 'de', 'Artikel', jsonb_build_object('city', 'stadt'), \
+                                      created, changed, false, changed) \
+         FROM item WHERE type = 'fx_rec' AND created % 3 = 0",
     )
     .execute(pool)
     .await

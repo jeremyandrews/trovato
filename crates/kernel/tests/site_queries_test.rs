@@ -180,11 +180,7 @@ async fn seed(app: &TestApp, s: Seed<'_>) -> Uuid {
             .execute(&pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .ok();
+        common::remove_translations(&pool, id).await;
         sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(id)
             .execute(&pool)

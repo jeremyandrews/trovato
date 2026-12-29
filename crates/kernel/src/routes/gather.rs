@@ -32,11 +32,8 @@ use crate::gather::page_size;
 /// The language a gather runs in for a page in `language`: `Some` when the
 /// translation overlay applies, `None` when it does not.
 ///
-/// The overlay reads `item_translation`, which belongs to the content
-/// translation plugin, so it applies only where that plugin is on, and only
-/// in a language other than the site default. A site with two languages and
-/// no content translation used to JOIN the missing table on every gather page
-/// outside the default language and answer 500 (B371).
+/// The overlay applies only where the content translation plugin is on, as on
+/// an item's own page, and only in a language other than the site default.
 pub fn query_language(state: &AppState, language: &str) -> Option<String> {
     overlay_language(
         language,
@@ -45,7 +42,7 @@ pub fn query_language(state: &AppState, language: &str) -> Option<String> {
     )
 }
 
-/// The plugin that owns `item_translation`.
+/// The plugin that turns translations on.
 const TRANSLATION_PLUGIN: &str = crate::plugin::names::CONTENT_TRANSLATION;
 
 /// [`query_language`] without the state it reads.
@@ -2653,7 +2650,7 @@ mod language_context_tests {
         assert_eq!(overlay_language("fr", "en", true), Some("fr".to_string()));
     }
 
-    /// Without the plugin there is no `item_translation` to read.
+    /// Without the plugin a listing is in the default language.
     #[test]
     fn none_in_another_language_with_translation_off() {
         assert_eq!(overlay_language("fr", "en", false), None);

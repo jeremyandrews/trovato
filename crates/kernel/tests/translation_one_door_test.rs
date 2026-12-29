@@ -153,16 +153,14 @@ impl Site {
 
     /// A translation as older code could leave it, past every check.
     async fn put_row(&self, item: Uuid, language: &str, title: &str) {
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, $2, $3, '{\"body\": \"vecchio\"}')",
+        common::translate(
+            self.pool(),
+            item,
+            language,
+            title,
+            serde_json::json!({"body": "vecchio"}),
         )
-        .bind(item)
-        .bind(language)
-        .bind(title)
-        .execute(self.pool())
-        .await
-        .unwrap();
+        .await;
     }
 }
 
@@ -347,6 +345,7 @@ async fn an_import_is_refused_a_translation_of_a_comment() {
             language: "it".to_string(),
             title: "Detto".to_string(),
             fields: json!({}),
+            status: 1,
         },
     );
     assert!(site.storage().await.save(&entity).await.is_err());

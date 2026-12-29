@@ -7,6 +7,7 @@
 //! that a change this server missed (a config import, a second server, a direct
 //! database write) becomes visible within one reload interval.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use uuid::Uuid;
 
 use crate::content::comment_settings::{CommentMode, CommentSettings};
 use crate::content::rules::{self, TypeRules};
+use crate::content::translation::Parts;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
@@ -275,11 +277,13 @@ fn merge_settings_sql(table: &str, patch_param: &str) -> String {
 /// `field_name` the plugin declares is replaced whole by the declared one,
 /// each existing field it does not declare (one an admin added, or one a newer
 /// plugin version stopped declaring) stays unchanged, and declared fields the
-/// row lacks are appended in declared order. Three keys of an existing field
+/// row lacks are appended in declared order. Four keys of an existing field
 /// survive their replacement, being the site's to choose and not the
 /// plugin's: `settings.access` (B531), its field limits; `settings.filterable`
-/// (B207), its "Filterable and sortable" choice; and `settings.editor`
-/// (B529a), how people edit it. A declared `editor` is for a field the row
+/// (B207), its "Filterable and sortable" choice; `settings.editor`
+/// (B529a), how people edit it; and `settings.translatable` (BG167), how much of
+/// it is translated, which the upgrade set where a translation holds a value of
+/// its own. A declared `editor` or `translatable` is for a field the row
 /// does not have yet: an existing field that has none keeps none. A
 /// column that is not an object, or a `fields` that is not an array, is read as
 /// no fields, so a fresh or unreadable row gets the declared list as it is.
@@ -299,11 +303,12 @@ fn merge_declared_fields_sql(declared_param: &str) -> String {
            SELECT COALESCE( \
                     (SELECT d.field || jsonb_build_object('settings', \
                               (CASE WHEN jsonb_typeof(d.field -> 'settings') = 'object' \
-                               THEN (d.field -> 'settings') - 'editor' ELSE '{{}}'::jsonb END) \
+                               THEN (d.field -> 'settings') - 'editor' - 'translatable' ELSE '{{}}'::jsonb END) \
                               || jsonb_strip_nulls(jsonb_build_object('filterable', \
                                    e.field -> 'settings' -> 'filterable', \
                                    'access', e.field -> 'settings' -> 'access', \
-                                   'editor', e.field -> 'settings' -> 'editor'))) \
+                                   'editor', e.field -> 'settings' -> 'editor', \
+                                   'translatable', e.field -> 'settings' -> 'translatable'))) \
                      FROM jsonb_array_elements({declared}) \
                        WITH ORDINALITY AS d(field, ord) \
                      WHERE d.field ->> 'field_name' = e.field ->> 'field_name' \
@@ -759,6 +764,27 @@ impl ContentTypeRegistry {
         crate::tenant_scope::site_host_tenant()
             .and_then(|site| self.inner.site_types.get(&(site, type_name.to_string())))
             .or_else(|| self.inner.types.get(type_name))
+    }
+
+    /// The fields of `type_name`, as [`Self::get`] gives them, for the overlay
+    /// of a translation, which belongs to a read that has counted its own look
+    /// at the type. None for a type that is not cached.
+    pub(crate) fn cached_fields(&self, type_name: &str) -> Vec<FieldDefinition> {
+        self.cached(type_name).map(|t| t.fields).unwrap_or_default()
+    }
+
+    /// What a translation does not hold whole of the items of `type_name`, or
+    /// of each type, by type name; a type that has no such field left out.
+    pub(crate) fn translated_parts(&self, type_name: Option<&str>) -> BTreeMap<String, Parts> {
+        let types = match type_name {
+            Some(name) => self.cached(name).into_iter().collect(),
+            None => self.list(),
+        };
+        types
+            .into_iter()
+            .map(|t| (t.machine_name, Parts::of(&t.fields)))
+            .filter(|(_, parts)| *parts != Parts::default())
+            .collect()
     }
 
     /// The rules across fields and title constraints of `type_name`, as the

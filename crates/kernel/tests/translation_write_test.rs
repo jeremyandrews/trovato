@@ -562,15 +562,7 @@ fn a_translation_cannot_be_deleted_from_an_item_the_translator_cannot_view() {
         let visible = create_item(app, &format!("Delete Public {tag}")).await;
 
         for item in [draft, visible] {
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title, fields) \
-                 VALUES ($1, 'it', 'Da rimuovere', '{}'::jsonb) \
-                 ON CONFLICT (item_id, language) DO NOTHING",
-            )
-            .bind(item)
-            .execute(&app.db)
-            .await
-            .expect("seed a translation to remove");
+            common::translate(&app.db, item, "it", "Da rimuovere", serde_json::json!({})).await;
         }
 
         let (_, cookies) = common::user_holding(app, "transdaccess", &["translate content"]).await;
