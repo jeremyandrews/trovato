@@ -2197,7 +2197,7 @@ fn tap_perm() -> Vec<PermissionDefinition> {
 
 A role holds a permission by its name alone, so a name belongs to one plugin:
 the first that declared it on the site. Choose names that say which plugin they
-are for (`administer blog`, not `administer`). Another plugin that declares the
+are for (`approve payments`, not `approve`). Another plugin that declares the
 name is refused that permission and keeps its others. The log and
 `/admin/plugins` ("Declarations dropped at startup") say which plugin was
 refused what, and why.
