@@ -719,6 +719,83 @@ fn a_links_title_outlives_a_time_without_the_link() {
     });
 }
 
+/// The same for a link that a translation holds whole from when all of it was
+/// translated, with a newer title beside it and without: a save while the
+/// original has no link keeps the title that was shown. Emptied when the link
+/// is back, the title is not translated any more.
+#[test]
+fn a_held_links_title_outlives_a_time_without_the_link() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let browser = Browser::administrator(app).await;
+        let items = app.state.items();
+        let original = |map: Value| {
+            let mut fields = json!({"tagline": "Quiet"});
+            if !map.is_null() {
+                fields["map"] = map;
+            }
+            edit(json!({ "fields": fields }))
+        };
+        let link = json!({"uri": "/map", "title": "Map"});
+        for (by_form, newer) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("by form: {by_form}, a newer title: {newer}");
+            translate_the_map(app, &house, true).await;
+            let item = casale(app, &house).await;
+            items
+                .update(item, original(link.clone()), &admin())
+                .await
+                .unwrap();
+            let sent = json!({"map": {"uri": "/mappa", "title": "Mappa"}});
+            items
+                .translate(item, "it", "Il casale", &sent, &admin())
+                .await
+                .unwrap();
+            translate_the_map(app, &house, false).await;
+            let path = format!("/admin/content/{item}/translate/it");
+            if newer {
+                let words = [("title", "Il casale"), ("map_title", "Carta")];
+                browser.submit((&path, TRANSLATE), &path, &words).await;
+            }
+
+            items
+                .update(item, original(Value::Null), &admin())
+                .await
+                .unwrap();
+            // Twice: what the first save stored is what the second one reads.
+            for title in ["Il casale bello", "Il casale grande"] {
+                if by_form {
+                    let words = [("title", title)];
+                    let (status, _, body) = browser.submit((&path, TRANSLATE), &path, &words).await;
+                    assert_eq!(status, StatusCode::SEE_OTHER, "{case}: {body}");
+                } else {
+                    let given = items
+                        .translations_for_view(&[item], &admin())
+                        .await
+                        .unwrap();
+                    items
+                        .save_translation(item, "it", title, &given[0].fields, &admin())
+                        .await
+                        .unwrap();
+                }
+            }
+            items
+                .update(item, original(link.clone()), &admin())
+                .await
+                .unwrap();
+            let title = if newer { "Carta" } else { "Mappa" };
+            assert_eq!(
+                the_map(app, &house, item).await,
+                json!({"uri": "/map", "title": title}),
+                "{case}"
+            );
+            let words = [("title", "Il casale"), ("map_title", "")];
+            browser.submit((&path, TRANSLATE), &path, &words).await;
+            assert_eq!(the_map(app, &house, item).await, link, "{case}: emptied");
+        }
+    });
+}
+
 /// A value that is the same in every language is the item's: a translation does
 /// not store it, and a change of it shows in every language at once. A field
 /// whose setting says so differs, and a link has its title in each language and

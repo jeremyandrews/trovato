@@ -3440,9 +3440,15 @@ impl ItemService {
 
     /// A translation write is an edit of the item: the cache drops it and
     /// `tap_item_update` fires with it, so a plugin that indexes or mirrors
-    /// items hears about it as it hears about any other edit.
+    /// items hears about it as it hears about any other edit. No item tap hears
+    /// of a tag: `tap_categories_term_update` fires for one, as for its own edit
+    /// ([`Self::update_tag`]), with the tag as it is stored.
     async fn translation_written(&self, item: &Item, user: &UserContext) -> Result<()> {
         self.invalidate(item.id);
+        if item.kind == super::kind::TAG_CODE {
+            crate::gather::term_taps::item_updated(&self.inner.pool, item.id).await;
+            return Ok(());
+        }
         let item_json = serde_json::to_string(item).context("serialize item")?;
         self.dispatch_item_tap("tap_item_update", item.kind, &item_json, user)
             .await;

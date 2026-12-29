@@ -449,7 +449,8 @@ pub struct Composed {
 ///
 /// Of a link whose title alone is translated, and that a translation holds
 /// whole from before, not naming it says that its title is not translated any
-/// more: an entry of [`WORDS`] without a title, or the held one would show.
+/// more: an entry of [`WORDS`] without a title, or the held one would show. While
+/// the original has no such link it says nothing, and both titles stay.
 pub fn compose(
     definitions: &[FieldDefinition],
     original: &Value,
@@ -528,21 +529,23 @@ pub fn compose(
             fields.insert(name.clone(), value.clone());
         }
     }
+    // Whether the writer could say what becomes of a link's title: the original
+    // has the link, or the write names it.
+    let asked = |name: &str| {
+        original.get(name).is_some_and(Value::is_object)
+            || sent.is_some_and(|s| s.contains_key(name))
+    };
     for (name, part) in parts(stored.and_then(|s| s.get(WORDS))) {
         let unseen = match part_of(definitions, name) {
             None | Some(Part::Shared) => true,
-            Some(_) => {
-                !original.get(name).is_some_and(Value::is_object)
-                    && !fields.contains_key(name)
-                    && !sent.is_some_and(|s| s.contains_key(name))
-            }
+            Some(_) => !asked(name),
         };
         if unseen {
             titles.entry(name.clone()).or_insert_with(|| part.clone());
         }
     }
     for held in definitions.iter().filter(|d| Part::of(d) == Part::Title) {
-        if fields.get(&held.field_name).is_some_and(Value::is_object) {
+        if asked(&held.field_name) && fields.get(&held.field_name).is_some_and(Value::is_object) {
             titles
                 .entry(held.field_name.clone())
                 .or_insert_with(|| json!({}));

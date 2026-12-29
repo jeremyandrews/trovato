@@ -1662,7 +1662,7 @@ async fn preload_widget_data(
     // or are narrowed by.
     let field_name = |path: &str| {
         let path = path.strip_prefix("fields.").unwrap_or(path);
-        path.split('.').next().unwrap_or(path).to_string()
+        crate::gather::governing_field(path).to_string()
     };
     // A `List` field left at the default Text widget lists its allowed values.
     let list_field = |filter: &crate::gather::QueryFilter| {

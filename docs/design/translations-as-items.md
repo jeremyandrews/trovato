@@ -790,7 +790,7 @@ Saving is the one thing that costs more, and it is what buys the history.
 | A join or query on `item_translation` | the same names and columns, from the view. An open draft never shows. In `fields`, a translated link is its title under `_words` |
 | `db` writes to `item_translation` | refused. The plugin guide already said not to |
 | The table in `db_tables` | any plugin may name it, to read. The kernel's other tables stay closed to `db` |
-| `tap_item_update` | fires with the original when its words on Live change, as today |
+| `tap_item_update` | fires with the original when its words on Live change, as today. Of a tag `tap_categories_term_update` fires instead, with the tag as stored: no item tap hears of a tag |
 | Other item taps | never fire for a translation |
 
 On a moderated type `save-translation` follows the workflow from T5: it does
@@ -885,6 +885,9 @@ again) puts nothing back and says why.
 **Config files** keep their name and format. A `status` key is added, 1 when
 it is missing. A link is exported whole, so a file reads the same as before. One
 that is held whole beside a newer title is exported as those two, each as stored.
+Tags that are items are not exported yet, and no screen makes one, but a translation of
+one would be: a file about an item that the import does not have. The part that exports
+tags as items writes both, and until then leaves the translations of tags out.
 
 ## Planned work checked for waste
 

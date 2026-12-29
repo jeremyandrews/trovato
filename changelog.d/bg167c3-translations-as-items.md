@@ -7,7 +7,7 @@ Uninstalling `trovato_content_translation` no longer deletes the translations.
 `/item/{id}` of a translation answers 301 to the item it translates, in that language, for someone who may see it, and 404 for anyone else.
 `trovato domain rewrite-links` rewrites links in translations too. A file of a config export about a translation has a `status`, 1 when it is missing.
 An import by config of a translation is refused a title of more than 255 characters, as the translate screen is.
-A saved translation is judged by the constraints of the item's fields, except `required`.
+A saved translation is judged by the constraints of the item's fields, except `required`. The count of items that break a new constraint or title rule includes those whose published translation breaks it.
 A picture or file that a translation uses, in a field or in its text, is served to everyone who may view the item that is translated. Visitors were refused it when nothing else they may view used it. That includes a file that only an unpublished item, a private group or a stage uses: [UPGRADING](UPGRADING.md) has the query that lists those, to run before the upgrade.
 A listing in another language shows an item's own picture and summary when the translation has no fields at all. It showed the title alone.
 A listing's column of a link's title is empty where the translation's link has none, as on the item's page. It showed the title in the item's language.

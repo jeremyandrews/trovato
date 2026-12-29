@@ -875,6 +875,58 @@ fn the_database_reads_a_fields_type_as_the_kernel_does() {
     });
 }
 
+/// The database and the kernel agree on which names of a translation's fields a
+/// page shows: whether a file is opened is the one's to say, and what is on the
+/// page the other's. A name that starts with `_` is no field.
+#[test]
+fn the_database_shows_what_the_page_shows() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_shows").await;
+        let pool = db.pool();
+        trovato_kernel::db::run_migrations(pool).await.unwrap();
+        let fields = json!([
+            {"field_name": "body", "label": "Body", "field_type": "TextLong"},
+            {"field_name": "price", "label": "Price", "field_type": "Integer"},
+            {"field_name": "map", "label": "Map", "field_type": "Link"},
+            {"field_name": "photo", "label": "Photo", "field_type": "File",
+             "settings": {"translatable": true}},
+            {"field_name": "_odd", "label": "Odd", "field_type": "TextLong"}
+        ]);
+        sqlx::query(
+            "INSERT INTO item_type (type, label, plugin, settings) \
+             VALUES ('shows', 'Shows', 'core', jsonb_build_object('fields', $1::jsonb))",
+        )
+        .bind(&fields)
+        .execute(pool)
+        .await
+        .unwrap();
+        let definitions: Vec<FieldDefinition> = serde_json::from_value(fields).unwrap();
+        for (name, expected) in [
+            ("body", true),
+            ("photo", true),
+            ("gone", true),
+            ("price", false),
+            ("map", false),
+            ("_odd", false),
+            ("_words", false),
+            ("_fields", false),
+            ("_", false),
+        ] {
+            let mut page = json!({});
+            translation::overlay_words(&mut page, &json!({ (name): "own" }), &definitions);
+            assert_eq!(page.get(name).is_some(), expected, "the page: {name}");
+            let database: bool = sqlx::query_scalar(
+                "SELECT translation_shows('shows', '0193a5a0-0001-7000-8000-000000000001', $1)",
+            )
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(database, expected, "the database: {name}");
+        }
+    });
+}
+
 /// The stock page type spells its body's type `{"TextLong": null}`. A body is
 /// each language's own in it: one that equals the original's is kept, so that a
 /// later edit of the original does not change it, and one that differs turns no
@@ -1036,8 +1088,14 @@ fn the_files_the_upgrade_opens_are_listed_before_it() {
         let hidden = add(30, 0).await;
         let open = add(31, 1).await;
         add(32, 0).await;
+        // What the later names of a file say, and a row that is a list.
+        for n in 33..=38 {
+            add(n, 0).await;
+        }
+        let list = json!([format!("<img src=\"/files/2026/38.png\">")]);
+        put(pool, item(31), "fr", "Liste", &list, 1, false).await;
         let text = format!("<img src=\"{hidden}\"><a href=\"{open}\">x</a>");
-        let its = json!({"body": {"value": text, "format": "plain_text"}, "photo": item(32)});
+        let its = json!({"body": {"value": text, "format": "plain_text"}, "photo": item(32).simple().to_string()});
         put(pool, item(4), "fr", "Maison 4", &its, 1, false).await;
 
         let query = guide_query("WITH uses (file, item)");
@@ -1084,7 +1142,59 @@ fn the_files_the_upgrade_opens_are_listed_before_it() {
             })
             .expect("the line for a database that is past 0.107");
         assert!(this.contains("file_reference"));
+        assert!(other.contains("-- 0.108 has these too: "));
+        let other = other.replace("-- 0.108 has these too: ", "");
         migrate_to_before(pool, MOVE).await;
+        assert_eq!(listed(&other).await, expected);
+
+        // A database past 0.107 has more names for a file: its media item's
+        // id, as each kind of field writes it, and a hosted site's address.
+        let media = async |n: u32| -> Uuid {
+            sqlx::query_scalar("SELECT media_id FROM file_managed WHERE id = $1")
+                .bind(item(n))
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        };
+        let mut fields = house_fields();
+        for name in ["cover", "cover_object", "cover_plain"] {
+            fields
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"field_name": name, "label": name, "field_type": "Media"}));
+        }
+        sqlx::query(
+            "UPDATE item_type SET settings = jsonb_set(settings, '{fields}', $1) \
+             WHERE type = 'house'",
+        )
+        .bind(fields)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE file_managed SET public_path = '/files/hosted/37.png' WHERE id = $1")
+            .bind(item(37))
+            .execute(pool)
+            .await
+            .unwrap();
+        let its = json!({
+            "cover": media(33).await,
+            "cover_object": {"target_id": media(34).await},
+            "cover_plain": media(35).await.simple().to_string(),
+            "map": {"target_item": media(36).await, "title": "Mappa"},
+            "body": {"value": "<img src=\"/files/hosted/37.png\">", "format": "plain_text"}
+        });
+        put(pool, item(2), "fr", "Maison 2", &its, 1, false).await;
+        let mut expected = expected.to_vec();
+        for (at, (field, n)) in (1..).zip([
+            ("body", 37),
+            ("cover", 33),
+            ("cover_object", 34),
+            ("cover_plain", 35),
+            ("map", 36),
+        ]) {
+            let by = format!("Holder {n}");
+            expected.insert(at, row("House 2", field, &format!("{n}.png"), Some(&by)));
+        }
         assert_eq!(listed(&other).await, expected);
 
         // And those are what the move opens.
@@ -1095,14 +1205,17 @@ fn the_files_the_upgrade_opens_are_listed_before_it() {
             "SELECT f.filename FROM file_managed f \
              JOIN item_reference r ON r.target_id = f.media_id \
              JOIN item w ON w.id = r.source_id AND w.kind = 8 JOIN item o ON o.id = w.host_id \
-             WHERE o.status = 1 AND NOT EXISTS (SELECT 1 FROM item_reference h \
+             WHERE o.status = 1 AND translation_shows(o.type, o.tenant_id, r.field) \
+               AND NOT EXISTS (SELECT 1 FROM item_reference h \
                  JOIN item i ON i.id = h.source_id \
                  WHERE h.target_id = f.media_id AND i.kind = 0 AND i.status = 1) ORDER BY 1",
         )
         .fetch_all(pool)
         .await
         .unwrap();
-        assert_eq!(opened, ["30.png", "32.png", "house1.png"]);
+        let mut listed: Vec<String> = expected.into_iter().map(|row| row.2).collect();
+        listed.sort();
+        assert_eq!(opened, listed);
     });
 }
 

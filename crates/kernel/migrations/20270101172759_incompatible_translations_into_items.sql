@@ -167,14 +167,15 @@ $$;
 -- of an item of `p_type` on the site `p_tenant`: `content::translation::overlay`
 -- lays a whole field over the original's, and one the type does not have.
 -- Of a link whose title alone is translated it shows the title, which is no
--- file. The file rule asks it of each use by a translation (`access::files`), so it
+-- file; and a name that starts with `_` is no field (`_words`, `_fields`), and
+-- is not shown. The file rule asks it of each use by a translation (`access::files`), so it
 -- is PL/pgSQL, whose plans are kept for the session: as SQL it took six times as long.
 CREATE FUNCTION translation_shows(p_type TEXT, p_tenant UUID, p_field TEXT) RETURNS BOOLEAN
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
     def JSONB;
 BEGIN
-    IF p_field = '_words' THEN
+    IF starts_with(p_field, '_') THEN
         RETURN FALSE;
     END IF;
     def := jsonb_path_query_first(translation_definitions(p_type, p_tenant),

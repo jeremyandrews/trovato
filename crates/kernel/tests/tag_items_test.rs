@@ -1417,6 +1417,37 @@ async fn parent_field(app: &TestApp, id: Uuid) -> Value {
     .unwrap()
 }
 
+/// A translation of a tag is an edit of the tag, and is told as one: by
+/// `tap_categories_term_update`, once for a save and once for a removal, with
+/// the tag as it is stored.
+#[test]
+fn a_tags_translation_is_told_as_an_update_of_the_tag() {
+    run_test(async {
+        let app = app();
+        connect_taps(app).await;
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let tag = make(app, &c, "Sea", &[]).await;
+        items
+            .translate(tag.id, "it", "Mare", &json!({}), &admin())
+            .await
+            .expect("translate the tag");
+        assert_eq!(taps_of(app, tag.id).await, vec!["insert", "update"]);
+        let term = &term_calls(app, tag.id).await[1]["term"];
+        assert_eq!(term["label"], json!("Sea"));
+        assert!(
+            items
+                .withdraw_translation(tag.id, "it", &admin())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            taps_of(app, tag.id).await,
+            vec!["insert", "update", "update"]
+        );
+    });
+}
+
 /// A tag's translations go with it, from the database and from this server's
 /// memory.
 #[test]

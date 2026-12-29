@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use tower_sessions::Session;
+use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
@@ -3067,32 +3068,43 @@ async fn edit_field_submit(
 
 /// How many stored items of `type_name` hold a value in `field` that its
 /// constraints, as now set, refuse: each judged as a new value would be
-/// ([`crate::content::constraints::check`]), an empty one not counted. On a
-/// site's host the site's items alone; elsewhere every item of the type,
-/// which a network type has on every site.
+/// ([`crate::content::constraints::check`]), an empty one not counted. An item
+/// counts once, for a value of its own or of a published translation that is
+/// shown instead of it. On a site's host the site's items alone; elsewhere
+/// every item of the type, which a network type has on every site.
 async fn count_breaking(
     state: &AppState,
     type_name: &str,
     field: &trovato_sdk::types::FieldDefinition,
 ) -> anyhow::Result<i64> {
     use tokio_stream::StreamExt;
-    const VALUES: &str =
-        "SELECT fields -> $2 FROM item WHERE type = $1 AND jsonb_exists(fields, $2)";
-    const SITE_VALUES: &str = "SELECT fields -> $2 FROM item \
-         WHERE type = $1 AND jsonb_exists(fields, $2) AND tenant_id = $3";
+    const VALUES: &str = "SELECT id, fields -> $2 FROM item \
+           WHERE type = $1 AND jsonb_exists(fields, $2) \
+         UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2)";
+    const SITE_VALUES: &str = "SELECT id, fields -> $2 FROM item \
+           WHERE type = $1 AND jsonb_exists(fields, $2) AND tenant_id = $4 \
+         UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2) AND i.tenant_id = $4";
+    let each =
+        crate::content::translation::Part::of(field) == crate::content::translation::Part::Whole;
     let query = match crate::tenant_scope::site_host_tenant() {
-        Some(site) => sqlx::query_scalar::<_, serde_json::Value>(SITE_VALUES)
+        Some(site) => sqlx::query_as::<_, (Uuid, serde_json::Value)>(SITE_VALUES)
             .bind(type_name)
             .bind(&field.field_name)
+            .bind(each)
             .bind(site),
-        None => sqlx::query_scalar::<_, serde_json::Value>(VALUES)
+        None => sqlx::query_as::<_, (Uuid, serde_json::Value)>(VALUES)
             .bind(type_name)
-            .bind(&field.field_name),
+            .bind(&field.field_name)
+            .bind(each),
     };
     let mut rows = query.fetch(state.db());
-    let mut count = 0;
-    while let Some(value) = rows.next().await {
-        let value = value?;
+    let mut breaking = std::collections::HashSet::new();
+    while let Some(row) = rows.next().await {
+        let (item, value) = row?;
         let mut input = serde_json::Map::new();
         input.insert(field.field_name.clone(), value);
         let input = serde_json::Value::Object(input);
@@ -3100,10 +3112,10 @@ async fn count_breaking(
             .iter()
             .any(|e| e.code != crate::content::constraints::REQUIRED)
         {
-            count += 1;
+            breaking.insert(item);
         }
     }
-    Ok(count)
+    Ok(i64::try_from(breaking.len())?)
 }
 
 /// Whether `after`, a field's new `settings.constraints`, sets or changes a
@@ -3137,7 +3149,8 @@ fn title_tightened(
 
 /// How many stored items of `type_name` have a title `rules` (the title's
 /// constraints) refuse, each judged as a new title would be
-/// ([`crate::content::rules::check`]). On a site's host the site's items
+/// ([`crate::content::rules::check`]). An item counts once, for its own title
+/// or that of a published translation. On a site's host the site's items
 /// alone; elsewhere every item of the type.
 async fn count_breaking_titles(
     state: &AppState,
@@ -3145,29 +3158,36 @@ async fn count_breaking_titles(
     rules: &crate::content::rules::TypeRules,
 ) -> anyhow::Result<i64> {
     use tokio_stream::StreamExt;
-    const TITLES: &str = "SELECT title FROM item WHERE type = $1";
-    const SITE_TITLES: &str = "SELECT title FROM item WHERE type = $1 AND tenant_id = $2";
+    // A translation without a title shows the original's.
+    const TITLES: &str = "SELECT id, title FROM item WHERE type = $1 \
+         UNION ALL SELECT i.id, t.title FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND t.title <> ''";
+    const SITE_TITLES: &str = "SELECT id, title FROM item WHERE type = $1 AND tenant_id = $2 \
+         UNION ALL SELECT i.id, t.title FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND i.tenant_id = $2 AND t.title <> ''";
     let query = match crate::tenant_scope::site_host_tenant() {
-        Some(site) => sqlx::query_scalar::<_, String>(SITE_TITLES)
+        Some(site) => sqlx::query_as::<_, (Uuid, String)>(SITE_TITLES)
             .bind(type_name)
             .bind(site),
-        None => sqlx::query_scalar::<_, String>(TITLES).bind(type_name),
+        None => sqlx::query_as::<_, (Uuid, String)>(TITLES).bind(type_name),
     };
     let empty = serde_json::Value::Object(serde_json::Map::new());
     let mut rows = query.fetch(state.db());
-    let mut count = 0;
-    while let Some(title) = rows.next().await {
-        let title = title?;
+    let mut breaking = std::collections::HashSet::new();
+    while let Some(row) = rows.next().await {
+        let (item, title) = row?;
         let values = crate::content::rules::Values {
             title: &title,
             fields: &empty,
             status: None,
         };
         if !crate::content::rules::check(rules, &[], values, None).is_empty() {
-            count += 1;
+            breaking.insert(item);
         }
     }
-    Ok(count)
+    Ok(i64::try_from(breaking.len())?)
 }
 
 /// Ask before deleting a field.

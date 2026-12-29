@@ -907,6 +907,84 @@ fn a_constraint_stored_items_break_is_set_with_their_count() {
     });
 }
 
+/// What only a translation breaks is counted too, as its item and once with it:
+/// a value and a title a page shows, not those of a translation that was
+/// removed, nor what it still holds of a field that is the same in every
+/// language.
+#[test]
+fn a_constraint_a_translation_breaks_counts_its_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = probe_type(app).await;
+        let (bucket, cookies) = admin_session(app, "fca-words").await;
+        for (code, words, title, status) in [
+            ("ok", "troppolungo", "una traduzione lunga", 1_i16),
+            ("muchtoolong", "tropplungo", "tenu", 1),
+            ("ok", "troppolungo", "una traduzione lunga", 0),
+            ("ok", "no", "tenu", 1),
+        ] {
+            let held = json!({ "code": code, "rank": 1 });
+            let item = item_holding(&app.db, &item_type, held).await;
+            translation_holding(&app.db, item, json!({ "code": words, "rank": 50 })).await;
+            sqlx::query("UPDATE item SET title = $2, status = $3 WHERE host_id = $1 AND kind = 8")
+                .bind(item)
+                .bind(title)
+                .bind(status)
+                .execute(&app.db)
+                .await
+                .expect("title the translation");
+        }
+
+        let set = async |field: &str, pairs: &[(&str, &str)]| -> String {
+            let (status, location, html) =
+                submit_field(app, &cookies, &bucket, &item_type, field, pairs).await;
+            assert!(status.is_redirection(), "{field} is set: {html}");
+            get_page(app, None, &cookies, &bucket, location.as_deref().unwrap())
+                .await
+                .1
+        };
+        let code = [
+            ("label", "Code"),
+            ("cardinality", "1"),
+            ("max_length", "5"),
+            ("op", ""),
+        ];
+        let html = set("code", &code).await;
+        assert!(
+            html.contains("2 items already hold a value this field now refuses"),
+            "{html}"
+        );
+        let rank = [
+            ("label", "Rank"),
+            ("cardinality", "1"),
+            ("max", "10"),
+            ("op", ""),
+        ];
+        let html = set("rank", &rank).await;
+        assert!(!html.contains("this field now refuses"), "{html}");
+
+        let edit = format!("/admin/structure/types/{item_type}/edit");
+        let mut pairs = type_form_pairs(&item_type, &item_type);
+        pairs.extend([("title_max_length", "12"), ("op", "")]);
+        let (status, _, html) = submit(
+            app,
+            None,
+            &cookies,
+            &bucket,
+            &edit,
+            "content_type_form",
+            &pairs,
+        )
+        .await;
+        assert!(status.is_redirection(), "the title rule is set: {html}");
+        let (_, html) = get_page(app, None, &cookies, &bucket, &edit).await;
+        assert!(
+            html.contains("1 item already has a title these title rules refuse"),
+            "{html}"
+        );
+    });
+}
+
 // =============================================================================
 // A plugin's declaration, merged setting by setting at every boot
 // =============================================================================

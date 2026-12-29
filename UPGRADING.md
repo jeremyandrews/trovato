@@ -119,7 +119,9 @@ ORDER BY p.started, 3, 4;
 
 **Ask which files the upgrade opens to visitors.** This lists each file that a
 translation names, in a field or in its text, that its item does not use itself, and
-that no published item outside a group uses:
+that no published item outside a group uses. It is written for 0.107. On a database that
+is past 0.107, put the rest of the first `-- 0.108` line in place of the line above it,
+and take the comment off the second:
 
 ```sql
 WITH uses (file, item) AS (
@@ -131,7 +133,7 @@ WITH uses (file, item) AS (
   CROSS JOIN LATERAL jsonb_each(CASE jsonb_typeof(t.fields) WHEN 'object' THEN t.fields ELSE '{}' END) e
   CROSS JOIN LATERAL jsonb_path_query(e.value, 'strict $.** ? (@.type() == "string")') s(value)
   CROSS JOIN LATERAL (
-    SELECT lower(btrim(s.value #>> '{}', ' {}'))
+    SELECT replace(regexp_replace(lower(s.value #>> '{}'), '^\s*(urn:uuid:)?\{?|\}?\s*$', '', 'g'), '-', '')
     UNION ALL
     SELECT 'local://' || m[1]
     FROM regexp_matches(s.value #>> '{}', '(?:local://|/files/)([A-Za-z0-9/_.~-]*)', 'g') m
@@ -142,10 +144,12 @@ SELECT DISTINCT i.id AS item, i.title, n.language, n.field, f.filename AS file,
        (SELECT string_agg(DISTINCT o.title, ', ') FROM uses u JOIN item o ON o.id = u.item
         WHERE u.file = f.id) AS used_by
 FROM named n
-JOIN (SELECT id, id::text AS key FROM file_managed
-      UNION ALL SELECT id, uri FROM file_managed) k ON k.key = n.key
+JOIN (SELECT id, replace(id::text, '-', '') AS key FROM file_managed
+      UNION ALL SELECT id, uri FROM file_managed
+      -- 0.108 has these too: UNION ALL SELECT id, replace(media_id::text, '-', '') FROM file_managed UNION ALL SELECT id, 'local://' || substr(public_path, 8) FROM file_managed
+     ) k ON k.key = n.key
 JOIN file_managed f ON f.id = k.id AND f.status = 1
-JOIN item i ON i.id = n.item
+JOIN item i ON i.id = n.item AND i.tenant_id = f.tenant_id
 WHERE NOT EXISTS (SELECT 1 FROM uses u WHERE u.file = f.id AND u.item = i.id)
   AND NOT EXISTS (SELECT 1 FROM uses u JOIN item o ON o.id = u.item
                   WHERE u.file = f.id AND o.status = 1
