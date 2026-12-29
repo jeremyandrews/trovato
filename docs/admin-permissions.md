@@ -331,7 +331,8 @@ not count: whoever had only that one is held, and the password alone sets up a n
 factor. So have people add an app before a move. On a hosted site's own domains passkeys
 work only where one is a related origin
 ([hosted tenancy](deployment/hosted-tenancy.md)); elsewhere it is an app or nothing. They
-need `https://`, or `localhost`.
+need `https://`, or `localhost`. When `SITE_URL` is `http://` behind a proxy that
+speaks HTTPS, list the `https://` address of that same host in `WEBAUTHN_RELATED_ORIGINS`.
 
 The last factor stays: while a role requires one, its owner cannot turn off the app or
 remove the passkey that is the only one, and the page says so. Somebody with an app alone
