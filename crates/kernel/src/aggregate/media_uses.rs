@@ -148,7 +148,7 @@ pub(crate) async fn sync_locked(conn: &mut PgConnection, sources: &[Uuid]) -> Re
 
 /// [`sync`] for a writer that changed what surrounds the items (a group) and
 /// not the items: those of `sources` that use anything are locked first, in
-/// the order of their ids.
+/// the order of `stage::hosted`.
 ///
 /// # Errors
 ///
@@ -160,7 +160,7 @@ pub(crate) async fn lock_and_sync(conn: &mut PgConnection, sources: &[Uuid]) -> 
     let locked: Vec<Uuid> = sqlx::query_scalar(
         "SELECT i.id FROM item i WHERE i.id = ANY($1) \
          AND EXISTS (SELECT 1 FROM item_reference r WHERE r.source_id = i.id) \
-         ORDER BY i.id FOR NO KEY UPDATE",
+         ORDER BY i.kind = 8, i.id FOR NO KEY UPDATE",
     )
     .bind(sources)
     .fetch_all(&mut *conn)
@@ -242,8 +242,8 @@ pub(super) async fn release(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()>
 const REBUILD_BATCH: i64 = 1_000;
 
 /// Mark the uses by every item of the site `tenant` (every site when `None`),
-/// walking the items that use anything by id, a batch per transaction with its
-/// rows locked. Runs online, beside writes. Returns how many items it read.
+/// walking the items that use anything by id, a batch at a time with its rows
+/// locked, translations in a transaction of their own (`stage::hosted`). Runs online, beside writes. Returns how many items it read.
 ///
 /// # Errors
 ///
@@ -252,24 +252,35 @@ pub(super) async fn mark_all(pool: &PgPool, tenant: Option<Uuid>) -> Result<u64>
     let mut items = 0;
     let mut after = Uuid::nil();
     loop {
-        let mut tx = pool.begin().await.context("failed to start a batch")?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT i.id FROM item i WHERE i.id > $1 AND ($2::uuid IS NULL OR i.tenant_id = $2) \
+        let page: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT i.id, i.kind = 8 FROM item i \
+             WHERE i.id > $1 AND ($2::uuid IS NULL OR i.tenant_id = $2) \
              AND EXISTS (SELECT 1 FROM item_reference r WHERE r.source_id = i.id) \
-             ORDER BY i.id LIMIT $3 FOR NO KEY UPDATE",
+             ORDER BY i.id LIMIT $3",
         )
         .bind(after)
         .bind(tenant)
         .bind(REBUILD_BATCH)
-        .fetch_all(&mut *tx)
+        .fetch_all(pool)
         .await
         .context("failed to read a batch of items")?;
-        let Some(last) = ids.last().copied() else {
+        let Some((last, _)) = page.last().copied() else {
             return Ok(items);
         };
-        sync(&mut tx, &ids).await?;
-        tx.commit().await.context("failed to commit a batch")?;
-        items += ids.len() as u64;
+        for ids in crate::stage::hosted::in_lock_order(&page) {
+            let mut tx = pool.begin().await.context("failed to start a batch")?;
+            // One deleted since the page was read is not there to mark.
+            let locked: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM item WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await
+            .context("failed to lock a batch of items")?;
+            sync(&mut tx, &locked).await?;
+            tx.commit().await.context("failed to commit a batch")?;
+            items += locked.len() as u64;
+        }
         after = last;
     }
 }

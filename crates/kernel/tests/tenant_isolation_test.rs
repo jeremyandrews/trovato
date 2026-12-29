@@ -6429,6 +6429,63 @@ fn the_static_index_queue_is_emptied_where_the_index_is_off() {
     });
 }
 
+/// The queue is emptied around a row that another transaction is writing, which
+/// stays for the next cycle. Waiting for it is a deadlock when that transaction
+/// then asks for a row the discard has taken, as the delete of a site's items does.
+#[test]
+fn emptying_the_static_index_queue_waits_for_no_one() {
+    run_test(async {
+        let app = host_app();
+        let ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let (db, cleanup) = (app.db.clone(), ids.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&cleanup)
+                .execute(&db)
+                .await;
+        });
+        // One discard at a time, as in the test above. Of the transaction, so a
+        // failure here gives the turn back.
+        let mut turn = app.db.begin().await.expect("a transaction for the turn");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind("tenant_isolation_test static index discard")
+            .execute(&mut *turn)
+            .await
+            .expect("take the discard's turn");
+        sqlx::query(
+            "INSERT INTO search_index_queue (item_id, op, reason) \
+             SELECT id, 2, 'item' FROM unnest($1::uuid[]) AS q(id)",
+        )
+        .bind(&ids)
+        .execute(&app.db)
+        .await
+        .expect("queue three deleted items");
+        let mut writing = app.db.begin().await.expect("another transaction");
+        sqlx::query("UPDATE search_index_queue SET op = 1 WHERE item_id = $1")
+            .bind(ids[1])
+            .execute(&mut *writing)
+            .await
+            .expect("hold one of them");
+        // The limit only ends a discard that waits for the row held here.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            trovato_kernel::cron::discard_static_index_queue(&app.db),
+        )
+        .await
+        .expect("the discard waited for a row another transaction holds")
+        .expect("empty the queue");
+        writing.commit().await.expect("finish the other write");
+        let left: Vec<Uuid> =
+            sqlx::query_scalar("SELECT item_id FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&app.db)
+                .await
+                .expect("read the queue");
+        assert_eq!(left, [ids[1]], "the one that was being written");
+        turn.commit().await.expect("give the discard's turn back");
+    });
+}
+
 /// A site deleted while the analytics flush runs never takes another site's
 /// counts down with it: the flush either sees it gone or holds it until the
 /// counts are written.

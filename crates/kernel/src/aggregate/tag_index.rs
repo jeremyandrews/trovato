@@ -225,7 +225,8 @@ const REBUILD_BATCH: i64 = 1_000;
 
 /// Rewrite the tag index rows of every item of the site `tenant` (every
 /// site when `None`) from the items' fields, walking the items by id, a
-/// batch per transaction with the batch's rows locked while it is written.
+/// batch at a time with its rows locked while it is written, translations in a
+/// transaction of their own (`stage::hosted`).
 /// Each row added or removed moves its tag's count in the same transaction.
 /// Idempotent; runs online, beside writes. Returns how many items it read.
 ///
@@ -236,29 +237,38 @@ pub async fn rebuild(pool: &PgPool, tenant: Option<Uuid>) -> Result<u64> {
     let mut items = 0u64;
     let mut after: Option<Uuid> = None;
     loop {
-        let mut tx = pool
-            .begin()
-            .await
-            .context("failed to start a tag index batch")?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM item WHERE ($1::uuid IS NULL OR tenant_id = $1) \
+        let page: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, kind = 8 FROM item WHERE ($1::uuid IS NULL OR tenant_id = $1) \
                AND ($2::uuid IS NULL OR id > $2) \
-             ORDER BY id LIMIT $3 FOR UPDATE",
+             ORDER BY id LIMIT $3",
         )
         .bind(tenant)
         .bind(after)
         .bind(REBUILD_BATCH)
-        .fetch_all(&mut *tx)
+        .fetch_all(pool)
         .await
         .context("failed to read a batch of items")?;
-        let Some(last) = ids.last().copied() else {
+        let Some((last, _)) = page.last().copied() else {
             break;
         };
-        refresh(&mut tx, &ids).await?;
-        tx.commit()
-            .await
-            .context("failed to commit a tag index batch")?;
-        items += ids.len() as u64;
+        for ids in crate::stage::hosted::in_lock_order(&page) {
+            let mut tx = pool
+                .begin()
+                .await
+                .context("failed to start a tag index batch")?;
+            // One deleted since the page was read took its rows with it.
+            let locked: Vec<Uuid> =
+                sqlx::query_scalar("SELECT id FROM item WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+                    .bind(&ids)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .context("failed to lock a batch of items")?;
+            refresh(&mut tx, &locked).await?;
+            tx.commit()
+                .await
+                .context("failed to commit a tag index batch")?;
+            items += locked.len() as u64;
+        }
         after = Some(last);
     }
     Ok(items)
