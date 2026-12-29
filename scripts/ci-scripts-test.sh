@@ -812,17 +812,21 @@ ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/co
 # answers; each skips only on the `false` of a `changes` job that succeeded;
 # that job runs on a pull request alone; and the theme checks' last job reports
 # through scripts/ci-theme-a11y-result.sh.
-job_of() { awk -v key="  $2:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:$/ { exit } on' "$1" | grep -v '^ *#'; }
+job_of() { awk -v key="  $2:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:$/ { exit } on && !/^ *#/' "$1"; }
+# job_has <ci.yml> <job> <grep options>: whether the job's lines match. Through
+# a string, not a pipe: `grep -q` ends at its first match, and what still
+# writes to it then fails the pipeline.
+job_has() { local lines; lines=$(job_of "$1" "$2"); shift 2; grep -q "$@" <<< "$lines"; }
 skip_wiring() { # skip_wiring <ci.yml>
   local ok=0 job readers
   readers=$(grep -oE '^  [A-Za-z0-9_-]+:$' "$1" | tr -d ' :' | while read -r job; do
-    if job_of "$1" "$job" | grep -qE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$'; then echo "$job"; fi
+    if job_has "$1" "$job" -E 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$'; then echo "$job"; fi
   done | tr '\n' ' ')
   if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
-  if ! job_of "$1" changes | grep -qxF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
-  if ! job_of "$1" coverage | grep -qxF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
-  if ! job_of "$1" theme-a11y-themes | grep -qxF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'false') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
-  if ! job_of "$1" theme-a11y-all | grep -qF 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
+  if ! job_has "$1" changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
+  if ! job_has "$1" coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
+  if ! job_has "$1" theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'false') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
+  if ! job_has "$1" theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
   return "$ok"
 }
 skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy fails
