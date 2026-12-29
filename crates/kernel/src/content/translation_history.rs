@@ -271,7 +271,7 @@ impl ItemService {
     ///
     /// # Errors
     ///
-    /// [`TranslationRefused`] when the user may not translate the item, what the
+    /// [`super::TranslationRefused`] when the user may not translate the item, what the
     /// save is refused, a version that is not one of this translation's Live
     /// history (`revision not found`), or a failed write.
     pub async fn revert_translation(
@@ -521,7 +521,7 @@ impl ItemService {
 
     /// Delete the translation of `item_id` into `language` for good: the item,
     /// with every version of it, a stage's too, by the one deletion of items
-    /// ([`Item::delete_taking_in`]). Who may delete the original may. The number
+    /// (`Item::delete_taking_in`). Who may delete the original may. The number
     /// of versions that went.
     ///
     /// `newest` is the newest version the user was told of

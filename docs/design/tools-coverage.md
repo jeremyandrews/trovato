@@ -318,6 +318,8 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/config/languages/{code}/edit` | `admin_language::edit_submit` | pending |
 | gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}` | `admin_translation::translation_save` | pending |
 | gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/delete` | `admin_translation::translation_delete` | pending |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/delete-for-good` | `admin_translation::delete_for_good` | `item_translation_delete` |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/revert/{rev_id}` | `admin_translation::translation_revert` | `item_translation_revert` |
 | gather, text formats, languages and translations | POST | `/admin/gather/create` | `gather_admin::create_submit` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/clone` | `gather_admin::clone_query` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/delete` | `gather_admin::delete_query` | pending |

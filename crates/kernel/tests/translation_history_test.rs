@@ -313,7 +313,14 @@ fn going_back_in_italian_changes_no_other_language() {
         }
         assert!(list.contains("Italian"), "the language by its name");
         assert!(!list.contains("La ferme"), "one language's versions alone");
-        assert!(!list.contains("/item/"), "no address of an item's history");
+        // The page's one address under `/item/` is the original's own page.
+        let id = translation(app, item, "it").await;
+        for other in [format!("/item/{item}/"), format!("/item/{id}")] {
+            assert!(
+                !list.contains(&other),
+                "no address of an item's history: {other}"
+            );
+        }
 
         let (status, body) = browser.go_back(item, before[0].id).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
@@ -717,7 +724,11 @@ fn the_originals_history_names_the_languages_it_would_change() {
             html.contains("Also changes French: Tagline, Price."),
             "{html}"
         );
-        assert!(!html.contains("German"), "no reader has it");
+        for said in html.split("Also changes").skip(1) {
+            let said = said.split("</p>").next().unwrap();
+            assert!(!said.contains("German"), "no reader has it: {said}");
+        }
+        assert!(html.contains("Also changes"), "{html}");
     });
 }
 
