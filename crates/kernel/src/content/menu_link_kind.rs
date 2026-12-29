@@ -10,15 +10,11 @@
 //! menus made of them; no page draws one yet, the menus of a page being the rows
 //! of the `menu_link` table until their move.
 //!
-//! # What is not checked yet
+//! # What is checked
 //!
-//! A parent must be a link of the same menu, and nothing more is asked of it:
-//! that links do not form a circle, are not nested deeper than their menu says
-//! (`menu.max_depth`), and are not too many, is BG15 part 19's, which checks
-//! them under a lock on the menu. **Until it does, nothing may offer menu link
-//! items to editors**: no form, no API and no tool makes or moves one. A circle
-//! or an endless nest is never drawn (the tree is bounded), but links in one are
-//! lost from their menu.
+//! A parent must be a link of the same menu. That links form no circle, are not
+//! nested deeper than their menu says (`menu.max_depth`) and are not too many
+//! is checked under a lock on the menu ([`crate::content::menu_tree`]).
 
 use std::collections::BTreeSet;
 

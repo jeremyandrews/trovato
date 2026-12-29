@@ -3,7 +3,7 @@
 Status: design and part plan (BG15a). Part 1, the item reference index
 (BG15b), part 2, the media kind and the published image rule (BG15ca and
 BG15cb), part 13, the tile kind and its types (BG15n), and part 18, the menu
-link kind (BG15s), are built, and so is every
+link kind (BG15s), and part 19, serialized parent changes (BG15t), are built, and so is every
 other part marked **Built** below; the rest is not yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
@@ -863,16 +863,30 @@ needs it.
 
 ### Parent changes are serialized
 
-- Every write that sets or changes a link's `parent`, creates a link or
-  deletes one takes `SELECT ... FROM menu WHERE tenant_id = $1 AND name = $2
-  FOR UPDATE` in the item write transaction before it reads the tree, and only
-  then checks. The lock and the check live in BG11a's `apply_row_effects`,
-  which every writer calls (`ItemService`, `trovato import`, config import,
-  stage publish, `trovato generate`), not in `ItemService` alone, so no writer
-  can skip them. The checks: the parent is a link of the same menu; the new parent is not
-  the link itself or one of its descendants (one recursive read of the new
-  parent's ancestors, at most `max_depth` rows); the resulting depth is at
-  most `max_depth`. A move between two menus locks both rows in name order.
+- Every writer of a link item locks the `menu` row of each menu the write
+  touches (`SELECT ... FROM menu WHERE tenant_id = $1 AND name = ANY($2)
+  ORDER BY name FOR NO KEY UPDATE`, two rows in name order for a move between
+  menus) as the first statement of its transaction, before any item row:
+  `ItemService`'s create, update and delete, the deletes of `trovato import`
+  and config import, and `trovato generate`. A lock taken after the item row
+  would let two writers wait on each other, since deleting a link also
+  updates its children. The checks live in BG11a's `apply_row_effects`, which
+  every writer calls, and take the same lock again first: free when it is
+  held, so a writer that forgot it is still safe. The checks: the parent is a
+  link of the same menu; the new parent is not the link itself or one of its
+  descendants (one recursive read up from the new parent, at most
+  `max_depth + 1` rows); the new parent's depth plus the height of the moved
+  link with the links under it (one recursive read down) is at most
+  `max_depth`, a top level link being at depth 1. A menu that already holds a
+  loop or links nested too deep is never stuck: a write that makes neither
+  worse is allowed, and every read stops at a link it has seen. A link naming
+  a menu that has no `menu` row is refused; no writer makes a menu by naming
+  it (a standard menu, which every site has, keeps the record part 18 gives it
+  on its first link). Each refusal is a field error on the parent field: `cycle`,
+  `max_depth`, or `cardinality` for the 10,001st link.
+- Deleting a link moves the links under it to its parent (to the top when it
+  has none), each with a revision, in the delete's transaction and under the
+  lock.
 - Two concurrent writes to one menu therefore run their checks one after the
   other, each against the other's committed result, so no sequence of
   concurrent edits from the menu admin, the item form, config import or the
@@ -1176,7 +1190,7 @@ on `kind` and built concurrently in `-- no-transaction` migrations.
 | Menu load, cold | `(tenant_id, menu_name, id) WHERE kind = 7` | Index Scan over the rendered menus' links, at most 10,000 per menu | BG15u |
 | Menu admin of one menu | the same | Index Scan | BG15v |
 | Links to a deleted item | `item_reference` primary key on `target_id` | Index Scan | BG15v |
-| Parent cycle check | primary key of `item` | Recursive CTE, at most `max_depth` probes | BG15t |
+| Parent cycle and depth check | `(tenant_id, menu_name, id) WHERE kind = 7` | Recursive CTE up, at most `max_depth + 1` probes; one Index Scan of the menu's links for the height below; an Index Only Scan count that stops at 10,001 | BG15t |
 | Menu cycle check (stage save, Live save, publish) | the menu index, `stage_item_revision (item_id)` | Index Scans over one view of one menu, at most 10,000 links, independent of the number of open stages | BG15zb |
 | Alias lookup | unique `(tenant_id, alias, language, stage_id)` and `lower(alias)` | as today: Index Scan, cached | BG15x |
 | Stage shadow of a Live alias | `url_alias (item_id, language, stage_id)` | Index Scan inside the same statement | BG15x |
@@ -1879,7 +1893,7 @@ store), BG11u (stages for non content kinds).
       does not cache what it read. Part 20 caches it as `config_menus` does.
     Waits on: BG15b, BG11b, BG11f, BG11g. Unblocks: BG15t.
 
-19. **Serialized parent changes (BG15t).**
+19. **Serialized parent changes (BG15t).** **Built.**
     The cycle check exists, unlocked, in `services::menu_edit`, for the menu
     screens and the tools.
     Scope: the menu row lock, the cycle and depth checks and the 10,000 bound
@@ -1893,6 +1907,21 @@ store), BG11u (stages for non content kinds).
     switch) stores a cycle, so the test bites; depth beyond
     `max_depth` refused; the 10,001st link refused. Fails on `main`, where the
     first case stores a cycle.
+    As built:
+    - The lock is the first statement of every writer of a link item, before
+      any item row (`content::menu_tree`), not inside `apply_row_effects`
+      alone, which takes it again before it checks. A lock taken after the
+      item row would let a delete, which also updates the deleted link's
+      children, and an edit of a child wait on each other.
+    - Depth counts the moved link's own subtree: the new parent's depth plus
+      the height of the link with the links under it, at most `max_depth`.
+    - A stored loop, or a menu already deeper than it allows, never blocks a
+      repair: a write that makes neither worse passes.
+    - Deleting a link moves the links under it to its parent.
+    - No form, API, tool or import creates or moves a link item yet, so the refusals are
+      proven through `ItemService` and plugin `save-item`; the form, the JSON
+      API, MCP and both imports inherit the checks from `apply_row_effects`
+      when parts 20 and 21 open them, and must test them then.
     Waits on: BG15s. Unblocks: BG15u.
 
 20. **Menu links move (BG15u).**

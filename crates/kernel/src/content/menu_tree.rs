@@ -434,8 +434,9 @@ pub(crate) async fn move_children(
     let parent = parent_sql("c");
     let children: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT c.id FROM item c \
-         WHERE c.tenant_id = (SELECT tenant_id FROM item WHERE id = $1) AND c.menu_name = $2 \
+         WHERE c.tenant_id = (SELECT t.tenant_id FROM item t WHERE t.id = $1{}) AND c.menu_name = $2 \
          AND c.kind = $3 AND c.id <> $1 AND {parent} = $1{} ORDER BY c.id FOR UPDATE",
+        crate::tenant_scope::sql_filter("t.tenant_id"),
         crate::tenant_scope::sql_filter("c.tenant_id")
     )))
     .bind(id)
@@ -451,7 +452,7 @@ pub(crate) async fn move_children(
     let gone_parent = parent_sql("g");
     sqlx::query(AssertSqlSafe(format!(
         "WITH gone AS ( \
-             SELECT g.fields -> '{PARENT}' AS value, {gone_parent} AS id FROM item g WHERE g.id = $1), \
+             SELECT g.fields -> '{PARENT}' AS value, {gone_parent} AS id FROM item g WHERE g.id = $1{gone_filter}), \
          moving AS ( \
              SELECT c.id, r.rev, c.author_id, c.title, c.status, c.tenant_id, c.retention_days, \
                     CASE WHEN gone.id IS NULL THEN c.fields - '{PARENT}' \
@@ -470,7 +471,8 @@ pub(crate) async fn move_children(
          UPDATE item_reference r SET target_id = m.parent FROM moving m \
          WHERE r.source_id = m.id AND r.target_id = $1 AND r.field = '{PARENT}' \
            AND m.parent IS NOT NULL",
-        filter = crate::tenant_scope::sql_filter("c.tenant_id")
+        filter = crate::tenant_scope::sql_filter("c.tenant_id"),
+        gone_filter = crate::tenant_scope::sql_filter("g.tenant_id"),
     )))
     .bind(id)
     .bind(&children)
