@@ -3142,8 +3142,10 @@ jobs:
           [ -n "$start" ] || start=$(tail -n 1 <<< "$releases")
           echo "Starting from $start"
           echo "START=$start" >> "$GITHUB_ENV"
-      # As in the Rollback job: built first and copied out of the shared
-      # target/, and the workspace crates' fingerprints dropped after it.
+      # Built first and copied out: this build and the test's share target/, and
+      # both write target/debug/trovato. Cargo hashes a path crate without its
+      # path, so the other tree's trovato-sdk would pass for this one's: the
+      # workspace crates' fingerprints are dropped after it.
       - name: Build that release
         # Both limits only catch a hang, which must fail to open the issue.
         timeout-minutes: 120
