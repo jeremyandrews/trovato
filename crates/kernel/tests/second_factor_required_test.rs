@@ -16,7 +16,7 @@ mod people;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use common::{SiteLock, TestApp, defer_cleanup, run_test, shared_app};
+use common::{SiteLock, TestApp, defer_cleanup, run_test};
 use people::*;
 use serde_json::{Value, json};
 use trovato_kernel::models::{SiteConfig, UserTotp};
@@ -808,37 +808,38 @@ fn a_passkey_that_does_not_work_here_is_no_factor() {
     });
 }
 
-/// Registering a passkey frees a held session as an app does, and on a server
-/// without `ENCRYPTION_KEY` it is the way.
+/// Registering a passkey frees a held session as an app does. The same without
+/// `ENCRYPTION_KEY` is in `built_in_roles_count_and_nobody_is_locked_out_for_good`,
+/// whose app has no key.
 #[test]
-fn a_passkey_clears_the_hold_with_or_without_a_key() {
-    run_test(async {
-        for (app, keyed) in [(app(), true), (shared_app().await, false)] {
-            let (account, _) = bound(app, "b353_nokey").await;
-            let mut browser = held(&account).await;
-            let page = browser.get(TWO_FACTOR).await.html;
-            assert_eq!(page.contains(SETUP_FORM), keyed, "{page}");
-            assert!(page.contains("href=\"/user/passkeys\""), "{page}");
-            assert!(page.contains("requires a second factor"), "{page}");
-            let page = browser.get(PASSKEYS).await.html;
-            assert!(page.contains("requires a second factor"), "{page}");
-            assert!(page.contains("register-passkey"), "{page}");
+fn a_passkey_clears_the_hold() {
+    run_test(a_passkey_clears_the_hold_on(app(), true));
+}
 
-            let mut elsewhere = held(&account).await;
-            let mut passkey = register_passkey(&mut browser).await;
-            assert!(!is_held(&browser).await);
-            assert!(browser.signed_in().await);
-            assert_eq!(browser.get("/").await.status, StatusCode::OK);
-            assert!(!elsewhere.signed_in().await);
-            assert_ne!(elsewhere.get(TWO_FACTOR).await.status, StatusCode::OK);
+async fn a_passkey_clears_the_hold_on(app: &'static TestApp, keyed: bool) {
+    let (account, _) = bound(app, "b353_nokey").await;
+    let mut browser = held(&account).await;
+    let page = browser.get(TWO_FACTOR).await.html;
+    assert_eq!(page.contains(SETUP_FORM), keyed, "{page}");
+    assert!(page.contains("href=\"/user/passkeys\""), "{page}");
+    assert!(page.contains("requires a second factor"), "{page}");
+    let page = browser.get(PASSKEYS).await.html;
+    assert!(page.contains("requires a second factor"), "{page}");
+    assert!(page.contains("register-passkey"), "{page}");
 
-            let mut next = Browser::new(app);
-            let done = by_passkey(&mut next, &account, &mut passkey).await;
-            assert_eq!(done.status, StatusCode::OK, "{}", done.html);
-            assert!(!is_held(&next).await);
-            assert!(next.signed_in().await);
-        }
-    });
+    let mut elsewhere = held(&account).await;
+    let mut passkey = register_passkey(&mut browser).await;
+    assert!(!is_held(&browser).await);
+    assert!(browser.signed_in().await);
+    assert_eq!(browser.get("/").await.status, StatusCode::OK);
+    assert!(!elsewhere.signed_in().await);
+    assert_ne!(elsewhere.get(TWO_FACTOR).await.status, StatusCode::OK);
+
+    let mut next = Browser::new(app);
+    let done = by_passkey(&mut next, &account, &mut passkey).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.html);
+    assert!(!is_held(&next).await);
+    assert!(next.signed_in().await);
 }
 
 /// Who lost the passkey gets back in: an administrator's reset with the
@@ -1213,6 +1214,7 @@ fn built_in_roles_count_and_nobody_is_locked_out_for_good() {
         assert!(boss.signed_in().await);
         assert_eq!(boss.get("/admin/people").await.status, StatusCode::OK);
         require(app, role, false).await;
+        a_passkey_clears_the_hold_on(app, false).await;
 
         // Everybody who signs in is `authenticated`.
         require(app, Uuid::from_u128(2), true).await;
