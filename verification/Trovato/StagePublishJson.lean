@@ -108,13 +108,18 @@ def pendingRevision (j : Json) : Except String PendingRevision :=
   return ⟨← id j "item", ← id j "group", ← id j "revision", ← optional uuid j "base",
     ← int j "staged_at"⟩
 
+/-- `since_deletion` is written only when it holds. -/
+def hostedTranslation (j : Json) : Except String HostedTranslation :=
+  return ⟨← id j "original", (← optional Json.getBool? j "since_deletion").getD false⟩
+
 def snapshot (j : Json) : Except String PublishSnapshot :=
   return { stage_id := ← id j "stage_id", config := ← list stagedConfig j "config"
            categories := ← list (text · "id") j "categories", items := ← list stagedItem j "items"
            aliases := ← list stagedAlias j "aliases", menu_links := ← list stagedMenuLink j "menu_links"
            deletions := ← list deletion j "deletions", live := ← liveState (← j.getObjVal? "live")
            other_stages := ← list otherStageTouch j "other_stages"
-           revisions := ← list pendingRevision j "revisions", parents := ← list parentLink j "parents" }
+           revisions := ← list pendingRevision j "revisions", parents := ← list parentLink j "parents"
+           translations := ← list hostedTranslation j "translations" }
 
 def choice (j : Json) : Except String Resolution := do
   match ← j.getStr? with
