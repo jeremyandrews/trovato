@@ -332,6 +332,7 @@ fn parse_field_type(
         "blocks" => FieldType::Blocks,
         "page_builder" => FieldType::PageBuilder,
         "link" => FieldType::Link,
+        "media" => FieldType::Media,
         "list" => FieldType::List,
         "telephone" => FieldType::Telephone,
         "datetime" => FieldType::DateTime,
@@ -910,18 +911,15 @@ impl ContentTypeRegistry {
     }
 
     /// List all content types: every type an editor makes items of. The
-    /// comment type is none, nor is the menu link type; each is found by its name
+    /// comment type is none, nor is the menu link type or the translation type;
+    /// each is found by its name
     /// ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let mut all: Vec<ContentTypeDefinition> = self
             .inner
             .types
             .iter()
-            .filter(|(name, _v)| {
-                let kind = self.kind_of(name);
-                kind != crate::content::kind::COMMENT_KIND
-                    && kind != crate::content::kind::MENU_LINK_KIND
-            })
+            .filter(|(name, _v)| !crate::content::kind::is_kernels_own(&self.kind_of(name)))
             .map(|(_k, v)| v.def)
             .collect();
         if let Some(site) = crate::tenant_scope::site_host_tenant() {

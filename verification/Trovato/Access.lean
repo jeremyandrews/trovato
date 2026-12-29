@@ -64,6 +64,13 @@ link kind, decided by the menu link rule (`step_link`, BG15 part 18). -/
 def MENU_LINK_CODE : Int := 7
 /-- `LINK_WRITES` (`crates/kernel/src/access/menu_link.rs`). -/
 def LINK_WRITES : List String := ["create", "edit", "update", "delete"]
+/-- `TRANSLATION_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
+translation kind, decided by the translation rule (`step_translation`, BG167). -/
+def TRANSLATION_CODE : Int := 8
+/-- `TRANSLATE_CONTENT` (`crates/kernel/src/access/translation.rs`). -/
+def TRANSLATE_CONTENT : String := "translate content"
+/-- `TRANSLATION_WRITES` (`crates/kernel/src/access/translation.rs`). -/
+def TRANSLATION_WRITES : List String := ["create", "edit", "update"]
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
 def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
@@ -90,6 +97,15 @@ item: the anonymous visitor and the `system` account never are. -/
 def viewer_is_author (viewer : ViewerFacts) (author : String) : Bool :=
   viewer.authenticated && !viewer.background && viewer.id == author
 
+/-- `OriginalFacts`: what the viewer may do with the item a translation is of,
+as the item check answers it, and whether that item is content. -/
+structure OriginalFacts where
+  content : Bool
+  viewable : Bool
+  editable : Bool
+  deletable : Bool
+  deriving Repr, DecidableEq, Inhabited
+
 /-- `ItemFacts`. `kind` is the item's kind code (`item.kind`, an `i16` in
 Rust); serde reads a missing one as content, and so does the decoder.
 `used_by_viewable`: an item the viewer may view uses this one, read by the
@@ -99,7 +115,10 @@ comment rule alone, with the same default.
 `menu_permission`: the permission that changes the menus of the site a menu link
 is on, none for a link of a site the request is not on; `target_viewable`: the
 viewer may follow the link. Both are read by the menu link rule alone, and a
-missing one reads as none and false. -/
+missing one reads as none and false.
+`original`: the facts about the item a translation is of, read by the
+translation rule alone; none when it could not be read, and a missing one reads
+as none. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -110,6 +129,7 @@ structure ItemFacts where
   host_viewable : Bool := false
   menu_permission : Option String := none
   target_viewable : Bool := false
+  original : Option OriginalFacts := none
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -224,6 +244,11 @@ inductive AccessStep where
   | LinkAdminister
   | LinkFollow
   | LinkDeny
+  | TranslationPublished
+  | TranslationEdit
+  | TranslationTranslate
+  | TranslationDelete
+  | TranslationDeny
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessDecision`. -/
@@ -573,15 +598,46 @@ def step_link (facts : AccessFacts) : AccessDecision :=
       then allow .LinkFollow
       else deny .LinkDeny
 
+/-- `translation_write` (`crates/kernel/src/access/translation.rs`): whoever may
+edit the original may translate it, and content is also translated by who may
+view it and holds `translate content`. -/
+def translation_write (viewer : ViewerFacts) (original : OriginalFacts) : AccessDecision :=
+  if original.editable then allow .TranslationEdit
+  else if original.content && original.viewable && has_permission viewer TRANSLATE_CONTENT
+  then allow .TranslationTranslate
+  else deny .TranslationDeny
+
+/-- `step_translation` (`crates/kernel/src/access/translation.rs`): the
+translation rule, which decides a translation in place of the Kind step's deny
+(BG167). The stage step holds first, as for content. A translation whose
+original could not be read is nobody's. A published one is seen by who may view
+the original, and one that is not by who may translate it, who also writes it;
+it is deleted by who may delete the original. -/
+def step_translation (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .TranslationDeny
+  else
+    match facts.item.original with
+    | none => deny .TranslationDeny
+    | some original =>
+      if facts.operation == "view" && facts.item.published && original.viewable then
+        allow .TranslationPublished
+      else if facts.operation == "view" || TRANSLATION_WRITES.contains facts.operation then
+        translation_write facts.viewer original
+      else if facts.operation == "delete" && original.deletable then allow .TranslationDelete
+      else deny .TranslationDeny
+
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
 content is decided by its kind's rule alone: a media item by `step_media`, a
-comment by `step_comment`, a menu link by `step_link`; no other kind has a rule yet, so each is denied, and
-no later step sees it. -/
+comment by `step_comment`, a menu link by `step_link`, a translation by
+`step_translation`; no other kind has a rule yet, so each is denied, and no later
+step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
   else if facts.item.kind = COMMENT_CODE then some (step_comment facts)
   else if facts.item.kind = MENU_LINK_CODE then some (step_link facts)
+  else if facts.item.kind = TRANSLATION_CODE then some (step_translation facts)
   else some (deny .KindDeny)
 
 /-- `step_stage`: step 2. -/

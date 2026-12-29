@@ -13,9 +13,10 @@ use axum::{Form, Json, Router};
 use tower_sessions::Session;
 
 use crate::content::submission::PostedForm;
-use crate::content::{AddFieldError, CreateContentTypeError, rich_text};
+use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
+use crate::services::image_style;
 use crate::services::type_admin;
 use crate::state::AppState;
 
@@ -82,7 +83,8 @@ fn field_add_form_id(type_name: &str) -> String {
 }
 
 /// The field types the add-field form offers: value and English label,
-/// translated by the select template.
+/// translated by the select template. `File` is not among them: a new field
+/// that holds pictures or documents is a `Media` field.
 const FIELD_TYPE_OPTIONS: &[(&str, &str)] = &[
     ("text", "Text (plain)"),
     ("text_long", "Text (long)"),
@@ -97,6 +99,7 @@ const FIELD_TYPE_OPTIONS: &[(&str, &str)] = &[
     ("list", "List (fixed choices)"),
     ("telephone", "Telephone"),
     ("datetime", "Date and time"),
+    ("media", "Media"),
 ];
 
 /// The preview choices of a content type: value and English label,
@@ -1801,6 +1804,8 @@ struct FieldEditValues {
     editor: Option<String>,
     /// The constraints the field's type can hold, as typed.
     constraints: ConstraintValues,
+    /// A Media field's types and image style, `None` for any other kind.
+    media: Option<MediaSettings>,
 }
 
 /// The constraint controls of the field edit form, as the form shows them:
@@ -1996,6 +2001,94 @@ impl ConstraintValues {
     }
 }
 
+/// The settings of a Media field as its edit form shows them.
+struct MediaSettings {
+    /// The media types it takes, none for every type.
+    types: Vec<String>,
+    /// The image style its images are drawn through, or empty.
+    style: String,
+}
+
+impl MediaSettings {
+    /// Those of `field`, when it is a Media field.
+    fn of(field: &trovato_sdk::types::FieldDefinition) -> Option<Self> {
+        media_field::is_media_field(field).then(|| Self {
+            types: media_field::allowed_types(field),
+            style: media_field::image_style(field)
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+}
+
+/// What a Media field's settings may name: the site's media types and its image
+/// styles, each its name and its label.
+#[derive(Default)]
+struct MediaOptions {
+    types: Vec<(String, String)>,
+    styles: Vec<(String, String)>,
+}
+
+impl MediaOptions {
+    /// Those of the site, and what `held` names that is not there any more, by
+    /// its name: saving the form again keeps it.
+    async fn of(state: &AppState, held: &MediaSettings) -> Self {
+        let mut types: Vec<(String, String)> = Vec::new();
+        for definition in state.content_types().list_all().await {
+            if state.content_types().kind_of(&definition.machine_name)
+                == crate::content::kind::MEDIA_KIND
+            {
+                types.push((definition.machine_name.clone(), definition.label.clone()));
+            }
+        }
+        types.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut styles = Vec::new();
+        if state.image_styles().is_some() {
+            styles.extend(
+                image_style::stored_styles()
+                    .into_iter()
+                    .map(|style| (style.name, style.label)),
+            );
+        }
+        let missing = |options: &[(String, String)], name: &str| {
+            !name.is_empty() && !options.iter().any(|(value, _)| value == name)
+        };
+        for name in &held.types {
+            if missing(&types, name) {
+                types.push((name.clone(), name.clone()));
+            }
+        }
+        if missing(&styles, &held.style) {
+            styles.push((held.style.clone(), held.style.clone()));
+        }
+        Self { types, styles }
+    }
+
+    /// Why `chosen` cannot be saved: a type or a style that is not offered.
+    fn problems(&self, chosen: &MediaSettings) -> Vec<ValidationError> {
+        let offered =
+            |options: &[(String, String)], name: &str| options.iter().any(|(v, _)| v == name);
+        let mut errors = Vec::new();
+        if chosen.types.iter().any(|t| !offered(&self.types, t)) {
+            errors.push(ValidationError::field(
+                media_field::MEDIA_TYPES_SETTING,
+                "Choose media types from the list.",
+            ));
+        }
+        // A width the kernel makes itself (`w400`) is a style though none is listed.
+        if !chosen.style.is_empty()
+            && !offered(&self.styles, &chosen.style)
+            && image_style::resolve(&chosen.style).is_none()
+        {
+            errors.push(ValidationError::field(
+                media_field::IMAGE_STYLE_SETTING,
+                "Choose an image style from the list.",
+            ));
+        }
+        errors
+    }
+}
+
 /// Parse a List field's "Allowed values" textarea: one `key|label` per line,
 /// blank lines skipped, a line with no `|` using its text as both. Keys must
 /// be non empty, at most 255 characters, hold no `|` and be unique; labels
@@ -2154,6 +2247,7 @@ fn field_edit_form(
     values: &FieldEditValues,
     filterable: &Filterable,
     category_options: Vec<(String, String)>,
+    media_options: MediaOptions,
     text: &super::admin_nav::AdminText,
     cancel: String,
 ) -> crate::form::Form {
@@ -2228,6 +2322,34 @@ fn field_edit_form(
             .required()
             .weight(2),
         );
+    }
+    if let Some(media) = &values.media {
+        form = form
+            .element(
+                media_field::MEDIA_TYPES_SETTING,
+                FormElement::checkboxes(media_options.types)
+                    .data_options()
+                    .title("Media types")
+                    .description(
+                        "The types of media this field takes. Leave all unchecked for every \
+                         type. Media already chosen is not changed.",
+                    )
+                    .default_value(serde_json::json!(media.types))
+                    .weight(2),
+            )
+            .element(
+                media_field::IMAGE_STYLE_SETTING,
+                FormElement::select(media_options.styles)
+                    .data_options()
+                    .title("Image style")
+                    .placeholder("- The theme's sizes -")
+                    .description(
+                        "The style this field's images are shown through, when the image \
+                         styles plugin is enabled.",
+                    )
+                    .default_value(media.style.clone())
+                    .weight(2),
+            );
     }
     if let Some(allowed_values) = &values.allowed_values {
         form = form.element(
@@ -2335,7 +2457,12 @@ async fn render_field_edit(
         editor: matches!(field.field_type, trovato_sdk::types::FieldType::TextLong)
             .then(|| rich_text::editor_of(field).to_string()),
         constraints: ConstraintValues::of(field),
+        media: MediaSettings::of(field),
     });
+    let media_options = match MediaSettings::of(field) {
+        Some(held) => MediaOptions::of(state, &held).await,
+        None => MediaOptions::default(),
+    };
     let path = format!("/admin/structure/types/{type_name}/fields/{field_name}/edit");
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &path).await;
@@ -2351,6 +2478,7 @@ async fn render_field_edit(
         &values,
         &filterable,
         category_options(state).await,
+        media_options,
         &text,
         cancel,
     );
@@ -2480,6 +2608,25 @@ async fn edit_field_submit(
             "Choose the rich text editor or the plain text box.",
         ));
     }
+    let media = match MediaSettings::of(field) {
+        Some(held) => {
+            let chosen = MediaSettings {
+                types: posted
+                    .checkbox_values(media_field::MEDIA_TYPES_SETTING)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                style: posted
+                    .get(media_field::IMAGE_STYLE_SETTING)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            };
+            errors.extend(MediaOptions::of(&state, &held).await.problems(&chosen));
+            Some(chosen)
+        }
+        None => None,
+    };
     let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let allowed_values_input = posted.get("allowed_values").unwrap_or_default().to_string();
     let allowed_values = if is_list_field {
@@ -2550,6 +2697,7 @@ async fn edit_field_submit(
                     default_zone: is_datetime_field.then(|| default_zone_input.clone()),
                     editor,
                     constraints: constraint_values,
+                    media,
                 };
                 return render_field_edit(
                     &state,
@@ -2607,6 +2755,24 @@ async fn edit_field_submit(
         }
         _ => false,
     };
+    if let Some(media) = media {
+        settings_changes.push((
+            media_field::MEDIA_TYPES_SETTING,
+            if media.types.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(media.types)
+            },
+        ));
+        settings_changes.push((
+            media_field::IMAGE_STYLE_SETTING,
+            if media.style.is_empty() {
+                serde_json::Value::Null
+            } else {
+                media.style.into()
+            },
+        ));
+    }
     let edit = crate::content::FieldEdit {
         label: &label,
         required,

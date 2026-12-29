@@ -219,7 +219,12 @@ pub(crate) fn translation_refusal(
         Refused::OwnLanguage => format!(
             "item_translation translates item {item_id} into '{language}', the item's own language"
         ),
-        Refused::Comment | Refused::Denied | Refused::Title | Refused::Fields => {
+        Refused::Comment
+        | Refused::Kind
+        | Refused::OfNoItem
+        | Refused::Denied
+        | Refused::Title
+        | Refused::Fields => {
             format!("item_translation of item {item_id} into '{language}': {refused}")
         }
     }

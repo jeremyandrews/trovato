@@ -1541,11 +1541,7 @@ async fn s12_fresh_boot_runs_tap_install_once() {
         let _ = Command::new("docker").args(["rm", "-f", name]).output();
     }
     fresh.close().await;
-    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE {database} WITH (FORCE)"
-    )))
-    .execute(&c.db)
-    .await;
+    let _ = trovato_test_utils::login_role::drop_database(&c.db, &database).await;
     assert!(
         done,
         "tap_install never finished on the fresh database:\n{plain}"

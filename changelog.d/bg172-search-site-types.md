@@ -1,0 +1,1 @@
+On a site that has content types of its own, a search narrowed to one of them finds that type's items. Until now such a type was taken for an unknown name: `/search?type=` showed every type, and a plugin's `search_items` that named several searched only the network's.

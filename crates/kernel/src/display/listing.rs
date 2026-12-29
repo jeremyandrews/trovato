@@ -49,6 +49,9 @@ pub struct Row {
     /// the caller resolved them already (a gather row's `files`); the rest
     /// are loaded in one batch.
     pub files: HashMap<Uuid, Value>,
+    /// Whether the media its Media fields name were read already, those the
+    /// viewer may see being in `files` (a gather's row).
+    pub media_read: bool,
     /// Its stored comment count, when the list loaded it.
     pub comments: Option<i64>,
     /// Its own comment setting (`item.comment_mode`), when it overrides its
@@ -124,6 +127,7 @@ impl Row {
                 excerpt: None,
             },
             files,
+            media_read: true,
             comments: row.get("comment_count").and_then(Value::as_i64),
             comment_mode: row
                 .get("comment_mode")
@@ -477,6 +481,9 @@ pub async fn render(
     let mut trail = false;
     let mut link_sources: Vec<String> = Vec::new();
     let mut wanted = Vec::new();
+    support.media = crate::content::media_load::PageMedia::on(options.stage_ids);
+    let mut media: Vec<Uuid> = Vec::new();
+    let mut media_rows: Vec<Uuid> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let Some((definitions, resolved, _)) = by_type.get(&row.item_type) else {
             continue;
@@ -491,7 +498,18 @@ pub async fn render(
         for (name, look) in load::walked(resolved, &row.fields, definitions) {
             let Some(look) = look else { continue };
             let value = row.fields.get(&name);
-            if FILE_LOOKS.contains(&look.as_str()) {
+            let is_media = definitions
+                .iter()
+                .any(|d| d.field_name == name && crate::content::media_field::is_media_field(d));
+            if is_media {
+                let ids = crate::content::file_refs::distinct_uuids(value);
+                if row.media_read {
+                    support.media.mark(ids);
+                } else {
+                    media.extend(ids);
+                    media_rows.extend(row.id);
+                }
+            } else if FILE_LOOKS.contains(&look.as_str()) {
                 file_ids.extend(crate::content::file_refs::file_field_values(value));
             }
             if CATEGORY_LOOKS.contains(&look.as_str()) {
@@ -509,6 +527,21 @@ pub async fn render(
             }
         }
         wanted.extend(load::targets_of(resolved, &row.fields, definitions));
+    }
+
+    // The front page's lead photo may be a media item of its row's Media field.
+    for row in &rows {
+        let Some((definitions, _, _)) = by_type.get(&row.item_type) else {
+            continue;
+        };
+        let own: Vec<Uuid> = crate::content::media_field::ids_in(&row.fields, definitions)
+            .filter(|id| options.also_files.contains(id))
+            .collect();
+        if !own.is_empty() {
+            file_ids.retain(|id| !own.contains(id));
+            media.extend(own);
+            media_rows.extend(row.id);
+        }
     }
 
     // Files: one lookup for every file not already resolved, under the rule
@@ -531,6 +564,12 @@ pub async fn render(
             Err(e) => tracing::warn!(error = %e, "failed to resolve a listing's files"),
         }
     }
+
+    // Media: one lookup for every row's, none when a gather read them.
+    let Support {
+        media: page, files, ..
+    } = &mut support;
+    page.read(state, viewer, media, &media_rows, files).await;
 
     // Referenced items: a batch per depth, each access checked.
     if !wanted.is_empty() {

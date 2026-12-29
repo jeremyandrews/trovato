@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::config::Config;
 use trovato_kernel::config_storage::yaml::{import_changed_config, import_config};
-use trovato_kernel::config_storage::{ConfigStorage, DirectConfigStorage, PluginConfigSet};
+use trovato_kernel::config_storage::{
+    ConfigEntity, ConfigStorage, DirectConfigStorage, PluginConfigSet,
+};
 use trovato_kernel::models::Item;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::state::AppState;
@@ -189,6 +191,76 @@ fn translation(item: Uuid, language: &str, title: &str, body: &str) -> (String, 
             "item_id: {item}\nlanguage: {language}\ntitle: '{title}'\nfields:\n  body: '{body}'\n"
         ),
     )
+}
+
+/// A config file cannot turn a type of the kernel's own into another kind: the
+/// import is refused before it writes anything, `--dry-run` says so, and the
+/// storage refuses it by itself too. A network that held the name `comment`
+/// for a content type before comments were items still imports its own export.
+#[tokio::test]
+async fn a_config_import_does_not_change_the_kind_of_the_kernels_own_types() {
+    let site = Site::new("door_types").await;
+    let kind = async |name: &str| -> String {
+        sqlx::query_scalar("SELECT kind FROM item_type WHERE type = $1")
+            .bind(name)
+            .fetch_one(site.pool())
+            .await
+            .unwrap()
+    };
+    let file = |name: &str, kind: &str| {
+        (
+            format!("item_type.{name}.yml"),
+            format!(
+                "type: {name}\nlabel: Mine\ndescription: null\nhas_title: true\n\
+                 title_label: null\nplugin: core\nsettings: {{}}\n{kind}"
+            ),
+        )
+    };
+    let bystander = file("door_bystander", "");
+    for name in ["comment", "menu_link", "translation"] {
+        for (said, what) in [("", "content"), ("kind: form\n", "form")] {
+            for dry_run in [true, false] {
+                let refused = site
+                    .import_as(&[file(name, said), bystander.clone()], dry_run)
+                    .await
+                    .expect_err("refused");
+                for part in [&format!("item_type.{name}.yml"), "the kernel's own", what] {
+                    assert!(refused.contains(part), "{name}, {what}: {refused}");
+                }
+                assert_eq!(kind(name).await, name);
+            }
+        }
+        let direct: trovato_kernel::models::ItemType = serde_json::from_value(serde_json::json!({
+            "type": name, "label": "Mine", "description": null, "has_title": true,
+            "title_label": null, "plugin": "core", "settings": {}
+        }))
+        .unwrap();
+        let refused = site
+            .storage()
+            .await
+            .save(&ConfigEntity::ItemType(direct))
+            .await
+            .expect_err("refused");
+        assert!(
+            refused.to_string().contains("the kernel's own"),
+            "{refused}"
+        );
+        assert_eq!(kind(name).await, name);
+    }
+    let written: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = 'door_bystander')")
+            .fetch_one(site.pool())
+            .await
+            .unwrap();
+    assert!(!written, "a refused set writes nothing");
+
+    // The old network's own type of the name.
+    sqlx::query("UPDATE item_type SET kind = 'content' WHERE type = 'comment'")
+        .execute(site.pool())
+        .await
+        .unwrap();
+    site.import(&[file("comment", "")]).await.unwrap();
+    assert_eq!(kind("comment").await, "content");
 }
 
 /// A translation into the language the item is written in is refused, before

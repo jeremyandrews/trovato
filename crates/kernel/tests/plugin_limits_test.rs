@@ -360,13 +360,14 @@ fn a_refused_call_leaves_the_pool_as_it_was() {
         );
         let app = shared_app().await;
         let deadline = Instant::now() + Duration::from_secs(20);
+        let mut watch = trovato_test_utils::login_role::activity_watcher(&app.db).await;
         loop {
             let running: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity \
                  WHERE strpos(query, $1) > 0 AND pid <> pg_backend_pid() AND state <> 'idle'",
             )
             .bind(&marker)
-            .fetch_one(&app.db)
+            .fetch_one(&mut watch)
             .await
             .unwrap();
             if running == 0 {

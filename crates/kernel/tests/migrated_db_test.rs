@@ -122,6 +122,9 @@ fn clean_up_prefix(prefix: String) {
         .fetch_all(&mut admin)
         .await
         .unwrap();
+        trovato_test_utils::login_role::act_as_login_role(&mut admin)
+            .await
+            .unwrap();
         for statement in drops {
             sqlx::query(AssertSqlSafe(statement))
                 .execute(&mut admin)

@@ -1,4 +1,4 @@
 # The `file_table` look (docs/design/display.md, section 2).
 label = "Table"
-accepts = ["file"]
+accepts = ["file", "media"]
 values = "all"

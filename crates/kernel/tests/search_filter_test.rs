@@ -290,6 +290,61 @@ fn backend_filter_cannot_widen_access() {
     });
 }
 
+/// A type a site owns narrows a search on that site's own host, is unknown on
+/// the network's and on another site's, and a filter of such types alone never
+/// becomes an empty list, which would mean every type.
+#[test]
+fn a_sites_own_type_is_a_type_to_search_there() {
+    run_test(async {
+        let app = shared_app().await;
+        let name = format!("bg172{}", &unique_term("")[..12]);
+        let (own, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let db = app.db.clone();
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM site_item_type WHERE tenant_id = ANY($1)",
+                "DELETE FROM tenant WHERE id = ANY($1)",
+            ] {
+                let _ = sqlx::query(sql).bind(vec![own, other]).execute(&db).await;
+            }
+        });
+        for id in [own, other] {
+            sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+                .bind(id)
+                .bind(format!("bg172_{}", id.simple()))
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO site_item_type (tenant_id, type, label, settings) \
+             VALUES ($1, $2, 'Field notes', '{}')",
+        )
+        .bind(own)
+        .bind(&name)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let asked = vec![name.clone(), "page".to_string()];
+        let on = |tenant: Uuid| trovato_kernel::tenant_scope::Scope {
+            tenant,
+            network_host: false,
+        };
+        let search = app.state.search();
+        let there = trovato_kernel::tenant_scope::scope(on(own), search.known_types(&asked))
+            .await
+            .unwrap();
+        assert_eq!(there, asked);
+        let elsewhere = trovato_kernel::tenant_scope::scope(on(other), search.known_types(&asked))
+            .await
+            .unwrap();
+        assert_eq!(elsewhere, vec!["page".to_string()]);
+        let network = search.known_types(&asked).await.unwrap();
+        assert_eq!(network, vec!["page".to_string()]);
+    });
+}
+
 /// A valid type is found wherever it stands in a long list of unknown names,
 /// and the types a form offers are the ones the viewer finds items of.
 #[test]

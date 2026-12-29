@@ -37,11 +37,13 @@ use trovato_kernel::access::decide::{
 };
 use trovato_kernel::access::{
     AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupRoleFacts, GroupStanding,
-    GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
-    Standing, ViewerFacts, decide_item_access,
+    GroupTypeFacts, ItemFacts, Membership, OriginalFacts, PluginVerdict, StageFacts,
+    StageVisibilityFact, Standing, ViewerFacts, decide_item_access,
 };
 use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
-use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE};
+use trovato_kernel::content::kind::{
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TRANSLATION_CODE,
+};
 use trovato_kernel::group::{RoleScope, normalize_operation};
 use trovato_kernel::models::role::well_known;
 use trovato_kernel::permission_model::{
@@ -274,6 +276,26 @@ const MENU_PERMISSIONS: [&str; 2] = ["administer menus", "administer site menus"
 /// The operations the menu link rule knows, the view most of all.
 const LINK_OPERATIONS: [&str; 6] = ["view", "view", "create", "edit", "update", "delete"];
 
+/// What the viewer may do with a translation's original, none for one that
+/// could not be read: read by the translation rule alone.
+fn original() -> impl Strategy<Value = Option<OriginalFacts>> {
+    prop::option::weighted(
+        0.95,
+        (
+            prop::bool::weighted(0.7),
+            prop::bool::weighted(0.7),
+            prop::bool::weighted(0.3),
+            prop::bool::weighted(0.5),
+        )
+            .prop_map(|(content, viewable, editable, deletable)| OriginalFacts {
+                content,
+                viewable,
+                editable,
+                deletable,
+            }),
+    )
+}
+
 fn item() -> impl Strategy<Value = ItemFacts> {
     (
         uuid(),
@@ -281,8 +303,9 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         uuid(),
         prop::bool::weighted(0.5),
         // Content most draws; media (decided by the media rule) and a comment
-        // (by the comment rule) one in ten each and a menu link (by the menu
-        // link rule) one in twelve, which `facts()` gives an
+        // (by the comment rule) one in eleven each and a menu link (by the menu
+        // link rule) and a translation (by the translation rule) one in thirteen
+        // each, which `facts()` gives an
         // operation and a permission of their rule in four draws of ten;
         // otherwise a registered kind or any other code, which the Kind step
         // denies alike.
@@ -291,6 +314,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             5 => Just(5_i16),
             5 => Just(1_i16),
             4 => Just(7_i16),
+            4 => Just(8_i16),
             1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
@@ -307,6 +331,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 prop::sample::select(MENU_PERMISSIONS.to_vec()).prop_map(str::to_string),
             ),
             prop::bool::weighted(0.7),
+            original(),
         ),
     )
         .prop_map(
@@ -318,7 +343,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 kind,
                 used_by_viewable,
                 host_viewable,
-                (menu_permission, target_viewable),
+                (menu_permission, target_viewable, original),
             )| ItemFacts {
                 id,
                 item_type: t.to_string(),
@@ -329,6 +354,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 host_viewable,
                 menu_permission,
                 target_viewable,
+                original,
             },
         )
 }
@@ -550,7 +576,7 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                 if own {
                     item.author_id = viewer.id;
                 }
-                // In four draws of ten, a media item, a comment or a menu link comes with
+                // In four draws of ten, a media item, a comment, a menu link or a translation comes with
                 // an operation and a permission of its rule that decides it,
                 // and the viewer's own content item with a permission that
                 // grants the operation on their own items: `view own
@@ -572,6 +598,9 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                     viewer
                         .permissions
                         .push(MENU_PERMISSIONS[pick.index(2)].to_string());
+                } else if fitting && item.kind == TRANSLATION_CODE {
+                    op = LINK_OPERATIONS[pick.index(LINK_OPERATIONS.len())];
+                    viewer.permissions.push("translate content".to_string());
                 } else if fitting && item.kind == CONTENT_CODE && own {
                     let permission = if op == "view" && !item.published {
                         "view own unpublished content".to_string()
@@ -621,11 +650,20 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
 // What the generated cases covered
 // ---------------------------------------------------------------------------
 
+/// How often each step decided, by its position in `EVERY_STEP`. The standard
+/// library has a default for arrays of at most 32.
+struct StepCounts([u64; EVERY_STEP.len()]);
+
+impl Default for StepCounts {
+    fn default() -> Self {
+        Self([0; EVERY_STEP.len()])
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     cases: u64,
-    /// By the step's position in `EVERY_STEP`.
-    steps: [u64; EVERY_STEP.len()],
+    steps: StepCounts,
     private_group: u64,
     internal_stage: u64,
     plugin_deny: u64,
@@ -698,7 +736,7 @@ fn scope_without_floor(
 impl Counts {
     fn add(&mut self, facts: &AccessFacts, decision: AccessDecision) {
         self.cases += 1;
-        self.steps[step_index(decision.step)] += 1;
+        self.steps.0[step_index(decision.step)] += 1;
         if let GroupAccessFacts::Read {
             own_type, groups, ..
         } = &facts.groups
@@ -860,6 +898,11 @@ steps!(
     LinkAdminister,
     LinkFollow,
     LinkDeny,
+    TranslationPublished,
+    TranslationEdit,
+    TranslationTranslate,
+    TranslationDelete,
+    TranslationDeny,
 );
 
 // ---------------------------------------------------------------------------
@@ -932,7 +975,7 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     );
     println!("cases per deciding step:");
     for &step in EVERY_STEP {
-        let n = counts.steps[step_index(step)];
+        let n = counts.steps.0[step_index(step)];
         println!("  {:<24} {n:>9}  {:>5.1}%", format!("{step:?}"), pct(n));
     }
     println!("cases with:");
@@ -995,7 +1038,7 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     if counts.cases >= 20_000 {
         for &step in EVERY_STEP {
             assert!(
-                counts.steps[step_index(step)] > 0,
+                counts.steps.0[step_index(step)] > 0,
                 "no generated case was decided by {step:?}; {repeat}"
             );
         }
@@ -1085,6 +1128,7 @@ fn own_unpublished_line(author: &str) -> String {
             host_viewable: false,
             menu_permission: None,
             target_viewable: false,
+            original: None,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1208,6 +1252,12 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 host_viewable: i == 10,
                 menu_permission: (i == 13).then(|| "menu permission".to_string()),
                 target_viewable: i == 14,
+                original: (15..=18).contains(&i).then_some(OriginalFacts {
+                    content: i == 15,
+                    viewable: i == 16,
+                    editable: i == 17,
+                    deletable: i == 18,
+                }),
             },
             stage: if i == 12 {
                 StageFacts::Missing
