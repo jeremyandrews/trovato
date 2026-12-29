@@ -36,7 +36,6 @@
         {% if codes_left == 1 %}{{ t(s="You have 1 recovery code left.") }}{% else %}{{ t(s="You have {count} recovery codes left.", count=codes_left) }}{% endif %}
         {{ t(s="If you did not save them, turn two-factor authentication off with a code from your app and set it up again to get new ones.") }}
     </p>
-    <p>{{ t(s="Signing in does not ask for a code yet.") }}</p>
     {% if remove_form %}
     <h2 class="account-page__section">{{ t(s="Turn it off") }}</h2>
     <p>{{ t(s="This deletes the key your app uses and your recovery codes.") }}</p>

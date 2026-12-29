@@ -34,6 +34,8 @@ const USER_CANCEL_FORM_ID: &str = "user_cancel_form";
 /// The form that clears an account's sign in lock: on the account's page,
 /// and once on the list, for the button of every locked row.
 const USER_UNLOCK_FORM_ID: &str = "user_unlock_form";
+/// The form that takes an account's second factor off.
+const USER_FACTOR_FORM_ID: &str = "user_second_factor_reset_form";
 /// The form that mails an account of a site a password reset.
 const USER_RESET_FORM_ID: &str = "user_password_reset_form";
 /// The add and edit role form.
@@ -532,7 +534,7 @@ async fn render_user_form(
     context.insert("path", &path);
     if let Some(id) = editing {
         if let Err(response) =
-            add_sign_in_card(state, session, &viewer, &text, id, &mut context).await
+            add_sign_in_card(state, session, &viewer, &text, actor, id, &mut context).await
         {
             return response;
         }
@@ -552,13 +554,15 @@ async fn render_user_form(
 }
 
 /// Put the "Sign in" card of the account `id` in `context`: until when its
-/// sign in is locked, with the form that unlocks it, and on a site's own host
-/// the form that mails it a password reset.
+/// sign in is locked, with the form that unlocks it, on a site's own host the
+/// form that mails it a password reset, and for an account with a second
+/// factor or passkeys the form that takes them off.
 async fn add_sign_in_card(
     state: &AppState,
     session: &Session,
     viewer: &crate::tap::UserContext,
     text: &super::admin_nav::AdminText,
+    actor: &User,
     id: uuid::Uuid,
     context: &mut tera::Context,
 ) -> Result<(), Response> {
@@ -602,6 +606,62 @@ async fn add_sign_in_card(
         let html = admin_form::render_in(state, session, viewer, text, form, &[]).await?;
         context.insert("reset_form", &html);
     }
+    // One's own is turned off at `/user/two-factor`, with a code.
+    if actor.id != id {
+        add_factor_reset(state, session, viewer, text, id, context).await?;
+    }
+    Ok(())
+}
+
+/// Put the form that takes the second factor off the account `id` in
+/// `context`, when there is something to take.
+async fn add_factor_reset(
+    state: &AppState,
+    session: &Session,
+    viewer: &crate::tap::UserContext,
+    text: &super::admin_nav::AdminText,
+    id: uuid::Uuid,
+    context: &mut tera::Context,
+) -> Result<(), Response> {
+    let failed = |e: anyhow::Error| {
+        tracing::error!(error = %e, user_id = %id, "failed to read an account's second factor");
+        render_server_error("Could not read how this account signs in.")
+    };
+    let factor = crate::services::second_factor::is_on(state.db(), id)
+        .await
+        .map_err(failed)?;
+    let passkeys =
+        crate::models::webauthn_credential::WebauthnCredential::count_for_user(state.db(), id)
+            .await
+            .map_err(failed)?;
+    if !factor && passkeys == 0 {
+        return Ok(());
+    }
+    let mut form = crate::form::Form::new(USER_FACTOR_FORM_ID)
+        .action(format!("/admin/people/{id}/second-factor/reset"));
+    if passkeys > 0 {
+        form = form.element(
+            "remove_passkeys",
+            FormElement::checkbox()
+                .title("Remove this person's passkeys too")
+                .description(
+                    "For a lost or stolen device. Without a password or another way in, they \
+                     need a password reset before they can sign in again.",
+                )
+                .default_value(false)
+                .weight(0),
+        );
+    }
+    let form = form.element(
+        "op",
+        FormElement::submit("Reset second factor")
+            .attribute("class", "button--danger")
+            .weight(10),
+    );
+    let html = admin_form::render_in(state, session, viewer, text, form, &[]).await?;
+    context.insert("factor_form", &html);
+    context.insert("has_factor", &factor);
+    context.insert("passkey_count", &passkeys);
     Ok(())
 }
 
@@ -1555,6 +1615,51 @@ async fn send_password_reset(
         "A password reset link is on its way to {name}."
     } else {
         "A password reset link was sent to {name} a moment ago."
+    };
+    let notice = words(&state, Some(&actor), said, &[("name", &name)]).await;
+    let _ = session.insert(PEOPLE_NOTICE_KEY, notice).await;
+    Redirect::to(&format!("/admin/people/{user_id}/edit")).into_response()
+}
+
+/// Take an account's second factor off, and its passkeys when asked.
+///
+/// POST /admin/people/{id}/second-factor/reset
+async fn reset_second_factor(
+    State(state): State<AppState>,
+    session: Session,
+    Path(user_id): Path<uuid::Uuid>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let (actor, form_state) =
+        match account_action(&state, &session, &posted, USER_FACTOR_FORM_ID).await {
+            Ok(checked) => checked,
+            Err(response) => return response,
+        };
+    let input = serde_json::json!({
+        "id": user_id,
+        "remove_passkeys": posted.get("remove_passkeys").is_some(),
+    });
+    let tool = crate::tools::user_ops::USER_SECOND_FACTOR_RESET;
+    let output = match web_tool::run(&state, actor.id, tool, input).await {
+        Ok(output) => output,
+        Err(e) => {
+            return web_tool::refusal(
+                &e,
+                "You may not reset the second factor of an account holding permissions you do not.",
+            );
+        }
+    };
+    admin_form::submitted(&state, &actor, &form_state, &posted).await;
+    let name = account_name(&state, user_id).await;
+    let passkeys = output["passkeys_removed"].as_u64().unwrap_or(0) > 0;
+    let said = match (output["had_factor"] == true, passkeys) {
+        (true, false) => "The second factor of {name} was reset and their sessions ended.",
+        (true, true) => {
+            "The second factor and the passkeys of {name} were removed and their sessions ended."
+        }
+        (false, true) => "The passkeys of {name} were removed and their sessions ended.",
+        (false, false) => "{name} has no second factor. Nothing was changed.",
     };
     let notice = words(&state, Some(&actor), said, &[("name", &name)]).await;
     let _ = session.insert(PEOPLE_NOTICE_KEY, notice).await;
@@ -3041,6 +3146,10 @@ pub fn router() -> Router<AppState> {
             get(cancel_form).post(cancel_submit),
         )
         .route("/admin/people/{id}/unlock", post(unlock_user))
+        .route(
+            "/admin/people/{id}/second-factor/reset",
+            post(reset_second_factor),
+        )
         .route(
             "/admin/people/{id}/password-reset",
             post(send_password_reset),

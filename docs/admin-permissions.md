@@ -219,7 +219,7 @@ or not: a picture is visible wherever the post using it is.
 
 | Route | Method | Permission |
 |---|---|---|
-| `/admin/people`, all add, edit, cancel and delete routes, and `/admin/people/{id}/unlock` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's accounts only; a non-administrator may edit, unlock, reset, block or delete only an account whose permissions they all hold, and never an administrator's |
+| `/admin/people`, all add, edit, cancel and delete routes, `/admin/people/{id}/unlock` and `/admin/people/{id}/second-factor/reset` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's accounts only; a non-administrator may edit, unlock, reset (the password or the second factor), block or delete only an account whose permissions they all hold, and never an administrator's |
 | `/admin/people/{id}/password-reset` | POST | `administer site members`, on a site's own host only; the same accounts |
 | `/admin/people/roles` and all add, edit and delete routes | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's own roles only; a non-administrator may delete, and on a site rename, only a role whose permissions they all hold |
 | `/admin/people/permissions` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's own roles only; a non-administrator may grant or revoke only a permission they hold |
@@ -280,6 +280,20 @@ whoever may edit the account. It clears the lock for the username and the email
 address, from every address, and is recorded in the audit trail as
 `user.unlocked`. Setting a new password clears the lock too, by every way there
 is to set one. From a shell: `trovato user unlock <username> [--site <site>]`.
+
+### Resetting a second factor
+
+An account with two-factor authentication needs a code to sign in. For somebody who
+lost both their phone and their recovery codes, the account's edit page has **Reset
+second factor**, for whoever may edit the account. It deletes the app's key and the
+recovery codes and ends the person's sessions. A checkbox, off by default, removes
+their passkeys too. Afterwards the password alone signs in, so make sure who is
+asking. It is recorded as `totp.removed` (and `passkey.revoked`) with the
+administrator's id, and in the audit trail as `reset_second_factor`.
+
+Nobody resets their own that way: `/user/two-factor` turns it off with a code. No API
+token, MCP client or assistant can do it. From a shell, also when no administrator
+can sign in: `trovato user reset-second-factor <username> [--passkeys] [--site <site>]`.
 
 ### Roles: machine name and label
 
@@ -342,7 +356,7 @@ permissions they hold.** The role checkboxes above were the first place it was
 applied, and it applies to the rest of `/admin/people` the same way. A holder of
 `administer users` who is not an administrator:
 
-- may edit, unlock, reset the password of, block or delete an account only when every
+- may edit, unlock, reset the password or second factor of, block or delete an account only when every
   permission that account holds is one they hold too. A administrator's account is
   never within reach, since an administrator's authority is not a set of permissions.
   The edit form is refused with a 403 rather than shown, and so is the submit,

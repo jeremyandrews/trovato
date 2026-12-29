@@ -1779,18 +1779,18 @@ fn one_place_makes_a_session() {
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let source = std::fs::read_to_string(&path).unwrap();
                 let source: String = source.split_whitespace().collect();
-                for call in ["insert(", "insert_value("] {
-                    for name in ["SESSION_USER_ID", "\"user_id\""] {
-                        let writes = source.matches(&format!("session.{call}{name}")).count()
-                            + source
-                                .matches(&format!(
-                                    "session.{call}crate::routes::auth::SESSION_USER_ID"
-                                ))
-                                .count();
-                        if writes > 0 {
-                            found.push(path.strip_prefix(root).unwrap().display().to_string());
-                        }
-                    }
+                // Whatever the session is called, by the constant with or
+                // without its path, or by its value.
+                let by_constant = source.split(".insert").skip(1).any(|call| {
+                    let call = call.strip_prefix("_value").unwrap_or(call);
+                    let key = call.split(',').next().unwrap_or_default();
+                    key.starts_with('(') && key.ends_with("SESSION_USER_ID")
+                });
+                if by_constant
+                    || source.contains("session.insert(\"user_id\"")
+                    || source.contains("session.insert_value(\"user_id\"")
+                {
+                    found.push(path.strip_prefix(root).unwrap().display().to_string());
                 }
             }
         }
@@ -1799,7 +1799,6 @@ fn one_place_makes_a_session() {
     let mut found = Vec::new();
     walk(&root, &mut found, &root);
     found.sort();
-    found.dedup();
     assert_eq!(found, ["middleware/api_token.rs", "routes/sign_in.rs"]);
 }
 

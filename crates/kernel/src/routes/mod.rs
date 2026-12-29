@@ -101,6 +101,7 @@ pub mod recovery;
 pub mod route_metadata;
 pub mod search;
 pub mod sessions;
+pub mod sign_in;
 pub mod sitemap;
 mod sitemap_index;
 mod sitemap_items;

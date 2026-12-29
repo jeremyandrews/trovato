@@ -80,6 +80,7 @@ const B83B_FORMS: &[&str] = &[
     "user_two_factor_setup",
     "user_two_factor_confirm",
     "user_two_factor_remove",
+    "user_login_verify",
 ];
 
 /// Whether `form_id` is one of [`B83B_FORMS`], or a content type's field

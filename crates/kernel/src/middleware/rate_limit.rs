@@ -1422,6 +1422,7 @@ mod tests {
     fn categorize_login_paths() {
         assert_eq!(categorize_path("/user/login", "POST"), "login");
         assert_eq!(categorize_path("/user/login/json", "POST"), "login");
+        assert_eq!(categorize_path("/user/login/verify", "POST"), "login");
         assert_eq!(categorize_path("/install/site", "POST"), "login");
         assert_eq!(categorize_path("/install/site", "GET"), "page");
     }
