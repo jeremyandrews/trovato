@@ -442,9 +442,10 @@ struct Holder {
 }
 
 /// What items `ids` hold, with the field definitions of each one's own site.
-/// The items' rows are locked first. With `reference_types_only`, an item
-/// whose type has no field that names items and whose text embeds no file is
-/// left out.
+/// The items' rows are locked first, a translation after its original
+/// (`stage::hosted`). A translation's fields are its original's, so it is read
+/// by the original's type. With `reference_types_only`, an item whose type has
+/// no field that names items and whose text embeds no file is left out.
 async fn holders(
     conn: &mut PgConnection,
     ids: &[Uuid],
@@ -452,7 +453,9 @@ async fn holders(
 ) -> Result<Vec<Holder>> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let items: Vec<(Uuid, String, Value, Uuid)> = sqlx::query_as(
-        "SELECT id, type, fields, tenant_id FROM item WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        "SELECT i.id, COALESCE(o.type, i.type), i.fields, i.tenant_id FROM item i \
+         LEFT JOIN item o ON o.id = i.host_id AND i.kind = 8 \
+         WHERE i.id = ANY($1) ORDER BY i.kind = 8, i.id FOR UPDATE OF i",
     )
     .bind(ids)
     .fetch_all(&mut *conn)

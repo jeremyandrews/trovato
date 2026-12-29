@@ -468,8 +468,8 @@ impl StageService {
         Ok(preview)
     }
 
-    /// Remove one entry from the stage: a staged item (with the stage's
-    /// aliases and menu links pointing at it), a pending revision of a Live
+    /// Remove one entry from the stage: a staged item (with its translations and
+    /// the stage's aliases and menu links pointing at it), a pending revision of a Live
     /// item (the pointer and the revision it names), a staged alias, a staged
     /// menu link, or a deletion record. Live is never touched. Audited.
     pub async fn discard(
@@ -735,6 +735,8 @@ async fn discard_set(
                 return Err(not_found());
             }
             preview.items = vec![*id];
+            // Under the item's lock: none is added until the discard ends.
+            preview.translations = super::hosted::ids_of(tx, *id, lock).await?;
             let sources: Vec<String> = item_paths(*id).into_iter().collect();
             let aliases: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT id, alias FROM url_alias WHERE stage_id = $1 AND source = ANY($2) \

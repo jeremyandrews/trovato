@@ -258,6 +258,11 @@ pub(crate) fn items_before(review: &StageReview, entry: &ReviewEntry) -> Option<
             "item": item.id,
             "title": item.title,
             "after_revision": item.revision_id,
+            // What it takes to Live with it: a translation added or saved on
+            // Live since makes the undo's deletion of the item a conflict.
+            "after_translations": super::hosted::versions(
+                item.translations.iter().map(|t| (t.id, t.revision_id)),
+            ),
         })),
         ItemChange::Changed => Some(json!({
             "change": "changed",
@@ -391,7 +396,9 @@ impl Table {
 
 /// A deletion entry: the whole row of what went, and for an item what went
 /// with it (its revisions, the record of which were published from a stage,
-/// its translations, and the Live aliases and menu links its delete took).
+/// its translations with all of theirs, and the Live aliases and menu links its
+/// delete took). `translations` is the rows of `item_translation`;
+/// `translation_items` the translations that are items.
 pub(crate) async fn deletion_before(
     conn: &mut PgConnection,
     review: &StageReview,
@@ -441,6 +448,7 @@ pub(crate) async fn deletion_before(
             } else {
                 Vec::new()
             };
+            let translation_items = super::hosted::keep(conn, id).await?;
             // An alias or menu link this publish also deletes by its own
             // record is kept by that record, not twice.
             let explicit = |entity: &str| -> Vec<Uuid> {
@@ -500,6 +508,7 @@ pub(crate) async fn deletion_before(
                 "revisions": revisions,
                 "published": published,
                 "translations": translations,
+                "translation_items": translation_items,
                 "aliases": aliases,
                 "menu_links": menu_links,
                 "referenced_by": referenced_by,
@@ -541,7 +550,8 @@ fn uuid_at(value: &Value, field: &str) -> Option<Uuid> {
 
 /// Record in `target`'s stage the deletion of `entity_type` `id`, against
 /// Live revision `base` (an item) or row version `version` (an alias or
-/// menu link) when one is known.
+/// menu link) when one is known. For an item, `version` is its translations'
+/// (`super::hosted::versions`).
 async fn record_deletion(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -581,7 +591,10 @@ pub(crate) async fn restore_item(
     let item = uuid_at(before, "item").ok_or_else(|| refused("an item entry names no item"))?;
     let after = uuid_at(before, "after_revision");
     match before.get("change").and_then(Value::as_str) {
-        Some("new") => record_deletion(conn, target, ITEM, item, after, None).await,
+        Some("new") => {
+            let translations = before.get("after_translations").and_then(Value::as_str);
+            record_deletion(conn, target, ITEM, item, after, translations).await
+        }
         Some("changed") => {
             let revision = uuid_at(before, "revision")
                 .ok_or_else(|| refused("a changed item entry names no revision"))?;
@@ -802,8 +815,9 @@ async fn insert_links(
 }
 
 /// Put back what a deletion took from Live, with original ids, on the undo
-/// stage: an item with its revisions (its translations are never deleted by
-/// a publish, so they are still there), and the aliases and menu links its
+/// stage: an item with its revisions and its translations that are items (the
+/// rows of `item_translation` are never deleted by a publish, so they are still
+/// there), and the aliases and menu links its
 /// delete removed; or the alias or menu link row.
 pub(crate) async fn restore_deletion(
     conn: &mut PgConnection,
@@ -824,7 +838,8 @@ pub(crate) async fn restore_deletion(
 }
 
 /// Bring a deleted item back onto `target`'s stage with its original id, its
-/// revisions and the aliases and menu links that went with it.
+/// revisions, its translations with theirs, and the aliases and menu links that
+/// went with it.
 async fn restore_item_row(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -847,6 +862,19 @@ async fn restore_item_row(
                 .unwrap_or_default()
         )));
     }
+    let translations = before
+        .get("translation_items")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    super::hosted::refuse_unless_restorable(
+        conn,
+        before
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        translations,
+    )
+    .await?;
     let current = uuid_at(row, "current_revision_id");
     let mut first = row.clone();
     if let Some(object) = first.as_object_mut() {
@@ -855,7 +883,7 @@ async fn restore_item_row(
     insert_row(conn, target, Table::Item, &first).await?;
     // A past revision whose own retention window has passed since stays
     // gone, as the retention sweep would have removed it.
-    let expired = |revision: &Value| {
+    let expired = |revision: &Value, current: Option<Uuid>| {
         let days = revision.get("retention_days").and_then(Value::as_i64);
         let created = revision.get("created").and_then(Value::as_i64).unwrap_or(0);
         uuid_at(revision, "id") != current
@@ -866,7 +894,7 @@ async fn restore_item_row(
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|r| !expired(r))
+        .filter(|r| !expired(r, current))
     {
         sqlx::query(
             "INSERT INTO item_revision SELECT * FROM jsonb_populate_record(NULL::item_revision, $1)",
@@ -931,6 +959,9 @@ async fn restore_item_row(
         crate::content::item_write::WriteStage::Row,
     )
     .await?;
+    // Its translations, now that it is there: one of them may be among the
+    // items that refer to it.
+    super::hosted::restore(conn, target, &item_type, translations, expired).await?;
     // The items that referred to it write those references again.
     let referred: Vec<Uuid> = before
         .get("referenced_by")
@@ -972,6 +1003,8 @@ pub struct UndoCounts {
     pub items_removed: usize,
     /// Deleted items that come back.
     pub items_restored: usize,
+    /// Translations that come back with them.
+    pub item_translations_restored: usize,
     /// Aliases that come back with them.
     pub item_aliases_restored: usize,
     /// Menu links that come back with them.
@@ -1012,6 +1045,7 @@ impl UndoCounts {
                 ("menu_links", _, _) => c.links_removed += 1,
                 ("deletions", _, Some(ITEM)) if before.get("row").is_some() => {
                     c.items_restored += 1;
+                    c.item_translations_restored += count("translation_items");
                     c.item_aliases_restored += count("aliases");
                     c.item_links_restored += count("menu_links");
                 }
@@ -1062,6 +1096,21 @@ impl UndoCounts {
         if self.items_restored > 0 {
             let one = self.items_restored == 1;
             let mut with = Vec::new();
+            if self.item_translations_restored > 0 {
+                with.push(if one && self.item_translations_restored == 1 {
+                    "its translation".to_string()
+                } else {
+                    format!(
+                        "{} {}",
+                        if one { "its" } else { "their" },
+                        n(
+                            self.item_translations_restored,
+                            "translation",
+                            "translations"
+                        )
+                    )
+                });
+            }
             if self.item_aliases_restored > 0 {
                 with.push(if one && self.item_aliases_restored == 1 {
                     "its alias".to_string()
@@ -1516,6 +1565,9 @@ fn scrub_user(undo: &mut Value, user: Uuid, replacement: Uuid) {
             {
                 object.insert("author_id".to_string(), json!(replacement));
             }
+        }
+        if let Some(kept) = before.get_mut("translation_items") {
+            super::hosted::scrub_user(kept, &user_text, replacement);
         }
     }
 }

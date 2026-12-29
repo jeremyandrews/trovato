@@ -1100,16 +1100,25 @@ impl Item {
         .context("failed to find expired revisions")
     }
 
-    /// Delete an item and all its revisions.
+    /// Delete an item, all its revisions and its translations.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
+        Ok(Self::delete_with_translations(pool, id).await?.is_some())
+    }
+
+    /// [`Self::delete`], saying which translations went with the item: `None`
+    /// when there was no item.
+    pub(crate) async fn delete_with_translations(
+        pool: &PgPool,
+        id: Uuid,
+    ) -> Result<Option<Vec<Uuid>>> {
         let mut tx = pool.begin().await.context("failed to start item delete")?;
-        let deleted = Self::delete_in(&mut tx, id).await?;
-        if !deleted {
+        let deleted = Self::delete_taking_in(&mut tx, id).await?;
+        if deleted.is_none() {
             // No item: leave whatever else had its path alone.
             tx.rollback()
                 .await
                 .context("failed to roll back item delete")?;
-            return Ok(false);
+            return Ok(None);
         }
         tx.commit().await.context("failed to commit item delete")?;
         crate::menu::invalidate_config_menus();
@@ -1119,13 +1128,23 @@ impl Item {
 
     /// Delete an item inside the caller's transaction, with what points at it:
     /// its URL aliases, the menu links to its `/item/{id}` path or to any of
-    /// those aliases. Revisions and file
-    /// references go by `ON DELETE CASCADE`. The caller invalidates the
+    /// those aliases. Revisions, file
+    /// references and the item's translations, with their revisions, go by
+    /// `ON DELETE CASCADE`. The caller invalidates the
     /// navigation cache once the transaction commits.
     pub async fn delete_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
+        Ok(Self::delete_taking_in(tx, id).await?.is_some())
+    }
+
+    /// [`Self::delete_in`], saying which translations went with the item:
+    /// `None` when the request's site has no such item.
+    async fn delete_taking_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<Option<Vec<Uuid>>> {
         let source = format!("/item/{id}");
         // This site's aliases only: another site's alias naming this item's
         // path must not take this site's menu links at its own path with it.
@@ -1141,6 +1160,18 @@ impl Item {
 
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
+
+        // Its translations go by the cascade. Read once the item is locked:
+        // none is added after that.
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT 1 FROM item WHERE id = $1{} FOR UPDATE",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to lock the item to delete")?;
+        let translations = crate::stage::hosted::ids_of(tx, id, false).await?;
 
         // It leaves the counts first, in this transaction.
         let freed = crate::aggregate::release(tx, &[id]).await?;
@@ -1158,7 +1189,13 @@ impl Item {
         }
         freed.recount(tx).await?;
 
-        Ok(result.rows_affected() > 0)
+        Ok((result.rows_affected() > 0).then_some(translations))
+    }
+
+    /// The ids of the translations of item `id`.
+    pub(crate) async fn translation_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
+        let mut conn = pool.acquire().await?;
+        crate::stage::hosted::ids_of(&mut conn, id, false).await
     }
 
     /// The item's Live history, newest first: every revision made on Live

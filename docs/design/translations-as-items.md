@@ -275,11 +275,15 @@ A trigger keeps what a constraint cannot say: the host is not a comment, a
 submission or another translation; the language is not the host's own; stage
 and site are the host's. The stage and site are checked at commit (a deferred
 constraint trigger), because a publish moves an item and its translations in
-one statement, in no fixed order. Whatever moves an item (a publish, a stage
-move of one item, an undo) moves its translations in the same function that
-moves its address and menu links, `move_dependents`. Until it does (the second
-pull request of T3), a stage move of an item that has a translation item fails
-at commit, and nothing makes one. A migration that writes translations and then
+one statement, in no fixed order. A stage move of one item (`move_dependents`)
+and a publish, which an undo is too, move its translations with their references in
+one function, `stage::hosted::move_with`, one statement for all of them. The
+date a translation changed is left alone, as a move changes no word. The locks
+have one order: an original before its translations. Whoever holds the
+original may lock them, a save of a translation locks its own row and never the
+original after it, and a translation that is being added waits for the
+original (the trigger takes it `FOR SHARE`), so none is left on the wrong
+stage. A migration that writes translations and then
 alters `item` in the same transaction runs `SET CONSTRAINTS ALL IMMEDIATE` between the
 two, because PostgreSQL alters no table that has checks waiting. Changing an item's
 language to one it already has a translation in is refused with a message that says so.
@@ -477,6 +481,15 @@ Spring holds changes to the English, the Italian and the French.
   changed address is today. This holds for an undo that deletes, too. A
   translation held back holds the deletion. The undo record keeps each
   translation with its versions, and undo puts them back.
+
+  What the deletion records is `stage_deletion.base_version`: the id and
+  current version of each translation, as text, and the empty text for an item
+  with none. A deletion that knows its item's version and not its translations
+  (from an undo record made before translations were items) takes any
+  translation for a change; one that knows neither goes by time, as for the
+  item. A translation that is gone since is no conflict: there is nothing left
+  to lose. The rule is in the Lean model of the plan
+  (`translated_since`, theorem case `byTranslation`).
 
 ### An address for each language
 
@@ -804,8 +817,12 @@ uninstall leave alone the names of the kernel's views too. The plugin's
 migrations 001 to 004 stay in the manifest and do nothing when the view is
 there.
 
-**Undo records** made before T3 hold translations as rows. Undo turns them
-into items by the function the migration uses.
+**Undo records** made before T3 hold translations as rows, under
+`translations`. Undo turns them into items by the function the migration uses.
+A record that keeps translations as items has them under `translation_items`,
+each with its row, its versions and its publish history; an undo that cannot
+put every one of them back (its language was removed since, or its row is there
+again) puts nothing back and says why.
 
 **Config files** keep their name and format. A `status` key is added, 1 when
 it is missing.
@@ -858,7 +875,14 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    deletion, stage moves and undo for hosted items; then the move, the readers
    and the view. The first of the three is done (BG167c1): no translation is
    stored as an item yet, and the check `ItemService::check_access` already
-   answers for one.
+   answers for one. The second is done (BG167c2): a stage move, a publish, a
+   discard, a deletion and an undo carry the translation items of an item with
+   it, tested with items the tests make, `hosted_items_test.rs`; the rows of
+   `item_translation` are treated as before. Left for the third: the move of
+   the rows, the undo records that hold rows, the writer (which puts a
+   translation of an item that is new on a stage on that stage), the readers,
+   the view, Remove, the erasure of accounts, retention, export and the
+   plugin's uninstall.
    Scope: [the translation item](#the-translation-item) and
    [Upgrades](#upgrades); `settings.translatable` and the rule about shared
    fields; `_words`, for links; Remove as a version with status 0; `source_revision_id`; `domain rewrite-links`;

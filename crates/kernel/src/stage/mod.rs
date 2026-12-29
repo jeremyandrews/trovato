@@ -64,6 +64,7 @@ use crate::models::stage::{CreateStage, LIVE_STAGE_ID, Stage, UpdateStage};
 
 mod execute;
 pub mod groups;
+pub(crate) mod hosted;
 pub mod plan;
 pub mod review;
 mod screens;
@@ -682,11 +683,15 @@ impl StageService {
 /// stage, or with `item`, only those that point at that item (`/item/{id}`).
 ///
 /// A single item's stage move (`Item::update`) calls it with the item, in the
-/// same transaction as the item row; a whole-stage publish moves the rows its
-/// plan names instead (`execute.rs`). Returns the number of rows moved.
+/// same transaction as the item row, which it has locked; a whole-stage publish moves the rows its
+/// plan names instead (`execute.rs`). Returns the number of those rows moved.
 /// A row the target already has (the same alias, or the same menu path) fails
 /// the statement on its unique constraint, which rolls back the transaction
 /// rather than overwriting the target's row.
+///
+/// The item's translations go first, with their references: each is an item on
+/// its original's stage (BG167). The number returned leaves them out, and
+/// without `item` none move, as they stay beside their originals.
 ///
 /// A menu link's parent is on Live or on the link's own stage, so a moved link
 /// whose parent stays behind, and a link left behind under a moved one, hang
@@ -697,6 +702,9 @@ pub async fn move_dependents(
     target: Uuid,
     item: Option<Uuid>,
 ) -> Result<i64> {
+    if let Some(id) = item {
+        hosted::move_with(tx, &[id], source, target).await?;
+    }
     let path = item.map(|id| format!("/item/{id}"));
 
     let aliases = sqlx::query(

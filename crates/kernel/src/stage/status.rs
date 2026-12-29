@@ -23,9 +23,10 @@ use uuid::Uuid;
 use super::ConflictType;
 use super::StageService;
 use super::groups::kind_of;
+use super::hosted::ItemDeletion;
 use super::plan::{
-    self, Deletion, ITEM, LiveCurrent, LiveItem, OtherStageTouch, OtherTouch, PendingRevision,
-    PublishSnapshot, StagedItem,
+    self, Deletion, HostedTranslation, ITEM, LiveCurrent, LiveItem, OtherStageTouch, OtherTouch,
+    PendingRevision, PublishSnapshot, StagedItem,
 };
 use super::review::StageRequestError;
 use super::review::{
@@ -123,6 +124,12 @@ struct Row_ {
     live_changed: i64,
     current_revision: Option<Uuid>,
     live_by: Option<String>,
+    /// Of a deletion: the item's translations added or changed after it was
+    /// recorded, which make it a conflict, each with when it changed.
+    translated_since: Vec<(Uuid, i64)>,
+    /// Of a deletion: the other stages with a revision of one of the item's
+    /// translations.
+    translated_on: Vec<Uuid>,
 }
 
 /// The rows of every stage that changes any item of the logical items of
@@ -134,18 +141,27 @@ m AS (SELECT i.id, i.item_group_id, i.stage_id, i.changed, i.title, i.created, \
       i.current_revision_id FROM item i JOIN g ON g.item_group_id = i.item_group_id), \
 t AS ( \
   SELECT 'revision' AS kind, p.stage_id AS stage, p.item_id, p.revision_id, \
-         p.base_revision_id, p.staged_at AS at, r.title AS staged_title \
+         p.base_revision_id, p.staged_at AS at, r.title AS staged_title, \
+         NULL::text AS base_version, NULL::jsonb AS translations, \
+         NULL::uuid[] AS translated_on \
   FROM stage_item_revision p JOIN m ON m.id = p.item_id \
   JOIN item_revision r ON r.id = p.revision_id \
   UNION ALL \
-  SELECT 'deletion', sd.stage_id, m.id, NULL, sd.base_revision_id, sd.deleted_at, m.title \
+  SELECT 'deletion', sd.stage_id, m.id, NULL, sd.base_revision_id, sd.deleted_at, m.title, \
+         sd.base_version, \
+         (SELECT jsonb_agg(jsonb_build_array(w.id, w.current_revision_id, w.changed) ORDER BY w.id) \
+          FROM item w WHERE w.kind = 8 AND w.host_id = m.id), \
+         ARRAY(SELECT DISTINCT p.stage_id FROM stage_item_revision p \
+               JOIN item w ON w.id = p.item_id \
+               WHERE w.kind = 8 AND w.host_id = m.id AND p.stage_id <> sd.stage_id) \
   FROM stage_deletion sd JOIN m ON sd.entity_type = 'item' AND sd.entity_id = m.id::text \
   UNION ALL \
-  SELECT 'item', m.stage_id, m.id, NULL, NULL, m.created, m.title \
+  SELECT 'item', m.stage_id, m.id, NULL, NULL, m.created, m.title, NULL, NULL, NULL \
   FROM m WHERE m.stage_id <> $2) \
 SELECT t.kind, t.stage, ct.label AS stage_label, t.item_id, m.item_group_id, \
        m.stage_id AS item_stage, t.revision_id, t.base_revision_id, t.at, t.staged_title, \
-       m.title AS live_title, m.changed AS live_changed, m.current_revision_id, u.name AS live_by \
+       m.title AS live_title, m.changed AS live_changed, m.current_revision_id, u.name AS live_by, \
+       t.base_version, t.translations, t.translated_on \
 FROM t JOIN m ON m.id = t.item_id \
 LEFT JOIN category_tag ct ON ct.id = t.stage AND ct.category_id = 'stages' \
 LEFT JOIN item_revision cr ON cr.id = m.current_revision_id \
@@ -180,6 +196,18 @@ impl StageService {
         let rows: Vec<Row_> = rows
             .iter()
             .map(|r| Row_ {
+                translated_since: translated_since(
+                    &ItemDeletion {
+                        item: r.get("item_id"),
+                        deleted_at: r.get("at"),
+                        based: r.get::<Option<Uuid>, _>("base_revision_id").is_some(),
+                        translations: r.get("base_version"),
+                    },
+                    r.get("translations"),
+                ),
+                translated_on: r
+                    .get::<Option<Vec<Uuid>>, _>("translated_on")
+                    .unwrap_or_default(),
                 kind: r.get("kind"),
                 stage: r.get("stage"),
                 stage_label: r.get("stage_label"),
@@ -238,6 +266,22 @@ impl StageService {
             decisions: review.summary(&groups).conflicts,
         }))
     }
+}
+
+/// The translations of `translations` (a list of `[id, current revision,
+/// changed]`) that `deletion` does not know as they are, with when each changed.
+fn translated_since(
+    deletion: &ItemDeletion,
+    translations: Option<serde_json::Value>,
+) -> Vec<(Uuid, i64)> {
+    let translations: Vec<(Uuid, Option<Uuid>, i64)> = translations
+        .and_then(|t| serde_json::from_value(t).ok())
+        .unwrap_or_default();
+    translations
+        .into_iter()
+        .filter(|(id, revision, changed)| deletion.precedes(*id, *revision, *changed))
+        .map(|(id, _, changed)| (id, changed))
+        .collect()
 }
 
 /// The status of `item_ids` from the query's `rows`, deciding each stage's
@@ -319,10 +363,15 @@ fn status_of(item_ids: &[Uuid], rows: &[Row_], named: bool, now: i64) -> ItemSta
                 .contains(&ConflictCode::LiveModified)
                 .then(|| live_items.get(&r.item_id))
                 .flatten()
-                .map(|live| LiveChange {
-                    at: live.changed,
-                    on: spoken_date(live.changed, now),
-                    by: r.live_by.clone(),
+                .map(|live| {
+                    // The item's own author did not make a later translation.
+                    let translated = r.translated_since.iter().map(|(_, at)| *at).max();
+                    let at = translated.map_or(live.changed, |t| t.max(live.changed));
+                    LiveChange {
+                        at,
+                        on: spoken_date(at, now),
+                        by: r.live_by.clone().filter(|_| translated.is_none()),
+                    }
                 });
             let entry = ItemStageEntry {
                 stage_id: stage,
@@ -396,6 +445,14 @@ fn snapshot_of(
                     deleted_at: r.at,
                     base: r.base,
                 });
+                snapshot
+                    .translations
+                    .extend(r.translated_since.iter().map(|(id, _)| HostedTranslation {
+                        original: r.item_id,
+                        id: *id,
+                        since_deletion: true,
+                        ..HostedTranslation::default()
+                    }));
                 // A deletion against a known revision (B432) is checked by
                 // the item's current one, as the publish loads it.
                 if r.base.is_some() && r.item_stage == LIVE_STAGE_ID && current_of.insert(r.item_id)
@@ -422,6 +479,14 @@ fn snapshot_of(
             && (r.kind == "revision" || r.kind == "deletion")
         {
             touches.insert((r.stage, r.group));
+        }
+        if r.stage == stage {
+            touches.extend(
+                r.translated_on
+                    .iter()
+                    .filter(|other| **other != LIVE_STAGE_ID)
+                    .map(|other| (*other, r.group)),
+            );
         }
     }
     snapshot.other_stages = touches
@@ -455,7 +520,31 @@ mod tests {
             live_changed: 100,
             current_revision: None,
             live_by: Some("anna".to_string()),
+            translated_since: Vec::new(),
+            translated_on: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_deletion_whose_item_was_translated_since_is_in_conflict() {
+        let (stage, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let item = Uuid::now_v7();
+        let mut deletion = row("deletion", stage, item, 500);
+        deletion.translated_since = vec![(Uuid::now_v7(), 550)];
+        let status = status_of(&[item], &[deletion.clone()], true, 600);
+        assert_eq!(
+            status.of(item)[0].conflicts,
+            vec![ConflictCode::LiveModified]
+        );
+        // When the words changed, by nobody rather than by the item's author.
+        let live = status.of(item)[0].live_changed.clone().unwrap();
+        assert_eq!((live.at, live.by), (550, None));
+        deletion.translated_since.clear();
+        deletion.translated_on = vec![other];
+        let status = status_of(&[item], &[deletion], true, 600);
+        let entry = &status.of(item)[0];
+        assert_eq!(entry.conflicts, vec![ConflictCode::CrossStage]);
+        assert_eq!(entry.other_stages, vec![other]);
     }
 
     #[test]
