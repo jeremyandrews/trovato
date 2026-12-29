@@ -58,6 +58,7 @@ struct Site {
     page: String,
     stages: Arc<Mutex<Vec<Uuid>>>,
     publishes: Arc<Mutex<Vec<Uuid>>>,
+    languages: Arc<Mutex<Vec<String>>>,
 }
 
 impl Site {
@@ -66,39 +67,50 @@ impl Site {
         let page = format!("bg167c2_{}", suffix());
         let stages: Arc<Mutex<Vec<Uuid>>> = Arc::default();
         let publishes: Arc<Mutex<Vec<Uuid>>> = Arc::default();
+        let languages: Arc<Mutex<Vec<String>>> = Arc::default();
         app.cleanup_content_type_on_exit(&page);
         let (pool, of_type) = (app.db.clone(), page.clone());
-        let (on, records) = (Arc::clone(&stages), Arc::clone(&publishes));
+        let (on, records, added) = (
+            Arc::clone(&stages),
+            Arc::clone(&publishes),
+            Arc::clone(&languages),
+        );
         defer_cleanup(move || async move {
-            let records = records.lock().unwrap().clone();
-            let mut on = on.lock().unwrap().clone();
-            on.extend(
-                sqlx::query_scalar::<_, Uuid>(
-                    "SELECT undo_stage_id FROM stage_publish \
-                     WHERE id = ANY($1) AND undo_stage_id IS NOT NULL",
-                )
-                .bind(&records)
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default(),
-            );
-            sqlx::query("DELETE FROM item WHERE type = $1")
-                .bind(&of_type)
-                .execute(&pool)
-                .await
-                .ok();
+            let (on, records) = (on.lock().unwrap().clone(), records.lock().unwrap().clone());
+            let added = added.lock().unwrap().clone();
+            // Translations go with the items, and a language and a stage are
+            // held by what is in them.
+            sqlx::query(
+                "WITH gone AS (DELETE FROM item WHERE type = $1 RETURNING id) \
+                 DELETE FROM url_alias WHERE source IN (SELECT '/item/' || id FROM gone)",
+            )
+            .bind(&of_type)
+            .execute(&pool)
+            .await
+            .expect("remove the items");
             for sql in [
                 "DELETE FROM url_alias WHERE stage_id = ANY($1)",
                 "DELETE FROM stage_publish WHERE stage_id = ANY($1)",
+                "DELETE FROM stage_item_revision WHERE stage_id = ANY($1)",
+                "DELETE FROM stage_deletion WHERE stage_id = ANY($1)",
                 "DELETE FROM category_tag WHERE id = ANY($1) AND category_id = 'stages'",
             ] {
-                sqlx::query(sql).bind(&on).execute(&pool).await.ok();
+                sqlx::query(sql)
+                    .bind(&on)
+                    .execute(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
             }
             sqlx::query("DELETE FROM stage_publish WHERE id = ANY($1)")
                 .bind(&records)
                 .execute(&pool)
                 .await
-                .ok();
+                .expect("remove the publishes");
+            sqlx::query("DELETE FROM language WHERE id = ANY($1)")
+                .bind(&added)
+                .execute(&pool)
+                .await
+                .expect("remove the languages");
         });
         app.state
             .content_types()
@@ -116,6 +128,7 @@ impl Site {
             page,
             stages,
             publishes,
+            languages,
         }
     }
 
@@ -172,6 +185,14 @@ impl Site {
             .await
             .expect("the translation's reference");
         }
+        id
+    }
+
+    /// A language of the test's own.
+    async fn language(&self) -> String {
+        let id = format!("x{}", &suffix()[8..]);
+        self.languages.lock().unwrap().push(id.clone());
+        add_language(self.db(), &id).await;
         id
     }
 
@@ -322,6 +343,17 @@ async fn save(
     tx.commit().await.unwrap();
 }
 
+async fn add_language(db: &PgPool, id: &str) {
+    sqlx::query(
+        "INSERT INTO language (id, label, weight, is_default, direction) \
+         VALUES ($1, $1, 90, FALSE, 'ltr')",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .expect("a language");
+}
+
 async fn stage_of(db: &PgPool, id: Uuid) -> Option<Uuid> {
     sqlx::query_scalar("SELECT stage_id FROM item WHERE id = $1")
         .bind(id)
@@ -373,28 +405,6 @@ fn move_to(stage: Uuid) -> UpdateItem {
         author_id: None,
         created: None,
     }
-}
-
-/// A language of the test's own, removed when it ends.
-async fn language(db: &PgPool) -> String {
-    let id = format!("x{}", &suffix()[8..]);
-    let (pool, owned) = (db.clone(), id.clone());
-    defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM language WHERE id = $1")
-            .bind(&owned)
-            .execute(&pool)
-            .await
-            .ok();
-    });
-    sqlx::query(
-        "INSERT INTO language (id, label, weight, is_default, direction) \
-         VALUES ($1, $1, 90, FALSE, 'ltr')",
-    )
-    .bind(&id)
-    .execute(db)
-    .await
-    .expect("a language");
-    id
 }
 
 /// Wait until something waits for a lock that `holder` has.
@@ -492,7 +502,7 @@ fn a_stage_move_takes_the_translations() {
         let page = site.item(LIVE_STAGE_ID, "Page").await;
         let other = site.item(LIVE_STAGE_ID, "Another page").await;
         let mut words = Vec::new();
-        for language in ["it", "he", &language(db).await] {
+        for language in ["it", "he", &site.language().await] {
             words.push(site.words(page, language, Some(target)).await);
         }
         let others = site.words(other, "it", None).await;
@@ -897,7 +907,7 @@ fn a_publish_that_fails_halfway_leaves_the_translations_where_they_were() {
                 .bind(&owned)
                 .execute(&pool)
                 .await
-                .ok();
+                .expect("clean up");
         });
         let result = site.stages().publish(stage).await.unwrap();
         assert!(!result.success, "{result:?}");
@@ -916,7 +926,7 @@ fn an_undo_that_cannot_bring_every_word_back_changes_nothing() {
         let site = Site::new().await;
         let db = site.db();
         let page = site.item(LIVE_STAGE_ID, "Page").await;
-        let gone = language(db).await;
+        let gone = site.language().await;
         site.words(page, &gone, None).await;
         let italian = site.words(page, "it", None).await;
         let before = words_of(db, page).await;
@@ -940,14 +950,7 @@ fn an_undo_that_cannot_bring_every_word_back_changes_nothing() {
             .unwrap();
         let said = refusal().await;
         assert!(said.contains(&gone) && said.contains("Page"), "{said}");
-        sqlx::query(
-            "INSERT INTO language (id, label, weight, is_default, direction) \
-             VALUES ($1, $1, 90, FALSE, 'ltr')",
-        )
-        .bind(&gone)
-        .execute(db)
-        .await
-        .unwrap();
+        add_language(db, &gone).await;
 
         insert(
             db,
@@ -1208,7 +1211,11 @@ fn groups_answer_for_a_translation_as_for_its_original() {
                 "DELETE FROM item WHERE type = $1",
                 "DELETE FROM group_type WHERE machine_name = $1",
             ] {
-                sqlx::query(sql).bind(&owned).execute(&pool).await.ok();
+                sqlx::query(sql)
+                    .bind(&owned)
+                    .execute(&pool)
+                    .await
+                    .expect("clean up");
             }
             shared_app()
                 .await
@@ -1276,7 +1283,11 @@ fn a_rebuild_keeps_the_references_of_a_translation() {
                 "DELETE FROM item WHERE type = $1",
                 "DELETE FROM item_type WHERE type = $1",
             ] {
-                sqlx::query(sql).bind(&owned).execute(&pool).await.ok();
+                sqlx::query(sql)
+                    .bind(&owned)
+                    .execute(&pool)
+                    .await
+                    .expect("clean up");
             }
         });
         sqlx::query(
@@ -1345,7 +1356,7 @@ fn the_number_of_translations_adds_no_statement() {
         let db = site.db();
         let mut languages = vec!["it".to_string(), "he".to_string()];
         for _ in 0..3 {
-            languages.push(language(db).await);
+            languages.push(site.language().await);
         }
         let counted = async |work: &mut (dyn Future<Output = ()> + Send + Unpin)| {
             let request = Arc::new(RequestProfile::new(None, true));

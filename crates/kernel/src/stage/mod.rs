@@ -683,8 +683,8 @@ impl StageService {
 /// stage, or with `item`, only those that point at that item (`/item/{id}`).
 ///
 /// A single item's stage move (`Item::update`) calls it with the item, in the
-/// same transaction as the item row, which it has locked; a whole-stage publish moves the rows its
-/// plan names instead (`execute.rs`). Returns the number of those rows moved.
+/// same transaction as the item row, which it has locked; a whole-stage publish
+/// moves the rows its plan names instead (`execute.rs`). Returns the number of those rows moved.
 /// A row the target already has (the same alias, or the same menu path) fails
 /// the statement on its unique constraint, which rolls back the transaction
 /// rather than overwriting the target's row.

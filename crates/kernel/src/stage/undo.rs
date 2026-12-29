@@ -1603,6 +1603,52 @@ mod tests {
     }
 
     #[test]
+    fn the_sentence_names_the_translations_that_come_back() {
+        let deleted = |translations: usize, aliases: usize| {
+            entry(
+                "deletions",
+                json!({ "change": "deleted", "entity": "item", "row": {},
+                    "translation_items": vec![json!({}); translations],
+                    "aliases": vec![json!({}); aliases], "menu_links": [] }),
+            )
+        };
+        let said = |entries: &[UndoEntry]| UndoCounts::of(entries).sentence();
+        assert_eq!(
+            said(&[deleted(1, 0)]),
+            "1 deleted item and its translation come back."
+        );
+        assert_eq!(
+            said(&[deleted(2, 1)]),
+            "1 deleted item and its 2 translations and its alias come back."
+        );
+        assert_eq!(
+            said(&[deleted(1, 0), deleted(0, 0)]),
+            "2 deleted items and their 1 translation come back."
+        );
+    }
+
+    /// Someone who translated another person's item leaves its record as they
+    /// leave Live: the words stay, their name does not.
+    #[test]
+    fn an_erased_translator_leaves_the_words_and_not_the_name() {
+        let (user, other) = (Uuid::from_u128(7), Uuid::from_u128(8));
+        let kept = |row: Uuid, first: Uuid| {
+            json!([{ "kind": "deletions", "key": "a", "before": {
+                "change": "deleted", "entity": "item",
+                "row": { "id": Uuid::from_u128(1), "author_id": other },
+                "revisions": [{ "author_id": other }],
+                "translation_items": [{
+                    "row": { "title": "Il casale", "author_id": row },
+                    "revisions": [{ "title": "Casale", "author_id": first },
+                                  { "title": "Il casale", "author_id": other }],
+                    "published": [] }] } }])
+        };
+        let mut undo = kept(user, user);
+        scrub_user(&mut undo, user, Uuid::nil());
+        assert_eq!(undo, kept(Uuid::nil(), Uuid::nil()));
+    }
+
+    #[test]
     fn a_long_label_is_cut_to_fit_a_stage_label() {
         let when = "2026-12-17 10:44 UTC";
         let long = "x".repeat(255);
