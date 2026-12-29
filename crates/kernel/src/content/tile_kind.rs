@@ -3,7 +3,7 @@
 //!
 //! A tile type is a network item type of kind `tile` whose
 //! `settings.tile.renderer` names one of the kernel's renderers
-//! ([`TileRenderer`]). `20270101035358_tile_kind.sql` seeds one type per tile
+//! ([`TileRenderer`]). `20270101110847_tile_kind.sql` seeds one type per tile
 //! type the `tile` table knows ([`TILE_TYPES`]), and a type's fields hold what
 //! a tile row keeps in its untyped `config`, one field per key
 //! ([`CONFIG_FIELDS`]):
@@ -129,7 +129,7 @@ impl TileRenderer {
     }
 }
 
-/// The tile types `20270101035358_tile_kind.sql` seeds, each with its
+/// The tile types `20270101110847_tile_kind.sql` seeds, each with its
 /// renderer: one for every `tile_type` a row of `tile` can have.
 pub const TILE_TYPES: [(&str, TileRenderer); 8] = [
     ("basic", TileRenderer::Text),

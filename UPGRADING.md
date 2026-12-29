@@ -7,6 +7,114 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Translations get an item type named `translation`, and a comment must have an item
+
+**Who this affects:** a site that has an item type with the machine name
+`translation`. And every site a little: the indexes of `item` that serve listings
+are built again, without translations; writes go on while they are.
+
+**Check before you upgrade, on the release you run now.** The upgrade stops at a
+type of that name, and stopping there is downtime: the migrations before it are
+already in the database, some of which the old release cannot run on, and the new
+release does not start until the rest have run. No content is lost, but the site
+is down until you have renamed the type.
+
+```sql
+SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
+UNION ALL
+SELECT t.machine_name, s.type, s.label FROM site_item_type s
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation';
+```
+
+When this prints nothing, you have nothing to do. Otherwise rename the type, as
+below, before you upgrade.
+
+**What changed:** the kernel adds the item kind and the item type `translation`,
+where the words of an item in another language will be kept. No translation has
+moved yet. The database now holds that a comment is on an item, and that no other
+item is. A form submission is no longer translated, for an administrator either:
+like a comment, it is what one person said. A config import refuses a file that
+would turn one of the kernel's own types (`comment`, `menu_link`, `translation`)
+into a type of another kind.
+
+### Renaming the type
+
+No screen or command of Trovato renames an item type, so it is done in the
+database, by a script that comes with the new release. It works on 0.107.0, before
+the upgrade, and on a database the upgrade has stopped at. Items, their versions,
+their translations and their addresses are kept.
+
+1. Back up the database. Where the site has many items of the type, choose a quiet
+   hour: each of them is written once, and searched anew.
+2. Take [`scripts/upgrade/rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql)
+   from the new release, put the new name and the site in its two `SET LOCAL`
+   lines, and run it, once for each line the query above printed:
+   `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql`. It is
+   one transaction, and also renames what else holds the type's name: its unique
+   values, search weights, lenses, permissions, the fields that refer to it,
+   gathers, tiles, group types, address patterns and document ingest mappings.
+3. Run `trovato cache clear`, when the site is running.
+4. Ask what still names the type, and correct it by hand: a listing that filters on
+   it, a block on a page, a change waiting in a stage. A line may also be the same
+   word used for something else.
+
+```sql
+SELECT 'gather ' || query_id AS what FROM gather_query
+    WHERE definition::text || display::text LIKE '%"translation"%'
+UNION ALL SELECT 'tile ' || machine_name FROM tile
+    WHERE config::text || visibility::text LIKE '%"translation"%'
+UNION ALL SELECT 'group type ' || machine_name FROM group_type WHERE config::text LIKE '%"translation"%'
+UNION ALL SELECT 'setting ' || key FROM site_config WHERE value::text LIKE '%"translation"%'
+UNION ALL SELECT 'item type ' || type FROM item_type WHERE settings::text LIKE '%"translation"%'
+UNION ALL SELECT 'item type ' || type FROM site_item_type WHERE settings::text LIKE '%"translation"%'
+UNION ALL SELECT 'staged change to ' || a.entity_type || ' ' || a.entity_id
+    FROM config_stage_association a JOIN config_revision r ON r.id = a.target_revision_id
+    WHERE a.entity_id = 'translation' OR r.data::text LIKE '%"translation"%'
+UNION ALL SELECT 'item ' || id || ' (' || title || ')' FROM item
+    WHERE fields::text LIKE '%"translation"%';
+```
+
+5. What is outside the database is yours to change:
+   - **Exported config.** Export again after the rename, and delete the old
+     `item_type.translation.yml`. Files that name the type (items, gathers, tiles,
+     roles, lenses, search) are written with the new name.
+   - **A plugin that declares the type** makes it again when it starts. Install a
+     version that declares the new name before you upgrade. The same goes for a
+     plugin's own tables and settings that hold a type name; of those shipped with
+     Trovato only the document ingest mapping does, and it is carried above.
+   - **Templates** named after the type, such as `elements/item--translation.html`.
+   - **Links and programs** that name it: `/item/add/translation`, and
+     `/api/v1/items?type=translation`.
+
+If the upgrade has already stopped: do steps 1 and 2, run `trovato migrate` again,
+start the new release, then do the others.
+
+### A comment without an item
+
+A site on 0.107.0 or older has nothing to check: its comments are in a table of
+their own, which holds this already. On a build where comments are items
+already, or where the upgrade stopped at an item, this lists what a statement
+written by hand left behind:
+
+```sql
+SELECT id, kind, title, host_id FROM item
+WHERE (kind = 1) <> (host_id IS NOT NULL);
+```
+
+Delete such a comment, or set `host_id` to the item it is on; set `host_id` of an
+item of another kind to NULL. Then run `trovato migrate` again.
+
+### Disk space, and plugins that query `item`
+
+The new indexes need about as much free disk space as the largest of the ones
+they replace, `idx_item_fields`, because each old one is dropped when its
+replacement is ready.
+
+**For plugin authors:** a raw query over `item` that does not say which kind it
+wants still answers the same, but no longer uses the indexes that serve listings
+(by date, title, fields, search text or author), because those leave translations
+out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
+
 ## The development database role is not a superuser
 
 **Who this affects:** you develop or test Trovato on the PostgreSQL of
@@ -53,8 +161,8 @@ that is already moved, the script changes nothing.
 (`item_translation.<item id>.<language>.yml`) and imports them with `trovato
 config import`. Nothing stored changes and there is no downtime.
 
-**What changed:** an import is refused a translation of a comment, one into the
-item's own language, one without a title, and one whose fields are not given by
+**What changed:** an import is refused a translation of a comment or of a form
+submission, one into the item's own language, one without a title, and one whose fields are not given by
 name. Nothing of the set is written while it holds such a file. A file that says
 exactly what the site has stored is never refused, and writes nothing, so a
 site's own export still goes back in. The import also fires `tap_item_update` for
@@ -67,15 +175,15 @@ would refuse, or this one once the file is changed:
 ```sql
 SELECT t.item_id, t.language, t.title FROM item_translation t
 JOIN item i ON i.id = t.item_id
-WHERE i.kind = 1 OR i.language = t.language OR btrim(t.title) = ''
+WHERE i.kind IN (1, 3) OR i.language = t.language OR btrim(t.title) = ''
    OR jsonb_typeof(t.fields) NOT IN ('object', 'null');
 ```
 
 A translation without a title: open the item's **Translate** screen, choose the
 language, give it a title and save.
 
-A title does not cure a translation of a comment, or one into the language the
-item is written in now, and the screen refuses both. Where the site's default is
+A title does not cure a translation of a comment or of a form submission, or one
+into the language the item is written in now, and the screen refuses both. Where the site's default is
 another language, a page in the item's language shows such a row in place of the
 item's own words, so copy what you want to keep into the item first. Then remove
 the stored row, with the two values the query printed. Deleting only the file

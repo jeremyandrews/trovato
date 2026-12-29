@@ -27,7 +27,7 @@ somewhere to put them. A table per field means that loading an item joins
 every table that holds one of its fields, and that cost grows with each field
 a type gains. Trovato stores all custom fields of an item in one JSONB column,
 `item.fields`, so a load is one row read. A GIN index on the column
-(`idx_item_fields`) serves containment queries. Comparisons on a single field
+(`idx_item_listed_fields`) serves containment queries. Comparisons on a single field
 are served by the field indexes in the [Gather query engine](Design-Query-Engine.md#indexes-for-field-queries).
 
 The trade is the reverse of a table per field. Loading is cheap, and a
@@ -70,8 +70,8 @@ them with the type.
 | `comment_mode` | TEXT | A per item override of the type's comment setting. |
 | `retention_days` | INTEGER | A per item retention period. |
 | `tenant_id` | UUID | The site the row belongs to. |
-| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 6 tile, 7 menu link. A copy of its type's kind, set by a database trigger. |
-| `host_id` | UUID | A comment's host: the item it is on. References `item(id)` and goes with it. NULL for every other kind. |
+| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 6 tile, 7 menu link, 8 translation. A copy of its type's kind, set by a database trigger. |
+| `host_id` | UUID | A comment's host, the item it is on, or a translation's original. References `item(id)` and goes with it. NULL for every other kind, which a check (`item_host_by_kind`) holds. |
 | `menu_name` | VARCHAR(64) | The menu a menu link item is in, by the name of its `menu` record. NULL for every other kind, which a check holds. |
 | `thread` | TEXT | A comment's place in its host's thread: one segment per level joined by `.`, so that keys sort into thread order. NULL for every other kind. |
 
@@ -92,8 +92,9 @@ items in the one `item` table, told apart by a kind. A type has a kind
 | `media` | 5 |
 | `tile` | 6 |
 | `menu_link` | 7 |
+| `translation` | 8 |
 
-The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so are `tile` (BG15 part 13), whose eight types the kernel seeds, and `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds.
+The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so are `tile` (BG15 part 13), whose eight types the kernel seeds, `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds, and `translation` (BG167) with its type `translation`.
 
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
@@ -111,7 +112,10 @@ returns content only unless it asks for another kind. The predicate is the liter
 a generic plan can still prove a partial index; it is added beside the site
 filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
-not listings and stay unfiltered. The design is in
+not listings and stay unfiltered. The indexes that only serve listings
+(`idx_item_listed_*`) leave translations out: PostgreSQL uses one where the
+statement itself says `kind = 0`, `kind <> 8` or `kind NOT IN (1, 7, 8)`, so a
+listing always says one of them. The design is in
 [everything-is-an-item.md](everything-is-an-item.md#item-kinds), with
 [every statement over `item`](everything-is-an-item.md#every-statement-over-item)
 and why it is a listing or not.
@@ -649,7 +653,15 @@ is the answer:
    change or delete it, the viewer must hold the permission that changes the
    menus of its site (`services::site_menu::permission_here`), who also see
    every link of it; anybody else sees an enabled link they may follow, one to
-   an item they may view or to a path nothing closes to them. No
+   an item they may view or to a path nothing closes to them. A translation item
+   (kind `translation`, code 8) is decided by the translation rule (BG167,
+   `crate::access::translation`), after the same two stage denials, by what the
+   viewer may do with the item it is a translation of (`OriginalFacts`, which
+   the caller reads with this same check): a published one is seen by who may
+   view the original; one that is not published is seen, and any is written, by
+   who may translate the original, as `ItemService::may_translate` decides it
+   (they may edit it, or it is content they may view and they hold `translate
+   content`); and it is deleted by who may delete the original. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
@@ -691,7 +703,8 @@ The Kind step is the literal `item.kind = 0` (never a bound parameter) on every
 allowing branch of the site rule, on the plugin region and on the group
 predicate, which also never counts a row of another kind as governed: no SQL
 form of the rule admits such a row to a viewer the bypass does not admit,
-but a media row by the media rule. The site rule's media branch is the literal
+but a media row by the media rule. A gather that lists translations is read
+by the access scan for everyone but the administrator. The site rule's media branch is the literal
 `item.kind = 5` with the media permissions and the author, and, to view, a
 subquery over the item reference index that counts a source on Live in no
 group which the content rule admits: a source the item check reaches only
@@ -750,7 +763,7 @@ an item of each seeded kind.
 A Lean 4 model of the rule (`verification/Trovato/Access.lean`, B400a) mirrors
 `decide_item_access` step for step, and the Lean kernel proves its properties
 (`verification/Trovato/AccessTheorems.lean`): default deny; every item of a
-kind but content and media is denied to every viewer but the administrator
+kind but content, media, comment, menu link and translation is denied to every viewer but the administrator
 (`non_content_denied`), so a form submission is never visible without a grant
 on its form; a media item is decided by the media rule alone
 (`media_decided_by_its_rule`), is visible only to the administrator, a holder of

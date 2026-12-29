@@ -112,6 +112,7 @@ mod tests {
                 host_viewable: false,
                 menu_permission: None,
                 target_viewable: false,
+                original: None,
                 tile_permission: here.map(str::to_string),
             },
             operation: operation.to_string(),

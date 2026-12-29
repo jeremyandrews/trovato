@@ -39,8 +39,12 @@ fn series_parts(title: &str) -> Option<Vec<SeriesSibling>> {
             // latter is the *table* of type definitions. Querying `item_type` made
             // every sibling lookup fail, so this tap returned an empty fragment on
             // every blog post it was supposed to decorate.
+            //
+            // `kind = 0` (content) says nothing new of a blog post: it lets
+            // PostgreSQL read them in date order by the kernel's index of
+            // content, which holds no other kind.
             "SELECT id::text, title, created FROM item \
-             WHERE type = 'blog' \
+             WHERE type = 'blog' AND kind = 0 \
              AND status = 1 \
              AND fields->>'field_series_title' = $1 \
              AND (created, id) > ($2, $3::uuid) \

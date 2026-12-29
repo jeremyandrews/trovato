@@ -90,6 +90,13 @@ instance : FromJson ViewerFacts where
     permissions := ← j.getObjValAs? (List String) "permissions"
     site_roles := ← j.getObjValAs? (List String) "site_roles" }
 
+instance : FromJson OriginalFacts where
+  fromJson? j := return {
+    content := ← j.getObjValAs? Bool "content"
+    viewable := ← j.getObjValAs? Bool "viewable"
+    editable := ← j.getObjValAs? Bool "editable"
+    deletable := ← j.getObjValAs? Bool "deletable" }
+
 instance : FromJson ItemFacts where
   fromJson? j := return {
     id := ← getUuid j "id"
@@ -113,6 +120,9 @@ instance : FromJson ItemFacts where
     target_viewable := ← match j.getObjVal? "target_viewable" with
       | .ok b => fromJson? b
       | .error _ => pure false
+    original := ← match j.getObjVal? "original" with
+      | .ok o => fromJson? o
+      | .error _ => pure none
     tile_permission := ← match j.getObjVal? "tile_permission" with
       | .ok p => fromJson? p
       | .error _ => pure none }
@@ -198,6 +208,13 @@ instance : ToJson ViewerFacts where
     ("permissions", toJson f.permissions),
     ("site_roles", toJson f.site_roles)]
 
+instance : ToJson OriginalFacts where
+  toJson f := Json.mkObj [
+    ("content", toJson f.content),
+    ("viewable", toJson f.viewable),
+    ("editable", toJson f.editable),
+    ("deletable", toJson f.deletable)]
+
 instance : ToJson ItemFacts where
   toJson f := Json.mkObj <| [
     ("id", toJson f.id),
@@ -212,6 +229,9 @@ instance : ToJson ItemFacts where
       | some p => [("menu_permission", toJson p)]
       | none => [])
     ++ (if f.target_viewable then [("target_viewable", toJson true)] else [])
+    ++ (match f.original with
+      | some o => [("original", toJson o)]
+      | none => [])
     ++ (match f.tile_permission with
       | some p => [("tile_permission", toJson p)]
       | none => [])

@@ -23,8 +23,8 @@ viewer may view, update or delete an item. It is a pure function of
 answer: the administrator bypass, the item's kind (BG11 part 6: an item of any
 kind but content is decided by its kind's rule alone: a media item by the
 media rule of BG15 part 4, a comment by the comment rule of BG11 part 8, a menu
-link by the menu link rule of BG15 part 18, every
-other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
+link by the menu link rule of BG15 part 18, a translation by the translation rule
+of BG167, every other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
 `tap_item_access` answers, and the site role permissions. An item's kind is its
 code (`item.kind`), an `Int` in the model; content is 0.
 
@@ -124,23 +124,22 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    corollaries hold unchanged.
 
 8. **The Kind step** (`non_content_denied`, BG11 part 6). Every item of a kind
-   but content, media, comment and menu link is denied, at the Kind step, to every viewer but the
+   but content, media, comment, menu link and translation is denied, at the Kind step, to every viewer but the
    administrator: whatever they hold, no role grant for content (`view any
    content`, `edit any content`, `{op} any {type}`), no plugin, no group and no
    stage reaches it, and the background principal is no exception. So a form
    submission is never visible to a viewer without a grant on its form, the
-   administrator aside (no kind but media, comment and menu link has a grant yet). Its corollary
+   administrator aside (no kind but media, comment, menu link and translation has a grant yet). Its corollary
    (`allowed_only_admin_or_content`): whatever is allowed is the
-   administrator's, a content item's, a media item's, a comment's or a menu
-   link's; and on a content item
+   administrator's, a content item's, a media item's, a comment's, a menu
+   link's or a translation's; and on a content item
    the Kind step decides nothing (`content_passes_the_kind_step`), so theorems
    1 to 7 are about content as they were. Where one of them speaks of every
-   kind, it states the media rule's, the comment rule's and the menu link rule's
-   cases too: default
+   kind, it states the media rule's, the comment rule's, the menu link rule's and
+   the translation rule's cases too: default
    deny lists their grants, the Internal stage theorem holds
    for an item of theirs by their rules' own stage steps,
-   `unpublished_view` adds the three rules as a seventh, an eighth and a ninth
-   way in, and `private_groups` is about items none of them decides
+   `unpublished_view` adds the four rules as a seventh to a tenth way in, and `private_groups` is about items none of them decides
    (a comment in a private group is hidden with the item it is on, theorem 10).
 9. **The media rule** (BG15 part 4). A media item is decided by the media rule
    alone (`media_decided_by_its_rule`); it is visible only to the
@@ -179,7 +178,25 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
     administrator (`link_of_another_site_is_closed`). No content grant, plugin
     answer, group standing or authorship reaches it
     (`no_content_grant_reaches_a_link`). Which permission that is, and whether
-. **The tile rule** (BG15 part 13). Outside rendering, a tile item is decided
+    the viewer may follow the link, are facts the kernel gathers.
+12. **The translation rule** (BG167). A translation holds the words of another
+    item, its original, in one language, and is decided by the translation rule
+    alone (`translation_decided_by_its_rule`), from what the viewer may do with
+    the original (`OriginalFacts`). It is visible only to the administrator, to a
+    viewer who may view the original when it is published, or to one who may
+    translate the original (`translation_visible_only_if`): one who may edit it,
+    or, when it is content they may view, who holds `translate content`. So it is
+    hidden with its original (`translation_hidden_with_its_original`), and on a
+    stage the viewer may read a published one is shown with it
+    (`translation_visible_when`). Only who may translate the original writes it,
+    and only who may delete the original deletes it
+    (`translation_changed_only_by`); `translate content` alone writes no
+    translation of an item that is not content
+    (`translate_content_reaches_content_alone`). No other grant, group standing,
+    plugin answer or authorship reaches it
+    (`no_other_grant_reaches_a_translation`). What the viewer may do with the
+    original are facts the kernel gathers, by the same check on the original.
+13. **The tile rule** (BG15 part 13). Outside rendering, a tile item is decided
     by the tile rule alone (`tile_decided_by_its_rule`). It is visible only to
     the administrator or a holder of the permission the facts name
     (`tile_permission`, the one that opens its site's tile screens where the
@@ -539,7 +556,10 @@ modeled: only the step from scope to permissions.
   menu link rule granted the holder of the permission the link names, which one
   of the principal's roles grants within its token's scope (`LinkAdminister`),
   or a view of an enabled link to who may follow it (`LinkFollow`), or the
-  step that allowed read a site permission
+  translation rule granted what the viewer may do with the original
+  (`OriginalGrant`: a view of a published translation, `TranslationPublished`,
+  the view and the writes to who may edit it, `TranslationEdit`, the deletion to
+  who may delete it, `TranslationDelete`), or the step that allowed read a site permission
   (`stepReads`: `access content` for the published fast path, a `ROLE_GRANTS`
   permission for the role steps, `view own unpublished content` for its step,
   and the media rule's `administer media`, `create media` and, for the
