@@ -64,8 +64,9 @@ on:
         options: [hosted, ks-amd64]
         default: hosted
         required: false
-  # Nightly, the flake hunt on `main`, and the Admin and Theme accessibility
-  # checks: every other job skips a scheduled run.
+  # Nightly, the flake hunt and the upgrade past skipped releases on `main`, and
+  # the Admin and Theme accessibility checks: every other job skips a
+  # scheduled run.
   schedule:
     - cron: "17 3 * * *"
 
@@ -2974,6 +2975,118 @@ jobs:
           # or, for a branch adding an `_incompatible_` kernel migration the
           # previous release lacks, it refused to start on the new schema.
           grep -qE "previous binary: (POST /user/login/json -> 200|refused the newer incompatible schema)" "$RUNNER_TEMP/rollback.log"
+
+  # Once a day on `main`, never on a push or a pull request: a site of the first
+  # release of this major version (before 1.0.0, of the newest release), stopped
+  # and upgraded in one step, still serves its content (UPGRADING.md, "Skipping
+  # releases"). A failure opens one issue, or comments on the open one.
+  upgrade:
+    if: github.event_name == 'schedule'
+    name: Upgrade past skipped releases
+    runs-on: ubuntu-latest
+    # The CI mirror's images are packages of this repository (B620).
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      issues: write
+    services:
+      postgres:
+        image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          POSTGRES_USER: trovato_superuser
+          POSTGRES_PASSWORD: trovato
+          POSTGRES_DB: trovato_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      redis:
+        image: ghcr.io/jeremyandrews/ci-mirror/redis:7
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+    env:
+      DATABASE_URL: postgres://trovato:trovato@localhost:5432/trovato_test
+      REDIS_URL: redis://127.0.0.1:6379
+      RUST_LOG: warn
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # The role the job connects as is no superuser; the step fails if it is.
+      - name: Make the database role
+        env:
+          SUPERUSER_DATABASE_URL: postgres://trovato_superuser:trovato@localhost:5432/trovato_test
+        run: ./scripts/ci-database-role.sh
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Saves nothing, as the flake hunt: a cold build costs only minutes here.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Pick the release to start from
+        run: |
+          major=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([0-9]*\)\..*/\1/p' Cargo.toml)
+          releases=$(git tag --list 'v*' --sort=v:refname | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+')
+          start=""
+          [ "$major" = 0 ] || start=$(sed -n "/^v$major\./{p;q;}" <<< "$releases")
+          [ -n "$start" ] || start=$(tail -n 1 <<< "$releases")
+          echo "Starting from $start"
+          echo "START=$start" >> "$GITHUB_ENV"
+      # As in the Rollback job: built first and copied out of the shared
+      # target/, and the workspace crates' fingerprints dropped after it.
+      - name: Build that release
+        # Both limits only catch a hang, which must fail to open the issue.
+        timeout-minutes: 120
+        run: |
+          git worktree add "$RUNNER_TEMP/previous" "$START"
+          (cd "$RUNNER_TEMP/previous" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo build -p trovato-kernel --bin trovato)
+          cp target/debug/trovato "$RUNNER_TEMP/trovato-previous"
+          rm -rf target/debug/.fingerprint/trovato-*
+      - name: Upgrade a stopped site and check its content
+        timeout-minutes: 120
+        env:
+          TROVATO_PREVIOUS_BIN: ${{ runner.temp }}/trovato-previous
+          TROVATO_PREVIOUS_ROOT: ${{ runner.temp }}/previous
+        run: |
+          set -o pipefail
+          cargo test -p trovato-kernel --test zero_downtime_test \
+            a_stopped_site_skips_releases_and_keeps_its_content -- --exact --nocapture \
+            2>&1 | tee "$RUNNER_TEMP/upgrade.log"
+          # A renamed test matches nothing, which would pass.
+          grep -q "upgraded, and the page is served" "$RUNNER_TEMP/upgrade.log"
+      - name: Open or comment on the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Upgrading past skipped releases fails on main"
+          body="The daily upgrade from ${START:-the start release} to main (${GITHUB_SHA}) failed: $RUN_URL"
+          gh label create upgrade --description "The daily upgrade past skipped releases failed" > /dev/null 2>&1 || true
+          open=$(gh issue list --label upgrade --state open --limit 1 --json number --jq '.[].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "$body"
+          else
+            gh issue create --title "$title" --label upgrade --body "$body"
+          fi
 
   # The example manifests under deploy/kubernetes/ against the Kubernetes API
   # schemas in deploy/kubernetes-schemas/, with no download but kubeconform

@@ -29,6 +29,7 @@ use tracing::info;
 
 use crate::migration_rule::{is_incompatible_description, is_incompatible_name};
 use crate::plugin::{PluginInfo, PluginPath};
+use crate::release;
 
 /// The advisory lock key every Trovato migrator takes ("trovatoM").
 ///
@@ -442,6 +443,8 @@ pub struct PluginReport {
 /// Everything this binary would migrate, and where the database stands.
 #[derive(Debug, Default)]
 pub struct Report {
+    /// The release the schema belongs to, when one is recorded.
+    pub release: Option<String>,
     /// The kernel.
     pub kernel: KernelReport,
     /// Each plugin that would be migrated, by name.
@@ -455,6 +458,7 @@ impl Report {
         migrator: &Migrator,
         plugins: &PluginSet,
     ) -> Result<Self> {
+        let release = release::of_schema(conn).await?;
         let kernel = kernel_report(conn, migrator).await?;
         let mut names: Vec<&String> = plugins.keys().collect();
         names.sort();
@@ -463,7 +467,11 @@ impl Report {
             .into_iter()
             .map(|name| plugin_report(name, &plugins[name].0, applied.get(name)))
             .collect();
-        Ok(Self { kernel, plugins })
+        Ok(Self {
+            release,
+            kernel,
+            plugins,
+        })
     }
 
     /// Migrations not yet applied, kernel and plugin.
@@ -481,8 +489,29 @@ impl Report {
     }
 
     /// Whether this binary can serve on the schema as it is.
+    ///
+    /// Nothing pending is not enough: a release without migrations is recorded
+    /// by `trovato migrate` too, and with it whether it is a rollback floor.
     pub fn ready(&self) -> bool {
-        self.pending() == 0 && self.problems().is_empty()
+        self.pending() == 0
+            && self.problems().is_empty()
+            && self.release.as_deref().is_some_and(release::is_reached)
+    }
+
+    /// Fail when [`run`] would refuse the schema; otherwise the
+    /// `trovato migrate --check` text. `deploy.sh` reads all lines but the first.
+    pub fn check(&self, servers_stopped: bool) -> Result<String> {
+        refuse(&self.problems())?;
+        release::check(self.release.as_deref(), servers_stopped)?;
+        Ok(format!(
+            "This release may migrate the schema (release {}): {} migration(s) pending.\n\
+             Release: {}\nPrevious release: {}\nRollback floor: {}\n",
+            self.release.as_deref().unwrap_or("not recorded"),
+            self.pending(),
+            release::VERSION,
+            release::PREVIOUS_RELEASE,
+            release::ROLLBACK_FLOORS.last().unwrap_or(&"none"),
+        ))
     }
 
     /// The `trovato migrate --status` text.
@@ -541,7 +570,18 @@ impl Report {
     }
 }
 
-async fn table_exists(conn: &mut PgConnection, table: &str) -> Result<bool> {
+/// Fail when a schema has any of `problems`.
+fn refuse(problems: &[String]) -> Result<()> {
+    if !problems.is_empty() {
+        bail!(
+            "the database schema cannot be migrated by this binary:\n  {}",
+            problems.join("\n  ")
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn table_exists(conn: &mut PgConnection, table: &str) -> Result<bool> {
     Ok(
         sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
             .bind(table)
@@ -563,6 +603,7 @@ async fn kernel_report(conn: &mut PgConnection, migrator: &Migrator) -> Result<K
     };
 
     let mut report = KernelReport::default();
+    report.problems.extend(release::below_floor(conn).await?);
     let mut applied: HashMap<i64, Vec<u8>> = HashMap::new();
     for row in &rows {
         let version: i64 = row.get("version");
@@ -706,12 +747,7 @@ pub struct Applied {
 /// tried again as the lock's [`Policy`] says.
 pub async fn run_kernel(lock: &mut MigrationLock, migrator: &Migrator) -> Result<usize> {
     let report = kernel_report(lock.conn(), migrator).await?;
-    if !report.problems.is_empty() {
-        bail!(
-            "the database schema cannot be migrated by this binary:\n  {}",
-            report.problems.join("\n  ")
-        );
-    }
+    refuse(&report.problems)?;
     if report.pending.is_empty() {
         return Ok(0);
     }
@@ -810,22 +846,25 @@ pub(crate) async fn refuse_plugin_problems<'a>(
                 .map(move |p| format!("plugin {name}: {p}"))
         })
         .collect();
-    if !problems.is_empty() {
-        bail!(
-            "the database schema cannot be migrated by this binary:\n  {}",
-            problems.join("\n  ")
-        );
-    }
-    Ok(())
+    refuse(&problems)
 }
 
-/// Kernel then plugin migrations, all under one hold of the lock.
+/// Kernel then plugin migrations, all under one hold of the lock, and the
+/// release recorded once they are all applied.
+///
+/// Refuses a schema that is more than one release behind, which its servers
+/// may still be running, unless `servers_stopped` ([`release::refusal`]).
 pub async fn run(
     lock: &mut MigrationLock,
     migrator: &Migrator,
     path: impl Into<PluginPath>,
     disabled_plugins: &[String],
+    servers_stopped: bool,
 ) -> Result<Applied> {
+    release::check(
+        release::of_schema(lock.conn()).await?.as_deref(),
+        servers_stopped,
+    )?;
     // Plugin problems first, so a refusal changes nothing, kernel half
     // included. (On a fresh database there is nothing applied to refuse.)
     let path = path.into();
@@ -844,6 +883,7 @@ pub async fn run(
         .values()
         .map(Vec::len)
         .sum();
+    release::record(lock.conn(), release::VERSION, release::ROLLBACK_FLOORS).await?;
     Ok(Applied { kernel, plugins })
 }
 

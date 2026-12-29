@@ -117,6 +117,30 @@ set_version 2.5.0
 commit_all "the first change after the release"
 expect "version: the first raise over a base at the tag passes" 0 ./scripts/version-check.sh main
 
+# ── sync-version.sh: the releases before this one, and the rollback floors ───
+
+fixture releases
+(cd "$ROOT" && tar cf - scripts/sync-version.sh Dockerfile crates/kernel/src/release.rs plugins/trovato_blog/trovato_blog.info.toml \
+    README.md CONTRIBUTING.md ROADMAP.md KNOWN-ISSUES.md SECURITY.md .github/ISSUE_TEMPLATE/config.yml docs/RELEASING.md docs/design/Versioning.md docs/design/version-map.md) | tar xf -
+git_q tag v2.10.0
+git_q tag v2.9.0
+git_q tag v2.12.0       # a later release, tagged before this one is built
+git_q tag v2.10.1-rc.1  # not a release
+set_version 2.11.0
+printf 'About `Rollback floor: yes`.\n\n## A fix\n\nRollback floor: yes\n\n## v2.10.0 — 2026-01-02\n\n## v2.9.0 — 2026-01-01\n\nRollback floor: yes\n' > UPGRADING.md
+expect "sync: runs" 0 ./scripts/sync-version.sh
+expect "sync: the releases before this one, in order" 0 grep -qF 'EARLIER_RELEASES: &[&str] = &["2.4.0", "2.9.0", "2.10.0"];' crates/kernel/src/release.rs
+expect "sync: the floors, this release's own included" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &["2.9.0", "2.11.0"];' crates/kernel/src/release.rs
+expect "sync: the image's version" 0 grep -qxF 'LABEL io.trovato.version="2.11.0"' Dockerfile
+expect "sync: the image's previous release" 0 grep -qxF 'LABEL io.trovato.previous-release="2.10.0"' Dockerfile
+expect "sync: the image of a floor release says so" 0 grep -qxF 'LABEL io.trovato.rollback-floor="yes"' Dockerfile
+printf '# Upgrading\n' > UPGRADING.md
+expect "sync: runs again with no floor" 0 ./scripts/sync-version.sh
+expect "sync: and lists none" 0 grep -qF 'ROLLBACK_FLOORS: &[&str] = &[];' crates/kernel/src/release.rs
+expect "sync: nor does the image" 0 grep -qxF 'LABEL io.trovato.rollback-floor="no"' Dockerfile
+git tag -l | xargs git tag -d > /dev/null
+expect "sync: without the tags it stops" 1 ./scripts/sync-version.sh
+
 # ── changelog-check.sh ───────────────────────────────────────────────────────
 
 fixture cfrag

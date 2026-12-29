@@ -216,3 +216,68 @@ fn the_plugin_api_version_is_the_project_version_without_its_patch() {
         version()
     );
 }
+
+/// A release upgrades from the one before it, so the newest tag missing from
+/// the list (`sync-version.sh` run without fetching tags) would refuse every
+/// site on that release. The version is one step above it
+/// (`scripts/version-check.sh`), which says what it must look like.
+#[test]
+fn the_previous_release_is_one_step_below_this_version() {
+    let parts = |v: &str| -> Vec<u64> { v.split('.').map(|n| n.parse().unwrap()).collect() };
+    let previous = trovato_kernel::release::PREVIOUS_RELEASE;
+    let (own, before) = (parts(version()), parts(previous));
+    let one_step = match own[..] {
+        [major, 0, 0] => before[0] + 1 == major,
+        [major, minor, 0] => before[..2] == [major, minor - 1],
+        [major, minor, patch] => before == [major, minor, patch - 1],
+        _ => false,
+    };
+    assert!(
+        one_step,
+        "{previous} is not the release before {}; run git fetch --tags and scripts/sync-version.sh",
+        version()
+    );
+}
+
+/// `UPGRADING.md` says which releases are rollback floors. An entry above the
+/// first release heading belongs to the version being built.
+#[test]
+fn the_binary_knows_every_rollback_floor_the_upgrade_notes_name() {
+    let mut release = version().to_string();
+    let mut floors = Vec::new();
+    for line in read("UPGRADING.md").lines() {
+        if let Some(heading) = line.strip_prefix("## v") {
+            release = heading.split_whitespace().next().unwrap().to_string();
+        } else if line == "Rollback floor: yes" {
+            floors.insert(0, release.clone());
+        }
+    }
+    floors.dedup();
+    assert_eq!(
+        trovato_kernel::release::ROLLBACK_FLOORS,
+        floors,
+        "run scripts/sync-version.sh"
+    );
+}
+
+#[test]
+fn the_image_labels_say_what_the_binary_says() {
+    use trovato_kernel::release::{PREVIOUS_RELEASE, ROLLBACK_FLOORS, VERSION};
+    let floor = if ROLLBACK_FLOORS.contains(&VERSION) {
+        "yes"
+    } else {
+        "no"
+    };
+    let dockerfile = read("Dockerfile");
+    for (label, value) in [
+        ("version", VERSION),
+        ("previous-release", PREVIOUS_RELEASE),
+        ("rollback-floor", floor),
+    ] {
+        let line = format!("LABEL io.trovato.{label}=\"{value}\"");
+        assert!(
+            dockerfile.lines().any(|l| l == line),
+            "Dockerfile lacks `{line}`; run scripts/sync-version.sh"
+        );
+    }
+}

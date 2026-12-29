@@ -133,6 +133,33 @@ while IFS= read -r manifest; do
         -e "s/^api_version = \".*\"\$/api_version = \"${api}\"/"
 done < <(find "$root/plugins" -name '*.info.toml' | sort)
 
+# --- The releases before this one, and the rollback floors ---------------
+#
+# What the upgrade rule and the rollback guard are compiled with
+# (crates/kernel/src/release.rs), and the image labels that say the same. The
+# releases come from the tags; the floors from UPGRADING.md, where an entry
+# above the first release heading belongs to this version.
+earlier="$({ git -C "$root" tag --list 'v*' | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)$/\1/p'; echo "$version"; } |
+    sort -uV | awk -v v="$version" '$0 == v { stop = 1 } !stop')"
+[ -n "$earlier" ] || die "no release tag before $version: run git fetch --tags"
+floors="$(awk -v release="$version" '
+    /^## v[0-9]/ { release = substr($2, 2) }
+    /^Rollback floor: yes$/ { print release }' "$root/UPGRADING.md" | sort -uV)"
+
+# One release a line, as the items of a Rust list.
+rust_list() {
+    printf '%s' "$1" | awk '{ printf "%s\"%s\"", (NR > 1 ? ", " : ""), $0 }'
+}
+rewrite "$root/crates/kernel/src/release.rs" \
+    -e "s/^\(pub const EARLIER_RELEASES: .* = \).*/\1\&[$(rust_list "$earlier")];/" \
+    -e "s/^\(pub const ROLLBACK_FLOORS: .* = \).*/\1\&[$(rust_list "$floors")];/"
+
+if grep -qxF "$version" <<< "$floors"; then floor=yes; else floor=no; fi
+rewrite "$root/Dockerfile" \
+    -e "s/^\(LABEL io\.trovato\.version=\).*/\1\"${version}\"/" \
+    -e "s/^\(LABEL io\.trovato\.previous-release=\).*/\1\"${earlier##*$'\n'}\"/" \
+    -e "s/^\(LABEL io\.trovato\.rollback-floor=\).*/\1\"${floor}\"/"
+
 # --- docs/design/Versioning.md -------------------------------------------
 printf 'At %s the plugin API is `(%s, %s)` and every manifest declares\n`api_version = "%s"`. At 1.0.0 the API becomes `(1, 0)` and every manifest\ndeclares `"1.0"`. There is no case where one of these numbers moves and the\nothers do not.\n' \
     "$version" "$major" "$minor" "$api" > "$body"
