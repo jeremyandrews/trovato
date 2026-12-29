@@ -34,7 +34,7 @@
             {% for refusal in refused %}
             <tr>
                 <th scope="row"><code>{{ refusal.plugin }}</code></th>
-                <td>{{ refusal.reason }}</td>
+                <td class="plugin-refusal__reason">{{ refusal.reason }}</td>
             </tr>
             {% endfor %}
         </tbody>

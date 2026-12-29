@@ -31,7 +31,9 @@ use uuid::Uuid;
 use super::field_value;
 use super::field_values::{FieldValueError, InvalidFieldValues};
 use super::item_service::ItemService;
-use super::kind::{COMMENT_KIND, LiveOnly, MENU_LINK_CODE, MENU_LINK_KIND, stands_alone};
+use super::kind::{
+    COMMENT_KIND, LiveOnly, MENU_LINK_CODE, MENU_LINK_KIND, TRANSLATION_KIND, stands_alone,
+};
 use crate::models::menu::STANDARD_MENUS;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, Item};
@@ -139,7 +141,8 @@ impl std::fmt::Display for MenuLinkRefused {
 impl std::error::Error for MenuLinkRefused {}
 
 /// Refuse an item of `kind` written by a path that cannot say where it is: a
-/// comment, which is on a host, and a menu link, which is in a menu.
+/// comment, which is on a host, a menu link, which is in a menu, and a
+/// translation, which is of another item.
 ///
 /// # Errors
 ///
@@ -148,6 +151,7 @@ pub(crate) fn refuse_unplaced(kind: Option<&str>) -> Result<()> {
     match kind {
         Some(COMMENT_KIND) => Err(super::comment_kind::CommentRefused::NoHost.into()),
         Some(MENU_LINK_KIND) => Err(MenuLinkRefused::NoMenu.into()),
+        Some(TRANSLATION_KIND) => Err(super::item_service::TranslationRefused::OfNoItem.into()),
         _ => Ok(()),
     }
 }

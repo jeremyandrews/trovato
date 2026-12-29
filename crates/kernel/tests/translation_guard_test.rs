@@ -114,6 +114,11 @@ const BY_HAND: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/kernel/src/content/kind.rs",
+        "translatable",
+        "the rule of what can be translated: a third kind, a submission, cannot",
+    ),
+    (
+        "crates/kernel/src/content/kind.rs",
         "status_of_item",
         "statuses 2 and 3 are a comment's alone",
     ),

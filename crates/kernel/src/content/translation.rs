@@ -12,7 +12,7 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::kind::COMMENT_CODE;
+use super::kind::{COMMENT_CODE, translatable};
 use super::{ItemTranslation, TranslationRefused};
 use crate::models::Item;
 
@@ -119,6 +119,8 @@ pub fn refusal(
     };
     if original.kind == COMMENT_CODE {
         Some(TranslationRefused::Comment)
+    } else if !translatable(original.kind) {
+        Some(TranslationRefused::Kind)
     } else if !known {
         Some(TranslationRefused::Language)
     } else if original.language == language {

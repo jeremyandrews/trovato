@@ -24,7 +24,7 @@
 //!    changing the plugins' answers never changes a decision taken before
 //!    step 5.
 //! 6. An item of any kind without a rule of its own (all but content,
-//!    comment, media and menu link) is denied at the Kind step to every
+//!    comment, media, menu link and translation) is denied at the Kind step to every
 //!    viewer but the administrator, whatever they hold: no role grant for
 //!    content (`view any content`, `edit any content`, `{op} any {type}`),
 //!    no plugin, no group and no stage reaches it. Properties 1 to 5 are
@@ -35,16 +35,21 @@
 //!    administrator, not its author, holds no media permission and sees no
 //!    item using it.
 //!
+//! Properties 8 to 11 say the same of a comment, a menu link and a
+//! translation, each at its test.
+//!
 //! Written before any fix to the SQL predicates, and not edited by the steps
 //! that make them agree.
 
 use proptest::prelude::*;
 use trovato_kernel::access::{
     AccessFacts, AccessStep, GroupAccessFacts, GroupRoleFacts, GroupStanding, GroupTypeFacts,
-    ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact, Standing, ViewerFacts,
-    decide_item_access,
+    ItemFacts, Membership, OriginalFacts, PluginVerdict, StageFacts, StageVisibilityFact, Standing,
+    ViewerFacts, decide_item_access,
 };
-use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE};
+use trovato_kernel::content::kind::{
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TRANSLATION_CODE,
+};
 use trovato_kernel::group::RoleScope;
 use uuid::Uuid;
 
@@ -123,6 +128,7 @@ fn item() -> impl Strategy<Value = ItemFacts> {
             host_viewable: false,
             menu_permission: None,
             target_viewable: false,
+            original: None,
         })
 }
 
@@ -313,7 +319,13 @@ fn in_private_governing_group(f: &AccessFacts) -> bool {
 }
 
 /// The kinds the Kind step decides by a rule of their own, or passes on.
-const KINDS_WITH_A_RULE: [i16; 4] = [CONTENT_CODE, COMMENT_CODE, MEDIA_CODE, MENU_LINK_CODE];
+const KINDS_WITH_A_RULE: [i16; 5] = [
+    CONTENT_CODE,
+    COMMENT_CODE,
+    MEDIA_CODE,
+    MENU_LINK_CODE,
+    TRANSLATION_CODE,
+];
 
 /// A kind the Kind step has no rule for. Three draws in four are from the small
 /// codes, where the registry's next kinds are, so that a kind that gains a rule
@@ -471,8 +483,8 @@ proptest! {
         }
     }
 
-    /// 6. Every kind but content, comment, media and menu link is denied at the
-    ///    Kind step, unless the administrator asks. The background principal is
+    /// 6. Every kind but content, comment, media, menu link and translation is
+    ///    denied at the Kind step, unless the administrator asks. The background principal is
     ///    no exception.
     #[test]
     fn every_kind_but_content_is_denied_at_the_kind_step(
@@ -663,6 +675,66 @@ proptest! {
         } else {
             prop_assert_eq!(d.step, AccessStep::LinkDeny);
         }
+    }
+
+    /// 11. A translation follows its original alone: with every content grant,
+    ///     every plugin grant and group standing, and as its author, a viewer
+    ///     does to it only what they may do to the original. `translate content`
+    ///     opens a view and the writes, of content they may view.
+    #[test]
+    fn a_translation_follows_its_original_alone(
+        mut f in facts(),
+        op in prop::sample::select(vec!["view", "update", "edit", "delete", "create", "publish"]),
+        original in prop::option::weighted(0.9, any::<[bool; 4]>()),
+        translator in any::<bool>(),
+    ) {
+        f.item.kind = TRANSLATION_CODE;
+        f.item.original = original.map(|[content, viewable, editable, deletable]| {
+            OriginalFacts { content, viewable, editable, deletable }
+        });
+        f.viewer.admin = false;
+        f.operation = op.to_string();
+        for op in ["view", "update", "edit", "delete", "create"] {
+            for p in [
+                format!("{op} any content"),
+                format!("{op} any {}", f.item.item_type),
+                format!("{op} {} content", f.item.item_type),
+                format!("{op} own content"),
+                format!("{op} own {}", f.item.item_type),
+            ] {
+                f.viewer.permissions.push(p);
+            }
+        }
+        for p in ["access content", "view own unpublished content", "bypass group access",
+                  "administer content", "administer comments", "administer media"] {
+            f.viewer.permissions.push(p.to_string());
+        }
+        if translator {
+            f.viewer.permissions.push("translate content".to_string());
+        }
+        f.plugins.push(PluginVerdict::GrantUnpublished);
+        let d = decide_item_access(&f);
+        let closed = f.stage == StageFacts::Missing
+            || (is_internal(&f) && !f.viewer.authenticated);
+        let expected = match f.item.original {
+            Some(o) if !closed => {
+                let translates = o.editable || (o.content && o.viewable && translator);
+                match op {
+                    "view" => (f.item.published && o.viewable) || translates,
+                    "create" | "edit" | "update" => translates,
+                    "delete" => o.deletable,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        prop_assert_eq!(d.allowed, expected, "{:?} -> {:?}", f, d);
+        prop_assert_eq!(d.allowed, d.step != AccessStep::TranslationDeny);
+        // Nor does being its author, a group or a plugin's answer change it.
+        f.item.author_id = f.viewer.id;
+        f.groups = GroupAccessFacts::none();
+        f.plugins = vec![PluginVerdict::Deny];
+        prop_assert_eq!(d, decide_item_access(&f));
     }
 
     /// The rule is total and deterministic: the same facts, the same answer.

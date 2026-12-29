@@ -64,6 +64,7 @@ def schema : List String :=
   [ struct "AccessFacts" (field_names% AccessFacts),
     struct "ViewerFacts" (field_names% ViewerFacts),
     struct "ItemFacts" (field_names% ItemFacts),
+    struct "OriginalFacts" (field_names% OriginalFacts),
     enum "StageVisibilityFact" ((ctor_names% StageVisibilityFact).map lower),
     tagged "StageFacts" (snake "Missing") (ctor_params% StageFacts.Missing),
     tagged "StageFacts" (snake "Found") (ctor_params% StageFacts.Found),

@@ -2798,6 +2798,10 @@ let affected = host::execute_raw(
 )?;
 ```
 
+A statement that lists content from `item` says `kind = 0`: the indexes that serve
+listings hold no translations, and PostgreSQL uses one only where the statement
+itself leaves them out.
+
 A plugin that lists items it found with `query_raw` must filter them before it
 shows a title, a link or a count: pass the ids to
 `host::visible_items(&ids, "view")`, which returns the ones the current viewer
