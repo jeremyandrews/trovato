@@ -297,6 +297,76 @@ Nobody resets their own that way: `/user/two-factor` turns it off with a code. N
 token, MCP client or assistant can do it. From a shell, also when no administrator
 can sign in: `trovato user reset-second-factor <username> [--passkeys] [--site <site>]`.
 
+When one of the person's roles requires a second factor (below), the reset still
+works and the password signs in to the pages that set up a new one, and nothing
+else. If what they lost is their only passkey, tick the box that removes their
+passkeys: while one that works here is left, the password is refused.
+
+### Requiring a second factor
+
+The role form has **Requires a second factor**, on every role but `anonymous`, the
+administrator role included. It is off until somebody ticks it. "Applies the next
+time each person signs in. People signed in now are not affected until then."
+
+It counts for every role an account holds: a network role, a hosted site's own role
+on that site, and `authenticated`, which everybody signed in holds. The network's
+`authenticated` holds everybody on a single site and on the network host, and nobody on
+a hosted site, whose own `authenticated` role decides there.
+
+At each sign in, by password, JSON, an external provider or account recovery, an
+account with such a role:
+
+- **with an authenticator app** is asked for its code, as always.
+- **with a passkey that works on this site and no app** is refused with "This
+  account signs in with its passkey.", and told its username, which a passkey sign in asks
+  for, and the address where passkeys work. A passkey sign in is never held up.
+- **with neither** gets a session that opens `/user/two-factor` and `/user/passkeys`
+  and nothing else, until it has set up an app or registered a passkey there. A page
+  leads there, anything else answers 403 `second_factor_setup_required`. Signing out
+  works. An expired password is changed first. When it is done, the account's other
+  sessions end.
+
+A passkey registered under another address, such as the one before a domain move, does
+not count: whoever had only that one is held, and the password alone sets up a new
+factor. So have people add an app before a move. On a hosted site's own domains passkeys
+work only where one is a related origin
+([hosted tenancy](deployment/hosted-tenancy.md)); elsewhere it is an app or nothing. They
+need `https://`, or `localhost`. When `SITE_URL` is `http://` behind a proxy that
+speaks HTTPS, list the `https://` address of that same host in `WEBAUTHN_RELATED_ORIGINS`.
+
+The last factor stays: while a role requires one, its owner cannot turn off the app or
+remove the passkey that is the only one, and the page says so. Somebody with an app alone
+who wants new recovery codes or has a new phone adds a passkey first, then turns the app
+off and sets it up again; where passkeys do not work, an administrator resets it. An administrator's
+reset, and `trovato user reset-second-factor`, still take it off.
+
+**What a server needs.** An authenticator app needs `ENCRYPTION_KEY`. Without it people
+can still register a passkey, and the role form warns. Where passkeys do not work
+either, the setting cannot be turned on.
+
+**Who may change it.** Only an administrator (on a hosted site, an owner) at the role's
+form in a browser; anybody else sees the box and cannot change it. The same goes for
+deleting a role that has it, which takes the requirement away. No API token, MCP client or
+assistant can do either, or propose to. Taking the role away from an account is still
+whoever manages that account's to do. A change is recorded as
+`role.changed` with `requires_second_factor_was` and `requires_second_factor_now`; for a
+new role with the box ticked, look for the second, on its `role.created` or on a
+`role.changed` beside it. A config import, which
+takes a shell, records neither.
+
+**Config files** carry it as `requires_second_factor` in `role.<id>.yml`. A file that
+does not say, such as one exported before the setting existed, leaves the role as it is:
+to turn it off by import, the file has to say `false`.
+
+**If nobody can get in.** An administrator without a factor is held, not refused, and
+sets one up. One who lost the only passkey:
+`trovato user reset-second-factor <username> --passkeys` on the server, then the
+password. If neither an app nor a passkey can be set up any more, set `ENCRYPTION_KEY`, or
+turn the setting off with `trovato config export`, `requires_second_factor: false` in the
+role's file, and `trovato config import`. A hosted site's own roles are not in the config
+files, so there it is `ENCRYPTION_KEY`. Somebody held when no role requires a factor any
+more goes on by opening `/user/two-factor`.
+
 ### Roles: machine name and label
 
 A role has a machine name and a label. The machine name (`editor`, `club_members`)

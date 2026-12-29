@@ -394,6 +394,32 @@ sign in then asks for its code (`routes/sign_in.rs`). *Invariants at sign in:*
 - An administrator (`user_second_factor_reset`, from a browser only, never their
   own) and `trovato user reset-second-factor` take a factor off without a code.
 
+**A role can require a second factor** (`roles.requires_second_factor`, B353). *Invariants:*
+
+- It is decided in one place, `decide` in `routes/sign_in.rs`, after the password, the
+  external provider or the recovery proof and never before: a wrong password says
+  nothing of a role or a passkey. An error while reading the roles fails the sign in.
+- An account with an app is asked for its code. One with a passkey that works on this
+  site and no app is refused by every other way in. One with neither gets a session
+  that carries `second_factor_required`.
+- The required action gate (`middleware/required_action.rs`) reads that flag from the
+  session alone. A held session reaches the two factor pages, the passkey page and the
+  two registration routes, by the methods they take, sign out and static files. A
+  password that must change comes first.
+- The flag goes when the account sets a factor up in that session, or when no role
+  requires one any more. If the account got a factor elsewhere, the session stays held
+  and can set up nothing: it proved the password alone.
+- The last factor cannot be removed by its owner while a role requires one. Both
+  removals and both enrolments take the account's row lock first.
+- Only an administrator (on a hosted site, an owner) at the role's form in a browser
+  changes the setting or deletes a role that has it. A config import can too, from a shell.
+- Whether a passkey works is asked of the site's addresses, never of the request's `Host`:
+  a caller could pick a host where the owner's passkey does not count, and enrol.
+
+*Known:* somebody who has only the password of an account that never set a factor up can
+sign in and set up their own. The setting protects an account from the moment it has a
+factor.
+
 *Invariants of the factor:* the secret is sealed under
 `ENCRYPTION_KEY` and shown only in the answer to the post that made it, the ten
 recovery codes only in the answer to the post that confirmed; a confirmed

@@ -3040,6 +3040,38 @@ impl AppState {
         &self.inner.webauthn_settings
     }
 
+    /// What counts as a second factor on the current request's site (B353):
+    /// the relying party id its passkeys work under, if they work at any of
+    /// its addresses, and what opens an authenticator app's secret. Never the
+    /// request's `Host`, which the visitor picks: somebody with a stolen
+    /// password would pick the one where the owner's passkey does not count.
+    pub fn factors_here(&self) -> services::second_factor::Here<'_> {
+        services::second_factor::Here {
+            tenant: crate::tenant_scope::write_tenant(),
+            rp_id: self
+                .passkey_address()
+                .map(|_| self.webauthn_settings().rp_id.as_str()),
+            secret_box: self.secret_box().map(AsRef::as_ref),
+        }
+    }
+
+    /// The address of the current request's site at which a browser can use a
+    /// passkey ([`services::webauthn::passkey_address`]). `None` when there is
+    /// none, as on a hosted site none of whose hosts is a related origin. A
+    /// single site and the network are at `SITE_URL`'s host and the domains
+    /// they were given: an allowed origin may also be one they left, or
+    /// another application's.
+    pub fn passkey_address(&self) -> Option<String> {
+        let here =
+            crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+        let site_url = url::Url::parse(&self.inner.runtime.site_url).ok();
+        let site_host = site_url.as_ref().and_then(url::Url::host_str);
+        services::webauthn::passkey_address(self.webauthn()?, &self.base_url(), |host| {
+            let routed = self.inner.tenant_domains.lookup(host).map(|site| site.id);
+            services::webauthn::is_host_of(here, routed, Some(host) == site_host)
+        })
+    }
+
     /// Encryption at rest for small secrets (B350), or `None` when
     /// `ENCRYPTION_KEY` is unset and every feature that needs it is disabled.
     pub fn secret_box(&self) -> Option<&Arc<crate::secret_box::SecretBox>> {

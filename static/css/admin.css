@@ -3317,6 +3317,7 @@
     margin-block-start: var(--space-5);
 }
 
-.notice--status + .admin-card {
+.notice--status + .admin-card,
+.notice--warning + .admin-card {
     margin-block-start: var(--space-5);
 }
