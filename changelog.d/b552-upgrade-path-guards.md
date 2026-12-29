@@ -11,6 +11,7 @@ migrate the schema.
 A security release is marked `Rollback floor: yes` in `UPGRADING.md`. Once it has
 migrated the schema, a server older than it does not become ready, since a
 rollback would reopen the hole. The AWS `deploy.sh` and `rollback.sh` refuse a
-skipped release and a rollback past a floor before they change anything. The
-image carries the labels `io.trovato.version`, `io.trovato.previous-release` and
-`io.trovato.rollback-floor`.
+skipped release and a rollback past a floor before they change anything, and
+`rollback.sh` also refuses a release older than the one before the newest deployed,
+which the schema no longer supports. The image carries the labels
+`io.trovato.version`, `io.trovato.previous-release` and `io.trovato.rollback-floor`.
