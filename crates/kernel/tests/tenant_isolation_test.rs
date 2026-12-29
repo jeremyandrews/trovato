@@ -107,6 +107,24 @@ async fn lock_session() -> sqlx::PgConnection {
         .expect("a connection to hold an advisory lock on")
 }
 
+/// Take the advisory lock `key` on `session` with `try_lock`, asking again until
+/// it is free.
+///
+/// Not `pg_advisory_lock`, which waits inside a statement. A waiting statement
+/// is an open transaction, and an index build on `item` waits for those while
+/// it holds the table: a test that has this lock and wants the table alone
+/// (`triggers::begin_without_triggers`) would then wait for itself.
+async fn wait_for_lock(session: &mut sqlx::PgConnection, try_lock: &'static str, key: &str) {
+    while !sqlx::query_scalar::<_, bool>(try_lock)
+        .bind(key)
+        .fetch_one(&mut *session)
+        .await
+        .expect("ask for an advisory lock")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// A session advisory lock this process holds shared while any of its
 /// users runs, on one connection, so every copy of this binary on the
 /// database sees one holder per copy. A copy that needs the state alone takes
@@ -129,11 +147,12 @@ impl SharedAcrossProcesses {
         let mut held = self.held.lock().await;
         if held.0 == 0 {
             let mut session = lock_session().await;
-            sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))")
-                .bind(self.key)
-                .execute(&mut session)
-                .await
-                .expect("pg_advisory_lock_shared");
+            wait_for_lock(
+                &mut session,
+                "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))",
+                self.key,
+            )
+            .await;
             held.1 = Some(session);
         }
         held.0 += 1;
@@ -202,11 +221,12 @@ async fn cache_turn_read() -> CacheTurn {
 async fn cache_turn_write() -> CacheTurn {
     let write = CACHE_TURN.write().await;
     let mut session = lock_session().await;
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-        .bind(CACHE_READERS.key)
-        .execute(&mut session)
-        .await
-        .expect("pg_advisory_lock");
+    wait_for_lock(
+        &mut session,
+        "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+        CACHE_READERS.key,
+    )
+    .await;
     CacheTurn {
         _read: None,
         _write: Some(write),
