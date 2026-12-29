@@ -135,12 +135,25 @@ not need one ([docs/docker-development.md](docs/docker-development.md#the-databa
 
 The database does not have to be fresh, and you do not have to migrate it:
 `createdb trovato_test`, point `DATABASE_URL` at it, and `cargo test --all` does
-the rest. Running the suite twice against that same database has to pass too —
-CI runs each shard's targets twice for exactly that reason — so a test owns
-whatever it creates. Give fixtures unique names (`common::username`), make roles
+the rest. Running the suite twice against that same database has to pass too, so a
+test owns whatever it creates. CI runs each shard's targets twice on `main` for
+exactly that reason; most pull requests run them once
+([docs/testing-ci.md](docs/testing-ci.md#one-pass)), so a test that cannot run
+again may show only after the merge. Give fixtures unique names (`common::username`), make roles
 with `common::create_test_role` so they are removed again, and register anything
 else that outlives the test with `common::defer_cleanup` at the point you create
 it rather than at the bottom of the body, where a failing assertion skips it.
+
+### Push once
+
+A push to a branch with an open pull request cancels the CI run that is going and
+starts another, about 350 to 550 job minutes on runners every open pull request
+shares. On 2026-12-29, 21 of 54 pull request runs were cancelled, most of them by
+a newer push. So run the checks your change touches on your own machine first,
+gather the fixes, and push them together. When a run is red, read every failure in
+it before you push a fix: the next run finds nothing the first had not already
+shown. Do not push only to save work; commit locally, or push to a branch without
+a pull request.
 
 ## Changelog entries
 
