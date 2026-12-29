@@ -1186,11 +1186,15 @@ case "$1 $2" in
     esac ;;
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
   "get secret") printf token | openssl base64 -A ;;
+  "logs job/check-"*) cat "$s/check-says" ;;
+  "logs job/version-"*) cat "$s/version-says" ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
     if [ "$3" = - ]; then
-      name=$(sed -nE 's/^  name: //p' | head -n 1)
-      case "$name" in mail-*) broken="$s/fail-mail" ;; *) broken="$s/fail" ;; esac
+      manifest=$(cat)
+      name=$(sed -nE 's/^  name: //p' <<< "$manifest" | head -n 1)
+      log "$name runs $(sed -nE 's/^ *command: //p' <<< "$manifest")"
+      case "$name" in mail-*) broken="$s/fail-mail" ;; check-*) broken="$s/fail-check" ;; version-*) broken="$s/fail-version" ;; *) broken="$s/fail" ;; esac
       if [ -e "$broken" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
       log "applied job $name"
     else
@@ -1205,6 +1209,7 @@ case "$1 $2" in
     [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
     case "$*" in
       *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *rollback-floor*) cat "$s/floor" 2>/dev/null || true ;;
       *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
       *jsonpath*) cat "$s/image" ;;
     esac ;;
@@ -1213,6 +1218,7 @@ case "$1 $2" in
     for a in "${@:3}"; do
       case "$a" in
         trovato.io/previous-image=*) echo "${a#*=}" > "$s/previous" ;;
+        trovato.io/rollback-floor=*) echo "${a#*=}" > "$s/floor" ;;
         trovato.io/rolling-back-from=*) echo "${a#*=}" > "$s/from"; log "rolling back from ${a#*=}" ;;
         trovato.io/rolling-back-from-) rm -f "$s/from" ;;
       esac
@@ -1227,7 +1233,8 @@ chmod +x "$WORK/dep/bin/kubectl"
 # No real waits: a Job that never finishes fails in a moment, not 15 minutes.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
 mkdir -p "$WORK/dep/sites/site" "$WORK/dep/state"
-printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
+printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  backoffLimit: 3\n  image: ${IMAGE}\n  command: ["./trovato", "migrate"]\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
+echo "Rollback floor: none" > "$WORK/dep/state/check-says"
 printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/site/50-deployment.yaml"
 V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -1245,6 +1252,7 @@ expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh site
 expect "deploy: the first release of a site" 0 dep deploy.sh site "$V1"
 dep_state first
 expect "deploy: the first release migrates, then applies the Deployment" 0 before "$WORK/dep/first" "log: applied job migrate-111111111111" "log: applied deployment"
+expect "deploy: the image is asked before it migrates" 0 before "$WORK/dep/first" 'log: check-111111111111 runs ["./trovato", "migrate", "--check"]' 'log: migrate-111111111111 runs ["./trovato", "migrate"]'
 has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
 has "deploy: the manifest names the image" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
 expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh site
@@ -1331,6 +1339,36 @@ expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
 has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
 has "deploy: and the manifest follows" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
 expect "deploy: a third run is refused" 1 dep rollback.sh site "$V1"
+
+# A release the schema may not take (one was skipped) stops the deploy before
+# anything changes; a rollback past a security release does too.
+touch "$WORK/dep/state/fail-check"
+expect "deploy: a skipped release is refused" 1 dep deploy.sh site "$V2"
+dep_state refused
+has "deploy: and leaves the running image" "$WORK/dep/refused" "image: $V1"
+expect "deploy: and migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/refused"
+rm "$WORK/dep/state/fail-check"
+expect "floor: with none recorded, a rollback asks the image nothing" 1 grep -q "version-" "$WORK/dep/finished"
+echo "Rollback floor: 1.9.0" > "$WORK/dep/state/check-says"
+expect "floor: a security release deploys" 0 dep deploy.sh site "$V3"
+expect "floor: and is recorded on the Deployment" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"
+dep_state floor
+echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
+expect "floor: a rollback to the release before it is refused" 1 dep rollback.sh site
+expect "floor: and says what to do instead" 0 grep -q "deploy.sh" "$WORK/out"
+dep_state below
+has "floor: and leaves the running image" "$WORK/dep/below" "image: $V3"
+expect "floor: and changes nothing" 1 grep -qE "log: (set image|cost|rolling back)" "$WORK/dep/below"
+expect "floor: so is one to a named image" 1 dep rollback.sh site "$V2"
+echo "no such file" > "$WORK/dep/state/version-says"
+expect "floor: an image that does not say its release is refused" 1 dep rollback.sh site
+touch "$WORK/dep/state/fail-version"
+expect "floor: so is one that does not run" 1 dep rollback.sh site
+rm "$WORK/dep/state/fail-version"
+echo "trovato 1.10.0" > "$WORK/dep/state/version-says"
+expect "floor: a rollback to a release above it" 0 dep rollback.sh site
+dep_state above
+has "floor: runs that release" "$WORK/dep/above" "image: $V1"
 touch "$WORK/dep/state/stuck"
 dep rollback.sh site >/dev/null 2>&1 || true
 rm "$WORK/dep/state/stuck"

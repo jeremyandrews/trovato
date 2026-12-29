@@ -1586,6 +1586,172 @@ async fn binary_refuses_a_newer_incompatible_migration() {
 }
 
 // =============================================================================
+// The upgrade rule and the rollback floor
+// =============================================================================
+
+/// Record a completed run of `version`, as its own `trovato migrate` would.
+async fn add_release(pool: &PgPool, version: &str, rollback_floor: bool) {
+    sqlx::query(
+        "INSERT INTO trovato_release (version, applied_at, rollback_floor) VALUES ($1, 0, $2)",
+    )
+    .bind(version)
+    .bind(rollback_floor)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn recorded_releases(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar("SELECT version FROM trovato_release ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// `trovato serve` with `MIGRATE_ON_START` on, which must exit by itself:
+/// whether it succeeded, and its standard error.
+async fn serve_exits(url: &str) -> (bool, String) {
+    let work = TempDir::new("serve-exits");
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        command(&this_bin(), url, &work)
+            .args(["serve"])
+            .env("PORT", "0")
+            .output(),
+    )
+    .await
+    .expect("serve must exit")
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    (out.status.success(), stderr)
+}
+
+/// A schema several releases behind is migrated only with the servers stopped.
+/// Every way in refuses it otherwise, before anything is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_release_is_refused_and_nothing_is_applied() {
+    const OLD: &str = "0.1.0";
+    let db = ScratchDb::create("b552_skip").await;
+    let url = db.url();
+    // One migration is pending, so a run that is not refused shows.
+    let all: Vec<_> = trovato_kernel::db::migrator().iter().cloned().collect();
+    let pending = all
+        .iter()
+        .rfind(|m| !m.sql.as_str().contains("trovato_release"))
+        .unwrap()
+        .version;
+    let applied: Vec<_> = all
+        .iter()
+        .filter(|m| m.version != pending)
+        .cloned()
+        .collect();
+    let before = applied.len() as i64;
+    let mut lock = trovato_kernel::migrate::MigrationLock::acquire(db.pool())
+        .await
+        .unwrap();
+    trovato_kernel::migrate::run_kernel(
+        &mut lock,
+        &sqlx::migrate::Migrator::with_migrations(applied),
+    )
+    .await
+    .unwrap();
+    lock.release().await.unwrap();
+    add_release(db.pool(), OLD, false).await;
+
+    for args in [&["--check"][..], &[]] {
+        let (ok, _, stderr) = migrate(&this_bin(), &url, args, None).await;
+        assert!(!ok, "migrate {args:?} must refuse");
+        assert!(stderr.contains(OLD), "{stderr}");
+    }
+    let (ok, stderr) = serve_exits(&url).await;
+    assert!(!ok, "serve must refuse");
+    assert!(stderr.contains(OLD), "{stderr}");
+    assert_eq!(applied_versions(db.pool()).await, Some(before));
+    assert_eq!(recorded_releases(db.pool()).await, [OLD]);
+
+    // The flag stays within a major version.
+    let same_major = trovato_kernel::release::VERSION.starts_with("0.");
+    let (ok, _, _) = migrate(&this_bin(), &url, &["--check", "--servers-stopped"], None).await;
+    assert_eq!(ok, same_major, "migrate --check --servers-stopped");
+    assert_eq!(applied_versions(db.pool()).await, Some(before));
+    let (ok, _, _) = migrate(&this_bin(), &url, &["--servers-stopped"], None).await;
+    assert_eq!(ok, same_major, "migrate --servers-stopped");
+    if same_major {
+        assert_eq!(applied_versions(db.pool()).await, Some(before + 1));
+        assert_eq!(
+            recorded_releases(db.pool()).await,
+            [OLD, trovato_kernel::release::VERSION]
+        );
+    }
+}
+
+/// The schema belongs to a release once that release's migrations are all
+/// applied, whichever way they were, and not before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_is_recorded_only_once_it_is_complete() {
+    let db = ScratchDb::create("b552_record").await;
+    let url = db.url();
+    let plugins = TempDir::new("b552-plugins");
+    plugin_with_migration(&plugins, "b552_broken", "SELECT no_such_column;");
+    let (ok, _, _) = migrate(&this_bin(), &url, &[], Some(&plugins.0)).await;
+    assert!(!ok, "the plugin's migration fails");
+    assert_eq!(recorded_releases(db.pool()).await, Vec::<String>::new());
+
+    let mut server = Server::start(&this_bin(), &url, &[]).await;
+    server
+        .wait_for("/health/ready", 200, Duration::from_secs(60))
+        .await;
+    server.stop().await;
+    let own = trovato_kernel::release::VERSION;
+    assert_eq!(recorded_releases(db.pool()).await, [own], "by serve");
+
+    assert!(migrate(&this_bin(), &url, &[], None).await.0);
+    assert_eq!(recorded_releases(db.pool()).await, [own, own], "by migrate");
+}
+
+/// A binary older than a security release does not serve on its schema; that
+/// release itself does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_below_the_rollback_floor_is_not_ready() {
+    let db = ScratchDb::create("b552_floor").await;
+    let url = db.url();
+    migrated(&db).await;
+    add_release(db.pool(), trovato_kernel::release::VERSION, true).await;
+    add_release(db.pool(), "999.0.0", true).await;
+    // A later release that is no floor does not lift it.
+    add_release(db.pool(), "999.1.0", false).await;
+
+    let (ok, stderr) = serve_exits(&url).await;
+    assert!(!ok, "serve must refuse");
+    assert!(stderr.contains("999.0.0"), "{stderr}");
+
+    let mut server = Server::start(&this_bin(), &url, &[("MIGRATE_ON_START", "false")]).await;
+    server
+        .wait_for("/health/live", 200, Duration::from_secs(60))
+        .await;
+    server
+        .wait_for_log("999.0.0", Duration::from_secs(30))
+        .await;
+    assert_eq!(server.status("/health/ready").await, Some(503));
+    // Two more looks at the schema, which say nothing new.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let errors = strip_ansi(&server.log.lock())
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("999.0.0"))
+        .count();
+    assert_eq!(errors, 1, "{}", server.log.lock());
+
+    sqlx::query("DELETE FROM trovato_release WHERE version = '999.0.0'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    server
+        .wait_for("/health/ready", 200, Duration::from_secs(60))
+        .await;
+    server.stop().await;
+}
+
+// =============================================================================
 // Probes
 // =============================================================================
 
@@ -2323,6 +2489,12 @@ async fn previous_release_serves_on_this_schema() {
     let (ok, out, _) = migrate(&this_bin(), &url, &[], None).await;
     assert!(ok, "this branch's migrate");
     println!("this branch's trovato migrate: {}", out.trim());
+    // Whether the old code works on this schema is the question here, also for a
+    // security release, whose rollback floor would keep it from starting.
+    sqlx::query("UPDATE trovato_release SET rollback_floor = false")
+        .execute(db.pool())
+        .await
+        .unwrap();
     let mut current = Server::start(&this_bin(), &url, &[("MIGRATE_ON_START", "false")]).await;
     current
         .wait_for("/health/ready", 200, Duration::from_secs(120))
@@ -2408,6 +2580,73 @@ async fn previous_release_serves_on_this_schema() {
     assert_eq!(login.status().as_u16(), 200, "login on the previous binary");
     println!("previous binary: POST /user/login/json -> 200");
     old.stop().await;
+}
+
+/// A site of an older release (`TROVATO_PREVIOUS_BIN`), stopped and then
+/// upgraded in one step past the releases between, still serves its content.
+///
+/// Skips unless `TROVATO_PREVIOUS_BIN` is set; CI's daily `upgrade` job sets it
+/// to the first release of the current major version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_site_skips_releases_and_keeps_its_content() {
+    let Some(old) = std::env::var_os("TROVATO_PREVIOUS_BIN").map(PathBuf::from) else {
+        eprintln!("TROVATO_PREVIOUS_BIN not set; skipping the upgrade test");
+        return;
+    };
+    let old_root = PathBuf::from(std::env::var_os("TROVATO_PREVIOUS_ROOT").unwrap());
+    let db = ScratchDb::create("b552_upgrade").await;
+    let url = db.url();
+
+    let old_plugins = old_root.join("plugins");
+    assert!(migrate(&old, &url, &[], Some(&old_plugins)).await.0);
+    let work = TempDir::new("upgrade-generate");
+    let generated = command(&old, &url, &work)
+        .args(["generate", "--items", "3", "--users", "1", "--tags", "2"])
+        .args(["--admin-password", "upgrade-admin-password"])
+        .output()
+        .await
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let posts: Vec<(uuid::Uuid, String)> =
+        sqlx::query_as("SELECT id, title FROM item WHERE type = 'blog' AND status = 1")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+    assert!(!posts.is_empty());
+
+    let templates = old_root.join("templates");
+    let statics = old_root.join("static");
+    let old_env = [
+        ("TEMPLATES_DIR", templates.to_str().unwrap()),
+        ("STATIC_DIR", statics.to_str().unwrap()),
+    ];
+    serves_posts(&old, &url, &old_env, &posts).await;
+
+    let new_plugins = repo_root().join("plugins");
+    let (ok, out, _) = migrate(
+        &this_bin(),
+        &url,
+        &["--servers-stopped"],
+        Some(&new_plugins),
+    )
+    .await;
+    assert!(ok, "migrate --servers-stopped");
+    serves_posts(&this_bin(), &url, &[], &posts).await;
+    println!("upgraded, and all content served: {}", out.trim());
+}
+
+/// `bin` serves every one of `posts` at its own address, with its title.
+async fn serves_posts(bin: &Path, url: &str, env: &[(&str, &str)], posts: &[(uuid::Uuid, String)]) {
+    let mut server = Server::start(bin, url, env).await;
+    server
+        .wait_for("/health/ready", 200, Duration::from_secs(120))
+        .await;
+    for (id, title) in posts {
+        let (status, body) = server.get(&format!("/item/{id}"), &[]).await.unwrap();
+        assert_eq!(status, 200, "{title}");
+        assert!(body.contains(title.as_str()), "{title} is not on its page");
+    }
+    server.stop().await;
 }
 
 /// The kernel migrations in this tree named `_incompatible_` that the
