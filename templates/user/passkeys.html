@@ -10,9 +10,19 @@
         {{ t(s="You can register more than one, so losing a single device does not lock you out.") }}
     </p>
 
+    {% if held %}
+    <div class="notice notice--warn notice--spaced" role="status">
+        {{ t(s="One of your roles requires a second factor. Register a passkey here to continue.") }}
+        {% if webauthn_available and passkey_address %}{{ t(s="Passkeys work at {address}.", address=passkey_address) }}{% endif %}
+        <a href="{{ language_prefix }}/user/two-factor">{{ t(s="Use an authenticator app instead") }}</a>
+    </div>
+    {% endif %}
+
     <div id="passkey-message" class="account-page__message" role="status" hidden></div>
 
-    {% if not webauthn_available %}
+    {% if held and not webauthn_available %}
+    <div class="notice notice--warn notice--spaced">{{ t(s="Passkeys do not work at this address.") }}</div>
+    {% elif not webauthn_available %}
     <div class="notice notice--warn notice--spaced">
         {{ t(s="Passkeys aren't available on this site.") }}
         {{ t(s="It's reached by IP address, and browsers only allow passkeys on a secure address (HTTPS or a hostname).") }}
@@ -67,15 +77,20 @@
                     {% if credential.last_used_at %}{{ credential.last_used_at }}{% else %}{{ t(s="never") }}{% endif %}
                 </td>
                 <td class="account-table__actions account-table__actions--nowrap">
+                    {% if not held %}
                     <button type="button" class="passkey-rename account-row-button"
                             data-id="{{ credential.id }}">{{ t(s="Rename") }}</button>
                     <button type="button" class="passkey-revoke account-row-button"
-                            data-id="{{ credential.id }}">{{ t(s="Remove") }}</button>
+                            data-id="{{ credential.id }}"{% if kept_for_a_role == credential.id %} disabled{% endif %}>{{ t(s="Remove") }}</button>
+                    {% endif %}
                 </td>
             </tr>
         {% endfor %}
         </tbody>
     </table>
+    {% if kept_for_a_role %}
+    <p class="text-muted">{{ t(s="One of your roles requires a second factor, and this passkey is your only one, so it cannot be removed. Add another passkey or an authenticator app first.") }}</p>
+    {% endif %}
     {% else %}
     <p class="text-faint">{{ t(s="No passkeys registered yet.") }}</p>
     {% endif %}
@@ -92,6 +107,7 @@
     </div>
     {% endif %}
 
+    {% if not held %}
     {# ── Passwordless ────────────────────────────────────────────────────── #}
     <h2 class="account-page__section">{{ t(s="Password") }}</h2>
     {% if has_password %}
@@ -112,6 +128,7 @@
     {% endif %}
 
     <p class="account-page__back"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
+    {% endif %}
 </div>
 
 {# The page's script (rename, revoke, remove the password, register) is

@@ -49,7 +49,7 @@ Every one of these holds a machine name, never a label.
 | Tile visibility `roles` | `tile.visibility` |
 | The roles a request's user holds | `UserContext::roles`, so a plugin's `tap` input |
 | A site's implicit roles | `models/role.rs` `site_assignments` |
-| Config files | `role.<id>.yml` carries `machine_name` and `label` |
+| Config files | `role.<id>.yml` carries `machine_name`, `label` and, since B353, `requires_second_factor`, which an import keeps as stored when the file does not say |
 | `trovato user role-add` and `roles` | the CLI takes and prints machine names |
 | `trovato import` user files | a user's `roles` are machine names |
 
