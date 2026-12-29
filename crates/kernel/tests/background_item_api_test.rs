@@ -51,7 +51,7 @@ const GROUPS: &str = "test_item_background_groups";
 const FIXTURE_LOCK: i64 = 0x0040_0000_0001;
 
 /// The pool size each app in this file runs with; see [`app_with`].
-const APP_MAX_CONNECTIONS: u32 = 8;
+const APP_MAX_CONNECTIONS: u32 = 4;
 
 /// Copy the fixture into a fresh directory as plugin `name`, optionally
 /// without the `item_background` line, and return the directory.
@@ -169,10 +169,11 @@ async fn app_with(name: &'static str, item_background: bool) -> TestApp {
     let dir = fixture_dir(name, item_background);
     let plugins = dir.clone();
     // Every test in this file keeps its own app alive at once, in one process
-    // under libtest. At the harness default of 25 connections each, six apps
-    // ask CI's Postgres (100 clients) for more than it has, and the last app to
-    // start times out. Each app here runs one step at a time, so a few
-    // connections are plenty.
+    // under libtest, and the flake gate runs two such processes at once. CI's
+    // Postgres has 100 connections and keeps 3 of them for a superuser, which
+    // no test is: at 8 connections each, the two processes asked for 107 and
+    // the last app to start timed out. Each app here runs one step at a time,
+    // so a few connections are plenty.
     let app = TestApp::with_config(move |config| {
         config.plugins_dirs = vec![plugins];
         config.database_max_connections = APP_MAX_CONNECTIONS;
