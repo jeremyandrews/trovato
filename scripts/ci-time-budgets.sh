@@ -50,9 +50,9 @@
 # `again.txt` and `again.tests` have their times), and that run is its second
 # pass, so it is judged by the faster of the two like every target on `main`.
 # `two_passes` builds that second pass, and every gate reads the result as it
-# reads a shard that ran both. The suite gate alone allows for the error of a
-# single pass (ONE_PASS_ERROR): it runs after the shards, with no database to
-# run anything again on.
+# reads a shard that ran both. When every target ran again, that run is a second
+# pass whole, and `again.time` is its time. The suite gate runs after the shards,
+# with no database to run anything again on, and holds the same ceiling.
 #
 # The calibration of a target is `1 - scale + scale * index`: the index is
 # the shard's runner index, the median of measured time over weight of its
@@ -162,7 +162,15 @@ two_passes() {
       END { for (k in want) if ((k in had) && !(k in got)) { printf "::error::report %s has no time for %s, which was to run again\n", name, k > "/dev/stderr"; exit 1 } }' \
       "$d/pass-1.$f" "$d/again.$f" > "$o/pass-2.$f" || exit 1
   done
-  # What is not a target's own time, and each target's, as in the first pass.
+  # Every target ran again: the seconds that run took, as they were.
+  if awk -v list="$again" '
+    BEGIN { while ((getline line < list) > 0) want[line] = 1 }
+    NF && !($1 in want) { exit 1 }' "$d/pass-1.txt"; then
+    seconds "$d/again.time" > /dev/null || exit 1
+    cp "$d/again.time" "$o/pass-2.time"
+    return
+  fi
+  # Else what is not a target's own time, as in the first pass, and each target's.
   awk -v out="$o/pass-2.txt" -v first="$d/pass-1.txt" '
     BEGIN {
       while ((getline line < out) > 0) { n = split(line, c, " "); b += c[n] }
@@ -583,12 +591,11 @@ EOF
 
 cmd_suite() {
   [ "$#" -gt 0 ] || die "usage: $0 suite <dir>..."
-  local base tol d r total=0 wall=0 n=0 ones=0 ceiling pct
+  local base tol d r total=0 wall=0 n=0 ceiling pct
   base=$(baseline); tol=$(budget suite_tolerance)
   echo "each shard's test time over both passes, and its runner index against .config/ci-test-weights.txt:"
   for d in "$@"; do
     n=$((n + 1))
-    if one_pass "$(raw_dir "$d")"; then ones=$((ones + 1)); fi
     note_one_pass "$d" | sed "s/^/  shard $n ran /"
     d=$(dir "$d") || exit 1
     r=$(runner "$d") || exit 1
@@ -600,14 +607,6 @@ cmd_suite() {
   ceiling=$(awk -v b="$base" -v t="$tol" 'BEGIN { printf "%d", b * (1 + t / 100) }')
   pct=$(awk -v a="$total" -v b="$base" 'BEGIN { printf "%+.1f", (a - b) * 100 / b }')
   echo "the suite: ${total} s of normalized test time over $# shard(s), ${pct}% against the ${base} s baseline (fails over ${ceiling} s, ${tol}% over); its integration passes took ${wall} s of wall time"
-  # Over on single passes by no more than they misread it: the two passes this
-  # run did not make could have it under, so it is said and not failed. The
-  # ceiling is the same, and a run of both passes is held to it exactly.
-  if [ "$ones" -gt 0 ] && [ "$total" -gt "$ceiling" ] \
-    && awk -v t="$total" -v c="$ceiling" -v e="$ONE_PASS_ERROR" 'BEGIN { exit !(t <= c * (1 + e / 100)) }'; then
-    echo "::warning::the suite's tests took ${total} s of normalized test time, over the ${ceiling} s ceiling by less than the ${ONE_PASS_ERROR}% a run of one pass can be off (${ones} of $# shard(s) ran one). Not failed here: the next run of both passes measures it. If this change adds test time worth having, add a \`suite\` line to .config/ci-budgets.txt, which also makes this pull request run both."
-    return
-  fi
   if [ "$total" -gt "$ceiling" ]; then
     FAILED=0
     gate_fail "the suite's tests took ${total} s of normalized test time, ${pct}% over the ${base} s baseline in .config/ci-budgets.txt. Make the new or slower tests faster, or, if the time is worth it, add a line under the last \`suite\` line there: suite ${total} | <date and run>: <why the added time is worth it>"
@@ -694,8 +693,9 @@ cmd_fit() {
 
 # over <dir> <shard number>: the targets a gate would fail on the shard's only pass. The gates
 # run as they are, with OVER set so that being over is their output and not
-# their failure; anything else that stops one still fails here. Each line of
-# theirs starts with the target it is about.
+# their failure; anything else that stops one still fails here. Each error of
+# theirs starts with the target it is about, and one that names no target of
+# the shard fails here too, so a reworded error cannot lose a run.
 cmd_over() {
   [ "$#" -eq 2 ] || die "usage: $0 over <dir> <shard number>"
   local d o
@@ -713,18 +713,16 @@ cmd_over() {
   { cmd_target "$o/pass-1.tests" "$o/pass-2.tests"; } > "$TMP/over.target"
   { REPORT_ONLY="" cmd_drift "$o"; } > "$TMP/over.drift"
   OVER_BUDGET=report "$ROOT/scripts/ci-slow-tests.sh" "$o/pass-1.tests" "$o/pass-2.tests" > "$TMP/over.slow"
-  sed -n 's/^::error:://p' "$TMP/over.target" "$TMP/over.drift" "$TMP/over.slow" \
-    | awk '$1 ~ /^[^:]+::[^:]+$/ && $2 != "" { print $1 }' | sort -u
+  awk -v first="$o/pass-1.txt" '
+    BEGIN { while ((getline line < first) > 0) { split(line, c, " "); ran[c[1]] = 1 } }
+    !sub(/^::error::/, "") { next }
+    ($1 in ran) { print $1; next }
+    { print "::error::" $0 > "/dev/stderr"; bad = 1 }
+    END { exit bad }' "$TMP/over.target" "$TMP/over.drift" "$TMP/over.slow" | sort -u
 }
 
 [ "$#" -ge 1 ] || { sed -n '3,42p' "$0" >&2; exit 2; }
 OVER=""
-# How far off a run of single passes can read the suite, in percent. Replayed on
-# the 75 newest green runs of both passes on 2026-12-29, their first passes
-# counted twice read -0.46 to +1.64% off the two (mean +0.44, deviation 0.48:
-# the first pass meets a cold machine), while every shard, target, slow test
-# and drift verdict stayed the same (docs/testing-ci.md, "One pass").
-ONE_PASS_ERROR=2
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 FAILED=0

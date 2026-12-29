@@ -11,7 +11,7 @@ a theme the pull request did not check, or in a test's second run, can show
 there first.
 
 The time budgets keep their limits. A shard that ran once is measured with its one
-pass counted twice, and a target over a budget runs again so that one slow run
-fails nobody. `AGENTS.md` and `CONTRIBUTING.md` now ask for one push of gathered
+pass counted twice, and a test or target over its budget runs again before it
+is judged. `AGENTS.md` and `CONTRIBUTING.md` now ask for one push of gathered
 fixes, since each push cancels the running CI and starts another. See
 `docs/testing-ci.md`.

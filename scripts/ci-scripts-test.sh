@@ -722,11 +722,11 @@ expect "one pass, suite: four shards at the baseline pass" 0 sb suite "$WORK"/u/
 tb_has "one pass, suite: each pass counted twice" "the suite: 240 s of normalized test time"
 tb_has "one pass, suite: and it says so" "shard 4 ran one pass, counted twice"
 mkonesuite "$WORK/u/one2" 5 5 new_test 7.5
-expect "one pass, suite: 255 s, over the ceiling by less than one pass can be off, warns" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one2
-tb_has "one pass, suite: in as many words" "::warning::the suite's tests took 255 s of normalized test time, over the 252 s ceiling"
-expect "one pass, suite: the same 255 s over two passes fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+expect "one pass, suite: 255 s is over the 252 s ceiling and fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one2
+tb_has "one pass, suite: in as many words" "::error::the suite's tests took 255 s of normalized test time"
+expect "one pass, suite: as the same 255 s over two passes does" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
 mkonesuite "$WORK/u/one3" 5 5 new_test 10
-expect "one pass, suite: 260 s, over by more, fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
+expect "one pass, suite: 260 s fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
 echo trovato-kernel::new_test > "$WORK/u/one3/again.list"; echo "trovato-kernel::new_test 1" > "$WORK/u/one3/again.txt"; cp "$WORK/u/one3/again.txt" "$WORK/u/one3/again.tests"
 expect "one pass, suite: a target that ran again counts both its runs" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
 tb_has "one pass, suite: 10 and 1 s" "the suite: 251 s of normalized test time"
@@ -741,6 +741,7 @@ for t in $ONLY; do
   echo "trovato-kernel::$t $AGAIN" >> "$TIMINGS_FILE"
   [ "$t" = "${EMPTY:-}" ] || echo "trovato-kernel::$t the test $AGAIN" >> "$TEST_TIMINGS_FILE"
 done
+[ -z "${PASS_TIME_FILE:-}" ] || echo "${AGAIN_TIME:-300}" > "$PASS_TIME_FILE"
 exit "${STUB_EXIT:-0}"
 STUB
 chmod +x "$WORK/shard-stub"
@@ -762,6 +763,43 @@ expect "run again: and settles nothing, so the budgets fail too" 1 ttarget "$O"
 export AGAIN=10
 fresh 700 20; expect "run again: a shard over its own budget" 0 rerun
 has "run again: runs every target" "$WORK/out" "ONLY=a_test b_test small_test "
+# The second run of a whole shard is judged by the time it took: 400 s of it,
+# with the same tests as the 700 s one, is 1100 s; 650 s is 1350 s.
+fresh 700 20; AGAIN_TIME=400 expect "run again: a shard over its budget once" 0 rerun
+expect "run again: then under it with the faster run passes" 0 tb shard "$O" 1
+tb_has "run again: by its own time" "pass 2: 400 s"
+rm -f "$O/again.time"; expect "run again: a whole second run without its time fails" 1 tb shard "$O" 1
+tb_has "run again: and names it" "again.time is missing or empty"
+fresh 700 20; AGAIN_TIME=650 expect "run again: a shard over its budget twice" 0 rerun
+expect "run again: fails the shard budget" 1 tb shard "$O" 1
+tb_has "run again: by its own time too" "this shard spent 1350 s normalized"
+fresh 700 20; AGAIN_TIME=1400 expect "run again: a shard whose second run is the slow one" 0 rerun
+expect "run again: fails the wall ceiling" 1 tb shard "$O" 1
+tb_has "run again: with both runs' own times" "took 2100 s of wall time, over the 2000 s wall ceiling"
+# Each gate alone asks for its target, by its own words.
+alone() { # alone <gate> <target> <seconds>...: a target over that gate's budget only, one test per <seconds>
+  local gate=$1 t=$2 s sum=0; shift 2
+  fresh 500 20
+  for f in txt tests; do grep -v "::$t " "$O/pass-1.$f" > "$O/next"; mv "$O/next" "$O/pass-1.$f"; done
+  for s in "$@"; do sum=$((sum + s)); echo "trovato-kernel::$t test_$s $s" >> "$O/pass-1.tests"; done
+  echo "trovato-kernel::$t $sum" >> "$O/pass-1.txt"
+  : > "$O/again.list"
+  for g in "slow:tslow $O" "target:ttarget $O" "drift:tb drift $O"; do
+    want=0; [ "${g%%:*}" != "$gate" ] || want=1
+    # shellcheck disable=SC2086 # the gate and its arguments
+    expect "run again, $gate alone: the ${g%%:*} budget ends $want" "$want" ${g#*:}
+  done
+  rm "$O/again.list"
+  expect "run again, $gate alone: runs" 0 rerun
+  has "run again, $gate alone: its target" "$WORK/out" "ONLY=$t "
+}
+alone slow big_test 35
+alone target a_test 16 15
+alone drift small_test 7
+# An error that names no target of the shard is not dropped.
+echo "nonsense" > "$WORK/bad-allow.txt"
+fresh 500 20; expect "run again: a budget error about no target fails" 1 env SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/bad-allow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
+tb_has "run again: and is shown" "malformed line in .config/slow-tests.txt"
 fresh 700 20; echo "trovato-kernel::empty_test 0.00" >> "$O/pass-1.txt"
 expect "run again: a shard with a target of no tests" 0 env EMPTY=empty_test SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
 expect "run again: which no budget misses" 0 ttarget "$O"
@@ -1039,7 +1077,7 @@ theme_list "in the order of their names, each once" "$TWO" '["cronaca","foglio"]
 theme_list "all is every theme" "$ALL4" '[]' all success
 theme_list "a list from a changes job that failed is every theme" "$ALL4" '[]' "$TWO" failure
 theme_list "no changes job, as on main, is every theme" "$ALL4" '[]' "" skipped
-for odd in "" none true pietra '[]' '{}' '"pietra"' '["pietra"' '["pietra",1]' '["pietra","gone"]' '["not-a-theme"]' '["pietra"] ["foglio"]' '["../themes/pietra"]'; do
+for odd in "" none true pietra '[]' '{}' '"pietra"' '["pietra"' '["pietra",1]' '["pietra","gone"]' '["not-a-theme"]' '["pietra"] ["foglio"]' 'null ["pietra"]' '["pietra"] 1' '["pietra"] junk' '["../themes/pietra"]'; do
   theme_list "an answer of '$odd' is every theme" "$ALL4" '[]' "$odd" success
 done
 mkdir -p "$WORK/none"

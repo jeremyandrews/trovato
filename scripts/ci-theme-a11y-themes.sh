@@ -27,15 +27,13 @@ all=$(jq -nc '$ARGS.positional | sort' --args "${names[@]}")
 
 chosen=""
 if [ "$changes" = success ] && [ "$rule" != all ]; then
-  chosen=$(jq -ce --argjson all "$all" '
-    select(type == "array" and length > 0 and all(.[]; type == "string") and (. - $all) == []) | unique' \
+  # Slurped, so that one value and no other, readable or not, is an answer.
+  chosen=$(jq -ces --argjson all "$all" '
+    select(length == 1) | .[0] | select(type == "array" and length > 0 and all(.[]; type == "string") and (. - $all) == []) | unique' \
     <<< "$rule" 2> /dev/null) || chosen=""
-  # One answer, not several values one after the other.
-  case "$chosen" in
-    '' | *$'\n'*)
-      echo "::warning::the themes to check could not be read from the answer of the job Which checks this change needs; every theme is checked" >&2
-      chosen="" ;;
-  esac
+  if [ -z "$chosen" ]; then
+    echo "::warning::the themes to check could not be read from the answer of the job Which checks this change needs; every theme is checked" >&2
+  fi
 fi
 echo "themes=${chosen:-$all}"
 echo "left=$(jq -nc --argjson all "$all" --argjson chosen "${chosen:-$all}" '$all - $chosen')"

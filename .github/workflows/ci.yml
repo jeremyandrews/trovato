@@ -1185,10 +1185,11 @@ jobs:
       # every open pull request shares. Now it runs on every push to `main` and
       # every dispatched run, and on a pull request that touches the shared
       # fixture or the CI itself (crates/ci-tools/src/changed_jobs.rs). The
-      # Flake gate still repeats each test a pull request adds or changes on one
-      # database, and the nightly flake hunt runs both passes. What can now show
+      # Flake gate still runs each test a pull request adds or changes two at a
+      # time on one database, up to 20 times (docs/testing-ci.md, "The flake
+      # gate"), and the nightly flake hunt runs both passes. What can now show
       # only after a merge is a change to the kernel that breaks an old test's
-      # second run.
+      # second run, or a test too slow for the gate to repeat.
       - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         id: pass2
         if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}

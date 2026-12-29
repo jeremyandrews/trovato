@@ -640,19 +640,41 @@ mod tests {
         );
     }
 
+    /// The demo site of the theme `name`, its own or the nearest base's. `None`
+    /// when no theme on that chain has one, a chain that loops included.
+    fn demo_site(root: &Path, themes: &[Theme], name: &str) -> Option<String> {
+        let mut name = name.to_string();
+        // A chain visits each theme once at most.
+        for _ in themes {
+            let manifest = manifest_in(&root.join("themes").join(&name)).unwrap();
+            if let Some(site) = text_of(&manifest, "demo_site") {
+                return Some(site);
+            }
+            name = text_of(&manifest, "base")?;
+        }
+        None
+    }
+
+    #[test]
+    fn themes_built_on_each_other_have_no_demo_site() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, base) in [("a", "b"), ("b", "a"), ("own", "own")] {
+            let theme = dir.path().join("themes").join(name);
+            std::fs::create_dir_all(&theme).unwrap();
+            std::fs::write(theme.join("theme.toml"), format!("base = \"{base}\"\n")).unwrap();
+        }
+        let themes = themes_in(dir.path()).unwrap();
+        for name in ["a", "own"] {
+            assert_eq!(demo_site(dir.path(), &themes, name), None, "{name}");
+        }
+    }
+
     #[test]
     fn the_standing_themes_exist_on_two_demo_sites() {
         let root = crate::paths::repo_root();
         let themes = themes_in(&root).unwrap();
         let site = |name: &str| {
-            let mut name = name.to_string();
-            loop {
-                let manifest = manifest_in(&root.join("themes").join(&name)).unwrap();
-                if let Some(site) = text_of(&manifest, "demo_site") {
-                    return site;
-                }
-                name = text_of(&manifest, "base").expect("a theme with no demo site has a base");
-            }
+            demo_site(&root, &themes, name).expect("a standing theme or a base of it has a site")
         };
         for name in STANDING_THEMES {
             assert!(themes.iter().any(|t| t.name == *name), "themes/{name}");

@@ -149,8 +149,9 @@ change can affect it (B575bv, B575bx). The job *Which checks this change needs*
 (`changes` in `ci.yml`) decides, from the files the pull request's merge commit
 changes, by the rule in `crates/ci-tools/src/changed_jobs.rs`, and its summary
 gives the reasons. A list of files that cannot be read, is empty, or holds fewer
-files than the pull request says it changes runs all three, and so does a failure
-of that job. The job runs on pull requests alone: a push to `main` and a
+files than the pull request says it changes runs all three. When that job fails,
+Coverage and every theme run; the Test shards do not read it, and each asks the
+same rule itself ([One pass](#one-pass)). The job runs on pull requests alone: a push to `main` and a
 dispatched run always run everything, and the nightly run always runs the theme
 checks on every theme (it has never run Coverage). Every other job runs on every
 pull request as before, the administration's accessibility checks and their
@@ -243,8 +244,9 @@ nothing in waiting when it was added, and two to three minutes a shard; by
 2026-12-29 it was six to ten minutes on each of six runners that every open
 pull request shares. `main` still runs both passes, and so do a dispatched run and a
 pull request that touches the fixture or the CI. On the others, the Flake gate
-repeats each test the pull request adds or changes on one database ([The flake
-gate](#the-flake-gate)), and the nightly [flake hunt](#the-flake-hunt) runs both
+runs each test the pull request adds or changes on one database, two copies at
+once and 20 times when its time budget allows, at least once when it does not
+([The flake gate](#the-flake-gate)), and the nightly [flake hunt](#the-flake-hunt) runs both
 passes of every test. To have both passes on a branch, dispatch CI on it:
 `gh workflow run ci.yml --ref <branch> -f runs=0`.
 
@@ -260,20 +262,19 @@ In that mode every limit is the same, and:
   again on the same database (the step *Run again what is over a budget*,
   `scripts/ci-rerun-over-budget.sh`), and is then judged by the faster of its
   two runs, like every target on `main`. A shard over its own budget runs
-  every target again. A target that fails when it runs again fails the shard;
+  every target again, and that run's own time is its second pass's. A target that fails when it runs again fails the shard;
 - the suite gate, which runs after the shards and has no database to run
-  anything again on, warns instead of failing when the suite is over its ceiling
-  by less than a single pass can misread it, 2% (`ONE_PASS_ERROR` in
-  `scripts/ci-time-budgets.sh`). Further over fails, and a run of both passes is
-  held to the ceiling itself. Adding a `suite` line changes `.config/`, so that
-  pull request runs both.
+  anything again on, holds the single passes, counted twice, to the same
+  ceiling. A `suite` line for added test time changes `.config/`, so that pull
+  request runs both.
 
-The 2% was measured on 2026-12-29 on the 75 newest green runs of both passes, by
+This was measured on 2026-12-29 on the 75 newest green runs of both passes, by
 giving the gates each run's first pass alone. Every shard, target, slow test and
 drift verdict stayed what the two passes gave. The suite read from 0.46% under to
 1.64% over the two passes, 0.44% over on average, because the first pass meets a
 cold machine; one run in the 75, at 5503 s against a ceiling of 5532 s, would
-have failed for it.
+have failed for it. When a pull request that adds no test time fails the suite
+gate by that little, dispatch both passes on the branch to see which it is.
 
 The weights come from runs on `main` alone, and a shard of one pass is refused
 there too (`scripts/ci-complete-timings.sh`).
