@@ -3352,7 +3352,7 @@ echo '{"total_count":46,"jobs":[{"name":"Test (shard 1/6)","conclusion":"failure
 echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
 expect "wait: --sha with a push run cancelled after its jobs started fails" 1 wait_prebuilt --sha abc123 push,workflow_dispatch
 says "wait: and says it was cancelled" "::error::CI run 77 was cancelled"
-if grep -q "none failed" "$WORK/out"; then fail "wait: and does not say that no test failed"; else pass "wait: and does not say that no test failed"; fi
+if grep -qiE "no test (ran|failed)" "$WORK/out"; then fail "wait: and does not say that no test failed"; else pass "wait: and does not say that no test failed"; fi
 
 # --or-build: the Flake gate's wait for the binaries other jobs built. An
 # artifact it cannot have is the gate's cue to build them, never an error.
