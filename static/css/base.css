@@ -1236,6 +1236,8 @@ pre .tok-comment { color: var(--code-comment); }
     margin-bottom: 0;
 }
 
+.two-factor__qr svg { max-width: 100%; height: auto; }
+
 /* Sessions, passkeys and tokens lists. */
 .account-table {
     width: 100%;

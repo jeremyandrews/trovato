@@ -34,7 +34,7 @@ account; the content importer keeps each record's own author.
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart), calling its `tap_enable` (after its pending migrations, and `tap_install` on a first enable) or `tap_disable`. A failed `tap_enable` leaves it disabled and is the command's error; a failed `tap_disable` is printed and the plugin is disabled anyway. When the plugins cannot be loaded, `disable` still stores the plugin disabled, without its `tap_disable`, and says so. |
 | `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. Its permissions are taken from every role, on hosted sites too, and their names are free for another plugin. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
 | `trovato config export [<dir>] [--clean] [--site <name>]` | Export configuration to YAML; with `--site`, one site's own configuration only. |
-| `trovato config import [<dir>] [--dry-run] [--skip-unchanged] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. With `--skip-unchanged`, a file the site already holds exactly is left alone and counted as `unchanged` (an import with `--site` always does this); a role is always written. |
+| `trovato config import [<dir>] [--dry-run] [--skip-unchanged] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. `--dry-run` writes nothing and lists what the import would change in each item type ([below](#trovato-config-import---dry-run)); an import never removes a field that items hold values in. With `--skip-unchanged`, a file the site already holds exactly is left alone and counted as `unchanged` (an import with `--site` always does this); a role is always written. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>] [--site <name>]` | Set a password (read from stdin if omitted), end the user's sessions and clear a sign in lock. With `--site`, the account of that site; without it, the network's. |
@@ -872,6 +872,43 @@ as the administrator, like every other command on this page
 
 Log lines from `trovato stage` go to stderr, so stdout is only the output
 above.
+
+## `trovato config import --dry-run`
+
+```
+trovato config import [<dir>] --dry-run [--site <machine_name>]
+```
+
+Runs every check an import runs and writes nothing. Besides the count of
+entities per type, it lists, under "Changes to item types", each change the
+import would make to an item type it names, one per line:
+
+```
+Changes to item types:
+  event: label "Event" becomes "Meetup"
+  event: field venue, constraint max_length 120 becomes 80
+  event: field venue, required false becomes true
+  event: rules (none) becomes [{"at_least_one":["title","body"]}]
+  event: field order venue, starts becomes starts, venue
+  event: field notes removed (no item holds a value)
+  event: field room added
+```
+
+The file is the truth for what it names: an import replaces the type's label,
+description, title settings, kind, rules and fields (and their order) with
+the file's, so an edit made in the admin since the export is replaced; the
+dry run lists each of these that would change. A field the database has and
+the file lacks is removed only when no item holds a value in it: a value of
+the live item, of a stage's open revision of it, or of one of its
+translations counts, and a value the kernel judges empty (blank text, an
+empty list, a long text with no text) does not. Otherwise the import (and the
+dry run) fails before writing anything, naming the type, the field and how
+many items hold it, and the exit code is 1: keep the field in the file, or
+empty it on those items first. The type's own write checks again with its
+items locked, so a value saved while the import runs keeps its field; that
+refusal names the type, which is then not written, while the files before it
+in the import stay written. A plugin's record of what it last declared is
+never in a file and is kept through an import.
 
 ## `trovato config export` and `import` with `--site`
 
