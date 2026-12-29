@@ -52,6 +52,7 @@ pub(crate) mod plugin_http_allow;
 pub mod plugin_mail_allow;
 pub mod recovery;
 pub mod redis_conn;
+pub mod release;
 pub mod routes;
 pub mod search;
 pub mod secret_box;
