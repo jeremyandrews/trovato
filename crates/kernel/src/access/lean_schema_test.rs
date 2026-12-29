@@ -142,6 +142,8 @@ fn rust_schema() -> Schema {
             // All set, so serde writes them: false and None are left out of a fact file.
             used_by_viewable: true,
             host_viewable: true,
+            tag_owned: true,
+            owner_permission: true,
             menu_permission: Some("administer menus".to_string()),
             target_viewable: true,
             original: Some(OriginalFacts::default()),
@@ -226,7 +228,8 @@ fn rust_schema() -> Schema {
                 RoleOwn, RoleOwnUnpublished, NoGrant, MediaAdminister, MediaAny, MediaOwn,
                 MediaUsedBy, MediaCreate, MediaDeny, CommentPublished, CommentOwn,
                 CommentAdminister, CommentAny, CommentCreate, CommentPluginGrant,
-                CommentPluginDeny, CommentDeny, LinkAdminister, LinkFollow, LinkDeny,
+                CommentPluginDeny, CommentDeny, TagSiteWide, TagAdminister, TagTermPermission,
+                TagOwnerPermission, TagOwnerGrant, TagOwnerDeny, TagDeny, LinkAdminister, LinkFollow, LinkDeny,
                 TileAdminister, TileDeny, TranslationPublished, TranslationEdit, TranslationTranslate, TranslationDelete,
                 TranslationDeny,
             )

@@ -55,6 +55,7 @@ pub mod revision_compare;
 pub mod rich_text;
 pub mod rules;
 pub mod submission;
+pub mod tag_kind;
 pub mod text_format;
 pub mod tile_kind;
 pub mod translation;
