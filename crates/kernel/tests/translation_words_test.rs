@@ -375,6 +375,7 @@ fn a_removed_translation_keeps_its_words_and_comes_back() {
         assert_eq!(status, StatusCode::SEE_OTHER);
         let (_, _, told) = browser.get(&to).await;
         assert!(told.contains("Its words are kept"), "{told}");
+        assert!(told.contains("Removed, words kept"), "{told}");
         let shown = visitor.get(&page).await.2;
         assert!(shown.contains("The farmhouse") && !shown.contains("Il casale"));
         assert!(

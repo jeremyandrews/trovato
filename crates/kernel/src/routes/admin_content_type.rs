@@ -2415,7 +2415,7 @@ async fn edit_field_submit(
             }
         }
     };
-    // What readers would not be shown any more is named first, and hidden only
+    // What readers would no longer be shown is named first, and hidden only
     // when the person says so.
     let mut held = None;
     if !posted.contains(TRANSLATED_CONFIRM) {
@@ -2424,17 +2424,17 @@ async fn edit_field_submit(
             Ok(Some(found)) => {
                 errors.push(ValidationError::field(
                     TRANSLATED,
-                    format!(
-                        "{} not shown any more. Tick the box below to do it anyway.",
-                        if found.count == 1 {
-                            "1 translation has a value of its own here, which would be".to_string()
-                        } else {
-                            format!(
-                                "{} translations have a value of their own here, which would be",
-                                found.count
-                            )
-                        }
-                    ),
+                    if found.count == 1 {
+                        "1 translation has its own value here, which would no longer be shown. \
+                         Tick the box below to do it anyway."
+                            .to_string()
+                    } else {
+                        format!(
+                            "{} translations have their own values here, which would no longer \
+                             be shown. Tick the box below to do it anyway.",
+                            found.count
+                        )
+                    },
                 ));
                 held = Some(found);
             }

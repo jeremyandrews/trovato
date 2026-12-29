@@ -3337,6 +3337,19 @@ impl ItemService {
         Ok(rows)
     }
 
+    /// The languages whose translation of `item_id` was removed from the site,
+    /// its words kept ([`Self::removed_translation`]), in order.
+    pub async fn removed_languages(&self, item_id: Uuid) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT language FROM item \
+             WHERE host_id = $1 AND kind = 8 AND status = 0 ORDER BY language",
+        )
+        .bind(item_id)
+        .fetch_all(&self.inner.pool)
+        .await
+        .context("failed to list removed translations")
+    }
+
     /// The translations of every item in `item_ids`, `(item_id, language,
     /// title)` by item and language: one query for a page of the admin content
     /// list, which shows a row per translation.

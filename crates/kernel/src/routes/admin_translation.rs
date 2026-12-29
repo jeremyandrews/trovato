@@ -303,9 +303,18 @@ async fn translation_list(
         }
     };
 
+    let removed = match state.items().removed_languages(id).await {
+        Ok(languages) => languages,
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, "failed to list removed translations");
+            return render_server_error("Failed to load translations");
+        }
+    };
+
     let mut context = tera::Context::new();
     context.insert("item", &item);
     context.insert("languages", languages);
+    context.insert("removed", &removed);
     context.insert("default_language", default_lang);
     context.insert("translations", &translations);
     // The languages by name (Spanish, not es), as the language admin names them.
