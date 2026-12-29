@@ -103,6 +103,10 @@ pub(crate) enum LoginError {
     Limited(u64),
     /// The account has a second factor this server cannot check (403).
     Unavailable,
+    /// A role requires a second factor of the account and the one it has is a
+    /// passkey, which it did not sign in with (403). The words name where
+    /// passkeys work ([`LoginError::passkey_only`]).
+    PasskeyOnly(String),
     /// The sign in that waited for a code is over: too old, or the account
     /// changed since (401).
     Ended,
@@ -113,11 +117,23 @@ pub(crate) enum LoginError {
 }
 
 impl LoginError {
+    /// The refusal of an account that signs in with its passkey, which works
+    /// at `address`: somebody at another address of the site is told where.
+    pub(crate) fn passkey_only(address: Option<&str>) -> Self {
+        let place = address.map_or_else(String::new, |at| format!("Passkeys work at {at}. "));
+        Self::PasskeyOnly(format!(
+            "This account signs in with its passkey. {place}If you no longer have it, contact the \
+             site's administrator."
+        ))
+    }
+
     pub(crate) fn status_code(&self) -> StatusCode {
         match self {
             LoginError::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
             LoginError::InvalidCredentials => StatusCode::UNAUTHORIZED,
-            LoginError::Blocked(_) | LoginError::Unavailable => StatusCode::FORBIDDEN,
+            LoginError::Blocked(_) | LoginError::Unavailable | LoginError::PasskeyOnly(_) => {
+                StatusCode::FORBIDDEN
+            }
             LoginError::WrongCode | LoginError::Ended | LoginError::Used => {
                 StatusCode::UNAUTHORIZED
             }
@@ -137,6 +153,7 @@ impl LoginError {
                 "This account has two-factor authentication, and this site cannot check codes at \
                  the moment. Contact the site's administrator."
             }
+            LoginError::PasskeyOnly(msg) => msg,
             LoginError::Ended => "This sign in took too long or is no longer valid. Sign in again.",
             LoginError::Used => "This sign in was already completed. Sign in again if you need to.",
             LoginError::Internal(msg) => msg,
@@ -466,6 +483,7 @@ fn log_refusal(username: &str, error: &LoginError) {
         LoginError::InvalidCredentials => "login failed: wrong username or password",
         LoginError::Locked(_) => "login refused: sign in is locked",
         LoginError::Blocked(_) => "login refused: an access rule blocks it",
+        LoginError::PasskeyOnly(_) => "login refused: the account signs in with its passkey",
         LoginError::Unavailable => {
             "login refused: this server cannot check the account's second factor"
         }
@@ -524,7 +542,10 @@ async fn audit_refused_password(
 /// identifier looks like an e-mail address, the one with this address. An
 /// account found by address is still held to the username access rules, as
 /// if its name had been typed; one they deny is not found.
-async fn find_login_account(state: &AppState, identifier: &str) -> anyhow::Result<Option<User>> {
+pub(super) async fn find_login_account(
+    state: &AppState,
+    identifier: &str,
+) -> anyhow::Result<Option<User>> {
     if let Some(user) = state.users().find_by_name(identifier).await? {
         return Ok(Some(user));
     }
@@ -736,7 +757,7 @@ async fn login(
     axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
     headers: axum::http::HeaderMap,
     Json(request): Json<LoginRequest>,
-) -> Result<Json<JsonSuccess>, AppError> {
+) -> Result<Json<LoginSuccess>, AppError> {
     // The `login` bucket is counted once, per client IP, by the rate-limit
     // middleware (`categorize_path` puts this path in it). It used to be counted
     // here as well, which spent each attempt twice. The address is still the
@@ -748,9 +769,13 @@ async fn login(
         user_agent: user_agent(&headers),
     };
     match do_login(&state, &session, &request, None, client).await {
-        Ok(PasswordLogin::SignedIn(_)) => Ok(Json(JsonSuccess {
+        Ok(PasswordLogin::SignedIn(signed_in)) => Ok(Json(LoginSuccess {
             success: true,
-            message: "Login successful".to_string(),
+            message: "Login successful",
+            required_action: signed_in
+                .held
+                .then_some(crate::middleware::SECOND_FACTOR_SETUP_REQUIRED),
+            location: signed_in.held.then_some(signed_in.destination),
         })),
         // Nothing is kept: the caller sends the password again, with a code.
         Ok(PasswordLogin::CodeNeeded(_)) => Err(AppError::second_factor(
@@ -775,10 +800,27 @@ async fn login(
             }
             LoginError::Ended | LoginError::Used => AppError::unauthorized(e.message()),
             LoginError::Unavailable => AppError::forbidden(e.message()),
+            LoginError::PasskeyOnly(_) => {
+                AppError::action_required("passkey_required", e.message())
+            }
             LoginError::Blocked(msg) => AppError::forbidden(msg),
             LoginError::Internal(msg) => AppError::internal_ctx(anyhow::anyhow!(msg), "login"),
         }),
     }
+}
+
+/// What the JSON sign in answers with once there is a session.
+#[derive(serde::Serialize)]
+struct LoginSuccess {
+    success: bool,
+    message: &'static str,
+    /// What the account has to do before the session reaches anything else:
+    /// the code every other request is refused with until then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_action: Option<&'static str>,
+    /// The page where it does that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
 }
 
 /// Logout handler.

@@ -150,6 +150,20 @@ impl TenantDirectory {
         self.map.read().addresses.get(&tenant).cloned()
     }
 
+    /// Every host `tenant` answers on, sorted. Walks the directory: for a
+    /// sign in or a form, not for every request.
+    pub fn hosts_of(&self, tenant: uuid::Uuid) -> Vec<String> {
+        let map = self.map.read().clone();
+        let mut hosts: Vec<String> = map
+            .hosts
+            .iter()
+            .filter(|(_, site)| site.id == tenant)
+            .map(|(host, _)| host.clone())
+            .collect();
+        hosts.sort_unstable();
+        hosts
+    }
+
     /// `tenant`'s own rate limit budgets (BG66a), the default (both `None`)
     /// when the operator set none. Read by the rate limit layer on every
     /// request on a site's host: a hash lookup and a copy, no allocation.

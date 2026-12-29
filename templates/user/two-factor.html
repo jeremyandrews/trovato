@@ -9,6 +9,22 @@
         {{ t(s="A second proof that it is you: a code from an app on your phone, beside your password.") }}
     </p>
 
+    {% if sign_in_again %}
+    <div class="notice notice--warn notice--spaced" role="alert">{{ t(s=sign_in_again) }}</div>
+    {% elif held %}
+    {# Held at sign in (routes::sign_in): nothing else opens until there is one #}
+    <div class="notice notice--warn notice--spaced" role="status">
+        {% if available %}
+        {{ t(s="One of your roles requires a second factor. Set one up here to continue.") }}
+        {% elif passkeys_here %}
+        {{ t(s="One of your roles requires a second factor. Register a passkey to continue.") }}
+        {% else %}
+        {{ t(s="One of your roles requires a second factor, and none can be set up on this site. Contact the site's administrator.") }}
+        {% endif %}
+    </div>
+    {% endif %}
+
+    {% if not sign_in_again %}
     {% for problem in problems %}
     <div class="notice notice--error notice--spaced" role="alert">{{ t(s=problem) }}</div>
     {% endfor %}
@@ -37,7 +53,10 @@
         {% if codes_left == 1 %}{{ t(s="You have 1 recovery code left.") }}{% else %}{{ t(s="You have {count} recovery codes left.", count=codes_left) }}{% endif %}
         {{ t(s="If you did not save them, turn two-factor authentication off with a code from your app and set it up again to get new ones.") }}
     </p>
-    {% if remove_form %}
+    {% if required %}
+    <p>{{ t(s="One of your roles requires a second factor, and this is your only one, so it cannot be turned off.") }}
+    {% if passkeys_here %}{{ t(s="To use a passkey instead, add the passkey first.") }}{% endif %}</p>
+    {% elif remove_form %}
     <h2 class="account-page__section">{{ t(s="Turn it off") }}</h2>
     <p>{{ t(s="This deletes the key your app uses and your recovery codes.") }}</p>
     {{ remove_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
@@ -50,9 +69,11 @@
 
     {% elif not available %}
     {# The server has no key to store a factor under #}
+    {% if not held %}
     <div class="notice notice--warn notice--spaced">
         {{ t(s="Setting up two-factor authentication is not available on this site.") }}
     </div>
+    {% endif %}
 
     {% elif key %}
     {# A setup just started: the key, this once #}
@@ -84,12 +105,15 @@
     {{ setup_form | safe }} {# SAFE: kernel form renderer output, every value in it is escaped by the form templates #}
     {% endif %}
 
-    {% if not recovery_codes and not key %}
+    {% if not recovery_codes and not key and (not held or passkeys_here) %}
     <h2 class="account-page__section">{{ t(s="Passkeys") }}</h2>
     <p>{{ t(s="A passkey lets you sign in with your device instead of a password.") }}
-    <a href="{{ language_prefix }}/user/passkeys">{{ t(s="Manage your passkeys") }}</a></p>
+    <a href="{{ language_prefix }}/user/passkeys">{% if held %}{{ t(s="Register a passkey") }}{% else %}{{ t(s="Manage your passkeys") }}{% endif %}</a></p>
+    {% endif %}
     {% endif %}
 
+    {% if not held %}
     <p class="account-page__back"><a href="{{ language_prefix }}/user/profile">{{ t(s="Back to my account") }}</a></p>
+    {% endif %}
 </div>
 {% endblock %}

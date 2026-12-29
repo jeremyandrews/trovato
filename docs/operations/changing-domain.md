@@ -42,7 +42,9 @@ allows the ceremony. This needs:
 A passkey sign in asks for no code, also when the account has two-factor
 authentication. Somebody whose passkey stops working signs in with the password and
 is then asked for the code from their app, so tell them before the move to have the
-app or their recovery codes at hand.
+app or their recovery codes at hand. When a role requires a second factor of them and
+their passkey was the only one, the password then signs in to the pages that set up a new
+one: whoever knows the password can do that, so have them add an app before the move.
 
 The kernel also accepts a ceremony whose page origin is `https://<old RP ID>`
 itself, because the WebAuthn library always allows the RP ID's own origin.

@@ -587,6 +587,10 @@ pub fn machine_name_of_reference(name: &str) -> String {
     machine_name_from_label(trimmed)
 }
 
+/// Why the second factor setting is refused on `anonymous`.
+pub const ANONYMOUS_NO_FACTOR: &str =
+    "Nobody signs in as the anonymous role, so it cannot require a second factor.";
+
 /// Role record.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Role {
@@ -617,6 +621,15 @@ pub struct Role {
     #[serde(default)]
     #[sqlx(default)]
     pub is_admin: bool,
+    /// Whether an account that holds this role must have a second factor
+    /// (B353), read at sign in by [`Self::second_factor_required`]. `None`
+    /// only in a config file that does not say, such as one from before the
+    /// setting: importing it keeps what is stored, because a file that never
+    /// heard of a protection must not take it off. Every query that reads a
+    /// role names the column; one that forgets it fails rather than answering
+    /// "not required".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_second_factor: Option<bool>,
     /// The site a site's own role belongs to (hosted tenancy part 8), `None`
     /// for a network role. Never part of a config file: a site's role is the
     /// site's, not configuration.
@@ -634,7 +647,8 @@ impl Role {
         id: Uuid,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE id = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+             WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(id)
         .fetch_optional(pool)
@@ -650,7 +664,7 @@ impl Role {
         machine_name: &str,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created, is_admin FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
              WHERE machine_name = $1 AND tenant_id IS NULL",
         )
         .bind(machine_name)
@@ -666,7 +680,8 @@ impl Role {
     /// role is referred to.
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created, is_admin FROM roles WHERE name = $1 AND tenant_id IS NULL",
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+             WHERE name = $1 AND tenant_id IS NULL",
         )
         .bind(name)
         .fetch_optional(pool)
@@ -723,6 +738,77 @@ impl Role {
         .fetch_optional(pool)
         .await
         .context("failed to set the administrator property of a role")
+    }
+
+    /// Whether the role requires a second factor.
+    pub fn requires_factor(&self) -> bool {
+        self.requires_second_factor.unwrap_or(false)
+    }
+
+    /// Set whether a network role requires a second factor of whoever holds
+    /// it. Refused for `anonymous`, which nobody signs in as.
+    pub async fn set_requires_second_factor<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        id: Uuid,
+        required: bool,
+    ) -> Result<Option<Self>> {
+        anyhow::ensure!(
+            !(required && id == well_known::ANONYMOUS_ROLE_ID),
+            "{ANONYMOUS_NO_FACTOR}"
+        );
+        sqlx::query_as::<_, Role>(
+            "UPDATE roles SET requires_second_factor = $1 WHERE id = $2 AND tenant_id IS NULL \
+             RETURNING *",
+        )
+        .bind(required)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to set whether a role requires a second factor")
+    }
+
+    /// Whether any role the account `user_id` of `tenant` holds requires a
+    /// second factor: a network role it is assigned, a role of `tenant`'s own
+    /// it is assigned there as an active member, or the role every signed in
+    /// account holds there, which is the network's `authenticated` on the
+    /// network and a hosted site's own on that site, as its permissions are
+    /// read ([`Self::site_assignments`]). One statement.
+    ///
+    /// # Errors
+    ///
+    /// When the roles cannot be read: the caller must not take that for "no".
+    pub async fn second_factor_required<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        user_id: Uuid,
+        tenant: Uuid,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1 FROM roles r
+                WHERE r.requires_second_factor AND (
+                    (r.tenant_id IS NULL AND r.id IN (
+                        SELECT ur.role_id FROM user_roles ur WHERE ur.user_id = $1))
+                    OR (r.tenant_id = $2 AND r.id IN (
+                        SELECT utr.role_id FROM user_tenant_role utr
+                        JOIN user_tenant ut
+                          ON ut.user_id = utr.user_id AND ut.tenant_id = utr.tenant_id
+                             AND ut.is_active
+                        WHERE utr.user_id = $1 AND utr.tenant_id = $2))
+                    OR (r.id = $3 AND $2 = $5)
+                    OR (r.tenant_id = $2 AND r.machine_name = $4)
+                )
+            )
+            "#,
+        )
+        .bind(user_id)
+        .bind(tenant)
+        .bind(well_known::AUTHENTICATED_ROLE_ID)
+        .bind(well_known::AUTHENTICATED_MACHINE_NAME)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .fetch_one(pool)
+        .await
+        .context("failed to read whether a role requires a second factor")
     }
 
     /// Create a role with the machine name given, which must be well formed

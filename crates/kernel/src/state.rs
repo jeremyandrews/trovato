@@ -3028,6 +3028,39 @@ impl AppState {
         &self.inner.webauthn_settings
     }
 
+    /// What counts as a second factor on the current request's site (B353):
+    /// the relying party id its passkeys work under, if they work at any of
+    /// its addresses, and what opens an authenticator app's secret. Never the
+    /// request's `Host`, which the visitor picks: somebody with a stolen
+    /// password would pick the one where the owner's passkey does not count.
+    pub fn factors_here(&self) -> services::second_factor::Here<'_> {
+        services::second_factor::Here {
+            tenant: crate::tenant_scope::write_tenant(),
+            rp_id: self
+                .passkey_address()
+                .map(|_| self.webauthn_settings().rp_id.as_str()),
+            secret_box: self.secret_box().map(AsRef::as_ref),
+        }
+    }
+
+    /// The address of the current request's site at which a browser can use a
+    /// passkey: its own ([`Self::base_url`]), else another of its hosts that
+    /// the relying party allows. `None` when there is none, as on a hosted
+    /// site whose hosts are not related origins.
+    pub fn passkey_address(&self) -> Option<String> {
+        let webauthn = self.webauthn()?;
+        let hosts = crate::tenant_scope::tenant()
+            .filter(|tenant| *tenant != crate::models::tenant::DEFAULT_TENANT_ID)
+            .map(|tenant| self.inner.tenant_domains.hosts_of(tenant))
+            .unwrap_or_default();
+        let site_url = &self.inner.runtime.site_url;
+        let others = hosts
+            .iter()
+            .map(|host| crate::tenant_scope::base_url_for(site_url, Some(host)).into_owned());
+        let addresses = std::iter::once(self.base_url().into_owned()).chain(others);
+        services::webauthn::first_passkey_address(webauthn, addresses)
+    }
+
     /// Encryption at rest for small secrets (B350), or `None` when
     /// `ENCRYPTION_KEY` is unset and every feature that needs it is disabled.
     pub fn secret_box(&self) -> Option<&Arc<crate::secret_box::SecretBox>> {

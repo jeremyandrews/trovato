@@ -11,6 +11,11 @@
 //! factor. It spends what it accepts. The caller counts the attempt in the
 //! account's rate limit before it asks.
 //!
+//! [`owed`] and [`last_required`] answer what a role that requires a second
+//! factor asks of an account (B353): the first at sign in, the second before
+//! a removal. Both read what counts as a factor from one place: a confirmed
+//! app, or a passkey that works where the request is.
+//!
 //! No function here logs or records a secret, a code or a hash.
 
 use anyhow::{Context, Result};
@@ -19,7 +24,7 @@ use uuid::Uuid;
 
 use crate::audit::{SecurityAudit, SecurityEvent, SecurityEventKind};
 use crate::models::webauthn_credential::WebauthnCredential;
-use crate::models::{UserRecoveryCode, UserTotp};
+use crate::models::{Role, UserRecoveryCode, UserTotp};
 use crate::secret_box::SecretBox;
 use crate::services::totp;
 
@@ -41,6 +46,9 @@ pub enum Confirmed {
     /// The factor was on already: nothing changed. Whether the code is one of
     /// that factor's is not looked at, since the answer would tell.
     AlreadyOn,
+    /// Asked by a held session, whose account has a passkey by now: nothing
+    /// changed ([`confirm_held`]).
+    HasPasskey,
     /// There is no setup to confirm, or none this server's key opens.
     NoSetup,
 }
@@ -76,6 +84,122 @@ pub enum Checked {
     /// The stored secret does not open under this server's `ENCRYPTION_KEY`,
     /// so no code can be checked. Never a pass; the log says why.
     KeyMismatch,
+}
+
+/// Where a request is: the site whose roles count, the relying party id
+/// passkeys work under there, if they work there at all, and what opens an
+/// app's secret (`AppState::factors_here`).
+#[derive(Clone, Copy)]
+pub struct Here<'a> {
+    /// The site.
+    pub tenant: Uuid,
+    /// The relying party id, `None` where no passkey works.
+    pub rp_id: Option<&'a str>,
+    /// What app secrets are sealed under, `None` without `ENCRYPTION_KEY`.
+    pub secret_box: Option<&'a SecretBox>,
+}
+
+/// What a role that requires a second factor asks of an account that has no
+/// authenticator app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owed {
+    /// Nothing: no role it holds requires one.
+    Nothing,
+    /// To sign in with the passkey it has.
+    Passkey,
+    /// To set a factor up.
+    Setup,
+}
+
+/// What `user_id`, which has no confirmed app, owes at a sign in made without
+/// a passkey.
+///
+/// # Errors
+///
+/// When the database cannot be read: the caller must not take that for
+/// "nothing".
+pub async fn owed(conn: &mut PgConnection, user_id: Uuid, here: Here<'_>) -> Result<Owed> {
+    if !Role::second_factor_required(&mut *conn, user_id, here.tenant).await? {
+        return Ok(Owed::Nothing);
+    }
+    Ok(if working_passkeys(conn, user_id, here).await?.is_empty() {
+        Owed::Setup
+    } else {
+        Owed::Passkey
+    })
+}
+
+/// The passkeys of `user_id` a browser can sign in with where the request is:
+/// those of the relying party id in use that this server can read.
+async fn working_passkeys(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    here: Here<'_>,
+) -> Result<Vec<Uuid>> {
+    let Some(rp_id) = here.rp_id else {
+        return Ok(Vec::new());
+    };
+    Ok(WebauthnCredential::list_for_user(conn, user_id)
+        .await?
+        .into_iter()
+        .filter(|c| c.works_under(rp_id) && c.passkey().is_ok())
+        .map(|c| c.id)
+        .collect())
+}
+
+/// The one passkey of `user_id` that works where the request is, `None` when
+/// there are none or several.
+pub(crate) async fn only_passkey(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    here: Here<'_>,
+) -> Result<Option<Uuid>> {
+    Ok(
+        match working_passkeys(conn, user_id, here).await?.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        },
+    )
+}
+
+/// A factor about to be taken off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Factor {
+    /// The authenticator app.
+    App,
+    /// The passkey with this id.
+    Passkey(Uuid),
+}
+
+/// Why the last factor stays, as the person who asked is told.
+pub const LAST_REQUIRED: &str = "One of your roles requires a second factor, and this is your last \
+     one. Set up another one before you remove it.";
+
+/// Whether `factor` is the last one of `user_id` and a role requires one, so
+/// its owner may not take it off. On the transaction that holds
+/// [`lock_account`], so two removals at once cannot each count the other's.
+///
+/// # Errors
+///
+/// When the database cannot be read; the caller refuses the removal then.
+pub(crate) async fn last_required(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    here: Here<'_>,
+    factor: Factor,
+) -> Result<bool> {
+    let app = UserTotp::find_confirmed(&mut *conn, user_id).await?;
+    let passkeys = working_passkeys(&mut *conn, user_id, here).await?;
+    let last = match factor {
+        Factor::App => app.is_some() && passkeys.is_empty(),
+        // One that does not work here is no factor, so nothing is lost.
+        // Nor is an app whose codes this server cannot check.
+        Factor::Passkey(id) => {
+            let usable = |app| here.secret_box.is_some_and(|key| opens(key, &app));
+            passkeys == [id] && !app.is_some_and(usable)
+        }
+    };
+    Ok(last && Role::second_factor_required(conn, user_id, here.tenant).await?)
 }
 
 /// Whether `user_id` has a confirmed factor.
@@ -148,8 +272,32 @@ pub async fn confirm(
     code: &str,
     ip: &str,
 ) -> Result<Confirmed> {
+    confirm_held(pool, secret_box, audit, user_id, code, ip, None).await
+}
+
+/// [`confirm`], for a session held until the account has a factor when `held`
+/// says where. Such a session proved the password and nothing else, so it adds
+/// no factor to an account that has got one since.
+///
+/// # Errors
+///
+/// As [`confirm`].
+pub async fn confirm_held(
+    pool: &PgPool,
+    secret_box: &SecretBox,
+    audit: &SecurityAudit,
+    user_id: Uuid,
+    code: &str,
+    ip: &str,
+    held: Option<Here<'_>>,
+) -> Result<Confirmed> {
     let mut tx = pool.begin().await?;
     lock_account(&mut tx, user_id).await?;
+    if let Some(here) = held
+        && !working_passkeys(&mut tx, user_id, here).await?.is_empty()
+    {
+        return Ok(Confirmed::HasPasskey);
+    }
     let Some(row) = UserTotp::find(&mut *tx, user_id).await? else {
         return Ok(Confirmed::NoSetup);
     };
@@ -228,8 +376,19 @@ pub async fn prove(
     Ok(Checked::WrongCode)
 }
 
+/// What [`remove`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// A role requires a second factor and this is the last one: nothing was
+    /// checked, spent or removed.
+    Required,
+    /// What the code was. The factor is off when it was proved.
+    Checked(Checked),
+}
+
 /// Remove the factor of `user_id` and its recovery codes, given `typed` as
-/// proof. The codes go and `totp.removed` is recorded only when the answer is
+/// proof, unless a role the account holds `here` requires one and it has no
+/// other. The codes go and `totp.removed` is recorded only when the answer is
 /// [`Checked::Proved`].
 ///
 /// # Errors
@@ -242,9 +401,13 @@ pub async fn remove(
     user_id: Uuid,
     typed: &str,
     ip: &str,
-) -> Result<Checked> {
+    here: Here<'_>,
+) -> Result<Removal> {
     let mut tx = pool.begin().await?;
     lock_account(&mut tx, user_id).await?;
+    if last_required(&mut tx, user_id, here, Factor::App).await? {
+        return Ok(Removal::Required);
+    }
     let checked = prove(&mut tx, secret_box, user_id, typed).await?;
     if let Checked::Proved(proof) = checked {
         UserTotp::delete_in(&mut tx, user_id).await?;
@@ -255,7 +418,7 @@ pub async fn remove(
         audit.record_in(&mut tx, event).await?;
         tx.commit().await?;
     }
-    Ok(checked)
+    Ok(Removal::Checked(checked))
 }
 
 /// Who takes a factor off an account that is not theirs.
@@ -305,7 +468,9 @@ impl Reset {
 /// Take the factor of `user_id` and its recovery codes off without a code, and
 /// its passkeys when `passkeys` says so. The security events commit with the
 /// change. Needs no `ENCRYPTION_KEY`: a server that lost it is one reason to
-/// come here. The caller has checked who may, and ends the sessions.
+/// come here. The caller has checked who may, and ends the sessions. A role
+/// that requires a second factor does not stop it: the account sets a new one
+/// up when it signs in next.
 ///
 /// # Errors
 ///

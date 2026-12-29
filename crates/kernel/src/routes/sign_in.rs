@@ -10,6 +10,13 @@
 //! passkey is a second factor itself). So a new way to sign in cannot leave
 //! the code out: it has nothing to hand to `sign_in`.
 //!
+//! `decide` also reads whether a role the account holds requires a second
+//! factor (B353). An account without an app that has a passkey for this address
+//! is refused, because it signs in with that. One with neither gets a session
+//! that is held: `sign_in` flags it, and `middleware::required_action` opens
+//! nothing to it but the pages that set a factor up. `release` takes the flag
+//! off once the account has one.
+//!
 //! The marker is kept in the visitor's session (`wait`) under a new session
 //! id, which identifies nobody. It lives five minutes, on one site, and holds
 //! a digest of the account's password hash and sealed factor, so a password
@@ -38,7 +45,7 @@ use super::auth::{
     self, LoginError, SESSION_ACTIVE_STAGE, SESSION_LOGIN_NOTICE, SESSION_REMEMBER_ME,
     SESSION_TENANT_ID, SESSION_USER_ID,
 };
-use super::two_factor::{never_stored, take_code};
+use super::two_factor::{self, never_stored, take_code};
 use crate::audit::{SecurityEvent, SecurityEventKind};
 use crate::content::submission::PostedForm;
 use crate::form::{Form, FormElement, ValidationError};
@@ -46,7 +53,7 @@ use crate::middleware::ClientIp;
 use crate::middleware::language::SESSION_ACTIVE_LANGUAGE;
 use crate::models::{User, UserRecoveryCode, UserTotp};
 use crate::redis_conn::BoundedRedis;
-use crate::services::second_factor::{self, Checked, Proof};
+use crate::services::second_factor::{self, Checked, Owed, Proof};
 use crate::state::AppState;
 use crate::tenant_scope::write_tenant;
 
@@ -144,6 +151,9 @@ pub(crate) struct Cleared {
     second: Option<Proof>,
     /// The passkey that proved it, for the security event.
     passkey: Option<String>,
+    /// A role requires a second factor and the account has none: the session
+    /// reaches the pages that set one up and nothing else.
+    held: bool,
 }
 
 impl Cleared {
@@ -155,7 +165,14 @@ impl Cleared {
             user,
             second: None,
             passkey: Some(credential),
+            held: false,
         }
+    }
+
+    /// Whether the session this makes is held until the account has a second
+    /// factor.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held
     }
 }
 
@@ -193,6 +210,8 @@ pub(crate) struct SignedIn {
     pub destination: String,
     /// The destination of the external sign in this one linked, if it did.
     pub linked: Option<String>,
+    /// Whether the visitor has a second factor to set up next.
+    pub held: bool,
 }
 
 /// What of the account a waiting sign in depends on, as a digest: its password
@@ -213,9 +232,11 @@ fn account_digest(user: &User, factor: &UserTotp) -> String {
 ///
 /// # Errors
 ///
-/// [`LoginError::Unavailable`] when the account has a factor this server
+/// [`LoginError::PasskeyOnly`] when a role requires a second factor and the
+/// one the account has is a passkey. [`LoginError::Unavailable`] when the account has a factor this server
 /// cannot check; never a pass, and the log says why. [`LoginError::Internal`]
-/// when the database cannot say whether it has one.
+/// when the database cannot say whether it has one, or whether a role requires
+/// one.
 pub(crate) async fn decide(
     state: &AppState,
     user: User,
@@ -225,11 +246,26 @@ pub(crate) async fn decide(
     let factor = match UserTotp::find_confirmed(state.db(), user.id).await {
         Ok(Some(factor)) => factor,
         Ok(None) => {
+            let held = match owed(state, user.id).await {
+                Ok(Owed::Nothing) => false,
+                Ok(Owed::Setup) => true,
+                Ok(Owed::Passkey) => {
+                    refused(state, &user, asked.by, client, "passkey_required").await;
+                    let address = state.passkey_address();
+                    return Err(LoginError::passkey_only(address.as_deref()));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, user_id = %user.id, "failed to read whether an account must have a second factor");
+                    refused(state, &user, asked.by, client, "internal_error").await;
+                    return Err(internal());
+                }
+            };
             return Ok(Decision::Cleared(Box::new(Cleared {
                 user,
                 asked,
                 second: None,
                 passkey: None,
+                held,
             })));
         }
         Err(e) => {
@@ -257,6 +293,12 @@ pub(crate) async fn decide(
         account: account_digest(&user, &factor),
         asked,
     }))
+}
+
+/// What a role asks of the account `user_id`, which has no confirmed app.
+async fn owed(state: &AppState, user_id: Uuid) -> anyhow::Result<Owed> {
+    let mut conn = state.db().acquire().await?;
+    second_factor::owed(&mut conn, user_id, state.factors_here()).await
 }
 
 fn log_missing_key(user_id: Uuid) {
@@ -405,6 +447,7 @@ pub(crate) async fn check_code(
             asked: asked.clone(),
             second: Some(proof),
             passkey: None,
+            held: false,
         }),
         Once::Changed => Err(LoginError::Ended),
         Once::Used => Err(LoginError::Used),
@@ -513,6 +556,7 @@ pub(crate) async fn sign_in(
         asked,
         second,
         passkey,
+        held,
     } = cleared;
     let made = async {
         leave_other_account(state, session, user.id).await;
@@ -520,6 +564,9 @@ pub(crate) async fn sign_in(
         super::webauthn::notify_stale_passkeys(state, session, user.id).await;
         if asked.password_expired {
             require_password_change(session, user.id).await?;
+        }
+        if held {
+            require_factor(session, user.id).await?;
         }
         // Stored now, not when the response leaves: what follows is recorded
         // for a session that exists.
@@ -548,6 +595,17 @@ pub(crate) async fn sign_in(
                 return Err(LoginError::Ended);
             }
         }
+        // So with a passkey registered since: a held session would add
+        // another to an account that has one.
+        if held {
+            let now = owed(state, user.id).await.map_err(|e| {
+                tracing::error!(error = %e, user_id = %user.id, "failed to read a second factor");
+                internal()
+            })?;
+            if now == Owed::Passkey {
+                return Err(LoginError::Ended);
+            }
+        }
         Ok(())
     };
     if let Err(e) = made.await {
@@ -567,7 +625,7 @@ pub(crate) async fn sign_in(
     // A recovery that asked for no code has recorded itself, as
     // `recovery.completed`, and cleared the lockout with the new password.
     if asked.by != By::Recovery || second.is_some() {
-        after_session(state, &user, &asked, second, passkey, client).await;
+        after_session(state, &user, &asked, second, passkey, held, client).await;
     }
 
     // A forced password change comes before anywhere else: the gate
@@ -580,8 +638,10 @@ pub(crate) async fn sign_in(
         By::External => second.is_some(),
         By::Recovery => false,
     };
+    // Not on a held session either: it proved one factor of two.
     let linked = if may_link
         && !owes_password
+        && !held
         && state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN)
     {
         super::external_login::after_local_login(state, session, user.id).await
@@ -589,16 +649,20 @@ pub(crate) async fn sign_in(
         None
     };
     let destination = if owes_password {
-        "/user/profile"
+        "/user/profile".to_string()
+    } else if held {
+        two_factor::url()
     } else {
         linked
             .as_deref()
             .or_else(|| asked.destination())
             .unwrap_or("/")
+            .to_string()
     };
     Ok(SignedIn {
-        destination: destination.to_string(),
+        destination,
         linked,
+        held: held && !owes_password,
     })
 }
 
@@ -609,6 +673,7 @@ async fn after_session(
     asked: &Asked,
     second: Option<Proof>,
     passkey: Option<String>,
+    held: bool,
     client: Client<'_>,
 ) {
     let external = format!("external:{}", client.ip);
@@ -640,6 +705,9 @@ async fn after_session(
     }
     if let Some(credential) = passkey {
         event = event.subject(&credential);
+    }
+    if held {
+        event = event.detail("second_factor", "to_be_set_up");
     }
     state.security_audit().emit(event).await;
     info!(user_id = %user.id, method, "user logged in");
@@ -696,6 +764,10 @@ async fn setup_session(
     let written = async {
         session.cycle_id().await?;
         session.remove_value(SESSION_PENDING).await?;
+        // What an earlier sign in owed: this one was decided anew.
+        session
+            .remove_value(crate::middleware::SESSION_SECOND_FACTOR_REQUIRED)
+            .await?;
         session.insert(SESSION_USER_ID, user_id).await?;
         session.insert(SESSION_TENANT_ID, write_tenant()).await?;
         session
@@ -747,6 +819,123 @@ async fn require_password_change(session: &Session, user_id: Uuid) -> Result<(),
     )
     .await;
     Ok(())
+}
+
+/// Flag the session just signed in until its account has a second factor. As
+/// with [`require_password_change`], a flag that cannot be stored fails the
+/// sign in.
+async fn require_factor(session: &Session, user_id: Uuid) -> Result<(), LoginError> {
+    if let Err(e) = session
+        .insert(crate::middleware::SESSION_SECOND_FACTOR_REQUIRED, true)
+        .await
+    {
+        tracing::error!(error = %e, %user_id, "failed to hold a session without a second factor");
+        if let Err(e) = session.flush().await {
+            tracing::error!(error = %e, %user_id, "failed to drop the session that is not held");
+        }
+        return Err(internal());
+    }
+    Ok(())
+}
+
+/// What a session flagged for a second factor owes when its pages are opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// It is not held.
+    None,
+    /// Its account has a second factor to set up.
+    Setup,
+    /// No role requires one any more: it is free now.
+    Over,
+    /// Its account got a factor, and this session did not prove it: only
+    /// signing in with that one goes on from here.
+    SignInAgain,
+}
+
+/// Read again what this session's hold is for, and let it go when no role
+/// requires a factor any more. A session that is not held costs nothing.
+///
+/// # Errors
+///
+/// When the database cannot be read; the session stays held.
+pub(crate) async fn hold(
+    state: &AppState,
+    session: &Session,
+    user_id: Uuid,
+) -> anyhow::Result<Hold> {
+    if !crate::middleware::second_factor_required(session).await {
+        return Ok(Hold::None);
+    }
+    let now = if second_factor::is_on(state.db(), user_id).await? {
+        Owed::Passkey
+    } else {
+        owed(state, user_id).await?
+    };
+    match now {
+        Owed::Setup => return Ok(Hold::Setup),
+        Owed::Passkey if !was_released(state, session).await? => return Ok(Hold::SignInAgain),
+        Owed::Passkey | Owed::Nothing => {}
+    }
+    unflag(session).await;
+    Ok(Hold::Over)
+}
+
+/// Let a held session go whose account has just set a factor up in it.
+///
+/// Another request of the same session that was under way (a second click)
+/// writes back the flag it read. So it is kept for a while that this session,
+/// by its id, was let go, and [`hold`] lets it go again.
+pub(crate) async fn release(state: &AppState, session: &Session) {
+    if let Some(id) = session.id() {
+        let kept = async {
+            let mut redis = state.redis().bounded_connection().await?;
+            redis
+                .set_ex::<_, _, ()>(released_key(id), 1, WAIT_SECS.unsigned_abs())
+                .await?;
+            anyhow::Ok(())
+        };
+        if let Err(e) = kept.await {
+            tracing::warn!(error = %e, "failed to note that a held session was let go");
+        }
+    }
+    unflag(session).await;
+}
+
+fn released_key(id: tower_sessions::session::Id) -> String {
+    let digest = hex::encode(Sha256::digest(id.to_string()));
+    format!("sign_in:released:{digest}")
+}
+
+async fn was_released(state: &AppState, session: &Session) -> anyhow::Result<bool> {
+    let Some(id) = session.id() else {
+        return Ok(false);
+    };
+    let mut redis = state.redis().bounded_connection().await?;
+    Ok(redis.exists::<_, bool>(released_key(id)).await?)
+}
+
+/// A flag that cannot be removed leaves the session held, which signing in
+/// again ends.
+async fn unflag(session: &Session) {
+    if let Err(e) = session
+        .remove_value(crate::middleware::SESSION_SECOND_FACTOR_REQUIRED)
+        .await
+    {
+        tracing::error!(error = %e, "failed to let a held session go");
+    }
+}
+
+/// End every other session of the account, which got in without the factor it
+/// has now. As after a changed password, the one that asked is kept. Returns
+/// how many ended.
+pub(crate) async fn end_other_sessions(
+    state: &AppState,
+    session: &Session,
+    user_id: Uuid,
+) -> usize {
+    use crate::services::session_registry::{SESSION_DEVICE_ID, end_user_sessions};
+    let own_device = session.get::<Uuid>(SESSION_DEVICE_ID).await.ok().flatten();
+    end_user_sessions(state, user_id, own_device, None, "second_factor_on").await
 }
 
 // ---------------------------------------------------------------------------
@@ -951,6 +1140,14 @@ mod tests {
         async fn delete(&self, _: &Id) -> session_store::Result<()> {
             Err(session_store::Error::Backend("down".into()))
         }
+    }
+
+    /// So does one whose hold cannot.
+    #[tokio::test]
+    async fn a_hold_that_cannot_be_stored_fails_the_sign_in() {
+        let session = Session::new(Some(Id::default()), Arc::new(DownStore), None);
+        let result = require_factor(&session, uuid::Uuid::nil()).await;
+        assert!(matches!(result, Err(LoginError::Internal(_))));
     }
 
     /// A sign in whose password change flag cannot be stored fails as a

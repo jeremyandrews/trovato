@@ -321,6 +321,29 @@ pub fn build_webauthn_with(settings: &RelyingPartySettings, rp_name: &str) -> Re
         .context("failed to finalize the WebAuthn relying party")
 }
 
+/// The first of `addresses` a browser runs a passkey ceremony at: one whose
+/// origin the relying party allows, over HTTPS or on this machine. A browser
+/// has no passkeys on another plain `http://` address, which building the
+/// relying party does not refuse.
+pub fn first_passkey_address(
+    webauthn: &Webauthn,
+    addresses: impl IntoIterator<Item = String>,
+) -> Option<String> {
+    addresses.into_iter().find(|address| {
+        url::Url::parse(address).is_ok_and(|url| {
+            let secure = url.scheme() == "https"
+                || url
+                    .host_str()
+                    .is_some_and(|host| host == "localhost" || host.ends_with(".localhost"));
+            secure
+                && webauthn
+                    .get_allowed_origins()
+                    .iter()
+                    .any(|allowed| allowed.origin() == url.origin())
+        })
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -429,6 +452,29 @@ mod tests {
             s.well_known().unwrap(),
             serde_json::json!({"origins": ["https://new.example.test"]})
         );
+    }
+
+    /// The site's own address first, then any other of its hosts; never a
+    /// plain `http://` one, where a browser has no passkeys.
+    #[test]
+    fn passkeys_work_at_an_allowed_and_secure_address() {
+        let at = |site: &str, others: &[&str], addresses: &[&str]| {
+            let settings = RelyingPartySettings::resolve(site, None, &related(others)).unwrap();
+            let webauthn = build_webauthn_with(&settings, "Test").unwrap();
+            first_passkey_address(&webauthn, related(addresses))
+        };
+        let net = "https://net.example";
+        assert_eq!(at(net, &[], &[net]).as_deref(), Some(net));
+        assert_eq!(at(net, &[], &["https://site.example"]), None);
+        let second = "https://b.example";
+        assert_eq!(
+            at(net, &[second], &["https://a.example", second]).as_deref(),
+            Some(second)
+        );
+        let plain = "http://intranet.example";
+        assert_eq!(at(plain, &[], &[plain]), None);
+        let local = "http://localhost:3000";
+        assert_eq!(at(local, &[], &[local]).as_deref(), Some(local));
     }
 
     #[test]

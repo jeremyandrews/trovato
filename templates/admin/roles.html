@@ -33,6 +33,9 @@
                     {% if role.is_admin %}
                     <span class="badge">{{ t(s="Administrator role") }}</span>
                     {% endif %}
+                    {% if role.requires_second_factor %}
+                    <span class="badge">{{ t(s="Second factor") }}</span>
+                    {% endif %}
                     {% if role.built_in %}
                     <span class="badge">{{ t(s="Built-in") }}</span>
                     {% endif %}
@@ -50,6 +53,8 @@
                     <span class="operations__note operations__note--below">{{ t(s="Read only: this is what the site's background work may do.") }}</span>
                     {% elif role.kept == "not_covered" %}
                     <span class="operations__note operations__note--below">{{ t(s="You cannot rename or delete a role carrying permissions you do not hold.") }}</span>
+                    {% elif role.kept == "requires_factor" %}
+                    <span class="operations__note operations__note--below">{{ t(s="Only an administrator may delete a role that requires a second factor.") }}</span>
                     {% elif role.kept == "every_site" %}
                     <span class="operations__note operations__note--below">{{ t(s="Not deletable: every site has this role.") }}</span>
                     {% else %}

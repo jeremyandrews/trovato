@@ -1,12 +1,12 @@
-//! The session gate that forces a required action before anything else
-//! (B351): today, changing an expired password.
+//! The session gate that forces a required action before anything else:
+//! changing an expired password (B351), and setting up a second factor a role
+//! requires (B353).
 //!
-//! A route sets a flag in the session when it decides an action is owed
-//! (`routes::auth::require_password_change` for the one flag that exists);
-//! this layer refuses every other request until the page that clears it is
-//! visited. A second action (say, enrolling a second factor) is one more
-//! entry in `REQUIRED_ACTIONS` plus whatever sets it, with this layer
-//! unchanged.
+//! `routes::sign_in` sets a flag in the session when it decides an action is
+//! owed; this layer refuses every other request until the page that clears it
+//! has. One more action is one more entry in `REQUIRED_ACTIONS` plus whatever
+//! sets it, with this layer unchanged. It reads the session and nothing else:
+//! what is owed was decided at sign in.
 //!
 //! The entries are in order. A session holding several flags is sent to the
 //! first one it holds, and only that action's own pages are open to it;
@@ -40,9 +40,18 @@ use crate::error::AppError;
 /// the account expired; cleared once the password change succeeds.
 pub const SESSION_PASSWORD_CHANGE_REQUIRED: &str = "password_change_required";
 
-/// One required action: a session flag, the one page that may still be
-/// `GET` (the page that shows the form, also where a browser elsewhere is
-/// sent) and the one that may still be `POST` (what the form submits to).
+/// Session key: a role the signed in account holds requires a second factor
+/// and it has none that works here (B353). Set by `routes::sign_in`; cleared
+/// once the account has set one up.
+pub const SESSION_SECOND_FACTOR_REQUIRED: &str = "second_factor_required";
+
+/// The code of the refusal a session held for a second factor gets, which a
+/// client can act on.
+pub const SECOND_FACTOR_SETUP_REQUIRED: &str = "second_factor_setup_required";
+
+/// One required action: a session flag, the pages that may still be `GET`
+/// (the ones that show its forms; a browser elsewhere is sent to the first)
+/// and the addresses that may still be `POST` (what the forms submit to).
 ///
 /// Exempting a *page* rather than a *path* matters here: `/user/profile` is
 /// also the full profile editor (name, mail, timezone), reachable by `POST`.
@@ -52,18 +61,46 @@ pub const SESSION_PASSWORD_CHANGE_REQUIRED: &str = "password_change_required";
 /// clears the flag goes to the different address `/user/password`.
 struct RequiredAction {
     key: &'static str,
-    view_page: &'static str,
-    submit_page: &'static str,
+    /// The `code` of the 403 a client that is no browser gets.
+    code: &'static str,
+    /// Where a browser elsewhere is sent, and one of the pages it may view.
+    home: &'static str,
+    /// The other pages it may view.
+    also_view: &'static [&'static str],
+    submit: &'static [&'static str],
     message: &'static str,
 }
 
-/// Every required action this layer enforces.
-const REQUIRED_ACTIONS: &[RequiredAction] = &[RequiredAction {
-    key: SESSION_PASSWORD_CHANGE_REQUIRED,
-    view_page: "/user/profile",
-    submit_page: "/user/password",
-    message: "Your password has expired and must be changed before you can continue.",
-}];
+/// Every required action this layer enforces, the first owed first: a password
+/// is changed before a factor is set up.
+///
+/// The second factor's pages are the ones that add a factor and no more:
+/// turning one off, renaming or removing a passkey and removing the password
+/// stay shut.
+const REQUIRED_ACTIONS: &[RequiredAction] = &[
+    RequiredAction {
+        key: SESSION_PASSWORD_CHANGE_REQUIRED,
+        code: "forbidden",
+        home: "/user/profile",
+        also_view: &[],
+        submit: &["/user/password"],
+        message: "Your password has expired and must be changed before you can continue.",
+    },
+    RequiredAction {
+        key: SESSION_SECOND_FACTOR_REQUIRED,
+        code: SECOND_FACTOR_SETUP_REQUIRED,
+        home: "/user/two-factor",
+        also_view: &["/user/passkeys"],
+        submit: &[
+            "/user/two-factor/setup",
+            "/user/two-factor/confirm",
+            "/user/webauthn/register/start",
+            "/user/webauthn/register/finish",
+        ],
+        message: "One of your roles requires a second factor. Set one up at /user/two-factor \
+                  before you continue.",
+    },
+];
 
 /// Requests no required action ever blocks: signing out, and reading a
 /// static asset. The static router serves `GET /static/{*path}` (and so
@@ -126,6 +163,12 @@ pub async fn password_change_required(session: &Session) -> bool {
     flag_set(session, SESSION_PASSWORD_CHANGE_REQUIRED).await
 }
 
+/// Whether this session is held until its account has a second factor, as the
+/// gate itself would answer: a flag that cannot be read counts as held.
+pub async fn second_factor_required(session: &Session) -> bool {
+    flag_set(session, SESSION_SECOND_FACTOR_REQUIRED).await
+}
+
 /// The first of `actions` (in order) whose flag the session holds, reading
 /// no flag past it.
 async fn first_flagged<'a>(
@@ -144,17 +187,17 @@ async fn first_flagged<'a>(
 /// it, which are all a session flagged for it may reach (besides
 /// [`always_exempt`]).
 fn own_page(action: &RequiredAction, method: &Method, path: &str) -> bool {
-    (method == Method::GET && path == action.view_page)
-        || (method == Method::POST && path == action.submit_page)
+    (method == Method::GET && (path == action.home || action.also_view.contains(&path)))
+        || (method == Method::POST && action.submit.contains(&path))
 }
 
 /// `303` to the page that would clear the action, for a browser; `403` for
 /// everyone else, including every `/api` caller whatever it sent as `Accept`.
 fn refusal(path: &str, headers: &HeaderMap, action: &RequiredAction) -> Response {
     if !is_api(path) && wants_html(headers) {
-        Redirect::to(action.view_page).into_response()
+        Redirect::to(action.home).into_response()
     } else {
-        AppError::forbidden(action.message).into_response()
+        AppError::action_required(action.code, action.message).into_response()
     }
 }
 
@@ -210,14 +253,18 @@ mod tests {
 
     const FIRST: RequiredAction = RequiredAction {
         key: "first",
-        view_page: "/first",
-        submit_page: "/first/submit",
+        code: "first",
+        home: "/first",
+        also_view: &[],
+        submit: &["/first/submit"],
         message: "first",
     };
     const SECOND: RequiredAction = RequiredAction {
         key: "second",
-        view_page: "/second",
-        submit_page: "/second/submit",
+        code: "second",
+        home: "/second",
+        also_view: &["/second/too"],
+        submit: &["/second/submit", "/second/too/submit"],
         message: "second",
     };
 
@@ -244,6 +291,16 @@ mod tests {
         assert_eq!(second.key, "second");
         assert!(own_page(second, &Method::GET, "/second"));
         assert!(!own_page(second, &Method::GET, "/first"));
+        // An action with several pages opens each, by its own method and by
+        // its exact address.
+        assert!(own_page(second, &Method::GET, "/second/too"));
+        assert!(own_page(second, &Method::POST, "/second/submit"));
+        assert!(own_page(second, &Method::POST, "/second/too/submit"));
+        assert!(!own_page(second, &Method::POST, "/second/too"));
+        assert!(!own_page(second, &Method::GET, "/second/submit"));
+        assert!(!own_page(second, &Method::PUT, "/second/submit"));
+        assert!(!own_page(second, &Method::GET, "/second/too/"));
+        assert!(!own_page(second, &Method::GET, "/second/too/more"));
     }
 
     fn browser() -> HeaderMap {
