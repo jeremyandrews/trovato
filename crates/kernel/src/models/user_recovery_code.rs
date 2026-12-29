@@ -95,12 +95,15 @@ impl UserRecoveryCode {
     }
 
     /// How many unused codes `user_id` has left.
-    pub async fn count_unused(pool: &PgPool, user_id: Uuid) -> Result<i64> {
+    pub async fn count_unused<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        user_id: Uuid,
+    ) -> Result<i64> {
         let (count,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM user_recovery_codes WHERE user_id = $1 AND used_at IS NULL",
         )
         .bind(user_id)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
         Ok(count)
     }

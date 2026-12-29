@@ -13,7 +13,7 @@
 //! binds each challenge to the browser that requested it and needs no new store.
 //!
 //! On successful authentication `/login/finish` establishes the session through
-//! the existing `routes::auth::setup_session`, so `session.cycle_id()` fires
+//! the existing `routes::sign_in::sign_in`, so `session.cycle_id()` fires
 //! after the auth-state change with no new code on that seam (AC-2).
 
 use axum::Router;
@@ -369,6 +369,8 @@ async fn login_start(
     if let Err(retry_after) = state.rate_limiter().check("login", &client_ip.0).await {
         return crate::middleware::rate_limit_response(retry_after);
     }
+    // Another sign in starts: one that waited for its code is over.
+    super::sign_in::forget(&session).await;
     let Some(webauthn) = state.webauthn() else {
         return crate::error::AppError::with_status(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -445,7 +447,7 @@ async fn login_start(
 
 /// `POST /user/webauthn/login/finish` — verify the assertion and log the user in.
 ///
-/// On success this calls the *existing* `setup_session`, whose first act is
+/// On success this calls the *existing* `routes::sign_in::sign_in`, whose first act is
 /// `session.cycle_id()`, so the fixation invariant holds for passkey login with
 /// no new code on that seam (AC-2), and a passkey login writes the same
 /// `SESSION_USER_ID` as a password login — one principal (FINDING-A4).
@@ -675,47 +677,28 @@ async fn login_finish(
         tracing::error!(error = %e, "failed to record passkey authentication");
     }
 
-    // Clear failed-attempt state and run the same post-login bookkeeping a
-    // password login does (this dispatches tap_user_login).
-    if let Err(e) = state.lockout().clear_attempts(&user.name, &ip).await {
-        warn!(error = %e, "failed to clear login attempts after passkey login");
-    }
-    if let Err(e) = state.users().record_login(&user).await {
-        warn!(error = %e, "failed to record login after passkey authentication");
-    }
-
-    // AC-2: the one and only session-establishment seam. `setup_session`'s first
-    // act is `cycle_id`, so the fixation invariant holds here for free.
-    if let Err(e) = crate::routes::auth::setup_session(&session, user.id, false).await {
-        tracing::error!(error = %e, "failed to set up session after passkey authentication");
-        return crate::error::AppError::with_status(
+    // AC-2: the one and only way to a session (`routes::sign_in`), whose first
+    // act is `cycle_id`, so the fixation invariant holds here for free. It
+    // clears the failed attempts, records the login and sends the event once
+    // the session exists. A passkey is a second factor: no code is asked.
+    let client = super::sign_in::Client {
+        ip: &ip,
+        user_agent: &ua,
+    };
+    let cleared = super::sign_in::Cleared::by_passkey(user, asserted_id);
+    match super::sign_in::sign_in(&state, &session, cleared, client).await {
+        Ok(signed_in) => match signed_in.linked {
+            Some(destination) => {
+                Json(serde_json::json!({"success":true,"destination":destination})).into_response()
+            }
+            None => Json(serde_json::json!({ "success": true })).into_response(),
+        },
+        Err(_) => crate::error::AppError::with_status(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Authentication failed.",
         )
-        .into_response();
+        .into_response(),
     }
-
-    info!(user_id = %user.id, "user logged in with a passkey");
-    notify_stale_passkeys(&state, &session, user.id).await;
-    state
-        .security_audit()
-        .emit(
-            SecurityEvent::new(SecurityEventKind::LoginSucceeded)
-                .user(user.id)
-                .subject(&asserted_id)
-                .ip(ip)
-                .user_agent(ua)
-                .detail("method", "passkey"),
-        )
-        .await;
-
-    if state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN)
-        && let Some(destination) =
-            super::external_login::after_local_login(&state, &session, user.id).await
-    {
-        return Json(serde_json::json!({"success":true,"destination":destination})).into_response();
-    }
-    Json(serde_json::json!({ "success": true })).into_response()
 }
 
 // ─── Credential management (Story 4.3) ───────────────────────────────────────
