@@ -893,11 +893,10 @@ async fn recover_reset(
         Ok(Some(location)) => {
             Json(serde_json::json!({ "success": true, "location": location })).into_response()
         }
-        Err(LoginError::Unavailable) => crate::error::AppError::forbidden(format!(
-            "Your new password is set. {}",
-            LoginError::Unavailable.message()
-        ))
-        .into_response(),
+        Err(e @ (LoginError::Unavailable | LoginError::PasskeyOnly(_))) => {
+            crate::error::AppError::forbidden(format!("Your new password is set. {}", e.message()))
+                .into_response()
+        }
         Err(e) => {
             tracing::error!(
                 user_id = %grant.user_id,
@@ -913,7 +912,8 @@ async fn recover_reset(
     }
 }
 
-/// Sign the recovered account in, or say where its code is asked.
+/// Sign the recovered account in, or say where its code is asked. A session
+/// held until the account has a second factor says where that is set up.
 async fn sign_in_recovered(
     state: &AppState,
     session: &Session,
@@ -929,8 +929,8 @@ async fn sign_in_recovered(
     let asked = sign_in::Asked::plain(sign_in::By::Recovery, &user);
     match sign_in::decide(state, user, asked, client).await? {
         sign_in::Decision::Cleared(cleared) => {
-            sign_in::sign_in(state, session, *cleared, client).await?;
-            Ok(None)
+            let signed_in = sign_in::sign_in(state, session, *cleared, client).await?;
+            Ok(signed_in.held.then_some(signed_in.destination))
         }
         sign_in::Decision::CodeNeeded(waiting) => {
             sign_in::wait(session, &waiting).await?;

@@ -731,7 +731,7 @@ async fn ensure_spanish(app: &'static TestApp) {
     app.state.reload_languages().await.expect("reload");
     if added {
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item_translation WHERE language = 'es'")
+            let _ = sqlx::query("DELETE FROM item WHERE kind = 8 AND language = 'es'")
                 .execute(&app.db)
                 .await;
             let _ = sqlx::query("DELETE FROM language WHERE id = 'es'")

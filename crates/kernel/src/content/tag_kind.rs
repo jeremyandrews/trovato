@@ -1347,13 +1347,13 @@ impl ItemService {
         .fetch_all(&mut *tx)
         .await
         .context("failed to read a tag's children")?;
-        let deleted = Item::delete_in(&mut tx, id).await?;
-        if !deleted {
+        let Some(translations) = Item::delete_taking_in(&mut tx, id).await? else {
             return Ok(false);
-        }
+        };
         tx.commit().await.context("failed to commit a tag delete")?;
         crate::menu::invalidate_config_menus();
         self.invalidate(id);
+        self.forget_translations(&translations);
         crate::gather::term_taps::deleted(id).await;
         for child in children {
             self.invalidate(child);

@@ -8,6 +8,18 @@
 {% block page_intro %}<p class="page-intro">{{ t(s="A role is a named set of permissions. Its permissions are assigned on the permissions screen.") }}</p>{% endblock page_intro %}
 
 {% block content %}
+{% if factor_warning %}
+<div class="notice notice--warning" role="status"><strong class="notice__label">{{ t(s="Warning:") }}</strong>
+{% if factor_warning == "passkeys_only" %}
+{{ t(s="This server has no ENCRYPTION_KEY, so nobody can set up an authenticator app. If a role requires a second factor, whoever holds it can only register a passkey. Set ENCRYPTION_KEY before you turn that on.") }}
+{% else %}
+{{ t(s="This server has no ENCRYPTION_KEY and passkeys do not work at this address, so nobody can set up a second factor and no role can start to require one here.") }}
+{% endif %}
+</div>
+{% endif %}
+{% if factor_shut %}
+<p class="text-muted">{{ t(s="Only an administrator may change whether a role requires a second factor.") }}</p>
+{% endif %}
 <div class="admin-card">
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>

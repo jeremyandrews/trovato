@@ -2,8 +2,8 @@
 //! Two guards over the source (BG167b, `docs/design/translations-as-items.md`):
 //!
 //! - **One writer.** `ItemService::write_translation` is the only code that
-//!   writes `item_translation`. A second writer would skip what it refuses and,
-//!   once a translation is an item, the version it keeps.
+//!   stores a translation, which is an item: a second one would skip what it
+//!   refuses and the version it keeps. Nothing writes `item_translation`, a view.
 //! - **No `kind <> 1` by hand.** "Not a comment" is not "a page of its own":
 //!   a translation is neither. A statement says which it means with
 //!   `content::kind::standalone_predicate()` or `not_comment_predicate()`.
@@ -29,11 +29,25 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// The one writer: file and function.
-const WRITER: (&str, &str) = (
-    "crates/kernel/src/content/item_service.rs",
-    "write_translation",
-);
+/// Who stores a translation, or puts items in and names the kind: file,
+/// function and why.
+const WRITERS: &[(&str, &str, &str)] = &[
+    (
+        "crates/kernel/src/import/item.rs",
+        "import_item",
+        "refuses a line of the kind",
+    ),
+    (
+        "crates/kernel/src/content/item_service.rs",
+        "write_translation",
+        "the one writer",
+    ),
+    (
+        "crates/kernel/src/stage/hosted.rs",
+        "restore_rows",
+        "the undo of a publish from before translations were items, whose record holds the words",
+    ),
+];
 
 /// Where the table's name stands alone in a string, so that a statement could
 /// be built from it out of this guard's sight. Each was read: none writes it.
@@ -64,44 +78,19 @@ const NAMED: &[(&str, &str, &str)] = &[
         "the tables a gather may join",
     ),
     (
-        "crates/kernel/src/gather/query_builder.rs",
-        "add_translation_join",
-        "the LEFT JOIN of a listing in another language",
-    ),
-    (
-        "crates/kernel/src/generate/demo.rs",
-        "seed",
-        "whether the table is there",
-    ),
-    (
-        "crates/kernel/src/host/db.rs",
-        "stamped_check_sql",
-        "reads back what a plugin's statement wrote",
-    ),
-    (
         "crates/kernel/src/host/query.rs",
         "CONTENT_TABLES",
         "the tables a plugin's query reads as content",
     ),
     (
-        "crates/kernel/src/tenant_scope.rs",
-        "PLUGIN_SITE_TABLES",
-        "the tables whose rows hold their site, for the scope of a plugin's own SQL",
+        "crates/kernel/src/plugin/db_policy.rs",
+        "OPEN_TO_READ",
+        "the kernel's names a plugin may read",
     ),
     (
         "crates/kernel/src/tenant_scope.rs",
-        "PLUGIN_SITE_ITEM_COLUMNS",
-        "the column of each that names its item, for the same scope",
-    ),
-    (
-        "crates/kernel/src/tenant_scope/inventory.rs",
-        "TABLES",
-        "the inventory of every table",
-    ),
-    (
-        "crates/kernel/src/tenant_scope/inventory.rs",
-        "EXPORT_ORDER",
-        "the order of a site's export, which reads",
+        "PER_SITE_VIEWS",
+        "the views whose rows hold their site, for the same scope",
     ),
 ];
 
@@ -149,13 +138,16 @@ const BY_HAND: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The migrations that wrote the table or said `kind <> 1` before this guard.
+/// The migrations that wrote the table or said `kind <> 1` before this guard,
+/// and the two that moved its rows into items.
 /// None may be edited, and none is added here without its reason.
 const OLD_MIGRATIONS: &[&str] = &[
     "crates/kernel/migrations/20261224000102_retire_item_copies.sql",
     "crates/kernel/migrations/20261231123724_comment_items_status_check.sql",
     "crates/kernel/migrations/20261231160935_incompatible_drop_file_reference.sql",
     "crates/kernel/migrations/20261231185516_incompatible_comments_into_items.sql",
+    "crates/kernel/migrations/20270101211527_incompatible_translations_into_items.sql",
+    "crates/kernel/migrations/20270101222027_incompatible_translations_into_items_checks.sql",
     "plugins/trovato_content_translation/migrations/001_create_item_translation.sql",
     "plugins/trovato_content_translation/migrations/002_tenant_id.sql",
     "plugins/trovato_content_translation/migrations/003_add_machine_draft.sql",
@@ -559,7 +551,21 @@ fn writes_an_interpolated_table(unit: &Unit) -> bool {
     })
 }
 
-/// Why `unit` is a second writer of the table, or may be one.
+/// Whether `unit` stores a translation: it puts an item of that kind in, or
+/// calls the function of the database that does.
+fn stores_a_translation(unit: &Unit) -> bool {
+    static STORES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\binsert into (only )?(public\.)?item\b").unwrap());
+    let sql = unit.sql();
+    sql.contains("translation_into_item(")
+        || STORES.is_match(&sql)
+            && (unit.has_path(&["TRANSLATION_KIND"])
+                || unit.has_path(&["TRANSLATION_TYPE"])
+                || unit.has_path(&["TRANSLATION_CODE"])
+                || sql.contains("'translation'"))
+}
+
+/// Why `unit` writes the old name of the table, or may.
 fn writer_violation(unit: &Unit) -> Option<&'static str> {
     static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bitem_translation\b").unwrap());
     let sql = unit.sql();
@@ -911,17 +917,17 @@ fn compare(found: &BTreeSet<(String, String, usize)>, allowed: &[(&str, &str, &s
 #[test]
 fn one_function_writes_translations() {
     let mut writers = Vec::new();
-    let mut the_one = 0;
     for (file, unit) in repository() {
-        let Some(why) = writer_violation(unit) else {
-            continue;
-        };
-        if (file.as_str(), unit.name.as_str()) == WRITER {
-            the_one += 1;
-        } else {
+        if let Some(why) = writer_violation(unit) {
             writers.push(format!("  {file}:{} {} {why}", unit.line, unit.name));
         }
     }
+    let stored: BTreeSet<_> = repository()
+        .iter()
+        .filter(|(_, unit)| stores_a_translation(unit))
+        .map(|(file, unit)| (file.clone(), unit.name.clone(), unit.line))
+        .collect();
+    writers.extend(compare(&stored, WRITERS).lines().map(str::to_string));
     for (file, text) in migrations() {
         if sql_writes(&plain_sql(&text)) {
             writers.push(format!("  {file} writes item_translation"));
@@ -932,7 +938,6 @@ fn one_function_writes_translations() {
         "a translation is written by ItemService::write_translation alone:\n{}",
         writers.join("\n")
     );
-    assert_eq!(the_one, 1, "{WRITER:?} is the writer");
 
     let named: BTreeSet<_> = repository()
         .iter()
@@ -1016,6 +1021,17 @@ fn a_planted_writer_is_caught() {
     ] {
         assert!(!caught(body, rule), "wrongly caught: {body}");
     }
+    for body in [
+        r#"sqlx::query("SELECT translation_into_item($1, $2)")"#,
+        r#"sqlx::query("INSERT INTO item (id, type) VALUES ($1, $2)").bind(kind::TRANSLATION_KIND)"#,
+        r#"sqlx::query("INSERT INTO item (id, type) VALUES ($1, 'translation')")"#,
+    ] {
+        assert!(caught(body, stores_a_translation), "not caught: {body}");
+    }
+    assert!(!caught(
+        r#"sqlx::query("INSERT INTO item_reference (id) VALUES ($1)").bind(TRANSLATION_KIND)"#,
+        stores_a_translation
+    ));
     let tests = r#"
         #[cfg(test)]
         mod tests { fn seed() { q("INSERT INTO item_translation VALUES (1)") } }

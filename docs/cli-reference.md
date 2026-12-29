@@ -39,7 +39,7 @@ account; the content importer keeps each record's own author.
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>] [--site <name>]` | Set a password (read from stdin if omitted), end the user's sessions and clear a sign in lock. With `--site`, the account of that site; without it, the network's. |
 | `trovato user unlock <user> [--site <name>]` | Clear the lock too many wrong passwords or codes put on an account's sign in, typed as its username or its email address, from every address; says whether there was one. The password is not changed. With `--site`, the account of that site; without it, the network's. |
-| `trovato user reset-second-factor <user> [--passkeys] [--site <name>]` | Take the second factor off an account whose owner lost their phone and recovery codes, or whose server lost its `ENCRYPTION_KEY` (this command needs none): deletes the app's key and the recovery codes, ends the account's sessions, and records it. The password alone signs in again. With `--passkeys`, removes the account's passkeys too. An account without a second factor is left alone, and the command says so. With `--site`, the account of that site; without it, the network's. |
+| `trovato user reset-second-factor <user> [--passkeys] [--site <name>]` | Take the second factor off an account whose owner lost their phone and recovery codes, or whose server lost its `ENCRYPTION_KEY` (this command needs none): deletes the app's key and the recovery codes, ends the account's sessions, and records it. The password alone signs in again, to the pages that set up a new factor when one of the account's roles requires one. With `--passkeys`, removes the account's passkeys too. An account without a second factor is left alone, and the command says so. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` (alias `grant-role`) / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. `role-add <user> <role>` with a role that has the every permission setting (`administrator` unless an ordinary role already held the name) is the way back in when no active user holds an administrator role; it needs shell access. `role-remove` refuses to take the last administrator role from the last active holder. |
 | `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, and create the owner as an account of the site (no password) holding `owner`. |
@@ -907,7 +907,8 @@ the file's, so an edit made in the admin since the export is replaced; the
 dry run lists each of these that would change. A field the database has and
 the file lacks is removed only when no item holds a value in it: a value of
 the live item, of a stage's open revision of it, or of one of its
-translations counts, and a value the kernel judges empty (blank text, an
+translations (the title it has of a link too) counts, one of a removed
+translation does not, and a value the kernel judges empty (blank text, an
 empty list, a long text with no text) does not. Otherwise the import (and the
 dry run) fails before writing anything, naming the type, the field and how
 many items hold it, and the exit code is 1: keep the field in the file, or

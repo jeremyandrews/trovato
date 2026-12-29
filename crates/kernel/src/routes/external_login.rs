@@ -261,8 +261,8 @@ async fn callback(
         Ok(Finished::At(path)) => Redirect::to(&path).into_response(),
         // `sign_in::decide` recorded it. The provider vouched for the person,
         // so this is no failed attempt.
-        Ok(Finished::Unavailable) => {
-            crate::error::AppError::forbidden(LoginError::Unavailable.message()).into_response()
+        Ok(Finished::Refused(why)) => {
+            crate::error::AppError::forbidden(why.message()).into_response()
         }
         Ok(Finished::Recorded) => not_completed(),
         Err(_) => failure(&state, &ip.0).await,
@@ -300,8 +300,9 @@ fn match_account(
 enum Finished {
     /// Go here next.
     At(String),
-    /// The account has a second factor this server cannot check.
-    Unavailable,
+    /// The account signs in another way, or not on this server now, and is
+    /// told so.
+    Refused(LoginError),
     /// The server failed, and `sign_in` recorded that: no failed attempt.
     Recorded,
 }
@@ -408,13 +409,17 @@ async fn finish(
         };
         let decided = match sign_in::decide(state, user, asked, client).await {
             Ok(decided) => decided,
-            Err(LoginError::Unavailable) => return Ok(Finished::Unavailable),
+            Err(e @ (LoginError::Unavailable | LoginError::PasskeyOnly(_))) => {
+                return Ok(Finished::Refused(e));
+            }
             Err(_) => return Ok(Finished::Recorded),
         };
         let to_link = linked.is_none() || identity.refresh_ciphertext.is_some();
         return match decided {
             Decision::Cleared(cleared) => {
-                if to_link {
+                // Nor is it on a session held for a second factor: the next
+                // sign in from the provider, with the factor, links it.
+                if to_link && !cleared.is_held() {
                     let matching = linked.is_none().then_some(identity.email.as_str());
                     link(state.db(), key, &identity, id, matching).await?;
                 }

@@ -1419,6 +1419,63 @@ async fn parent_field(app: &TestApp, id: Uuid) -> Value {
     .unwrap()
 }
 
+/// A translation of a tag is an edit of the tag, and is told as one: by
+/// `tap_categories_term_update`, once for a save and once for a removal, with
+/// the tag as it is stored.
+#[test]
+fn a_tags_translation_is_told_as_an_update_of_the_tag() {
+    run_test(async {
+        let app = app();
+        connect_taps(app).await;
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let tag = make(app, &c, "Sea", &[]).await;
+        items
+            .translate(tag.id, "it", "Mare", &json!({}), &admin())
+            .await
+            .expect("translate the tag");
+        assert_eq!(taps_of(app, tag.id).await, vec!["insert", "update"]);
+        let term = &term_calls(app, tag.id).await[1]["term"];
+        assert_eq!(term["label"], json!("Sea"));
+        assert!(
+            items
+                .withdraw_translation(tag.id, "it", &admin())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            taps_of(app, tag.id).await,
+            vec!["insert", "update", "update"]
+        );
+    });
+}
+
+/// A tag's translations go with it, from the database and from this server's
+/// memory.
+#[test]
+fn a_deleted_tags_translations_are_gone_at_once() {
+    run_test(async {
+        let app = app();
+        let items = app.state.items();
+        let c = category(app, 0, None).await;
+        let tag = make(app, &c, "Sea", &[]).await;
+        let words = json!({ "description": { "value": "Acqua", "format": "plain_text" } });
+        items
+            .translate(tag.id, "it", "Mare", &words, &admin())
+            .await
+            .expect("translate the tag");
+        let translation: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE host_id = $1 AND kind = 8")
+                .bind(tag.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(items.load(translation).await.unwrap().is_some());
+        assert!(items.delete_tag(tag.id, &admin()).await.unwrap());
+        assert!(items.load(translation).await.unwrap().is_none());
+    });
+}
+
 /// A parent deleted by any path, the model's delete that config import and
 /// `trovato import` use included, leaves its children's `parent` field in step
 /// with their edges, whatever shape the field held the parent in; and an edit

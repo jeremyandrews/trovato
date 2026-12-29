@@ -211,7 +211,10 @@ impl WebauthnCredential {
     }
 
     /// All credentials for an account, newest first.
-    pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<Self>> {
+    pub async fn list_for_user<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        user_id: Uuid,
+    ) -> Result<Vec<Self>> {
         sqlx::query_as::<_, WebauthnCredential>(
             "SELECT * FROM webauthn_credentials WHERE user_id = $1 ORDER BY created_at DESC",
         )

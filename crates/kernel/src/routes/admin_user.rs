@@ -114,6 +114,8 @@ struct RoleRow {
     permissions: usize,
     /// Whether the role gives every permission.
     is_admin: bool,
+    /// Whether whoever holds it must have a second factor.
+    requires_second_factor: bool,
     /// Whether this is one of the two roles the kernel depends on by id, or
     /// on a site's own host one of the roles every site has.
     built_in: bool,
@@ -2110,6 +2112,10 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
                 let built_in = role.id == ANONYMOUS_ROLE_ID || role.id == AUTHENTICATED_ROLE_ID;
                 (built_in, true, None)
             };
+            let kept = kept.or_else(|| {
+                (role.requires_second_factor && !built_in && !role_ops::may_set_factor(&authority))
+                    .then_some("requires_factor")
+            });
             RoleRow {
                 id: role.id,
                 permissions_url: permissions_url(role.id),
@@ -2118,9 +2124,10 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
                 members: role.members,
                 permissions: role.permissions.len(),
                 is_admin: role.is_admin.unwrap_or(false),
+                requires_second_factor: role.requires_second_factor,
                 built_in,
                 can_edit,
-                can_delete: !built_in && can_edit,
+                can_delete: !built_in && can_edit && kept != Some("requires_factor"),
                 kept,
             }
         })
@@ -2168,6 +2175,79 @@ fn machine_name_element(editing: bool, machine_name: &str, shown: &str, note: &s
     }
 }
 
+/// The second factor setting as the role form shows it (B353).
+#[derive(Debug, Clone, Copy)]
+enum FactorBox {
+    /// The role is `anonymous`, which nobody signs in as: no box.
+    Absent,
+    /// The person may change it. `shown` is what is stored, carried by the
+    /// form, so that one opened before somebody else changed the setting does
+    /// not change it back.
+    Open { ticked: bool, shown: bool },
+    /// They may not: it shows what is stored.
+    Shut(bool),
+}
+
+impl FactorBox {
+    /// The box of a role for `authority`: `role`, or a new one.
+    fn of(authority: &Authority, role: Option<&crate::models::Role>) -> Self {
+        let stored = role.is_some_and(crate::models::Role::requires_factor);
+        if role.is_some_and(role_ops::is_anonymous) {
+            Self::Absent
+        } else if role_ops::may_set_factor(authority) {
+            Self::Open {
+                ticked: stored,
+                shown: stored,
+            }
+        } else {
+            Self::Shut(stored)
+        }
+    }
+
+    /// What a submission changes it to: nothing, unless the person may change
+    /// it and did.
+    fn posted(self, posted: &PostedForm) -> Option<bool> {
+        let Self::Open { shown, .. } = self else {
+            return None;
+        };
+        let ticked = posted.contains(REQUIRES_FACTOR);
+        let shown = posted.get(FACTOR_SHOWN).map_or(shown, |was| was == "1");
+        (ticked != shown).then_some(ticked)
+    }
+
+    /// The box again after a refused submission, as it was sent.
+    fn resent(self, posted: Option<bool>) -> Self {
+        match (self, posted) {
+            (Self::Open { shown, .. }, Some(ticked)) => Self::Open { ticked, shown },
+            (kept, _) => kept,
+        }
+    }
+
+    fn element(self) -> Option<FormElement> {
+        let (ticked, shut) = match self {
+            Self::Absent => return None,
+            Self::Open { ticked, .. } => (ticked, false),
+            Self::Shut(ticked) => (ticked, true),
+        };
+        let element = FormElement::checkbox()
+            .title("Requires a second factor")
+            .description(
+                "Applies the next time each person signs in. People signed in now are not \
+                 affected until then.",
+            )
+            .default_value(ticked)
+            .weight(3);
+        Some(if shut { element.disabled() } else { element })
+    }
+}
+
+/// The input of the second factor setting.
+const REQUIRES_FACTOR: &str = "requires_second_factor";
+
+/// The hidden input that says what [`REQUIRES_FACTOR`] was when the form was
+/// opened.
+const FACTOR_SHOWN: &str = "requires_second_factor_shown";
+
 /// The add and edit role form, showing `name`. `editing` is the role being
 /// edited, `None` on the add form; `cancel` is the Cancel link beside the
 /// button.
@@ -2175,6 +2255,7 @@ fn role_form(
     editing: Option<uuid::Uuid>,
     name: &str,
     is_admin: bool,
+    factor: FactorBox,
     machine_name: &str,
     machine_words: (&str, &str),
     cancel: String,
@@ -2223,6 +2304,17 @@ fn role_form(
                 .weight(2),
         )
     };
+    let form = match factor.element() {
+        Some(element) => form.element(REQUIRES_FACTOR, element),
+        None => form,
+    };
+    let form = match factor {
+        FactorBox::Open { shown, .. } => form.element(
+            FACTOR_SHOWN,
+            FormElement::hidden().default_value(if shown { "1" } else { "0" }),
+        ),
+        FactorBox::Absent | FactorBox::Shut(_) => form,
+    };
     form.element(
         "op",
         FormElement::submit(if editing.is_some() {
@@ -2236,7 +2328,7 @@ fn role_form(
 }
 
 /// The add or edit role page (`editing` the role edited), its form showing
-/// `name` and `errors`. The edit page lists the role's permissions under it. On the edit
+/// `name`, the every permission and second factor settings, and `errors`. The edit page lists the role's permissions under it. On the edit
 /// page `machine_name` is the stored one, never what was posted.
 async fn render_role_form(
     state: &AppState,
@@ -2244,7 +2336,7 @@ async fn render_role_form(
     actor: &User,
     editing: Option<uuid::Uuid>,
     name: &str,
-    is_admin: bool,
+    (is_admin, factor): (bool, FactorBox),
     machine_name: &str,
     errors: &[ValidationError],
 ) -> Response {
@@ -2276,6 +2368,7 @@ async fn render_role_form(
             editing,
             name,
             is_admin,
+            factor,
             machine_name,
             (&shown, &note),
             cancel,
@@ -2291,6 +2384,16 @@ async fn render_role_form(
     context.insert("form", &form_html);
     context.insert("editing", &editing.is_some());
     context.insert("role_name", name);
+    if !matches!(factor, FactorBox::Absent) {
+        // What people can set up here, when it is not everything.
+        let factors = match role_ops::FactorSetup::here(state) {
+            role_ops::FactorSetup::App => None,
+            role_ops::FactorSetup::PasskeysOnly => Some("passkeys_only"),
+            role_ops::FactorSetup::Impossible => Some("impossible"),
+        };
+        context.insert("factor_warning", &factors);
+        context.insert("factor_shut", &matches!(factor, FactorBox::Shut(_)));
+    }
     if let Some(id) = editing {
         let permissions = state.roles().get_permissions(id).await.unwrap_or_default();
         context.insert("role_permissions", &permissions);
@@ -2315,7 +2418,15 @@ async fn add_role_form(State(state): State<AppState>, session: Session) -> Respo
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    render_role_form(&state, &session, &user, None, "", false, "", &[]).await
+    let factor = match Authority::of(&state, &user).await {
+        Ok(authority) => FactorBox::of(&authority, None),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the permissions of the person adding a role");
+            return render_server_error("Failed to load the form.");
+        }
+    };
+    let settings = (false, factor);
+    render_role_form(&state, &session, &user, None, "", settings, "", &[]).await
 }
 
 /// Handle add role form submission.
@@ -2336,8 +2447,24 @@ async fn add_role_submit(
     // The machine name is typed, or made from the label when left empty.
     let machine_name = role_ops::new_machine_name(posted.get("machine_name"), &name);
 
+    let factor = match Authority::of(&state, &user).await {
+        Ok(authority) => FactorBox::of(&authority, None),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the permissions of the person adding a role");
+            return render_server_error("Failed to create role.");
+        }
+    };
+    let asked = factor.posted(&posted);
+    let requires_factor = asked == Some(true);
+    let factor = factor.resent(asked);
+
     let problems = match role_ops::create_problems(&state, &name, &machine_name).await {
-        Ok(problems) => problems,
+        Ok(mut problems) => {
+            if requires_factor {
+                problems.extend(role_ops::factor_problem(&state, None));
+            }
+            problems
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to read the roles");
             return render_server_error("Failed to create role.");
@@ -2354,7 +2481,7 @@ async fn add_role_submit(
                     &user,
                     None,
                     &name,
-                    is_admin,
+                    (is_admin, factor),
                     &machine_name,
                     &errors,
                 )
@@ -2369,6 +2496,9 @@ async fn add_role_submit(
     // asks.
     if is_admin && people::site().is_none() && state.permissions().is_administrator(&user).await {
         input["is_admin"] = serde_json::json!(true);
+    }
+    if requires_factor {
+        input[REQUIRES_FACTOR] = serde_json::json!(true);
     }
     match web_tool::run(&state, user.id, role_ops::ROLE_CREATE, input).await {
         Ok(_) => {
@@ -2392,8 +2522,8 @@ async fn edit_role_form(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let role = match editable_role(&state, &user, role_id).await {
-        Ok(role) => role,
+    let (role, factor) = match editable_role(&state, &user, role_id).await {
+        Ok(editable) => editable,
         Err(e) => return role_refusal(&e, "Failed to load the role."),
     };
 
@@ -2403,23 +2533,26 @@ async fn edit_role_form(
         &user,
         Some(role_id),
         &role.name,
-        role.is_admin,
+        (role.is_admin, factor),
         &role.machine_name,
         &[],
     )
     .await
 }
 
-/// The role `role_id` when `user` may change its label.
+/// The role `role_id` when `user` may change its label, and its second factor
+/// setting as they are shown it.
 async fn editable_role(
     state: &AppState,
     user: &User,
     role_id: uuid::Uuid,
-) -> Result<crate::models::Role, ToolError> {
+) -> Result<(crate::models::Role, FactorBox), ToolError> {
     let authority = Authority::of(state, user)
         .await
         .map_err(ToolError::internal)?;
-    role_ops::renamable(state, &authority, role_id).await
+    let role = role_ops::renamable(state, &authority, role_id).await?;
+    let factor = FactorBox::of(&authority, Some(&role));
+    Ok((role, factor))
 }
 
 /// Handle edit role form submission.
@@ -2444,8 +2577,12 @@ async fn edit_role_submit(
         .then(|| posted.contains("is_admin"));
 
     let mut errors = Vec::new();
-    if let Ok(role) = &existing {
-        match role_ops::update_problems(&state, role, &name, is_admin).await {
+    let mut requires_factor = None;
+    if let Ok((role, factor)) = &existing {
+        requires_factor = factor.posted(&posted);
+        let problems =
+            role_ops::update_problems(&state, role, &name, is_admin, requires_factor).await;
+        match problems {
             Ok(problems) => errors = role_form_errors(&state, &user, &problems).await,
             Err(e) => {
                 tracing::error!(error = %e, "failed to read the roles");
@@ -2457,8 +2594,8 @@ async fn edit_role_submit(
     if let Err(Err(response)) = checked {
         return response;
     }
-    let role = match existing {
-        Ok(role) => role,
+    let (role, factor) = match existing {
+        Ok(editable) => editable,
         Err(e) => return role_refusal(&e, "Failed to update role."),
     };
     let form_state = match checked {
@@ -2470,7 +2607,10 @@ async fn edit_role_submit(
                 &user,
                 Some(role_id),
                 &name,
-                is_admin.unwrap_or(role.is_admin),
+                (
+                    is_admin.unwrap_or(role.is_admin),
+                    factor.resent(requires_factor),
+                ),
                 &role.machine_name,
                 &errors,
             )
@@ -2482,6 +2622,9 @@ async fn edit_role_submit(
     let mut input = serde_json::json!({ "id": role_id, "label": name });
     if let Some(is_admin) = is_admin {
         input["is_admin"] = serde_json::json!(is_admin);
+    }
+    if let Some(requires_factor) = requires_factor {
+        input[REQUIRES_FACTOR] = serde_json::json!(requires_factor);
     }
     match web_tool::run(&state, user.id, role_ops::ROLE_UPDATE, input).await {
         Ok(_) => {

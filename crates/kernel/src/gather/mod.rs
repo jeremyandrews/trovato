@@ -28,6 +28,7 @@ pub mod term_taps;
 pub mod types;
 
 #[allow(unused_imports)]
+pub(crate) use access::governing_field;
 pub use access::{GatherAccessConfig, GatherDenied, authorize_gather};
 pub use audience::GatherAudiences;
 #[allow(unused_imports)]

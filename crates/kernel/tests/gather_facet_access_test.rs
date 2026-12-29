@@ -1209,6 +1209,59 @@ fn a_field_hidden_from_the_viewer_offers_nothing() {
     });
 }
 
+/// What a reader types in a filter on a link they may not see, by its own path
+/// or by the one of its translated title, narrows no other filter's options:
+/// the filter is not theirs to use. It narrows those of one who may see it.
+#[test]
+fn a_filter_on_a_hidden_links_words_narrows_nothing() {
+    run_test(async {
+        let world = World::new(shared_app().await).await;
+        let app = world.app;
+        let types = app.state.content_types();
+        types
+            .add_field_in_category(&world.doc, "booking", "Booking", "link", None)
+            .await
+            .expect("add the link");
+        let limits = FieldLimits {
+            view: true,
+            edit: false,
+        };
+        types
+            .set_field_limits(&world.doc, &[("booking".to_string(), limits)])
+            .await
+            .expect("limit the link");
+        let grant = permission("view", &world.doc, "booking");
+        let (reader, reader_cookies) =
+            common::user_holding(app, "b436lnk", &["access content"]).await;
+        let (granted, granted_cookies) =
+            common::user_holding(app, "b436lns", &["access content", &grant]).await;
+        world.users.lock().unwrap().extend([reader, granted]);
+        world.seed(reader).await;
+        for (name, path) in [
+            ("own", "fields.booking.title"),
+            ("words", "fields._words.booking.title"),
+        ] {
+            let mut definition = world.definition();
+            definition.filters.push(
+                serde_json::from_value(json!({
+                    "field": path, "operator": "equals", "value": null, "exposed": true
+                }))
+                .unwrap(),
+            );
+            let page_of = register(app, &format!("b436_{name}_{}", world.sfx), definition).await;
+            let typed = format!("{page_of}?{path}=nothing");
+            for (cookies, narrowed) in [(&reader_cookies, false), (&granted_cookies, true)] {
+                let html = page(app, &typed, cookies).await;
+                assert_eq!(
+                    !select_of(&html, COLOR).contains("value=\"alpha\""),
+                    narrowed,
+                    "{path}: {html}"
+                );
+            }
+        }
+    });
+}
+
 /// Past the number of rows the plugins are asked about, the values of every
 /// row they may decide are left out, and the published ones stay.
 #[test]

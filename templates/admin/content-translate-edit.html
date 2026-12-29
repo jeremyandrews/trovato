@@ -8,7 +8,8 @@
     Context: item, language, default_language, translation (absent when the item
     has none in this language), item_id, form (the translation form, built by
     routes::admin_translation::translation_form), delete_form (the form that
-    removes the translation, when there is one), flash (rendered by the
+    removes the translation, when there is one), removed (whether the form shows
+    the words of a translation that was removed), flash (rendered by the
     shell). -#}
 
 {% block page_title %}{{ t(s="Translation ({language}): {title}", language=language, title=item.title) }}{% endblock page_title %}
@@ -37,7 +38,11 @@
 </div>
 {% else %}
 <div class="admin-card">
+    {% if removed %}
+    <p>{{ t(s="The {language} translation was removed from the site. The form above shows its last words, and saving it brings the translation back.", language=language) }}</p>
+    {% else %}
     <p>{{ t(s="This item has no {language} translation yet. Saving the form above creates one.", language=language) }}</p>
+    {% endif %}
 </div>
 {% endif %}
 {% endblock content %}
