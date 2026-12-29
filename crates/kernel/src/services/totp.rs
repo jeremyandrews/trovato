@@ -48,7 +48,7 @@ const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 /// manual-entry label show; a check does not need them to be meaningful, only
 /// present (`build` requires them non-empty for `to_url`, which checking
 /// never calls). Both are cut to what such an address can carry
-/// ([`address_label`]), so any site name gives a QR code that scans.
+/// (no colon, a bounded length), so any site name gives a QR code that scans.
 pub fn build_totp(secret: Option<Vec<u8>>, issuer: &str, account_name: &str) -> Result<Totp> {
     let issuer = address_label(issuer);
     let mut builder = Builder::new()
