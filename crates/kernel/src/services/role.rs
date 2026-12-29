@@ -135,7 +135,7 @@ pub(super) async fn grants_event_in(
         .await
 }
 
-/// What [`revoke_everywhere_in`] took from one role.
+/// What `revoke_everywhere_in` took from one role.
 #[derive(Debug, Clone)]
 pub struct RevokedGrants {
     role_id: Uuid,

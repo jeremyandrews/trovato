@@ -36,7 +36,7 @@
 //!   declares it while a role still holds it.
 //! - [`take_from_roles`], which an uninstall calls, takes the plugin's
 //!   permissions from every role and frees the names. A freed name's row stays,
-//!   marked with [`FREED`], so that a grant saved by a request that was already
+//!   marked with `~`, so that a grant saved by a request that was already
 //!   under way does not come with the name to another plugin.
 //!
 //! Anyone else that declares it is refused that permission, keeps the rest,
