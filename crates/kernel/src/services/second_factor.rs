@@ -37,7 +37,8 @@ pub enum Confirmed {
     Now(Vec<String>),
     /// The code is not one the current setup accepts.
     WrongCode,
-    /// The factor was on already: nothing changed.
+    /// The factor was on already: nothing changed. Whether the code is one of
+    /// that factor's is not looked at, since the answer would tell.
     AlreadyOn,
     /// There is no setup to confirm, or none this server's key opens.
     NoSetup,

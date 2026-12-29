@@ -171,6 +171,7 @@ fn qr_to_svg(qr: &qrcodegen::QrCode, border: i32) -> String {
 /// Check `code` against `totp`, accepting only a time step strictly greater
 /// than `last_used_step`. Returns the matched step on success, for the caller
 /// to persist atomically with [`crate::models::UserTotp::advance_step`].
+/// Spaces and dashes are ignored: apps show a code as `123 456`.
 ///
 /// This function alone does not prevent replay — two concurrent calls given
 /// the same still-valid code both return the same step. The database
@@ -178,7 +179,12 @@ fn qr_to_svg(qr: &qrcodegen::QrCode, border: i32) -> String {
 /// makes only one of them stick.
 pub fn checked_step(totp: &Totp, code: &str, last_used_step: i64) -> Option<i64> {
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-    let step = i64::try_from(totp.check(code, now)?).ok()?;
+    let digits: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .take(7)
+        .collect();
+    let step = i64::try_from(totp.check(&digits, now)?).ok()?;
     (step > last_used_step).then_some(step)
 }
 

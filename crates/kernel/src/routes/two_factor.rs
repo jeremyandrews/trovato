@@ -11,11 +11,10 @@
 //! Reloading such an answer sends a spent form token, which is refused. Every
 //! answer here is `no-store`.
 //!
-//! The forms are plain posts through the one form pipeline, with no script. A
-//! typed code leaves the submission before the pipeline reads it, because
-//! plugins are handed what a form posted (`tap_form_validate`,
-//! `tap_form_submit`). The forms' ids start with `user_`, so a plugin's
-//! alteration of one is discarded.
+//! The forms are plain posts through the one form pipeline, with no script.
+//! Their ids start with `user_`, so a plugin's alteration of one is discarded,
+//! and the typed code is a `one-time-code` input, which `Form::rendered_inputs`
+//! keeps from every form tap.
 //!
 //! Every code that is checked counts in the account's `password` rate limit,
 //! one budget for both pages and the password form, keyed by the account and
@@ -45,15 +44,21 @@ const REMOVE_FORM: &str = "user_two_factor_remove";
 const WRONG_CODE: &str = "That code is not correct, or it was already used. \
      Wait for the next code in your app and try again.";
 
+/// Where a form under the page posts, in the language of the page it is on:
+/// the answer shows things once, so it cannot be read again in another.
+fn action(step: &str) -> String {
+    format!("{}{PATH}/{step}", crate::i18n::request_language_prefix())
+}
+
 fn setup_form(label: &str) -> Form {
     Form::new(SETUP_FORM)
-        .action("/user/two-factor/setup")
+        .action(action("setup"))
         .element("start", FormElement::submit(label))
 }
 
 fn confirm_form() -> Form {
     Form::new(CONFIRM_FORM)
-        .action("/user/two-factor/confirm")
+        .action(action("confirm"))
         .element(
             "code",
             FormElement::input("text")
@@ -69,7 +74,7 @@ fn confirm_form() -> Form {
 
 fn remove_form() -> Form {
     Form::new(REMOVE_FORM)
-        .action("/user/two-factor/remove")
+        .action(action("remove"))
         .element(
             "code",
             FormElement::input("text")
@@ -225,7 +230,9 @@ async fn page(State(state): State<AppState>, session: Session) -> Response {
     }
 }
 
-/// Take the typed code out of a submission, before anything else reads it.
+/// Take the typed code out of a submission, before anything else reads it. The
+/// inputs a plugin hears of are those of the saved form the submission names,
+/// which need not be one of this page's.
 fn take_code(posted: &mut PostedForm) -> String {
     let mut typed = String::new();
     posted.0.retain_mut(|(name, value)| {
@@ -249,6 +256,15 @@ async fn checked(
 ) -> Result<FormState, Response> {
     match super::admin_form::check(state, session, user, posted, form_id, Vec::new()).await {
         Ok(form) => Ok(form),
+        // A second click, a reload or a page left open too long: show how the
+        // account is now, since the first click may have changed it.
+        Err(Err(refusal)) if refusal.status() == StatusCode::BAD_REQUEST => {
+            let refused = Outcome::refused(
+                StatusCode::BAD_REQUEST,
+                "This form was already sent, or it has expired. This page shows how your account is now.",
+            );
+            Err(render(state, session, user, refused).await)
+        }
         Err(Err(refusal)) => Err(never_stored(refusal)),
         Err(Ok(errors)) => {
             let refused = Outcome::Refused(StatusCode::UNPROCESSABLE_ENTITY, errors);
@@ -348,9 +364,10 @@ async fn confirm(
                  the newest code, or start again to get a new QR code.",
             )
         }
-        Ok(Confirmed::AlreadyOn) => {
-            Outcome::conflict("Two-factor authentication was already turned on.")
-        }
+        Ok(Confirmed::AlreadyOn) => Outcome::conflict(
+            "Two-factor authentication was already on, and this code changed nothing. If you did \
+             not turn it on, contact the site's administrator.",
+        ),
         Ok(Confirmed::NoSetup) => {
             Outcome::conflict("There is no setup to confirm. Start setting it up first.")
         }

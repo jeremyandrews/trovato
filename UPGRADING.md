@@ -1977,8 +1977,8 @@ its own key from it. Unset, nothing changes and those features stay off. Set
 but empty or malformed, the server refuses to start and says so. Keep it with your
 other secrets and back it up: a value sealed under it cannot be opened without
 it, and changing it makes everything sealed so far unreadable. The upgrade also
-adds the `user_totp` and `user_recovery_codes` tables. With the key set, a person
-can set up an authenticator app at `/user/two-factor`; sign in is unchanged.
+adds the `user_totp` and `user_recovery_codes` tables; nothing reads them yet,
+and sign in is unchanged.
 
 ### The tracing target is now `trovato::telemetry`
 

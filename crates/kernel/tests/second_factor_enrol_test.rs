@@ -199,6 +199,15 @@ impl Person {
     }
 }
 
+/// Whether the profile page links to the two factor page.
+async fn profile_links(person: &Person) -> bool {
+    let profile = person
+        .send(Request::get("/user/profile").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(profile.status, StatusCode::OK);
+    profile.html.contains(&format!(r#"href="{PAGE}""#))
+}
+
 fn between<'a>(html: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let from = html.find(start)? + start.len();
     let to = html[from..].find(end)? + from;
@@ -297,13 +306,7 @@ fn a_factor_is_set_up_and_removed_through_the_pages() {
             "{before}"
         );
         assert!(before.contains(r#"href="/user/passkeys""#), "{before}");
-        let profile = person
-            .send(Request::get("/user/profile").body(Body::empty()).unwrap())
-            .await;
-        assert!(
-            profile.html.contains(&format!(r#"href="{PAGE}""#)),
-            "the profile page links to it"
-        );
+        assert!(profile_links(&person).await);
 
         let setup = person.start().await;
         assert_eq!(setup.status, StatusCode::OK);
@@ -340,9 +343,10 @@ fn a_factor_is_set_up_and_removed_through_the_pages() {
         assert!(common::form_in(&later, CONFIRM_FORM).is_some(), "{later}");
         assert!(common::form_in(&later, SETUP_FORM).is_some(), "{later}");
 
+        // Typed the way apps show it, in two groups.
         let first = code(&secret, 0);
         let form = common::form_fields(&later, CONFIRM_FORM);
-        let body = format!("{form}&code={first}");
+        let body = format!("{form}&code={}+{}", &first[..3], &first[3..]);
         let done = person.post(CONFIRM, body.clone()).await;
         done.never_stored();
         assert_eq!(done.status, StatusCode::OK, "{}", done.html);
@@ -364,6 +368,12 @@ fn a_factor_is_set_up_and_removed_through_the_pages() {
         let again = person.post(CONFIRM, body).await;
         assert_eq!(again.status, StatusCode::BAD_REQUEST);
         assert!(shown_codes(&again.html).is_empty());
+        // Whoever clicked twice sees this answer, not the first: it says the
+        // factor is on, and how to get codes that were never seen.
+        again.never_stored();
+        assert!(again.html.contains("already sent"), "{}", again.html);
+        assert!(again.html.contains("Two-factor authentication is on"));
+        assert!(again.html.contains("If you did not save them"));
         let on = person.page().await.html;
         assert!(on.contains("Two-factor authentication is on"), "{on}");
         assert!(on.contains("10 recovery codes left"), "{on}");
@@ -433,6 +443,20 @@ fn only_the_code_of_the_newest_setup_confirms() {
         assert!(!person.is_on().await);
         let done = person.confirm(&code(&new, 0)).await;
         assert_eq!(shown_codes(&done.html).len(), 10, "{}", done.html);
+
+        // Somebody else holding the session finished a setup of their own
+        // first: the owner is told that their own code did nothing.
+        let owner = Person::new(app(), "b350d_taken").await;
+        let mine = owner.secret().await;
+        let open = owner.page().await.html;
+        owner.enrol().await;
+        let answer = owner.confirm_from(&open, &code(&mine, 0)).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT);
+        assert!(
+            answer.html.contains("If you did not turn it on"),
+            "{}",
+            answer.html
+        );
 
         // A form left open by somebody who has no setup any more.
         let other = Person::new(app(), "b350d_nosetup").await;
@@ -642,6 +666,7 @@ fn a_site_without_a_usable_key_says_setup_is_not_available() {
         };
         let page = bare.page().await.html;
         assert!(page.contains("not available on this site"), "{page}");
+        assert!(!profile_links(&bare).await, "a link to nothing");
         assert!(!page.contains(SETUP_FORM), "{page}");
         let answer = bare
             .post(SETUP, common::form_fields(&form, SETUP_FORM))
@@ -669,6 +694,7 @@ fn a_site_without_a_usable_key_says_setup_is_not_available() {
             assert!(page.contains("Two-factor authentication is on"), "{page}");
             assert!(page.contains("cannot check codes"), "{page}");
             assert!(!page.contains(REMOVE_FORM), "{page}");
+            assert!(profile_links(&person).await, "its owner can read why");
             for proof in [code(&secret, 1), codes[0].clone()] {
                 let form = common::form_fields(&on, REMOVE_FORM);
                 let answer = person.post(REMOVE, format!("{form}&code={proof}")).await;

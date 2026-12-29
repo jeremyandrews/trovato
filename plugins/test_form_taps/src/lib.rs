@@ -250,6 +250,16 @@ pub fn tap_form_submit(input: serde_json::Value) -> serde_json::Value {
 /// read anything; this one needs the database to answer at all.
 #[plugin_tap]
 pub fn tap_form_ajax(input: serde_json::Value) -> serde_json::Value {
+    // Say back what this plugin was handed (B350d).
+    if input["trigger"] == "b350d_echo" {
+        return serde_json::json!({
+            "commands": [{
+                "command": "replace",
+                "selector": "#b350d-echo",
+                "html": format!("heard {}", input["values"]),
+            }]
+        });
+    }
     if input["trigger"] != "b71_count"
         || !is_probe_form(input["form_id"].as_str().unwrap_or_default())
     {

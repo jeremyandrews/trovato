@@ -3591,6 +3591,39 @@ fn plugins_never_hear_a_two_factor_code() {
         let list = html.split(r#"id="two-factor-codes""#).nth(1).unwrap();
         let recovery = list.split("<code>").nth(1).unwrap();
         let recovery = recovery.split('<').next().unwrap().to_string();
+
+        // Nor when it is sent by AJAX, which the page never does, or to
+        // another form's address, whose refusal still asks
+        // `tap_form_validate`: both go by what the saved form lists.
+        let (_, html) = visit(app, &cookies, PAGE, &ip).await;
+        let form = form_of(&html, "user_two_factor_remove");
+        let build_id = input_value(form, "_form_build_id").unwrap();
+        let token = input_value(form, "_token").unwrap();
+        let payload = json!({
+            "form_build_id": build_id,
+            "trigger": "b350d_echo",
+            "values": {"code": recovery, "code[]": recovery},
+        });
+        let response = app
+            .request_with_cookies(
+                Request::post("/system/ajax")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-CSRF-Token", token)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let echo = body_string(response).await;
+        assert!(echo.contains("heard {}"), "{echo}");
+        let state: Value =
+            sqlx::query_scalar("SELECT state FROM form_state_cache WHERE form_build_id = $1")
+                .bind(&build_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(state["rendered_fields"], json!([]), "{state}");
         post("user_two_factor_remove", Some(&recovery)).await;
     });
 }
