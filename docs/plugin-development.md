@@ -1642,8 +1642,20 @@ A translation write is an edit of the item. It needs `edit` access, or
 field write gate applies, `tap_item_update` fires on the other plugins, and
 the item cache drops the item. A language the site does not have, or the item's
 own language, is `ERR_PARAM_DESERIALIZE`. A plugin does not need
-`item_translation` in `db_tables`, and should not declare it: a `db` write
-there skips access, the taps, the cache and the menu label refresh.
+`item_translation` in `db_tables` for any of this.
+
+A translation is stored as an item, and every write keeps the words before it as a
+version. What `save_translation` is sent for a field that is the same in every
+language (a number, a file, a reference, unless the field's
+`settings.translatable` is `true`) is left out, with a line in the log. A whole
+link is accepted, and its title is kept. `delete_translation` takes the language
+off the site and keeps its words. `get_item` with a translation's own id answers
+nothing.
+
+`item_translation` is a view of the published translations on Live, for a query
+of your own that joins them: declare it in `db_tables` to read it. A `db` write to
+it is refused. In its `fields`, a link whose address is the original's is only its
+title, at `_words.<field>.title`, and a value that is the original's is left out.
 
 A write is the same write a person makes on the edit form. It goes through the
 kernel's item service, so the other plugins' `tap_item_presave`,
@@ -2639,8 +2651,7 @@ lists one does not load
 ([plugin-capabilities.md](plugin-capabilities.md#kernel-tables)). Content does not go through `db`. Read it with
 [Queries](#queries), and write it with `host::save_item` and
 `host::save_translation`, which decide access, fire the item taps and keep the
-item cache right. A `db` write to `item` or `item_translation` would do none
-of that.
+item cache right. A `db` write to `item` would do none of that.
 
 ### Structured Calls
 
@@ -2824,11 +2835,10 @@ the main site) the statement runs exactly as written. What to know:
 - `ON CONFLICT` must name its columns, and the kernel adds `tenant_id` to them,
   so a conflict on a primary key alone (which has no `tenant_id`) fails there;
   conflict on a unique key, which the kernel widens with `tenant_id` for a table
-  you declare in `site_tables`. The four plugin site content tables are keyed by
+  you declare in `site_tables`. The three plugin site content tables are keyed by
   their item, and their target is left as you wrote it.
 - An `UPDATE` that sets `tenant_id` is refused. An `INSERT` needs a column list.
-- A write to `book_page`, `item_translation`, `editing_lock` or
-  `doc_ingest_status` for an item that is another site's is refused with
+- A write to `book_page`, `editing_lock` or `doc_ingest_status` for an item that is another site's is refused with
   `item-access-denied` and rolled back.
 - A statement whose shape cannot be scoped is refused with `table-not-declared`
   (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a

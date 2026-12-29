@@ -383,8 +383,57 @@ async fn an_import_is_refused_a_translation_without_a_title() {
     );
 }
 
-/// Older code left rows the screen refuses today: into the language the item
-/// has by now, or without a title. Such a site's own export goes back in: a
+/// A config file that would make a field the same in every language, while a
+/// translation holds a value of its own there, is refused before anything is
+/// written, and says which: `trovato config import` cannot ask.
+#[tokio::test]
+async fn an_import_does_not_hide_translated_values() {
+    let site = Site::new("door_shared").await;
+    let item = Uuid::now_v7();
+    let file = |settings: &str| {
+        let text = format!(
+            "type: page\nlabel: Page\ndescription: null\nhas_title: true\ntitle_label: null\n\
+             plugin: core\nsettings:\n  fields:\n  - field_name: body\n    label: Body\n    \
+             field_type:\n      Text:\n        max_length: null\n{settings}"
+        );
+        ("item_type.page.yml".to_string(), text)
+    };
+    let shared = file("    settings:\n      translatable: false\n");
+    site.import(&[page(item, "Farmhouse", "en"), file("")])
+        .await
+        .unwrap();
+    site.import(&[translation(item, "it", "Casale", "corpo")])
+        .await
+        .unwrap();
+    let before = site.words(item).await;
+    for dry_run in [true, false] {
+        let refused = site
+            .import_as(std::slice::from_ref(&shared), dry_run)
+            .await
+            .expect_err("refused");
+        assert!(
+            refused.contains("1 translation(s) hold a value"),
+            "{refused}"
+        );
+        assert!(refused.contains(&item.to_string()), "{refused}");
+    }
+    let kept: Value = sqlx::query_scalar("SELECT settings FROM item_type WHERE type = 'page'")
+        .fetch_one(site.pool())
+        .await
+        .unwrap();
+    assert!(!kept.to_string().contains("translatable"), "{kept}");
+    assert_eq!(site.words(item).await, before);
+
+    // With no such value there is nothing to hide.
+    site.import(&[translation(item, "it", "Casale", "the original")])
+        .await
+        .unwrap();
+    site.import(&[shared]).await.expect("nothing is hidden");
+}
+
+/// Older code left rows the screen refuses today: one without a title. (One
+/// into the language of its item stopped the move into items.) Such a site's
+/// own export goes back in: a
 /// file that is what is stored writes nothing, so nothing is refused, and no
 /// plugin is told. A file that says something else is refused as ever.
 #[tokio::test]
@@ -396,8 +445,12 @@ async fn an_import_of_a_sites_own_export_leaves_an_old_translation_alone() {
         .unwrap();
     site.put_row(item, "it", "Casale").await;
     site.put_row(untitled, "it", "").await;
-    // The item is Italian from here on, and so is its translation.
-    site.import(&[page(item, "Casale", "it")]).await.unwrap();
+    // No item becomes one in a language it is translated into.
+    let refused = site
+        .import(&[page(item, "Casale", "it")])
+        .await
+        .expect_err("refused");
+    assert!(refused.contains("has a translation into it"), "{refused}");
     let rows = async || -> Vec<String> {
         sqlx::query_scalar("SELECT to_jsonb(t)::text FROM item_translation t ORDER BY item_id")
             .fetch_all(site.pool())
@@ -430,7 +483,7 @@ async fn an_import_of_a_sites_own_export_leaves_an_old_translation_alone() {
     assert!(site.updates(untitled).await.is_empty());
 
     let refused = site
-        .import(&[translation(item, "it", "Casale", "altro")])
+        .import(&[translation(item, "en", "Casale", "altro")])
         .await
         .expect_err("refused");
     assert!(refused.contains("own language"), "{refused}");
@@ -541,7 +594,7 @@ async fn a_clone_copies_translations_as_they_are() {
     let site = Site::new("door_clone").await;
     let item = Uuid::now_v7();
     site.import(&[page(item, "Farmhouse", "en")]).await.unwrap();
-    site.put_row(item, "en", "Farmhouse again").await;
+    site.put_row(item, "fr", "Farmhouse again").await;
     site.put_row(item, "it", "").await;
     let state = AppState::new(&site.config()).await.unwrap();
     let author = Item::find_by_id(site.pool(), item)
@@ -580,7 +633,7 @@ async fn a_machine_draft_is_marked_with_its_words() {
     let admin = UserContext::administrator(Uuid::nil(), vec![]);
     assert!(!items.is_machine_draft(item, "it").await);
     items
-        .translate_marked(item, "it", "Casale", &json!({}), true, &admin)
+        .translate_marked(item, "it", "Casale", &json!({}), true, None, &admin)
         .await
         .unwrap();
     assert!(items.is_machine_draft(item, "it").await);
@@ -593,7 +646,7 @@ async fn a_machine_draft_is_marked_with_its_words() {
         "said nothing of it"
     );
     items
-        .translate_marked(item, "it", "Il casale", &json!({}), false, &admin)
+        .translate_marked(item, "it", "Il casale", &json!({}), false, None, &admin)
         .await
         .unwrap();
     assert!(!items.is_machine_draft(item, "it").await);

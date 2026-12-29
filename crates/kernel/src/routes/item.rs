@@ -634,7 +634,8 @@ async fn own_address(
 
 /// Where the page of translation `id` is, for a `viewer` who may see it: its
 /// original's, in its language. `None` for anything else, a translation too that
-/// they may not see or whose language the site does not have now.
+/// they may not see, whose original is no content and so has no page here, or
+/// whose language the site does not have now.
 async fn translation_address(state: &AppState, viewer: &UserContext, id: Uuid) -> Option<String> {
     let shown = state.items().translation_shown_at(id, viewer).await;
     let (original, language) = shown
@@ -642,7 +643,10 @@ async fn translation_address(state: &AppState, viewer: &UserContext, id: Uuid) -
             |e| tracing::warn!(item_id = %id, error = %e, "a translation could not be read"),
         )
         .ok()??;
-    if original.stage_id != LIVE_STAGE_ID || !state.known_languages().contains(&language) {
+    if original.kind != crate::content::kind::CONTENT_CODE
+        || original.stage_id != LIVE_STAGE_ID
+        || !state.known_languages().contains(&language)
+    {
         return None;
     }
     Some(super::helpers::item_path_in(state, original.id, &language).await)

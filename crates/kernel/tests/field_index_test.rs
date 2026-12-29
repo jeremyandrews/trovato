@@ -240,11 +240,17 @@ async fn seed(pool: &PgPool) {
     .execute(pool)
     .await
     .unwrap();
-    // A translation of some items, for the language overlay.
+    // A translation of some items, for the language overlay: few, for each is
+    // a row of `item` that a listing leaves out by its kind, and the planner
+    // takes it that a field and the kind have nothing to do with each other.
+    sqlx::query("INSERT INTO language (id, label) VALUES ('de', 'German')")
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query(
         "SELECT translation_into_item(id, 'de', 'Artikel', jsonb_build_object('city', 'stadt'), \
                                       created, changed, false, changed) \
-         FROM item WHERE type = 'fx_rec' AND created % 3 = 0",
+         FROM item WHERE type = 'fx_rec' AND created % 12 = 0",
     )
     .execute(pool)
     .await

@@ -26,10 +26,9 @@ const ITEM_TYPE: &str = "language_nav_test";
 
 /// The shared app with content translation on, which every test here reads.
 ///
-/// Translated menu labels come from `item_translation`, which the kernel reads
-/// only where `trovato_content_translation` is enabled (B371). The table comes
-/// first, so no request made between the two steps reads a table that does not
-/// exist yet.
+/// Translated menu labels come from the translations of the items a menu links
+/// to, which the kernel reads only where `trovato_content_translation` is
+/// enabled (B371).
 async fn app() -> &'static TestApp {
     let app = shared_app().await;
     common::ensure_translation_table(app);
@@ -517,7 +516,7 @@ fn a_gather_page_localizes_its_menus() {
 
 /// With content translation off, nothing is translated, and nothing breaks.
 ///
-/// The kernel read `item_translation`, the content translation plugin's table,
+/// The kernel read `item_translation`, then the content translation plugin's table,
 /// whether or not the plugin was on. On a site with two languages and no such
 /// plugin, every gather page outside the default language answered 500 (the
 /// gather joined the missing table) and every menu on it came back empty (the

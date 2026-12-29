@@ -2455,14 +2455,27 @@ pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
 /// The address of an item on the live site in `language`: [`item_path`], for a
 /// reader who is sent there from an address in no language.
 pub async fn item_path_in(state: &AppState, item_id: Uuid, language: &str) -> String {
-    let alias = item_alias(state, item_id, language).await;
-    alias.unwrap_or_else(|| {
-        let prefix = state.languages().prefix(language).to_string();
-        format!("{prefix}/item/{item_id}")
-    })
+    let source = format!("/item/{item_id}");
+    let sources = std::slice::from_ref(&source);
+    let aliases = crate::models::UrlAlias::canonical_aliases_for_stages(
+        state.db(),
+        sources,
+        &[LIVE_STAGE_ID],
+        language,
+    )
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to resolve an item's address, falling back to its id");
+        Default::default()
+    });
+    let path = aliases.get(&source).filter(|path| is_local_path(path));
+    // Not `canonical_urls_for_ids`, whose prefix is the request's.
+    let prefix = state.languages().prefix(language).to_string();
+    format!("{prefix}{}", path.unwrap_or(&source))
 }
 
-/// An item's canonical alias with the prefix of `language`, if it has one.
+/// An item's canonical alias in `language` with the prefix of the request's, if it
+/// has one.
 async fn item_alias(state: &AppState, item_id: Uuid, language: &str) -> Option<String> {
     let id = item_id.to_string();
     let urls = crate::models::UrlAlias::canonical_urls_for_ids(

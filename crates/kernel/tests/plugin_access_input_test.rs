@@ -1080,7 +1080,7 @@ fn every_joined_row_of_an_item_is_decided_from_its_fields() {
             }
         });
         for id in [denied, shown] {
-            for language in ["de", "fr"] {
+            for language in ["he", "it"] {
                 common::translate(&app().db, id, language, "b411", serde_json::json!({})).await;
             }
         }

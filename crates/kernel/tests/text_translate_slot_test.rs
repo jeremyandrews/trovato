@@ -1137,9 +1137,10 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
             "{status}: {body}"
         );
         let (_, fields, _) = stored(app, item).await.expect("saved");
+        // The words alone are stored: the rest of the link is the item's.
         assert_eq!(
-            fields["homepage"],
-            serde_json::json!({"uri": "https://example.com/barga", "title": "[it] Visit Barga", "new_tab": true}),
+            fields["_words"]["homepage"],
+            serde_json::json!({"title": "[it] Visit Barga"}),
             "{fields}"
         );
 

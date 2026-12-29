@@ -110,15 +110,11 @@ fn visitor() -> UserContext {
     user
 }
 
-fn editor() -> UserContext {
-    UserContext::authenticated(
-        Uuid::now_v7(),
-        vec![
-            "access content".to_string(),
-            "view any content".to_string(),
-            "edit any content".to_string(),
-        ],
-    )
+async fn editor() -> UserContext {
+    // An account there is: a translation has an author, as any item does.
+    let permissions = ["access content", "view any content", "edit any content"];
+    let (id, _) = common::user_holding(app(), "b80s", &[]).await;
+    UserContext::authenticated(id, permissions.map(str::to_string).to_vec())
 }
 
 /// A marker for this test's items; the fixture narrows every op to it.
@@ -307,7 +303,7 @@ fn the_listing_is_the_newest_posts_of_two_types_with_urls() {
         alias(app, newest, &path).await;
 
         let op = |limit: u64| json!({"op": "listing", "types": [BLOG, NEWS], "limit": limit, "run": run});
-        let out = site(editor(), op(2)).await;
+        let out = site(editor().await, op(2)).await;
         let posts = &out["posts"];
         assert_eq!(ids(posts), strs(&[newest, middle]), "{out}");
         assert_eq!(posts[0]["url"], json!(path));
@@ -492,7 +488,7 @@ fn the_translation_sync_writes_leaves_and_removes() {
         });
         let sync = |declared: &Value| json!({"op": "translations", "type": DOCS, "run": run, "declared": declared});
 
-        let out = site(editor(), sync(&declared)).await;
+        let out = site(editor().await, sync(&declared)).await;
         assert_eq!(out["items"], 2, "{out}");
         assert_eq!(
             (
@@ -513,7 +509,7 @@ fn the_translation_sync_writes_leaves_and_removes() {
         );
         let changed_before = changed_of(app, first, "it").await;
 
-        let out = site(editor(), sync(&declared)).await;
+        let out = site(editor().await, sync(&declared)).await;
         assert_eq!(
             (
                 out["written"].as_u64(),
@@ -535,7 +531,7 @@ fn the_translation_sync_writes_leaves_and_removes() {
             .unwrap()
             .remove("he");
         fewer[second.to_string()]["it"]["title"] = json!("Secondo bis");
-        let out = site(editor(), sync(&fewer)).await;
+        let out = site(editor().await, sync(&fewer)).await;
         assert_eq!(
             (
                 out["written"].as_u64(),

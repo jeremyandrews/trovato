@@ -385,6 +385,24 @@ fn the_rules_refuse_what_they_should() {
         let r = service::cast(state, &no_perm, &kind.name, "item", item, Some(5.0), None).await;
         assert!(matches!(r, Err(VoteError::Forbidden(_))), "{r:?}");
 
+        // A translation is its item in other words: no target, as none is.
+        let words = common::translate(&app.db, item, "it", "Regole", json!({})).await;
+        let mut answers = Vec::new();
+        for id in [words, Uuid::now_v7()] {
+            let r = service::cast(
+                state,
+                &voter(fan, &kind),
+                &kind.name,
+                "item",
+                id,
+                Some(5.0),
+                None,
+            )
+            .await;
+            answers.push(format!("{:?}", r.expect_err("no such target")));
+        }
+        assert_eq!(answers[0], answers[1], "a translation");
+
         // The author cannot vote on their own item.
         let r = service::cast(
             state,

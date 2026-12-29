@@ -44,6 +44,9 @@ const PREFILL_NAME: &str = "_prefill";
 /// prefilled form to the save.
 const MACHINE_DRAFT_NAME: &str = "_machine_draft";
 
+/// The hidden field that names the version of the original the form shows.
+const SOURCE_NAME: &str = "_source_revision";
+
 /// What the usage and the form call the action.
 const PREFILL_LABEL: &str = "Prefill with machine translation";
 
@@ -183,6 +186,14 @@ fn translation_form(
                 .description(hint)
                 .default_value(value(&field.field_name))
                 .weight(weight),
+        );
+    }
+    if let Some(shown) = item.current_revision_id {
+        form = form.element(
+            SOURCE_NAME,
+            FormElement::hidden()
+                .default_value(value(SOURCE_NAME).parse().unwrap_or(shown).to_string())
+                .weight(998),
         );
     }
     // Save is first in the page, so Enter in a text box saves rather than
@@ -395,7 +406,7 @@ async fn render_translation_edit(
         (Some(posted), _) => posted
             .0
             .iter()
-            .filter(|(k, _)| !k.starts_with('_'))
+            .filter(|(k, _)| !k.starts_with('_') || k == SOURCE_NAME)
             .cloned()
             .collect(),
         (None, Some(t)) => {
@@ -729,6 +740,7 @@ async fn translation_save(
             &title,
             &fields,
             posted.get(MACHINE_DRAFT_NAME) == Some("1"),
+            posted.get(SOURCE_NAME).and_then(|id| id.parse().ok()),
             &user_ctx,
         )
         .await

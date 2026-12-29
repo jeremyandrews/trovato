@@ -205,8 +205,9 @@ field write gate, fire `tap_item_update` with the item, and invalidate the item
 cache; the admin route moves onto them. Who a call acts as is `acting_for`, so
 a background write needs `item_background`. A plugin no longer needs
 `item_translation` in `db_tables` at all; it can still declare it, and the
-capability reference says why it should not: a `db` write skips access, taps,
-the cache and the menu label refresh.
+capability reference said why it should not: a `db` write skips access, taps,
+the cache and the menu label refresh. Since translations are items it is a view,
+and such a write is refused.
 
 ## 7. The language line
 

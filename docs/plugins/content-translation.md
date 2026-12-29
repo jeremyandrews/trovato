@@ -20,9 +20,11 @@ There are no settings. The languages you can translate into are the ones at
 - `/admin/content/<id>/translate`: the item's translations, one row per
   language, with a link to translate into each.
 - `/admin/content/<id>/translate/<lang>`: one box per text field of the item's
-  content type, each with its original under it. A box left empty is not
-  translated, so the page keeps the original there. **Save translation** saves
-  it; a translation can also be deleted from here. When the site can reach a
+  content type and for the title of each link, with its original under it. A box
+  left empty is not translated, so the page keeps the original there. **Save
+  translation** saves it, and keeps what was saved before as a version. **Remove
+  this translation** takes the language off the site and keeps its words: the form
+  still shows them, and saving it brings the translation back. When the site can reach a
   machine translation provider (the AI provider, for someone with `use ai`, or
   a plugin that fills the text translation slot), the screen also offers
   **Prefill with machine translation**. Nothing is saved until you save.
@@ -44,9 +46,31 @@ refused and writes nothing. Every translation an import changes is announced
 to the plugins (`tap_item_update`), as a save on the screen is; one it leaves as
 it was is not.
 
+A translation that was removed is exported too, with `status: 0`, and imported as
+one that is not shown. A file without a `status` is shown.
+
+## What a translation holds
+
+A value that means the same in every language is the item's own, whichever
+language the reader has: a number, a date, a file or photo, a reference, the
+address of a link. Change it once, on the item, and it changes everywhere. Texts,
+long texts and block lists are each language's own, and so is a link's title.
+
+The choice **In other languages** on a field's form changes that for one field: a
+photo with words in it can differ in each language, or a product code that is a
+text can be the same in all. Making a field the same in every language while a
+translation has a value of its own there asks first, and lists them. The values
+stay stored, and come back when you change the field back. A config import that
+would do the same is refused.
+
+A translation is an item of its own beside the original, of the type
+`translation`. It has no page and is in no listing, search, count or sitemap of
+its own. It goes when the item is deleted, moves with it between stages, and stays
+when the account of its translator is erased.
+
 ## Permissions
 
-- `translate content`: open the translate screens, and save or delete a
+- `translate content`: open the translate screens, and save or remove a
   translation of any item you may view.
 
 ## With nothing configured

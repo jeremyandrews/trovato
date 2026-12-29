@@ -1484,7 +1484,15 @@ mod tests {
         static SCAN: OnceLock<Scan> = OnceLock::new();
         SCAN.get_or_init(|| {
             let files: Vec<&str> = sources().iter().map(String::as_str).collect();
-            scan_sql(&files)
+            let (mut live, mut refs) = scan_sql(&files);
+            // A table the kernel replaced by a view stays one: the migrations
+            // of the plugin that made it, read after the kernel's, do nothing
+            // where the view is.
+            for view in crate::tenant_scope::PER_SITE_VIEWS {
+                live.remove(*view);
+                refs.remove(*view);
+            }
+            (live, refs)
         })
     }
 
@@ -1727,8 +1735,9 @@ mod tests {
         // `oauth_client` (B419g); `menu` (BG100) is one
         // beside `menu_link`; `write_probe` is an operator
         // table; `ai_provider_key` (B607) is a both table. `file_reference`
-        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9.
-        assert_eq!(count(TableKind::Site), 90);
+        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9; so did
+        // `item_translation` with BG167.
+        assert_eq!(count(TableKind::Site), 89);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);

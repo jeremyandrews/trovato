@@ -2043,6 +2043,7 @@ impl ItemService {
                 copied: true,
                 at: None,
                 author: Some(user.id),
+                source: None,
             };
             self.store_translation(write, user).await?;
         }
@@ -2860,6 +2861,7 @@ impl ItemService {
             status: i16,
             created: i64,
             ai_generated: bool,
+            source_revision_id: Option<Uuid>,
         }
         let held: Option<Held> = sqlx::query_as(
             "SELECT language, kind, type, fields FROM item WHERE id = $1 FOR NO KEY UPDATE",
@@ -2870,7 +2872,7 @@ impl ItemService {
         .context("failed to hold the translated item")?;
         let before: Option<Before> = sqlx::query_as(
             "SELECT i.id, i.title, i.fields, i.status, i.created, \
-                    COALESCE(r.ai_generated, FALSE) AS ai_generated \
+                    COALESCE(r.ai_generated, FALSE) AS ai_generated, r.source_revision_id \
              FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id \
              WHERE i.host_id = $1 AND i.language = $2 AND i.kind = 8 FOR UPDATE OF i",
         )
@@ -2994,7 +2996,10 @@ impl ItemService {
              INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
                                         tenant_id, retention_days, ai_generated, source_revision_id) \
              SELECT $2, $1, o.writer, $5, $7, $6, $12, $13, o.tenant_id, o.retention_days, $14, \
-                    o.current_revision_id \
+                    CASE WHEN $16 THEN $15 \
+                         ELSE COALESCE((SELECT v.id FROM item_revision v \
+                                        WHERE v.id = $15 AND v.item_id = o.id), \
+                                       o.current_revision_id) END \
              FROM original o",
         )
         .bind(id)
@@ -3017,6 +3022,13 @@ impl ItemService {
             "First saved"
         })
         .bind(ai_generated)
+        // Words that are taken off the site are the words they were.
+        .bind(if removes {
+            before.as_ref().and_then(|b| b.source_revision_id)
+        } else {
+            write.source
+        })
+        .bind(removes)
         .execute(&mut *conn)
         .await
         .context("failed to save item translation")?;
@@ -3223,6 +3235,7 @@ impl ItemService {
             copied: false,
             at: None,
             author: Some(user.id),
+            source: None,
         };
         self.store_translation(write, user).await
     }
@@ -3286,6 +3299,7 @@ impl ItemService {
             copied: false,
             at: None,
             author,
+            source: None,
         };
         let mut tx = self.inner.pool.begin().await?;
         let removed = Self::write_translation(&mut tx, &write, &HashSet::new())
@@ -3411,7 +3425,7 @@ impl ItemService {
         fields: &serde_json::Value,
         user: &UserContext,
     ) -> Result<ItemTranslation> {
-        self.translate_as(item_id, language, title, fields, None, user)
+        self.translate_as(item_id, language, title, fields, (None, None), user)
             .await
     }
 
@@ -3424,9 +3438,11 @@ impl ItemService {
         title: &str,
         fields: &serde_json::Value,
         machine_draft: bool,
+        source: Option<Uuid>,
         user: &UserContext,
     ) -> Result<ItemTranslation> {
-        self.translate_as(item_id, language, title, fields, Some(machine_draft), user)
+        let mark = (Some(machine_draft), source);
+        self.translate_as(item_id, language, title, fields, mark, user)
             .await
     }
 
@@ -3436,7 +3452,7 @@ impl ItemService {
         language: &str,
         title: &str,
         fields: &serde_json::Value,
-        machine_draft: Option<bool>,
+        (machine_draft, source): (Option<bool>, Option<Uuid>),
         user: &UserContext,
     ) -> Result<ItemTranslation> {
         let item = self.translatable(item_id, user).await?;
@@ -3452,6 +3468,7 @@ impl ItemService {
             copied: false,
             at: None,
             author: Some(user.id),
+            source,
         };
         let row = self.store_translation(write, user).await?;
         self.translation_written(&item, user).await?;

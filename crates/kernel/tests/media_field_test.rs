@@ -104,7 +104,7 @@ async fn build_site() -> TestApp {
 
     let photos = json!({
         "field_name": "field_photos", "label": "Photos", "field_type": "Media",
-        "cardinality": 2, "settings": { "media_types": ["image"], "image_style": "w400" }
+        "cardinality": 2, "settings": { "media_types": ["image"], "image_style": "w400", "translatable": true }
     });
     let any = json!({ "field_name": "field_any", "label": "Attachment", "field_type": "Media" });
     let lead = json!({

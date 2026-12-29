@@ -1501,6 +1501,7 @@ impl DirectConfigStorage {
             copied: false,
             at: None,
             author: None,
+            source: None,
         };
         Ok(self.write_item_translation(&write).await?.changed)
     }
@@ -1574,6 +1575,7 @@ impl DirectConfigStorage {
             copied: false,
             at: None,
             author: None,
+            source: None,
         };
         match self.write_item_translation(&write).await {
             Ok(_) => Ok(()),

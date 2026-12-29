@@ -722,6 +722,7 @@ pub async fn seed(
                         copied: false,
                         at: Some(created),
                         author: None,
+                        source: None,
                     },
                     &Default::default(),
                 )

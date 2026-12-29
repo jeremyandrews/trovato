@@ -2995,7 +2995,7 @@ mod tests {
             .build(1, 10);
         // Targets the record table, filters on the record's published column, and
         // carries NONE of the item-only machinery (status / stage_id / type /
-        // item_translation).
+        // translations).
         assert!(sql.contains("FROM \"conf_records\""), "{sql}");
         assert!(
             sql.contains("\"conf_records\".\"is_public\" = TRUE"),
@@ -3003,7 +3003,7 @@ mod tests {
         );
         assert!(!sql.contains("status"), "{sql}");
         assert!(!sql.contains("stage_id"), "{sql}");
-        assert!(!sql.contains("item_translation"), "{sql}");
+        assert!(!sql.contains("_tr"), "{sql}");
         assert!(!sql.contains("\"type\""), "{sql}");
     }
 
@@ -3192,7 +3192,7 @@ mod tests {
             sql.contains(&format!("\"item\".\"tenant_id\" = '{tenant}'")),
             "{sql}"
         );
-        assert!(sql.contains("item_translation"), "{sql}");
+        assert!(sql.contains(r#"AS "_tr" ON"#), "{sql}");
         assert!(!sql.to_uppercase().contains("OFFSET"), "{sql}");
     }
 
@@ -3988,7 +3988,7 @@ mod tests {
         let sql = builder.build(1, 10);
 
         assert!(
-            !sql.contains("item_translation"),
+            !sql.contains("_tr"),
             "no language → no translation JOIN: {sql}"
         );
         assert!(!sql.contains("_tr"), "no language → no _tr alias: {sql}");
@@ -4006,8 +4006,8 @@ mod tests {
         let sql = builder.build(1, 10);
 
         assert!(
-            sql.contains("item_translation"),
-            "language set → should JOIN item_translation: {sql}"
+            sql.contains(r#"(kind = 8) AND (status = 1)) AS "_tr" ON"#),
+            "language set → should JOIN the published translations: {sql}"
         );
         assert!(
             sql.contains("\"_tr\""),
@@ -4053,8 +4053,8 @@ mod tests {
         let sql = builder.build(1, 10);
 
         assert!(
-            !sql.contains("item_translation"),
-            "non-item table should not JOIN item_translation: {sql}"
+            !sql.contains("_tr"),
+            "non-item table should not JOIN translations: {sql}"
         );
         assert!(
             !sql.contains("COALESCE"),
@@ -4075,8 +4075,8 @@ mod tests {
 
         // COUNT query should NOT include translation JOIN (cardinality unchanged)
         assert!(
-            !sql.contains("item_translation"),
-            "count query should not JOIN item_translation: {sql}"
+            !sql.contains("_tr"),
+            "count query should not JOIN translations: {sql}"
         );
     }
 

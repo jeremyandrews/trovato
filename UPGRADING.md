@@ -84,6 +84,128 @@ fails when there is one.
   **before** the upgrade: the new release does not uninstall a plugin by a name
   the kernel uses.
 
+## Translations are items: planned downtime
+
+**Who this affects:** every site. A site with translations needs planned downtime,
+and going back to the old version afterwards needs the backup. A site without
+translations needs the stop too, and it is over at once.
+
+**What changed:**
+
+- The words of an item in another language are an item of the type `translation`,
+  with versions. Saving a translation keeps the words that were there before.
+  **Remove** takes it off the site and keeps its words: open the language on the
+  item's **Translate** screen and save it, and it is back.
+- A value that means the same in every language (a number, a date, a photo, a
+  reference, the address of a link) is the item's own in every language. Change it
+  once, and it changes everywhere. A field's form has a new choice, **In other
+  languages**, for a photo with words in it, or an address for each language.
+- **No page changes on the day you upgrade.** Where a translation shows another
+  photo or price than its item today, the upgrade sets that choice for the field,
+  so it still does, and names the field in its output.
+- Deleting an item deletes its translations, and undoing the deletion brings them
+  back with every version. They used to stay behind in the database.
+- Erasing the account of a translator keeps the translations of other people's items.
+- `trovato domain rewrite-links` rewrites links inside translations too.
+- `item_translation` is a view, for your own gathers and for a plugin that reads it.
+  It has the columns it had and shows the published translations on Live. Nothing
+  can be written through it: a plugin uses `save-translation` and
+  `delete-translation`. In its `fields`, a link whose address is the item's is its title alone, under
+  `_words`, and a value that is the item's own is left out.
+
+### Before you upgrade
+
+Ask, on the release you run now, which translations cannot be items. The first one
+found stops the upgrade with "cannot become an item". Nothing is moved then, but
+the migrations before it have run, and the new release does not start until this is
+repaired.
+
+```sql
+SELECT 'translation' AS what, t.item_id::text AS item, t.language, left(t.title, 60) AS title, i.kind,
+       length(t.title) AS title_length, i.language AS item_language, NULL AS publish
+FROM item_translation t JOIN item i ON i.id = t.item_id
+WHERE i.kind IN (1, 3) OR length(t.title) > 255 OR t.language = i.language
+   OR t.language NOT IN (SELECT id FROM language)
+UNION ALL
+SELECT 'retired stage copy', c.original_id::text, c.language, left(c.title, 60), i.kind, length(c.title), i.language, NULL
+FROM stage_retired_copy_translation c JOIN item i ON i.id = c.original_id
+WHERE i.kind IN (1, 3) OR length(c.title) > 255 OR c.language = i.language
+   OR c.language NOT IN (SELECT id FROM language)
+UNION ALL
+SELECT 'undo record', d.kept -> 'row' ->> 'id', t.word ->> 'language', left(t.word ->> 'title', 60),
+       (d.kept -> 'row' ->> 'kind')::int, length(t.word ->> 'title'), d.kept -> 'row' ->> 'language', p.id::text
+FROM stage_publish p
+CROSS JOIN LATERAL jsonb_path_query(p.items,
+    'strict $.** ? (@.type() == "object" && @.entity == "item" && exists(@.translations))', '{}', true) d(kept)
+CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(d.kept -> 'translations')
+    WHEN 'array' THEN d.kept -> 'translations' ELSE '[]' END) t(word)
+WHERE (d.kept -> 'row' ->> 'kind')::int IN (1, 3) OR length(t.word ->> 'title') > 255
+   OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
+   OR t.word ->> 'language' NOT IN (SELECT id FROM language);
+```
+
+A site that never had the translation plugin, or no stages, has not got every one of
+these tables; leave out the part the database does not know. No row, nothing to do.
+Otherwise, by what the row says:
+
+| The row | Do this |
+|---|---|
+| `language` is not a language of the site | Add it under **Languages**. You can remove it again once its translations are gone |
+| `title_length` is over 255 | The script below cuts it. Or give it a shorter title on the **Translate** screen first |
+| `kind` is 1 (a comment) or 3 (a form submission), or `language` is `item_language` | Nobody could have written it on a screen. The script below takes it out of the way |
+| `what` is `undo record` | Add the language, if that is what is missing. Otherwise the publish can no longer be undone: `trovato stage prune-publishes` removes its record |
+
+The script is
+[`scripts/upgrade/repair-translations.sql`](scripts/upgrade/repair-translations.sql)
+of the new release:
+`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f repair-translations.sql`. It first
+copies each row it touches to a table of its own, `translation_set_aside`, which
+nothing reads. After it, or at once when the upgrade had already stopped, start the
+upgrade again.
+
+**The words of items that were deleted** went on lying in the table. They are not
+moved, and this is the last time you can read them. Save what this prints if you
+want any of it:
+
+```sql
+SELECT t.* FROM item_translation t
+WHERE NOT EXISTS (SELECT 1 FROM item i WHERE i.id = t.item_id);
+```
+
+### The upgrade
+
+Stop every server of the site, back up the database, and start the new version,
+which migrates before it serves. Translations move 10,000 at a time, and an
+upgrade that is interrupted goes on where it stopped when you start it again.
+120,000 translations, 16 MB of words, took a little over a minute on a laptop. While
+they move they are there twice: have free disk of about twice what this prints, of
+which half is given back at the end.
+
+```sql
+SELECT pg_size_pretty(pg_total_relation_size('item_translation'));
+```
+
+### Afterwards
+
+- **Export the item types your config files hold**, when the output named a field
+  that is now translatable, or this prints one. An import of the old file is
+  refused while a translation holds a value of its own there.
+
+```sql
+SELECT t.type, f ->> 'field_name' AS field
+FROM item_type t CROSS JOIN jsonb_array_elements(t.settings -> 'fields') f
+WHERE f -> 'settings' -> 'translatable' = 'true';
+```
+
+  Where such a value is only an old copy, choose **The same in every language** on
+  the field's form. It lists the translations, and asks.
+- **Undoing a publish from before the upgrade** that changed or deleted a translated
+  item reports a conflict, because its record does not say what the translations were.
+  Look at the item, and choose **Overwrite**.
+- **For plugin authors:** drop `item_translation` from `db_tables` where you only wrote
+  to it. Reading it still needs the line. A query over `item` that names no kind now
+  finds translations too: say `kind = 0`, which is content.
+
 ## Translations get an item type named `translation`, and a comment must have an item
 
 **Who this affects:** a site that has an item type with the machine name
@@ -263,13 +385,10 @@ A title does not cure a translation of a comment or of a form submission, or one
 into the language the item is written in now, and the screen refuses both. Where the site's default is
 another language, a page in the item's language shows such a row in place of the
 item's own words, so copy what you want to keep into the item first. Then remove
-the stored row, with the two values the query printed. Deleting only the file
-does not help, because the next export writes it again:
-
-```sql
-DELETE FROM item_translation
-WHERE item_id = '<item id>' AND language = '<language>';
-```
+the stored row. Deleting only the file
+does not help, because the next export writes it again. The upgrade that makes
+translations items asks for this too, and brings a script that does it and keeps a
+copy: ["Translations are items"](#translations-are-items-planned-downtime).
 
 Run `trovato cache clear`, then export again. `trovato config import <dir>
 --dry-run` names every file that is still refused, and writes nothing.

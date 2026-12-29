@@ -206,7 +206,7 @@ so 29 are open.
 | `item_reference` | site | `tenant_id` | `tenant_id` | - | written by item saves |
 | `item_revision` | site | `tenant_id` | `tenant_id` | - | part 2 |
 | `item_tag_index` | site | `tenant_id` | `tenant_id` | - | written by item saves; the tag page's ordered copy (BG11 part 7) |
-| `item_translation` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_content_translation` |
+| `item_translation` | view | - | - | - | a view of the translation items since BG167; the plugin's table before |
 | `item_type` | operator | none (catalogue) | catalogue hash | V7 | read live by every site |
 | `item_unique` | site | `tenant_id` | `tenant_id` | - | unique field claims |
 | `language` | both | none | `tenant_id` | V18 | one language set per install |
@@ -558,7 +558,7 @@ within each group by what breaks a move.
 **Plugins, logs and links**
 
 - **V25. Raw plugin SQL** over the trigger stamped tables (`book_page`,
-  `item_translation`, `editing_lock`, `doc_ingest_status`) is not scoped,
+  `editing_lock`, `doc_ingest_status`) is not scoped,
   and `host/db.rs` `scoping_for` leaves an undeclared plugin table
   `Scoping::Open` on a site host. Part S20 (BG54b).
 - **V26. Plugin tables holding site data without a site:** `oauth_client`,
@@ -1644,8 +1644,8 @@ A plugin's migrations run once per install: the code is shared, its data is
 per site. A disabled plugin's stored data on a site stays where it is. Plugin
 cache keys, variables and jobs are already per site (part 4). A plugin owned
 table holding one site's content names its site in `tenant_id`, stored by a
-trigger from the item the row is about (`book_page`, `item_translation`,
-`editing_lock`, `doc_ingest_status`; `redirect` since part 3). The owning
+trigger from the item the row is about (`book_page`, `editing_lock`,
+`doc_ingest_status`, and `item_translation` until it became a view; `redirect` since part 3). The owning
 plugin reads and writes those rows by item id, so its SQL over them is
 scoped to the site on a site host (`tenant_scope::PLUGIN_SITE_TABLES`), and the trigger
 stores each row on its item's site. Structured calls over them are filtered
@@ -1754,8 +1754,9 @@ request's site's rows only, as over the kernel's per site tables
 (`tenant_scope::gathers_per_site`). Off a site's host they read it as
 before.
 
-**The four plugin site content tables** (`book_page`, `item_translation`,
-`editing_lock`, `doc_ingest_status`) stay trigger stamped: their triggers
+**The three plugin site content tables** (`book_page`, `editing_lock`,
+`doc_ingest_status`; `item_translation` was a fourth until translations became
+items) stay trigger stamped: their triggers
 store the item's site whatever writes the row. Their plugins declare them in
 `site_tables` too, so one rule covers every table; the helper finds the
 column there and adds the index. Structured calls over them are now filtered
@@ -3231,7 +3232,7 @@ writes the scope's tenant. Without `--site` nothing changed.
 | `url_alias` | per site | `direct.rs` `save_url_alias` |
 | `file` | per site, bytes under the site's prefix | `FileService::store_within_ceiling` |
 | `item` | per site | `direct.rs` `save_item` |
-| `item_translation` | per site, its item's (by trigger) | `direct.rs` `save_item_translation` |
+| `item_translation` | per site, its item's (an item beside it) | `direct.rs` `save_item_translation` |
 | `tile`, `menu_link` | per site | `direct.rs` |
 | a plugin config table | per site when it has `tenant_id` (`redirect`), else network only | `plugin_config::save_row` |
 

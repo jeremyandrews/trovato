@@ -725,7 +725,7 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         common::translate(
             &app.db,
             item.id,
-            "b4",
+            "it",
             "b441 translated",
             serde_json::json!({}),
         )
@@ -815,7 +815,7 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
         .unwrap();
         assert_eq!(referenced, 1, "the file reference is the item's");
         let translated: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM item_translation WHERE item_id = $1 AND language = 'b4'",
+            "SELECT COUNT(*) FROM item_translation WHERE item_id = $1 AND language = 'it'",
         )
         .bind(item.id)
         .fetch_one(&app.db)
@@ -1308,7 +1308,7 @@ fn the_copy_migration_bases_on_what_live_showed_and_keeps_translations() {
         common::translate(
             &app.db,
             same_second,
-            "b4",
+            "it",
             "b441 copy translated",
             serde_json::json!({"x": 1}),
         )
@@ -1353,10 +1353,21 @@ fn the_copy_migration_bases_on_what_live_showed_and_keeps_translations() {
             (
                 original.id,
                 s,
-                "b4".to_string(),
+                "it".to_string(),
                 "b441 copy translated".to_string()
             )
         );
+        // With every version the copy's translation had, and as readers saw it.
+        let (status, titles): (i16, serde_json::Value) = sqlx::query_as(
+            "SELECT status, jsonb_path_query_array(versions, '$[*].title') \
+             FROM stage_retired_copy_translation WHERE copy_id = $1",
+        )
+        .bind(same_second)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(status, 1);
+        assert_eq!(titles, serde_json::json!(["b441 copy translated"]));
         let _ = after_draft;
     });
 }

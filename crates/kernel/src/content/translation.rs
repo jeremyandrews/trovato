@@ -471,6 +471,10 @@ pub struct TranslationWrite<'a> {
     /// Who wrote them: the author of the version. The site's `system` account
     /// when `None`.
     pub author: Option<Uuid>,
+    /// The version of the original the words were made from: the one on the
+    /// translator's screen. The current one when `None`, or when it is not a
+    /// version of the original.
+    pub source: Option<Uuid>,
 }
 
 /// What a [`TranslationWrite`] does.

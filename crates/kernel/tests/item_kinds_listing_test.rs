@@ -2427,14 +2427,19 @@ fn a_stage_takes_content_only() {
                 created.expect("content is made in a stage");
                 continue;
             }
+            if kind == "translation" {
+                // No door for items finds one.
+                assert!(edit.expect("asked").is_none() && moved.expect("asked").is_none());
+                created.expect_err(kind);
+                continue;
+            }
             let mut refusals = vec![
                 ("an edit", edit.map(|_| ()).expect_err(kind)),
                 ("a move", moved.map(|_| ()).expect_err(kind)),
             ];
             let created = created.map(|_| ()).expect_err(kind);
-            // A comment and a translation are refused before their stage: they
-            // name no host.
-            if !matches!(kind, "comment" | "translation") {
+            // A comment is refused before its stage: it names no host.
+            if kind != "comment" {
                 refusals.push(("a create", created));
             }
             for (what, error) in refusals {

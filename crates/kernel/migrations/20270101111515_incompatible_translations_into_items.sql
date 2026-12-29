@@ -287,6 +287,37 @@ BEGIN
 END;
 $$;
 
+-- The check at commit that a translation is beside its original
+-- (`20270101031612_translation_items.sql`), without a join: a site that had no
+-- translation has no statistics of any, and the planner then read every
+-- translation there was for each one that was made.
+CREATE OR REPLACE FUNCTION item_translation_is_beside() RETURNS TRIGGER AS $$
+DECLARE
+    translation item;
+    original item;
+BEGIN
+    IF NEW.kind = 8 THEN
+        SELECT * INTO translation FROM item WHERE id = NEW.id;
+        SELECT * INTO original FROM item WHERE id = translation.host_id;
+    ELSE
+        SELECT * INTO original FROM item WHERE id = NEW.id;
+        SELECT * INTO translation FROM item
+        WHERE kind = 8 AND host_id = original.id
+          AND (stage_id, tenant_id) IS DISTINCT FROM (original.stage_id, original.tenant_id)
+        LIMIT 1;
+    END IF;
+    -- Neither is there when the row went again in the same transaction.
+    IF translation.id IS NOT NULL AND original.id IS NOT NULL
+       AND (translation.stage_id, translation.tenant_id)
+           IS DISTINCT FROM (original.stage_id, original.tenant_id) THEN
+        RAISE EXCEPTION 'translation % is not on the stage and site of its original, item %',
+            translation.id, original.id
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'item_translation_is_beside';
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
 -- ---------------------------------------------------------------------------
 -- 3. The table is only read from here on, and moved in batches
 -- ---------------------------------------------------------------------------
@@ -326,9 +357,15 @@ BEGIN
           AND NOT EXISTS (SELECT 1 FROM item i
                           WHERE i.kind = 8 AND i.host_id = t.item_id AND i.language = t.language);
         COMMIT;
+        IF after_language = '' THEN
+            -- From here on the planner knows that `item` holds translations.
+            ANALYZE item;
+        END IF;
         after_item := last.item_id;
         after_language := last.language;
     END LOOP;
+    -- For the first pages after the upgrade.
+    ANALYZE item, item_revision, item_reference;
 END;
 $$;
 
