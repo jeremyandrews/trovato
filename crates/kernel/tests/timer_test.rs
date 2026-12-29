@@ -397,14 +397,21 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
             .unwrap();
         let (token, handle) = start(&sleeper);
         // Listening first: connecting wakes the loop as well, and must not be
-        // what finds the timer below.
+        // what finds the timer below. Asked as the role that logged in, not
+        // the owner role it acts as: Postgres shows what a session runs only
+        // to the role that opened it.
         eventually("the loop's LISTEN connection is up", || async {
+            let mut tx = app.db.begin().await.unwrap();
+            sqlx::query("SET LOCAL ROLE NONE")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             sqlx::query_scalar::<_, i32>(
                 "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
                  AND application_name = $1 AND state = 'idle' AND query LIKE 'LISTEN %'",
             )
             .bind(&owner)
-            .fetch_optional(&app.db)
+            .fetch_optional(&mut *tx)
             .await
             .unwrap()
         })
