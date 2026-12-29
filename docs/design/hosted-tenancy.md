@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 132 tables: 91 site, 22 both, 19 operator (ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 133 tables: 91 site, 22 both, 20 operator (trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; the three inbound tables, B484a; gather_export_job, BG11 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 so 29 are open.
@@ -265,6 +265,7 @@ so 29 are open.
 | `tile` | site | `tenant_id` | `tenant_id` | V10 | `machine_name` install wide |
 | `tool_invocation` | site | none | via user | V29 | assistant tool calls |
 | `tool_proposal` | site | `tenant_id` | `tenant_id` | - | part 6 |
+| `trovato_release` | operator | none | - | - | the release each completed migration run brought the schema to |
 | `url_alias` | site | `tenant_id` | `tenant_id` | - | part 3 |
 | `user_mail_preference` | site | `user_id` | via user | - | opt outs travel |
 | `user_recovery_codes` | site | `user_id` | via user, rehashed | V31 | HMAC keyed from `ENCRYPTION_KEY` |

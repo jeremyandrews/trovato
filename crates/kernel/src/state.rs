@@ -473,7 +473,9 @@ impl AppState {
         // Run migrations, unless they run as their own step (`trovato migrate`);
         // then `serve` has already waited until the schema is ready.
         if writes && config.migrate_on_start {
-            db::run_migrations(&db)
+            // Boxed, as the recording of the release below: inline, they took
+            // a test's stack over its limit.
+            Box::pin(db::run_migrations(&db))
                 .await
                 .context("failed to run migrations")?;
         }
@@ -804,7 +806,7 @@ impl AppState {
             let mut lock = crate::migrate::MigrationLock::acquire(&db).await?;
             lock.set_policy(crate::migrate::Policy::default()).await?;
             let applied = crate::migrate::run_plugins(&mut lock, &enabled_discovered).await?;
-            crate::release::record_at_start(lock.conn()).await?;
+            Box::pin(crate::release::record_at_start(lock.conn())).await?;
             lock.release().await?;
             if !applied.is_empty() {
                 // The servers already running read the functions again too.

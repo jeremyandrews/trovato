@@ -146,8 +146,9 @@ pub(crate) async fn below_floor(conn: &mut PgConnection) -> Result<Option<String
         }))
 }
 
-/// [`check`] for a server or a command that migrates as it starts. A schema of
-/// a newer release is accepted: that is a rollback, and nothing is pending.
+/// Fail when a server or a command must not migrate, as it starts, a schema of
+/// release `schema`. A newer release's is accepted: that is a rollback, and
+/// nothing is pending.
 pub fn check_at_start(schema: Option<&str>) -> Result<()> {
     if schema.is_some_and(|s| is_newer(s, VERSION)) {
         return Ok(());
