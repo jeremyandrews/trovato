@@ -169,6 +169,21 @@ pub const ROUTES_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/user/two-factor/setup",
+        "a person's own second factor: a tool is what a token or an assistant can call, and neither may handle the secret this answers with",
+    ),
+    (
+        "POST",
+        "/user/two-factor/confirm",
+        "a person's own second factor: proved by a code from their app and answered with recovery codes, which no tool may take, return or record",
+    ),
+    (
+        "POST",
+        "/user/two-factor/remove",
+        "a person's own second factor: only a current code or a recovery code removes it, which no tool may take or record",
+    ),
+    (
+        "POST",
         "/install/admin",
         "the installer: runs before any account or tool exists",
     ),

@@ -301,6 +301,9 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/sessions/{device_id}/rename` | `sessions::rename_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/sessions/{device_id}/revoke` | `sessions::revoke_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/tokens` | `api_token::create_token_form` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/two-factor/confirm` | `two_factor::confirm` | allowlisted: a person's own second factor: proved by a code from their app and answered with recovery codes, which no tool may take, return or record |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/two-factor/remove` | `two_factor::remove` | allowlisted: a person's own second factor: only a current code or a recovery code removes it, which no tool may take or record |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/two-factor/setup` | `two_factor::setup` | allowlisted: a person's own second factor: a tool is what a token or an assistant can call, and neither may handle the secret this answers with |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/{id}/cancel` | `admin_user::cancel_submit` | pending |
 | files and media | POST | `/admin/config/media` | `admin_config::media_config_submit` | pending |
 | files and media | POST | `/admin/content/files/{id}/delete` | `admin::delete_file` | pending |

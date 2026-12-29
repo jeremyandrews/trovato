@@ -52,6 +52,7 @@ pub mod recovery_flow;
 pub mod redirect;
 pub mod reserved_path;
 pub mod role;
+pub mod second_factor;
 pub mod session_registry;
 pub mod site_items;
 pub mod site_menu;
