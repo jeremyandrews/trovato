@@ -31,10 +31,10 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
 use trovato_kernel::stage::plan::{
-    Deletion, ITEM, LiveAlias, LiveConfig, LiveCurrent, LiveItem, LiveMenuLink, LiveRow, LiveState,
-    MENU_LINK, OtherStageTouch, OtherTouch, ParentLink, PendingRevision, PublishPlan,
-    PublishSnapshot, PublishStep, StagedAlias, StagedConfig, StagedItem, StagedMenuLink, URL_ALIAS,
-    item_of_path, item_paths, plan_publish,
+    Deletion, HostedTranslation, ITEM, LiveAlias, LiveConfig, LiveCurrent, LiveItem, LiveMenuLink,
+    LiveRow, LiveState, MENU_LINK, OtherStageTouch, OtherTouch, ParentLink, PendingRevision,
+    PublishPlan, PublishSnapshot, PublishStep, StagedAlias, StagedConfig, StagedItem,
+    StagedMenuLink, URL_ALIAS, item_of_path, item_paths, plan_publish,
 };
 use trovato_kernel::stage::{ConflictResolution, ConflictType, Resolution};
 use uuid::Uuid;
@@ -282,6 +282,9 @@ struct Records {
     /// Per pool item: a pending revision, its base if any, when it was staged.
     revisions: Vec<Option<(Option<usize>, i64)>>,
     categories: bool,
+    /// Translations: of which pool item, and whether each was added or changed
+    /// after the stage recorded that item's deletion.
+    translations: Vec<(usize, bool)>,
 }
 
 fn rows() -> impl Strategy<Value = Rows> {
@@ -321,6 +324,7 @@ fn records() -> impl Strategy<Value = Records> {
             POOL,
         ),
         prop::bool::weighted(0.05),
+        prop::collection::vec((0..POOL, prop::bool::weighted(0.3)), 0..3),
     )
         .prop_map(
             |(
@@ -333,6 +337,7 @@ fn records() -> impl Strategy<Value = Records> {
                 touches,
                 revisions,
                 categories,
+                translations,
             )| {
                 Records {
                     items,
@@ -344,6 +349,7 @@ fn records() -> impl Strategy<Value = Records> {
                     touches,
                     revisions,
                     categories,
+                    translations,
                 }
             },
         )
@@ -540,6 +546,20 @@ fn build(rows: &Rows, records: &Records) -> PublishSnapshot {
         other_stages: records.touches.clone(),
         revisions,
         parents,
+        translations: records
+            .translations
+            .iter()
+            .enumerate()
+            .map(|(n, (of, since_deletion))| HostedTranslation {
+                original: item(*of),
+                id: id(6000 + n),
+                language: LANGUAGES[n % 2].to_string(),
+                title: format!("Translation {n}"),
+                revision: Some(id(6500 + n)),
+                changed: 1,
+                since_deletion: *since_deletion,
+            })
+            .collect(),
     }
 }
 
@@ -588,6 +608,9 @@ fn resolution() -> impl Strategy<Value = ConflictResolution> {
 fn quiet(mut s: PublishSnapshot) -> PublishSnapshot {
     s.other_stages.clear();
     s.config.clear();
+    for t in &mut s.translations {
+        t.since_deletion = false;
+    }
     for d in &mut s.deletions {
         match d {
             Deletion::Item {
@@ -698,7 +721,7 @@ const COMMON: [&str; 4] = [
 ];
 
 /// The things at least one case in a hundred must have.
-const COVERED: [&str; 23] = [
+const COVERED: [&str; 25] = [
     "cancelled",
     "cancel without a conflict",
     "conflict cross_stage",
@@ -722,6 +745,8 @@ const COVERED: [&str; 23] = [
     "a link moved under a moved one",
     "a recorded row deletion not carried out",
     "a menu loop on the stage",
+    "a deletion in conflict for a translation alone",
+    "a translation gone with its item",
 ];
 
 /// Whether staged links hang under each other in a loop.
@@ -791,6 +816,26 @@ impl Counts {
         }
         if s.live.menu_links.iter().any(|l| leads(&l.path)) {
             had.insert("a deleted item a menu link leads to");
+        }
+        if s.translations.iter().any(|t| deleted.contains(&t.original)) {
+            had.insert("a translation gone with its item");
+        }
+        // The same case without the change to the translations has no such
+        // conflict on that item.
+        let live_modified = |plan: &PublishPlan| -> BTreeSet<String> {
+            plan.conflicts()
+                .iter()
+                .filter(|c| c.entity_type == ITEM)
+                .filter(|c| matches!(c.conflict_type, ConflictType::LiveModified { .. }))
+                .map(|c| c.entity_id.clone())
+                .collect()
+        };
+        if s.translations.iter().any(|t| t.since_deletion) {
+            let mut before = s.clone();
+            before.translations.clear();
+            if live_modified(plan) != live_modified(&plan_publish(&before, r)) {
+                had.insert("a deletion in conflict for a translation alone");
+            }
         }
         if has_loop(s) {
             had.insert("a menu loop on the stage");

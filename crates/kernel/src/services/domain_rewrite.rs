@@ -81,9 +81,10 @@ const TARGETS: &[Target] = &[
 /// A comment has its own; `/*WORDS*/` leaves it out of these ([`item_sql`]).
 const ITEM_COUNT: &str = "SELECT COUNT(*) FROM item WHERE /*WORDS*/ AND fields::text ~* $1";
 const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE /*WORDS*/ AND fields::text ~* $1 ORDER BY id LIMIT $2";
-/// Locked, so no editor commits between an item's revision and its update.
-const ITEM_IDS: &str =
-    "SELECT id FROM item WHERE /*WORDS*/ AND fields::text ~* $1 ORDER BY id FOR UPDATE";
+/// Locked, so no editor commits between an item's revision and its update, an
+/// original before its translations (`stage::hosted`).
+const ITEM_IDS: &str = "SELECT id FROM item WHERE /*WORDS*/ AND fields::text ~* $1 \
+     ORDER BY kind = 8, id FOR UPDATE";
 const ITEM_REVISION: &str = "INSERT INTO item_revision \
      (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
      SELECT $3, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, \

@@ -619,7 +619,9 @@ plans to publish nothing if there is any conflict.
 **Response (200):** a `StageReview`: `items`, `aliases`, `menu_links` and
 `deletions` (each entry with a `key` and an `outcome` of `publishes`,
 `removed` or `held_back`; each deletion with `takes_with_aliases` and
-`takes_with_menu_links`), `conflicts` (`code` of `cross_stage`,
+`takes_with_menu_links`; a new item's `translations` and a deletion's
+`takes_with_translations`, each with `id`, `language`, `title` and
+`revision_id`, left out when there are none), `conflicts` (`code` of `cross_stage`,
 `live_modified`, `missing_target` or `needed_by_skipped`, `entity_key`,
 `label`, `other_stage`,
 `live_changed_at`, `live_changed_by`, `choice`, `skip_keeps`,
