@@ -12,8 +12,13 @@
 //! its handler is the runner's, not the scheduler's, so the tests compare what
 //! happened with the schedule and with the other events that could have caused
 //! it, and they wait for a state rather than for a number of milliseconds. A
-//! plain sleep is left only where a slow machine cannot turn it into a
-//! failure: it gives a wrong scheduler time to show itself.
+//! plain sleep is left only where sleeping longer cannot fail the test: it gives
+//! a wrong scheduler time to show itself, holds a handler open, or lets the
+//! scheduler's copy of a setting age.
+//!
+//! Nothing but the wake-up a test is about can wake its loop: the safety
+//! recheck is a day away, the loop listens on a channel of its own, and this
+//! process's writes for other owners pass it by.
 
 mod common;
 
@@ -30,13 +35,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use trovato_kernel::timer::{
-    FiredTimer, KernelHandler, MAX_ATTEMPTS, NOTIFY_CHANNEL, SAFETY_RECHECK, TimerRefused,
-    TimerRequest, TimerService, TimerSettings,
+    FiredTimer, KernelHandler, MAX_ATTEMPTS, NOTIFY_CHANNEL, TimerRefused, TimerRequest,
+    TimerService, TimerSettings,
 };
 
 /// How long to wait for something that must happen before calling it a hang.
-/// Twice the safety recheck, so a loop that only its recheck woke still gets
-/// to the assertion that says so.
 const HANG: Duration = Duration::from_secs(120);
 
 /// Look every 20 ms until `check` finds something, and return it.
@@ -84,11 +87,14 @@ fn test_settings() -> TimerSettings {
     }
 }
 
-/// A service scoped to `owner`, with test throttles.
+/// A service scoped to `owner`, with test throttles, that only `owner`'s timers
+/// and a `NOTIFY` on the channel named `owner` wake.
 fn service(pool: &PgPool, owner: &str) -> Arc<TimerService> {
     let timers = Arc::new(TimerService::new(pool.clone(), None));
     timers.set_owner_scope(Some(vec![owner.to_string()]));
     timers.set_settings_override(Some(test_settings()));
+    timers.set_notify_channel(Some(owner.to_string()));
+    timers.set_safety_recheck(Duration::from_secs(86_400));
     timers
 }
 
@@ -161,21 +167,21 @@ async fn wait_for(log: &Log, n: usize) {
     .await;
 }
 
-/// Wait until the loop is asleep with nothing due before its safety recheck,
-/// and return when that recheck comes. A fire claimed before then was caused
-/// by something else.
-async fn asleep_until_recheck(timers: &TimerService) -> DateTime<Utc> {
-    eventually("the loop sleeps until its safety recheck", || {
-        let most = Utc::now() + chrono::Duration::seconds(50);
+/// Wait until the loop is asleep for far longer than [`HANG`], and return when
+/// that sleep ends. A timer that fires soon after was found by a wake-up.
+async fn long_asleep(timers: &TimerService) -> DateTime<Utc> {
+    eventually("the loop sleeps with nothing due soon", || {
+        let most = Utc::now() + chrono::Duration::minutes(10);
         ready(timers.sleeping_until().filter(|at| *at > most))
     })
     .await
 }
 
-/// Tell every server a timer is due at `at`, as a write's own transaction does.
-async fn notify(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, at: DateTime<Utc>) {
+/// Tell the loop listening on `channel` that a timer is due at `at`, as a
+/// write's own transaction does.
+async fn notify(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, channel: &str, at: DateTime<Utc>) {
     sqlx::query("SELECT pg_notify($1, $2)")
-        .bind(NOTIFY_CHANNEL)
+        .bind(channel)
         .bind(at.timestamp_millis().to_string())
         .execute(&mut **tx)
         .await
@@ -198,9 +204,8 @@ async fn status(pool: &PgPool, owner: &str, name: &str) -> Option<(String, i32, 
     .unwrap()
 }
 
-/// A timer fires once, for its own time: not before it, and not at the loop's
-/// safety recheck. How long the loop sleeps is
-/// `the_loop_sleeps_no_longer_than_until_the_next_timer`.
+/// A timer fires once, for its own time and not before it. How long the loop
+/// sleeps is `the_loop_sleeps_until_the_next_timer_is_due`.
 #[test]
 fn a_timer_fires_when_it_is_due() {
     common::run_test(async {
@@ -211,7 +216,7 @@ fn a_timer_fires_when_it_is_due() {
         let log: Log = Arc::default();
         timers.register_handler(&owner, "soon", recorder(&log, 0));
         let (token, handle) = start(&timers);
-        let recheck = asleep_until_recheck(&timers).await;
+        long_asleep(&timers).await;
 
         let at = in_secs(2);
         let set = timers.set(&owner, &request("soon", at)).await.expect("set");
@@ -227,41 +232,37 @@ fn a_timer_fires_when_it_is_due() {
             "fired before it was due: {fires:?}"
         );
         assert!(
-            fires[0].fired_at < recheck,
-            "claimed at {}, not before the safety recheck at {recheck}: its due time did not wake the loop",
-            fires[0].fired_at
-        );
-        assert!(
             status(&app.db, &owner, "soon").await.is_none(),
             "a one-shot timer is gone once it succeeds"
         );
     });
 }
 
-/// The loop's sleep ends when the next timer is due, not later. Read from the
-/// sleep itself, so nothing here depends on when the runner gets to a handler.
+/// The loop sleeps until the next timer is due: not past it, and not in short
+/// naps until it comes. Read from the sleep itself, half an hour of it, so
+/// nothing here depends on when the runner gets to look or to a handler.
 #[test]
-fn the_loop_sleeps_no_longer_than_until_the_next_timer() {
+fn the_loop_sleeps_until_the_next_timer_is_due() {
     common::run_test(async {
         let app = common::shared_app().await;
         let owner = owner();
         cleanup(&app.db, &owner);
         let timers = service(&app.db, &owner);
         let (token, handle) = start(&timers);
-        let recheck = asleep_until_recheck(&timers).await;
+        let idle = long_asleep(&timers).await;
 
         let before: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&app.db)
             .await
             .unwrap();
-        let due = at_secs(in_secs(30));
+        let due = at_secs(in_secs(1800));
         timers
             .set(&owner, &request("next", due.timestamp()))
             .await
             .unwrap();
-        // A sleep that ends before the recheck is one taken for the timer.
+        // A sleep that ends before the idle one is one taken for the timer.
         let wakes = eventually("the loop sleeps for the timer", || {
-            ready(timers.sleeping_until().filter(|at| *at < recheck))
+            ready(timers.sleeping_until().filter(|at| *at < idle))
         })
         .await;
         let after = Utc::now();
@@ -276,6 +277,11 @@ fn the_loop_sleeps_no_longer_than_until_the_next_timer() {
             wakes <= most,
             "sleeps until {wakes} for a timer due {due}, past {most}"
         );
+        // Short only by what the server's clock and the database's differ.
+        assert!(
+            wakes >= due - chrono::Duration::seconds(1),
+            "sleeps only until {wakes} for a timer due {due}"
+        );
     });
 }
 
@@ -289,6 +295,10 @@ fn two_schedulers_fire_each_timer_exactly_once() {
         let log: Log = Arc::default();
         let a = service(&app.db, &owner);
         let b = service(&app.db, &owner);
+        // Listening where timers are written, as servers do, so each hears of
+        // the other's next slot and both race for it.
+        a.set_notify_channel(None);
+        b.set_notify_channel(None);
         // Room for every timer at once on either server, so both race for all.
         let wide = TimerSettings {
             max_concurrent: 50,
@@ -374,7 +384,7 @@ async fn timers_cancel(timers: &TimerService, owner: &str, name: &str) {
 }
 
 /// A loop asleep until a far timer wakes for an earlier one registered by
-/// another server, through Postgres NOTIFY, not at its minute recheck.
+/// another server, through Postgres `NOTIFY`.
 #[test]
 fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
     common::run_test(async {
@@ -382,80 +392,72 @@ fn registering_an_earlier_timer_wakes_a_sleeping_loop() {
         let owner = owner();
         cleanup(&app.db, &owner);
         let log: Log = Arc::default();
-        // Its own named connections, so the test can see its `LISTEN` one.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(3)
-            .connect_with((*app.db.connect_options()).clone().application_name(&owner))
-            .await
-            .unwrap();
-        let sleeper = service(&pool, &owner);
+        let sleeper = service(&app.db, &owner);
         sleeper.register_handler(&owner, "w", recorder(&log, 0));
-        // A far timer: the loop sleeps its full minute.
         sleeper
             .set(&owner, &request("w:far", in_secs(3600)))
             .await
             .unwrap();
         let (token, handle) = start(&sleeper);
-        // Listening first: connecting wakes the loop as well, and must not be
-        // what finds the timer below. Asked as the role that logged in, not
-        // the owner role it acts as: Postgres shows what a session runs only
-        // to the role that opened it.
-        eventually("the loop's LISTEN connection is up", || async {
+
+        // Twice, because the loop also looks once when its `LISTEN` connection
+        // comes up, and that may be what finds the first. Only a `NOTIFY` can
+        // tell it of the second.
+        for (n, name) in [(1, "w:near:1"), (2, "w:near:2")] {
+            long_asleep(&sleeper).await;
+            // Another server's write as it reaches this process: the row and
+            // its NOTIFY in one transaction, with none of the in-process
+            // wake-up a write through this process's `TimerService` adds.
+            let at = in_secs(-1);
             let mut tx = app.db.begin().await.unwrap();
-            sqlx::query("SET LOCAL ROLE NONE")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            sqlx::query_scalar::<_, i32>(
-                "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
-                 AND application_name = $1 AND state = 'idle' AND query LIKE 'LISTEN %'",
+            sqlx::query(
+                "INSERT INTO scheduled_timer (owner, name, run_at, slot_at) \
+                 VALUES ($1, $2, to_timestamp($3), to_timestamp($3))",
             )
             .bind(&owner)
-            .fetch_optional(&mut *tx)
+            .bind(name)
+            .bind(at as f64)
+            .execute(&mut *tx)
             .await
-            .unwrap()
-        })
-        .await;
-        // Asleep for the far timer: the sleep runs to the safety recheck, a
-        // minute away, unless something wakes it.
-        let recheck = asleep_until_recheck(&sleeper).await;
-
-        // Another server's write as it reaches this process: the row and its
-        // NOTIFY in one transaction, with none of the in-process wake-up a
-        // write through this process's `TimerService` adds, so only the
-        // `LISTEN` connection can tell the sleeping loop.
-        let at = in_secs(2);
-        let mut tx = app.db.begin().await.unwrap();
-        sqlx::query(
-            "INSERT INTO scheduled_timer (owner, name, run_at, slot_at) \
-             VALUES ($1, 'w:near', to_timestamp($2), to_timestamp($2))",
-        )
-        .bind(&owner)
-        .bind(at as f64)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        notify(&mut tx, at_secs(at)).await;
-        tx.commit().await.unwrap();
-        wait_for(&log, 1).await;
+            .unwrap();
+            notify(&mut tx, &owner, at_secs(at)).await;
+            tx.commit().await.unwrap();
+            wait_for(&log, n).await;
+            // The loop looks again when the handler is done, too: let it.
+            eventually("the fire is recorded", || async {
+                status(&app.db, &owner, name).await.is_none().then_some(())
+            })
+            .await;
+        }
         stop(token, handle).await;
 
-        let fires = log.lock().unwrap().clone();
-        assert_eq!(fires.len(), 1, "{fires:?}");
-        assert_eq!(fires[0].name, "w:near");
-        // Ordered against the two events that could have fired it, not against
-        // a number of milliseconds a loaded runner may overshoot: not before
-        // it was due, and before the sleep it interrupted would have ended, so
-        // the NOTIFY woke the loop rather than the recheck finding the timer.
-        assert!(
-            fires[0].fired_at >= fires[0].run_at,
-            "fired before it was due: {fires:?}"
-        );
-        assert!(
-            fires[0].fired_at < recheck,
-            "claimed at {}, not before the safety recheck at {recheck}: the NOTIFY did not wake the loop",
-            fires[0].fired_at
-        );
+        let names: Vec<String> = log.lock().unwrap().iter().map(|f| f.name.clone()).collect();
+        assert_eq!(names, ["w:near:1", "w:near:2"], "each once, in order");
+    });
+}
+
+/// Setting a timer tells every server on the channel their loops listen on.
+#[test]
+fn setting_a_timer_notifies_the_other_servers() {
+    common::run_test(async {
+        let app = common::shared_app().await;
+        let owner = owner();
+        cleanup(&app.db, &owner);
+        let mut server = sqlx::postgres::PgListener::connect_with(&app.db)
+            .await
+            .unwrap();
+        server.listen(NOTIFY_CHANNEL).await.unwrap();
+        // A time no other test's write carries, to tell this one's by.
+        let at = in_secs(3600 + i64::from(Uuid::new_v4().as_fields().0));
+        service(&app.db, &owner)
+            .set(&owner, &request("n", at))
+            .await
+            .unwrap();
+        let told =
+            async { while server.recv().await.unwrap().payload() != (at * 1000).to_string() {} };
+        tokio::time::timeout(HANG, told)
+            .await
+            .expect("the write's NOTIFY arrives");
     });
 }
 
@@ -512,7 +514,7 @@ fn a_repeating_timer_keeps_its_cadence_and_fires_once_after_an_outage() {
             "after the outage, the first slot still ahead on the original grid"
         );
         // The loop looked again and found nothing more to catch up on.
-        asleep_until_recheck(&timers).await;
+        long_asleep(&timers).await;
         let mut slots = vec![first];
         let fired = |log: &Log| -> Vec<DateTime<Utc>> {
             log.lock().unwrap().iter().map(|f| f.run_at).collect()
@@ -531,7 +533,7 @@ fn a_repeating_timer_keeps_its_cadence_and_fires_once_after_an_outage() {
             .execute(&mut *tx)
             .await
             .unwrap();
-            notify(&mut tx, slot).await;
+            notify(&mut tx, &owner, slot).await;
             tx.commit().await.unwrap();
             slots.push(slot);
             // Exact, to the microsecond: a slot counted from the fire, which
@@ -590,12 +592,6 @@ fn a_repeating_timer_fires_slot_after_slot() {
             assert!(
                 pair[1].run_at > pair[0].run_at,
                 "each slot once, in order: {fires:?}"
-            );
-            // The loop slept again only after the earlier claim, so its safety
-            // recheck comes a full minute after that at the soonest.
-            assert!(
-                pair[1].fired_at < pair[0].fired_at + SAFETY_RECHECK,
-                "the slot's own time woke the loop, not the safety recheck: {fires:?}"
             );
         }
     });
@@ -954,7 +950,7 @@ fn a_plugin_timer_set_here_wakes_this_servers_loop_without_listen() {
             .await
             .unwrap();
         let (token, handle) = start(&timers);
-        let recheck = asleep_until_recheck(&timers).await;
+        long_asleep(&timers).await;
 
         let at = in_secs(2);
         let code = trovato_kernel::host::timer::set_for(
@@ -973,11 +969,6 @@ fn a_plugin_timer_set_here_wakes_this_servers_loop_without_listen() {
         assert!(
             fires[0].fired_at >= fires[0].run_at,
             "fired before it was due: {fires:?}"
-        );
-        assert!(
-            fires[0].fired_at < recheck,
-            "claimed at {}, not before the safety recheck at {recheck}: the write did not wake the loop",
-            fires[0].fired_at
         );
     });
 }
