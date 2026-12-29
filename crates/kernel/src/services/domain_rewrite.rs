@@ -30,7 +30,8 @@ struct Target {
     optional: bool,
     count: &'static str,
     examples: &'static str,
-    update: &'static str,
+    /// `None` when its rows are items, rewritten with the others.
+    update: Option<&'static str>,
 }
 
 /// Every stored text, besides item fields, that can hold a link.
@@ -41,7 +42,16 @@ const TARGETS: &[Target] = &[
         optional: false,
         count: crate::models::comment::LINK_COUNT_SQL,
         examples: crate::models::comment::LINK_EXAMPLES_SQL,
-        update: crate::models::comment::LINK_UPDATE_SQL,
+        update: Some(crate::models::comment::LINK_UPDATE_SQL),
+    },
+    // A tile is an item: told apart in the report, rewritten as one.
+    Target {
+        table: "tile",
+        column: "fields (new revision)",
+        optional: false,
+        count: "SELECT COUNT(*) FROM item WHERE kind = 6 AND fields::text ~* $1",
+        examples: "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE kind = 6 AND fields::text ~* $1 ORDER BY id LIMIT $2",
+        update: None,
     },
     Target {
         table: "menu_link",
@@ -49,15 +59,9 @@ const TARGETS: &[Target] = &[
         optional: false,
         count: "SELECT COUNT(*) FROM menu_link WHERE path ~* $1",
         examples: "SELECT substring(path FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM menu_link WHERE path ~* $1 ORDER BY id LIMIT $2",
-        update: "UPDATE menu_link SET path = regexp_replace(path, $1, $2, 'gi') WHERE path ~* $1",
-    },
-    Target {
-        table: "tile",
-        column: "config",
-        optional: false,
-        count: "SELECT COUNT(*) FROM tile WHERE config::text ~* $1",
-        examples: "SELECT substring(config::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM tile WHERE config::text ~* $1 ORDER BY id LIMIT $2",
-        update: "UPDATE tile SET config = regexp_replace(config::text, $1, $2, 'gi')::jsonb WHERE config::text ~* $1",
+        update: Some(
+            "UPDATE menu_link SET path = regexp_replace(path, $1, $2, 'gi') WHERE path ~* $1",
+        ),
     },
     Target {
         table: "site_config",
@@ -65,7 +69,9 @@ const TARGETS: &[Target] = &[
         optional: false,
         count: "SELECT COUNT(*) FROM site_config WHERE value::text ~* $1",
         examples: "SELECT substring(value::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM site_config WHERE value::text ~* $1 ORDER BY key LIMIT $2",
-        update: "UPDATE site_config SET value = regexp_replace(value::text, $1, $2, 'gi')::jsonb WHERE value::text ~* $1",
+        update: Some(
+            "UPDATE site_config SET value = regexp_replace(value::text, $1, $2, 'gi')::jsonb WHERE value::text ~* $1",
+        ),
     },
     Target {
         table: "redirect",
@@ -73,14 +79,17 @@ const TARGETS: &[Target] = &[
         optional: true,
         count: "SELECT COUNT(*) FROM redirect WHERE destination ~* $1",
         examples: "SELECT substring(destination FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM redirect WHERE destination ~* $1 ORDER BY id LIMIT $2",
-        update: "UPDATE redirect SET destination = regexp_replace(destination, $1, $2, 'gi') WHERE destination ~* $1",
+        update: Some(
+            "UPDATE redirect SET destination = regexp_replace(destination, $1, $2, 'gi') WHERE destination ~* $1",
+        ),
     },
 ];
 
 /// Items are rewritten as a new revision, so they have their own queries.
 /// A comment has its own; `/*WORDS*/` leaves it out of these ([`item_sql`]).
-const ITEM_COUNT: &str = "SELECT COUNT(*) FROM item WHERE /*WORDS*/ AND fields::text ~* $1";
-const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE /*WORDS*/ AND fields::text ~* $1 ORDER BY id LIMIT $2";
+const ITEM_COUNT: &str =
+    "SELECT COUNT(*) FROM item WHERE /*WORDS*/ AND kind <> 6 AND fields::text ~* $1";
+const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE /*WORDS*/ AND kind <> 6 AND fields::text ~* $1 ORDER BY id LIMIT $2";
 /// Locked, so no editor commits between an item's revision and its update, an
 /// original before its translations (`stage::hosted`).
 const ITEM_IDS: &str = "SELECT id FROM item WHERE /*WORDS*/ AND fields::text ~* $1 \
@@ -357,10 +366,13 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
                 .await?;
         }
         for t in TARGETS {
-            if !targets.iter().any(|r| r.table == t.table) {
+            let Some(update) = t
+                .update
+                .filter(|_| targets.iter().any(|r| r.table == t.table))
+            else {
                 continue;
-            }
-            sqlx::query(t.update)
+            };
+            sqlx::query(update)
                 .bind(&pattern)
                 .bind(&replacement)
                 .execute(&mut *tx)

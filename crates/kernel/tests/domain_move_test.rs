@@ -135,7 +135,7 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
             for (sql, id) in [
                 ("DELETE FROM item WHERE id=$1", comment),
                 ("DELETE FROM menu_link WHERE id=$1", menu),
-                ("DELETE FROM tile WHERE id=$1", tile),
+                (common::tiles::REMOVE, tile),
                 ("DELETE FROM item WHERE id=$1", item),
             ] {
                 let _ = sqlx::query(sql).bind(id).execute(&cleanup_db).await;
@@ -172,14 +172,12 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         .await;
         sqlx::query("INSERT INTO menu_link (id,menu_name,path,title,weight,hidden,plugin,stage_id,created,changed) VALUES ($1,'b392',$2,'B392',0,false,'core',$3,0,0)")
             .bind(menu).bind(format!("{from}/menu")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO tile (id,machine_name,label,config,stage_id) VALUES ($1,$2,'B392','{}',$3)")
-            .bind(tile).bind(format!("b392_{tag}")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
-        sqlx::query("UPDATE tile SET config = jsonb_build_object('html', $2::text) WHERE id=$1")
-            .bind(tile)
-            .bind(format!("<a href=\"{from}/t\">t</a>"))
-            .execute(&db)
-            .await
-            .unwrap();
+        let site = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        let stored = serde_json::json!({
+            "id": tile, "machine_name": format!("b392_{tag}"), "label": "B392",
+            "config": { "body": format!("<a href=\"{from}/t\">t</a>") },
+        });
+        common::tiles::put(&db, site, stored).await;
         sqlx::query("INSERT INTO site_config (key,value) VALUES ($1, to_jsonb($2::text))")
             .bind(&config_key)
             .bind(format!("{from}/"))
@@ -258,11 +256,8 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
             .await
             .unwrap();
         assert_eq!(path, format!("{to}/menu"));
-        let tile_cfg: String = sqlx::query_scalar("SELECT config::text FROM tile WHERE id=$1")
-            .bind(tile)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+        let tile = common::tiles::by_id(&db, tile).await.unwrap();
+        let tile_cfg = tile.config.to_string();
         assert!(tile_cfg.contains(&format!("{to}/t")), "{tile_cfg}");
         let site: String =
             sqlx::query_scalar("SELECT value #>> '{}' FROM site_config WHERE key=$1")

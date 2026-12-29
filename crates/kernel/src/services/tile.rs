@@ -15,7 +15,7 @@ use crate::models::tile::{
     gather_tile_items, gather_tile_layout, gather_tile_route_args, switcher_languages,
     tile_title_heading,
 };
-use crate::models::tile_conditions::PageFacts;
+use crate::models::tile_conditions::{Judging, PageFacts};
 use crate::models::tile_placement;
 use crate::routes::gather::{gather_page_path, query_language};
 use crate::routes::helpers::{TranslationLink, html_escape};
@@ -89,13 +89,21 @@ pub struct TileRenderContext<'a> {
     pub assets: &'a TileAssets,
 }
 
-/// The stylesheets and modules a page's tiles need, each once.
+/// The stylesheets and modules a page's tiles need, each once, and what judging
+/// where they show has compiled.
 #[derive(Debug, Default)]
 pub struct TileAssets {
     inner: parking_lot::Mutex<(Vec<String>, Vec<String>)>,
+    judging: std::sync::Arc<Judging>,
 }
 
 impl TileAssets {
+    /// The path patterns the page's tiles have compiled so far, and the time
+    /// that took.
+    pub fn judging(&self) -> &std::sync::Arc<Judging> {
+        &self.judging
+    }
+
     /// Add a tile's stylesheets and modules.
     pub fn add(&self, stylesheets: &[String], scripts: &[String]) {
         let mut inner = self.inner.lock();
@@ -117,12 +125,27 @@ impl TileAssets {
     }
 }
 
+impl TileRenderContext<'_> {
+    /// The page at `path` as a tile's conditions judge it, what they compile
+    /// counted with the page's.
+    fn page_at(&self, path: &str) -> PageFacts<'_> {
+        PageFacts::new(
+            path,
+            self.language,
+            self.viewer.authenticated,
+            self.roles,
+            self.current_item.map(|item| item.item_type.as_str()),
+        )
+        .counted_in(self.assets.judging())
+    }
+}
+
 /// The active tiles of one page, as a route that needs to know which of its
 /// regions hold one hands them to the page that draws them
 /// ([`crate::routes::helpers::inject_site_context_with_sections`]).
 #[derive(Debug, Default)]
 pub struct PageTiles {
-    /// Every active tile ([`TileService::active`]).
+    /// Every active tile ([`TileService::active_under`]).
     pub active: Vec<Tile>,
     /// Those drawn already ([`draw_first`]), by id: their HTML, or `None` for
     /// one with nothing to show this viewer. The page does not draw them
@@ -161,8 +184,8 @@ impl TileService {
     ///
     /// Tile writes go through here rather than the model so that what a tile
     /// write must also do has one place to live. Today there is nothing more:
-    /// tiles are read per render, not cached, and the kernel defines no tile
-    /// taps.
+    /// tiles are read per render, not cached (their compiled path patterns are,
+    /// by their own text), and the kernel defines no tile taps.
     pub async fn create(&self, input: CreateTile) -> Result<Tile> {
         let tile = Tile::create(&self.db, input).await?;
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
@@ -214,10 +237,16 @@ impl TileService {
         Ok(deleted)
     }
 
-    /// Every active tile of the live site, in the order a region draws them:
-    /// the one statement a page's tiles cost ([`Self::render_regions`]).
+    /// Every active tile of the live site drawn under every theme, in the order
+    /// a region draws them.
     pub async fn active(&self) -> Result<Vec<Tile>> {
-        Tile::list_active(&self.db, crate::models::stage::LIVE_STAGE_ID).await
+        self.active_under("").await
+    }
+
+    /// [`Self::active`], with those drawn under `theme` alone: the one
+    /// statement a page's tiles cost ([`Self::render_regions`]).
+    pub async fn active_under(&self, theme: &str) -> Result<Vec<Tile>> {
+        Tile::list_active_under(&self.db, theme, crate::models::stage::LIVE_STAGE_ID).await
     }
 
     /// Render the visible ones of `tiles` ([`Self::active`]) in every region
@@ -236,7 +265,7 @@ impl TileService {
         path: &str,
         render: &TileRenderContext<'_>,
     ) -> std::collections::HashMap<String, String> {
-        let item_type = render.current_item.map(|item| item.item_type.as_str());
+        let page = render.page_at(path);
         let mut by_region: std::collections::HashMap<&str, Vec<&Tile>> =
             std::collections::HashMap::new();
         for tile in tiles {
@@ -252,7 +281,7 @@ impl TileService {
             };
             let mut html = String::new();
             for tile in in_region {
-                if !tile.is_visible(path, render.roles, render.viewer.authenticated, item_type) {
+                if !tile.is_shown_on(&page) {
                     continue;
                 }
                 if let Some(done) = drawn.get(&tile.id) {
@@ -270,10 +299,10 @@ impl TileService {
 
     /// Render the tile items placed in every region of `regions` under `theme`
     /// as HTML, keyed by region machine name (BG15 part 14): what
-    /// [`Self::render_regions`] does from the `tile` table, from placements
-    /// whose conditions hold on the page at `path`, by weight and then the
-    /// tile's own title, whatever the page's language, as the `tile` table is
-    /// read. No page is drawn from here yet (BG15 part 15).
+    /// [`Self::render_regions`] does, with each tile's words in the page's
+    /// language, by weight and then the tile's own title, whatever the page's
+    /// language. No page is drawn from here: a page's tiles are read in one
+    /// statement and in their own words, as they always were.
     ///
     /// Two statements whatever the number of placements: the placements of the
     /// regions, then the tiles of those whose conditions hold, each with its
@@ -292,13 +321,7 @@ impl TileService {
         render: &TileRenderContext<'_>,
     ) -> Result<HashMap<String, String>> {
         let names: Vec<&str> = regions.iter().map(|r| r.name.as_str()).collect();
-        let page = PageFacts::new(
-            path,
-            render.language,
-            render.viewer.authenticated,
-            render.roles,
-            render.current_item.map(|item| item.item_type.as_str()),
-        );
+        let page = render.page_at(path);
         let mut placements = tile_placement::of_page(&self.db, theme, &names).await?;
         placements.retain(|placement| match &placement.conditions {
             Some(conditions) => conditions.hold(&page),
@@ -461,10 +484,9 @@ pub async fn draw_first(
     render: &TileRenderContext<'_>,
 ) -> DrawnFirst {
     let (mut drawn, mut filled) = DrawnFirst::default();
+    let page = render.page_at(path);
     for tile in tiles {
-        if !regions.contains(&tile.region.as_str())
-            || !tile.is_visible(path, render.roles, render.viewer.authenticated, None)
-        {
+        if !regions.contains(&tile.region.as_str()) || !tile.is_shown_on(&page) {
             continue;
         }
         let shows = if draws_alone(tile) {
@@ -491,9 +513,24 @@ pub async fn draw_first(
 /// Whether `tile` can be drawn before the page's content and menus are known.
 fn draws_alone(tile: &Tile) -> bool {
     matches!(
-        tile.tile_type.as_str(),
-        "custom_html" | "gather_query" | "language_switcher" | "user_login" | "search_form"
+        renderer_of(tile),
+        Some(
+            TileRenderer::Text
+                | TileRenderer::Gather
+                | TileRenderer::LanguageSwitcher
+                | TileRenderer::UserLogin
+                | TileRenderer::SearchForm
+        )
     )
+}
+
+/// The renderer that draws `tile`: the one its type names, which for a type of
+/// the site's own its `tile_type` does not say.
+fn renderer_of(tile: &Tile) -> Option<TileRenderer> {
+    match &tile.placed {
+        Some(placed) => placed.renderer,
+        None => TileRenderer::of_tile_type(&tile.tile_type),
+    }
 }
 
 /// The role names tile visibility rules are matched against for `viewer`:
@@ -523,11 +560,10 @@ fn render_tile_html<'a>(
     tile: &'a Tile,
     render: &'a TileRenderContext<'a>,
 ) -> impl std::future::Future<Output = Option<String>> + 'a {
-    render_as(tile, TileRenderer::of_tile_type(&tile.tile_type), render)
+    render_as(tile, renderer_of(tile), render)
 }
 
-/// Where a tile item is drawn (BG15 part 13): what a row of `tile` holds
-/// beside its content, and what a placement will hold (BG15 part 14). Its
+/// Where a tile item is drawn (BG15 part 13): what a placement holds. Its
 /// machine name and id name the tile's CSS class and element id, and its
 /// region the width a gather's spread draws for.
 #[derive(Debug, Clone, Copy)]
@@ -541,7 +577,7 @@ pub struct TilePlacement<'a> {
 }
 
 /// Render a tile item (kind [`crate::content::kind::TILE_CODE`]) placed at
-/// `placement`: exactly what a row of `tile` with the same settings renders
+/// `placement`: exactly what a [`Tile`] with the same settings renders
 /// ([`crate::content::tile_kind::config_of`]), through the same renderers,
 /// old CSS classes and template names included (a `basic` tile is drawn as
 /// `custom_html`). A site's own fields reach the type's template
@@ -584,7 +620,7 @@ pub async fn render_tile_item_html(
     render_as(&tile, Some(renderer), render).await
 }
 
-/// The row of `tile` a tile item placed at `placement` stands for.
+/// The [`Tile`] a tile item placed at `placement` stands for.
 fn tile_of_item(
     item: &crate::models::Item,
     renderer: TileRenderer,
@@ -605,6 +641,7 @@ fn tile_of_item(
         created: item.created,
         changed: item.changed,
         fields: Some(item.fields.clone()),
+        placed: None,
     }
 }
 
@@ -1489,6 +1526,7 @@ mod tests {
             created: 0,
             changed: 0,
             fields: None,
+            placed: None,
         }
     }
 

@@ -239,6 +239,24 @@ fn fields_of_renderer(renderer: TileRenderer) -> &'static [&'static str] {
     }
 }
 
+/// Every config key `renderer` reads, `title_heading` among them.
+pub(crate) fn config_keys(renderer: TileRenderer) -> Vec<&'static str> {
+    std::iter::once("title_heading")
+        .chain(fields_of_renderer(renderer).iter().copied())
+        .flat_map(|field| {
+            CONFIG_FIELDS
+                .iter()
+                .filter(move |(f, _)| *f == field)
+                .map(|(_, key)| *key)
+                .chain(
+                    ["body", "format"]
+                        .into_iter()
+                        .filter(move |_| field == "body"),
+                )
+        })
+        .collect()
+}
+
 /// The one value a field holds: unwrapped from a `{"value": …}` object, the
 /// first of a list for a field of one value, `None` when empty.
 fn one_value(value: &Value) -> Option<&Value> {
@@ -370,23 +388,81 @@ pub fn config_of(renderer: TileRenderer, fields: &Value) -> Value {
     Value::Object(config)
 }
 
-/// The seeded tile type and the field values a row of `tile` of
-/// `tile_type` with `config` becomes: the inverse of [`config_of`], for the
-/// generator and for moving the rows (BG15 part 15). `None` for a type no
-/// renderer draws. A key no field holds is left out.
+/// The settings of a tile as whoever stored them wrote them (BG15 part 15):
+/// [`config_of`], but a text left blank and a list left empty are there, which
+/// [`fields_of_config`] stored. A renderer reads the two alike; a form, a tool
+/// and a file show what was given.
+pub(crate) fn stored_config_of(renderer: TileRenderer, fields: &Value) -> Value {
+    let mut config = config_of(renderer, fields);
+    let Some(shown) = config.as_object_mut() else {
+        return config;
+    };
+    for field in
+        std::iter::once("title_heading").chain(fields_of_renderer(renderer).iter().copied())
+    {
+        let Some((_, key)) = CONFIG_FIELDS.iter().find(|(f, _)| *f == field) else {
+            continue;
+        };
+        let as_given = match (held(field), fields.get(field)) {
+            (Held::Text, Some(text @ Value::String(_))) => text,
+            (Held::Texts, Some(texts @ Value::Array(list)))
+                if list.iter().all(Value::is_string) =>
+            {
+                texts
+            }
+            _ => continue,
+        };
+        shown.insert((*key).to_string(), as_given.clone());
+    }
+    config
+}
+
+/// Give `fields`, made from the settings of a tile drawn by `renderer`, every
+/// field of `stored` those settings do not show: a site's own tile type may
+/// have more.
+pub(crate) fn keep_other_fields(
+    fields: &mut Value,
+    stored: &Value,
+    renderer: Option<TileRenderer>,
+) {
+    let (Some(fields), Some(stored)) = (fields.as_object_mut(), stored.as_object()) else {
+        return;
+    };
+    let shown: Vec<&str> = std::iter::once("title_heading")
+        .chain(renderer.map_or(&[][..], fields_of_renderer).iter().copied())
+        .collect();
+    for (name, value) in stored {
+        if !shown.contains(&name.as_str()) {
+            fields.insert(name.clone(), value.clone());
+        }
+    }
+}
+
+/// The seeded tile type and the field values a tile of `tile_type` with
+/// `config` is stored as: the inverse of [`config_of`], for the generator.
+/// `None` for a type no renderer draws. A key no field holds is left out.
 pub fn fields_of(tile_type: &str, config: &Value) -> Option<(&'static str, Value)> {
     let item_type = seeded_type_of(tile_type)?;
     let renderer = TileRenderer::of_tile_type(tile_type)?;
+    let empty = Map::new();
+    let config = config.as_object().unwrap_or(&empty);
+    Some((item_type, fields_of_config(renderer, config)))
+}
+
+/// The field values of a tile drawn by `renderer` with `config`. A key no
+/// field holds is left out; what the values are is not looked at.
+pub(crate) fn fields_of_config(renderer: TileRenderer, config: &Map<String, Value>) -> Value {
     let mut fields = Map::new();
     let read = |key: &str| config.get(key).filter(|v| !v.is_null());
     for field in
         std::iter::once("title_heading").chain(fields_of_renderer(renderer).iter().copied())
     {
         if field == "body" {
-            if let Some(body) = read("body") {
+            let (body, format) = (read("body"), read("format"));
+            if body.is_some() || format.is_some() {
                 let mut value = Map::new();
-                value.insert("value".to_string(), body.clone());
-                if let Some(format) = read("format") {
+                value.insert("value".to_string(), body.cloned().unwrap_or(json!("")));
+                if let Some(format) = format {
                     value.insert("format".to_string(), format.clone());
                 }
                 fields.insert("body".to_string(), Value::Object(value));
@@ -409,7 +485,7 @@ pub fn fields_of(tile_type: &str, config: &Value) -> Option<(&'static str, Value
         };
         fields.insert(field.to_string(), value);
     }
-    Some((item_type, Value::Object(fields)))
+    Value::Object(fields)
 }
 
 /// The settings key whose value names the check [`check_values`] runs on a

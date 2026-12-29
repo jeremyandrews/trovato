@@ -701,7 +701,7 @@ fn the_tile_form_groups_the_menu_controls_and_keeps_the_chosen_display() {
         common::defer_menu_cleanup(&app.db, &menu);
         let (db, forget) = (app.db.clone(), machine.clone());
         defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+            sqlx::query(common::tiles::REMOVE_NAMED)
                 .bind(&forget)
                 .execute(&db)
                 .await
@@ -733,12 +733,8 @@ fn the_tile_form_groups_the_menu_controls_and_keeps_the_chosen_display() {
             )
             .await;
         assert_eq!(saved.status(), StatusCode::SEE_OTHER);
-        let (id, config): (Uuid, serde_json::Value) =
-            sqlx::query_as("SELECT id, config FROM tile WHERE machine_name = $1")
-                .bind(&machine)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let stored = common::tiles::named(&app.db, &machine).await.unwrap();
+        let (id, config) = (stored.id, stored.config);
         assert_eq!(
             config,
             serde_json::json!({ "menu_name": menu, "display": "docs_tree" })

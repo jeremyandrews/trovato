@@ -553,7 +553,7 @@ async fn add_gather_tile(app: &TestApp, cookies: &str, machine_name: &str, route
     let pool = app.db.clone();
     let name = machine_name.to_string();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+        let _ = sqlx::query(common::tiles::REMOVE_NAMED)
             .bind(name)
             .execute(&pool)
             .await;
@@ -621,13 +621,8 @@ fn the_tile_form_stores_route_args_only_when_ticked() {
         add_gather_tile(app, &cookies, &unticked, false).await;
 
         let config = |machine_name: String| async move {
-            sqlx::query_scalar::<_, serde_json::Value>(
-                "SELECT config FROM tile WHERE machine_name = $1",
-            )
-            .bind(machine_name)
-            .fetch_one(&app.db)
-            .await
-            .expect("tile saved")
+            let tile = common::tiles::named(&app.db, &machine_name).await;
+            tile.expect("tile saved").config
         };
         let on = config(ticked.clone()).await;
         assert_eq!(on["route_args"], serde_json::json!(true), "{on}");
@@ -637,11 +632,7 @@ fn the_tile_form_stores_route_args_only_when_ticked() {
             "an unticked box stores nothing: {off}"
         );
 
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
-            .bind(&ticked)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let id = common::tiles::named(&app.db, &ticked).await.unwrap().id;
         let (_, html) = get_as(
             app,
             &format!("/admin/structure/tiles/{id}/edit"),

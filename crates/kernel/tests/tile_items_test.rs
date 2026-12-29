@@ -131,6 +131,7 @@ fn legacy_tile(id: Uuid, machine_name: &str, label: &str, tile_type: &str, confi
         created: 0,
         changed: 0,
         fields: None,
+        placed: None,
     }
 }
 

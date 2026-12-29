@@ -851,7 +851,7 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
         let pool = app.db.clone();
         let tile_id = tile.id;
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tile WHERE id = $1")
+            let _ = sqlx::query(common::tiles::REMOVE)
                 .bind(tile_id)
                 .execute(&pool)
                 .await;

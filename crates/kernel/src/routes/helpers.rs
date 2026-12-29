@@ -462,7 +462,11 @@ pub async fn inject_site_context_with_sections(
     let page_tiles = match tiles {
         Some(tiles) => tiles,
         None => crate::services::tile::PageTiles {
-            active: state.tiles().active().await.unwrap_or_default(),
+            active: state
+                .tiles()
+                .active_under(&state.theme().current_theme_name())
+                .await
+                .unwrap_or_default(),
             ..Default::default()
         },
     };
@@ -493,6 +497,14 @@ pub async fn inject_site_context_with_sections(
         .collect();
     let mut site_menus =
         crate::menu::navigation::site_menus(state, viewer, &active_language, &requested_path).await;
+    let page_facts = crate::models::tile_conditions::PageFacts::new(
+        path,
+        &active_language,
+        viewer.authenticated,
+        &user_roles,
+        current_item.as_ref().map(|item| item.item_type.as_str()),
+    )
+    .counted_in(page_tiles.assets.judging());
     let drawn_menus = crate::services::standard_menus::settle(
         state,
         &all_config,
@@ -502,12 +514,7 @@ pub async fn inject_site_context_with_sections(
             drawn_regions
                 .iter()
                 .any(|region| region.name == tile.region)
-                && tile.is_visible(
-                    path,
-                    &user_roles,
-                    viewer.authenticated,
-                    current_item.as_ref().map(|item| item.item_type.as_str()),
-                )
+                && tile.is_shown_on(&page_facts)
         },
     );
     context.insert("account_in_tiles", &drawn_menus.account);
@@ -701,6 +708,7 @@ pub async fn inject_site_context_with_sections(
         .tiles()
         .render_regions(&drawn_regions, &active, &drawn, path, &tile_render)
         .await;
+    tile_assets.judging().report(tenant);
     // The four variables themes read before regions were declared. They go
     // in the release after this one (UPGRADING.md); `regions` replaces them.
     for legacy in ["header", "navigation", "sidebar", "footer"] {

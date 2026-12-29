@@ -345,7 +345,7 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
     // Tiles and menu links were in the failing set too. The install's own tiles,
     // of the standard menus, are told by their ids.
     let tiles: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tile \
+        "SELECT COUNT(*) FROM tile_placement \
          WHERE id <> md5(tenant_id::text || ':' || machine_name)::uuid",
     )
     .fetch_one(db.pool())
@@ -426,7 +426,7 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
                (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM item i), \
                (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM url_alias a), \
                (SELECT jsonb_object_agg(c.key, c.value) FROM site_config c), \
-               (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile t), \
+               (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile_placement t), \
                (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM menu_link m))",
         )
         .fetch_one(db.pool())
@@ -713,9 +713,11 @@ async fn menu_link_import_binds_parent_hidden_plugin_and_stage() {
     db.cleanup().await;
 }
 
-/// A tile lands on the stage its file declares, not on Live.
+/// A tile is on Live alone. One whose file declares another stage was on no
+/// page, and lands where no page shows it, which the import says; so does one of
+/// a type nothing draws.
 #[tokio::test]
-async fn tile_import_lands_on_the_declared_stage() {
+async fn tile_import_never_shows_a_tile_of_another_stage() {
     let db = ScratchDb::new("tilestage").await;
     let storage = db.storage();
 
@@ -731,22 +733,28 @@ async fn tile_import_lands_on_the_declared_stage() {
         ),
     );
 
-    if let Err(e) = import_config(&storage, db.pool(), dir.path(), false).await {
-        db.cleanup().await;
-        panic!("the tile must import clean: {e:#}");
-    }
+    let said = match import_config(&storage, db.pool(), dir.path(), false).await {
+        Ok(result) => result.warnings,
+        Err(e) => {
+            db.cleanup().await;
+            panic!("the tile must import: {e:#}");
+        }
+    };
 
-    let stage_id: uuid::Uuid =
-        sqlx::query_scalar("SELECT stage_id FROM tile WHERE machine_name = 'roundtrip_tile'")
-            .fetch_one(db.pool())
-            .await
-            .expect("failed to read the imported tile");
-
+    let tile = common::tiles::named(db.pool(), "roundtrip_tile")
+        .await
+        .expect("the imported tile");
     assert_eq!(
-        stage_id,
-        OTHER_STAGE_ID.parse::<uuid::Uuid>().unwrap(),
-        "a tile must land on the stage its config file declares"
+        (tile.status, tile.stage_id),
+        (0, trovato_kernel::models::stage::LIVE_STAGE_ID),
+        "a tile of another stage must not be shown"
     );
+    for why in ["it is on a stage", "a tile of the type custom"] {
+        assert!(
+            said.iter().any(|w| w.contains(tile_id) && w.contains(why)),
+            "{why}: {said:?}"
+        );
+    }
 
     db.cleanup().await;
 }
@@ -2215,7 +2223,8 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
         ),
         (
             "tile",
-            "SELECT created FROM tile WHERE machine_name = 'notimestamps_tile'",
+            "SELECT i.created FROM item i JOIN tile_placement p ON p.tile_id = i.id \
+             WHERE p.machine_name = 'notimestamps_tile'",
         ),
         (
             "menu link",
@@ -2298,11 +2307,10 @@ async fn a_gather_tile_item_count_survives_import_and_export() {
         db.cleanup().await;
         panic!("the gather tile must import clean: {e:#}");
     }
-    let config: serde_json::Value =
-        sqlx::query_scalar("SELECT config FROM tile WHERE machine_name = 'gather_tile_rt'")
-            .fetch_one(db.pool())
-            .await
-            .expect("the imported tile");
+    let config = common::tiles::named(db.pool(), "gather_tile_rt")
+        .await
+        .expect("the imported tile")
+        .config;
     assert_eq!(config["items"], serde_json::json!(12), "{config}");
 
     let export = TempConfigDir::new("gathertile_export");
@@ -2395,11 +2403,10 @@ async fn a_tile_audience_rule_survives_import_and_export() {
         db.cleanup().await;
         panic!("the tile must import clean: {e:#}");
     }
-    let visibility: serde_json::Value =
-        sqlx::query_scalar("SELECT visibility FROM tile WHERE machine_name = 'login_tile_rt'")
-            .fetch_one(db.pool())
-            .await
-            .expect("the imported tile");
+    let visibility = common::tiles::named(db.pool(), "login_tile_rt")
+        .await
+        .expect("the imported tile")
+        .visibility;
     assert_eq!(visibility["audience"], serde_json::json!("anonymous"));
 
     let export = TempConfigDir::new("tileaudience_export");

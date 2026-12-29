@@ -159,7 +159,9 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
             "SELECT k, i.tenant_id FROM unnest($1::text[]) AS k \
              JOIN item i ON i.id::text = split_part(k, '.', 1)"
         }
-        entity_types::TILE => "SELECT id::text, tenant_id FROM tile WHERE id::text = ANY($1)",
+        entity_types::TILE => {
+            "SELECT id::text, tenant_id FROM tile_placement WHERE id::text = ANY($1)"
+        }
         entity_types::MENU => {
             return Some((
                 "SELECT name::text, tenant_id FROM menu WHERE name = ANY($1)",
@@ -251,10 +253,10 @@ pub async fn tile_names_held_elsewhere(
     names: &[String],
 ) -> Result<HashSet<String>> {
     let held: Vec<String> = sqlx::query_scalar(
-        "SELECT machine_name FROM tile WHERE machine_name = ANY($1) AND tenant_id <> $2 \
-         AND machine_name <> ALL($3) \
-         AND NOT EXISTS (SELECT 1 FROM tile own \
-                         WHERE own.machine_name = tile.machine_name AND own.tenant_id = $2)",
+        "SELECT p.machine_name FROM tile_placement p \
+         WHERE p.machine_name = ANY($1) AND p.tenant_id <> $2 AND p.machine_name <> ALL($3) \
+         AND NOT EXISTS (SELECT 1 FROM tile_placement own \
+                         WHERE own.machine_name = p.machine_name AND own.tenant_id = $2)",
     )
     .bind(names)
     .bind(site)

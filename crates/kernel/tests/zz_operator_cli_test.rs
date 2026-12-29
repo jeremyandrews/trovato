@@ -2373,7 +2373,8 @@ async fn theme_offer_offers_a_theme_to_one_site_and_a_rerun_changes_nothing() {
     let rows = async |site: Uuid| -> Vec<String> {
         sqlx::query_scalar(
             "SELECT key || value::text || updated::text FROM site_config WHERE tenant_id = $1 \
-             UNION ALL SELECT machine_name || changed::text FROM tile WHERE tenant_id = $1 \
+             UNION ALL SELECT p.machine_name || i.changed::text FROM tile_placement p \
+             JOIN item i ON i.id = p.tile_id WHERE p.tenant_id = $1 \
              UNION ALL SELECT note || revision::text FROM site_theme_revision WHERE tenant_id = $1 \
              ORDER BY 1",
         )

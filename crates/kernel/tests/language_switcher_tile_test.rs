@@ -555,13 +555,7 @@ fn the_tile_form_offers_the_networks_languages_and_keeps_the_choice() {
             )
             .await
         };
-        let stored = || async {
-            sqlx::query_scalar::<_, serde_json::Value>("SELECT config FROM tile WHERE id = $1")
-                .bind(id)
-                .fetch_one(&app.db)
-                .await
-                .unwrap()
-        };
+        let stored = || async { common::tiles::by_id(&app.db, id).await.unwrap().config };
         let ticked = |on: &[&str], codes: &[&str]| -> Vec<(String, bool)> {
             codes
                 .iter()

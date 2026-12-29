@@ -22,6 +22,8 @@ use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
 use crate::models::stage::LIVE_STAGE_ID;
+use crate::models::tile::Tile;
+use crate::models::tile_store::{self, TileRow, tiles_sql};
 use crate::models::{
     Category, CreateCategory, CreateLanguage, Item, ItemType, Language, Tag, UpdateCategory,
     UpdateTag, UrlAlias,
@@ -35,6 +37,9 @@ struct ComingItems {
     /// The links stored so far to one of them that was not looked up, each with
     /// the item it is in.
     unchecked: Vec<(Uuid, crate::content::field_values::LinkTarget)>,
+    /// What was not stored as its file said
+    /// ([`ConfigStorage::take_warnings`]).
+    warnings: Vec<String>,
 }
 
 /// Direct database implementation of ConfigStorage.
@@ -1927,7 +1932,8 @@ impl DirectConfigStorage {
 
     /// List all items (optionally filtered by type). No comment and no tag is
     /// among them: neither can be imported back without its host or its
-    /// category (BG11 parts 8 and 12).
+    /// category (BG11 parts 8 and 12). A tile that is placed is not either: it
+    /// has a file of its own ([`Self::list_tiles`]).
     async fn list_items(&self, filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let item_type_filter = filter
             .and_then(|f| f.field.as_deref())
@@ -1942,7 +1948,9 @@ impl DirectConfigStorage {
             sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE type = $1 AND {alone} AND kind <> {tag_code} ORDER BY created",
+                 FROM item WHERE type = $1 AND {alone} AND kind <> {tag_code} \
+                 AND NOT EXISTS (SELECT 1 FROM tile_placement p WHERE p.id = item.id) \
+                 ORDER BY created",
             )))
             .bind(item_type)
             .fetch_all(&self.pool)
@@ -1952,7 +1960,9 @@ impl DirectConfigStorage {
             sqlx::query_as(AssertSqlSafe(format!(
                 "SELECT id, current_revision_id, type, title, author_id, status, created, changed, \
                  promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind \
-                 FROM item WHERE {alone} AND kind <> {tag_code} ORDER BY created",
+                 FROM item WHERE {alone} AND kind <> {tag_code} \
+                 AND NOT EXISTS (SELECT 1 FROM tile_placement p WHERE p.id = item.id) \
+                 ORDER BY created",
             )))
             .fetch_all(&self.pool)
             .await
@@ -2354,66 +2364,81 @@ impl DirectConfigStorage {
 
     async fn load_tile(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid tile UUID")?;
-        let row =
-            sqlx::query_as::<_, crate::models::tile::Tile>("SELECT * FROM tile WHERE id = $1")
-                .bind(uuid)
-                .fetch_optional(&self.pool)
-                .await
-                .context("failed to load tile")?;
+        let row = sqlx::query_as::<_, Tile>(tiles_sql!("SELECT *", "WHERE id = $1"))
+            .bind(uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to load tile")?;
         Ok(row.map(ConfigEntity::Tile))
     }
 
-    async fn save_tile(&self, tile: &crate::models::tile::Tile) -> Result<()> {
-        // `stage_id` is bound rather than left to the column default: a tile
-        // config file must declare one to parse, and a default would silently
-        // put every imported tile on Live regardless of what it declared.
-        let saved = sqlx::query(
-            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
-             weight, status, plugin, stage_id, created, changed, tenant_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
-             ON CONFLICT (id) DO UPDATE SET \
-             label = EXCLUDED.label, region = EXCLUDED.region, config = EXCLUDED.config, \
-             visibility = EXCLUDED.visibility, weight = EXCLUDED.weight, \
-             status = EXCLUDED.status, plugin = EXCLUDED.plugin, \
-             stage_id = EXCLUDED.stage_id, changed = EXCLUDED.changed \
-             WHERE NOT $15 OR tile.tenant_id = EXCLUDED.tenant_id",
-        )
-        .bind(tile.id)
-        .bind(&tile.machine_name)
-        .bind(&tile.label)
-        .bind(&tile.region)
-        .bind(&tile.tile_type)
-        .bind(&tile.config)
-        .bind(&tile.visibility)
-        .bind(tile.weight)
-        .bind(tile.status)
-        .bind(&tile.plugin)
-        .bind(tile.stage_id)
-        .bind(tile.created)
-        .bind(tile.changed)
-        .bind(crate::tenant_scope::write_tenant())
-        .bind(crate::tenant_scope::site_host_tenant().is_some())
-        .execute(&self.pool)
-        .await
-        .context("failed to save tile")?;
-        held_elsewhere(saved, "tile", &tile.id.to_string())
+    /// Store a tile as its file says. One that is there keeps its site, its
+    /// machine name and the date it was made.
+    ///
+    /// A file from before tiles were items may hold what no tile holds any more
+    /// (a stage, a type nothing draws, a second tile of one name): it is stored
+    /// as the upgrade stored such a tile, and the import's report says so.
+    async fn save_tile(&self, tile: &Tile) -> Result<()> {
+        let here = crate::tenant_scope::write_tenant();
+        let mut tx = self.pool.begin().await.context("failed to save tile")?;
+        let stored = tile_store::lock(&mut tx, tile.id, None).await?;
+        let mut tile = tile.clone();
+        let (tenant, mut notes) = match &stored {
+            Some((stored, tenant)) => {
+                if *tenant != here && crate::tenant_scope::site_host_tenant().is_some() {
+                    anyhow::bail!(
+                        "tile '{}' is stored on another site or the network",
+                        tile.id
+                    );
+                }
+                tile.machine_name.clone_from(&stored.machine_name);
+                tile.created = stored.created;
+                (*tenant, Vec::new())
+            }
+            None => {
+                crate::theme::default_tiles::lock_names(&mut tx, here).await?;
+                let free = tile_store::free_name(&mut tx, here, &tile.machine_name).await?;
+                let taken = (free != tile.machine_name)
+                    .then(|| format!("its machine name is taken, so it is named {free}"));
+                tile.machine_name = free;
+                (here, taken.into_iter().collect())
+            }
+        };
+        let stored = stored.map(|(stored, _)| stored);
+        let (row, more) = TileRow::of(&mut tx, &tile, tenant, stored.as_ref()).await?;
+        match &stored {
+            Some(stored) => row.store(&mut tx, stored).await?,
+            None => {
+                row.insert(&mut tx).await?;
+            }
+        }
+        tx.commit().await.context("failed to save tile")?;
+        row.keep_patterns();
+        tile_store::written(tenant);
+        notes.extend(more);
+        self.coming().warnings.extend(
+            notes
+                .iter()
+                .map(|note| format!("tile {} ({}): {note}", tile.machine_name, tile.id)),
+        );
+        Ok(())
     }
 
     async fn delete_tile(&self, id: &str) -> Result<bool> {
         let uuid = id.parse::<Uuid>().context("invalid tile UUID")?;
-        let r = sqlx::query("DELETE FROM tile WHERE id = $1")
-            .bind(uuid)
-            .execute(&self.pool)
-            .await
-            .context("failed to delete tile")?;
-        Ok(r.rows_affected() > 0)
+        let mut tx = self.pool.begin().await.context("failed to delete tile")?;
+        let gone = tile_store::delete(&mut tx, &[uuid], None).await?;
+        tx.commit().await.context("failed to delete tile")?;
+        gone.iter().copied().for_each(tile_store::written);
+        Ok(!gone.is_empty())
     }
 
     async fn list_tiles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
-        let rows: Vec<crate::models::tile::Tile> = sqlx::query_as(sqlx::AssertSqlSafe(
-            crate::services::site_menu::without_seeded_tiles(
-                "SELECT * FROM tile WHERE true /*SEEDED*/ ORDER BY region, weight",
-            ),
+        let rows: Vec<Tile> = sqlx::query_as(sqlx::AssertSqlSafe(
+            crate::services::site_menu::without_seeded_tiles(tiles_sql!(
+                "SELECT *",
+                "WHERE true /*SEEDED*/ ORDER BY region, weight, label, id"
+            )),
         ))
         .fetch_all(&self.pool)
         .await
@@ -2772,6 +2797,10 @@ impl ConfigStorage for DirectConfigStorage {
         let there = crate::content::field_values::named_items(&mut conn, &targets).await?;
         links.retain(|(_, link)| link.problem(there.get(&link.item)).is_some());
         Ok(links)
+    }
+
+    fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut self.coming().warnings)
     }
 
     fn forget_items(&self, items: &[Uuid]) {

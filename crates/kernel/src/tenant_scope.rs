@@ -180,7 +180,6 @@ pub const PER_SITE_TABLES: &[&str] = &[
     "url_alias",
     "menu",
     "menu_link",
-    "tile",
     "tile_placement",
     "file_managed",
     "redirect",

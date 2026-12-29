@@ -34,6 +34,7 @@ use crate::models::tile::{
     gather_tile_hides_title, gather_tile_items, gather_tile_route_args, section_menu_settings,
     switcher_languages, tile_title_heading,
 };
+use crate::models::tile_placement::MAX_PER_THEME;
 use crate::routes::helpers::is_valid_machine_name;
 use crate::services::ai_switch::AiFeature;
 use crate::services::audit::AuditActor;
@@ -807,6 +808,14 @@ async fn check_new(
         );
     } else if Tile::name_is_taken(state.db(), machine_name).await? {
         check.problems.push(name_taken(machine_name));
+    }
+    // The bound of every placement (`services::tile_placement`).
+    if Tile::count_here(state.db()).await? >= MAX_PER_THEME {
+        check.refuse(
+            "machine_name",
+            UiMessage::new("A site may have at most {max} placements for one theme.")
+                .arg("max", MAX_PER_THEME.to_string()),
+        );
     }
     let checked = check.all(fields).await?;
     Ok((checked, check.problems))

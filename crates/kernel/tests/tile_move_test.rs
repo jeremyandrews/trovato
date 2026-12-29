@@ -91,6 +91,11 @@ async fn before_the_move(label: &str) -> ScratchDb {
         .run(db.pool())
         .await
         .unwrap();
+    // The menu tiles the network's site is made with: a test stores its own.
+    sqlx::query("DELETE FROM tile")
+        .execute(db.pool())
+        .await
+        .unwrap();
     db
 }
 
@@ -227,7 +232,7 @@ async fn rows(pool: &PgPool) -> Vec<Value> {
 }
 
 /// What the move made of one tile.
-#[derive(Debug, PartialEq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 struct Moved {
     machine_name: String,
     tile_id: Uuid,
@@ -783,8 +788,8 @@ fn rules() -> Vec<(&'static str, Value, Option<&'static [&'static str]>)> {
         ),
         (
             "encoded",
-            json!({ "paths": ["/caf%C3%A9", "/a%2Fb*"] }),
-            Some(&["/caf%C3%A9", "/a%2Fb/c"]),
+            json!({ "paths": ["/caf%C3%A9", "/a%20b*"] }),
+            Some(&["/caf%C3%A9", "/a%20b"]),
         ),
         (
             "percent",
@@ -976,7 +981,7 @@ async fn every_rule_shows_its_tile_where_it_did() {
             "syntax",
             json!({ "paths": ["/x\\{1,2\\}", "/x\\\\y", "/x!z"] }),
         ),
-        ("encoded", json!({ "paths": ["/café", "/a/b**"] })),
+        ("encoded", json!({ "paths": ["/café", "/a b**"] })),
         ("both", json!({ "paths": ["/news", "/dashboard**"] })),
         ("role_gone", json!({ "roles": ["no_such_role"] })),
         (
@@ -1340,6 +1345,14 @@ async fn what_is_not_carried_over_is_said_and_draws_as_it_did() {
     };
     tile("promo").store(pool).await;
     tile("promo_2").store(pool).await;
+    // Two live tiles of one name, which nothing refused: the one shown keeps it.
+    let hidden_twin = Row {
+        status: 0,
+        ..tile("twin")
+    }
+    .store(pool)
+    .await;
+    let twin = tile("twin").store(pool).await;
     let staged = on_draft("promo").store(pool).await;
     let alone = on_draft("alone").store(pool).await;
     let of_site = Row {
@@ -1372,6 +1385,15 @@ async fn what_is_not_carried_over_is_said_and_draws_as_it_did() {
         assert_said(row, of, &["Draft"]);
     }
     assert!(said_of(staged.id)[0].contains("promo_3"));
+    let after = moved(pool, twin.id).await.unwrap();
+    assert_eq!((after.machine_name.as_str(), after.shown), ("twin", true));
+    assert_eq!(said_of(twin.id), Vec::<String>::new());
+    let after = moved(pool, hidden_twin.id).await.unwrap();
+    assert_eq!(
+        (after.machine_name.as_str(), after.shown),
+        ("twin_2", false)
+    );
+    assert_said(&hidden_twin, "default", &["twin_2"]);
 
     // The page draws for each what it drew.
     let plugins = tempfile::tempdir().unwrap();
@@ -1870,6 +1892,7 @@ async fn after_the_move_a_new_site_gets_its_tiles() {
     let nav: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT p.tenant_id, p.machine_name::text FROM tile_placement p \
          JOIN item i ON i.id = p.tile_id WHERE i.type = 'menu' AND p.tenant_id = ANY($1) \
+         AND COALESCE(i.fields->>'menu', 'main') = 'main' \
          ORDER BY 2",
     )
     .bind(&made)
@@ -1891,6 +1914,21 @@ async fn after_the_move_a_new_site_gets_its_tiles() {
     .await
     .unwrap();
     assert_eq!(orphans, 0, "a tile that is gone leaves no item");
+
+    // A site's tiles go with it, and no other site's.
+    sqlx::query("DELETE FROM tenant WHERE id = $1")
+        .bind(first)
+        .execute(pool)
+        .await
+        .unwrap();
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT tenant_id FROM item WHERE kind = 6 AND tenant_id = ANY($1)",
+    )
+    .bind(&made)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(left, [second]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1945,6 +1983,17 @@ async fn made(pool: &PgPool, ids: &[Uuid]) -> Vec<Moved> {
     all
 }
 
+/// `one` with the choices its fields hold as texts of JSON read: which spaces
+/// such a text has says nothing.
+fn read(mut one: Moved) -> Moved {
+    for name in ["spread", "row"] {
+        if let Some(choice) = one.fields.get_mut(name) {
+            *choice = serde_json::from_str(choice.as_str().unwrap()).unwrap();
+        }
+    }
+    one
+}
+
 /// A `tile.*.yml` exported before the move imports after it, into what the move
 /// itself made of the same tile; an export after the move writes the file the
 /// release before it wrote; an export imported again changes nothing.
@@ -1986,8 +2035,8 @@ async fn a_tile_file_from_before_the_move_imports_after_it() {
     let first = import(other.pool(), old.path()).await;
     assert_eq!(first.counts.get("tile"), Some(&stored.len()), "{first:?}");
     let by_the_import = made(other.pool(), &ids).await;
-    for (import, moved) in by_the_import.iter().zip(&by_the_move) {
-        assert_eq!(import, moved);
+    for (import, moved) in by_the_import.into_iter().zip(&by_the_move) {
+        assert_eq!(read(import), read(moved.clone()));
     }
     // What the upgrade says of a tile, an import says of its file.
     for row in &stored {

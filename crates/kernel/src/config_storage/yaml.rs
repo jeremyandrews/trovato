@@ -96,13 +96,13 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // the reference index records only files that exist when the item is saved.
     entity_types::FILE,
     entity_types::ITEM,
-    // After ITEM: a translation names the item it translates, so a config set
-    // that ships both imports in one pass.
-    entity_types::ITEM_TRANSLATION,
     // Before TILE and MENU_LINK: a link with no menu here is given one, whose
     // label would then be a guess at the file's.
     entity_types::MENU,
     entity_types::TILE,
+    // After ITEM and TILE: a translation names the item it translates, which a
+    // tile's is too, so a config set that ships both imports in one pass.
+    entity_types::ITEM_TRANSLATION,
     entity_types::MENU_LINK,
 ];
 
@@ -1188,6 +1188,8 @@ async fn import_set(
             }
         }
 
+        result.warnings.extend(storage.take_warnings());
+
         // One that was not stored after all leaves no link to it behind.
         let missing = storage.missing_links(&coming).await;
         storage.forget_items(&coming);
@@ -1849,6 +1851,11 @@ async fn same_as_stored(
         filled.requires_second_factor = stored.requires_second_factor;
         return Ok(entity_yaml(&ConfigEntity::Role(stored.clone()))
             == entity_yaml(&ConfigEntity::Role(filled)));
+    }
+    if let (ConfigEntity::Tile(stored), ConfigEntity::Tile(incoming)) = (stored, &pe.entity) {
+        // A file from before tiles were items may say it in other words.
+        let mut conn = pool.acquire().await?;
+        return crate::models::tile_store::stored_as_said(&mut conn, incoming, stored).await;
     }
     let written = entity_yaml(stored);
     Ok(written.is_some()
@@ -4359,6 +4366,8 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 crate::models::tile::section_menu_settings(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
+            crate::models::tile_store::rules_of(&tile.visibility, None)
+                .map_err(|why| anyhow::anyhow!("invalid tile visibility: {why}"))?;
             Ok(ParsedFile::plain(ConfigEntity::Tile(tile)))
         }
         entity_types::LENS => {

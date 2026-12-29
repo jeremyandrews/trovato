@@ -827,7 +827,7 @@ pub(crate) async fn refuse_other_site(run: &mut Run<'_>, table: SiteTable, id: U
             "SELECT tenant_id FROM item WHERE id = $1 AND kind = 1",
             "comment",
         ),
-        SiteTable::Tile => ("SELECT tenant_id FROM tile WHERE id = $1", "tile"),
+        SiteTable::Tile => ("SELECT tenant_id FROM tile_placement WHERE id = $1", "tile"),
         SiteTable::File => ("SELECT tenant_id FROM file_managed WHERE id = $1", "file"),
         SiteTable::Alias => ("SELECT tenant_id FROM url_alias WHERE id = $1", "alias"),
     };
