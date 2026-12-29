@@ -163,6 +163,8 @@ impl Form {
     /// stored and a field the form shows disabled is never cleared.
     /// A password input is left out: the route that renders one checks it
     /// itself, nothing stores it, and it is never handed to a plugin.
+    /// So is the one time code of an account form (`autocomplete` says
+    /// `one-time-code`): plugins hear such a form was sent, never the code.
     /// [`Self::associated_inputs`] are added as they are.
     ///
     /// A submitted value is read by its base name, the part before any `[`,
@@ -178,9 +180,14 @@ impl Form {
             elements: &'a BTreeMap<String, FormElement>,
             out: &mut Vec<String>,
             passwords: &mut Vec<&'a str>,
+            account: bool,
         ) {
             for (name, element) in elements {
-                if matches!(element.element_type, ElementType::Password) {
+                if matches!(element.element_type, ElementType::Password)
+                    || (account
+                        && element.attr("autocomplete").and_then(Value::as_str)
+                            == Some("one-time-code"))
+                {
                     passwords.push(base(name));
                 }
                 if element.disabled {
@@ -193,12 +200,13 @@ impl Form {
                     | ElementType::Password => continue,
                     _ => out.push(base(name).to_string()),
                 }
-                walk(&element.children, out, passwords);
+                walk(&element.children, out, passwords, account);
             }
         }
         let mut out = Vec::new();
         let mut withheld = vec!["_token", "_form_build_id", "_ajax_token"];
-        walk(&self.elements, &mut out, &mut withheld);
+        let account = super::alter_guard::is_account_form(&self.form_id);
+        walk(&self.elements, &mut out, &mut withheld, account);
         out.extend(
             self.associated_inputs
                 .iter()

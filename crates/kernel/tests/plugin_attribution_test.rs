@@ -29,10 +29,26 @@ use trovato_test_utils::ScratchDb;
 /// A plugins directory for the bundled plugins, one for a site's, and a
 /// migrated database.
 struct Site {
-    db: ScratchDb,
+    db: Option<ScratchDb>,
     _root: tempfile::TempDir,
     bundled: PathBuf,
     own: PathBuf,
+    /// The templates a start asks for, and no others: these tests start about
+    /// thirty servers and render no page of theirs, and reading every template
+    /// and static file was most of each start.
+    templates: PathBuf,
+    /// An empty directory.
+    statics: PathBuf,
+}
+
+impl Drop for Site {
+    /// Each `DROP DATABASE` waits for the pages of its neighbours' copies, so
+    /// the copies go together, when the process exits.
+    fn drop(&mut self) {
+        if let Some(db) = self.db.take() {
+            db.drop_at_exit();
+        }
+    }
 }
 
 /// A module whose `tap_perm` answers `permissions`, or traps when `None`.
@@ -76,6 +92,10 @@ fn write(root: &Path, name: &str, weight: i32, implements: &str, wat: &str) {
 }
 
 impl Site {
+    fn db(&self) -> &ScratchDb {
+        self.db.as_ref().expect("taken only as the site is dropped")
+    }
+
     async fn new(label: &str) -> Self {
         trovato_kernel::tls::install_crypto_provider();
         let root = tempfile::tempdir().unwrap();
@@ -83,11 +103,20 @@ impl Site {
         let (bundled, own) = (base.join("bundled"), base.join("own"));
         std::fs::create_dir_all(&bundled).unwrap();
         std::fs::create_dir_all(&own).unwrap();
+        let (templates, statics) = (base.join("templates"), base.join("static"));
+        std::fs::create_dir_all(templates.join("pb")).unwrap();
+        std::fs::create_dir_all(&statics).unwrap();
+        for file in std::fs::read_dir(common::project_root().join("templates/pb")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), templates.join("pb").join(file.file_name())).unwrap();
+        }
         Self {
-            db: common::migrated_db::migrated_scratch_db(label).await,
+            db: Some(common::migrated_db::migrated_scratch_file_copy(label).await),
             _root: root,
             bundled,
             own,
+            templates,
+            statics,
         }
     }
 
@@ -104,24 +133,23 @@ impl Site {
     }
 
     fn configure(&self, config: &mut trovato_kernel::config::Config) {
-        config.database_url = self.db.url();
+        config.database_url = self.db().url();
         config.plugins_dirs = vec![self.bundled.clone(), self.own.clone()];
         config.database_max_connections = 5;
     }
 
     /// Start a server, as an upgrade or a restart does.
     async fn start(&self) -> AppState {
-        let root = common::project_root();
         let mut config = trovato_kernel::config::Config::from_env().expect("config");
-        config.templates_dirs = vec![root.join("templates")];
-        config.runtime.static_dirs = vec![root.join("static")];
+        config.templates_dirs = vec![self.templates.clone()];
+        config.runtime.static_dirs = vec![self.statics.clone()];
         self.configure(&mut config);
         AppState::new(&config).await.expect("the server starts")
     }
 
     /// The plugin a permission belongs to, as stored.
     async fn owner(&self, permission: &str) -> Option<String> {
-        load_all(self.db.pool())
+        load_all(self.db().pool())
             .await
             .unwrap()
             .into_iter()
@@ -133,7 +161,7 @@ impl Site {
         sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
             .bind(role)
             .bind(permission)
-            .execute(self.db.pool())
+            .execute(self.db().pool())
             .await
             .unwrap();
     }
@@ -149,7 +177,7 @@ impl Site {
         )
         .bind(role)
         .bind(permission)
-        .fetch_one(self.db.pool())
+        .fetch_one(self.db().pool())
         .await
         .unwrap()
     }
@@ -235,7 +263,7 @@ async fn a_disabled_or_removed_owner_keeps_its_permission() {
     drop(state);
 
     site.plugin("ledger", 0, &["approve payments"]);
-    status::set_status(site.db.pool(), "ledger", status::STATUS_ENABLED)
+    status::set_status(site.db().pool(), "ledger", status::STATUS_ENABLED)
         .await
         .unwrap();
     let state = site.start().await;
@@ -279,7 +307,7 @@ async fn a_permission_no_longer_declared_is_kept_while_a_role_holds_it() {
     );
 
     sqlx::query("DELETE FROM role_permissions WHERE permission = 'approve payments'")
-        .execute(site.db.pool())
+        .execute(site.db().pool())
         .await
         .unwrap();
     let state = site.start().await;
@@ -314,12 +342,12 @@ async fn an_uninstall_takes_the_grants_and_frees_the_name() {
     site.plugin("ledger", 0, &["approve payments"]);
     site.plugin("other", 0, &["do other things"]);
     let state = site.start().await;
-    let hosted = trovato_kernel::models::tenant::Tenant::create(site.db.pool(), "One", "one")
+    let hosted = trovato_kernel::models::tenant::Tenant::create(site.db().pool(), "One", "one")
         .await
         .unwrap();
     let role: uuid::Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE tenant_id = $1 LIMIT 1")
         .bind(hosted.id)
-        .fetch_one(site.db.pool())
+        .fetch_one(site.db().pool())
         .await
         .unwrap();
     site.grant(role, "approve payments").await;
@@ -418,7 +446,7 @@ async fn the_system_roles_keep_a_shipped_plugins_permission() {
     let system: uuid::Uuid = sqlx::query_scalar(
         "SELECT id FROM roles WHERE machine_name = 'system' AND tenant_id IS NULL",
     )
-    .fetch_one(site.db.pool())
+    .fetch_one(site.db().pool())
     .await
     .unwrap();
     write(
@@ -489,14 +517,14 @@ async fn a_new_types_permissions_are_the_plugins_that_brings_it() {
 async fn a_deleted_vote_kind_leaves_no_grant() {
     let site = Site::new("b366p_votes").await;
     sqlx::query("INSERT INTO vote_kind (name, config, changed) VALUES ('taste', '{}', 1)")
-        .execute(site.db.pool())
+        .execute(site.db().pool())
         .await
         .unwrap();
     for permission in ["vote taste", "view taste results"] {
         site.grant(AUTHENTICATED_ROLE_ID, permission).await;
     }
     assert!(
-        trovato_kernel::votes::kinds::delete(site.db.pool(), "taste")
+        trovato_kernel::votes::kinds::delete(site.db().pool(), "taste")
             .await
             .unwrap()
     );
@@ -518,7 +546,7 @@ async fn an_earlier_uninstall_is_finished_by_another() {
         sqlx::query("INSERT INTO plugin_permission (name, plugin) VALUES ($1, $2)")
             .bind(permission)
             .bind(plugin)
-            .execute(site.db.pool())
+            .execute(site.db().pool())
             .await
             .unwrap();
         site.grant(AUTHENTICATED_ROLE_ID, permission).await;
@@ -528,7 +556,7 @@ async fn an_earlier_uninstall_is_finished_by_another() {
                  VALUES ($1, 0, '1.0.0', 1, 1)",
             )
             .bind(plugin)
-            .execute(site.db.pool())
+            .execute(site.db().pool())
             .await
             .unwrap();
         }
@@ -557,7 +585,7 @@ async fn an_uninstall_leaves_the_kernels_permissions() {
     for permission in kernels {
         sqlx::query("INSERT INTO plugin_permission (name, plugin) VALUES ($1, 'ledger')")
             .bind(permission)
-            .execute(site.db.pool())
+            .execute(site.db().pool())
             .await
             .unwrap();
         site.grant(AUTHENTICATED_ROLE_ID, permission).await;
@@ -575,7 +603,7 @@ async fn an_uninstall_leaves_the_kernels_permissions() {
     drop(state);
     // Nor does the plugin of the type, describing it later, cost a role one.
     sqlx::query("UPDATE item_type SET plugin = 'pages' WHERE type = 'page'")
-        .execute(site.db.pool())
+        .execute(site.db().pool())
         .await
         .unwrap();
     site.plugin("pages", 0, &["edit page content"]);
@@ -597,7 +625,7 @@ async fn a_plugin_never_gets_a_permission_of_the_kernels() {
         "INSERT INTO item_type (type, label, description, plugin, settings) \
          VALUES ('invoice', 'Invoice', '', 'ledger', '{}')",
     )
-    .execute(site.db.pool())
+    .execute(site.db().pool())
     .await
     .unwrap();
     let kernels = [
@@ -688,7 +716,10 @@ async fn two_servers_starting_at_once_agree_on_the_owner() {
             )])
         };
         let (one, two) = (declare("one"), declare("two"));
-        let (a, b) = tokio::join!(persist(site.db.pool(), &one), persist(site.db.pool(), &two));
+        let (a, b) = tokio::join!(
+            persist(site.db().pool(), &one),
+            persist(site.db().pool(), &two)
+        );
         let (a, b) = (a.unwrap(), b.unwrap());
         let first = site.owner(&permission).await.expect("one owns it");
         let won: Vec<&str> = [&a, &b]
@@ -700,7 +731,7 @@ async fn two_servers_starting_at_once_agree_on_the_owner() {
         assert_eq!(a.rejections().len() + b.rejections().len(), 1);
         // Starting again in either order changes nothing.
         for again in [&two, &one, &two] {
-            persist(site.db.pool(), again).await.unwrap();
+            persist(site.db().pool(), again).await.unwrap();
         }
         assert_eq!(site.owner(&permission).await, Some(first), "{permission}");
     }
@@ -777,12 +808,12 @@ async fn every_shipped_plugin_gets_every_permission_it_declares() {
         .collect();
     assert!(answers.len() > 25, "{}", answers.len());
     persist(
-        site.db.pool(),
+        site.db().pool(),
         &PluginPermissionRegistry::from_tap_results(answers.clone()),
     )
     .await
     .unwrap();
-    let stored = load_all(site.db.pool()).await.unwrap();
+    let stored = load_all(site.db().pool()).await.unwrap();
     let mut unmet: std::collections::BTreeSet<(String, String)> = SHIPPED_PERMISSIONS
         .iter()
         .flat_map(|(plugin, names)| {
