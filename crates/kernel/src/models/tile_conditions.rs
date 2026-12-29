@@ -2,7 +2,7 @@
 //! whom and in which languages the tile is drawn there.
 //!
 //! [`TileConditions`] is typed: it is read and checked when a placement is
-//! saved ([`TileConditions::check`]) and never read from untyped JSON on a
+//! saved ([`GivenConditions`]) and never read from untyped JSON on a
 //! request. Every condition present must hold, and an empty list is no rule.
 //!
 //! # Path patterns
@@ -23,6 +23,8 @@
 //!
 //! `[!a]` and `[^a]` are refused, not read as a class that holds `!`: elsewhere
 //! they mean every other character, and here nothing does.
+
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -146,32 +148,75 @@ impl TileConditions {
                 .iter()
                 .any(|p| Glob::compile(p).map_or(true, |glob| glob.matches(&page.path)))
     }
+}
 
-    /// Read `given` and check it for a placement on `site` (`None` for the
-    /// network's), with everything wrong with it, each under its condition's
-    /// name. What `stored`, the placement's conditions as they are, holds
-    /// already is not judged again.
+/// Conditions as somebody gave them, read and with their patterns compiled:
+/// what can be judged without asking the database, so that a save does it
+/// before it takes the lock the site's other saves wait for.
+#[derive(Debug)]
+pub struct GivenConditions {
+    conditions: TileConditions,
+    /// What is not of its shape.
+    problems: Vec<Problem>,
+    /// The patterns that do not compile, with why.
+    unreadable: HashMap<String, GlobError>,
+}
+
+impl GivenConditions {
+    /// Read `given` and compile its patterns. A list with too many is not
+    /// compiled: [`Self::check`] refuses it for its length.
+    pub fn read(given: &Value) -> Self {
+        let mut problems = Vec::new();
+        let conditions = Self::shape(given, &mut problems);
+        let unreadable = [&conditions.paths, &conditions.paths_exclude]
+            .into_iter()
+            .filter(|patterns| patterns.len() <= MAX_PATTERNS)
+            .flatten()
+            .filter_map(|p| Glob::compile(p).err().map(|why| (p.clone(), why)))
+            .collect();
+        Self {
+            conditions,
+            problems,
+            unreadable,
+        }
+    }
+
+    /// The conditions for a placement on `site` (`None` for the network's),
+    /// with everything wrong with them, each under its condition's name. What
+    /// `stored`, the placement's conditions as they are, holds already is not
+    /// judged again.
     ///
     /// # Errors
     ///
     /// When the database cannot say what the site has.
     pub async fn check(
+        self,
         conn: &mut PgConnection,
         site: Option<Uuid>,
-        given: &Value,
-        stored: Option<&Self>,
-    ) -> Result<(Self, Vec<Problem>)> {
-        let mut problems = Vec::new();
-        let read = Self::read(given, &mut problems);
-        let none = Self::default();
+        stored: Option<&TileConditions>,
+    ) -> Result<(TileConditions, Vec<Problem>)> {
+        let none = TileConditions::default();
         let stored = stored.unwrap_or(&none);
-        check_patterns("paths", &read.paths, &stored.paths, &mut problems);
-        check_patterns(
-            "paths_exclude",
-            &read.paths_exclude,
-            &stored.paths_exclude,
-            &mut problems,
-        );
+        let wrong = [
+            ("paths", &self.conditions.paths, &stored.paths),
+            (
+                "paths_exclude",
+                &self.conditions.paths_exclude,
+                &stored.paths_exclude,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, given, stored)| {
+            let message = self.wrong_pattern(given, stored)?;
+            Some(Problem { field, message })
+        })
+        .collect::<Vec<_>>();
+        let Self {
+            conditions,
+            mut problems,
+            ..
+        } = self;
+        problems.extend(wrong);
 
         // What the site has now, asked only for a name that is new here.
         let network_roles = "SELECT machine_name::text FROM roles \
@@ -186,7 +231,7 @@ impl TileConditions {
                 } else {
                     network_roles
                 },
-                &read.roles,
+                &conditions.roles,
                 &stored.roles,
                 "There is no role named {name} here.",
             ),
@@ -194,14 +239,14 @@ impl TileConditions {
                 "item_types",
                 "SELECT type::text FROM item_type WHERE kind = 'content' AND type = ANY($2) \
                  UNION SELECT type::text FROM site_item_type WHERE tenant_id = $1 AND type = ANY($2)",
-                &read.item_types,
+                &conditions.item_types,
                 &stored.item_types,
                 "There is no content type named {name} here.",
             ),
             (
                 "languages",
                 "SELECT id::text FROM language WHERE id = ANY($2)",
-                &read.languages,
+                &conditions.languages,
                 &stored.languages,
                 "The language {name} is not enabled.",
             ),
@@ -210,26 +255,41 @@ impl TileConditions {
             if new.is_empty() {
                 continue;
             }
-            let known: Vec<String> = sqlx::query_scalar(sql)
+            let known: HashSet<String> = sqlx::query_scalar(sql)
                 .bind(site)
                 .bind(&new)
                 .fetch_all(&mut *conn)
                 .await
-                .with_context(|| format!("failed to look up the {field} of a placement"))?;
-            if let Some(name) = new.into_iter().find(|name| !known.contains(name)) {
+                .with_context(|| format!("failed to look up the {field} of a placement"))?
+                .into_iter()
+                .collect();
+            if let Some(name) = new.into_iter().find(|name| !known.contains(*name)) {
                 problems.push(Problem {
                     field,
                     message: UiMessage::new(message).arg("name", name),
                 });
             }
         }
-        Ok((read, problems))
+        Ok((conditions, problems))
+    }
+
+    /// What is wrong with `patterns`, of which `stored` are there already: the
+    /// first of them alone.
+    fn wrong_pattern(&self, patterns: &[String], stored: &[String]) -> Option<UiMessage> {
+        let mut new = patterns.iter().filter(|p| !stored.contains(p));
+        if patterns.len() > MAX_PATTERNS {
+            return new.next().map(|_| {
+                UiMessage::new("There may be at most {max} patterns.")
+                    .arg("max", MAX_PATTERNS.to_string())
+            });
+        }
+        new.find_map(|p| self.unreadable.get(p).map(|why| why.message(p)))
     }
 
     /// `given` as conditions, one condition at a time so that each that is not
     /// of its shape is refused by its own name.
-    fn read(given: &Value, problems: &mut Vec<Problem>) -> Self {
-        let mut read = Self::default();
+    fn shape(given: &Value, problems: &mut Vec<Problem>) -> TileConditions {
+        let mut read = TileConditions::default();
         let Some(given) = given.as_object() else {
             problems.push(Problem {
                 field: "conditions",
@@ -240,9 +300,10 @@ impl TileConditions {
         for (name, value) in given {
             let list = match name.as_str() {
                 "audience" => {
-                    match Audience::deserialize(value) {
-                        Ok(audience) => read.audience = audience,
-                        Err(_) => problems.push(Problem {
+                    // A text alone: an enum also reads `{"anonymous": null}`.
+                    match value.as_str().map(|_| Audience::deserialize(value)) {
+                        Some(Ok(audience)) => read.audience = audience,
+                        _ => problems.push(Problem {
                             field: "audience",
                             message: UiMessage::new(
                                 "The audience must be anyone, anonymous or authenticated.",
@@ -265,9 +326,15 @@ impl TileConditions {
                     continue;
                 }
             };
-            // The database stores no NUL.
+            // The database stores no NUL. A text said twice is one text.
             match Vec::<String>::deserialize(value) {
-                Ok(texts) if !texts.iter().any(|t| t.contains('\0')) => *list.1 = texts,
+                Ok(texts) if !texts.iter().any(|t| t.contains('\0')) => {
+                    let mut seen = HashSet::new();
+                    *list.1 = texts
+                        .into_iter()
+                        .filter(|t| seen.insert(t.clone()))
+                        .collect();
+                }
                 _ => problems.push(Problem {
                     field: list.0,
                     message: UiMessage::new("This condition must be a list of texts."),
@@ -276,28 +343,6 @@ impl TileConditions {
         }
         read
     }
-}
-
-/// Add what is wrong with `patterns`, of which `stored` are there already: the
-/// first of them alone.
-fn check_patterns(
-    field: &'static str,
-    patterns: &[String],
-    stored: &[String],
-    problems: &mut Vec<Problem>,
-) {
-    let message = if patterns.len() > MAX_PATTERNS && patterns != stored {
-        Some(
-            UiMessage::new("There may be at most {max} patterns.")
-                .arg("max", MAX_PATTERNS.to_string()),
-        )
-    } else {
-        patterns
-            .iter()
-            .filter(|p| !stored.contains(p))
-            .find_map(|p| Glob::compile(p).err().map(|e| e.message(p)))
-    };
-    problems.extend(message.map(|message| Problem { field, message }));
 }
 
 /// Why a pattern does not compile.
@@ -607,14 +652,12 @@ mod tests {
 
     #[test]
     fn only_rules_are_stored() {
-        let mut problems = Vec::new();
-        let read = TileConditions::read(
+        let given = GivenConditions::read(
             &json!({ "audience": "anyone", "roles": [], "paths": [], "languages": ["en"] }),
-            &mut problems,
         );
-        assert!(problems.is_empty());
+        assert!(given.problems.is_empty());
         assert_eq!(
-            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&given.conditions).unwrap(),
             json!({ "languages": ["en"] })
         );
         assert_eq!(
@@ -626,13 +669,16 @@ mod tests {
 
     #[test]
     fn a_stored_pattern_is_never_refused() {
-        let mut problems = Vec::new();
+        let wrong = |patterns: &[String], stored: &[String]| {
+            GivenConditions::read(&json!({ "paths": patterns }))
+                .wrong_pattern(patterns, stored)
+                .is_some()
+        };
         let many: Vec<String> = (0..101).map(|n| format!("/{n}")).collect();
-        check_patterns("paths", &many, &many, &mut problems);
+        assert!(!wrong(&many, &many));
+        assert!(wrong(&many, &many[1..]));
         let odd = vec!["/{".to_string(), "/ok".to_string()];
-        check_patterns("paths", &odd, &odd[..1], &mut problems);
-        assert!(problems.is_empty());
-        check_patterns("paths", &odd, &many, &mut problems);
-        assert_eq!(problems.len(), 1);
+        assert!(!wrong(&odd, &odd[..1]));
+        assert!(wrong(&odd, &many));
     }
 }

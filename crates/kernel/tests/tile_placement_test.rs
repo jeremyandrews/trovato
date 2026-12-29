@@ -25,10 +25,27 @@ use trovato_kernel::models::{CreateItem, Item, UpdateItem};
 use trovato_kernel::services::audit::AuditTrail;
 use trovato_kernel::services::site_roles;
 use trovato_kernel::services::tile::{TileAssets, TileRenderContext, viewer_roles};
-use trovato_kernel::services::tile_placement::PlacementError;
+use trovato_kernel::services::tile_placement::{PlacementError, TilePlacementService};
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::theme::regions::{Region, standard};
 use uuid::Uuid;
+
+/// Whether the translation plugin is on, which every test of this process
+/// shares and which chooses the statement that reads the tiles.
+static TRANSLATION: common::SiteLock = common::SiteLock::new("tile_placement_translation");
+
+/// Take the turn with the translation plugin, set back as it was afterwards.
+async fn hold_translation() {
+    TRANSLATION.hold().await;
+    let app = host_app();
+    common::ensure_translation_table(app);
+    let was = app.state.is_plugin_enabled(TRANSLATION_PLUGIN);
+    defer_cleanup(move || async move {
+        host_app().state.set_plugin_enabled(TRANSLATION_PLUGIN, was);
+    });
+}
+
+const TRANSLATION_PLUGIN: &str = "trovato_content_translation";
 
 /// Who made this site's tiles: every permission, for the item service.
 fn admin() -> UserContext {
@@ -338,6 +355,7 @@ fn a_wrong_condition_is_refused_by_its_name() {
             ("languages", json!({ "languages": ["en", "qq"] })),
             ("audience", json!({ "audience": "members" })),
             ("audience", json!({ "audience": ["anonymous"] })),
+            ("audience", json!({ "audience": { "anonymous": null } })),
             ("paths", json!({ "paths": ["/news/{a,b"] })),
             ("paths", json!({ "paths": "/news" })),
             ("paths", json!({ "paths": [7] })),
@@ -418,6 +436,33 @@ fn a_wrong_condition_is_refused_by_its_name() {
             },
         )
         .await;
+
+        // A name said many times is one name, stored and counted once.
+        let repeated = place(
+            &site,
+            CreatePlacement {
+                conditions: json!({
+                    "roles": vec!["authenticated"; 5000], "languages": ["en", "en"],
+                    "item_types": ["conference", "conference"], "paths": vec!["/a"; 101],
+                    "paths_exclude": ["/b", "/c", "/b"],
+                }),
+                ..placement("repeated", made.id, "sidebar")
+            },
+        )
+        .await;
+        let stored: Value =
+            sqlx::query_scalar("SELECT conditions FROM tile_placement WHERE id = $1")
+                .bind(repeated.id)
+                .fetch_one(&host_app().db)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored,
+            json!({
+                "roles": ["authenticated"], "languages": ["en"], "item_types": ["conference"],
+                "paths": ["/a"], "paths_exclude": ["/b", "/c"],
+            })
+        );
     });
 }
 
@@ -446,6 +491,10 @@ fn a_placements_own_names_are_checked() {
                     .expect("a conference")
             })
             .await;
+        // The advice covers what is refused: a digit cannot come first.
+        let digit = problems(try_place(&site, placement("1promo", made.id, "sidebar")).await);
+        assert_eq!(digit[0].0, "machine_name");
+        assert!(digit[0].1.contains("starting with a letter"), "{digit:?}");
         let longest = "n".repeat(128);
         let base = || placement("named", made.id, "sidebar");
         for (field, input) in [
@@ -977,6 +1026,42 @@ fn a_placement_never_reaches_another_site() {
     });
 }
 
+/// A tile does not leave for another site in a transaction that cannot see it was
+/// placed: one whose view of the database is older than the placement.
+#[test]
+fn a_tile_does_not_leave_its_site_behind_an_old_snapshot() {
+    run_test(async {
+        let app = host_app();
+        let (a, b) = (own_site("bg15o-old-a").await, own_site("bg15o-old-b").await);
+        for level in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let made = tile(&a, "Held", "<p>x</p>").await;
+            let mut old = app
+                .db
+                .begin_with(sqlx::AssertSqlSafe(format!(
+                    "BEGIN ISOLATION LEVEL {level}"
+                )))
+                .await
+                .unwrap();
+            let seen: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM tile_placement WHERE tile_id = $1")
+                    .bind(made.id)
+                    .fetch_one(&mut *old)
+                    .await
+                    .unwrap();
+            assert_eq!(seen, 0);
+            let name = format!("held_{}", made.id.simple());
+            place(&a, placement(&name, made.id, "sidebar")).await;
+            let moved = sqlx::query("UPDATE item SET tenant_id = $2 WHERE id = $1")
+                .bind(made.id)
+                .bind(b.tenant)
+                .execute(&mut *old)
+                .await;
+            assert!(moved.is_err(), "{level}: a placed tile was moved");
+            old.rollback().await.unwrap();
+        }
+    });
+}
+
 /// Who may place tiles is who may open the tile screens where the request is:
 /// a holder of `administer site tiles` on a site's own host, of `administer
 /// site` on the network's.
@@ -1216,7 +1301,8 @@ fn placements_go_with_their_tile_and_with_the_site() {
 }
 
 /// Drawing the regions takes two statements at most, however many placements
-/// and tiles there are, and one when no placement shows.
+/// and tiles there are, and one when no placement shows, with the
+/// translation plugin on and off.
 #[test]
 fn a_page_reads_its_placements_in_two_statements() {
     use tracing_subscriber::layer::SubscriberExt;
@@ -1230,6 +1316,7 @@ fn a_page_reads_its_placements_in_two_statements() {
     });
     run_test(async {
         let app = host_app();
+        hold_translation().await;
         // A tile type of a site builder's own names its renderer in its
         // settings, which a page must not read one type at a time.
         let own_type = format!("bg15o_{}", &Uuid::now_v7().simple().to_string()[20..]);
@@ -1263,7 +1350,8 @@ fn a_page_reads_its_placements_in_two_statements() {
         )
         .await
         .expect("a tile type of its own");
-        let counted = async |site: &OwnSite, path: &str| {
+        let counted = async |site: &OwnSite, path: &str, translated: bool| {
+            app.state.set_plugin_enabled(TRANSLATION_PLUGIN, translated);
             let request = std::sync::Arc::new(RequestProfile::new(None, true));
             let drawn = profile::scope(
                 request.clone(),
@@ -1299,19 +1387,25 @@ fn a_page_reads_its_placements_in_two_statements() {
             .expect("a tile of the new type");
         place(&site, on_blog("first", first.id, "sidebar")).await;
         place(&site, on_blog("own", own.id, "footer")).await;
-        let (two, few) = counted(&site, "/blog/x").await;
+        let few = [
+            counted(&site, "/blog/x", false).await,
+            counted(&site, "/blog/x", true).await,
+        ];
         for n in 0..12 {
             let made = tile(&site, &format!("More {n}"), "<p>x</p>").await;
             for region in ["sidebar", "footer", "header"] {
                 place(&site, on_blog(&format!("m{n}_{region}"), made.id, region)).await;
             }
         }
-        let (all, many) = counted(&site, "/blog/x").await;
-        assert_eq!((two, all), (2, 38));
-        assert_eq!(few.len(), 2, "{few:#?}");
-        assert_eq!(few, many);
-        let (none, unread) = counted(&site, "/elsewhere").await;
-        assert_eq!((none, unread.len()), (0, 1), "{unread:#?}");
+        for ((two, few), translated) in few.into_iter().zip([false, true]) {
+            let (all, many) = counted(&site, "/blog/x", translated).await;
+            assert_eq!((two, all), (2, 38));
+            assert_eq!(few.len(), 2, "{few:#?}");
+            assert_eq!(few, many);
+            assert_eq!(few[1].contains("item_translation"), translated, "{few:#?}");
+            let (none, unread) = counted(&site, "/elsewhere", translated).await;
+            assert_eq!((none, unread.len()), (0, 1), "{unread:#?}");
+        }
     });
 }
 
@@ -1321,10 +1415,9 @@ fn a_page_reads_its_placements_in_two_statements() {
 fn a_tile_is_drawn_in_the_pages_language() {
     run_test(async {
         let app = host_app();
-        common::ensure_translation_table(app);
+        hold_translation().await;
         // In this process alone: no row of the shared database says so.
-        app.state
-            .set_plugin_enabled("trovato_content_translation", true);
+        app.state.set_plugin_enabled(TRANSLATION_PLUGIN, true);
         let site = own_site("bg15o-lang").await;
         let made = tile(&site, "Welcome", "<p>Hello</p>").await;
         place(&site, placement("welcome", made.id, "sidebar")).await;
@@ -1372,11 +1465,21 @@ fn each_write_is_in_the_audit_log() {
     run_test(async {
         let app = host_app();
         common::ensure_plugin_tables(app, "trovato_audit_log");
-        app.state.set_plugin_enabled("trovato_audit_log", true);
         let site = own_site("bg15o-audit").await;
         let made = tile(&site, "Audited", "<p>x</p>").await;
         let user = placer();
-        let service = app.state.tile_placements();
+        // The audit log is on for this service alone: on for the app, every other
+        // test of this process would write to it and leave its rows there.
+        let service = TilePlacementService::new(
+            app.db.clone(),
+            AuditTrail::new(
+                app.db.clone(),
+                trovato_kernel::client_addr::ClientIpStorage::Full,
+                std::sync::Arc::new(parking_lot::RwLock::new(
+                    ["trovato_audit_log".to_string()].into(),
+                )),
+            ),
+        );
         let input = placement("audited", made.id, "sidebar");
         let placed = site.within(service.create(&user, &input)).await.unwrap();
         let (db, id) = (app.db.clone(), placed.id.to_string());

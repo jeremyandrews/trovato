@@ -15,7 +15,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::i18n::UiMessage;
-use crate::models::tile_conditions::TileConditions;
+use crate::models::tile_conditions::GivenConditions;
 use crate::models::tile_placement::{CreatePlacement, MAX_PER_THEME, Placement, UpdatePlacement};
 use crate::routes::helpers::is_valid_machine_name;
 use crate::services::audit::AuditTrail;
@@ -94,7 +94,7 @@ impl TilePlacementService {
             problems.push(problem(
                 "machine_name",
                 UiMessage::new(
-                    "Invalid machine name. Use only lowercase letters, numbers, and underscores.",
+                    "The machine name must be lowercase letters, digits and underscores, starting with a letter.",
                 ),
             ));
         } else if input.machine_name.len() > MACHINE_NAME_MAX {
@@ -105,12 +105,13 @@ impl TilePlacementService {
             ));
         }
         check_place(Some(&input.theme), Some(&input.region), &mut problems);
+        // Before the lock, which the site's other saves wait for.
+        let given = GivenConditions::read(&input.conditions);
 
         let mut tx = self.db.begin().await?;
         default_tiles::lock_names(&mut tx, write_tenant()).await?;
         check_tile(&mut tx, input.tile_id, &mut problems).await?;
-        let (conditions, wrong) =
-            TileConditions::check(&mut tx, site(), &input.conditions, None).await?;
+        let (conditions, wrong) = given.check(&mut tx, site(), None).await?;
         problems.extend(wrong);
         check_room(&mut tx, &input.theme, &mut problems).await?;
         if !problems.is_empty() {
@@ -152,6 +153,8 @@ impl TilePlacementService {
         input: &UpdatePlacement,
     ) -> Result<Placement, PlacementError> {
         may_place(user)?;
+        // Before the lock, which the site's other saves wait for.
+        let given = input.conditions.as_ref().map(GivenConditions::read);
         let mut tx = self.db.begin().await?;
         default_tiles::lock_names(&mut tx, write_tenant()).await?;
         // The tile before the placement, the order its deletion takes them in.
@@ -185,9 +188,10 @@ impl TilePlacementService {
         }
         after.weight = input.weight.unwrap_or(before.weight);
         after.active = input.active.unwrap_or(before.active);
-        if let Some(given) = &input.conditions {
-            let (conditions, wrong) =
-                TileConditions::check(&mut tx, site(), given, before.conditions.as_ref()).await?;
+        if let Some(given) = given {
+            let (conditions, wrong) = given
+                .check(&mut tx, site(), before.conditions.as_ref())
+                .await?;
             problems.extend(wrong);
             after.conditions = Some(conditions);
         }

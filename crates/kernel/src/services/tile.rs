@@ -272,7 +272,8 @@ impl TileService {
     /// as HTML, keyed by region machine name (BG15 part 14): what
     /// [`Self::render_regions`] does from the `tile` table, from placements
     /// whose conditions hold on the page at `path`, by weight and then the
-    /// tile's title. No page is drawn from here yet (BG15 part 15).
+    /// tile's own title, whatever the page's language, as the `tile` table is
+    /// read. No page is drawn from here yet (BG15 part 15).
     ///
     /// Two statements whatever the number of placements: the placements of the
     /// regions, then the tiles of those whose conditions hold, each with its
@@ -367,6 +368,34 @@ impl PlacedTile {
     }
 }
 
+/// The statement of [`placed_tiles`], with the words of a translation as
+/// `$words`, from the table joined as `$join`.
+macro_rules! placed_tiles_sql {
+    ($words:literal, $join:literal) => {
+        concat!(
+            "SELECT i.id, i.current_revision_id, i.type, i.title, i.author_id, i.status, \
+             i.created, i.changed, i.promote, i.sticky, i.fields, i.stage_id, i.language, \
+             i.item_group_id, i.retention_days, i.comment_mode, i.kind, \
+             t.settings->'tile'->>'renderer' AS renderer_name, ",
+            $words,
+            " FROM item i JOIN item_type t ON t.type = i.type ",
+            $join,
+            " WHERE i.id = ANY($1) AND i.tenant_id = $2 AND i.kind = $3 AND i.stage_id = $4 \
+             AND i.status = 1 ORDER BY i.title, i.id"
+        )
+    };
+}
+
+/// Without the translation plugin, whose table may not exist.
+const PLACED_TILES: &str =
+    placed_tiles_sql!("NULL::text AS words_title, NULL::jsonb AS words_fields", "");
+
+/// With it: the words in the language `$5` beside each tile that has them.
+const PLACED_TILES_TRANSLATED: &str = placed_tiles_sql!(
+    "w.title AS words_title, w.fields AS words_fields",
+    "LEFT JOIN item_translation w ON w.item_id = i.id AND w.language = $5"
+);
+
 /// The published Live tile items of the request's site that `placements` name,
 /// in the order of their titles, in the page's language: one statement.
 async fn placed_tiles(
@@ -380,25 +409,12 @@ async fn placed_tiles(
     let translated = render
         .state
         .is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
-    let (words, join) = if translated {
-        (
-            "w.title AS words_title, w.fields AS words_fields",
-            "LEFT JOIN item_translation w ON w.item_id = i.id AND w.language = $5",
-        )
+    let sql = if translated {
+        PLACED_TILES_TRANSLATED
     } else {
-        ("NULL::text AS words_title, NULL::jsonb AS words_fields", "")
+        PLACED_TILES
     };
-    // Two fixed texts, nothing of a request's in either.
-    let sql = format!(
-        "SELECT i.id, i.current_revision_id, i.type, i.title, i.author_id, i.status, i.created, \
-         i.changed, i.promote, i.sticky, i.fields, i.stage_id, i.language, i.item_group_id, \
-         i.retention_days, i.comment_mode, i.kind, \
-         t.settings->'tile'->>'renderer' AS renderer_name, {words} \
-         FROM item i JOIN item_type t ON t.type = i.type {join} \
-         WHERE i.id = ANY($1) AND i.tenant_id = $2 AND i.kind = $3 AND i.stage_id = $4 \
-         AND i.status = 1 ORDER BY i.title, i.id"
-    );
-    let mut query = sqlx::query_as::<_, PlacedTile>(sqlx::AssertSqlSafe(sql))
+    let mut query = sqlx::query_as::<_, PlacedTile>(sql)
         .bind(ids.into_iter().collect::<Vec<_>>())
         .bind(crate::tenant_scope::write_tenant())
         .bind(crate::content::kind::TILE_CODE)

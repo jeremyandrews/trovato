@@ -733,7 +733,8 @@ per region.
   name is 128 long, as a tile's is today, so every one fits; a placement's
   tile is of the placement's site, which the save checks and the trigger
   `tile_placement_of_its_site` holds whatever writes the row, and a placed
-  tile item cannot change its site; and whoever may open the tile screens
+  tile item cannot change its site, nor any tile item in a transaction that
+  keeps an old view of the database; and whoever may open the tile screens
   where the request is may place tiles
   (`services::tile_edit::permission_here`: `administer site tiles` on a hosted
   site's own host, `administer site` elsewhere). There is no
@@ -763,7 +764,7 @@ per region.
   An empty list is no rule, for every list. As built (BG15o,
   `models::tile_conditions`): an unknown key is refused, a value the placement
   holds already is never refused (a role deleted later stands in the way of no
-  other change), and a stored row that cannot be read is not drawn.
+  other change), a text said twice in a list is stored once, and a stored row that cannot be read is not drawn.
 - **A path condition matches three forms of the page's address**: the alias
   the visitor asked for, the system path (`/item/{id}`, `/gather/{id}`), and
   the asked path without its language prefix (`/it/chi-siamo` is also
@@ -1818,14 +1819,17 @@ store), BG11u (stages for non content kinds).
     `TileService::render_placed_regions` beside `render_regions`, which reads
     the placements of the page's regions, then the tiles of those whose
     conditions hold with their renderers and translations: two statements
-    whatever their number, by weight and then the tile's title. The bound of
+    whatever their number, by weight and then the tile's own title, whatever the
+    page's language, as a tile's label orders it on `main`. The bound of
     500 is counted under the lock a new tile's name takes. No page draws from
     placements yet. `item.tenant_id` has no cascade, so whoever deletes a site
     deletes its items first, and the placements go with them.
     **For part 15**: until part 17 keeps compiled patterns, a page compiles
     each pattern it judges (about 0.05 ms for a simple one, up to 1.5 ms for the
-    largest allowed), so part 15 must not draw pages from many placements with
-    many patterns without keeping the compiled ones.
+    largest allowed). The most a site may store, 1,000 placements of 200
+    patterns for one theme, would take 10 seconds or more of a worker on every
+    page, so no page may draw from placements until the compiled patterns are
+    kept between pages, which part 15 has to bring forward from part 17.
     Waits on: BG15n. Unblocks: BG15p.
 
 15. **Tiles move (BG15p).**

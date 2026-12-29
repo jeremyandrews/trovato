@@ -55,9 +55,16 @@ CREATE TRIGGER tile_placement_of_its_site_update
     FOR EACH ROW WHEN ((OLD.tile_id, OLD.tenant_id) IS DISTINCT FROM (NEW.tile_id, NEW.tenant_id))
     EXECUTE FUNCTION tile_placement_of_its_site();
 
--- The other side: a tile that is placed stays on its site.
+-- The other side: a tile that is placed stays on its site. Holding an item
+-- leaves no new version of it, so a transaction that keeps the view of the
+-- database it began with could move the tile without seeing a placement
+-- committed since. Only one that looks again at each statement may move a tile.
 CREATE FUNCTION item_placed_keeps_its_site() RETURNS TRIGGER AS $$
 BEGIN
+    IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+        RAISE EXCEPTION 'tile % can move to another site only in a read committed transaction', OLD.id
+            USING ERRCODE = 'foreign_key_violation', CONSTRAINT = 'tile_placement_of_its_site';
+    END IF;
     IF EXISTS (SELECT 1 FROM tile_placement WHERE tile_id = OLD.id) THEN
         RAISE EXCEPTION 'tile % is placed on its site, so it cannot move to another', OLD.id
             USING ERRCODE = 'foreign_key_violation', CONSTRAINT = 'tile_placement_of_its_site';

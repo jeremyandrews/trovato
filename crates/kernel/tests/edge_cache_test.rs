@@ -1004,23 +1004,7 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
 fn a_tile_placement_write_purges_the_site() {
     run_test(async {
         TEST_SERIAL.hold().await;
-        let (mock_url, bodies) = recording_server().await;
-        trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
-        let dispatcher = load_purge_http_dispatcher();
-
-        let app = build_app(small_pool).await;
-        trovato_kernel::models::SiteConfig::set(
-            &app.db,
-            "plugin.trovato_cdn_purge_http.url",
-            serde_json::json!(mock_url),
-        )
-        .await
-        .expect("configure the purge plugin's url");
-
-        let redis =
-            redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis client");
-        let mut cron = trovato_kernel::cron::CronService::new(redis, app.db.clone());
-        cron.set_tap_dispatcher(dispatcher.clone());
+        let (dispatcher, app, cron, bodies) = recording_purge_plugin().await;
 
         // Placing a tile item, changing the placement and taking it away
         // (BG15 part 14): each purge names `site`, as a tile's write does.
