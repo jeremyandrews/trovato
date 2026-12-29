@@ -13,8 +13,8 @@ per field.
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
 > the comment and category sections below describe the current code, and that
 > document describes the target. Field constraints (part 1 of its plan), rules
-> across fields (part 2) and unique fields (part 4a) are in the field
-> validation section.
+> across fields (part 2), the admin screens and editable types (part 3) and
+> unique fields (part 4a) are in the field validation section.
 
 ---
 
@@ -376,6 +376,33 @@ a rule names is refused until the rule is changed. A type whose
 `at_least_one` rule names the title, or whose title constraints are set, lets
 the item form, the JSON API and `trovato import` leave the title empty; the
 rules decide.
+
+**Set in the admin.** The field edit form offers a control for each
+constraint the field's type can hold (`constraints::applies`) and refuses what
+`constraints::definition_problems` refuses, beside the control; the content
+type edit form edits `settings.title_constraints` and `settings.rules`, one
+row per rule, checked row by row by `rules::type_problems`. A rule a plugin
+anchors on a field is judged too and is not edited there. A constraint items
+already stored break is allowed, and the form says how many items hold such a
+value; they keep it and still save while it is left alone. A site's own types
+(`administer site item types`) use the same forms.
+
+**Editable types.** Every type is editable whatever created it. A plugin's
+declaration (`tap_item_info`) is merged at every boot setting by setting
+(`content::declared`): beside each field it declared, the registry keeps the
+plugin's last declaration of it in the field's `settings.declared`, and beside
+the type the type's label, description and title label and the names of the
+fields declared, in the type's `settings.declared`. A setting (a top-level key
+of the field, one key of its `settings`, one constraint) still equal to the
+last declaration takes the plugin's new value; one that differs was changed by
+an administrator and stays. A field the plugin stops declaring stays, and the
+plugins page lists it. The record is bookkeeping: the registry strips it from
+every definition it reads, so no form, template or API sees it; config export
+leaves it out; a field edit and a config import keep the stored one. A config
+import replaces a type with the file's definition, lists what it would replace
+in `--dry-run` (`config_storage::preview`), and refuses to remove a field that
+any item holds a value in, an open stage revision and a translation included
+(`content::type_import`).
 
 **What is judged.** Every write path reaches `check_item`: `ItemService`
 create and update (the admin and item forms, the item JSON API, MCP, plugin
