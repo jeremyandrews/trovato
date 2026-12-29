@@ -6,7 +6,7 @@
 //! # The lock
 //!
 //! Every writer of a menu link item locks the `menu` row of each menu the write
-//! touches ([`lock_menus`], [`lock_menu_of_link`]), two in name order, as the
+//! touches ([`lock_menus`], `lock_menu_of_link`), two in name order, as the
 //! first thing its transaction does, before any item row: `ItemService`'s
 //! create, update and delete (`Item::create_with_file_refs`,
 //! `Item::update_with_file_refs`, `Item::delete_in`, whose delete is also
@@ -15,7 +15,7 @@
 //! neither waits for a tile naming the menu, whose trigger takes a key share.
 //!
 //! A write of a link then checks, in [`crate::content::item_write::apply_row_effects`],
-//! which every writer calls, what it leaves ([`check_link_write`]), taking the
+//! which every writer calls, what it leaves (`check_link_write`), taking the
 //! lock again first: free when it is held. A writer that forgot it is checked
 //! under it all the same, having taken it after its item row; it may then wait
 //! on another writer, and the database ends one of the two with a deadlock
@@ -45,7 +45,7 @@
 //! # Deleting a link
 //!
 //! The links under a deleted link move to its parent, each with a revision, in
-//! the delete's transaction, under the lock ([`move_children`]).
+//! the delete's transaction, under the lock (`move_children`).
 
 use anyhow::{Context, Result};
 use serde_json::Value;
