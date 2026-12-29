@@ -12,7 +12,7 @@
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::kind::{COMMENT_CODE, TAG_CODE, translatable};
+use super::kind::{COMMENT_CODE, translatable};
 use super::{ItemTranslation, TranslationRefused};
 use crate::models::Item;
 
@@ -119,10 +119,6 @@ pub fn refusal(
     };
     if original.kind == COMMENT_CODE {
         Some(TranslationRefused::Comment)
-    } else if original.kind == TAG_CODE {
-        // Nor is a tag yet: a translation would be a label no term tap heard
-        // of, and a tag of `category_tag` has none.
-        Some(TranslationRefused::Denied)
     } else if !translatable(original.kind) {
         Some(TranslationRefused::Kind)
     } else if !known {
@@ -182,10 +178,6 @@ mod tests {
             kind: COMMENT_CODE,
             ..page.clone()
         };
-        let tag = Original {
-            kind: TAG_CODE,
-            ..page.clone()
-        };
         let ask = |original, known, language: &str, title: &str, fields: Value| {
             refusal(original, known, language, title, &fields)
         };
@@ -197,10 +189,6 @@ mod tests {
             (
                 ask(Some(&comment), true, "it", "T", json!({})),
                 Some(TranslationRefused::Comment),
-            ),
-            (
-                ask(Some(&tag), true, "it", "T", json!({})),
-                Some(TranslationRefused::Denied),
             ),
             (
                 ask(Some(&page), false, "xx", "T", json!({})),

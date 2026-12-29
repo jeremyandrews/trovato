@@ -2899,7 +2899,6 @@ impl ItemService {
             Some(
                 refused @ (TranslationRefused::NoItem
                 | TranslationRefused::Comment
-                | TranslationRefused::Denied
                 | TranslationRefused::Kind),
             ) => Err(refused.into()),
             Some(refused) if !write.copied => Err(refused.into()),
@@ -3108,8 +3107,6 @@ impl ItemService {
     /// translation. The access rule of a translation item says the same
     /// ([`crate::access::translation::translation_write`]).
     pub async fn may_translate(&self, item: &Item, user: &UserContext) -> bool {
-        // Nor is a tag yet: a translation would be a label no term tap heard
-        // of.
         if !crate::content::kind::translatable(item.kind) {
             return false;
         }

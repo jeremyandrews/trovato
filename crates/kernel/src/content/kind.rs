@@ -101,11 +101,10 @@ pub fn is_kernels_own(name: &str) -> bool {
 
 /// Whether an item of kind `kind` can be translated. A comment and a form
 /// submission are what one person said, in the language they said it in, and a
-/// translation is not translated again. The database holds the same for
-/// those (`item_translation_of`). Nor is a tag yet: a translation would be a label
-/// no term tap heard of, and a tag of `category_tag` has none.
+/// translation is not translated again. The database holds the same
+/// (`item_translation_of`).
 pub const fn translatable(kind: i16) -> bool {
-    !matches!(kind, COMMENT_CODE | FORM_CODE | TAG_CODE | TRANSLATION_CODE)
+    !matches!(kind, COMMENT_CODE | FORM_CODE | TRANSLATION_CODE)
 }
 
 /// The status an item of kind `kind` gets from a stored revision's `status`.
