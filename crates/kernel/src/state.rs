@@ -1134,6 +1134,20 @@ impl AppState {
         .into();
         let openapi = parking_lot::RwLock::new(openapi);
 
+        // Create content type registry. Before the permissions: whose a content
+        // type is decides whose its permissions are.
+        let content_types = Arc::new(ContentTypeRegistry::new(
+            db.clone(),
+            cache_config.ttl_content_types,
+            metrics.clone(),
+        ));
+        content_types.set_field_kinds(field_kinds.clone());
+        direct_storage.set_field_kinds(field_kinds.clone());
+        content_types
+            .sync_from_plugins(&tap_dispatcher)
+            .await
+            .context("failed to sync content types")?;
+
         // Plugin permissions, collected the same way and for the same reason: a
         // permission declaration is a constant, so it is gathered once here
         // rather than asked for during a request. Dispatched without services,
@@ -1148,6 +1162,12 @@ impl AppState {
         // grid's save revoked them.
         let plugin_permissions = {
             let perm_state = RequestState::without_services(UserContext::anonymous());
+            let silent: Vec<String> = plugin_runtime
+                .plugins()
+                .values()
+                .filter(|p| !p.info.taps.implements.iter().any(|tap| tap == "tap_perm"))
+                .map(|p| p.info.name.clone())
+                .collect();
             let results = tap_dispatcher.dispatch("tap_perm", "{}", perm_state).await;
             let registry =
                 crate::plugin::permission_registry::PluginPermissionRegistry::from_tap_results(
@@ -1155,17 +1175,25 @@ impl AppState {
                         .into_iter()
                         .map(|r| (r.plugin_name, r.output))
                         .collect(),
-                );
+                )
+                .with_silent(silent);
+            // Whose each one is depends on what the site has stored (B366). A
+            // failure is logged and not fatal: the site boots with the
+            // declarations as they came, and the stored ones as they were.
+            let registry =
+                match crate::plugin::permission_registry::settle(&db, &registry, writes).await {
+                    Ok(settled) => settled,
+                    Err(e) => {
+                        error!(
+                            error = format!("{e:#}"),
+                            "failed to settle the declared plugin permissions"
+                        );
+                        registry
+                    }
+                };
+            registry.log_rejections();
             if !registry.is_empty() {
                 info!(count = registry.len(), "registered plugin permissions");
-            }
-            // A failure to store is logged and not fatal: the site boots with
-            // the grid showing the kernel's permissions only, which is what it
-            // did before this existed.
-            if writes
-                && let Err(e) = crate::plugin::permission_registry::persist(&db, &registry).await
-            {
-                error!(error = %e, "failed to store declared plugin permissions");
             }
             Arc::new(registry)
         };
@@ -1202,20 +1230,12 @@ impl AppState {
             let results = tap_dispatcher
                 .dispatch("tap_tools", "{}", tools_state)
                 .await;
-            let declared: std::collections::HashSet<(String, String)> = plugin_permissions
-                .permissions()
-                .iter()
-                .map(|p| (p.plugin.clone(), p.name.clone()))
-                .collect();
             let tools = crate::tools::PluginTools::from_tap_results_checked(
                 results
                     .into_iter()
                     .map(|r| (r.plugin_name, r.output))
                     .collect(),
-                &|plugin, permission| {
-                    crate::models::role::KERNEL_PERMISSIONS.contains(&permission)
-                        || declared.contains(&(plugin.to_string(), permission.to_string()))
-                },
+                &|plugin, permission| plugin_permissions.may_ask_for(plugin, permission),
             );
             // Only the enabled plugins are loaded, so every one that answered is
             // enabled; keep the live set equal to the enabled set from here on.
@@ -1249,19 +1269,6 @@ impl AppState {
             }
             Arc::new(registry)
         };
-
-        // Create content type registry
-        let content_types = Arc::new(ContentTypeRegistry::new(
-            db.clone(),
-            cache_config.ttl_content_types,
-            metrics.clone(),
-        ));
-        content_types.set_field_kinds(field_kinds.clone());
-        direct_storage.set_field_kinds(field_kinds.clone());
-        content_types
-            .sync_from_plugins(&tap_dispatcher)
-            .await
-            .context("failed to sync content types")?;
 
         // What the enabled plugins add to the display layer, as data
         // (`docs/design/display.md`, section 8): read before the theme engine

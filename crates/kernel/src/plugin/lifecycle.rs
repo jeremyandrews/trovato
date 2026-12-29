@@ -51,7 +51,7 @@ use uuid::Uuid;
 
 use super::discovery;
 use super::site_plugins::{self, MemberRefusal, PolicyChange, SitePolicy};
-use super::{CompiledPlugin, PluginInfo, migration, status};
+use super::{CompiledPlugin, PluginInfo, migration, permission_registry, status};
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::state::AppState;
 use crate::tap::{LifecycleCall, RequestState, UserContext};
@@ -414,6 +414,15 @@ async fn enable_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifecycl
         }
         return Err(e);
     }
+    // An uninstall since this server started freed them.
+    if let Err(e) = permission_registry::store_again(pool, state.plugin_permissions(), plugin).await
+    {
+        tracing::error!(
+            plugin,
+            error = format!("{e:#}"),
+            "failed to store the enabled plugin's permissions; the next start does"
+        );
+    }
     Ok(Outcome {
         changed: true,
         warnings: Vec::new(),
@@ -506,7 +515,13 @@ pub async fn uninstall(state: &AppState, plugin: &str) -> Result<Outcome, Lifecy
 
 async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {
     let pool = state.db();
+    let has_permissions = permission_registry::has_any(pool, plugin).await?;
     if !status::is_installed(pool, plugin).await? {
+        // Its status row is gone (a config import may delete it) and it still
+        // owns permissions roles hold: take those, there is nothing else.
+        if has_permissions {
+            return take_permissions(state, plugin).await;
+        }
         return Err(LifecycleError::NotInstalled(plugin.to_string()));
     }
     if !status::is_disabled(pool, plugin).await? {
@@ -522,6 +537,9 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
         migration::get_applied_migrations(&mut conn, plugin).await?
     };
     if applied.is_empty() && !status::tap_install_called(pool, plugin).await? {
+        if has_permissions {
+            return take_permissions(state, plugin).await;
+        }
         return Ok(Outcome::default());
     }
     let discovery = discovery::discover(state.plugin_path()).await;
@@ -548,6 +566,7 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
         }
         Err(e) => warnings.push(format!("it was not called: {e}")),
     }
+    let kernel = permission_registry::MadeByKernel::read(pool).await?;
     let mut tx = pool
         .begin()
         .await
@@ -562,6 +581,10 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
             .await
             .with_context(|| format!("failed to drop {table}"))?;
     }
+    // After the drops, which may wait for a reader: a starting server waits for
+    // the lock this takes.
+    let revoked =
+        permission_registry::take_from_roles(&mut tx, &kernel, state.audit_trail(), plugin).await?;
     sqlx::query("DELETE FROM plugin_migration WHERE plugin = $1")
         .bind(plugin)
         .execute(&mut *tx)
@@ -578,6 +601,7 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
     tx.commit()
         .await
         .context("failed to commit the uninstall")?;
+    state.roles().revoked(&revoked).await;
     if !tables.is_empty() {
         crate::host::table_shape::forget_all();
     }
@@ -585,6 +609,27 @@ async fn uninstall_held(state: &AppState, plugin: &str) -> Result<Outcome, Lifec
     Ok(Outcome {
         changed: true,
         warnings,
+    })
+}
+
+/// Uninstall a plugin that has nothing left but its permissions.
+async fn take_permissions(state: &AppState, plugin: &str) -> Result<Outcome, LifecycleError> {
+    let kernel = permission_registry::MadeByKernel::read(state.db()).await?;
+    let mut tx = state
+        .db()
+        .begin()
+        .await
+        .context("failed to start the uninstall")?;
+    let revoked =
+        permission_registry::take_from_roles(&mut tx, &kernel, state.audit_trail(), plugin).await?;
+    tx.commit()
+        .await
+        .context("failed to commit the uninstall")?;
+    state.roles().revoked(&revoked).await;
+    tracing::info!(plugin, "the uninstalled plugin's permissions were freed");
+    Ok(Outcome {
+        changed: true,
+        warnings: Vec::new(),
     })
 }
 
@@ -614,7 +659,8 @@ async fn owned_tables(
     };
     let Some((info, dir)) = found else {
         return Err(refuse(
-            "its files are not on the plugin search path".to_string(),
+            "its files are not on the plugin search path (put them back to uninstall it)"
+                .to_string(),
         ));
     };
     if let Some(unknown) = applied.iter().find(|a| !info.migrations.files.contains(a)) {

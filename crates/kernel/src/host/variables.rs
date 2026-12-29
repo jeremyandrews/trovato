@@ -95,8 +95,8 @@ fn report_unset_variable(plugin_name: &str, name: &str, db_key: &str) {
     }
     warn!(
         plugin = %plugin_name,
-        key = %name,
-        resolved_key = %db_key,
+        key = ?name,
+        resolved_key = ?db_key,
         "plugin read an unset variable and received its default; a variable is \
          namespaced to the plugin that reads it, so this key cannot be another \
          plugin's setting"
@@ -163,7 +163,7 @@ pub fn register_variables_functions(linker: &mut Linker<PluginState>) -> Result<
                             Err(e) => {
                                 warn!(
                                     plugin = %plugin_name,
-                                    key = %name,
+                                    key = ?name,
                                     error = %e,
                                     "failed to read variable"
                                 );
@@ -236,7 +236,7 @@ pub fn register_variables_functions(linker: &mut Linker<PluginState>) -> Result<
                         Err(e) => {
                             warn!(
                                 plugin = %plugin_name,
-                                key = %name,
+                                key = ?name,
                                 error = %e,
                                 "failed to write variable"
                             );

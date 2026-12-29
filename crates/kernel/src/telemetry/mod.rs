@@ -15,6 +15,7 @@
 
 pub mod export;
 pub mod fingerprint;
+mod one_line;
 pub mod profile;
 pub mod query_listener;
 
@@ -47,6 +48,9 @@ pub fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 /// with export off the subscriber must be exactly what it was before export
 /// existed (`tracing_off_test` builds it here too).
 ///
+/// Every event is one line of the log (`one_line.rs`): text a
+/// plugin or a visitor chose, inside an error for one, starts no line of its own.
+///
 /// The site log takes its own level decision (warn and error, and the
 /// allowlisted info events), so it sits beside `filter` rather than under it:
 /// a quiet `RUST_LOG=error` must not empty the admin's log.
@@ -68,7 +72,7 @@ where
     let base = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(writer)
+                .with_writer(one_line::OneLine(writer))
                 .with_filter(filter),
         )
         // Counts every sqlx statement into the request in scope.

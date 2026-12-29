@@ -448,7 +448,7 @@ pub fn register_ai_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         if !VALID_ROLES.contains(&msg.role.as_str()) {
                             warn!(
                                 plugin = %plugin_name,
-                                role = %msg.role,
+                                role = ?msg.role,
                                 "invalid message role in AiRequest"
                             );
                             return host_errors::ERR_AI_INVALID_REQUEST;

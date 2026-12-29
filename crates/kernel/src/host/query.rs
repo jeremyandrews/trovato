@@ -87,7 +87,7 @@ fn allowed(policy: &DbPolicy, table: &str) -> Result<(), i32> {
     policy
         .check_access(table, crate::plugin::db_policy::TableAccess::Read)
         .map_err(|msg| {
-            warn!(denied = %msg, "plugin query rejected: table outside allowlist");
+            warn!(denied = ?msg, "plugin query rejected: table outside allowlist");
             host_errors::ERR_TABLE_NOT_DECLARED
         })
 }
