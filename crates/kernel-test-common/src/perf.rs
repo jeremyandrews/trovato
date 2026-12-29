@@ -359,6 +359,7 @@ pub fn site_options() -> trovato_kernel::generate::GenerateOptions {
         tags: 6,
         users: 7,
         media: 0,
+        tiles: 0,
         menu_links: 0,
         seed: 1,
         batch: 1000,

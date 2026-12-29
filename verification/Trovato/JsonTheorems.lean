@@ -89,10 +89,10 @@ private theorem list_roundtrip [ToJson α] [FromJson α]
   simp <;> rfl
 
 set_option hygiene false in
-/-- One shape of an item's facts: what each of the five fields that are left out
+/-- One shape of an item's facts: what each of the six fields that are left out
 at their default reads as, in the order of `ItemFacts`. -/
 local macro "item_case " used:term:max host:term:max menu:term:max target:term:max
-    original:term:max : tactic =>
+    original:term:max tile:term:max : tactic =>
   `(tactic| (
     change (do return {
       id := ← canonicalUuid id
@@ -104,151 +104,405 @@ local macro "item_case " used:term:max host:term:max menu:term:max target:term:m
       host_viewable := ← $host:term
       menu_permission := ← $menu:term
       target_viewable := ← $target:term
-      original := ← $original:term } : Except String ItemFacts) = _
+      original := ← $original:term
+      tile_permission := ← $tile:term } : Except String ItemFacts) = _
     simp_all <;> rfl))
 
 -- Each field that has a default is written only when it differs from it. One
--- theorem for each pair of the media and the comment fact, with and without the
--- facts about a translation's original.
-private theorem ItemFacts_roundtrip_unused_unhosted (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+-- theorem for each choice of the media, comment, original, tile and menu facts,
+-- so that each stays inside the default heartbeat budget.
+private theorem ItemFacts_roundtrip_unused_unhosted_plain_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false menu target none))
-      = .ok (ItemFacts.mk id item_type author_id published kind false false menu target none) := by
-  rcases menu with _ | perm <;> cases target
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false none target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false none target none none) := by
+  cases target
   · item_case (pure false) (pure false) (pure none) (pure false)
-      (pure none)
+      (pure none) (pure none)
   · item_case (pure false) (pure false) (pure none) (fromJson? (toJson true))
-      (pure none)
-  · item_case (pure false) (pure false) (fromJson? (toJson perm)) (pure false)
-      (pure none)
-  · item_case (pure false) (pure false) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (pure none)
+      (pure none) (pure none)
 
-private theorem ItemFacts_roundtrip_unused_unhosted_of (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
-    (words : OriginalFacts)
+private theorem ItemFacts_roundtrip_unused_unhosted_plain_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false menu target (some words)))
-      = .ok (ItemFacts.mk id item_type author_id published kind false false menu target (some words)) := by
-  rcases menu with _ | perm <;> cases target
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false (some menu) target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false (some menu) target none none) := by
+  cases target
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (pure false)
+      (pure none) (pure none)
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (pure none)
+
+private theorem ItemFacts_roundtrip_unused_unhosted_plain_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false none target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false none target none (some tile)) := by
+  cases target
   · item_case (pure false) (pure false) (pure none) (pure false)
-      (some <$> fromJson? (toJson words))
+      (pure none) (fromJson? (toJson tile))
   · item_case (pure false) (pure false) (pure none) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
-  · item_case (pure false) (pure false) (fromJson? (toJson perm)) (pure false)
-      (some <$> fromJson? (toJson words))
-  · item_case (pure false) (pure false) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
+      (pure none) (fromJson? (toJson tile))
 
-private theorem ItemFacts_roundtrip_unused_hosted (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+private theorem ItemFacts_roundtrip_unused_unhosted_plain_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (tile : String)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true menu target none))
-      = .ok (ItemFacts.mk id item_type author_id published kind false true menu target none) := by
-  rcases menu with _ | perm <;> cases target
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false (some menu) target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false (some menu) target none (some tile)) := by
+  cases target
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (pure false)
+      (pure none) (fromJson? (toJson tile))
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_unused_unhosted_of_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false none target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false none target (some words) none) := by
+  cases target
+  · item_case (pure false) (pure false) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (pure false) (pure false) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_unused_unhosted_of_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false (some menu) target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false (some menu) target (some words) none) := by
+  cases target
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_unused_unhosted_of_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false none target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false none target (some words) (some tile)) := by
+  cases target
+  · item_case (pure false) (pure false) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (pure false) (pure false) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_unused_unhosted_of_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false false (some menu) target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false false (some menu) target (some words) (some tile)) := by
+  cases target
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (pure false) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_unused_hosted_plain_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true none target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true none target none none) := by
+  cases target
   · item_case (pure false) (fromJson? (toJson true)) (pure none) (pure false)
-      (pure none)
+      (pure none) (pure none)
   · item_case (pure false) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
-      (pure none)
-  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson perm)) (pure false)
-      (pure none)
-  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (pure none)
+      (pure none) (pure none)
 
-private theorem ItemFacts_roundtrip_unused_hosted_of (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
-    (words : OriginalFacts)
+private theorem ItemFacts_roundtrip_unused_hosted_plain_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true menu target (some words)))
-      = .ok (ItemFacts.mk id item_type author_id published kind false true menu target (some words)) := by
-  rcases menu with _ | perm <;> cases target
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true (some menu) target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true (some menu) target none none) := by
+  cases target
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (pure none) (pure none)
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (pure none)
+
+private theorem ItemFacts_roundtrip_unused_hosted_plain_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true none target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true none target none (some tile)) := by
+  cases target
   · item_case (pure false) (fromJson? (toJson true)) (pure none) (pure false)
-      (some <$> fromJson? (toJson words))
+      (pure none) (fromJson? (toJson tile))
   · item_case (pure false) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
-  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson perm)) (pure false)
-      (some <$> fromJson? (toJson words))
-  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
+      (pure none) (fromJson? (toJson tile))
 
-private theorem ItemFacts_roundtrip_used_unhosted (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+private theorem ItemFacts_roundtrip_unused_hosted_plain_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (tile : String)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false menu target none))
-      = .ok (ItemFacts.mk id item_type author_id published kind true false menu target none) := by
-  rcases menu with _ | perm <;> cases target
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true (some menu) target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true (some menu) target none (some tile)) := by
+  cases target
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (pure none) (fromJson? (toJson tile))
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_unused_hosted_of_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true none target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true none target (some words) none) := by
+  cases target
+  · item_case (pure false) (fromJson? (toJson true)) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (pure false) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_unused_hosted_of_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true (some menu) target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true (some menu) target (some words) none) := by
+  cases target
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_unused_hosted_of_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true none target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true none target (some words) (some tile)) := by
+  cases target
+  · item_case (pure false) (fromJson? (toJson true)) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (pure false) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_unused_hosted_of_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind false true (some menu) target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind false true (some menu) target (some words) (some tile)) := by
+  cases target
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (pure false) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_used_unhosted_plain_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false none target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false none target none none) := by
+  cases target
   · item_case (fromJson? (toJson true)) (pure false) (pure none) (pure false)
-      (pure none)
+      (pure none) (pure none)
   · item_case (fromJson? (toJson true)) (pure false) (pure none) (fromJson? (toJson true))
-      (pure none)
-  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson perm)) (pure false)
-      (pure none)
-  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (pure none)
+      (pure none) (pure none)
 
-private theorem ItemFacts_roundtrip_used_unhosted_of (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
-    (words : OriginalFacts)
+private theorem ItemFacts_roundtrip_used_unhosted_plain_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false menu target (some words)))
-      = .ok (ItemFacts.mk id item_type author_id published kind true false menu target (some words)) := by
-  rcases menu with _ | perm <;> cases target
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false (some menu) target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false (some menu) target none none) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (pure false)
+      (pure none) (pure none)
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (pure none)
+
+private theorem ItemFacts_roundtrip_used_unhosted_plain_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false none target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false none target none (some tile)) := by
+  cases target
   · item_case (fromJson? (toJson true)) (pure false) (pure none) (pure false)
-      (some <$> fromJson? (toJson words))
+      (pure none) (fromJson? (toJson tile))
   · item_case (fromJson? (toJson true)) (pure false) (pure none) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
-  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson perm)) (pure false)
-      (some <$> fromJson? (toJson words))
-  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
+      (pure none) (fromJson? (toJson tile))
 
-private theorem ItemFacts_roundtrip_used_hosted (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
+private theorem ItemFacts_roundtrip_used_unhosted_plain_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (tile : String)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true menu target none))
-      = .ok (ItemFacts.mk id item_type author_id published kind true true menu target none) := by
-  rcases menu with _ | perm <;> cases target
-  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (pure false)
-      (pure none)
-  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
-      (pure none)
-  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson perm)) (pure false)
-      (pure none)
-  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (pure none)
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false (some menu) target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false (some menu) target none (some tile)) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (pure false)
+      (pure none) (fromJson? (toJson tile))
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (fromJson? (toJson tile))
 
-private theorem ItemFacts_roundtrip_used_hosted_of (id item_type author_id : String)
-    (published : Bool) (kind : Int) (menu : Option String) (target : Bool)
-    (words : OriginalFacts)
+private theorem ItemFacts_roundtrip_used_unhosted_of_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts)
     (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
-    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true menu target (some words)))
-      = .ok (ItemFacts.mk id item_type author_id published kind true true menu target (some words)) := by
-  rcases menu with _ | perm <;> cases target
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false none target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false none target (some words) none) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (pure false) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (fromJson? (toJson true)) (pure false) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_used_unhosted_of_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false (some menu) target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false (some menu) target (some words) none) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_used_unhosted_of_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false none target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false none target (some words) (some tile)) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (pure false) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (fromJson? (toJson true)) (pure false) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_used_unhosted_of_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true false (some menu) target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true false (some menu) target (some words) (some tile)) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (fromJson? (toJson true)) (pure false) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_used_hosted_plain_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true none target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true none target none none) := by
+  cases target
   · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (pure false)
-      (some <$> fromJson? (toJson words))
+      (pure none) (pure none)
   · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
-  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson perm)) (pure false)
-      (some <$> fromJson? (toJson words))
-  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson perm)) (fromJson? (toJson true))
-      (some <$> fromJson? (toJson words))
+      (pure none) (pure none)
+
+private theorem ItemFacts_roundtrip_used_hosted_plain_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true (some menu) target none none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true (some menu) target none none) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (pure none) (pure none)
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (pure none)
+
+private theorem ItemFacts_roundtrip_used_hosted_plain_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true none target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true none target none (some tile)) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (pure false)
+      (pure none) (fromJson? (toJson tile))
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
+      (pure none) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_used_hosted_plain_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true (some menu) target none (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true (some menu) target none (some tile)) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (pure none) (fromJson? (toJson tile))
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (pure none) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_used_hosted_of_untiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true none target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true none target (some words) none) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_used_hosted_of_untiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true (some menu) target (some words) none))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true (some menu) target (some words) none) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (pure none)
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (pure none)
+
+private theorem ItemFacts_roundtrip_used_hosted_of_tiled_unlinked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true none target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true none target (some words) (some tile)) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (pure none) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+
+private theorem ItemFacts_roundtrip_used_hosted_of_tiled_linked (id item_type author_id : String)
+    (published : Bool) (kind : Int) (menu : String) (target : Bool) (words : OriginalFacts) (tile : String)
+    (h0 : canonicalUuid id = .ok id) (h1 : canonicalUuid author_id = .ok author_id) :
+    fromJson? (toJson (ItemFacts.mk id item_type author_id published kind true true (some menu) target (some words) (some tile)))
+      = .ok (ItemFacts.mk id item_type author_id published kind true true (some menu) target (some words) (some tile)) := by
+  cases target
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (pure false)
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
+  · item_case (fromJson? (toJson true)) (fromJson? (toJson true)) (fromJson? (toJson menu)) (fromJson? (toJson true))
+      (some <$> fromJson? (toJson words)) (fromJson? (toJson tile))
 
 @[simp] private theorem ItemFacts_roundtrip (f : ItemFacts)
     (h0 : canonicalUuid f.id = .ok f.id)
     (h1 : canonicalUuid f.author_id = .ok f.author_id)
     : fromJson? (toJson f) = .ok f := by
   cases f with
-  | mk id item_type author_id published kind used host menu target original =>
-  cases used <;> cases host <;> rcases original with _ | words
-  · exact ItemFacts_roundtrip_unused_unhosted _ _ _ _ _ _ _ h0 h1
-  · exact ItemFacts_roundtrip_unused_unhosted_of _ _ _ _ _ _ _ _ h0 h1
-  · exact ItemFacts_roundtrip_unused_hosted _ _ _ _ _ _ _ h0 h1
-  · exact ItemFacts_roundtrip_unused_hosted_of _ _ _ _ _ _ _ _ h0 h1
-  · exact ItemFacts_roundtrip_used_unhosted _ _ _ _ _ _ _ h0 h1
-  · exact ItemFacts_roundtrip_used_unhosted_of _ _ _ _ _ _ _ _ h0 h1
-  · exact ItemFacts_roundtrip_used_hosted _ _ _ _ _ _ _ h0 h1
-  · exact ItemFacts_roundtrip_used_hosted_of _ _ _ _ _ _ _ _ h0 h1
+  | mk id item_type author_id published kind used host menu target original tile =>
+  cases used <;> cases host <;> rcases original with _ | words <;> rcases tile with _ | tile <;>
+    rcases menu with _ | menu
+  · exact ItemFacts_roundtrip_unused_unhosted_plain_untiled_unlinked _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_unhosted_plain_untiled_linked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_unhosted_plain_tiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_unhosted_plain_tiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_unhosted_of_untiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_unhosted_of_untiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_unhosted_of_tiled_unlinked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_unhosted_of_tiled_linked _ _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_plain_untiled_unlinked _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_plain_untiled_linked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_plain_tiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_plain_tiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_of_untiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_of_untiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_of_tiled_unlinked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_unused_hosted_of_tiled_linked _ _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_plain_untiled_unlinked _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_plain_untiled_linked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_plain_tiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_plain_tiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_of_untiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_of_untiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_of_tiled_unlinked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_unhosted_of_tiled_linked _ _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_plain_untiled_unlinked _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_plain_untiled_linked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_plain_tiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_plain_tiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_of_untiled_unlinked _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_of_untiled_linked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_of_tiled_unlinked _ _ _ _ _ _ _ _ h0 h1
+  · exact ItemFacts_roundtrip_used_hosted_of_tiled_linked _ _ _ _ _ _ _ _ _ h0 h1
 
 @[simp] private theorem stage_roundtrip (s : StageFacts) : fromJson? (toJson s) = .ok s := by
   cases s with

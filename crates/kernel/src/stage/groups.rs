@@ -321,6 +321,20 @@ pub fn describe_discard(review: &StageReview, key: &str, preview: &DiscardPrevie
             .map_or_else(|| id.to_string(), |t| (*t).to_string());
         out.push(format!("The staged item \u{201c}{title}\u{201d}"));
     }
+    if !preview.translations.is_empty() {
+        let translations: HashMap<Uuid, String> = review
+            .items
+            .iter()
+            .flat_map(|i| &i.translations)
+            .map(|t| (t.id, t.named()))
+            .collect();
+        for id in &preview.translations {
+            let named = translations
+                .get(id)
+                .map_or_else(|| id.to_string(), Clone::clone);
+            out.push(format!("The translation {named}"));
+        }
+    }
     for id in &preview.aliases {
         if format!("{URL_ALIAS}:{id}") == key {
             continue;
@@ -559,10 +573,15 @@ impl GroupKind for Deletions {
                     .then(|| items.get(d.key.as_str()).copied())
                     .flatten();
                 let mut takes_with: Vec<String> = d
-                    .takes_with_aliases
+                    .takes_with_translations
                     .iter()
-                    .map(|a| format!("The Live URL alias {}", a.path))
+                    .map(|t| format!("The translation {}", t.named()))
                     .collect();
+                takes_with.extend(
+                    d.takes_with_aliases
+                        .iter()
+                        .map(|a| format!("The Live URL alias {}", a.path)),
+                );
                 takes_with.extend(d.takes_with_menu_links.iter().map(|l| {
                     format!(
                         "The Live menu link \u{201c}{}\u{201d} to {}",

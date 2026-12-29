@@ -3306,6 +3306,7 @@ fn generate_seeds_media_items_that_own_their_files() {
             tags: 2,
             users: 2,
             media: 50,
+            tiles: 0,
             menu_links: 0,
             seed: 5,
             batch: 7,

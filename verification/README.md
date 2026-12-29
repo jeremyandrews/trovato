@@ -196,6 +196,16 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
     plugin answer or authorship reaches it
     (`no_other_grant_reaches_a_translation`). What the viewer may do with the
     original are facts the kernel gathers, by the same check on the original.
+13. **The tile rule** (BG15 part 13). Outside rendering, a tile item is decided
+    by the tile rule alone (`tile_decided_by_its_rule`). It is visible only to
+    the administrator or a holder of the permission the facts name
+    (`tile_permission`, the one that opens its site's tile screens where the
+    request is: `administer site tiles` on a hosted site's own host,
+    `administer site` elsewhere), and that permission is always one of those
+    two (`tile_visible_only_with_the_permission_here`, and `tile_visible_only_if`
+    whatever the host). A tile of another site names none and is closed to
+    everybody but the administrator. Which permission that is, is a fact the
+    kernel gathers.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.
@@ -635,7 +645,12 @@ the ones that stay with a kept one, and the menu links that move once what they
 hang under has. A `Uuid` is its 128 bit number, with the text the kernel writes
 for it, as paths and conflict keys are text; `item_of_path` is modeled with
 every form it reads. A `BTreeSet` is an ordered list without repeats. A
-conflict's label, which only a person reads, is left out.
+conflict's label, which only a person reads, is left out. A translation of an
+item the stage moves or deletes goes with it, so it has no step of its own: the
+model holds which item it is of and whether it was added or changed after the
+stage recorded that item's deletion (`translated_since`), which the loader reads
+from versions or times (`ItemDeletion::precedes` in
+`crates/kernel/src/stage/hosted.rs`, held by its unit tests and `hosted_items_test`).
 
 `apply` then runs the steps, one after another, over a small database: items
 (stage and revision), aliases (stage, site, path and source) and menu links
@@ -713,7 +728,8 @@ all of it.
 5. **Conflicts are complete** (`every_change_elsewhere_is_reported`). An item, an
    alias path or a config entity the stage changes and another stage changes
    too is reported, and so is one that changed on Live after it was staged: an
-   item with a pending revision or a recorded deletion, a recorded deletion of
+   item with a pending revision or a recorded deletion, a translation that a
+   recorded deletion of its item would take, a recorded deletion of
    an alias or menu link, and config. **And sound**
    (`every_reported_change_has_a_cause`): a report of either kind always names
    something changed elsewhere. The Rust means both; a change on Live in the

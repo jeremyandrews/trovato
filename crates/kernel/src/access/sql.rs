@@ -4,7 +4,8 @@
 //!
 //! Built from the same pieces the pure rule reads: the Kind step (content,
 //! the literal `item.kind = 0`, media, `item.kind = 5`, by the media rule
-//! of [`super::media`], and, apart, menu links, `item.kind = 7`, by the rule of
+//! of [`super::media`], tiles, `item.kind = 6`, by the tile rule of
+//! [`super::tile`], and, apart, menu links, `item.kind = 7`, by the rule of
 //! [`super::menu_link`]), step 2's Internal stage rule, step
 //! 4's published fast path and step 6's [`ROLE_GRANTS`], each
 //! grant read back from the viewer's permissions with
@@ -127,6 +128,7 @@ pub struct SiteRule {
     sql: String,
     content: String,
     media: Option<String>,
+    tile: Option<String>,
     link: Option<(String, bool)>,
     reads_author: bool,
     content_reads_author: bool,
@@ -151,6 +153,13 @@ impl SiteRule {
     /// decides media rows by this part alone, as the item check does.
     pub fn media_sql(&self) -> Option<&str> {
         self.media.as_deref()
+    }
+
+    /// The tile part alone (BG15 part 13): what the rule admits of tile rows,
+    /// `None` when it admits none. Like the media part, it is decided apart
+    /// from any group predicate, which governs content alone.
+    pub fn tile_sql(&self) -> Option<&str> {
+        self.tile.as_deref()
     }
 
     /// The menu link part, which [`Self::as_sql`] leaves out: what the rule
@@ -210,9 +219,10 @@ pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 /// For a row whose stage exists, no group governs and no plugin answers, it
 /// is true exactly when [`super::decide_item_access`] allows:
 ///
-/// - the Kind step: a row of any kind but content and media is refused
-///   (every allowing branch carries `item.kind = 0` or `item.kind = 5`), and a
-///   menu link is admitted by [`SiteRule::link_sql`] alone;
+/// - the Kind step: a row of any kind but content, media and tile is refused
+///   (every allowing branch carries `item.kind = 0`, `item.kind = 5` or
+///   `item.kind = 6`), and a menu link is admitted by [`SiteRule::link_sql`]
+///   alone;
 /// - step 2: an anonymous viewer is refused every Internal stage;
 /// - step 4: viewing a published item on a stage that is not Internal, with
 ///   `access content`;
@@ -228,6 +238,8 @@ pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 ///   refuses, and a gather listing media reads its page by the access scan
 ///   for a viewer who does not see every media item
 ///   (`gather::access::PagePath`).
+/// - the tile rule ([`super::tile::step_tile`]), for a tile row: every one
+///   to a holder of `administer site tiles` or `administer site`.
 pub fn site_rule_sql(
     viewer: &ViewerFacts,
     op: &str,
@@ -255,15 +267,28 @@ pub fn site_rule_sql(
             _ => (l, reads),
         }
     });
-    let sql = match (&media, content.as_str()) {
-        (None, _) => content.clone(),
-        (Some(m), "FALSE") => m.clone(),
-        (Some(m), c) => format!("({c} OR {m})"),
+    // The tile rule (BG15 part 13), with step 2 as for media.
+    let tile = tile_rule(viewer, op).map(|t| {
+        match (not_internal(internal_stages), viewer.authenticated) {
+            (Some(n), false) => format!("({n} AND {t})"),
+            _ => t,
+        }
+    });
+    let parts: Vec<&str> = std::iter::once(content.as_str())
+        .filter(|c| *c != "FALSE")
+        .chain(media.as_deref())
+        .chain(tile.as_deref())
+        .collect();
+    let sql = match parts.as_slice() {
+        [] => content.clone(),
+        [one] => (*one).to_string(),
+        many => format!("({})", many.join(" OR ")),
     };
     SiteRule {
         sql,
         content,
         media,
+        tile,
         link,
         reads_author: content_reads_author || media_reads_author,
         content_reads_author,
@@ -329,6 +354,16 @@ pub(super) fn content_rule(
         _ => allowed,
     };
     (sql, reads_author)
+}
+
+/// The tile rule ([`super::tile::step_tile`]) over the `item` row, for tile
+/// rows alone (the literal `item.kind = 6`): every tile row for a viewer who
+/// holds the permission that opens the tile screens here
+/// ([`crate::services::tile_edit::permission_here`]), for view, create, update
+/// and delete. `None` when it admits no row. It never reads the author placeholder.
+fn tile_rule(viewer: &ViewerFacts, op: &str) -> Option<String> {
+    (super::tile::TILE_OPERATIONS.contains(&op) && super::tile::manages_tiles_here(viewer))
+        .then(|| crate::content::kind::tile_predicate_qualified().to_string())
 }
 
 /// The media rule ([`super::media::step_media`]) over the `item` row, for
@@ -673,6 +708,68 @@ mod tests {
             site_rule_sql(&viewer(false, &["access content"]), "view", &[], "$3").content_sql(),
             "(item.kind = 0 AND item.status = 1)"
         );
+    }
+
+    /// The tile rule beside the others (BG15 part 13): every tile row for a
+    /// holder of the permission that opens the tile screens here, for view,
+    /// create, update and delete, never for anyone else, and never on an
+    /// Internal stage for the anonymous visitor. On the network host that is
+    /// `administer site`; on a hosted site's own host, `administer site tiles`.
+    #[tokio::test]
+    async fn the_tile_rule_on_a_sites_own_host_asks_for_administer_site_tiles() {
+        let site = crate::tenant_scope::Scope {
+            tenant: Uuid::from_u128(5),
+            network_host: false,
+        };
+        crate::tenant_scope::scope(site, async {
+            for op in ["view", "create", "update", "edit", "delete"] {
+                let rule = site_rule_sql(&viewer(true, &["administer site tiles"]), op, &[], "$3");
+                assert_eq!(rule.tile_sql(), Some("item.kind = 6"), "{op}");
+                let rule = site_rule_sql(&viewer(true, &["administer site"]), op, &[], "$3");
+                assert_eq!(rule.tile_sql(), None, "administer site {op}");
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn the_tile_rule_sits_beside_the_content_rule() {
+        // The network host: no scope.
+        for p in ["administer site"] {
+            for op in ["view", "create", "update", "edit", "delete"] {
+                let rule = site_rule_sql(&viewer(true, &[p]), op, &[], "$3");
+                assert_eq!(rule.tile_sql(), Some("item.kind = 6"), "{p} {op}");
+                assert!(
+                    rule.as_sql().contains("item.kind = 6"),
+                    "{p} {op}: {rule:?}"
+                );
+            }
+            let rule = site_rule_sql(&viewer(true, &[p]), "publish", &[], "$3");
+            assert_eq!(rule.tile_sql(), None, "{p}");
+        }
+        for perms in [
+            vec!["access content", "view any content"],
+            vec![
+                "administer content",
+                "edit any content",
+                "delete any content",
+            ],
+            vec!["administer media", "administer site tiles x"],
+            // A hosted site's own tile screens' permission, on the network host.
+            vec!["administer site tiles"],
+        ] {
+            for op in ["view", "update", "delete"] {
+                let rule = site_rule_sql(&viewer(true, &perms), op, &[], "$3");
+                assert_eq!(rule.tile_sql(), None, "{perms:?} {op}");
+                assert!(!rule.as_sql().contains("kind = 6"), "{perms:?} {op}");
+            }
+        }
+        // The anonymous visitor holding it is kept off an Internal stage.
+        let stage = Uuid::from_u128(77);
+        let rule = site_rule_sql(&viewer(false, &["administer site"]), "view", &[stage], "$3");
+        let tile = rule.tile_sql().unwrap_or_default();
+        assert!(tile.ends_with(" AND item.kind = 6)"), "{tile}");
+        assert!(tile.contains("item.stage_id"), "{tile}");
     }
 
     /// The media rule beside the content rule (BG15 part 4): its own

@@ -2,7 +2,8 @@
 
 Status: design and part plan (BG15a). Part 1, the item reference index
 (BG15b), part 2, the media kind and the published image rule (BG15ca and
-BG15cb), and part 18, the menu link kind (BG15s), are built, and so is every
+BG15cb), part 13, the tile kind and its types (BG15n), and part 18, the menu
+link kind (BG15s), are built, and so is every
 other part marked **Built** below; the rest is not yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
@@ -149,8 +150,9 @@ changed or were wrong are marked **changed**.
   be placed in two regions.
 - Tile types are fixed in kernel code (`render_tile_html` in
   `crates/kernel/src/services/tile.rs`): `custom_html`, `menu`,
-  `gather_query`, `language_switcher`, `user_login`, `search_form`, `chat`.
-  No plugin defines a tile type.
+  `gather_query`, `language_switcher`, `user_login`, `search_form`,
+  `section_menu` (B626, after this survey) and `chat`. No plugin defines a
+  tile type.
 - Visibility: `Tile::is_visible` and `path_matches` in
   `crates/kernel/src/models/tile.rs`, reading `paths`, `paths_exclude`,
   `roles`, `audience` and `item_types` out of untyped JSON on every call
@@ -678,17 +680,30 @@ per region.
   | Tile type | Renderer | Fields |
   |---|---|---|
   | `basic` (today `custom_html`) | `text` | `body` (TextLong with its text format) |
-  | `menu` | `menu` | `menu` (List of the site's menus), `depth` (Integer) |
-  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean) |
-  | `language_switcher` | `language_switcher` | `languages` (List of the network's languages; none for every one) |
+  | `menu` | `menu` | `menu` (Text, a menu's machine name), `display` (List of the standard and documentation displays) |
+  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean), `hide_title_when_empty` (Boolean), `spread` and `row` (Text, the JSON of the display override), `offset` (Integer, 0 to 4294967295, the most a gather skips) |
+  | `language_switcher` | `language_switcher` | `languages` (Text, one value per language code; none for every one) |
   | `user_login` | `user_login` | none |
-  | `search_form` | `search_form` | none |
+  | `search_form` | `search_form` | `search_label`, `search_placeholder` (Text) |
+  | `section_menu` | `section_menu` | `max_level` (Integer, 2 or 3), `min_sections` (Integer, 1 to 50) |
   | `chat` | `chat` | none |
+
+  Every tile type also has `title_heading` (List: `h2`, `h3`, `h4`, `none`),
+  the heading its title is drawn in. As built (BG15n), each field holds one
+  key of today's `config`, so no tile loses a setting when it moves:
+  `body` holds `body` and `format`, `menu` holds `menu_name`, `gather` holds
+  `query_id`, `search_label` and `search_placeholder` hold `label` and
+  `placeholder`, and every other field holds the key of its own name. The
+  menu tile has no `depth`: no tile reads one on `main`. The lists of a
+  site's menus and of the network's languages are Text fields checked on
+  every write (`settings.tile_value`, `content::tile_kind::check_values`),
+  since a List field's choices are fixed in its definition.
 
   A site adds fields to any tile type and adds tile types on the `text`
   renderer (a "promo" tile with an image `Media` field, a link and a body),
-  whose template is `elements/tile--{type}.html` with the default
-  `elements/tile.html`. Renderers stay kernel code; a plugin tile renderer is
+  whose template is `elements/tile--{type}.html`, which reads the item's
+  own fields as `tile.fields`; with no template the filtered body is drawn
+  as it is, as a `custom_html` tile's is today. Renderers stay kernel code; a plugin tile renderer is
   not part of this plan (none exists today).
 - **Placement is config**, a narrow table exported as
   `tile_placement.<machine_name>.yml`:
@@ -1074,8 +1089,12 @@ a theorem that a media item is never visible to a viewer without
 `access media overview`, `edit any media` or `administer media` unless an item
 using it is visible to that viewer or the viewer is its author
 (`media_visible_only_if`, built in BG15e), and a theorem that a tile
-is never visible outside rendering without `administer tiles`; the
-differential test covers them.
+is never visible outside rendering without `administer tiles`
+(`tile_visible_only_if`, built in BG15n, where `administer tiles` is the one
+permission that opens the site's tile screens where the request is on `main`:
+`administer site tiles` on a hosted site's own host, `administer site`
+elsewhere, `tile_visible_only_with_the_permission_here`); the differential
+test covers them.
 
 Per read path:
 
@@ -1722,7 +1741,7 @@ store), BG11u (stages for non content kinds).
 
 ### Tiles
 
-13. **Tile kind and tile types (BG15n).**
+13. **Tile kind and tile types (BG15n).** **Built.**
     Scope: kind 6; the seven tile types with their fields and renderers;
     `ItemService` for kind 6; the tile Kind rule (rendering and elsewhere);
     rendering a tile item as a new function beside today's;
@@ -1735,6 +1754,33 @@ store), BG11u (stages for non content kinds).
     are absent from BG11f's listings. Fails on `main`: no kind 6.
     **Split if needed**: the kind, its access rule and four tile types first;
     the other three types and `trovato generate` second.
+    As built, in one pull request, without the split: eight tile types, not
+    seven (`section_menu` came after this plan), with a field for every
+    config key a tile holds on `main` ([Shape](#shape)), each type naming its
+    renderer in `settings.tile.renderer` and `has_page` off. A type of one of
+    the eight names already there with another kind stops the migration with
+    a message naming it. `content::tile_kind` turns a tile item's fields into
+    the config a row of `tile` holds, and
+    `services::tile::render_tile_item_html` draws it through today's
+    renderers, so a tile item draws byte for byte what a tile of the same
+    config draws, old classes and template names included (`basic` is drawn
+    as `custom_html`); the machine name, id and region are the placement's
+    and are passed in. There is no `administer tiles`: outside rendering a
+    tile item is seen and changed by whoever may open the site's tile screens
+    where the request is, today: a holder of `administer site tiles` on a
+    hosted site's own host, of `administer site` elsewhere, read into the
+    access facts as `tile_permission` the way a menu link reads
+    `menu_permission` (`access::tile`, the SQL site rule, and the Lean
+    theorems `tile_visible_only_if` and
+    `tile_visible_only_with_the_permission_here`). A tile item's
+    translations are held to the same field checks as its own values. Values no constraint can judge (a text format
+    that exists, a spread that parses, a language code) are a field's
+    `settings.tile_value`, judged with the other field checks on every write
+    path. Tile items are Live only for now (`LiveOnly`, as every kind but
+    content), and `/item/{id}` answers 404 for one whoever asks. The Pagefind
+    export, the dashboard's own content and the unpublished count already
+    read `kind = 0` (BG11 part 5b). Publishing a tile item still needs `publish
+    content`, as for any item.
     Waits on: BG11b, BG11f, BG11g. Unblocks: BG15o.
 
 14. **Placement and typed conditions (BG15o).**

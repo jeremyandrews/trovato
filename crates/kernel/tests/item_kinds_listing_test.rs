@@ -5,8 +5,8 @@
 //! items only unless it asks for another kind.
 //!
 //! Each test seeds one type of every kind (`content`, `comment`, `tag`,
-//! `form`, `profile`, `media` since BG15 part 2a and `translation` since
-//! BG167) through `ItemType`,
+//! `form`, `profile`, `media` since BG15 part 2a, `tile` since BG15 part 13
+//! and `translation` since BG167) through `ItemType`,
 //! each with a published, promoted item and an unpublished one, and runs a
 //! listing over them. Titles carry the
 //! test's own stamp, so another file's items never decide an assertion.
@@ -33,13 +33,14 @@ use trovato_kernel::routes::feed::build_feed_router;
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
 use uuid::Uuid;
 
-const KINDS: [&str; 7] = [
+const KINDS: [&str; 8] = [
     "content",
     "comment",
     "tag",
     "form",
     "profile",
     "media",
+    "tile",
     "translation",
 ];
 
@@ -191,7 +192,8 @@ async fn insert_item_on(
 }
 
 /// The settings of the seeded type of `kind`: no fields, moderated; a media
-/// type also names its source and the source field it needs (BG15 part 2a).
+/// type also names its source and the source field it needs (BG15 part 2a),
+/// and a tile type its renderer (BG15 part 13).
 fn settings_of(kind: &str) -> Value {
     if kind == "media" {
         return json!({
@@ -199,6 +201,10 @@ fn settings_of(kind: &str) -> Value {
             "media": { "source": "file", "source_field": "file" },
             "moderation": true
         });
+    }
+    // A tile type names its renderer (BG15 part 13).
+    if kind == "tile" {
+        return json!({ "fields": [], "tile": { "renderer": "text" }, "moderation": true });
     }
     json!({ "fields": [], "moderation": true })
 }
@@ -1968,8 +1974,10 @@ fn an_item_of_another_kind_has_no_page() {
     });
 }
 
-/// The JSON address returns a media item to whoever may see it, as before,
-/// and nobody a form item, nor a tag or profile with no page to go to.
+/// The JSON address returns a media item to whoever may see it, as before, a
+/// tile item to who may open the tile screens (here the administrator alone,
+/// BG15 part 13), and nobody a form item, nor a tag or profile with no page to
+/// go to.
 #[test]
 fn the_json_address_returns_media_and_no_other_kind() {
     run_test(async {
@@ -1988,7 +1996,10 @@ fn the_json_address_returns_media_and_no_other_kind() {
                 for id in [live, draft] {
                     let (status, _, body) =
                         answer(app, cookies, &format!("/api/v1/item/{id}")).await;
-                    let expect = if kind == "media" && !cookies.is_empty() {
+                    let manages_tiles = who == "an administrator";
+                    let expect = if (kind == "media" && !cookies.is_empty())
+                        || (kind == "tile" && manages_tiles)
+                    {
                         StatusCode::OK
                     } else {
                         StatusCode::NOT_FOUND
