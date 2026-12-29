@@ -57,8 +57,8 @@ struct PluginRow {
     status: String,
     is_installed: bool,
     /// Installed and set up (enabled at least once since it was installed or
-    /// last uninstalled, or holding applied migrations): something to
-    /// uninstall, so a disabled one offers Uninstall.
+    /// last uninstalled, or holding applied migrations or permissions):
+    /// something to uninstall, so a disabled one offers Uninstall.
     set_up: bool,
     default_enabled: bool,
     /// The manifest grants `raw_sql`; the listing marks it.
@@ -182,6 +182,17 @@ fn dropped_declarations(state: &AppState) -> Vec<DroppedDeclaration> {
                 reason: r.reason.clone(),
             }),
     );
+    dropped.extend(
+        state
+            .plugin_permissions()
+            .rejections()
+            .iter()
+            .map(|r| DroppedDeclaration {
+                plugin: r.plugin.clone(),
+                declaration: format!("permission {}", r.name),
+                reason: r.reason.clone(),
+            }),
+    );
     // The plugin routes the router skipped: at a kernel path, under a kernel
     // reserved prefix (B364), or beside a gather, network wide or on a site.
     let skips = state.plugin_route_skips();
@@ -220,17 +231,18 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     };
     let status_map: std::collections::HashMap<String, &status::PluginStatus> =
         statuses.iter().map(|s| (s.name.clone(), s)).collect();
-    let migrated: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT DISTINCT plugin FROM plugin_migration")
-            .fetch_all(state.db())
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "failed to read the plugins' applied migrations");
-                Vec::new()
-            })
-            .into_iter()
-            .collect();
-    let set_up = |s: &status::PluginStatus| s.tap_install_called || migrated.contains(&s.name);
+    let holding: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT plugin FROM plugin_migration UNION SELECT plugin FROM plugin_permission",
+    )
+    .fetch_all(state.db())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to read the plugins' migrations and permissions");
+        Vec::new()
+    })
+    .into_iter()
+    .collect();
+    let set_up = |s: &status::PluginStatus| s.tap_install_called || holding.contains(&s.name);
 
     let live_tools = state.plugin_tools().live_names_by_plugin();
     let mut rows: Vec<PluginRow> = Vec::new();
