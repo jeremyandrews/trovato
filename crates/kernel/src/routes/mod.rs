@@ -50,6 +50,7 @@ pub mod admin_text_format;
 pub mod admin_theme_images;
 pub mod admin_timers;
 pub mod admin_translation;
+mod admin_type_rules;
 pub mod admin_user;
 pub mod admin_webhook;
 pub mod admin_who_can;

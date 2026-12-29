@@ -221,6 +221,14 @@ pub(super) async fn item_refusal(
     )
 }
 
+/// A stored type as config holds it: without the record of what a plugin
+/// last declared ([`crate::content::declared`]), which is the kernel's
+/// bookkeeping and never leaves the database.
+fn config_item_type(mut item_type: ItemType) -> ItemType {
+    crate::content::declared::strip_type_settings(&mut item_type.settings);
+    item_type
+}
+
 impl DirectConfigStorage {
     /// What the import running now brings.
     fn coming(&self) -> std::sync::MutexGuard<'_, ComingItems> {
@@ -637,7 +645,7 @@ impl DirectConfigStorage {
 
     async fn load_item_type(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let item_type = ItemType::find_by_type(&self.pool, id).await?;
-        Ok(item_type.map(ConfigEntity::ItemType))
+        Ok(item_type.map(config_item_type).map(ConfigEntity::ItemType))
     }
 
     async fn save_item_type(&self, item_type: &ItemType) -> Result<()> {
@@ -680,7 +688,7 @@ impl DirectConfigStorage {
             kind: item_type.kind.clone(),
         };
 
-        ItemType::upsert(&self.pool, input).await?;
+        ItemType::import_replace(&self.pool, input).await?;
         Ok(())
     }
 
@@ -708,6 +716,7 @@ impl DirectConfigStorage {
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
             .filter(|t| !crate::content::kind::is_kernels_own(&t.kind))
+            .map(config_item_type)
             .map(ConfigEntity::ItemType)
             .collect();
 
