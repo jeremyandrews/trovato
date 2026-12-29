@@ -136,6 +136,8 @@ fn row_facts(id: u64, visible: bool, admin: bool) -> AccessFacts {
             kind: if !visible && id % 2 == 1 { 2 } else { 0 },
             used_by_viewable: false,
             host_viewable: false,
+            tag_owned: false,
+            owner_permission: false,
             menu_permission: None,
             target_viewable: false,
             original: None,

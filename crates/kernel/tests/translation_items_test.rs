@@ -901,7 +901,16 @@ fn the_upgrade_stops_at_what_it_cannot_take() {
                 .await
                 .expect("rename the type");
             migrate(pool, None).await.expect("the upgrade goes on");
-            assert_eq!(row().await, before, "{label}");
+            // Every value the row held, kept: a migration that sorts later may
+            // add a column of its own.
+            let after = row().await;
+            let kept: serde_json::Map<String, Value> = before
+                .as_object()
+                .expect("a row")
+                .keys()
+                .map(|k| (k.clone(), after[k].clone()))
+                .collect();
+            assert_eq!(Value::Object(kept), before, "{label}");
             let of: String = sqlx::query_scalar("SELECT type FROM item WHERE id = $1")
                 .bind(item)
                 .fetch_one(pool)

@@ -21,7 +21,7 @@
 //! `max_length` and a plugin's new `pattern` on the same field both survive.
 //!
 //! One setting of a field the type has is the site's alone: how much of it is
-//! translated ([`TRANSLATABLE`]). A plugin that declares it anew would hide
+//! translated (`settings.translatable`). A plugin that declares it anew would hide
 //! what translations hold, so its value is for a field the type lacks.
 //!
 //! The first boot after this rule arrived has no record. A value that differs

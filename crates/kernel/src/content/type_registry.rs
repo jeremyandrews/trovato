@@ -934,7 +934,7 @@ impl ContentTypeRegistry {
     }
 
     /// List all content types: every type an editor makes items of. The
-    /// comment type is none, nor is the menu link type or the translation type,
+    /// comment type is none, nor are the tag, menu link and translation types,
     /// nor a tile type (BG15 part 13), drawn in regions; each is found by its
     /// name ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {

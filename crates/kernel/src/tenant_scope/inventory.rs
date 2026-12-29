@@ -583,6 +583,17 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
+        name: "item_tag_parent",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists {
+            site_tagged: true,
+            kernel_written: true,
+            ..Lists::NONE
+        },
+    },
+    TableEntry {
         name: "item_type",
         kind: TableKind::Operator,
         export: ExportKey::CatalogueHash,
@@ -1264,6 +1275,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_reference",
     "item_revision",
     "item_tag_index",
+    "item_tag_parent",
     "item_unique",
     "lens_config",
     "locale_string",
@@ -1736,8 +1748,8 @@ mod tests {
         // beside `menu_link`; `write_probe` is an operator
         // table; `ai_provider_key` (B607) is a both table. `file_reference`
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9; so did
-        // `item_translation` with BG167.
-        assert_eq!(count(TableKind::Site), 89);
+        // `item_translation` with BG167. `item_tag_parent` (BG11 part 12) is a site table.
+        assert_eq!(count(TableKind::Site), 90);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 19);
         assert_eq!(count(TableKind::Fixture), 10);

@@ -206,7 +206,8 @@ pub const PER_SITE_VIEWS: &[&str] = &["comment", "item_translation"];
 /// the `group-api` host interface, which answers per site. The unique field
 /// claims (`item_unique`, BG11p4) and the item reference index
 /// (`item_reference`, BG15b) are keyed by their site and written only by the
-/// kernel's item writes, as are the tag index (`item_tag_index`) and the
+/// kernel's item writes, as are the tag index (`item_tag_index`), the tag
+/// parents (`item_tag_parent`, BG11 part 12) and the
 /// counts (`item_aggregate`, whose keys name their site's subjects and which
 /// has no `tenant_id`, so a plugin's SQL over it is refused on a site host).
 /// The site theme tables (`site_theme_revision`, `site_theme_live`, themes
@@ -231,6 +232,7 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
     "item_unique",
     "item_reference",
     "item_tag_index",
+    "item_tag_parent",
     "item_aggregate",
 ];
 
@@ -276,6 +278,7 @@ pub fn is_refused_on_site_host(table: &str) -> bool {
 /// Kernel tables keyed by site that only the kernel changes:
 /// the unique field claims (`item_unique`, BG11p4) and the item reference
 /// index (`item_reference`, BG15b), the tag index and the counts (BG11p7),
+/// the tag parents (`item_tag_parent`, BG11p12),
 /// and the site theme (`site_theme_revision`, `site_theme_live`, themes
 /// part (o1)), which only its store writes.
 /// A plugin's structured call over them
@@ -284,6 +287,7 @@ pub const KERNEL_WRITTEN_TABLES: &[&str] = &[
     "item_unique",
     "item_reference",
     "item_tag_index",
+    "item_tag_parent",
     "item_aggregate",
     "site_theme_revision",
     "site_theme_live",
