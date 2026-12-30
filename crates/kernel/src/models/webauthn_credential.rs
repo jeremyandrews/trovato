@@ -211,7 +211,10 @@ impl WebauthnCredential {
     }
 
     /// All credentials for an account, newest first.
-    pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<Self>> {
+    pub async fn list_for_user<'e, E: sqlx::PgExecutor<'e>>(
+        pool: E,
+        user_id: Uuid,
+    ) -> Result<Vec<Self>> {
         sqlx::query_as::<_, WebauthnCredential>(
             "SELECT * FROM webauthn_credentials WHERE user_id = $1 ORDER BY created_at DESC",
         )
@@ -334,6 +337,19 @@ impl WebauthnCredential {
             .await
             .context("failed to delete webauthn credential")?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Remove every credential of an account, in the caller's transaction.
+    /// Returns the ids of the rows removed.
+    pub async fn delete_all_for_user<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        user_id: Uuid,
+    ) -> Result<Vec<Uuid>> {
+        sqlx::query_scalar("DELETE FROM webauthn_credentials WHERE user_id = $1 RETURNING id")
+            .bind(user_id)
+            .fetch_all(executor)
+            .await
+            .context("failed to delete an account's webauthn credentials")
     }
 
     /// Deserialize the authoritative blob back into a `Passkey`.

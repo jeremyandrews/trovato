@@ -202,7 +202,7 @@ shows on the next page load; one asked for without its current version goes out
 `no-cache`.
 
 A plugin's database writes go through the kernel too. When a plugin writes to
-`item`, `item_revision` or `item_translation`, with a structured call or with
+`item` or `item_revision`, with a structured call or with
 its own SQL, the server that ran the write drops its cached items before the call returns, and the kernel bumps the items counter so every other server drops its
 cached items within a quarter of a second. So Ritrovo's editorial screen,
 which moves a conference to another stage with its own SQL through the `db` host

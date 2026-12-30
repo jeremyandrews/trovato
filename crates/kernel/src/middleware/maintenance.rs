@@ -86,13 +86,13 @@ pub async fn check_maintenance(
 ) -> Response {
     // A disabled site first (hosted tenancy part 8): its own 503, for all
     // but its members, whatever the site wide mode.
+    let path = super::path_alias::without_language_prefix(&state, request.uri().path());
     if let Some(refused) =
-        crate::middleware::tenant::refuse_on_disabled_site(&state, &session, request.uri().path())
-            .await
+        crate::middleware::tenant::refuse_on_disabled_site(&state, &session, &path).await
     {
         return refused;
     }
-    if is_exempt(request.uri().path()) {
+    if is_exempt(&path) {
         return next.run(request).await;
     }
     let on = SiteConfig::get(state.db(), MAINTENANCE_MODE_KEY)

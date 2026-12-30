@@ -255,15 +255,79 @@ fn all<'a>(kept: &'a [Value], field: &'a str) -> impl Iterator<Item = (&'a Value
     })
 }
 
+/// The translations an undo's record of a deleted item keeps as rows, as the
+/// records did before translations were items; those of a language that
+/// `kept` has as an item left out.
+pub(crate) fn rows_of_an_older_record(before: &Value, kept: &[Value]) -> Vec<Value> {
+    let rows = before.get("translations").and_then(Value::as_array);
+    rows.into_iter()
+        .flatten()
+        .filter(|row| {
+            let language = row.get("language").and_then(Value::as_str);
+            !kept.iter().any(|k| at(k, "language") == language)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Make items of `rows` ([`rows_of_an_older_record`]) beside their original
+/// `item`, which is there already, by the function that moved the table's
+/// (`translation_into_item`): the original's stage and site, one version, and
+/// the files and references the words hold.
+pub(crate) async fn restore_rows(
+    conn: &mut PgConnection,
+    item: Uuid,
+    item_type: &str,
+    rows: &[Value],
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let definitions =
+        crate::content::file_refs::load_item_field_definitions(conn, item, item_type).await?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let made: (Uuid, Value) = sqlx::query_as(
+            "WITH made AS MATERIALIZED ( \
+                 SELECT translation_into_item($1, r.language, r.title, r.fields, r.created, \
+                        r.changed, COALESCE(r.machine_draft, FALSE), $3) AS id \
+                 FROM jsonb_to_record($2) AS r(language TEXT, title TEXT, fields JSONB, \
+                      created BIGINT, changed BIGINT, machine_draft BOOLEAN)) \
+             SELECT id, COALESCE($2 -> 'fields', '{}') FROM made",
+        )
+        .bind(item)
+        .bind(row)
+        .bind(chrono::Utc::now().timestamp())
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to put a deleted item's translation back")?;
+        let (id, fields) = made;
+        let refs = crate::content::file_refs::extract_file_references(&fields, &definitions);
+        if !refs.ids.is_empty() || !refs.uris.is_empty() {
+            let row = crate::content::item_write::ItemRow {
+                id,
+                item_type,
+                fields: &fields,
+            };
+            crate::content::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None)
+                .await?;
+        }
+        ids.push(id);
+    }
+    crate::content::references::rewrite(conn, &ids, false).await
+}
+
 /// Refuse to put back `kept` when a row of one is there again, or when the site
 /// no longer has the language one is written in: the words would have nowhere
-/// to go, and none are left out without a word. Nothing is written before it.
+/// to go, and none are left out without a word. `rows` are the translations an
+/// older record keeps as rows. Nothing is written before it.
 pub(crate) async fn refuse_unless_restorable(
     conn: &mut PgConnection,
     title: &str,
     kept: &[Value],
+    rows: &[Value],
 ) -> Result<()> {
-    if kept.is_empty() {
+    if kept.is_empty() && rows.is_empty() {
         return Ok(());
     }
     let ids: Vec<Uuid> = kept.iter().filter_map(|k| uuid_at(k, "id")).collect();
@@ -278,7 +342,12 @@ pub(crate) async fn refuse_unless_restorable(
              publish cannot be undone. Nothing was changed."
         )));
     }
-    let languages: Vec<&str> = kept.iter().filter_map(|k| at(k, "language")).collect();
+    let row_language = |row| Value::get(row, "language").and_then(Value::as_str);
+    let languages: Vec<&str> = kept
+        .iter()
+        .filter_map(|k| at(k, "language"))
+        .chain(rows.iter().filter_map(row_language))
+        .collect();
     let gone: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT w.id FROM unnest($1::text[]) AS w(id) \
          WHERE NOT EXISTS (SELECT 1 FROM language l WHERE l.id = w.id) ORDER BY w.id",

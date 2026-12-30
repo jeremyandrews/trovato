@@ -34,6 +34,8 @@ const USER_CANCEL_FORM_ID: &str = "user_cancel_form";
 /// The form that clears an account's sign in lock: on the account's page,
 /// and once on the list, for the button of every locked row.
 const USER_UNLOCK_FORM_ID: &str = "user_unlock_form";
+/// The form that takes an account's second factor off.
+const USER_FACTOR_FORM_ID: &str = "user_second_factor_reset_form";
 /// The form that mails an account of a site a password reset.
 const USER_RESET_FORM_ID: &str = "user_password_reset_form";
 /// The add and edit role form.
@@ -112,6 +114,8 @@ struct RoleRow {
     permissions: usize,
     /// Whether the role gives every permission.
     is_admin: bool,
+    /// Whether whoever holds it must have a second factor.
+    requires_second_factor: bool,
     /// Whether this is one of the two roles the kernel depends on by id, or
     /// on a site's own host one of the roles every site has.
     built_in: bool,
@@ -532,7 +536,7 @@ async fn render_user_form(
     context.insert("path", &path);
     if let Some(id) = editing {
         if let Err(response) =
-            add_sign_in_card(state, session, &viewer, &text, id, &mut context).await
+            add_sign_in_card(state, session, &viewer, &text, actor, id, &mut context).await
         {
             return response;
         }
@@ -552,13 +556,15 @@ async fn render_user_form(
 }
 
 /// Put the "Sign in" card of the account `id` in `context`: until when its
-/// sign in is locked, with the form that unlocks it, and on a site's own host
-/// the form that mails it a password reset.
+/// sign in is locked, with the form that unlocks it, on a site's own host the
+/// form that mails it a password reset, and for an account with a second
+/// factor or passkeys the form that takes them off.
 async fn add_sign_in_card(
     state: &AppState,
     session: &Session,
     viewer: &crate::tap::UserContext,
     text: &super::admin_nav::AdminText,
+    actor: &User,
     id: uuid::Uuid,
     context: &mut tera::Context,
 ) -> Result<(), Response> {
@@ -602,6 +608,69 @@ async fn add_sign_in_card(
         let html = admin_form::render_in(state, session, viewer, text, form, &[]).await?;
         context.insert("reset_form", &html);
     }
+    // One's own is turned off at `/user/two-factor`, with a code.
+    if actor.id != id {
+        add_factor_reset(state, session, viewer, text, id, context).await?;
+    }
+    Ok(())
+}
+
+/// Put the form that takes the second factor off the account `id` in
+/// `context`, when there is something to take.
+async fn add_factor_reset(
+    state: &AppState,
+    session: &Session,
+    viewer: &crate::tap::UserContext,
+    text: &super::admin_nav::AdminText,
+    id: uuid::Uuid,
+    context: &mut tera::Context,
+) -> Result<(), Response> {
+    let failed = |e: anyhow::Error| {
+        tracing::error!(error = %e, user_id = %id, "failed to read an account's second factor");
+        render_server_error("Could not read how this account signs in.")
+    };
+    let factor = crate::services::second_factor::is_on(state.db(), id)
+        .await
+        .map_err(failed)?;
+    let passkeys =
+        crate::models::webauthn_credential::WebauthnCredential::count_for_user(state.db(), id)
+            .await
+            .map_err(failed)?;
+    if !factor && passkeys == 0 {
+        return Ok(());
+    }
+    let mut form = crate::form::Form::new(USER_FACTOR_FORM_ID)
+        .action(format!("/admin/people/{id}/second-factor/reset"));
+    if !factor {
+        // Only passkeys: removing them is all there is to ask.
+        form = form.element("remove_passkeys", FormElement::hidden().default_value("1"));
+    } else if passkeys > 0 {
+        form = form.element(
+            "remove_passkeys",
+            FormElement::checkbox()
+                .title("Remove their passkeys too")
+                .description(
+                    "For a lost or stolen device. Without a password or another way in, they \
+                     need a password reset before they can sign in again.",
+                )
+                .default_value(false)
+                .weight(0),
+        );
+    }
+    let form = form.element(
+        "op",
+        FormElement::submit(if factor {
+            "Reset second factor"
+        } else {
+            "Remove passkeys"
+        })
+        .attribute("class", "button--danger")
+        .weight(10),
+    );
+    let html = admin_form::render_in(state, session, viewer, text, form, &[]).await?;
+    context.insert("factor_form", &html);
+    context.insert("has_factor", &factor);
+    context.insert("passkey_count", &passkeys);
     Ok(())
 }
 
@@ -1561,6 +1630,51 @@ async fn send_password_reset(
     Redirect::to(&format!("/admin/people/{user_id}/edit")).into_response()
 }
 
+/// Take an account's second factor off, and its passkeys when asked.
+///
+/// POST /admin/people/{id}/second-factor/reset
+async fn reset_second_factor(
+    State(state): State<AppState>,
+    session: Session,
+    Path(user_id): Path<uuid::Uuid>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let posted = PostedForm(pairs);
+    let (actor, form_state) =
+        match account_action(&state, &session, &posted, USER_FACTOR_FORM_ID).await {
+            Ok(checked) => checked,
+            Err(response) => return response,
+        };
+    let input = serde_json::json!({
+        "id": user_id,
+        "remove_passkeys": posted.get("remove_passkeys").is_some(),
+    });
+    let tool = crate::tools::user_ops::USER_SECOND_FACTOR_RESET;
+    let output = match web_tool::run(&state, actor.id, tool, input).await {
+        Ok(output) => output,
+        Err(e) => {
+            return web_tool::refusal(
+                &e,
+                "You may not reset the second factor of an account holding permissions you do not.",
+            );
+        }
+    };
+    admin_form::submitted(&state, &actor, &form_state, &posted).await;
+    let name = account_name(&state, user_id).await;
+    let passkeys = output["passkeys_removed"].as_u64().unwrap_or(0) > 0;
+    let said = match (output["had_factor"] == true, passkeys) {
+        (true, false) => "The second factor of {name} was reset and their sessions ended.",
+        (true, true) => {
+            "The second factor and the passkeys of {name} were removed and their sessions ended."
+        }
+        (false, true) => "The passkeys of {name} were removed and their sessions ended.",
+        (false, false) => "{name} has no second factor. Nothing was changed.",
+    };
+    let notice = words(&state, Some(&actor), said, &[("name", &name)]).await;
+    let _ = session.insert(PEOPLE_NOTICE_KEY, notice).await;
+    Redirect::to(&format!("/admin/people/{user_id}/edit")).into_response()
+}
+
 /// Who posted `form_id`, one of the forms that act on an account at once,
 /// and its checked state; or the refusal.
 async fn account_action(
@@ -1998,6 +2112,10 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
                 let built_in = role.id == ANONYMOUS_ROLE_ID || role.id == AUTHENTICATED_ROLE_ID;
                 (built_in, true, None)
             };
+            let kept = kept.or_else(|| {
+                (role.requires_second_factor && !built_in && !role_ops::may_set_factor(&authority))
+                    .then_some("requires_factor")
+            });
             RoleRow {
                 id: role.id,
                 permissions_url: permissions_url(role.id),
@@ -2006,9 +2124,10 @@ async fn list_roles(State(state): State<AppState>, session: Session) -> Response
                 members: role.members,
                 permissions: role.permissions.len(),
                 is_admin: role.is_admin.unwrap_or(false),
+                requires_second_factor: role.requires_second_factor,
                 built_in,
                 can_edit,
-                can_delete: !built_in && can_edit,
+                can_delete: !built_in && can_edit && kept != Some("requires_factor"),
                 kept,
             }
         })
@@ -2056,6 +2175,79 @@ fn machine_name_element(editing: bool, machine_name: &str, shown: &str, note: &s
     }
 }
 
+/// The second factor setting as the role form shows it (B353).
+#[derive(Debug, Clone, Copy)]
+enum FactorBox {
+    /// The role is `anonymous`, which nobody signs in as: no box.
+    Absent,
+    /// The person may change it. `shown` is what is stored, carried by the
+    /// form, so that one opened before somebody else changed the setting does
+    /// not change it back.
+    Open { ticked: bool, shown: bool },
+    /// They may not: it shows what is stored.
+    Shut(bool),
+}
+
+impl FactorBox {
+    /// The box of a role for `authority`: `role`, or a new one.
+    fn of(authority: &Authority, role: Option<&crate::models::Role>) -> Self {
+        let stored = role.is_some_and(crate::models::Role::requires_factor);
+        if role.is_some_and(role_ops::is_anonymous) {
+            Self::Absent
+        } else if role_ops::may_set_factor(authority) {
+            Self::Open {
+                ticked: stored,
+                shown: stored,
+            }
+        } else {
+            Self::Shut(stored)
+        }
+    }
+
+    /// What a submission changes it to: nothing, unless the person may change
+    /// it and did.
+    fn posted(self, posted: &PostedForm) -> Option<bool> {
+        let Self::Open { shown, .. } = self else {
+            return None;
+        };
+        let ticked = posted.contains(REQUIRES_FACTOR);
+        let shown = posted.get(FACTOR_SHOWN).map_or(shown, |was| was == "1");
+        (ticked != shown).then_some(ticked)
+    }
+
+    /// The box again after a refused submission, as it was sent.
+    fn resent(self, posted: Option<bool>) -> Self {
+        match (self, posted) {
+            (Self::Open { shown, .. }, Some(ticked)) => Self::Open { ticked, shown },
+            (kept, _) => kept,
+        }
+    }
+
+    fn element(self) -> Option<FormElement> {
+        let (ticked, shut) = match self {
+            Self::Absent => return None,
+            Self::Open { ticked, .. } => (ticked, false),
+            Self::Shut(ticked) => (ticked, true),
+        };
+        let element = FormElement::checkbox()
+            .title("Requires a second factor")
+            .description(
+                "Applies the next time each person signs in. People signed in now are not \
+                 affected until then.",
+            )
+            .default_value(ticked)
+            .weight(3);
+        Some(if shut { element.disabled() } else { element })
+    }
+}
+
+/// The input of the second factor setting.
+const REQUIRES_FACTOR: &str = "requires_second_factor";
+
+/// The hidden input that says what [`REQUIRES_FACTOR`] was when the form was
+/// opened.
+const FACTOR_SHOWN: &str = "requires_second_factor_shown";
+
 /// The add and edit role form, showing `name`. `editing` is the role being
 /// edited, `None` on the add form; `cancel` is the Cancel link beside the
 /// button.
@@ -2063,6 +2255,7 @@ fn role_form(
     editing: Option<uuid::Uuid>,
     name: &str,
     is_admin: bool,
+    factor: FactorBox,
     machine_name: &str,
     machine_words: (&str, &str),
     cancel: String,
@@ -2111,6 +2304,17 @@ fn role_form(
                 .weight(2),
         )
     };
+    let form = match factor.element() {
+        Some(element) => form.element(REQUIRES_FACTOR, element),
+        None => form,
+    };
+    let form = match factor {
+        FactorBox::Open { shown, .. } => form.element(
+            FACTOR_SHOWN,
+            FormElement::hidden().default_value(if shown { "1" } else { "0" }),
+        ),
+        FactorBox::Absent | FactorBox::Shut(_) => form,
+    };
     form.element(
         "op",
         FormElement::submit(if editing.is_some() {
@@ -2124,7 +2328,7 @@ fn role_form(
 }
 
 /// The add or edit role page (`editing` the role edited), its form showing
-/// `name` and `errors`. The edit page lists the role's permissions under it. On the edit
+/// `name`, the every permission and second factor settings, and `errors`. The edit page lists the role's permissions under it. On the edit
 /// page `machine_name` is the stored one, never what was posted.
 async fn render_role_form(
     state: &AppState,
@@ -2132,7 +2336,7 @@ async fn render_role_form(
     actor: &User,
     editing: Option<uuid::Uuid>,
     name: &str,
-    is_admin: bool,
+    (is_admin, factor): (bool, FactorBox),
     machine_name: &str,
     errors: &[ValidationError],
 ) -> Response {
@@ -2164,6 +2368,7 @@ async fn render_role_form(
             editing,
             name,
             is_admin,
+            factor,
             machine_name,
             (&shown, &note),
             cancel,
@@ -2179,6 +2384,16 @@ async fn render_role_form(
     context.insert("form", &form_html);
     context.insert("editing", &editing.is_some());
     context.insert("role_name", name);
+    if !matches!(factor, FactorBox::Absent) {
+        // What people can set up here, when it is not everything.
+        let factors = match role_ops::FactorSetup::here(state) {
+            role_ops::FactorSetup::App => None,
+            role_ops::FactorSetup::PasskeysOnly => Some("passkeys_only"),
+            role_ops::FactorSetup::Impossible => Some("impossible"),
+        };
+        context.insert("factor_warning", &factors);
+        context.insert("factor_shut", &matches!(factor, FactorBox::Shut(_)));
+    }
     if let Some(id) = editing {
         let permissions = state.roles().get_permissions(id).await.unwrap_or_default();
         context.insert("role_permissions", &permissions);
@@ -2203,7 +2418,15 @@ async fn add_role_form(State(state): State<AppState>, session: Session) -> Respo
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    render_role_form(&state, &session, &user, None, "", false, "", &[]).await
+    let factor = match Authority::of(&state, &user).await {
+        Ok(authority) => FactorBox::of(&authority, None),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the permissions of the person adding a role");
+            return render_server_error("Failed to load the form.");
+        }
+    };
+    let settings = (false, factor);
+    render_role_form(&state, &session, &user, None, "", settings, "", &[]).await
 }
 
 /// Handle add role form submission.
@@ -2224,8 +2447,24 @@ async fn add_role_submit(
     // The machine name is typed, or made from the label when left empty.
     let machine_name = role_ops::new_machine_name(posted.get("machine_name"), &name);
 
+    let factor = match Authority::of(&state, &user).await {
+        Ok(authority) => FactorBox::of(&authority, None),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load the permissions of the person adding a role");
+            return render_server_error("Failed to create role.");
+        }
+    };
+    let asked = factor.posted(&posted);
+    let requires_factor = asked == Some(true);
+    let factor = factor.resent(asked);
+
     let problems = match role_ops::create_problems(&state, &name, &machine_name).await {
-        Ok(problems) => problems,
+        Ok(mut problems) => {
+            if requires_factor {
+                problems.extend(role_ops::factor_problem(&state, None));
+            }
+            problems
+        }
         Err(e) => {
             tracing::error!(error = %e, "failed to read the roles");
             return render_server_error("Failed to create role.");
@@ -2242,7 +2481,7 @@ async fn add_role_submit(
                     &user,
                     None,
                     &name,
-                    is_admin,
+                    (is_admin, factor),
                     &machine_name,
                     &errors,
                 )
@@ -2257,6 +2496,9 @@ async fn add_role_submit(
     // asks.
     if is_admin && people::site().is_none() && state.permissions().is_administrator(&user).await {
         input["is_admin"] = serde_json::json!(true);
+    }
+    if requires_factor {
+        input[REQUIRES_FACTOR] = serde_json::json!(true);
     }
     match web_tool::run(&state, user.id, role_ops::ROLE_CREATE, input).await {
         Ok(_) => {
@@ -2280,8 +2522,8 @@ async fn edit_role_form(
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    let role = match editable_role(&state, &user, role_id).await {
-        Ok(role) => role,
+    let (role, factor) = match editable_role(&state, &user, role_id).await {
+        Ok(editable) => editable,
         Err(e) => return role_refusal(&e, "Failed to load the role."),
     };
 
@@ -2291,23 +2533,26 @@ async fn edit_role_form(
         &user,
         Some(role_id),
         &role.name,
-        role.is_admin,
+        (role.is_admin, factor),
         &role.machine_name,
         &[],
     )
     .await
 }
 
-/// The role `role_id` when `user` may change its label.
+/// The role `role_id` when `user` may change its label, and its second factor
+/// setting as they are shown it.
 async fn editable_role(
     state: &AppState,
     user: &User,
     role_id: uuid::Uuid,
-) -> Result<crate::models::Role, ToolError> {
+) -> Result<(crate::models::Role, FactorBox), ToolError> {
     let authority = Authority::of(state, user)
         .await
         .map_err(ToolError::internal)?;
-    role_ops::renamable(state, &authority, role_id).await
+    let role = role_ops::renamable(state, &authority, role_id).await?;
+    let factor = FactorBox::of(&authority, Some(&role));
+    Ok((role, factor))
 }
 
 /// Handle edit role form submission.
@@ -2332,8 +2577,12 @@ async fn edit_role_submit(
         .then(|| posted.contains("is_admin"));
 
     let mut errors = Vec::new();
-    if let Ok(role) = &existing {
-        match role_ops::update_problems(&state, role, &name, is_admin).await {
+    let mut requires_factor = None;
+    if let Ok((role, factor)) = &existing {
+        requires_factor = factor.posted(&posted);
+        let problems =
+            role_ops::update_problems(&state, role, &name, is_admin, requires_factor).await;
+        match problems {
             Ok(problems) => errors = role_form_errors(&state, &user, &problems).await,
             Err(e) => {
                 tracing::error!(error = %e, "failed to read the roles");
@@ -2345,8 +2594,8 @@ async fn edit_role_submit(
     if let Err(Err(response)) = checked {
         return response;
     }
-    let role = match existing {
-        Ok(role) => role,
+    let (role, factor) = match existing {
+        Ok(editable) => editable,
         Err(e) => return role_refusal(&e, "Failed to update role."),
     };
     let form_state = match checked {
@@ -2358,7 +2607,10 @@ async fn edit_role_submit(
                 &user,
                 Some(role_id),
                 &name,
-                is_admin.unwrap_or(role.is_admin),
+                (
+                    is_admin.unwrap_or(role.is_admin),
+                    factor.resent(requires_factor),
+                ),
                 &role.machine_name,
                 &errors,
             )
@@ -2370,6 +2622,9 @@ async fn edit_role_submit(
     let mut input = serde_json::json!({ "id": role_id, "label": name });
     if let Some(is_admin) = is_admin {
         input["is_admin"] = serde_json::json!(is_admin);
+    }
+    if let Some(requires_factor) = requires_factor {
+        input[REQUIRES_FACTOR] = serde_json::json!(requires_factor);
     }
     match web_tool::run(&state, user.id, role_ops::ROLE_UPDATE, input).await {
         Ok(_) => {
@@ -3041,6 +3296,10 @@ pub fn router() -> Router<AppState> {
             get(cancel_form).post(cancel_submit),
         )
         .route("/admin/people/{id}/unlock", post(unlock_user))
+        .route(
+            "/admin/people/{id}/second-factor/reset",
+            post(reset_second_factor),
+        )
         .route(
             "/admin/people/{id}/password-reset",
             post(send_password_reset),

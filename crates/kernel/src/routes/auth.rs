@@ -10,7 +10,6 @@ use tower_sessions::Session;
 use tracing::info;
 
 use crate::error::AppError;
-use crate::middleware::language::SESSION_ACTIVE_LANGUAGE;
 use crate::models::email_verification::{
     EmailVerificationToken, PURPOSE_EMAIL_CHANGE, PURPOSE_REGISTRATION,
 };
@@ -19,6 +18,7 @@ use crate::routes::helpers::{
     CsrfOnlyForm, JsonSuccess, is_valid_email, is_valid_timezone, require_csrf, validate_password,
     validate_username,
 };
+use crate::routes::sign_in::{self, Asked, By, Client, Decision, SignedIn};
 use crate::services::email::{MailSecret, NewMail};
 use crate::state::AppState;
 
@@ -78,6 +78,10 @@ pub struct LoginRequest {
     pub password: String,
     #[serde(default)]
     pub remember_me: bool,
+    /// The second factor, a code from the app or a recovery code, for an
+    /// account that has one.
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// Typed login error for explicit status code mapping.
@@ -92,16 +96,51 @@ pub(crate) enum LoginError {
     InvalidCredentials,
     /// An access rule turns this username or address away (403).
     Blocked(String),
+    /// The code is not the second factor's, or was used before (401).
+    WrongCode,
+    /// The account's codes were tried too often in a minute: how many seconds
+    /// to wait (429).
+    Limited(u64),
+    /// The account has a second factor this server cannot check (403).
+    Unavailable,
+    /// A role requires a second factor of the account and the one it has is a
+    /// passkey, which it did not sign in with (403). The words name where
+    /// passkeys work ([`LoginError::passkey_only`]).
+    PasskeyOnly(String),
+    /// The sign in that waited for a code is over: too old, or the account
+    /// changed since (401).
+    Ended,
+    /// The sign in that waited for a code made its session already (401).
+    Used,
     /// Internal server error — database failure, etc. (500).
     Internal(String),
 }
 
 impl LoginError {
+    /// The refusal of the account named `name`, which signs in with its
+    /// passkey, at `address`. A passkey sign in takes the name and not the
+    /// email address (it answers whether there is such an account), so
+    /// somebody who proved the password is told the name; and somebody at
+    /// another address of the site is told where.
+    pub(crate) fn passkey_only(name: &str, address: Option<&str>) -> Self {
+        let place = address.map_or_else(String::new, |at| format!(" Passkeys work at {at}."));
+        Self::PasskeyOnly(format!(
+            "This account signs in with its passkey. Its username is {name}.{place} If you no \
+             longer have the passkey, contact the site's administrator."
+        ))
+    }
+
     pub(crate) fn status_code(&self) -> StatusCode {
         match self {
             LoginError::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
             LoginError::InvalidCredentials => StatusCode::UNAUTHORIZED,
-            LoginError::Blocked(_) => StatusCode::FORBIDDEN,
+            LoginError::Blocked(_) | LoginError::Unavailable | LoginError::PasskeyOnly(_) => {
+                StatusCode::FORBIDDEN
+            }
+            LoginError::WrongCode | LoginError::Ended | LoginError::Used => {
+                StatusCode::UNAUTHORIZED
+            }
+            LoginError::Limited(_) => StatusCode::TOO_MANY_REQUESTS,
             LoginError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -111,6 +150,15 @@ impl LoginError {
             LoginError::Locked(msg) => msg,
             LoginError::InvalidCredentials => "Invalid username or password",
             LoginError::Blocked(msg) => msg,
+            LoginError::WrongCode => super::two_factor::WRONG_CODE,
+            LoginError::Limited(_) => "Too many codes were tried. Wait a minute and try again.",
+            LoginError::Unavailable => {
+                "This account has two-factor authentication, and this site cannot check codes at \
+                 the moment. Contact the site's administrator."
+            }
+            LoginError::PasskeyOnly(msg) => msg,
+            LoginError::Ended => "This sign in took too long or is no longer valid. Sign in again.",
+            LoginError::Used => "This sign in was already completed. Sign in again if you need to.",
             LoginError::Internal(msg) => msg,
         }
     }
@@ -265,11 +313,17 @@ async fn login_form_submit(
         username: posted.get("username").unwrap_or_default().to_string(),
         password: posted.get("password").unwrap_or_default().to_string(),
         remember_me: posted.get("remember_me").is_some(),
+        // The form has no such field: the code is asked on its own page.
+        code: None,
     };
 
     // Perform login
-    match do_login(&state, &session, &request, &client_id, user_agent(&headers)).await {
-        Ok(linked) => {
+    let client = Client {
+        ip: &client_id,
+        user_agent: user_agent(&headers),
+    };
+    match do_login(&state, &session, &request, destination.clone(), client).await {
+        Ok(PasswordLogin::SignedIn(signed_in)) => {
             state
                 .forms()
                 .submitted(
@@ -279,27 +333,31 @@ async fn login_form_submit(
                     &super::item_form::tap_state(&state, &viewer),
                 )
                 .await;
-            // A sign in that owes a password change lands on the form that
-            // makes it, whatever it asked for: anywhere else the gate would
-            // only answer with a redirect there or a refusal.
-            if crate::middleware::password_change_required(&session).await {
-                return Redirect::to("/user/profile").into_response();
-            }
-            Redirect::to(linked.as_deref().or(destination.as_deref()).unwrap_or("/"))
-                .into_response()
+            Redirect::to(&signed_in.destination).into_response()
         }
-        Err(e) => {
-            let errors = [crate::form::ValidationError::form(e.message())];
-            let mut page =
-                render_login_page(&state, &session, &errors, None, destination.as_deref()).await;
-            // A server failure (an unreadable policy, a flag that could not
-            // be stored) is answered as one, not as a refused password.
-            if matches!(e, LoginError::Internal(_)) {
-                *page.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            }
-            page
-        }
+        Ok(PasswordLogin::CodeNeeded(waiting)) => match sign_in::wait(&session, &waiting).await {
+            Ok(()) => Redirect::to(&sign_in::verify_url()).into_response(),
+            Err(e) => login_refused(&state, &session, destination.as_deref(), &e).await,
+        },
+        Err(e) => login_refused(&state, &session, destination.as_deref(), &e).await,
     }
+}
+
+/// The login form again, saying why the sign in was refused.
+pub(super) async fn login_refused(
+    state: &AppState,
+    session: &Session,
+    destination: Option<&str>,
+    error: &LoginError,
+) -> Response {
+    let errors = [crate::form::ValidationError::form(error.message())];
+    let mut page = render_login_page(state, session, &errors, None, destination).await;
+    // A server failure (an unreadable policy, a flag that could not
+    // be stored) is answered as one, not as a refused password.
+    if matches!(error, LoginError::Internal(_)) {
+        *page.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    page
 }
 
 /// Render the login form, with its errors or a notice, keeping `destination`
@@ -356,180 +414,129 @@ async fn render_login_page(
     }
 }
 
-/// Initialize session state after successful authentication.
+/// Sign in with a username and a password: check them, ask `sign_in::decide`
+/// what the account still owes, and make the session when that is nothing.
 ///
-/// **The single session-establishment seam.** Its first act is
-/// `session.cycle_id()`, which is the session-fixation defence (FR-6/FR-9), so
-/// every authentication path must come through here rather than writing
-/// `SESSION_USER_ID` itself. Passkey login (`routes::webauthn`) and the session
-/// established after account recovery both call it for exactly that reason:
-/// the invariant holds with no new code on the seam.
-pub(crate) async fn setup_session(
-    session: &Session,
-    user_id: uuid::Uuid,
-    remember_me: bool,
-) -> Result<(), LoginError> {
-    // Rotate session ID to prevent session fixation attacks.
-    session.cycle_id().await.map_err(|e| {
-        tracing::error!(error = %e, "failed to rotate session ID");
-        LoginError::Internal("Internal server error".to_string())
-    })?;
-
-    session
-        .insert(SESSION_USER_ID, user_id)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to insert user_id into session");
-            LoginError::Internal("Internal server error".to_string())
-        })?;
-
-    session
-        .insert(SESSION_TENANT_ID, crate::tenant_scope::write_tenant())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to insert tenant_id into session");
-            LoginError::Internal("Internal server error".to_string())
-        })?;
-
-    session
-        .insert(SESSION_ACTIVE_STAGE, Option::<String>::None)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to insert active_stage into session");
-            LoginError::Internal("Internal server error".to_string())
-        })?;
-
-    // Only initialize active_language if not already set in the session.
-    // This preserves the user's language preference across login — they may
-    // have been browsing in a specific language before authenticating.
-    let has_language = session
-        .get::<Option<String>>(SESSION_ACTIVE_LANGUAGE)
-        .await
-        .ok()
-        .and_then(|v| v) // None if key doesn't exist, Some(_) if it does
-        .is_some();
-
-    if !has_language {
-        session
-            .insert(SESSION_ACTIVE_LANGUAGE, Option::<String>::None)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "failed to insert active_language into session");
-                LoginError::Internal("Internal server error".to_string())
-            })?;
-    }
-
-    session
-        .insert(SESSION_REMEMBER_ME, remember_me)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to insert remember_me into session");
-            LoginError::Internal("Internal server error".to_string())
-        })?;
-
-    Ok(())
-}
-
-/// Perform login and return typed error on failure, and record the attempt
-/// in the site log (`log_type = "user"`): the username and the outcome, never
-/// the password. The attempt is also a security event, `auth.login_succeeded`
-/// or `auth.login_failed` with `details.method = "password"`, emitted the way
-/// a passkey login emits its own.
+/// The attempt is recorded in the site log (`log_type = "user"`): the username
+/// and the outcome, never the password. It is also a security event,
+/// `auth.login_succeeded` or `auth.login_failed`, whose `details.method` is
+/// `password`, with what proved the second factor when there is one.
+///
+/// `code` is the second factor when the caller sent it along.
 async fn do_login(
     state: &AppState,
     session: &Session,
     request: &LoginRequest,
-    client_ip: &str,
-    user_agent: &str,
-) -> Result<Option<String>, LoginError> {
-    let result = attempt_login(state, session, request, client_ip).await;
-    audit_password_login(state, session, request, client_ip, user_agent, &result).await;
-    match &result {
-        Ok(()) => info!(
-            log_type = "user",
-            username = %request.username,
-            "user logged in"
-        ),
-        Err(LoginError::InvalidCredentials) => info!(
-            log_type = "user",
-            username = %request.username,
-            "login failed: wrong username or password"
-        ),
-        Err(LoginError::Locked(_)) => info!(
-            log_type = "user",
-            username = %request.username,
-            "login refused: sign in is locked"
-        ),
-        Err(LoginError::Blocked(_)) => info!(
-            log_type = "user",
-            username = %request.username,
-            "login refused: an access rule blocks it"
-        ),
-        Err(LoginError::Internal(_)) => {}
-    }
-    result?;
-    if state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN)
-        && !crate::middleware::password_change_required(session).await
-        && let Ok(Some(id)) = session.get::<uuid::Uuid>(SESSION_USER_ID).await
-    {
-        return Ok(super::external_login::after_local_login(state, session, id).await);
-    }
-    Ok(None)
+    destination: Option<String>,
+    client: Client<'_>,
+) -> Result<PasswordLogin, LoginError> {
+    // Whatever this one comes to, one that waited for its code is over.
+    sign_in::forget(session).await;
+    let (user, password_expired) = match check_password(state, request, client.ip).await {
+        Ok(proved) => proved,
+        Err(e) => {
+            audit_refused_password(state, request, client, &e).await;
+            log_refusal(&request.username, &e);
+            return Err(e);
+        }
+    };
+    let asked = Asked {
+        by: By::Password,
+        typed: request.username.clone(),
+        remember_me: request.remember_me,
+        password_expired,
+        destination,
+    };
+    let cleared = match sign_in::decide(state, user, asked, client).await {
+        Ok(Decision::Cleared(cleared)) => *cleared,
+        Ok(Decision::CodeNeeded(waiting)) => {
+            let code = request.code.as_deref().map(str::trim).unwrap_or_default();
+            if code.is_empty() {
+                return Ok(PasswordLogin::CodeNeeded(waiting));
+            }
+            sign_in::check_code(state, &waiting, code, client)
+                .await
+                .inspect_err(|e| log_refusal(&request.username, e))?
+        }
+        Err(e) => {
+            log_refusal(&request.username, &e);
+            return Err(e);
+        }
+    };
+    let signed_in = sign_in::sign_in(state, session, cleared, client).await?;
+    info!(
+        log_type = "user",
+        username = %request.username,
+        "user logged in"
+    );
+    Ok(PasswordLogin::SignedIn(signed_in))
+}
+
+/// What a right password came to.
+enum PasswordLogin {
+    SignedIn(SignedIn),
+    /// The account has a second factor and no code came with the password.
+    CodeNeeded(sign_in::Waiting),
+}
+
+/// The site log's line for a refused sign in. A wrong code has its own, where
+/// it is checked.
+fn log_refusal(username: &str, error: &LoginError) {
+    let why = match error {
+        LoginError::InvalidCredentials => "login failed: wrong username or password",
+        LoginError::Locked(_) => "login refused: sign in is locked",
+        LoginError::Blocked(_) => "login refused: an access rule blocks it",
+        LoginError::PasskeyOnly(_) => "login refused: the account signs in with its passkey",
+        LoginError::Unavailable => {
+            "login refused: this server cannot check the account's second factor"
+        }
+        LoginError::WrongCode
+        | LoginError::Limited(_)
+        | LoginError::Ended
+        | LoginError::Used
+        | LoginError::Internal(_) => return,
+    };
+    info!(log_type = "user", username = %username, "{why}");
 }
 
 /// The request's `User-Agent`, or empty.
-fn user_agent(headers: &axum::http::HeaderMap) -> &str {
+pub(super) fn user_agent(headers: &axum::http::HeaderMap) -> &str {
     headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
 }
 
-/// The security event for one password login attempt.
-async fn audit_password_login(
+/// The security event for a sign in refused at the password or before it.
+async fn audit_refused_password(
     state: &AppState,
-    session: &Session,
     request: &LoginRequest,
-    client_ip: &str,
-    user_agent: &str,
-    result: &Result<(), LoginError>,
+    client: Client<'_>,
+    error: &LoginError,
 ) {
     use crate::audit::{SecurityEvent, SecurityEventKind};
 
-    let event = match result {
-        Ok(()) => {
-            // Identity alone is correct (B419c): the audit row names who just
-            // signed in; a login is by password, never by a token.
-            let user_id = session
-                .get::<uuid::Uuid>(SESSION_USER_ID)
-                .await
-                .ok()
-                .flatten();
-            SecurityEvent::new(SecurityEventKind::LoginSucceeded).maybe_user(user_id)
-        }
-        Err(e) => {
-            let reason = match e {
-                LoginError::InvalidCredentials => "invalid_credentials",
-                LoginError::Locked(_) => "locked",
-                LoginError::Blocked(_) => "access_rule",
-                LoginError::Internal(_) => "internal_error",
-            };
-            // The account the attempt named, when there is one. The username
-            // itself is not recorded: an unknown one is often a password typed
-            // into the wrong field.
-            let user_id = find_login_account(state, &request.username)
-                .await
-                .ok()
-                .flatten()
-                .map(|u| u.id);
-            SecurityEvent::failure(SecurityEventKind::LoginFailed)
-                .maybe_user(user_id)
-                .detail("reason", reason)
-        }
+    let reason = match error {
+        LoginError::Locked(_) => "locked",
+        LoginError::Blocked(_) => "access_rule",
+        LoginError::Internal(_) => "internal_error",
+        _ => "invalid_credentials",
     };
-    let mut event = event.ip(client_ip).detail("method", "password");
-    if !user_agent.is_empty() {
-        event = event.user_agent(user_agent);
+    // The account the attempt named, when there is one. The username
+    // itself is not recorded: an unknown one is often a password typed
+    // into the wrong field.
+    let user_id = find_login_account(state, &request.username)
+        .await
+        .ok()
+        .flatten()
+        .map(|u| u.id);
+    let mut event = SecurityEvent::failure(SecurityEventKind::LoginFailed)
+        .maybe_user(user_id)
+        .detail("reason", reason)
+        .ip(client.ip)
+        .detail("method", "password");
+    if !client.user_agent.is_empty() {
+        event = event.user_agent(client.user_agent);
     }
     state.security_audit().emit(event).await;
 }
@@ -555,47 +562,52 @@ async fn find_login_account(state: &AppState, identifier: &str) -> anyhow::Resul
     Ok(Some(user))
 }
 
-/// [`do_login`] without the log entry.
-async fn attempt_login(
+/// The refusal while sign in as `username` is locked for this address, or for
+/// the account everywhere.
+///
+/// # Errors
+///
+/// When the lockout cannot be read.
+pub(super) async fn refused_by_lock(
     state: &AppState,
-    session: &Session,
-    request: &LoginRequest,
+    username: &str,
+    client_ip: &str,
+) -> anyhow::Result<Option<LoginError>> {
+    if !state.lockout().is_locked(username, client_ip).await? {
+        return Ok(None);
+    }
+    let remaining = state
+        .lockout()
+        .get_lockout_remaining(username, client_ip)
+        .await
+        .unwrap_or(None);
+    Ok(Some(LoginError::Locked(match remaining {
+        Some(secs) => format!(
+            "Account temporarily locked. Try again in {} minutes.",
+            (secs / 60) + 1
+        ),
+        None => "Account temporarily locked. Try again later.".to_string(),
+    })))
+}
+
+/// The refusal for the failure that reached the lockout's limit.
+pub(super) fn locked_by_failures() -> LoginError {
+    LoginError::Locked("Account temporarily locked due to too many failed attempts.".to_string())
+}
+
+/// Refuse a sign in as `username` from `client_ip` that an access rule (B108)
+/// denies.
+///
+/// # Errors
+///
+/// [`LoginError::Blocked`] when one does.
+pub(super) async fn refused_by_rule(
+    state: &AppState,
+    username: &str,
     client_ip: &str,
 ) -> Result<(), LoginError> {
-    // Check if sign-in is locked, for this address or for the account
-    match state
-        .lockout()
-        .is_locked(&request.username, client_ip)
-        .await
-    {
-        Ok(true) => {
-            let remaining = state
-                .lockout()
-                .get_lockout_remaining(&request.username, client_ip)
-                .await
-                .unwrap_or(None);
-
-            let message = if let Some(secs) = remaining {
-                format!(
-                    "Account temporarily locked. Try again in {} minutes.",
-                    (secs / 60) + 1
-                )
-            } else {
-                "Account temporarily locked. Try again later.".to_string()
-            };
-            return Err(LoginError::Locked(message));
-        }
-        Ok(false) => {}
-        Err(e) => {
-            tracing::error!(error = %e, "failed to check lockout status");
-        }
-    }
-
-    // Access rules (B108): a denied username or client address does not
-    // reach the password check at all. Checked after the lockout, so a
-    // blocked client still spends its attempts.
     use crate::services::access_rule::{self, RuleType};
-    if access_rule::is_blocked(state.db(), RuleType::Username, &request.username).await {
+    if access_rule::is_blocked(state.db(), RuleType::Username, username).await {
         return Err(LoginError::Blocked(
             "Sign in with this username is not allowed on this site.".to_string(),
         ));
@@ -605,6 +617,31 @@ async fn attempt_login(
             "Sign in from your address is not allowed on this site.".to_string(),
         ));
     }
+    Ok(())
+}
+
+/// The account whose username (or mail address) and password `request` holds,
+/// and whether that password is past the site's maximum age. Makes no session
+/// and clears no failed attempt: a right password may not be all the account
+/// asks for.
+async fn check_password(
+    state: &AppState,
+    request: &LoginRequest,
+    client_ip: &str,
+) -> Result<(User, bool), LoginError> {
+    // Check if sign-in is locked, for this address or for the account
+    match refused_by_lock(state, &request.username, client_ip).await {
+        Ok(Some(locked)) => return Err(locked),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "failed to check lockout status");
+        }
+    }
+
+    // A denied username or client address does not reach the password check
+    // at all. Checked after the lockout, so a blocked client still spends its
+    // attempts.
+    refused_by_rule(state, &request.username, client_ip).await?;
 
     // Find the account by its name, or by its e-mail address when what was
     // typed is one (B156: LoginToboggan's "log in with your e-mail address",
@@ -655,9 +692,7 @@ async fn attempt_login(
         {
             Ok((locked, _)) => {
                 if locked {
-                    return Err(LoginError::Locked(
-                        "Account temporarily locked due to too many failed attempts.".to_string(),
-                    ));
+                    return Err(locked_by_failures());
                 }
             }
             Err(e) => {
@@ -667,32 +702,35 @@ async fn attempt_login(
         return Err(LoginError::InvalidCredentials);
     }
 
-    // Successful login - clear any failed attempts
-    if let Err(e) = state
-        .lockout()
-        .clear_attempts(&request.username, client_ip)
-        .await
-    {
-        tracing::warn!(error = %e, user_id = %user.id, "failed to clear login attempts");
-    }
-
     // An account an import brought over with its Drupal hash: the password is
     // proven, so store its Argon2id hash in the hash's place (in this same
     // request). A failure keeps the legacy hash, which still verifies, and
     // the next sign in tries again.
-    if user.has_legacy_password()
-        && let Err(e) = state
+    let mut user = user;
+    if user.has_legacy_password() {
+        if let Err(e) = state
             .users()
             .upgrade_legacy_password(&user, &request.password)
             .await
-    {
-        tracing::warn!(error = %e, user_id = %user.id, "failed to upgrade a legacy password hash");
+        {
+            tracing::warn!(error = %e, user_id = %user.id, "failed to upgrade a legacy password hash");
+        }
+        // The row as it is now: a sign in that waits for its code ends when
+        // the stored hash changes.
+        user = match User::find_by_id(state.db(), user.id).await {
+            Ok(Some(user)) if user.is_active() => user,
+            Ok(_) => return Err(LoginError::InvalidCredentials),
+            Err(e) => {
+                tracing::error!(error = %e, "database error during login");
+                return Err(LoginError::Internal("Internal server error".to_string()));
+            }
+        };
     }
 
     // Whether the password just used has outlived the site's maximum age.
     // Asked here, on a password login only: the one path that proves the
     // account used the password the policy times (passkey and recovery
-    // logins reach `setup_session` through their own routes and ask nothing
+    // logins reach `sign_in` through their own routes and ask nothing
     // of it). A policy that cannot be read refuses the sign in rather than
     // letting it through unchecked.
     let expired = match crate::models::PasswordPolicy::load(state.db()).await {
@@ -703,55 +741,15 @@ async fn attempt_login(
         }
     };
 
-    // Record login (updates timestamp + dispatches tap_user_login)
-    if let Err(e) = state.users().record_login(&user).await {
-        tracing::warn!(error = %e, user_id = %user.id, "failed to record login");
-    }
-
-    // Create session
-    setup_session(session, user.id, request.remember_me).await?;
-    super::webauthn::notify_stale_passkeys(state, session, user.id).await;
-
-    if expired {
-        require_password_change(session, user.id).await?;
-    }
-
-    info!(user_id = %user.id, "user logged in");
-    Ok(())
-}
-
-/// Flag the session just signed in for a forced password change. The
-/// session gate (`middleware::required_action`) reads the flag on every later
-/// request until the change succeeds; the notice (`routes::flash`) explains
-/// why the visitor landed on the change password form rather than where they
-/// asked to go.
-///
-/// A flag that cannot be stored fails the sign in, and the session it had
-/// just established is dropped: the account is never let in unflagged.
-async fn require_password_change(session: &Session, user_id: uuid::Uuid) -> Result<(), LoginError> {
-    if let Err(e) = session
-        .insert(crate::middleware::SESSION_PASSWORD_CHANGE_REQUIRED, true)
-        .await
-    {
-        tracing::error!(error = %e, %user_id, "failed to flag an expired password");
-        if let Err(e) = session.flush().await {
-            tracing::error!(error = %e, %user_id, "failed to drop the unflagged session");
-        }
-        return Err(LoginError::Internal("Internal server error".to_string()));
-    }
-    super::flash::set(
-        session,
-        super::flash::Level::Warning,
-        "Your password has expired. Choose a new one to continue.",
-    )
-    .await;
-    Ok(())
+    Ok((user, expired))
 }
 
 /// JSON login handler.
 ///
 /// POST /user/login/json
 /// - Delegates to `do_login` for all auth logic
+/// - An account with a second factor sends its `code` too; without one the
+///   answer is 401 `second_factor_required`
 /// - Maps typed `LoginError` variants to appropriate HTTP status codes
 async fn login(
     State(state): State<AppState>,
@@ -759,30 +757,70 @@ async fn login(
     axum::Extension(client_ip): axum::Extension<crate::middleware::ClientIp>,
     headers: axum::http::HeaderMap,
     Json(request): Json<LoginRequest>,
-) -> Result<Json<JsonSuccess>, AppError> {
+) -> Result<Json<LoginSuccess>, AppError> {
     // The `login` bucket is counted once, per client IP, by the rate-limit
     // middleware (`categorize_path` puts this path in it). It used to be counted
     // here as well, which spent each attempt twice. The address is still the
     // lockout's key.
     let client_id = client_ip.0;
 
-    match do_login(&state, &session, &request, &client_id, user_agent(&headers)).await {
-        Ok(_) => Ok(Json(JsonSuccess {
+    let client = Client {
+        ip: &client_id,
+        user_agent: user_agent(&headers),
+    };
+    match do_login(&state, &session, &request, None, client).await {
+        Ok(PasswordLogin::SignedIn(signed_in)) => Ok(Json(LoginSuccess {
             success: true,
-            message: "Login successful".to_string(),
+            message: "Login successful",
+            required_action: signed_in
+                .held
+                .then_some(crate::middleware::SECOND_FACTOR_SETUP_REQUIRED),
+            location: signed_in.held.then_some(signed_in.destination),
         })),
+        // Nothing is kept: the caller sends the password again, with a code.
+        Ok(PasswordLogin::CodeNeeded(_)) => Err(AppError::second_factor(
+            "second_factor_required",
+            "This account has two-factor authentication. Send the code from the app, or a \
+             recovery code, as `code`.",
+        )),
         Err(e) => Err(match e {
             LoginError::Locked(_) => AppError::RateLimited {
                 retry_after_secs: 60,
                 category: "login".into(),
             },
+            LoginError::Limited(retry_after_secs) => AppError::RateLimited {
+                retry_after_secs,
+                category: "login".into(),
+            },
             LoginError::InvalidCredentials => {
                 AppError::unauthorized("Invalid username or password")
+            }
+            LoginError::WrongCode => {
+                AppError::second_factor("second_factor_invalid", LoginError::WrongCode.message())
+            }
+            LoginError::Ended | LoginError::Used => AppError::unauthorized(e.message()),
+            LoginError::Unavailable => AppError::forbidden(e.message()),
+            LoginError::PasskeyOnly(_) => {
+                AppError::action_required("passkey_required", e.message())
             }
             LoginError::Blocked(msg) => AppError::forbidden(msg),
             LoginError::Internal(msg) => AppError::internal_ctx(anyhow::anyhow!(msg), "login"),
         }),
     }
+}
+
+/// What the JSON sign in answers with once there is a session.
+#[derive(serde::Serialize)]
+struct LoginSuccess {
+    success: bool,
+    message: &'static str,
+    /// What the account has to do before the session reaches anything else:
+    /// the code every other request is refused with until then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_action: Option<&'static str>,
+    /// The page where it does that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
 }
 
 /// Logout handler.
@@ -2146,22 +2184,18 @@ async fn profile_update(
 
     // Require current password when changing username or email (login credentials)
     if email_changing || name_changing {
-        // Check lockout before attempting password verification
-        if let Ok(true) = state.lockout().is_locked(&user.name, &client_ip.0).await {
-            errors.push("Account temporarily locked due to too many failed attempts.".to_string());
-        } else if form.current_password.is_empty() {
+        if form.current_password.is_empty()
+            && !matches!(
+                state.lockout().is_locked(&user.name, &client_ip.0).await,
+                Ok(true)
+            )
+        {
             errors
                 .push("Current password is required to change your username or email.".to_string());
-        } else if !user.verify_password(&form.current_password) {
-            // Record failed attempt for lockout tracking
-            if let Err(e) = state
-                .lockout()
-                .record_failed_attempt(&user.name, &client_ip.0)
-                .await
-            {
-                tracing::warn!(error = %e, "failed to record failed password attempt");
-            }
-            errors.push("Current password is incorrect.".to_string());
+        } else {
+            errors.extend(
+                refused_current_password(&state, &user, &form.current_password, &client_ip.0).await,
+            );
         }
     }
 
@@ -2365,6 +2399,36 @@ async fn profile_update(
     }
 }
 
+/// Why `typed` does not prove the current password of `user`, who is signed
+/// in, or `None` when it does. A wrong one counts toward the account's
+/// lockout. The caller counts the attempt in the `password` rate limit first.
+pub(super) async fn refused_current_password(
+    state: &AppState,
+    user: &User,
+    typed: &str,
+    client_ip: &str,
+) -> Option<String> {
+    // Check lockout before attempting password verification
+    if let Ok(true) = state.lockout().is_locked(&user.name, client_ip).await {
+        return Some("Account temporarily locked due to too many failed attempts.".to_string());
+    }
+    if typed.is_empty() {
+        return Some("Current password is required.".to_string());
+    }
+    if user.verify_password(typed) {
+        return None;
+    }
+    // Record failed attempt for lockout tracking
+    if let Err(e) = state
+        .lockout()
+        .record_failed_attempt(&user.name, client_ip)
+        .await
+    {
+        tracing::warn!(error = %e, "failed to record failed password attempt");
+    }
+    Some("Current password is incorrect.".to_string())
+}
+
 /// Password change handler.
 ///
 /// POST /user/password
@@ -2411,22 +2475,7 @@ async fn password_change(
 
     let mut errors = Vec::new();
 
-    // Check lockout before attempting password verification
-    if let Ok(true) = state.lockout().is_locked(&user.name, &client_ip.0).await {
-        errors.push("Account temporarily locked due to too many failed attempts.".to_string());
-    } else if current_password.is_empty() {
-        errors.push("Current password is required.".to_string());
-    } else if !user.verify_password(current_password) {
-        // Record failed attempt for lockout tracking
-        if let Err(e) = state
-            .lockout()
-            .record_failed_attempt(&user.name, &client_ip.0)
-            .await
-        {
-            tracing::warn!(error = %e, "failed to record failed password attempt");
-        }
-        errors.push("Current password is incorrect.".to_string());
-    }
+    errors.extend(refused_current_password(&state, &user, current_password, &client_ip.0).await);
     // Only a caller who proved the current password is told whether the new
     // one matches it; anyone else would have a guess oracle that no lockout
     // counts.
@@ -2612,49 +2661,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
 /// Create the auth router.
 pub fn router() -> Router<AppState> {
     super::account::serve(Router::new(), ACCOUNT_ROUTES)
+        .merge(sign_in::router())
         .merge(super::user_profile::router())
         .merge(super::mail_preference::router())
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use tower_sessions::session::{Id, Record};
-    use tower_sessions::session_store::{self, SessionStore};
-
-    /// A session store that is down: every read and write fails.
-    #[derive(Debug)]
-    struct DownStore;
-
-    #[async_trait::async_trait]
-    impl SessionStore for DownStore {
-        async fn save(&self, _: &Record) -> session_store::Result<()> {
-            Err(session_store::Error::Backend("down".into()))
-        }
-        async fn load(&self, _: &Id) -> session_store::Result<Option<Record>> {
-            Err(session_store::Error::Backend("down".into()))
-        }
-        async fn delete(&self, _: &Id) -> session_store::Result<()> {
-            Err(session_store::Error::Backend("down".into()))
-        }
-    }
-
-    /// A sign in whose password change flag cannot be stored fails as a
-    /// server error rather than signing the account in unflagged.
-    #[tokio::test]
-    async fn a_flag_that_cannot_be_stored_fails_the_sign_in() {
-        let session = Session::new(Some(Id::default()), Arc::new(DownStore), None);
-        let result = require_password_change(&session, uuid::Uuid::nil()).await;
-        assert!(
-            matches!(result, Err(LoginError::Internal(_))),
-            "{:?}",
-            result.err()
-        );
-        assert_eq!(
-            result.unwrap_err().status_code(),
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-    }
 }

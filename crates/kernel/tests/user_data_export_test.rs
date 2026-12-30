@@ -160,6 +160,27 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
     run_test(async {
         let app = shared_app().await;
         let author = seed_author(app, "exp").await;
+        // Words of theirs for an item of somebody else's.
+        let other = seed_author(app, "expother").await;
+        let translated: Uuid = sqlx::query_scalar("SELECT id FROM item WHERE title = $1")
+            .bind(&other.item_title)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let words = common::translate(
+            &app.db,
+            translated,
+            "it",
+            "Parole mie",
+            serde_json::json!({"field_city": "Rovereto"}),
+        )
+        .await;
+        sqlx::query("UPDATE item SET author_id = $2 WHERE id = $1")
+            .bind(words)
+            .bind(author.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
 
         let response = fetch_export(app, &author).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -192,6 +213,12 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
             serde_json::from_str(&body).expect("the export must be JSON");
 
         assert_eq!(export["export_format"], "trovato-data-export-2");
+        let mine = export["items"].as_array().unwrap();
+        let mine = mine.iter().find(|i| i["name"] == "Parole mie");
+        let mine = mine.expect("the words they wrote for another's item");
+        let original = mine["trovato:translation_of"].as_str().unwrap();
+        assert!(original.ends_with(&format!("/item/{translated}")), "{mine}");
+        assert_eq!(mine["trovato:fields"]["field_city"], "Rovereto");
         assert_eq!(export["account"]["username"], author.username);
         assert_eq!(export["account"]["id"], author.id.to_string());
         assert!(
@@ -200,6 +227,11 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
         );
 
         let items = export["items"].as_array().expect("items must be an array");
+        // Beside the words above.
+        let items: Vec<_> = items
+            .iter()
+            .filter(|i| i["trovato:translation_of"].is_null())
+            .collect();
         assert_eq!(items.len(), 1, "the one authored item must be present");
         assert_eq!(items[0]["name"], author.item_title);
         assert_eq!(
@@ -231,16 +263,21 @@ fn the_export_holds_the_accounts_profile_items_and_comments() {
             !sessions.is_empty(),
             "the indexed session must appear in the export"
         );
+        // Two: the one of the fixture, and the author's own sign in, which came
+        // from a client that did not name itself.
+        let mut devices: Vec<&str> = sessions
+            .iter()
+            .map(|session| session["device_name"].as_str().unwrap_or_default())
+            .collect();
+        devices.sort_unstable();
+        assert_eq!(devices.len(), 2, "{sessions:?}");
+        assert!(
+            devices[0].contains("Chrome") && devices[1] == "Unknown device",
+            "the device name must be readable, got: {devices:?}"
+        );
         for session in sessions {
             assert!(session["last_seen"].is_i64());
             assert!(session["created_at"].is_i64());
-            assert!(
-                session["device_name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("Chrome"),
-                "the device name must be readable, got: {session}"
-            );
             assert!(
                 session.get("session_id").is_none() && session.get("token").is_none(),
                 "no session token may appear in the export: {session}"

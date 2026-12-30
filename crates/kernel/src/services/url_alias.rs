@@ -97,6 +97,11 @@ impl UrlAliasService {
     /// replacing the one it has there.
     /// A kernel path is refused here exactly as in [`Self::create`].
     pub async fn set_for_item(&self, item: &Item, alias: &str) -> Result<UrlAlias> {
+        if item.kind == crate::content::kind::TRANSLATION_CODE {
+            anyhow::bail!(
+                "a translation is shown at its original's address, and has none of its own"
+            );
+        }
         let alias = normalize_path(alias);
         if crate::services::reserved_path::is_reserved_alias(&self.pool, &alias).await? {
             anyhow::bail!("{alias} is a kernel path and cannot be aliased");

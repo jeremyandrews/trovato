@@ -321,10 +321,16 @@ Cookie flags (`session.rs:34-40`): `Secure` and `HttpOnly` hardcoded true,
 `SameSite` configurable and defaulting to `Strict`, expiry `OnInactivity(24h)`,
 no explicit `Path` or `Domain`.
 
-*Invariant:* every authentication state change rotates the session id. There is
-one seam, `setup_session` (`routes/auth.rs:194-211`), whose first act is
-`cycle_id()`, and password login, passkey login, recovery, password change,
-going passwordless and a username change all go through it.
+*Invariant:* every authentication state change rotates the session id. A session
+is made in one place, `sign_in` in `routes/sign_in.rs`: its private
+`setup_session`, whose first act is `cycle_id()`, is the only code that writes
+`SESSION_USER_ID` to a session that is kept, and `second_factor_login_test`
+checks that. (`middleware/api_token.rs` puts it in a session made for one request
+and never stored.) `sign_in` takes a `Cleared`, which only that module can make:
+from `decide`, for an account that owes no code, from `check_code`, after a right
+one, or for a verified passkey. Password, JSON, external and recovery sign in and
+the passkey login all come through it. A password change, going passwordless and a
+username change rotate the id of the session they are in.
 
 *Worth attention:* there is **no absolute session lifetime**, only the 24 hour
 idle timeout. "Remember me" is written to the session and read nowhere;
@@ -356,22 +362,86 @@ timeout, and is removed **before** verification so a replayed finish has
 nothing to verify against. The counter is re-checked by the kernel itself
 rather than trusting the library; a regression flags and audits but
 deliberately does not auto revoke. A passkey is a **full password replacement**,
-not a second factor, and an account may drop its password entirely only when a
+which asks for no code (below), and an account may drop its password entirely only when a
 passkey and a non password recovery path both exist. The kernel sets no
 explicit user verification policy, so whatever `webauthn-rs` 0.5.5 defaults to
 applies.
 
 **Two factor.** An account can set up an authenticator app at
-`/user/two-factor` (`routes/two_factor.rs`, `services/second_factor.rs`); sign
-in does not ask for its code yet. *Invariants:* the secret is sealed under
+`/user/two-factor` (`routes/two_factor.rs`, `services/second_factor.rs`), and
+sign in then asks for its code (`routes/sign_in.rs`). *Invariants at sign in:*
+
+- After a right password, an external sign in or an account recovery there is no
+  session, only a marker under a new session id: account, site, what was asked for
+  and the time. It lives five minutes on that site. It holds a digest of the
+  password hash and the sealed factor, so a password change, a removed, replaced
+  or reset factor ends it, and it ends when another sign in starts, at sign out
+  and when it is used.
+- `/user/login/verify` repeats every check made before the password (blocked
+  account, lock, access rules by what was typed and by the account's name), then
+  checks and spends the code with the account's row locked. A code, a recovery
+  code and a marker each make one session at most, also when two requests come
+  together.
+- A wrong code counts toward the account's lock and its `password` limit. Failed
+  attempts are cleared, the login recorded and `auth.login_succeeded` sent only
+  once the session is stored, so a right password resets nothing. Wrong codes are
+  also counted under a name of their own, which a new password (recovery, a reset
+  link) and an unlock of one's own account leave alone.
+- An account whose factor this server cannot check (`ENCRYPTION_KEY` missing or
+  another one) is refused and the log says why.
+- A passkey asks for no code. JSON sign in answers 401 `second_factor_required`
+  and keeps nothing.
+- An administrator (`user_second_factor_reset`, from a browser only, never their
+  own) and `trovato user reset-second-factor` take a factor off without a code.
+
+**A role can require a second factor** (`roles.requires_second_factor`, B353). *Invariants:*
+
+- It is decided in one place, `decide` in `routes/sign_in.rs`, after the password, the
+  external provider or the recovery proof and never before: a wrong password says
+  nothing of a role or a passkey. An error while reading the roles fails the sign in.
+- An account with an app is asked for its code. One with a passkey that works on this
+  site and no app is refused by every other way in. One with neither gets a session
+  that carries `second_factor_required`.
+- The required action gate (`middleware/required_action.rs`) reads that flag from the
+  session alone. A held session reaches the two factor pages, the passkey page and the
+  two registration routes, by the methods they take, sign out and static files. A
+  password that must change comes first.
+- The flag goes when the account sets a factor up in that session, or when no role
+  requires one any more. If the account got a factor elsewhere, the session stays held
+  and can set up nothing: it proved the password alone.
+- The last factor cannot be removed by its owner while a role requires one. Both
+  removals and both enrolments take the account's row lock first.
+- Only an administrator (on a hosted site, an owner) at the role's form in a browser
+  changes the setting or deletes a role that has it. A config import can too, from a shell.
+- Whether a passkey works is asked of the site's addresses, never of the request's `Host`:
+  a caller could pick a host where the owner's passkey does not count, and enrol.
+
+*Known:* somebody who has only the password of an account that never set a factor up can
+sign in and set up their own. The setting protects an account from the moment it has a
+factor.
+
+*Invariants of the factor:* the secret is sealed under
 `ENCRYPTION_KEY` and shown only in the answer to the post that made it, the ten
 recovery codes only in the answer to the post that confirmed; a confirmed
 factor is never replaced, and only a current code or an unused recovery code
 removes it, spent in the same transaction; every checked code counts in the
 account's `password` limit, refused when Redis cannot be read; no form tap is
-handed a typed code (`Form::rendered_inputs`). *Known:* setting a factor up asks
-for no password, so whoever holds an open session of an account without a factor
-can set up their own.
+handed a typed code (`Form::rendered_inputs`); starting a setup asks for the
+account's current password, when it has one; turning the factor on ends every other
+session of the account, which was made without a code, and a sign in is in the
+account's device list before it looks for a factor once more, so one that overlaps is
+stopped or ended. *Known:* the browser that turns the factor on keeps its session id,
+so a copy of its cookie lives on as its session does. Ending sessions goes by the
+device list, one session id for each device, looked at after a request is handled: an
+older session forked by two sign ins at once, or under an id the list has not seen yet,
+has one more request, as after a password change. In it, as before the factor was on,
+it could add a passkey or a token. Further, an account without a password
+is not asked for one, so whoever holds an open session of it can set a factor up.
+Registering a passkey asks for neither a password nor a code, on any account: whoever
+holds an open session of one can add a passkey of their own and later sign in with it
+without a code. It stays until it is revoked, or removed with a second factor reset. Guesses are bounded by
+the lock and by 5 a minute for an account, with no daily limit. API tokens and OAuth
+clients have no second factor of their own.
 
 **API tokens.** 32 random bytes hex, SHA-256 at rest, raw value returned once,
 maximum 25 per user, optional expiry enforced in the lookup query, revocation a

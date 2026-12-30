@@ -64,7 +64,7 @@ and video in a player with a link to the transcript when there is one, and a
 remote video as a link to its address.
 
 A translated item shows the media of its original: the field is the same in every
-language, and the translation form does not offer it.
+language, unless its choice **In other languages** says that each has its own.
 
 A listing draws what its lens names: add the field to the type's `summary` lens,
 with the `media` look, to show it there.

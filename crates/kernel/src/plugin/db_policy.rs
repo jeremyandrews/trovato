@@ -350,6 +350,13 @@ pub(crate) const EXCEPTIONS: &[(&str, &str, TableAccess)] = &[
     (names::TEST_SITE_TABLES, "url_alias", TableAccess::Write),
 ];
 
+/// The kernel's views that any plugin may read, by declaring them as it did the
+/// table of that name before the kernel had it. `item_translation` was a table
+/// of the content translation plugin, and the plugin guide says to join it for
+/// a list in another language. It shows what is published, on Live, and takes
+/// no write.
+const OPEN_TO_READ: &[&str] = &["item_translation"];
+
 /// What a plugin does instead of using a closed table.
 pub(crate) const INSTEAD: &str = "use the host interface for that data instead (`item-api` or \
      `query` for content, `user-api` for accounts, `variables` for settings, `queue`, `mail`, \
@@ -361,13 +368,20 @@ fn closed_by_default(table: &str) -> bool {
     is_protected_table(table) || is_reserved_name(table) || is_kernel_table(table)
 }
 
-/// What `plugin` may do with a closed `table`, when `EXCEPTIONS` lists it.
+/// What `plugin` may do with a closed `table`, when `EXCEPTIONS` or
+/// `OPEN_TO_READ` lists it.
 fn exception(plugin: &str, table: &str) -> Option<TableAccess> {
     let bare = bare_name(table);
     EXCEPTIONS
         .iter()
         .find(|(p, t, _)| *p == plugin && bare.eq_ignore_ascii_case(t))
         .map(|(_, _, access)| *access)
+        .or_else(|| {
+            OPEN_TO_READ
+                .iter()
+                .any(|open| bare.eq_ignore_ascii_case(open))
+                .then_some(TableAccess::Read)
+        })
 }
 
 /// Refuse a manifest that asks for a table closed to its plugin, under
@@ -464,10 +478,14 @@ impl DbPolicy {
         raw_sql: bool,
     ) -> Self {
         let plugin = plugin.into();
-        let exceptions = EXCEPTIONS
+        let own = EXCEPTIONS
             .iter()
             .filter(|(p, _, _)| *p == plugin)
-            .map(|(_, table, access)| ((*table).to_string(), *access))
+            .map(|(_, table, access)| ((*table).to_string(), *access));
+        let exceptions = OPEN_TO_READ
+            .iter()
+            .map(|table| ((*table).to_string(), TableAccess::Read))
+            .chain(own)
             .collect();
         Self {
             plugin,

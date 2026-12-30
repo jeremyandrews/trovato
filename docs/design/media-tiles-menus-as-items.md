@@ -2,7 +2,8 @@
 
 Status: design and part plan (BG15a). Part 1, the item reference index
 (BG15b), part 2, the media kind and the published image rule (BG15ca and
-BG15cb), part 13, the tile kind and its types (BG15n), and part 18, the menu
+BG15cb), part 13, the tile kind and its types (BG15n), part 14, tile
+placements and their conditions (BG15o), and part 18, the menu
 link kind (BG15s), are built, and so is every
 other part marked **Built** below; the rest is not yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
@@ -712,8 +713,8 @@ per region.
   -- shape only
   CREATE TABLE tile_placement (
       id           UUID PRIMARY KEY,
-      tenant_id    UUID NOT NULL,
-      machine_name VARCHAR(64) NOT NULL,
+      tenant_id    UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+      machine_name VARCHAR(128) NOT NULL,
       tile_id      UUID NOT NULL REFERENCES item(id) ON DELETE CASCADE,
       theme        VARCHAR(64) NOT NULL,   -- '' for every theme
       region       VARCHAR(64) NOT NULL,   -- a region machine name the theme declares; kept, not checked, so a placement outlives a theme switch
@@ -728,6 +729,16 @@ per region.
 
   At most 500 placements per site and theme (a save beyond is refused), which
   bounds the cold load below.
+  The empty theme counts as one theme of its own. As built (BG15o): the machine
+  name is 128 long, as a tile's is today, so every one fits; a placement's
+  tile is of the placement's site, which the save checks and the trigger
+  `tile_placement_of_its_site` holds whatever writes the row, and a placed
+  tile item cannot change its site, nor any tile item in a transaction that
+  keeps an old view of the database; and whoever may open the tile screens
+  where the request is may place tiles
+  (`services::tile_edit::permission_here`: `administer site tiles` on a hosted
+  site's own host, `administer site` elsewhere). There is no
+  `administer tiles`.
 
   A tile item may be placed any number of times, in any regions; editing the
   tile changes it everywhere it is placed. Placements are not staged: they are
@@ -750,6 +761,10 @@ per region.
   All present conditions must hold. `paths` and `paths_exclude` are judged
   together: shown when the page matches `paths` (or `paths` is empty) and does
   not match `paths_exclude`, which fixes today's early return.
+  An empty list is no rule, for every list. As built (BG15o,
+  `models::tile_conditions`): an unknown key is refused, a value the placement
+  holds already is never refused (a role deleted later stands in the way of no
+  other change), a text said twice in a list is stored once, and a stored row that cannot be read is not drawn.
 - **A path condition matches three forms of the page's address**: the alias
   the visitor asked for, the system path (`/item/{id}`, `/gather/{id}`), and
   the asked path without its language prefix (`/it/chi-siamo` is also
@@ -761,7 +776,13 @@ per region.
   `{a,b}` alternatives, `[abc]` and `[a-z]` classes, `\` escapes, matched
   against the whole path, case sensitively as today (the path a page passes
   is already the stored spelling, since the alias lookup redirects other
-  cases to it), after percent decoding. Each
+  cases to it), after percent decoding. The
+  grammar was built in part 14 (`models::tile_conditions::Glob`), because
+  part 15 rewrites stored rules into it: a pattern is at most 128 KiB
+  compiled, so a small one cannot make a huge one, and `[!a]`, `[^a]` and a
+  bracket or brace without its other half are refused. Until part 17 a page is
+  judged by the one path it passes, and each pattern is compiled when it is
+  judged. From part 17 each
   pattern compiles to an anchored regular expression; every placement's
   patterns of one region are compiled into one `regex::RegexSet` (the kernel
   already depends on `regex`), so judging a page is one pass per region over
@@ -1081,7 +1102,7 @@ The three rules:
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
 | media | `administer media`, `access media overview` or `edit any media`, each for every media item of the site, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media`; `administer media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
-| tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
+| tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): whoever may open the tile screens where the request is (`administer site tiles` on a hosted site's own host, `administer site` elsewhere), because the role and audience conditions live on the placement, not the item | the same people, who also place tiles | the same |
 | menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to the people who may change the site's menus | the people who may change the site's menus: `administer menus`, and on a hosted site `administer site menus` (`services::site_menu::permission_here`; the item form's menu settings keep their gate) | the same |
 
 The Lean model (`verification/Trovato/Access.lean`) gains the three rules with
@@ -1791,10 +1812,11 @@ store), BG11u (stages for non content kinds).
     content`, as for any item.
     Waits on: BG11b, BG11f, BG11g. Unblocks: BG15o.
 
-14. **Placement and typed conditions (BG15o).**
+14. **Placement and typed conditions (BG15o).** **Built.**
     Scope: `tile_placement` with its indexes and the 500 bound;
     `TileConditions` deserialized and validated on save; `paths` and
-    `paths_exclude` judged together; the `languages` condition; rendering
+    `paths_exclude` judged together; the `languages` condition; the full glob
+    grammar; rendering
     regions from placements as new functions.
     Migration: additive.
     Tests first: `crates/kernel/tests/tile_placement_test.rs`: one tile placed
@@ -1804,6 +1826,23 @@ store), BG11u (stages for non content kinds).
     the exclusion is ignored); a language condition; deleting the tile item
     deletes its placements (`EXPLAIN` of the cascade uses the index). Fails on
     `main`: no table.
+    As built: `models::tile_conditions`, `models::tile_placement` and
+    `services::tile_placement` (create, update, delete and list, each write in
+    the audit log and purging the site's edge cache tag), and
+    `TileService::render_placed_regions` beside `render_regions`, which reads
+    the placements of the page's regions, then the tiles of those whose
+    conditions hold with their renderers and translations: two statements
+    whatever their number, by weight and then the tile's own title, whatever the
+    page's language, as a tile's label orders it on `main`. The bound of
+    500 is counted under the lock a new tile's name takes. No page draws from
+    placements yet. `item.tenant_id` has no cascade, so whoever deletes a site
+    deletes its items first, and the placements go with them.
+    **For part 15**: until part 17 keeps compiled patterns, a page compiles
+    each pattern it judges (about 0.05 ms for a simple one, up to 1.5 ms for the
+    largest allowed). The most a site may store, 1,000 placements of 200
+    patterns for one theme, would take 10 seconds or more of a worker on every
+    page, so no page may draw from placements until the compiled patterns are
+    kept between pages, which part 15 has to bring forward from part 17.
     Waits on: BG15n. Unblocks: BG15p.
 
 15. **Tiles move (BG15p).**
@@ -1837,9 +1876,9 @@ store), BG11u (stages for non content kinds).
     config export and import second.
     Waits on: BG15p. Unblocks: nothing in this plan.
 
-17. **Three paths, compiled globs and the tile cache (BG15r).**
-    Scope: pages pass the alias, system path and unprefixed path; the full
-    glob grammar; one `RegexSet` per region; the tile cache with
+17. **Three paths, compiled sets and the tile cache (BG15r).**
+    Scope: pages pass the alias, system path and unprefixed path; one
+    `RegexSet` per region; the tile cache with
     `CacheKind::Tiles`; `performance_counts/` updated (statements and
     cache counters); `tile_render_count_test.rs`.
     Migration: none.

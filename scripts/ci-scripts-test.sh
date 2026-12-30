@@ -3,7 +3,10 @@
 # Tests for the CI scripts: scripts/ci-test-timings.awk (what each test
 # and target took), scripts/ci-slow-tests.sh (the 30 s budget), the target
 # checks in scripts/ci-test-shard.sh, scripts/ci-time-budgets.sh (the target,
-# shard, drift and suite budgets), and the plugin build parity guard
+# shard, drift and suite budgets, on a shard of one pass too) with what runs a
+# target again (scripts/ci-rerun-over-budget.sh) and what decides the passes
+# (scripts/ci-test-passes.sh), which themes a run checks and how they are
+# reported (scripts/ci-theme-a11y-themes.sh and -result.sh), and the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
 # scripts/ci-check-pinned-images.sh), the image build's dependency recipe check
@@ -534,6 +537,15 @@ expect "refresh: complete one shard matrix" 0 scripts/ci-complete-timings.sh "$W
 expect "refresh: missing second shard" 1 scripts/ci-complete-timings.sh "$WORK/run" 2
 rm "$WORK/run/test-timings-shard-1/pass-2.txt"
 expect "refresh: missing pass" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+cp "$WORK/d/1/pass-1.txt" "$WORK/run/test-timings-shard-1/pass-2.txt"
+echo 2 > "$WORK/run/test-timings-shard-1/passes.txt"
+expect "refresh: a shard that says both passes" 0 scripts/ci-complete-timings.sh "$WORK/run" 1
+echo 1 > "$WORK/run/test-timings-shard-1/passes.txt"
+expect "refresh: a shard of one pass is refused, even beside a second report" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+rm "$WORK/run/test-timings-shard-1/pass-2.txt"
+expect "refresh: a shard of one pass is refused" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh: and gives the weights no sample" 1 env BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-refresh-weights.sh" "$WORK/run/test-timings-shard-1"
+tb_has "refresh: and says why" "the weights come from runs of both"
 expect "refresh dispatches CI" 0 grep -F 'gh workflow run ci.yml --ref "$BRANCH" -f runs=0' .github/workflows/refresh-weights.yml
 expect "refresh dispatches flake gate" 0 grep -F 'gh workflow run flake-gate.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
 expect "gate step preserves failure outcome" 0 grep -F "steps.gate.outcome == 'failure'" .github/workflows/flake-gate.yml
@@ -638,6 +650,188 @@ tb_has "suite: and says the baseline may be lowered" "may lower it with a new li
 expect "suite: a missing shard fails" 1 sb suite "$WORK"/u/1 "$WORK/u/no-such-shard"
 mksuite "$WORK/u/9" 5 5; : > "$WORK/u/9/pass-2.time"
 expect "suite: an empty pass time fails" 1 sb suite "$WORK"/u/1 "$WORK/u/9"
+
+# ── a shard of one pass (B575bx) ─────────────────────────────────────────────
+# `passes.txt` of 1 and no second pass. Limits as above: a test 30 s, a target
+# 60, a shard 1200, drift 2 (and @default 10 s), the suite 240 and 5%.
+mkone() { # mkone <dir> <pass s> <a_test s> [<again a_test s>]: b_test 10 s, small_test 1 s
+  rm -rf "$1"; mkdir -p "$1"
+  echo 1 > "$1/passes.txt"; echo "$2" > "$1/pass-1.time"; echo true > "$1/cache-hit.txt"
+  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test 10\ntrovato-kernel::small_test 1\n' "$3" > "$1/pass-1.txt"
+  printf 'trovato-kernel::a_test the test %s\ntrovato-kernel::b_test one 10\ntrovato-kernel::small_test one 1\n' "$3" > "$1/pass-1.tests"
+  : > "$1/again.list"
+  if [ -n "${4:-}" ]; then
+    echo "trovato-kernel::a_test" > "$1/again.list"
+    echo "trovato-kernel::a_test $4" > "$1/again.txt"
+    echo "trovato-kernel::a_test the test $4" > "$1/again.tests"
+  fi
+}
+O="$WORK/one"
+tslow() { ALLOW="$WORK/tallow.txt" BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-slow-tests.sh" "$1/pass-1.tests" "$1/pass-2.tests"; }
+ttarget() { tb target "$1/pass-1.tests" "$1/pass-2.tests"; }
+# Every gate, in the three states a budget can be in, and with the report
+# missing where nothing says one pass.
+mkone "$O" 500 20
+expect "one pass, slow test: 20 s passes" 0 tslow "$O"
+expect "one pass, target: 20 s, 40 s twice, passes" 0 ttarget "$O"
+tb_has "one pass, target: and says it counted the pass twice" "one pass, counted twice"
+tb_has "one pass, target: which it did" "40.0 s  trovato-kernel::a_test"
+expect "one pass, drift: 40 s against a weight of 40 passes" 0 tb drift "$O"
+expect "one pass, shard: 500 s, 1000 s twice, passes" 0 tb shard "$O" 1
+tb_has "one pass, shard: counted twice" "1000 s normalized against shard 1's 1200 s budget"
+expect "one pass: nothing is over" 0 tb over "$O" 1
+if [ -s "$WORK/out" ]; then fail "one pass: and nothing is named to run again"; else pass "one pass: and nothing is named to run again"; fi
+mkone "$O" 500 45 25
+expect "one pass, slow test: 45 s once and 25 s again passes" 0 tslow "$O"
+expect "one pass, target: 45 s once and 25 s again passes" 0 ttarget "$O"
+tb_has "one pass, target: judged by the faster" "50.0 s  trovato-kernel::a_test"
+tb_has "one pass, target: and says which ran again" "run again and judged by the faster run: trovato-kernel::a_test"
+expect "one pass, drift: 45 s once and 25 s again passes" 0 tb drift "$O"
+mkone "$O" 500 45 46
+expect "one pass, slow test: 45 and 46 s fail" 1 tslow "$O"
+expect "one pass, target: 45 and 46 s fail" 1 ttarget "$O"
+expect "one pass, drift: 45 and 46 s against a weight of 40 fail" 1 tb drift "$O"
+# The slower run keeps its own limit, as between two passes.
+mkone "$O" 500 95 4
+expect "one pass, slow test: 95 s once fails over three times the budget, 4 s again or not" 1 tslow "$O"
+expect "one pass, target: 95 s once fails over the budget for both" 1 ttarget "$O"
+mkone "$O" 700 20
+expect "one pass, shard: 700 s, 1400 s twice, fails" 1 tb shard "$O" 1
+expect "one pass, shard: and every target is named to run again" 0 tb over "$O" 1
+if [ "$(grep -c '^trovato-kernel::' "$WORK/out")" = 3 ]; then pass "one pass, shard: all three"; else fail "one pass, shard: all three"; fi
+expect "one pass, shard: shard 4 is held to its own line" 0 tb shard "$O" 4
+for gate in "tslow $O" "ttarget $O" "tb shard $O 1" "tb drift $O" "tb suite $O" "tb summary $O"; do
+  for broken in "no mode, no second pass:rm $O/passes.txt" "a mode of two and no second pass:echo 2 > $O/passes.txt" \
+    "a mode that is neither:echo one > $O/passes.txt" "a second pass there after all:cp $O/pass-1.txt $O/pass-2.txt" \
+    "never settled what to run again:rm $O/again.list" "a target to run again that did not:echo trovato-kernel::b_test > $O/again.list" \
+    "an empty first pass:: > $O/pass-1.txt; : > $O/pass-1.tests"; do
+    mkone "$O" 500 20 19
+    eval "${broken#*:}"
+    # shellcheck disable=SC2086 # the gate and its arguments
+    expect "one pass, ${gate%% "$O"*}: ${broken%%:*}, fails" 1 $gate
+  done
+done
+mkone "$O" 500 20; rm "$O/passes.txt"
+expect "one pass: over needs the mode said" 1 tb over "$O" 1
+expect "one pass: fit takes no shard of one pass" 1 tb fit "$WORK/d/1" "$(mkone "$O" 500 20; echo "$O")"
+
+# The suite: 60 s a shard over two passes, 240 in all, the ceiling 252.
+mkonesuite() { mksuite "$@"; rm "$1/pass-2.txt" "$1/pass-2.time"; echo 1 > "$1/passes.txt"; : > "$1/again.list"; }
+mkonesuite "$WORK/u/one1" 5 5
+expect "one pass, suite: four shards at the baseline pass" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1
+tb_has "one pass, suite: each pass counted twice" "the suite: 240 s of normalized test time"
+tb_has "one pass, suite: and it says so" "shard 4 ran one pass, counted twice"
+mkonesuite "$WORK/u/one2" 5 5 new_test 7.5
+expect "one pass, suite: 255 s is over the 252 s ceiling and fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one2
+tb_has "one pass, suite: in as many words" "::error::the suite's tests took 255 s of normalized test time"
+expect "one pass, suite: as the same 255 s over two passes does" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+mkonesuite "$WORK/u/one3" 5 5 new_test 10
+expect "one pass, suite: 260 s fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
+echo trovato-kernel::new_test > "$WORK/u/one3/again.list"; echo "trovato-kernel::new_test 1" > "$WORK/u/one3/again.txt"; cp "$WORK/u/one3/again.txt" "$WORK/u/one3/again.tests"
+expect "one pass, suite: a target that ran again counts both its runs" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
+tb_has "one pass, suite: 10 and 1 s" "the suite: 251 s of normalized test time"
+expect "one pass, summary: the table says which shards ran one" 0 sb summary "$WORK"/u/1 "$WORK"/u/one3
+tb_has "one pass, summary: and what ran again" "- Shard 2 ran one pass, counted twice; run again and judged by the faster run: trovato-kernel::new_test"
+
+# What runs again: the shard script gets the targets over a budget, by name.
+cat > "$WORK/shard-stub" <<'STUB'
+#!/usr/bin/env bash
+echo "ONLY=$ONLY"
+for t in $ONLY; do
+  echo "trovato-kernel::$t $AGAIN" >> "$TIMINGS_FILE"
+  [ "$t" = "${EMPTY:-}" ] || echo "trovato-kernel::$t the test $AGAIN" >> "$TEST_TIMINGS_FILE"
+done
+[ -z "${PASS_TIME_FILE:-}" ] || echo "${AGAIN_TIME:-300}" > "$PASS_TIME_FILE"
+exit "${STUB_EXIT:-0}"
+STUB
+chmod +x "$WORK/shard-stub"
+rerun() { SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"; }
+fresh() { mkone "$O" "$@"; rm "$O/again.list"; }
+fresh 500 20; AGAIN=0 expect "run again: nothing over, nothing runs" 0 rerun
+if grep -q ONLY= "$WORK/out" || [ -s "$O/again.list" ] || [ ! -f "$O/again.list" ]; then fail "run again: and that is written down"; else pass "run again: and that is written down"; fi
+export AGAIN=25
+fresh 500 45; expect "run again: a target over its budget runs" 0 rerun
+has "run again: alone" "$WORK/out" "ONLY=a_test "
+expect "run again: and its faster run passes the slow test budget" 0 tslow "$O"
+expect "run again: and the target budget" 0 ttarget "$O"
+export AGAIN=46
+fresh 500 45; expect "run again: over a second time" 0 rerun
+expect "run again: fails the slow test budget" 1 tslow "$O"
+expect "run again: and the target budget" 1 ttarget "$O"
+fresh 500 45; STUB_EXIT=1 expect "run again: a target that fails when it runs again fails" 1 rerun
+expect "run again: and settles nothing, so the budgets fail too" 1 ttarget "$O"
+export AGAIN=10
+fresh 700 20; expect "run again: a shard over its own budget" 0 rerun
+has "run again: runs every target" "$WORK/out" "ONLY=a_test b_test small_test "
+# The second run of a whole shard is judged by the time it took: 400 s of it,
+# with the same tests as the 700 s one, is 1100 s; 650 s is 1350 s.
+fresh 700 20; AGAIN_TIME=400 expect "run again: a shard over its budget once" 0 rerun
+expect "run again: then under it with the faster run passes" 0 tb shard "$O" 1
+tb_has "run again: by its own time" "pass 2: 400 s"
+rm -f "$O/again.time"; expect "run again: a whole second run without its time fails" 1 tb shard "$O" 1
+tb_has "run again: and names it" "again.time is missing or empty"
+fresh 700 20; AGAIN_TIME=650 expect "run again: a shard over its budget twice" 0 rerun
+expect "run again: fails the shard budget" 1 tb shard "$O" 1
+tb_has "run again: by its own time too" "this shard spent 1350 s normalized"
+fresh 700 20; AGAIN_TIME=1400 expect "run again: a shard whose second run is the slow one" 0 rerun
+expect "run again: fails the wall ceiling" 1 tb shard "$O" 1
+tb_has "run again: with both runs' own times" "took 2100 s of wall time, over the 2000 s wall ceiling"
+# Each gate alone asks for its target, by its own words.
+alone() { # alone <gate> <target> <seconds>...: a target over that gate's budget only, one test per <seconds>
+  local gate=$1 t=$2 s sum=0; shift 2
+  fresh 500 20
+  for f in txt tests; do grep -v "::$t " "$O/pass-1.$f" > "$O/next"; mv "$O/next" "$O/pass-1.$f"; done
+  for s in "$@"; do sum=$((sum + s)); echo "trovato-kernel::$t test_$s $s" >> "$O/pass-1.tests"; done
+  echo "trovato-kernel::$t $sum" >> "$O/pass-1.txt"
+  : > "$O/again.list"
+  for g in "slow:tslow $O" "target:ttarget $O" "drift:tb drift $O"; do
+    want=0; [ "${g%%:*}" != "$gate" ] || want=1
+    # shellcheck disable=SC2086 # the gate and its arguments
+    expect "run again, $gate alone: the ${g%%:*} budget ends $want" "$want" ${g#*:}
+  done
+  rm "$O/again.list"
+  expect "run again, $gate alone: runs" 0 rerun
+  has "run again, $gate alone: its target" "$WORK/out" "ONLY=$t "
+}
+alone slow big_test 35
+alone target a_test 16 15
+alone drift small_test 7
+# An error that names no target of the shard is not dropped.
+echo "nonsense" > "$WORK/bad-allow.txt"
+fresh 500 20; expect "run again: a budget error about no target fails" 1 env SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/bad-allow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
+tb_has "run again: and is shown" "malformed line in .config/slow-tests.txt"
+fresh 700 20; echo "trovato-kernel::empty_test 0.00" >> "$O/pass-1.txt"
+expect "run again: a shard with a target of no tests" 0 env EMPTY=empty_test SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
+expect "run again: which no budget misses" 0 ttarget "$O"
+unset AGAIN
+fresh 500 20; rm "$O/pass-1.tests"; expect "run again: a missing first report fails" 1 rerun
+fresh 500 20; rm "$O/passes.txt"; expect "run again: without the mode fails" 1 rerun
+
+# How many passes: one only on the rule's own `false`.
+cat > "$WORK/changed-stub" <<'STUB'
+#!/usr/bin/env bash
+[ -z "${GITHUB_OUTPUT:-}" ] || echo "second_pass=stub" >> "$GITHUB_OUTPUT"
+printf '%b' "$ANSWER"
+exit "${STUB_EXIT:-0}"
+STUB
+chmod +x "$WORK/changed-stub"
+passes() { # passes <name> <wanted> <event> <answer> [<exit>]
+  : > "$WORK/passes.out"
+  if ANSWER="$4" STUB_EXIT="${5:-0}" CI_CHANGED_JOBS="$WORK/changed-stub" GITHUB_OUTPUT="$WORK/passes.out" \
+    "$ROOT/scripts/ci-test-passes.sh" "$3" 7 > "$WORK/out" 2>&1 && [ "$(cat "$WORK/passes.out")" = "passes=$2" ]; then
+    pass "passes: $1"
+  else
+    fail "passes: $1"; sed 's/^/     /' "$WORK/out" "$WORK/passes.out"
+  fi
+}
+passes "a change that needs one runs one" 1 pull_request 'coverage=true  (x)\nsecond_pass=false  (why)\n'
+passes "a change that needs two runs two" 2 pull_request 'second_pass=true  (why)\n'
+passes "a push runs two, whatever the rule would say" 2 push 'second_pass=false  (why)\n'
+passes "a dispatched run runs two" 2 workflow_dispatch 'second_pass=false  (why)\n'
+passes "no answer is two" 2 pull_request ''
+passes "a failed answer is two" 2 pull_request 'second_pass=false  (why)\n' 2
+passes "an answer that is neither is two" 2 pull_request 'second_pass=falsey  (why)\n'
+passes "two answers are two" 2 pull_request 'second_pass=false  (why)\nsecond_pass=true  (why)\n'
 mksuite "$WORK/u/10" 5 5; : > "$WORK/u/10/pass-2.txt"
 expect "suite: an empty timings report fails" 1 sb suite "$WORK"/u/1 "$WORK/u/10"
 grep -v '^index_min' "$WORK/sbudgets.txt" > "$WORK/noindex.txt"
@@ -825,8 +1019,30 @@ skip_wiring() { # skip_wiring <ci.yml>
   if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
   if ! job_has "$1" changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
   if ! job_has "$1" coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
-  if ! job_has "$1" theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'false') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
-  if ! job_has "$1" theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
+  if ! job_has "$1" theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
+  if ! job_has "$1" theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
+  if ! job_has "$1" theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
+  # The Test shards' passes: the condition of each step in the chain. What
+  # lets one run without the second pass is the rule's 1 and the step in the
+  # second pass's place, never a second pass that was merely skipped.
+  local step want one="(steps.passes.outputs.passes == '1' && steps.again.outcome == 'success')"
+  while IFS='|' read -r step want; do
+    if [ "$(job_of "$1" test | awk -v s="$step" '
+      $0 == "        id: " s || index($0, "      - name: " s) == 1 { on = 1 }
+      on && /^        if: / { sub(/^        if: /, ""); print; exit }')" != "\${{ !cancelled() && $want }}" ]; then
+      echo "the Test job's step $step has not the expected condition"; ok=1
+    fi
+  done <<EOF
+snapshot|steps.pass1.outcome == 'success' && steps.passes.outputs.passes != '1'
+pass2|steps.snapshot.outcome == 'success'
+again|steps.pass1.outcome == 'success' && steps.passes.outputs.passes == '1'
+grow|steps.pass2.outcome == 'success'
+guard|(steps.grow.outcome == 'success' || $one)
+Slow test budget|steps.guard.outcome == 'success'
+Target time budget|(steps.pass2.outcome == 'success' || $one)
+Shard time budget|(steps.pass2.outcome == 'success' || $one)
+EOF
+  if ! job_has "$1" test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
   return "$ok"
 }
 skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy fails
@@ -836,34 +1052,66 @@ skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy
 }
 expect "skip: the workflow as committed passes" 0 skip_wiring "$ROOT/.github/workflows/ci.yml"
 skip_wiring_edit "coverage skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false')/needs.changes.outputs.coverage != 'false'/"
-skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'false')/needs.changes.outputs.themes != 'false'/"
+skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'none')/needs.changes.outputs.themes != 'none'/"
 skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
 skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
     needs: changes/'
 skip_wiring_edit "the Test shards waiting for the changes job fails" 's/^  test:$/&\
     needs: [changes]/'
+skip_wiring_edit "budgets that run after a second pass skipped for any reason fail" "s/steps.pass2.outcome == 'success' || (steps.passes.outputs.passes == '1' \&\& steps.again.outcome == 'success')/steps.pass2.outcome != 'failure'/"
+skip_wiring_edit "a guard that runs without either fails" "s/(steps.grow.outcome == 'success' || (steps.passes.outputs.passes == '1' \&\& steps.again.outcome == 'success'))/steps.pass1.outcome == 'success'/"
+skip_wiring_edit "a second pass skipped when the shard has no answer fails" "s/steps.passes.outputs.passes != '1'/steps.passes.outputs.passes == '2'/"
+skip_wiring_edit "a shard that is one pass unless told two fails" 's/PASSES:-2/PASSES:-1/'
 skip_wiring_edit "a last job that does not check the results fails" 's/ci-theme-a11y-result.sh/true/'
 
-theme_result() { GITHUB_STEP_SUMMARY="$WORK/theme.md" "$ROOT/scripts/ci-theme-a11y-result.sh" "$@"; }
-: > "$WORK/theme.md"
-expect "theme result: skipped by the rule passes" 0 theme_result false success skipped success skipped
+# A checkout of four themes, one with a name that would write to a log.
+for t in cronaca foglio pietra trovato_rs; do mkdir -p "$WORK/repo/themes/$t"; : > "$WORK/repo/themes/$t/theme.toml"; done
+mkdir -p "$WORK/repo/themes/not-a-theme"
+ALL4='["cronaca","foglio","pietra","trovato_rs"]' TWO='["pietra","trovato_rs"]'
+theme_list() { # theme_list <name> <wanted themes> <wanted left> <rule> <changes>
+  if [ "$("$ROOT/scripts/ci-theme-a11y-themes.sh" "$4" "$5" "$WORK/repo" 2> /dev/null)" = "themes=$2
+left=$3" ]; then pass "themes: $1"; else fail "themes: $1"; fi
+}
+theme_list "a list is those themes, and the rest are left" "$TWO" '["cronaca","foglio"]' "$TWO" success
+theme_list "in the order of their names, each once" "$TWO" '["cronaca","foglio"]' '["trovato_rs","pietra","pietra"]' success
+theme_list "all is every theme" "$ALL4" '[]' all success
+theme_list "a list from a changes job that failed is every theme" "$ALL4" '[]' "$TWO" failure
+theme_list "no changes job, as on main, is every theme" "$ALL4" '[]' "" skipped
+for odd in "" none true pietra '[]' '{}' '"pietra"' '["pietra"' '["pietra",1]' '["pietra","gone"]' '["not-a-theme"]' '["pietra"] ["foglio"]' 'null ["pietra"]' '["pietra"] 1' '["pietra"] junk' '["../themes/pietra"]'; do
+  theme_list "an answer of '$odd' is every theme" "$ALL4" '[]' "$odd" success
+done
+mkdir -p "$WORK/none"
+expect "themes: a checkout with none fails" 1 "$ROOT/scripts/ci-theme-a11y-themes.sh" all success "$WORK/none"
+
+# theme_result <RULE> <CHANGES> <THEMES> <KERNEL> <PARTS> <CHECKED>
+theme_result() { : > "$WORK/theme.md"; THEMES_ROOT="$WORK/repo" GITHUB_STEP_SUMMARY="$WORK/theme.md" "$ROOT/scripts/ci-theme-a11y-result.sh" "$@"; }
+expect "theme result: skipped by the rule passes" 0 theme_result none success skipped success skipped ""
 if grep -q "The theme checks did not run" "$WORK/theme.md"; then pass "theme result: and the job summary says so"; else fail "theme result: and the job summary says so"; fi
-expect "theme result: a kernel the administration's checks answer for does not fail the skip" 0 theme_result false success skipped failure skipped
-: > "$WORK/theme.md"
-expect "theme result: every part passing passes" 0 theme_result true success success success success
-if [ -s "$WORK/theme.md" ]; then fail "theme result: and claims no skip"; else pass "theme result: and claims no skip"; fi
-expect "theme result: the changes job failing with every part passing passes" 0 theme_result "" failure success success success
-expect "theme result: a changes job that said skip and then failed, with every part passing, passes" 0 theme_result false failure success success success
-expect "theme result: every part passing with the changes job skipped, as on main, passes" 0 theme_result "" skipped success success success
-expect "theme result: a part failing fails" 1 theme_result true success success success failure
-expect "theme result: a part cancelled fails" 1 theme_result true success success success cancelled
-expect "theme result: the parts skipped because the kernel failed fail" 1 theme_result true success success failure skipped
-expect "theme result: the parts skipped because the themes job failed fail" 1 theme_result true success failure success skipped
-expect "theme result: everything skipped with no answer fails" 1 theme_result "" failure skipped success skipped
-expect "theme result: everything skipped against the answer fails" 1 theme_result true success skipped success skipped
-expect "theme result: a skip the changes job did not finish saying fails" 1 theme_result false failure skipped success skipped
-expect "theme result: a part that ran and failed under a skip fails" 1 theme_result false success success success failure
-expect "theme result: a missing result fails" 1 theme_result false success skipped
+expect "theme result: a kernel the administration's checks answer for does not fail the skip" 0 theme_result none success skipped failure skipped ""
+expect "theme result: every part of the chosen themes passing passes" 0 theme_result "$TWO" success success success success "$TWO"
+has "theme result: and the job summary names them and the rest" "$WORK/theme.md" 'Themes checked: pietra, trovato_rs. Left to `main`, which checks every theme: cronaca, foglio.'
+expect "theme result: every theme passing passes" 0 theme_result all success success success success "$ALL4"
+has "theme result: and the job summary says every theme" "$WORK/theme.md" "Every theme was checked: cronaca, foglio, pietra, trovato_rs."
+expect "theme result: fewer themes than were chosen fail" 1 theme_result "$TWO" success success success success '["pietra"]'
+expect "theme result: the chosen themes where every theme was wanted fail" 1 theme_result all success success success success "$TWO"
+expect "theme result: the chosen themes on an answer nobody can read fail" 1 theme_result '["gone"]' success success success success "$TWO"
+expect "theme result: no themes named fail" 1 theme_result "$TWO" success success success success ""
+expect "theme result: the changes job failing with every theme passing passes" 0 theme_result "" failure success success success "$ALL4"
+expect "theme result: a changes job that wrote a list and then failed leaves out no theme" 1 theme_result "$TWO" failure success success success "$TWO"
+expect "theme result: a changes job that said skip and then failed, with every theme passing, passes" 0 theme_result none failure success success success "$ALL4"
+expect "theme result: every theme passing with the changes job skipped, as on main, passes" 0 theme_result "" skipped success success success "$ALL4"
+expect "theme result: a part failing fails" 1 theme_result "$TWO" success success success failure "$TWO"
+expect "theme result: a part cancelled fails" 1 theme_result "$TWO" success success success cancelled "$TWO"
+expect "theme result: the parts skipped because the kernel failed fail" 1 theme_result "$TWO" success success failure skipped "$TWO"
+expect "theme result: the parts skipped because the themes job failed fail" 1 theme_result "$TWO" success failure success skipped ""
+expect "theme result: everything skipped with no answer fails" 1 theme_result "" failure skipped success skipped ""
+expect "theme result: everything skipped against the answer fails" 1 theme_result "$TWO" success skipped success skipped ""
+expect "theme result: a skip the changes job did not finish saying fails" 1 theme_result none failure skipped success skipped ""
+expect "theme result: a part that ran and failed under a skip fails" 1 theme_result none success success success failure "$TWO"
+expect "theme result: a missing result fails" 1 theme_result none success skipped
+mkdir -p "$WORK/repo/themes/x::error::[y]"; : > "$WORK/repo/themes/x::error::[y]/theme.toml"
+expect "theme result: a theme whose name is not a plain one" 0 theme_result all success success success success '["cronaca","foglio","pietra","trovato_rs","x::error::[y]"]'
+has "theme result: is not printed as it came" "$WORK/theme.md" "Every theme was checked: cronaca, foglio, pietra, trovato_rs, x??error???y?."
 
 # RELEASING.md's look for a green run of the commit to tag: its own filter, run
 # on a list, counts a push's or a dispatched run and never the nightly one,
@@ -1186,17 +1434,26 @@ case "$1 $2" in
     esac ;;
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
   "get secret") printf token | openssl base64 -A ;;
+  "logs job/check-"*) cat "$s/check-says" 2>/dev/null || printf 'Release: 2.0.0\nPrevious release: 1.10.0\nRollback floor: none\n' ;;
+  "logs job/version-"*) cat "$s/${2#job/}" 2>/dev/null || cat "$s/version-says" 2>/dev/null || echo "trovato 1.10.0" ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
     if [ "$3" = - ]; then
-      name=$(sed -nE 's/^  name: //p' | head -n 1)
-      case "$name" in mail-*) broken="$s/fail-mail" ;; *) broken="$s/fail" ;; esac
+      manifest=$(cat)
+      name=$(sed -nE 's/^  name: //p' <<< "$manifest" | head -n 1)
+      log "$name runs $(sed -nE 's/^ *command: //p' <<< "$manifest")"
+      case "$name" in mail-*) broken="$s/fail-mail" ;; check-*) broken="$s/fail-check" ;; version-*) broken="$s/fail-version" ;; *) broken="$s/fail" ;; esac
       if [ -e "$broken" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
       log "applied job $name"
     else
       sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
     fi ;;
-  "get pods") echo '{"items":[{"metadata":{"name":"p-b2"},"spec":{"nodeName":"n-b"}},{"metadata":{"name":"p-a"},"spec":{"nodeName":"n-a"}},{"metadata":{"name":"p-new"},"spec":{}},{"metadata":{"name":"p-b1"},"spec":{"nodeName":"n-b"}}]}' ;;
+  "get pods") # each runs the Deployment's image, or the next one of $DEP_STATE/pod-images
+    if [ -e "$s/no-pods" ] || [ ! -e "$s/image" ]; then echo '{"items":[]}'; exit 0; fi
+    echo '[["p-b2","n-b"],["p-a","n-a"],["p-new",null],["p-b1","n-b"]]' |
+      jq -R --rawfile i <(cat "$s/pod-images" 2>/dev/null || cat "$s/image" 2>/dev/null) '
+        ($i | split("\n") | map(select(. != ""))) as $i | {items: [fromjson | to_entries[] | {metadata: {name: .value[0]},
+          spec: {nodeName: .value[1], containers: [{image: $i[.key % ($i | length)]}]}, status: {phase: "Running"}}]}' ;;
   "get nodes") [ ! -e "$s/no-nodes" ] || { echo "Error from server (Forbidden)" >&2; exit 1; }
     echo '{"items":[{"metadata":{"name":"n-a","labels":{"topology.kubernetes.io/zone":"za"}}},{"metadata":{"name":"n-b","labels":{"topology.kubernetes.io/zone":"zb"}}}]}' ;;
   "annotate pod") log "cost $3 ${4#*=}" ;;
@@ -1205,6 +1462,8 @@ case "$1 $2" in
     [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
     case "$*" in
       *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *previous-release*) cat "$s/oldest" 2>/dev/null || true ;;
+      *rollback-floor*) cat "$s/floor" 2>/dev/null || true ;;
       *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
       *jsonpath*) cat "$s/image" ;;
     esac ;;
@@ -1213,6 +1472,8 @@ case "$1 $2" in
     for a in "${@:3}"; do
       case "$a" in
         trovato.io/previous-image=*) echo "${a#*=}" > "$s/previous" ;;
+        trovato.io/previous-release=*) echo "${a#*=}" > "$s/oldest" ;;
+        trovato.io/rollback-floor=*) echo "${a#*=}" > "$s/floor" ;;
         trovato.io/rolling-back-from=*) echo "${a#*=}" > "$s/from"; log "rolling back from ${a#*=}" ;;
         trovato.io/rolling-back-from-) rm -f "$s/from" ;;
       esac
@@ -1227,7 +1488,7 @@ chmod +x "$WORK/dep/bin/kubectl"
 # No real waits: a Job that never finishes fails in a moment, not 15 minutes.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
 mkdir -p "$WORK/dep/sites/site" "$WORK/dep/state"
-printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
+printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  backoffLimit: 3\n  image: ${IMAGE}\n  command: ["./trovato", "migrate"]\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
 printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/site/50-deployment.yaml"
 V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -1245,6 +1506,7 @@ expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh site
 expect "deploy: the first release of a site" 0 dep deploy.sh site "$V1"
 dep_state first
 expect "deploy: the first release migrates, then applies the Deployment" 0 before "$WORK/dep/first" "log: applied job migrate-111111111111" "log: applied deployment"
+expect "deploy: the image is asked before it migrates" 0 before "$WORK/dep/first" 'log: check-111111111111 runs ["./trovato", "migrate", "--check"]' 'log: migrate-111111111111 runs ["./trovato", "migrate"]'
 has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
 has "deploy: the manifest names the image" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
 expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh site
@@ -1331,6 +1593,71 @@ expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
 has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
 has "deploy: and the manifest follows" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
 expect "deploy: a third run is refused" 1 dep rollback.sh site "$V1"
+
+# A release the schema may not take (one was skipped) stops the deploy before
+# anything changes; a rollback past a security release does too.
+touch "$WORK/dep/state/fail-check"
+expect "deploy: a skipped release is refused" 1 dep deploy.sh site "$V2"
+dep_state refused
+has "deploy: and leaves the running image" "$WORK/dep/refused" "image: $V1"
+expect "deploy: and migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/refused"
+rm "$WORK/dep/state/fail-check"
+# The schema supports only the release before the newest one: after an upgrade
+# that skipped releases, the image it replaced is no way back.
+echo "trovato 1.9.0" > "$WORK/dep/state/version-says"
+expect "deploy: a rollback to two releases before is refused" 1 dep rollback.sh site
+cp "$WORK/out" "$WORK/dep/says"
+expect "deploy: and says which release is the oldest" 0 grep -q "none older than 1.10.0" "$WORK/dep/says"
+dep_state skipped
+expect "deploy: and changes nothing" 1 grep -qE "log: (set image|cost|rolling back)" "$WORK/dep/skipped"
+rm "$WORK/dep/state/version-says"
+printf 'Release: 1.10.0\nPrevious release: 1.9.0\nRollback floor: 1.9.0\n' > "$WORK/dep/state/check-says"
+expect "floor: a security release deploys" 0 dep deploy.sh site "$V3"
+expect "floor: and is recorded on the Deployment" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"
+dep_state floor
+echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
+expect "floor: a rollback to the release before it is refused" 1 dep rollback.sh site
+cp "$WORK/out" "$WORK/dep/says"
+expect "floor: and says what to do instead" 0 grep -q "Go forward instead" "$WORK/dep/says"
+dep_state below
+has "floor: and leaves the running image" "$WORK/dep/below" "image: $V3"
+expect "floor: and changes nothing" 1 grep -qE "log: (set image|cost|rolling back)" "$WORK/dep/below"
+expect "floor: so is one to a named image" 1 dep rollback.sh site "$V2"
+echo "no such file" > "$WORK/dep/state/version-says"
+expect "floor: an image that does not say its release is refused" 1 dep rollback.sh site
+touch "$WORK/dep/state/fail-version"
+expect "floor: so is one that does not run" 1 dep rollback.sh site
+rm "$WORK/dep/state/fail-version"
+echo "trovato 1.10.0" > "$WORK/dep/state/version-says"
+expect "floor: a rollback to a release above it" 0 dep rollback.sh site
+dep_state above
+has "floor: runs that release" "$WORK/dep/above" "image: $V1"
+# After that rollback the servers are behind the schema: a release after it
+# would pass its own check and still migrate two releases past them.
+echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
+expect "deploy: a release two past the running servers is refused" 1 dep deploy.sh site "$V2"
+dep_state behind
+expect "deploy: and it migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/behind"
+touch "$WORK/dep/state/no-pods"
+expect "deploy: with the servers stopped it deploys" 0 dep deploy.sh site "$V2"
+rm "$WORK/dep/state/no-pods" "$WORK/dep/state/version-says"
+dep_state stopped
+# The rollout of $V2 has not finished: one server still runs the release before.
+echo "trovato 1.8.3" > "$WORK/dep/state/version-333333333333"
+printf '%s\n' "$V2" "$V3" > "$WORK/dep/state/pod-images"
+expect "deploy: a release two past one server of an unfinished rollout is refused" 1 dep deploy.sh site "$V1"
+dep_state rollout
+expect "deploy: and it migrates nothing then either" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/rollout"
+rm "$WORK/dep/state/version-333333333333" "$WORK/dep/state/pod-images"
+# Cut off once the migration may have run, the deploy has left its marks.
+rm "$WORK/dep/state/floor" "$WORK/dep/state/oldest" "$WORK/dep/state/job-migrate-111111111111"
+touch "$WORK/dep/state/fail"
+expect "floor: a deploy that stops at the migration" 1 dep deploy.sh site "$V1"
+rm "$WORK/dep/state/fail"
+expect "floor: has recorded the security release" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"
+expect "floor: and the oldest release that may serve" 0 grep -qx 1.9.0 "$WORK/dep/state/oldest"
+rm "$WORK/dep/state/check-says"
+dep rollback.sh site >/dev/null 2>&1 # to V1, for the cases below
 touch "$WORK/dep/state/stuck"
 dep rollback.sh site >/dev/null 2>&1 || true
 rm "$WORK/dep/state/stuck"

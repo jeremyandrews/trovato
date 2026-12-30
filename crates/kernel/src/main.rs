@@ -18,7 +18,7 @@ use axum::http::{HeaderValue, Method};
 use clap::{Parser, Subcommand};
 use tower_http::cors::CorsLayer;
 use tower_sessions::cookie::SameSite;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::util::SubscriberInitExt;
 use uuid::Uuid;
 
@@ -256,6 +256,14 @@ enum Commands {
         /// List what would be applied; change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Say whether this release may migrate the schema, and exit nonzero
+        /// when it may not; change nothing.
+        #[arg(long, conflicts_with_all = ["status", "dry_run"])]
+        check: bool,
+        /// Every server is stopped: migrate a schema that is more than one
+        /// release behind, within one major version. Take a backup first.
+        #[arg(long, conflicts_with_all = ["status", "dry_run"])]
+        servers_stopped: bool,
         /// Seconds a migration statement may wait for a table lock before it
         /// fails and is tried again; 0 waits forever.
         #[arg(long, default_value_t = migrate::Policy::default().lock_timeout.as_secs())]
@@ -1040,6 +1048,20 @@ enum UserAction {
         #[arg(long)]
         site: Option<String>,
     },
+    /// Delete an account's second factor (its authenticator app and recovery
+    /// codes) and end its sessions: the way back in for somebody who lost
+    /// their phone, or when the server lost its `ENCRYPTION_KEY`. The password
+    /// alone signs in again.
+    ResetSecondFactor {
+        /// Username.
+        username: String,
+        /// Remove the account's passkeys too.
+        #[arg(long)]
+        passkeys: bool,
+        /// The account of this site (its machine name), not the network's.
+        #[arg(long)]
+        site: Option<String>,
+    },
     /// Give a user a role: the operator's way back in when no active user
     /// holds an administrator role (`trovato user grant-role <user> administrator`).
     /// It needs shell access to the server, and nothing else grants it.
@@ -1369,6 +1391,8 @@ async fn main() -> Result<()> {
         Some(Commands::Migrate {
             status,
             dry_run,
+            check,
+            servers_stopped,
             lock_timeout,
             lock_attempts,
             retry_backoff_ms,
@@ -1378,7 +1402,13 @@ async fn main() -> Result<()> {
                 attempts: lock_attempts.max(1),
                 backoff: std::time::Duration::from_millis(retry_backoff_ms),
             };
-            run_migrate_command(status, dry_run, policy).await
+            let look = match (status, dry_run, check) {
+                (true, _, _) => Some(MigrateLook::Status),
+                (_, true, _) => Some(MigrateLook::DryRun),
+                (_, _, true) => Some(MigrateLook::Check),
+                _ => None,
+            };
+            run_migrate_command(look, servers_stopped, policy).await
         }
         Some(Commands::Generate {
             demo: Some(demo),
@@ -1586,12 +1616,23 @@ async fn run_theme_command(action: ThemeAction) -> Result<()> {
     outcome
 }
 
+/// The forms of `trovato migrate` that only read the schema.
+enum MigrateLook {
+    Status,
+    DryRun,
+    Check,
+}
+
 /// `trovato migrate`: the migration step of an upgrade, run before new
 /// servers start (`docs/design/upgrades-and-probes.md` §1).
-async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Policy) -> Result<()> {
+async fn run_migrate_command(
+    look: Option<MigrateLook>,
+    servers_stopped: bool,
+    policy: migrate::Policy,
+) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
 
-    if status || dry_run {
+    if let Some(look) = look {
         // No lock and no writes, so a report never waits on, or blocks, a run.
         let report = migrate::read_report(
             &config.database_url,
@@ -1600,11 +1641,12 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
             &config.disabled_plugins,
         )
         .await?;
-        if status {
-            print!("{}", report.render_status());
-        } else {
-            print!("{}", report.render_dry_run());
-        }
+        let text = match look {
+            MigrateLook::Status => report.render_status(),
+            MigrateLook::DryRun => report.render_dry_run(),
+            MigrateLook::Check => report.check(servers_stopped)?,
+        };
+        print!("{text}");
         return Ok(());
     }
 
@@ -1615,6 +1657,7 @@ async fn run_migrate_command(status: bool, dry_run: bool, policy: migrate::Polic
         db::migrator(),
         &config.plugin_path(),
         &config.disabled_plugins,
+        servers_stopped,
     )
     .await?;
     lock.release().await?;
@@ -1653,6 +1696,7 @@ async fn check_schema_for_cli(config: &Config) -> Result<()> {
         &config.disabled_plugins,
     )
     .await?;
+    trovato_kernel::release::check_at_start(report.release.as_deref())?;
     let kernel = &report.kernel;
     if !kernel.problems.is_empty() {
         anyhow::bail!(
@@ -2334,6 +2378,8 @@ async fn wait_for_schema(
     tokio::pin!(signal);
     let mut last_reason = String::new();
     loop {
+        // Waiting does not help: only another release can serve here.
+        let mut refused = false;
         let report = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             migrate::read_report(
@@ -2347,8 +2393,14 @@ async fn wait_for_schema(
         let reason = match report {
             Ok(Ok(report)) if report.ready() => return Ok(Some(waiting)),
             Ok(Ok(report)) => {
-                let mut reason = format!("{} migration(s) pending", report.pending());
-                for problem in report.problems() {
+                let mut reason = format!(
+                    "{} migration(s) pending, schema of release {}",
+                    report.pending(),
+                    report.release.as_deref().unwrap_or("not recorded")
+                );
+                let problems = report.problems();
+                refused = !problems.is_empty();
+                for problem in problems {
                     reason.push_str("; ");
                     reason.push_str(&problem);
                 }
@@ -2358,7 +2410,11 @@ async fn wait_for_schema(
             Err(_) => "PostgreSQL did not answer within 5 seconds".to_string(),
         };
         if reason != last_reason {
-            warn!(%reason, "Not ready: waiting for `trovato migrate`");
+            if refused {
+                error!(%reason, "Not ready: this release cannot use the schema");
+            } else {
+                warn!(%reason, "Not ready: waiting for `trovato migrate`");
+            }
             last_reason = reason;
         }
         tokio::select! {
@@ -2967,6 +3023,38 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                 println!("Unlocked sign in for user '{username}'.");
             } else {
                 println!("Sign in for user '{username}' was not locked: nothing to clear.");
+            }
+        }
+        UserAction::ResetSecondFactor {
+            username,
+            passkeys,
+            site,
+        } => {
+            use services::second_factor::{self, ResetBy};
+            let scope = export_scope(&pool, site.as_deref()).await?;
+            let user = tenant_scope::scope(scope, models::User::find_by_name(&pool, &username))
+                .await?
+                .context(format!("User '{username}' not found."))?;
+            let audit = services::audit::AuditTrail::offline(pool.clone()).await;
+            let reset = second_factor::reset(
+                &pool,
+                &trovato_kernel::audit::SecurityAudit::new(pool.clone()),
+                user.id,
+                passkeys,
+                ResetBy::Cli,
+            )
+            .await?;
+            if reset.factor {
+                println!("Reset the second factor of user '{username}'.");
+            } else {
+                println!("User '{username}' has no second factor: nothing to reset.");
+            }
+            if passkeys {
+                println!("Removed {} passkey(s).", reset.passkeys);
+            }
+            if reset.changed() {
+                println!("{}", end_sessions_from_cli(&config, user.id).await);
+                second_factor::record_reset(&audit, user.id, reset, ResetBy::Cli).await;
             }
         }
         UserAction::RoleAdd { username, role } => {

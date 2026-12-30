@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::MenuTreeLink;
 use super::navigation::{ConfigMenus, config_menus};
 use crate::content::page_meta::plain_text;
+use crate::content::translation::Part;
 use crate::display::{brief, lens, listing};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::state::AppState;
@@ -213,6 +214,7 @@ fn translated_texts(state: &AppState, item_type: &str, fields: &Value) -> HashMa
     ]
     .into_iter()
     .flatten()
+    .filter(|field| Part::of(field) == Part::Whole)
     .filter_map(|field| {
         let text = opening(fields.get(&field.field_name)?).unwrap_or_default();
         Some((field.field_name.clone(), text))

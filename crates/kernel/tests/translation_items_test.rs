@@ -3,8 +3,9 @@
 //! Translations as items (BG167, `docs/design/translations-as-items.md`): the
 //! kind, what the database holds about it, and who may do what with one.
 //!
-//! No code stores a translation as an item yet, so the tests that need one put
-//! its row there themselves, as the move of the translations will. They hold
+//! The tests that need a translation put its row there themselves, so that each
+//! asks the database and not the code that writes one
+//! (`translation_words_test.rs`). They hold
 //! what every later part stands on: one translation of an item for each
 //! language, never of a comment, a submission or another translation, always on
 //! its original's stage and site; and the same answer from the item check on a
@@ -488,7 +489,15 @@ fn no_write_of_an_item_makes_a_translation() {
             .own
             .within(items.clone_item(words, &owner, false))
             .await;
-        refused(cloned.expect_err("a clone"));
+        let missing = site
+            .own
+            .within(items.clone_item(Uuid::now_v7(), &owner, false))
+            .await;
+        assert_eq!(
+            cloned.expect_err("a clone").to_string(),
+            missing.expect_err("no item").to_string(),
+            "it is not an item to clone"
+        );
         for id in [Uuid::now_v7(), words] {
             let line = json!({
                 "type": "item", "id": id, "item_type": "translation", "title": "Parole",

@@ -45,7 +45,8 @@ pub use rate_limit::{
 pub use redirect::check_redirect;
 pub use requested_path::{RequestedPath, RequestedPathAndQuery};
 pub use required_action::{
-    SESSION_PASSWORD_CHANGE_REQUIRED, enforce_required_actions, password_change_required,
+    SECOND_FACTOR_SETUP_REQUIRED, SESSION_PASSWORD_CHANGE_REQUIRED, SESSION_SECOND_FACTOR_REQUIRED,
+    enforce_required_actions, password_change_required, second_factor_required,
 };
 pub use security_headers::{SecurityHeaders, inject_security_headers};
 pub use session_tracking::track_session;

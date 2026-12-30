@@ -7,6 +7,7 @@
 //! that a change this server missed (a config import, a second server, a direct
 //! database write) becomes visible within one reload interval.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use uuid::Uuid;
 use crate::content::comment_settings::{CommentMode, CommentSettings};
 use crate::content::declared;
 use crate::content::rules::{self, TypeRules};
+use crate::content::translation::Parts;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
@@ -819,6 +821,27 @@ impl ContentTypeRegistry {
         crate::tenant_scope::site_host_tenant()
             .and_then(|site| self.inner.site_types.get(&(site, type_name.to_string())))
             .or_else(|| self.inner.types.get(type_name))
+    }
+
+    /// The fields of `type_name`, as [`Self::get`] gives them, for the overlay
+    /// of a translation, which belongs to a read that has counted its own look
+    /// at the type. None for a type that is not cached.
+    pub(crate) fn cached_fields(&self, type_name: &str) -> Vec<FieldDefinition> {
+        self.cached(type_name).map(|t| t.fields).unwrap_or_default()
+    }
+
+    /// What a translation does not hold whole of the items of `type_name`, or
+    /// of each type, by type name; a type that has no such field left out.
+    pub(crate) fn translated_parts(&self, type_name: Option<&str>) -> BTreeMap<String, Parts> {
+        let types = match type_name {
+            Some(name) => self.cached(name).into_iter().collect(),
+            None => self.list(),
+        };
+        types
+            .into_iter()
+            .map(|t| (t.machine_name, Parts::of(&t.fields)))
+            .filter(|(_, parts)| *parts != Parts::default())
+            .collect()
     }
 
     /// The rules across fields and title constraints of `type_name`, as the

@@ -1533,8 +1533,49 @@ pub fn test_ip_for(username: &str) -> String {
 /// Serializes the plugin migration below across tests, binaries and shards.
 const TRANSLATION_MIGRATION_LOCK: i64 = 0x_7A11_0000_0001;
 
-/// Apply `trovato_content_translation`'s own migrations, which create
-/// `item_translation`.
+/// Give `item` a translation into `language`, in place of one it has: the item
+/// beside its original that the kernel stores one as, made by the function of
+/// the database that moved the stored ones. No tap is fired and nothing cached
+/// is dropped, as with any row a test writes itself.
+pub async fn translate(
+    db: &sqlx::PgPool,
+    item: uuid::Uuid,
+    language: &str,
+    title: &str,
+    fields: serde_json::Value,
+) -> uuid::Uuid {
+    let mut tx = db.begin().await.expect("begin a translation");
+    sqlx::query("DELETE FROM item WHERE host_id = $1 AND kind = 8 AND language = $2")
+        .bind(item)
+        .bind(language)
+        .execute(&mut *tx)
+        .await
+        .expect("remove the translation before");
+    let made: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT translation_into_item($1, $2, $3, $4, t.now, t.now, false, t.now) \
+         FROM (SELECT extract(epoch FROM now())::bigint AS now) t",
+    )
+    .bind(item)
+    .bind(language)
+    .bind(title)
+    .bind(fields)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("translate an item");
+    tx.commit().await.expect("commit a translation");
+    made.expect("the item to translate")
+}
+
+/// Remove every translation of `item`, with its versions.
+pub async fn remove_translations(db: &sqlx::PgPool, item: uuid::Uuid) {
+    let _ = sqlx::query("DELETE FROM item WHERE host_id = $1 AND kind = 8")
+        .bind(item)
+        .execute(db)
+        .await;
+}
+
+/// Apply `trovato_content_translation`'s own migrations, which do nothing where
+/// the kernel has `item_translation`.
 ///
 /// Shared by every test that touches `item_translation`.
 ///
@@ -1838,18 +1879,24 @@ pub fn item_service_with_ref_plugin(pool: PgPool) -> trovato_kernel::content::It
     // The HTTP client below takes the process default TLS provider, and these
     // tests start no app that installs it.
     trovato_kernel::tls::install_crypto_provider();
-    let name = "trovato_field_access_ref";
-    let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
-    runtime
-        .load_plugin(&project_root().join("plugins").join(name))
-        .unwrap_or_else(|e| {
-            panic!(
-                "failed to load fixture '{name}': {e:#}\n\
-                 build it first: cargo build -p {name} --target wasm32-wasip1 --release \
-                 && cp target/wasm32-wasip1/release/{name}.wasm plugins/{name}/"
-            )
-        });
-    let runtime = Arc::new(runtime);
+    // One runtime for the whole test process. A runtime's timer thread keeps its
+    // engine for as long as the process lives, and an engine reserves about
+    // 4 TB of address space, so some thirty of them are all that fit.
+    static RUNTIME: std::sync::OnceLock<Arc<PluginRuntime>> = std::sync::OnceLock::new();
+    let runtime = Arc::clone(RUNTIME.get_or_init(|| {
+        let name = "trovato_field_access_ref";
+        let mut runtime = PluginRuntime::new(&PluginConfig::default()).expect("create runtime");
+        runtime
+            .load_plugin(&project_root().join("plugins").join(name))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to load fixture '{name}': {e:#}\n\
+                     build it first: cargo build -p {name} --target wasm32-wasip1 --release \
+                     && cp target/wasm32-wasip1/release/{name}.wasm plugins/{name}/"
+                )
+            });
+        Arc::new(runtime)
+    }));
     let registry = Arc::new(TapRegistry::from_plugins(&runtime));
     let dispatcher = Arc::new(TapDispatcher::new(Arc::clone(&runtime), registry));
 

@@ -281,12 +281,13 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `oauth_registration_set` | write | `administer oauth clients` |
 | `oauth_consent_revoke` | destructive | `access content` (the caller's own consents only) |
 | `role_list` | read | `administer users`; on a site's own host `administer site members`, that site's own roles only |
-| `role_create` | write | as `role_list` (the every permission setting: an administrator of the network, never on a site) |
-| `role_update` | write | as `role_list` (on a site, a role whose permissions the caller all holds, never `system`) |
+| `role_create` | write | as `role_list` (the every permission setting: an administrator of the network, never on a site; whether it requires a second factor: an administrator at the role's form in a browser alone) |
+| `role_update` | write | as `role_list` (on a site, a role whose permissions the caller all holds, never `system`; whether it requires a second factor: an administrator at the role's form in a browser alone) |
 | `role_permissions_set` | write | as `role_list` (only permissions the caller holds; on a site, never `system`, nothing network only, and never `owner`, which holds everything) |
 | `role_delete` | destructive | as `role_list` (a role whose permissions the caller all holds, and none the site keeps) |
 | `user_unlock` | write | `administer users`; on a site's own host `administer site members`, over that site's accounts (an account whose permissions the caller all holds) |
 | `user_password_reset_send` | write | `administer site members`, on a site's own host only (the same accounts) |
+| `user_second_factor_reset` | destructive | as `user_unlock`, but never the caller's own account, and only from the account's page in a browser: a token, an MCP client and the assistant are refused, and it is never a proposal |
 | `site_settings_get` | read | `administer site settings`, on a site's own host only |
 | `site_settings_save` | write | `administer site settings`, on a site's own host only (that site's name, slogan, email address for replies, front page and `llms.txt` text; no input names a site) |
 | `tile_list` | read | `administer site`; on a site's own host `administer site tiles`, that site's own tiles only |

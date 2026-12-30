@@ -10039,25 +10039,18 @@ fn a_plugin_site_content_row_is_stored_on_its_items_site() {
         {
             let db = app.db.clone();
             defer_cleanup(move || async move {
-                let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = ANY($1)")
-                    .bind([item_a, item_b])
-                    .execute(&db)
-                    .await;
+                for item in [item_a, item_b] {
+                    common::remove_translations(&db, item).await;
+                }
             });
         }
         for item in [item_a, item_b] {
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title) VALUES ($1, 'it', 'Tradotto')",
-            )
-            .bind(item)
-            .execute(&app.db)
-            .await
-            .expect("store a translation");
+            common::translate(&app.db, item, "it", "Tradotto", serde_json::json!({})).await;
         }
         let stored = |item: Uuid| async move {
             stored_tenant(
                 app,
-                "SELECT tenant_id FROM item_translation WHERE item_id = $1",
+                "SELECT tenant_id FROM item WHERE kind = 8 AND host_id = $1",
                 item,
             )
             .await
@@ -11156,6 +11149,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/user/linked-accounts"),
     ("GET", "/user/login"),
     ("POST", "/user/login/json"),
+    ("GET", "/user/login/verify"),
+    ("POST", "/user/login/verify"),
     ("POST", "/user/mail/resubscribe"),
     ("GET", "/user/mail/unsubscribe/bg4j-missing-token"),
     ("GET", "/user/passkeys"),
@@ -11260,6 +11255,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/people/{none}/delete"),
     ("POST", "/admin/people/{none}/edit"),
     ("POST", "/admin/people/{none}/password-reset"),
+    ("POST", "/admin/people/{none}/second-factor/reset"),
     ("POST", "/admin/people/{none}/unlock"),
     ("POST", "/admin/preferences"),
     ("POST", "/admin/recovery"),

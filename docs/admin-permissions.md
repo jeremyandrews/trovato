@@ -221,7 +221,7 @@ or not: a picture is visible wherever the post using it is.
 
 | Route | Method | Permission |
 |---|---|---|
-| `/admin/people`, all add, edit, cancel and delete routes, and `/admin/people/{id}/unlock` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's accounts only; a non-administrator may edit, unlock, reset, block or delete only an account whose permissions they all hold, and never an administrator's |
+| `/admin/people`, all add, edit, cancel and delete routes, `/admin/people/{id}/unlock` and `/admin/people/{id}/second-factor/reset` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's accounts only; a non-administrator may edit, unlock, reset (the password or the second factor), block or delete only an account whose permissions they all hold, and never an administrator's |
 | `/admin/people/{id}/password-reset` | POST | `administer site members`, on a site's own host only; the same accounts |
 | `/admin/people/roles` and all add, edit and delete routes | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's own roles only; a non-administrator may delete, and on a site rename, only a role whose permissions they all hold |
 | `/admin/people/permissions` | GET, POST | `administer users`; on a site's own host `administer site members`, over that site's own roles only; a non-administrator may grant or revoke only a permission they hold |
@@ -276,12 +276,98 @@ another site answers there exactly as one that does not exist.
 
 ### Unlocking a sign in
 
-Too many wrong passwords lock an account for up to 15 minutes. The People list
+Too many wrong passwords or codes lock an account for up to 15 minutes. The People list
 and the account's edit page then say until when, with an **Unlock** button for
 whoever may edit the account. It clears the lock for the username and the email
 address, from every address, and is recorded in the audit trail as
-`user.unlocked`. Setting a new password clears the lock too, by every way there
-is to set one. From a shell: `trovato user unlock <username> [--site <site>]`.
+`user.unlocked`. Setting a new password clears a lock from wrong passwords too, by
+every way there is to set one. It does not clear one from wrong two-factor codes,
+and nobody can unlock their own account from that one: it ends after 15 minutes, or
+another administrator clears it. From a shell: `trovato user unlock <username> [--site <site>]`.
+
+### Resetting a second factor
+
+An account with two-factor authentication needs a code to sign in. For somebody who
+lost both their phone and their recovery codes, the account's edit page has **Reset
+second factor**, for whoever may edit the account. It deletes the app's key and the
+recovery codes and ends the person's sessions. A checkbox, off by default, removes
+their passkeys too. Afterwards the password alone signs in, so make sure who is
+asking. It is recorded as `totp.removed` (and `passkey.revoked`) with the
+administrator's id, and in the audit trail as `reset_second_factor`.
+
+Nobody resets their own that way: `/user/two-factor` turns it off with a code. No API
+token, MCP client or assistant can do it. From a shell, also when no administrator
+can sign in: `trovato user reset-second-factor <username> [--passkeys] [--site <site>]`.
+
+When one of the person's roles requires a second factor (below), the reset still
+works and the password signs in to the pages that set up a new one, and nothing
+else. If what they lost is their only passkey, tick the box that removes their
+passkeys: while one that works here is left, the password is refused.
+
+### Requiring a second factor
+
+The role form has **Requires a second factor**, on every role but `anonymous`, the
+administrator role included. It is off until somebody ticks it. "Applies the next
+time each person signs in. People signed in now are not affected until then."
+
+It counts for every role an account holds: a network role, a hosted site's own role
+on that site, and `authenticated`, which everybody signed in holds. The network's
+`authenticated` holds everybody on a single site and on the network host, and nobody on
+a hosted site, whose own `authenticated` role decides there.
+
+At each sign in, by password, JSON, an external provider or account recovery, an
+account with such a role:
+
+- **with an authenticator app** is asked for its code, as always.
+- **with a passkey that works on this site and no app** is refused with "This
+  account signs in with its passkey.", and told its username, which a passkey sign in asks
+  for, and the address where passkeys work. A passkey sign in is never held up.
+- **with neither** gets a session that opens `/user/two-factor` and `/user/passkeys`
+  and nothing else, until it has set up an app or registered a passkey there. A page
+  leads there, anything else answers 403 `second_factor_setup_required`. Signing out
+  works. An expired password is changed first. When it is done, the account's other
+  sessions end.
+
+A passkey registered under another address, such as the one before a domain move, does
+not count: whoever had only that one is held, and the password alone sets up a new
+factor. So have people add an app before a move. On a hosted site's own domains passkeys
+work only where one is a related origin
+([hosted tenancy](deployment/hosted-tenancy.md)); elsewhere it is an app or nothing. They
+need `https://`, or `localhost`. When `SITE_URL` is `http://` behind a proxy that
+speaks HTTPS, list the `https://` address of that same host in `WEBAUTHN_RELATED_ORIGINS`.
+
+The last factor stays: while a role requires one, its owner cannot turn off the app or
+remove the passkey that is the only one, and the page says so. Somebody with an app alone
+who wants new recovery codes or has a new phone adds a passkey first, then turns the app
+off and sets it up again; where passkeys do not work, an administrator resets it. An administrator's
+reset, and `trovato user reset-second-factor`, still take it off.
+
+**What a server needs.** An authenticator app needs `ENCRYPTION_KEY`. Without it people
+can still register a passkey, and the role form warns. Where passkeys do not work
+either, the setting cannot be turned on.
+
+**Who may change it.** Only an administrator (on a hosted site, an owner) at the role's
+form in a browser; anybody else sees the box and cannot change it. The same goes for
+deleting a role that has it, which takes the requirement away. No API token, MCP client or
+assistant can do either, or propose to. Taking the role away from an account is still
+whoever manages that account's to do. A change is recorded as
+`role.changed` with `requires_second_factor_was` and `requires_second_factor_now`; for a
+new role with the box ticked, look for the second, on its `role.created` or on a
+`role.changed` beside it. A config import, which
+takes a shell, records neither.
+
+**Config files** carry it as `requires_second_factor` in `role.<id>.yml`. A file that
+does not say, such as one exported before the setting existed, leaves the role as it is:
+to turn it off by import, the file has to say `false`.
+
+**If nobody can get in.** An administrator without a factor is held, not refused, and
+sets one up. One who lost the only passkey:
+`trovato user reset-second-factor <username> --passkeys` on the server, then the
+password. If neither an app nor a passkey can be set up any more, set `ENCRYPTION_KEY`, or
+turn the setting off with `trovato config export`, `requires_second_factor: false` in the
+role's file, and `trovato config import`. A hosted site's own roles are not in the config
+files, so there it is `ENCRYPTION_KEY`. Somebody held when no role requires a factor any
+more goes on by opening `/user/two-factor`.
 
 ### Roles: machine name and label
 
@@ -344,7 +430,7 @@ permissions they hold.** The role checkboxes above were the first place it was
 applied, and it applies to the rest of `/admin/people` the same way. A holder of
 `administer users` who is not an administrator:
 
-- may edit, unlock, reset the password of, block or delete an account only when every
+- may edit, unlock, reset the password or second factor of, block or delete an account only when every
   permission that account holds is one they hold too. A administrator's account is
   never within reach, since an administrator's authority is not a set of permissions.
   The edit form is refused with a 403 rather than shown, and so is the submit,

@@ -20,6 +20,10 @@
 //! or one constraint of `settings.constraints`, so an administrator's
 //! `max_length` and a plugin's new `pattern` on the same field both survive.
 //!
+//! One setting of a field the type has is the site's alone: how much of it is
+//! translated (`settings.translatable`). A plugin that declares it anew would hide
+//! what translations hold, so its value is for a field the type lacks.
+//!
 //! The first boot after this rule arrived has no record. A value that differs
 //! from the plugin's is then taken as an administrator's and kept, and the
 //! caller logs it once: losing an edit is worse than a plugin update arriving
@@ -37,6 +41,11 @@ use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition};
 
 /// The key of the record, in a field's `settings` and in a type's.
 pub const KEY: &str = "declared";
+
+/// The path of the setting that says how much of a field is translated
+/// (`content::translation::Part`), which a declaration never changes on a
+/// field the type has: a translation may hold a value that would not show.
+const TRANSLATABLE: &str = "settings.translatable";
 
 /// The title label a type is stored with when its plugin declares none.
 pub const DEFAULT_TITLE_LABEL: &str = "Title";
@@ -211,6 +220,7 @@ pub fn merge_field(stored: &Value, declared: &Value) -> FieldMerge {
     for path in paths {
         let (now, then) = (current.get(path), new.get(path));
         let keep = match &last {
+            _ if path == TRANSLATABLE => true,
             Some(last) => now != last.get(path),
             None => {
                 let differs = now != then;
@@ -490,6 +500,48 @@ mod tests {
         assert_eq!(
             merge.field["settings"]["constraints"],
             json!({ "max_length": 50, "min_length": 2 })
+        );
+    }
+
+    /// A plugin that says anew how much of a field is translated says it for a
+    /// site that gets the field, not for one whose translations may hold values
+    /// that would not show; nor does it undo what the site or an upgrade set.
+    #[test]
+    fn how_much_is_translated_stays_the_sites() {
+        for (site, last, next) in [
+            (None, None, Some(false)),
+            (Some(true), None, None),
+            (Some(true), None, Some(false)),
+            (Some(true), Some(true), Some(false)),
+            (Some(true), Some(true), None),
+        ] {
+            let with = |mut field: Value, setting: Option<bool>| {
+                if let Some(setting) = setting {
+                    field["settings"]["translatable"] = json!(setting);
+                }
+                field
+            };
+            let mut stored = new_field(&with(declared("Body", false), last));
+            if let Some(settings) = stored["settings"].as_object_mut() {
+                settings.remove("translatable");
+            }
+            let stored = with(stored, site);
+            let merge = merge_field(&stored, &with(declared("Text", false), next));
+            let kept = merge.field["settings"].get("translatable");
+            assert_eq!(
+                kept,
+                site.map(Value::from).as_ref(),
+                "{site:?} {last:?} {next:?}"
+            );
+            assert_eq!(merge.field["label"], "Text", "the rest follows the plugin");
+        }
+        let new = new_field(
+            &json!({ "field_name": "f", "label": "F", "field_type": "TextLong",
+                                     "settings": { "translatable": false } }),
+        );
+        assert_eq!(
+            new["settings"]["translatable"], false,
+            "a field the type lacks"
         );
     }
 

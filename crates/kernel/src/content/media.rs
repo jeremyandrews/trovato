@@ -996,11 +996,14 @@ pub async fn adopt_files(
         let now = chrono::Utc::now().timestamp();
         let title: String = file.filename.chars().take(255).collect();
         // One statement: the media item on Live and the file's owner, both in
-        // the item's site, with its first version. Its author is the uploader,
+        // the item's site, with its first version. A file of a translation is
+        // the translated item's, so it has that item's language. Its author is the uploader,
         // or the site's `system` account when the uploader is not an account
         // of the site: content names an author of its own site.
         let written = sqlx::query(
-            "WITH src AS (SELECT i.language, i.tenant_id, \
+            "WITH src AS (SELECT COALESCE((SELECT o.language FROM item o \
+                                           WHERE o.id = i.host_id AND i.kind = 8), i.language) \
+                                    AS language, i.tenant_id, \
                                 CASE WHEN $6 = '00000000-0000-0000-0000-000000000000'::uuid \
                                        OR EXISTS (SELECT 1 FROM users u \
                                                   WHERE u.id = $6 AND u.tenant_id = i.tenant_id) \
