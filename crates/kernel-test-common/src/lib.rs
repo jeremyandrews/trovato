@@ -22,6 +22,7 @@ pub mod background_flood;
 pub mod comments;
 pub mod db_probe;
 pub mod import_fixture;
+pub mod menu_links;
 pub mod migrated_db;
 pub mod own_site;
 pub mod perf;

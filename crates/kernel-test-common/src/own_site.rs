@@ -105,7 +105,7 @@ pub const SITE_ROWS: &[&str] = &[
     // The redirect a gather's `canonical_url` adds on the site; deleting the
     // gather leaves it. No table when the redirects plugin is not installed.
     "DELETE FROM redirect WHERE tenant_id = $1",
-    "DELETE FROM menu_link WHERE tenant_id = $1",
+    crate::menu_links::REMOVE_OF_SITE,
     "DELETE FROM url_alias WHERE tenant_id = $1",
     "DELETE FROM comment WHERE tenant_id = $1",
     "DELETE FROM item WHERE tenant_id = $1",
