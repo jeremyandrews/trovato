@@ -748,6 +748,36 @@ pub(crate) fn refused_values(
         .collect()
 }
 
+/// The refusal of a record whose values of the fields `names` ([`Composed`]'s
+/// `left_out`) are not the original's, though a translation cannot have its own.
+pub(crate) fn not_translated(definitions: &[FieldDefinition], names: &[String]) -> anyhow::Error {
+    let link = |name: &String| part_of(definitions, name) == Some(Part::Title);
+    let (links, shared): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| link(n));
+    let list = |names: &[&String]| {
+        let names: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+        names.join(", ")
+    };
+    let mut why = Vec::new();
+    if !shared.is_empty() {
+        why.push(format!(
+            "{} is the same in every language, and the record has another value than the \
+             original: leave it out",
+            list(&shared)
+        ));
+    }
+    if !links.is_empty() {
+        why.push(format!(
+            "of the link {} only the title is translated, and the record has another address \
+             than the original: give the original's",
+            list(&links)
+        ));
+    }
+    anyhow::anyhow!(
+        "{}, or let the field be translated (its setting '{SETTING}')",
+        why.join("; ")
+    )
+}
+
 /// The longest title an item has.
 pub const TITLE_MAX: usize = 255;
 
@@ -776,6 +806,31 @@ pub struct TranslationWrite<'a> {
     pub author: Option<Uuid>,
     /// The version of the original the words were made from.
     pub source: Source,
+    /// What a record of another site's translation says besides the words; `None`
+    /// for every write but an import's.
+    pub record: Option<Recorded<'a>>,
+}
+
+/// What `trovato import` says of the words it brings: the ids and the dates they
+/// had where they come from (`docs/design/import.md`).
+///
+/// [`TranslationWrite::at`] and [`TranslationWrite::author`] are those of the
+/// version, which is dated as the record says. Words the site has already,
+/// with these dates and this owner, are written once. What a record says and an
+/// item in this language cannot hold refuses the write, where a form or a plugin
+/// has it left out.
+#[derive(Debug, Clone, Copy)]
+pub struct Recorded<'a> {
+    /// The id of the translation. One that is stored in this language has it.
+    pub id: Uuid,
+    /// The id of the version; a new one when `None`.
+    pub version: Option<Uuid>,
+    /// When the item was first translated, a Unix timestamp.
+    pub created: i64,
+    /// Whose the translation is.
+    pub owner: Uuid,
+    /// The version's log message.
+    pub log: Option<&'a str>,
 }
 
 impl TranslationWrite<'_> {
@@ -819,6 +874,17 @@ pub enum TranslationChange<'a> {
         /// mark as it is.
         machine_draft: Option<bool>,
     },
+    /// These words are an old version of a translation that is stored, which stays
+    /// as it is: its history as another site had it. For a [`Recorded`] write
+    /// alone.
+    Past {
+        /// The title.
+        title: &'a str,
+        /// The fields, by name.
+        fields: &'a Value,
+        /// Whether the version was published.
+        status: i16,
+    },
     /// The language is taken away from readers. Its words stay, in a version
     /// that is not published, and a draft that waits goes on waiting.
     Remove,
@@ -839,6 +905,9 @@ pub struct TranslationWritten {
     pub changed: bool,
     /// Whether the words are a draft, of which nobody is told.
     pub draft: bool,
+    /// The items the words of a [`Recorded`] write name, which are not looked up
+    /// here: a later record may bring one.
+    pub links: Vec<super::field_values::LinkTarget>,
 }
 
 /// What a translation is refused by: the item it is of.

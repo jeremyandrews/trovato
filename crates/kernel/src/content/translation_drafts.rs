@@ -144,6 +144,8 @@ impl Seen {
 pub struct InWork {
     /// The translation item.
     pub id: Uuid,
+    /// Whose it is: who saved it first.
+    pub owner: Uuid,
     /// When it was first saved.
     pub created: i64,
     /// When its row last changed.
@@ -425,6 +427,7 @@ pub(crate) async fn read_in_work(
     #[derive(sqlx::FromRow)]
     struct Stored {
         id: Uuid,
+        owner: Uuid,
         created: i64,
         changed: i64,
         #[sqlx(flatten)]
@@ -432,7 +435,7 @@ pub(crate) async fn read_in_work(
     }
     // The only text spliced is a constant lock clause.
     let stored: Option<Stored> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT i.id, i.created, i.changed, i.current_revision_id AS version, i.title, i.fields, \
+        "SELECT i.id, i.author_id AS owner, i.created, i.changed, i.current_revision_id AS version, i.title, i.fields, \
                 i.status, r.moderation_state AS state, \
                 COALESCE(r.ai_generated, FALSE) AS ai_generated, r.source_revision_id AS source, \
                 r.created AS dated \
@@ -473,6 +476,7 @@ pub(crate) async fn read_in_work(
     };
     Ok(Some(InWork {
         id: stored.id,
+        owner: stored.owner,
         created: stored.created,
         changed: stored.changed,
         row: stored.row,
@@ -531,6 +535,7 @@ mod tests {
     fn stored(row: Words, waiting: Option<Words>) -> InWork {
         InWork {
             id: Uuid::now_v7(),
+            owner: Uuid::nil(),
             created: 0,
             changed: 0,
             row,

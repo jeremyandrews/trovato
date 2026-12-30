@@ -23,6 +23,7 @@ mod item;
 pub mod job;
 mod record;
 mod tile;
+mod translation;
 mod user;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -421,9 +422,10 @@ pub(crate) async fn import_from<R: BufRead>(
         ..ImportReport::default()
     };
 
-    // Items created or changed: their references are written again at the
-    // end, once every item the import stores exists.
+    // Items and translations created or changed: their references are written
+    // again at the end, once every item the import stores exists.
     let mut written_items = Vec::new();
+    let mut written_translations = Vec::new();
     let mut number = 0;
     while let Some(line) = input.next_line().await {
         number += 1;
@@ -486,6 +488,9 @@ pub(crate) async fn import_from<R: BufRead>(
         if bucket == "item" && matches!(outcome, Outcome::Created | Outcome::Updated) {
             written_items.push(key.1);
         }
+        if bucket == "translation" && matches!(outcome, Outcome::Created | Outcome::Updated) {
+            written_translations.push(key.1);
+        }
         if bucket == "book_page" && !is_delete {
             run.book_pages.push((number, key.1));
         }
@@ -505,8 +510,11 @@ pub(crate) async fn import_from<R: BufRead>(
 
     item::verify_links(&mut run).await?;
     // A record may name an item a later line creates: with all of them
-    // stored, the items' references are written again.
-    for chunk in written_items.chunks(crate::content::references::REBUILD_BATCH_SIZE) {
+    // stored, the items' references are written again: every item's before any
+    // translation's, the order in which they are locked (`stage::hosted`).
+    let batch = crate::content::references::REBUILD_BATCH_SIZE;
+    let written = [&written_items, &written_translations];
+    for chunk in written.into_iter().flat_map(|ids| ids.chunks(batch)) {
         crate::content::references::rewrite(&mut run.tx, chunk, true)
             .await
             .context("failed to write the imported items' references")?;
@@ -694,6 +702,7 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
     match record {
         Record::Item(r) => item::import_item(run, r).await,
         Record::Revision(r) => item::import_revision(run, r).await,
+        Record::Translation(r) => translation::import_translation(run, r).await,
         Record::Comment(r) => comment::import_comment(run, r).await,
         Record::Alias(r) => alias::import_alias(run, r).await,
         Record::Redirect(r) => alias::import_redirect(run, r).await,
@@ -707,6 +716,7 @@ async fn apply(run: &mut Run<'_>, record: Record) -> Result<Outcome> {
         Record::BookPage(r) => book::import_book_page(run, r).await,
         Record::Delete(r) => match record::delete_kind(&r.kind)? {
             "item" => item::delete_item(run, r.id).await,
+            "translation" => translation::delete_translation(run, r.id).await,
             "comment" => comment::delete_comment(run, r.id).await,
             "alias" => alias::delete_alias(run, r.id).await,
             "tile" => tile::delete_tile(run, r.id).await,

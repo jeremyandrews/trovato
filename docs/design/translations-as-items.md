@@ -150,7 +150,7 @@ else.
 | `content/media.rs` (two) | media upload and file replacement | never for a translation |
 | `content/comment_kind.rs`, `models/comment.rs` (two) | comments | never for a translation |
 | `config_storage/direct.rs` | config import, every type since T1 | T3: a translation, by the item path |
-| `import/item.rs` (three) | `trovato import` | T10 adds a translation record |
+| `import/item.rs` (three) | `trovato import` | stays; T10: `import/translation.rs` writes a language, through the one door |
 | `generate.rs` (three), `generate/demo.rs` | generated content | T3: demo translations get a version |
 | `services/domain_rewrite.rs` | `domain rewrite-links` | T3: includes translations |
 | `stage/undo.rs` (two) | the undo of a publish, and a deleted item put back | T3: also for its translations |
@@ -657,6 +657,17 @@ put on a page without a version would still have been lost to the next save, so
 T1 also gave a version, once, to every item whose words were not its current
 version's.
 
+Since T10 a file of `trovato import` brings languages: a `translation` record is the
+words as they are now, and `revision` records with the translation's id are their
+history. Both go through the one door, which takes the ids, dates and authors the file
+gives (`translation::Recorded`). Where a form leaves a value out that a translation
+cannot hold, a record with another value than the original's is refused, since nobody
+reads a log after an import of 50,000 lines. A past version never sorts after the
+current one, or it would be read as a draft that waits. What the words were made from
+is what the file says; when it says nothing, the original's current version for the
+words as they are now, and not known for a past version. The rules of the record are in
+[`import.md`](import.md#translation).
+
 ## Who may do what
 
 The rule is about the original. `decide_item_access` gets a step for kind 8
@@ -1160,11 +1171,14 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    Tests that fail today, `search_translation_test.rs`: an Italian word finds
    the item, once; an unpublished translation is not found.
 
-10. **T10. Translations in `trovato import`.**
-    Scope: a `translation` record, with versions if the source has them.
+10. **T10. Translations in `trovato import`.** Done.
+    Scope: a `translation` record, with versions if the source has them: `revision`
+    records that name the translation.
     Migration: none. Waits on: T3. Used by: importers.
     Tests that fail today, `import_translation_test.rs`: a file with an item
-    and two languages imports, and importing it again changes nothing.
+    and two languages imports, and importing it again changes nothing. Besides: a
+    `delete` of an item that names a translation deleted its words for good, and is
+    refused.
 
 11. **T11. The Translate tab on every kind.**
     Scope: media, tiles, menu links, tags and profiles, each when its own move
@@ -1227,7 +1241,8 @@ What a part builds, and what the later parts do with it.
 | T6 | stage entries for a language, `hold` | T7 adds the address to the entry, T11 more kinds |
 | T7 | an address on a translation's version | T9 links results to it, T11 uses it for media and tags with a page |
 | T8 | words by block | T9 searches them |
-| T9, T10, T11 | search, import, screens | nothing follows |
+| T10 | the `translation` record (`import/translation.rs`), `Recorded` and `Past` on a write of a translation | T6 says what a record does on a stage, which T10 refuses; T7 adds the address to the record; T8 checks and takes the words by block of a record |
+| T9, T11 | search, screens | nothing follows |
 
 Two things that exist today end: the `item_translation` table (T3, into the
 view) and `stage_retired_copy_translation` (T6). Neither is built by this plan.
