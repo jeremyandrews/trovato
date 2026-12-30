@@ -13,8 +13,10 @@
 #   (a) the two measurements of one commit get one verdict. Each case is a
 #       pair the gate split before B575a, one attempt red and the other
 #       green, with nothing changed between them but the runner;
-#   (b) a change that does cost time still fails: a tenth added to the suite,
-#       a target doubled, a slow new test.
+#   (b) a change that does cost time is still seen: over a limit it warns, and
+#       fails over the blocking line, or a tenth over the limit when the change
+#       touched the test's own file (B575ch): a tenth added to the suite warns
+#       and a third fails, a target doubled, a slow new test.
 #
 # Run from CI (the Test job's first shard) and from scripts/pre-commit-check.sh.
 # It builds nothing and needs no database; it takes a few seconds.
@@ -27,6 +29,12 @@ FIX="$ROOT/scripts/ci-time-budgets-test"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 FAILS=0
+# The files the cases say were changed: none, until one says so.
+unset GITHUB_STEP_SUMMARY
+export TIME_LIMITS_CHANGED="$WORK/changed"
+: > "$TIME_LIMITS_CHANGED"
+# own <target>: from here on the change touches that target's file, or none.
+own() { : > "$TIME_LIMITS_CHANGED"; [ -z "${1:-}" ] || echo "crates/kernel/tests/${1#*::}.rs" > "$TIME_LIMITS_CHANGED"; }
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
 
@@ -44,13 +52,15 @@ gate() {
   fi
   return $rc
 }
-# verdict <case> <gate> <args...>: pass; fail, when the gate failed on a
+# verdict <case> <gate> <args...>: pass; warn, when something was over a limit
+# and nothing blocked; fail, when the gate failed on a
 # budget (an `::error::` line saying what went over); or error, when it
 # stopped for any other reason (a report it could not read, a malformed
 # line, a usage error), which is neither verdict, so a gate that cannot run
 # never counts as one that caught a slowdown or agreed with itself.
 verdict() {
-  if gate "$@"; then echo pass
+  if gate "$@"; then
+    if grep -Eq '::warning::.*( over | times off)' "$WORK/out"; then echo warn; else echo pass; fi
   elif grep -Eq '::error::.*( over | times off)' "$WORK/out"; then echo fail
   else echo error
   fi
@@ -63,6 +73,15 @@ same() {
 # fails <name> <verdict>: (b).
 fails() {
   if [ "$2" = fail ]; then pass "$1: fails"; else fail "$1: $2"; sed 's/^/     /' "$WORK/out" | tail -15; fi
+}
+
+# warns <name> <verdict>: (b), under the blocking line.
+warns() {
+  if [ "$2" = warn ]; then pass "$1: warns"; else fail "$1: $2"; sed 's/^/     /' "$WORK/out" | tail -15; fi
+}
+# seen <name> <verdict>: (b), under or over the blocking line.
+seen() {
+  case "$2" in (warn | fail) pass "$1: ${2}s" ;; (*) fail "$1: $2"; sed 's/^/     /' "$WORK/out" | tail -15 ;; esac
 }
 
 # copy <case> <attempt> <dir>: a writable copy of one attempt's shards.
@@ -97,10 +116,13 @@ same "suite: run 48426778703" "$v1" "$v2"
 for a in a1 a2; do
   copy $C $a "$WORK/s"
   for n in 1 2 3 4; do add_target "$WORK/s/shard-$n" trovato-kernel::zz_new_test 0.10; done
-  fails "suite: $a with a tenth of the suite added as a new target in every shard" "$(verdict $C suite "$WORK"/s/shard-{1,2,3,4})"
+  warns "suite: $a with a tenth of the suite added as a new target in every shard" "$(verdict $C suite "$WORK"/s/shard-{1,2,3,4})"
+  copy $C $a "$WORK/s"
+  for n in 1 2 3 4; do add_target "$WORK/s/shard-$n" trovato-kernel::zz_new_test 0.33; done
+  fails "suite: $a with a third of the suite added, over its cap" "$(verdict $C suite "$WORK"/s/shard-{1,2,3,4})"
   copy $C $a "$WORK/s"
   add_target "$WORK/s/shard-1" trovato-kernel::zz_new_test 0.40
-  fails "suite: $a with a tenth of the suite added as one new target" "$(verdict $C suite "$WORK"/s/shard-{1,2,3,4})"
+  warns "suite: $a with a tenth of the suite added as one new target" "$(verdict $C suite "$WORK"/s/shard-{1,2,3,4})"
   # A tenth more on the shards' ten slowest targets that move with the runner:
   # code that got slower, not a new file.
   copy $C $a "$WORK/s"
@@ -113,7 +135,7 @@ for a in a1 a2; do
     f=$(awk -v t="$tot" -v s="$sum" 'BEGIN { printf "%.4f", 1 + 0.10 * t / s }')
     for t in $(printf '%s\n' "$top" | awk '{ print $2 }'); do times "$d/pass-1.txt" "$t" "$f"; times "$d/pass-2.txt" "$t" "$f"; done
   done
-  fails "suite: $a with its ten slowest targets a shard made a tenth of the suite slower" "$(verdict $C suite "$WORK"/s/shard-{1,2,3,4})"
+  warns "suite: $a with its ten slowest targets a shard made a tenth of the suite slower" "$(verdict $C suite "$WORK"/s/shard-{1,2,3,4})"
 done
 
 # ── Shard time budget ──────────────────────────────────────────────────────
@@ -137,7 +159,8 @@ for n in 3 4; do
       echo "trovato-kernel::zz_new_test $(awk -v l="$lim" 'BEGIN { printf "%.3f", l * 0.15 }')" >> "$d/pass-$p.txt"
       awk -v l="$lim" '{ printf "%d\n", $1 + l * 0.15 + 0.5 }' "$d/pass-$p.time" > "$d/x" && mv "$d/x" "$d/pass-$p.time"
     done
-    fails "shard: $a shard $n with a new target of 15% of its budget a pass" "$(verdict $C shard "$d" $n)"
+    # Over its budget each, and two of the four over `shard_wall` too.
+    seen "shard: $a shard $n with a new target of 15% of its budget a pass" "$(verdict $C shard "$d" $n)"
   done
 done
 
@@ -153,7 +176,7 @@ for a in a1 a2; do
   for t in trovato-kernel::mail_queue_test trovato-kernel::field_index_test; do
     copy $C $a "$WORK/s"
     for n in 1 2 3 4; do times "$WORK/s/shard-$n/pass-1.txt" $t 2.2; times "$WORK/s/shard-$n/pass-2.txt" $t 2.2; done
-    fails "drift: $a with ${t#*::} slower by more than twice in both passes" "$(verdict $C drift "$WORK"/s/shard-{1,2,3,4})"
+    warns "drift: $a with ${t#*::} slower by more than twice in both passes" "$(verdict $C drift "$WORK"/s/shard-{1,2,3,4})"
   done
 done
 
@@ -179,10 +202,16 @@ for a in a1 a2; do
     awk -v t="$big" '$1 == t { $NF = sprintf("%.3f", $NF * 2) } { print }' "$WORK/s/shard-1/pass-$p.tests" > "$WORK/x" && mv "$WORK/x" "$WORK/s/shard-1/pass-$p.tests"
     awk -v t="$big" '$1 == t { $NF = sprintf("%.3f", $NF * 2) } { print }' "$WORK/s/shard-1/pass-$p.txt" > "$WORK/x" && mv "$WORK/x" "$WORK/s/shard-1/pass-$p.txt"
   done
-  fails "target: $a with ${big#*::} doubled" "$(verdict $C target "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  warns "target: $a with ${big#*::} doubled by a change elsewhere" "$(verdict $C target "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  own "$big"
+  fails "target: $a with ${big#*::} doubled by a change to its file" "$(verdict $C target "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  own
   copy $C $a "$WORK/s"
-  for p in 1 2; do echo "trovato-kernel::front_page_test a_slow_new_test 33.000" >> "$WORK/s/shard-1/pass-$p.tests"; done
-  fails "slow: $a with a new test of 33 s in both passes" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  for p in 1 2; do echo "trovato-kernel::front_page_test a_slow_new_test 45.000" >> "$WORK/s/shard-1/pass-$p.tests"; done
+  own trovato-kernel::front_page_test
+  fails "slow: $a with a new test of 45 s in both passes, in a file the change touches" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  own
+  warns "slow: $a with the same test when the change touches another file" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
   # The slowest test not on the allowlist, by its faster pass, grown to 36 s
   # in both passes (at least doubled): an existing test that got slower.
   awk 'NF >= 3 { n = $1; for (i = 2; i < NF; i++) n = n " " $i; if (!(n in lo) || $NF < lo[n]) lo[n] = $NF }
@@ -196,7 +225,7 @@ for a in a1 a2; do
   for p in 1 2; do
     awk -v t="$t" -v f="$fac" '{ n = $1; for (i = 2; i < NF; i++) n = n " " $i } n == t { $NF = sprintf("%.3f", $NF * f) } { print }' "$WORK/s/shard-1/pass-$p.tests" > "$WORK/x" && mv "$WORK/x" "$WORK/s/shard-1/pass-$p.tests"
   done
-  fails "slow: $a with its slowest test off the allowlist grown to 36 s ($(echo "$t" | cut -c1-60)...)" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  warns "slow: $a with its slowest test off the allowlist grown to 36 s ($(echo "$t" | cut -c1-60)...)" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
 done
 
 # ── What the faster pass would hide, and what the calibration would ───────
@@ -207,13 +236,16 @@ for a in a1 a2; do
   echo "trovato-kernel::cache_test slows_on_a_used_database 4.000" >> "$WORK/s/shard-1/pass-1.tests"
   echo "trovato-kernel::cache_test slows_on_a_used_database 95.000" >> "$WORK/s/shard-1/pass-2.tests"
   fails "slow: $a with a test of 4 s in pass 1 and 95 s in pass 2" "$(verdict $C slow "$WORK"/s/shard-1/pass-{1,2}.tests)"
-  # Five new tests of 2 s in pass 1 and 31 s in pass 2 in one target.
+  # Five new tests of 2 s in pass 1 and 34 s in pass 2 in one target.
   copy $C $a "$WORK/s"
   for i in 1 2 3 4 5; do
     echo "trovato-kernel::cache_test new_$i 2.000" >> "$WORK/s/shard-1/pass-1.tests"
-    echo "trovato-kernel::cache_test new_$i 31.000" >> "$WORK/s/shard-1/pass-2.tests"
+    echo "trovato-kernel::cache_test new_$i 34.000" >> "$WORK/s/shard-1/pass-2.tests"
   done
-  fails "target: $a with five new tests costing 155 s in pass 2 alone" "$(verdict $C target "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  warns "target: $a with five new tests costing 170 s in pass 2 alone" "$(verdict $C target "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  own trovato-kernel::cache_test
+  fails "target: $a with those tests in a file the change touches" "$(verdict $C target "$WORK"/s/shard-1/pass-{1,2}.tests)"
+  own
 done
 # Every test slower by 1.6, which raises the runner index with it: the
 # normalized budget reads it as a slow runner, the wall ceiling does not.

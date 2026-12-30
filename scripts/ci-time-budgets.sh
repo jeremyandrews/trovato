@@ -10,22 +10,22 @@
 #       Each integration target's tests, their own times in its faster pass,
 #       doubled and divided by its calibration (below), held to the `target`
 #       budget, or to twice its `@target` line in .config/slow-tests.txt; the
-#       slower pass alone over that limit fails too.
+#       slower pass alone is held to the same limit.
 #   ./scripts/ci-time-budgets.sh shard <dir> <shard number>
 #       One shard's own work: both integration passes, the first of which
 #       builds and links its test binaries, with each target divided by its
-#       calibration and the building as measured, held to its `shard<N>`
-#       budget, or `shard` when it has none; and its wall seconds held to
-#       `shard_wall`. Reported, not failed, when the shard restored no exact
-#       cache.
+#       calibration and the building as measured, against its `shard<N>`
+#       budget, or `shard` when it has none, which warns; and its wall seconds
+#       held to `shard_wall`, which fails, but for a shard that restored no
+#       exact cache.
 #   ./scripts/ci-time-budgets.sh drift <dir>...
 #       Every shard's targets, twice the faster pass divided by the
 #       calibration, against their weights in .config/ci-test-weights.txt,
-#       by the `drift` factor.
+#       by the `drift` factor. Warns, never fails.
 #   ./scripts/ci-time-budgets.sh suite <dir>...
 #       Every shard's test time, both passes, each target divided by its
-#       calibration and added up, against the last `suite` baseline plus
-#       `suite_tolerance` percent.
+#       calibration and added up: over the last `suite` baseline plus
+#       `suite_tolerance` percent warns, over `suite_cap` fails.
 #   ./scripts/ci-time-budgets.sh summary <dir>...
 #       A Markdown table of the shards and the suite against their budgets,
 #       for the job summary. Never fails on a budget.
@@ -34,9 +34,14 @@
 #   ./scripts/ci-time-budgets.sh fit <dir>...
 #       The scale column of .config/ci-test-weights.txt, from many shards.
 #   ./scripts/ci-time-budgets.sh over <dir> <shard number>
-#       The targets over the slow test, target or drift budget on the only
-#       pass of one shard, one a line, for scripts/ci-rerun-over-budget.sh;
-#       every target when the shard is over its own budget.
+#       The targets whose tests or total would fail the run on the only pass
+#       of one shard, one a line, for scripts/ci-rerun-over-budget.sh; every
+#       target when the shard is over `shard_wall`. A warning lists nothing.
+#   ./scripts/ci-time-budgets.sh values <dir>...
+#       Every value the gates measured of one run beside its limit, for
+#       scripts/ci-time-issues.sh.
+#   ./scripts/ci-time-budgets.sh number <name>
+#       One number of the budgets file, for scripts/ci-slow-tests.sh.
 #   ./scripts/ci-time-budgets.sh two-passes <dir> <out>
 #       The two passes the gates read of a shard that ran one (below), written
 #       to the directory <out>, for scripts/ci-slow-tests.sh.
@@ -68,9 +73,12 @@
 # missing or empty fails every gate that reads it: a budget checked against
 # nothing would pass for ever.
 #
-# REPORT_ONLY=1 turns the drift and suite failures into warnings: `main`
-# runs them that way, after the pull request that changed the numbers has
-# already passed them, so a slow runner on `main` reddens nothing.
+# TWO LINES (B575ch). Over a limit a gate warns, and only over a blocking line,
+# further up, does it fail: a target at `target_block` times its limit, or at
+# `own_tolerance` percent over it when this change touches the target's file
+# (scripts/ci-time-limits.sh); a shard at `shard_wall`; the suite at
+# `suite_cap`; the drift never. The rule is the same on a pull request, on
+# `main` and on a dispatched run. What cannot be read fails, as ever.
 #
 # Free of bash-4isms, like scripts/ci-test-shard.sh, so it runs on macOS.
 set -euo pipefail
@@ -79,7 +87,9 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BUDGETS="${BUDGETS:-$ROOT/.config/ci-budgets.txt}"
 ALLOW="${ALLOW:-$ROOT/.config/slow-tests.txt}"
 WEIGHTS="${WEIGHTS:-$ROOT/.config/ci-test-weights.txt}"
-REPORT_ONLY="${REPORT_ONLY:-}"
+
+# shellcheck source=scripts/ci-time-limits.sh
+. "$ROOT/scripts/ci-time-limits.sh"
 
 # To stderr, so a gate called inside $(...) still shows why it stopped.
 die() { echo "::error::$*" >&2; exit 1; }
@@ -271,10 +281,6 @@ baseline() {
        }' "$BUDGETS"
 }
 
-gate_fail() { # gate_fail <message>: an error, or with REPORT_ONLY a warning
-  if [ -n "$REPORT_ONLY" ]; then echo "::warning::$*"; else echo "::error::$*"; FAILED=1; fi
-}
-
 # measure <dir>: what the gates read of one shard, written to $TMP/measure,
 # one `<target> <both passes> <twice the faster pass> <calibration>` line a
 # target, and to stdout `<index> <targets indexed>`.
@@ -391,7 +397,7 @@ calib_for() {
 
 cmd_target() {
   [ "$#" -gt 0 ] || die "usage: $0 target <pass-N.tests>..."
-  local limit out f d="" o="" n=0 reports
+  local limit f d="" o="" n=0 reports
   limit=$(budget target)
   # A shard's own reports, where it ran one pass: the two its gates read.
   for f in "$@"; do
@@ -429,38 +435,50 @@ cmd_target() {
   echo "targets with the most test time, $n times the faster report:"
   awk 'NR <= 10 { printf "  %8.1f s  %s\n", $1, $2 }' "$TMP/targets"
   # Allowlist lines for a target: `@target <package>::<target> | <seconds> | <reason>`.
-  out=$(awk -v limit="$limit" -v allow="$ALLOW" '
+  # One line a target over its limit, for `judge`, and a malformed line as an
+  # error of its own.
+  local factor own rc=0
+  factor=$(budget target_block); own=$(budget own_tolerance)
+  rm -f "$TMP/malformed"
+  awk -v OFS='\t' -v limit="$limit" -v allow="$ALLOW" -v block="$factor" -v bad="$TMP/malformed" -v every="$TMP/target-values" '
     BEGIN {
       while ((getline line < allow) > 0) {
         if (line !~ /^[ \t]*@target[ \t]/) continue
         n = split(line, f, "|")
         name = f[1]; sub(/^[ \t]*@target[ \t]+/, "", name); gsub(/[ \t]+$/, "", name)
         reason = f[3]; gsub(/^[ \t]+|[ \t]+$/, "", reason)
-        if (n < 3 || name == "" || f[2] + 0 <= 0 || reason == "") { printf "malformed @target line in .config/slow-tests.txt (want @target name | seconds | reason): %s\n", line; continue }
+        if (n < 3 || name == "" || f[2] + 0 <= 0 || reason == "") { printf "malformed @target line in .config/slow-tests.txt (want @target name | seconds | reason): %s\n", line > bad; continue }
         rec[name] = f[2] + 0
       }
     }
     {
       # The faster pass, doubled, against the budget; and the slower pass on
       # its own against the same number: one pass costing what both may
-      # (a target that slows on a database used once, say) still fails.
+      # (a target that slows on a database used once, say) counts too.
+      # One line a target, for the worse of the two.
+      l = ($2 in rec) ? 2 * rec[$2] : limit
+      print "target", $2, $1, l > every
+      if ($1 <= l && $3 <= l) next
+      slow = ($3 > $1); v = slow ? $3 : $1
+      did = sprintf("took %.1f s of test time %s", v, slow ? "in its slower pass alone" : "over both passes")
       if ($2 in rec) {
-        if ($1 > 2 * rec[$2])
-          printf "%s took %.1f s of test time over both passes, over twice the %.1f s its @target line in .config/slow-tests.txt records. Make it faster, or write its new time and reason there: @target %s | %.1f | <reason>\n", $2, $1, rec[$2], $2, $1
-        else if ($3 > 2 * rec[$2])
-          printf "%s took %.1f s of test time in its slower pass alone, over twice the %.1f s its @target line in .config/slow-tests.txt records for both. Make it faster, or write its new time and reason there: @target %s | %.1f | <reason>\n", $2, $3, rec[$2], $2, 2 * $3
-      } else if ($1 > limit) {
-        printf "%s took %.1f s of test time over both passes, over the %s s target budget (.config/ci-budgets.txt). Make it faster, or add to .config/slow-tests.txt: @target %s | %.1f | <why it cannot be faster>\n", $2, $1, limit, $2, $1
-      } else if ($3 > limit) {
-        printf "%s took %.1f s of test time in its slower pass alone, over the %s s target budget for both (.config/ci-budgets.txt). Make it faster, or add to .config/slow-tests.txt: @target %s | %.1f | <why it cannot be faster>\n", $2, $3, limit, $2, 2 * $3
+        did = did sprintf(", over twice the %.1f s its @target line in .config/slow-tests.txt records%s", rec[$2], slow ? " for both" : "")
+        todo = "write its new time and reason there"; why = "<reason>"
+      } else {
+        did = did sprintf(", over the %s s target budget%s (.config/ci-budgets.txt)", limit, slow ? " for both" : "")
+        todo = "add to .config/slow-tests.txt"; why = "<why it cannot be faster>"
       }
-    }' "$TMP/targets")
-  if [ -n "$out" ]; then
-    printf '%s\n' "$out" | sed 's/^/::error::/'
-    [ -z "$OVER" ] || return 0
-    exit 1
+      print $2, v, l, l * block, did, sprintf("Make it faster, or %s: @target %s | %.1f | %s", todo, $2, slow ? 2 * v : v, why)
+    }' "$TMP/targets" > "$TMP/over-limit"
+  if [ -s "$TMP/malformed" ]; then sed 's/^/::error::/' "$TMP/malformed"; rc=1; fi
+  judge "$TMP/over-limit" "$own" || rc=1
+  [ -z "$OVER" ] || return 0
+  [ "$rc" -eq 0 ] || exit 1
+  if [ -s "$TMP/over-limit" ]; then
+    echo "no target is over the line where its time blocks; the warnings above are over their limit."
+  else
+    echo "every target is inside the ${limit} s target budget or its @target line."
   fi
-  echo "every target is inside the ${limit} s target budget or its @target line."
 }
 
 # shard_work <dir>: `<wall seconds> <normalized seconds> <building seconds>
@@ -529,13 +547,13 @@ EOF
     echo "inside the shard budget."
     return
   fi
-  local msg="this shard spent ${total} s normalized in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). Make the targets at the top faster; or, if the other shards have room, check the main weights refresh pull request (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one; or raise the budget with a reason by writing \`shard$2 <seconds>\` in .config/ci-budgets.txt, with the job's timeout-minutes"
+  local msg="this shard spent ${total} s normalized in its integration passes, over shard $2's ${limit} s budget in .config/ci-budgets.txt (the table above says where). It blocks only over the ${wl} s of wall time. Make the targets at the top faster; or, if the other shards have room, check the main weights refresh pull request (docs/testing-ci.md, Remeasuring) so the partition moves targets off this one"
+  # Read whichever way it goes: a cache result nobody can read is a broken
+  # report, not a slow shard.
   if ! cache_hit "$d"; then
-    echo "::warning::$msg. Not failed: this shard restored no exact cache, so its build is not comparable."
-    return
+    msg="$msg. This shard restored no exact cache, so its build is not comparable"
   fi
-  echo "::error::$msg."
-  exit 1
+  time_warn "$msg."
 }
 
 cmd_drift() {
@@ -553,7 +571,7 @@ cmd_drift() {
     awk '{ printf "%.3f %s\n", $3 / $4, $1 }' "$TMP/measure" >> "$TMP/drift"
   done
   awk '{ s[$2] += $1 } END { for (k in s) printf "%.3f %s\n", s[k], k }' "$TMP/drift" | sort -k1,1 -rn -k2,2 > "$TMP/targets"
-  out=$(awk -v f="$factor" -v wf="$WEIGHTS" -v quiet="$OVER" '
+  out=$(awk -v f="$factor" -v wf="$WEIGHTS" '
     BEGIN {
       dflt = 10
       while ((getline line < wf) > 0) {
@@ -567,7 +585,7 @@ cmd_drift() {
     {
       m = $1; k = $2
       if (!(k in w)) {
-        if (quiet == "") printf "::notice::%s measured %.1f s (calibrated), scheduled at @default (%s) until the main refresh.\n", k, m, dflt > "/dev/stderr"
+        printf "::notice::%s measured %.1f s (calibrated), scheduled at @default (%s) until the main refresh.\n", k, m, dflt > "/dev/stderr"
         next
       }
       x = w[k]
@@ -578,12 +596,12 @@ cmd_drift() {
         printf "%s measured %.1f s (twice its faster pass, calibrated), against its weight of %s in .config/ci-test-weights.txt, more than %s times off. Investigate the timing change or check the main refresh pull request. Main refresh candidate: %s %.1f%s\n", k, m, x, f, k, m, sc[k]
     }' "$TMP/targets")
   if [ -n "$out" ]; then
-    FAILED=0
-    while IFS= read -r line; do gate_fail "$line"; done <<EOF
+    # Only ever a warning: it says the partition is stale, not that a test is
+    # slow, and the main refresh is what puts it right.
+    while IFS= read -r line; do time_warn "$line"; done <<EOF
 $out
 EOF
     echo "The partition schedules targets by these weights: check the main refresh (docs/testing-ci.md, Remeasuring)."
-    [ "$FAILED" -eq 0 ] || [ -n "$OVER" ] || exit 1
     return
   fi
   echo "every listed target is within ${factor} times its weight in .config/ci-test-weights.txt."
@@ -591,8 +609,8 @@ EOF
 
 cmd_suite() {
   [ "$#" -gt 0 ] || die "usage: $0 suite <dir>..."
-  local base tol d r total=0 wall=0 n=0 ceiling pct
-  base=$(baseline); tol=$(budget suite_tolerance)
+  local base tol cap d r total=0 wall=0 n=0 ceiling pct
+  base=$(baseline); tol=$(budget suite_tolerance); cap=$(budget suite_cap)
   echo "each shard's test time over both passes, and its runner index against .config/ci-test-weights.txt:"
   for d in "$@"; do
     n=$((n + 1))
@@ -606,11 +624,13 @@ cmd_suite() {
   total=$(awk -v t="$total" 'BEGIN { printf "%d", t + 0.5 }')
   ceiling=$(awk -v b="$base" -v t="$tol" 'BEGIN { printf "%d", b * (1 + t / 100) }')
   pct=$(awk -v a="$total" -v b="$base" 'BEGIN { printf "%+.1f", (a - b) * 100 / b }')
-  echo "the suite: ${total} s of normalized test time over $# shard(s), ${pct}% against the ${base} s baseline (fails over ${ceiling} s, ${tol}% over); its integration passes took ${wall} s of wall time"
+  echo "the suite: ${total} s of normalized test time over $# shard(s), ${pct}% against the ${base} s baseline (warns over ${ceiling} s, ${tol}% over; fails over the ${cap} s cap); its integration passes took ${wall} s of wall time"
+  if [ "$total" -gt "${cap%.*}" ]; then
+    echo "::error::the suite's tests took ${total} s of normalized test time, over the ${cap} s cap in .config/ci-budgets.txt (\`suite_cap\`), which no pull request raises to get itself merged. Make tests faster: docs/testing-ci.md, \"Fixing a red gate\". An agent that cannot stops and asks; it never raises the cap or writes the owner's approval on its own."
+    exit 1
+  fi
   if [ "$total" -gt "$ceiling" ]; then
-    FAILED=0
-    gate_fail "the suite's tests took ${total} s of normalized test time, ${pct}% over the ${base} s baseline in .config/ci-budgets.txt. Make the new or slower tests faster, or, if the time is worth it, add a line under the last \`suite\` line there: suite ${total} | <date and run>: <why the added time is worth it>"
-    [ "$FAILED" -eq 0 ] || exit 1
+    time_warn "the suite's tests took ${total} s of normalized test time, ${pct}% over the ${base} s baseline in .config/ci-budgets.txt. It blocks only over the ${cap} s cap; the time left to it is every pull request's."
     return
   fi
   if [ "$total" -lt "$base" ]; then
@@ -618,10 +638,40 @@ cmd_suite() {
   fi
 }
 
+# values <dir>...: what the gates measured of one run, every value beside its
+# limit, tab separated, for the growth issues (scripts/ci-time-issues.sh):
+#   target <name> <seconds> <limit>   its tests' own times, as the target gate
+#   test <name> <seconds> <limit>     its faster pass, as the slow test gate
+#   cost <target> <seconds>           its part of the suite's total
+#   suite suite <seconds> <limit>     the total, and where the gate warns
+# Over a limit is no failure here; a report that cannot be read is.
+cmd_values() {
+  [ "$#" -gt 0 ] || die "usage: $0 values <dir>..."
+  local d base tol
+  both_passes "$@"
+  base=$(baseline); tol=$(budget suite_tolerance)
+  OVER=1
+  LIMITS_REPORT=list
+  : > "$TMP/costs"
+  for d in "$@"; do
+    d=$(raw_dir "$d")
+    # A shard's own list each time: cmd_target writes it whole.
+    cmd_target "$d/pass-1.tests" "$d/pass-2.tests" > "$TMP/values.out" || { cat "$TMP/values.out" >&2; exit 1; }
+    cat "$TMP/target-values"
+    OVER_BUDGET=values "$ROOT/scripts/ci-slow-tests.sh" "$d/pass-1.tests" "$d/pass-2.tests" > "$TMP/values.out" \
+      || { cat "$TMP/values.out" >&2; exit 1; }
+    awk -F '\t' '$1 == "test" && NF == 4' "$TMP/values.out"
+    measure "$d" > /dev/null || exit 1
+    awk -v OFS='\t' '{ print "cost", $1, sprintf("%.3f", $2 / $4) }' "$TMP/measure" >> "$TMP/costs"
+  done
+  cat "$TMP/costs"
+  awk -F '\t' -v OFS='\t' -v b="$base" -v t="$tol" '{ s += $3 } END { print "suite", "suite", sprintf("%.1f", s), sprintf("%.1f", b * (1 + t / 100)) }' "$TMP/costs"
+}
+
 cmd_summary() {
   [ "$#" -gt 0 ] || die "usage: $0 summary <dir>... (shard 1 first)"
-  local limit base tol wall=0 norm=0 d n=0 hit r sw ones=""
-  base=$(baseline); tol=$(budget suite_tolerance)
+  local limit base tol cap wall=0 norm=0 d n=0 hit r sw ones=""
+  base=$(baseline); tol=$(budget suite_tolerance); cap=$(budget suite_cap)
   echo "### Test shard time budgets"
   echo
   echo "Each shard's two integration passes (building, linking and running its targets), normalized to the weights' runner, against its budget, and its tests' time divided by each target's calibration (\`.config/ci-budgets.txt\`, docs/testing-ci.md)."
@@ -641,8 +691,8 @@ cmd_summary() {
     if cache_hit "$d"; then hit=yes; else hit=no; fi
     echo "$r" | awk -v n="$n" -v sw="$sw" -v l="$limit" -v h="$hit" '{ split(sw, s, " "); printf "| %d | %d s | %d s | %d s | %.0f%% | %s | %.0f s | %.3f | %.0f s |\n", n, s[2], s[1], l, s[2] * 100 / l, h, $1, $2, $3 }'
   done
-  awk -v t="$wall" -v nm="$norm" -v b="$base" -v tol="$tol" 'BEGIN {
-    printf "| All | | %d s | | | | | | %.0f s: %+.1f%% against the %d s baseline, fails over %d s |\n", t, nm, (nm - b) * 100 / b, b, b * (1 + tol / 100) }'
+  awk -v t="$wall" -v nm="$norm" -v b="$base" -v tol="$tol" -v cap="$cap" 'BEGIN {
+    printf "| All | | %d s | | | | | | %.0f s: %+.1f%% against the %d s baseline, warns over %d s, fails over %d s |\n", t, nm, (nm - b) * 100 / b, b, b * (1 + tol / 100), cap }'
   ones=$(printf '%s' "$ones" | sed '/^$/d')
   if [ -n "$ones" ]; then printf '\n%s\n' "$ones"; fi
 }
@@ -703,29 +753,31 @@ cmd_over() {
   one_pass "$d" || die "$1 does not say one pass (passes.txt)"
   o=$TMP/only
   two_passes "$d" "$o" none || exit 1
-  # Too much for the shard's own budget is no one target's doing: a whole
-  # second pass then, as on `main`.
-  if ! (cmd_shard "$o" "$2") > "$TMP/over.shard" 2>&1; then
+  # Too much wall time for the shard is no one target's doing: a whole second
+  # pass then, as on `main`.
+  if ! (LIMITS_REPORT=list; cmd_shard "$o" "$2") > "$TMP/over.shard" 2>&1; then
     awk 'NF { print $1 }' "$o/pass-1.txt" | sort -u
     return
   fi
   OVER=1
-  { cmd_target "$o/pass-1.tests" "$o/pass-2.tests"; } > "$TMP/over.target"
-  { REPORT_ONLY="" cmd_drift "$o"; } > "$TMP/over.drift"
+  LIMITS_REPORT=list
+  cmd_target "$o/pass-1.tests" "$o/pass-2.tests" > "$TMP/over.target"
   OVER_BUDGET=report "$ROOT/scripts/ci-slow-tests.sh" "$o/pass-1.tests" "$o/pass-2.tests" > "$TMP/over.slow"
   awk -v first="$o/pass-1.txt" '
     BEGIN { while ((getline line < first) > 0) { split(line, c, " "); ran[c[1]] = 1 } }
     !sub(/^::error::/, "") { next }
     ($1 in ran) { print $1; next }
     { print "::error::" $0 > "/dev/stderr"; bad = 1 }
-    END { exit bad }' "$TMP/over.target" "$TMP/over.drift" "$TMP/over.slow" | sort -u
+    END { exit bad }' "$TMP/over.target" "$TMP/over.slow" | sort -u
 }
 
-[ "$#" -ge 1 ] || { sed -n '3,42p' "$0" >&2; exit 2; }
+[ "$#" -ge 1 ] || { sed -n '3,49p' "$0" >&2; exit 2; }
 OVER=""
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-FAILED=0
+# Both for ci-time-limits.sh.
+# shellcheck disable=SC2034
+LIMITS_TMP=$TMP LIMITS_REPORT=""
 sub=$1; shift
 case "$sub" in
   samples)
@@ -742,8 +794,12 @@ case "$sub" in
   calibration) cmd_calibration "$@" ;;
   fit) cmd_fit "$@" ;;
   over) cmd_over "$@" ;;
+  values) cmd_values "$@" ;;
+  number)
+    [ "$#" -eq 1 ] || die "usage: $0 number <name>"
+    budget "$1" ;;
   two-passes)
     [ "$#" -eq 2 ] || die "usage: $0 two-passes <dir> <out>"
     two_passes "$(raw_dir "$1")" "$2" ;;
-  *) echo "unknown gate: $sub (target, shard, drift, suite, summary, calibration, samples, fit, over or two-passes)" >&2; exit 2 ;;
+  *) echo "unknown gate: $sub (target, shard, drift, suite, summary, calibration, samples, fit, over, values, number or two-passes)" >&2; exit 2 ;;
 esac

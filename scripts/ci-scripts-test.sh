@@ -3,7 +3,10 @@
 # Tests for the CI scripts: scripts/ci-test-timings.awk (what each test
 # and target took), scripts/ci-slow-tests.sh (the 30 s budget), the target
 # checks in scripts/ci-test-shard.sh, scripts/ci-time-budgets.sh (the target,
-# shard, drift and suite budgets, on a shard of one pass too) with what runs a
+# shard, drift and suite budgets, on a shard of one pass too), whose tests a
+# change's own are (scripts/ci-time-limits.sh, ci-changed-files.sh), that no
+# limit is raised (scripts/ci-check-budget-raises.sh), the lasting growth issues
+# (scripts/ci-time-issues.sh), with what runs a
 # target again (scripts/ci-rerun-over-budget.sh) and what decides the passes
 # (scripts/ci-test-passes.sh), which themes a run checks and how they are
 # reported (scripts/ci-theme-a11y-themes.sh and -result.sh), and the plugin build parity guard
@@ -45,6 +48,11 @@ FAILS=0
 # shellcheck disable=SC2034 # case-groups.sh reads it
 TIMES="${1:-}"
 trap finish EXIT
+# The time limits (scripts/ci-time-limits.sh) read a made up tree and a list of
+# changed files that is empty unless a case says otherwise, and write to no job
+# summary but a case's own.
+unset GITHUB_STEP_SUMMARY GITHUB_EVENT_NAME GITHUB_REF
+export TIME_LIMITS_SOURCES="$WORK/tree" TIME_LIMITS_CHANGED="$WORK/nobody-changed"
 # bash 3.2 runs no EXIT trap when a signal ends it.
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -72,6 +80,24 @@ has "Lean passes the requested count to proptest" "$WORK/out" "PROPTEST_CASES=20
 before() {
   awk -v a="$2" -v b="$3" '$0 == a && !x { x = NR } $0 == b && !y { y = NR } END { exit !(x && y && x < y) }' "$1"
 }
+
+# The tree of the time limits' cases: a package with integration targets, one
+# of them a directory, and unit tests in nested modules, one by `#[path]`.
+: > "$TIME_LIMITS_CHANGED"
+mkdir -p "$TIME_LIMITS_SOURCES/crates/kernel/tests/dir_test" "$TIME_LIMITS_SOURCES/crates/kernel/src/unit" "$TIME_LIMITS_SOURCES/crates/kernel/src/bin"
+printf '[package]\nname = "trovato-kernel"\n\n[dependencies]\nname = "other"\n' > "$TIME_LIMITS_SOURCES/crates/kernel/Cargo.toml"
+for t in a b big slow queue small many zero_downtime field_index new w1; do : > "$TIME_LIMITS_SOURCES/crates/kernel/tests/${t}_test.rs"; done
+: > "$TIME_LIMITS_SOURCES/crates/kernel/tests/dir_test/main.rs"
+for f in lib unit unit/deep main; do : > "$TIME_LIMITS_SOURCES/crates/kernel/src/$f.rs"; done
+echo '#[path = "deep_cases.rs"]' > "$TIME_LIMITS_SOURCES/crates/kernel/src/unit/deep.rs"
+# changing <file>... -- <command...>: runs it as in a change to those files.
+changing() {
+  : > "$WORK/changed"
+  while [ "$1" != -- ]; do echo "$1" >> "$WORK/changed"; shift; done
+  shift
+  TIME_LIMITS_CHANGED="$WORK/changed" "$@"
+}
+KT=crates/kernel/tests
 
 timings() { # timings <MINE> <input>, writing $WORK/targets and $WORK/tests
   rm -f "$WORK/targets" "$WORK/tests"
@@ -144,33 +170,95 @@ for i in 1 2 3 4 5 6 7 8; do echo "trovato-kernel::many_test test_$i 16.0" >> "$
 expect "budget: many tests inside 30 s each pass, whatever their target's total" 0 budget "$WORK/many.tests"
 
 echo "trovato-kernel::zero_downtime_test a_new_slow_one 35.0" > "$WORK/slow.tests"
-expect "budget: a 35 s test fails" 1 budget "$WORK/slow.tests"
-if grep -q "trovato-kernel::zero_downtime_test a_new_slow_one took 35.0 s" "$WORK/out"; then
-  pass "budget: the failure names the test"
-else
-  fail "budget: the failure names the test"; sed 's/^/     /' "$WORK/out"
-fi
+out_has() { # out_has <name> <text>: the last run's output contains the text
+  if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
+}
+quiet() { # quiet <name>: the last run said nothing was over
+  if grep -Eq '::(error|warning)::' "$WORK/out"; then fail "$1"; sed 's/^/     got:    /' "$WORK/out"; else pass "$1"; fi
+}
+one_test() { echo "trovato-kernel::zero_downtime_test a_new_slow_one $1" > "$WORK/slow.tests"; }
+one_test 30.0
+expect "budget: a test of 30 s passes" 0 budget "$WORK/slow.tests"
+quiet "budget: and nothing is said of it"
+one_test 30.1
+: > "$WORK/summary.md"
+expect "budget: a test of 30.1 s that nobody changed passes" 0 env GITHUB_STEP_SUMMARY="$WORK/summary.md" ALLOW="$WORK/allow.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/slow.tests"
+out_has "budget: with a warning that names it, its time and its limit" "::warning::trovato-kernel::zero_downtime_test a_new_slow_one took 30.1 s, over the 30 s budget"
+has "budget: and a line in the job summary" "$WORK/summary.md" "- trovato-kernel::zero_downtime_test a_new_slow_one took 30.1 s, over the 30 s budget, and is not in .config/slow-tests.txt. Not changed here, so it blocks only over 60 s."
+one_test 60.0
+expect "budget: a test of 60 s nobody changed still passes" 0 budget "$WORK/slow.tests"
+one_test 60.1
+expect "budget: a test of 60.1 s fails, whoever changed it" 1 budget "$WORK/slow.tests"
+out_has "budget: the failure names the test" "::error::trovato-kernel::zero_downtime_test a_new_slow_one took 60.1 s"
+one_test 30.1
+expect "budget: a test of 30.1 s in a file changed here passes" 0 changing $KT/zero_downtime_test.rs -- budget "$WORK/slow.tests"
+out_has "budget: with a warning that a follow-up is owed" "a follow-up pull request is owed to make it faster"
+one_test 33.0
+expect "budget: exactly a tenth over in a file changed here passes" 0 changing $KT/zero_downtime_test.rs -- budget "$WORK/slow.tests"
+one_test 33.1
+expect "budget: just above a tenth over in a file changed here fails" 1 changing $KT/zero_downtime_test.rs -- budget "$WORK/slow.tests"
+out_has "budget: and says the file was changed here" "its file was changed here"
+expect "budget: the same in another file's change passes" 0 changing $KT/a_test.rs crates/kernel/src/lib.rs -- budget "$WORK/slow.tests"
+expect "budget: with no list of changed files the test counts as changed" 1 env TIME_LIMITS_CHANGED="$WORK/no-such-list" ALLOW="$WORK/allow.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/slow.tests"
+out_has "budget: and says why" "cannot be read, so every test counts as changed here"
+echo "trovato-kernel::no_such_test slow 33.1" > "$WORK/nofile.tests"
+expect "budget: a test whose file is not found counts as changed" 1 budget "$WORK/nofile.tests"
+echo "trovato-kernel::dir_test slow 33.1" > "$WORK/dir.tests"
+expect "budget: a target that is a directory is changed by any file in it" 1 changing $KT/dir_test/part.rs -- budget "$WORK/dir.tests"
+expect "budget: and by no other" 0 changing $KT/dir_test_other.rs -- budget "$WORK/dir.tests"
+grep -v '^own_tolerance ' "$ROOT/.config/ci-budgets.txt" > "$WORK/no-tolerance.txt"
+expect "budget: a budgets file without own_tolerance fails" 1 env BUDGETS="$WORK/no-tolerance.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/many.tests"
 
 echo "trovato-kernel::slow_test one_slow_test 35.0" > "$WORK/allowed.tests"
 expect "budget: an allowlisted test inside twice its time passes" 0 budget "$WORK/allowed.tests"
-echo "trovato-kernel::slow_test another_test 35.0" > "$WORK/neighbour.tests"
+echo "trovato-kernel::slow_test one_slow_test 40.1" > "$WORK/allowed.tests"
+expect "budget: just over twice its time it warns" 0 budget "$WORK/allowed.tests"
+out_has "budget: and names the line" "::warning::trovato-kernel::slow_test one_slow_test took 40.1 s, over twice the 20.0 s"
+expect "budget: and in a change to its file up to a tenth over" 0 changing $KT/slow_test.rs -- budget "$WORK/allowed.tests"
+echo "trovato-kernel::slow_test one_slow_test 44.1" > "$WORK/allowed.tests"
+expect "budget: where it then fails" 1 changing $KT/slow_test.rs -- budget "$WORK/allowed.tests"
+echo "trovato-kernel::slow_test one_slow_test 80.1" > "$WORK/allowed.tests"
+expect "budget: over twice that line it fails, whoever changed it" 1 budget "$WORK/allowed.tests"
+echo "trovato-kernel::slow_test another_test 61.0" > "$WORK/neighbour.tests"
 expect "budget: allowing one test does not allow its neighbour" 1 budget "$WORK/neighbour.tests"
 
 echo "trovato-kernel::queue_test waited_for_the_lock 40.0" > "$WORK/queue.tests"
 expect "budget: a target entry covers its tests" 0 budget "$WORK/queue.tests"
-echo "trovato-kernel::queue_test waited_for_ever 70.0" > "$WORK/queue2.tests"
-expect "budget: a target entry still fails at twice its time" 1 budget "$WORK/queue2.tests"
+echo "trovato-kernel::queue_test waited_for_ever 128.5" > "$WORK/queue2.tests"
+expect "budget: a target entry still fails, at twice the line of twice its time" 1 budget "$WORK/queue2.tests"
 
-expect "budget: a 35 s crate of doc tests fails" 1 budget "$WORK/doc.txt"
+expect "budget: a 35 s crate of doc tests nobody changed warns" 0 budget "$WORK/doc.txt"
+out_has "budget: by name" "::warning::doc::trovato_kernel took 35.2 s"
+expect "budget: and fails in a change to that crate's source" 1 changing crates/kernel/src/unit.rs -- budget "$WORK/doc.txt"
+expect "budget: but not in one to its tests" 0 changing $KT/a_test.rs -- budget "$WORK/doc.txt"
+echo "doc::trovato_kernel 60.1" > "$WORK/doc60.txt"
+expect "budget: and over 60 s whoever changed it" 1 budget "$WORK/doc60.txt"
 
 expect "budget: a missing report fails" 1 budget "$WORK/many.tests" "$WORK/no-such-junit.xml"
 : > "$WORK/empty.xml"
 expect "budget: an empty report fails" 1 budget "$WORK/many.tests" "$WORK/empty.xml"
 
-cat > "$WORK/junit.xml" <<'EOF'
-<testsuites><testsuite name="trovato-kernel"><testcase classname="trovato-kernel" name="unit::slow" time="31.0"/></testsuite></testsuites>
-EOF
-expect "budget: a 31 s unit test fails" 1 budget "$WORK/junit.xml"
+junit() { # junit <binary id> <test name> <seconds>
+  printf '<testsuites><testsuite name="x"><testcase classname="%s" name="%s" time="%s"/></testsuite></testsuites>\n' "$1" "$2" "$3" > "$WORK/junit.xml"
+}
+junit trovato-kernel unit::slow 33.1
+expect "budget: a unit test of 33.1 s nobody changed warns" 0 budget "$WORK/junit.xml"
+out_has "budget: by its name" "::warning::trovato-kernel unit::slow took 33.1 s"
+expect "budget: and fails in a change to its module's file" 1 changing crates/kernel/src/unit.rs -- budget "$WORK/junit.xml"
+expect "budget: but not in one to another module's" 0 changing crates/kernel/src/unit/deep.rs crates/kernel/src/lib.rs -- budget "$WORK/junit.xml"
+junit trovato-kernel unit::deep::tests::slow 33.1
+expect "budget: a unit test in an inline module is its file's" 1 changing crates/kernel/src/unit/deep.rs -- budget "$WORK/junit.xml"
+expect "budget: and not its parent's" 0 changing crates/kernel/src/unit.rs -- budget "$WORK/junit.xml"
+expect "budget: and so is one in a file that module names by #[path]" 1 changing crates/kernel/src/unit/deep_cases.rs -- budget "$WORK/junit.xml"
+junit trovato-kernel::bin/trovato tests::slow 33.1
+expect "budget: a binary's unit test is its main.rs's" 1 changing crates/kernel/src/main.rs -- budget "$WORK/junit.xml"
+expect "budget: and not the library's" 0 changing crates/kernel/src/lib.rs -- budget "$WORK/junit.xml"
+junit trovato-kernel::a_test tests::slow 33.1
+expect "budget: an integration target nextest ran (the Cluster job's) is its file's" 1 changing $KT/a_test.rs -- budget "$WORK/junit.xml"
+junit trovato-kernel unit::slow 60.1
+expect "budget: a unit test of 60.1 s fails, whoever changed it" 1 budget "$WORK/junit.xml"
+echo "<testsuites" > "$WORK/broken.xml"
+expect "budget: a report that is not XML fails" 1 budget "$WORK/broken.xml"
 
 # ── ci-test-shard.sh ─────────────────────────────────────────────────────────
 
@@ -198,7 +286,7 @@ else
 fi
 
 expect "budget: an @target line is the target budget's, not a malformed test entry" 0 env ALLOW="$ROOT/.config/slow-tests.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/many.tests"
-echo "trovato-kernel::field_index_test some_test 35.0" > "$WORK/target-line.tests"
+echo "trovato-kernel::field_index_test some_test 61.0" > "$WORK/target-line.tests"
 expect "budget: an @target line exempts no test from the 30 s budget" 1 env ALLOW="$ROOT/.config/slow-tests.txt" "$ROOT/scripts/ci-slow-tests.sh" "$WORK/target-line.tests"
 
 rm -f "$WORK/pass.time"
@@ -439,6 +527,10 @@ drift 2
 index_min 5
 shard4 1400
 shard_wall 2000
+test_block 2
+target_block 2
+own_tolerance 10
+suite_cap 5000
 suite 5000 | an older baseline
 suite 4000 | the baseline: the last line wins
 EOF
@@ -479,6 +571,10 @@ shard_wall 2000
 drift 2
 suite_tolerance 5
 index_min 5
+test_block 2
+target_block 2
+own_tolerance 10
+suite_cap 300
 suite 300 | an older baseline
 suite 240 | the baseline: the last line wins
 EOF
@@ -524,25 +620,57 @@ expect "target: 31 s in one pass, 56 s with the other, passes" 0 tb target "$WOR
 # Three tests, none slow, that each run beside the others: the gate counts
 # all three, not the wall time they share.
 printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::a_test new_1 4.0\ntrovato-kernel::a_test new_2 4.0\ntrovato-kernel::a_test new_3 3.0\n' > "$WORK/p1-over.tests"
-expect "target: 36 s in each pass, 72 s of tests, fails" 1 tb target "$WORK/p1-over.tests" "$WORK/p1-over.tests"
+expect "target: 36 s in each pass, 72 s of tests, fails in a change to its file" 1 changing $KT/a_test.rs -- tb target "$WORK/p1-over.tests" "$WORK/p1-over.tests"
+tb_has "target: and says the file was changed here" "its file was changed here"
 tb_has "target: the failure names the target and the line to add" "@target trovato-kernel::a_test | 72.0 | <why it cannot be faster>"
 tb_has "target: the failure names the file" ".config/slow-tests.txt"
+expect "target: the same 72 s that nobody changed warns" 0 tb target "$WORK/p1-over.tests" "$WORK/p1-over.tests"
+tb_has "target: with its name, its time and its limit" "::warning::trovato-kernel::a_test took 72.0 s of test time over both passes, over the 60 s target budget"
+tb_has "target: and where it blocks" "it blocks only over 120 s"
+a_target() { echo "trovato-kernel::a_test one $1" > "$WORK/at.tests"; }
+a_target 30
+expect "target: 60 s, its limit, passes" 0 tb target "$WORK/at.tests" "$WORK/at.tests"
+if grep -q "::warning::" "$WORK/out"; then fail "target: and is quiet"; else pass "target: and is quiet"; fi
+a_target 33
+expect "target: 66 s, a tenth over, passes in a change to its file" 0 changing $KT/a_test.rs -- tb target "$WORK/at.tests" "$WORK/at.tests"
+tb_has "target: and a follow-up is owed" "a follow-up pull request is owed to make it faster"
+a_target 33.01
+expect "target: 66.02 s fails there" 1 changing $KT/a_test.rs -- tb target "$WORK/at.tests" "$WORK/at.tests"
+expect "target: and when the changed files cannot be read" 1 env TIME_LIMITS_CHANGED="$WORK/no-such-list" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/at.tests" "$WORK/at.tests"
+a_target 60
+expect "target: 120 s, twice its limit, nobody changed passes" 0 tb target "$WORK/at.tests" "$WORK/at.tests"
+a_target 60.01
+expect "target: 120.02 s fails, whoever changed it" 1 tb target "$WORK/at.tests" "$WORK/at.tests"
+tb_has "target: at the blocking line" "over the 120 s line where that blocks"
 printf 'trovato-kernel::big_test one 120.0\n' > "$WORK/p1-big.tests"
-expect "target: an allowlisted target fails at twice its time" 1 tb target "$WORK/p1-big.tests" "$WORK/p1-big.tests"
+expect "target: an allowlisted target over twice its time warns" 0 tb target "$WORK/p1-big.tests" "$WORK/p1-big.tests"
+tb_has "target: and blocks at twice that" "it blocks only over 400 s"
+expect "target: and fails in a change to its file" 1 changing $KT/big_test.rs -- tb target "$WORK/p1-big.tests" "$WORK/p1-big.tests"
 tb_has "target: and says what to write" "@target trovato-kernel::big_test | 240.0 | <reason>"
+printf 'trovato-kernel::big_test one 201.0\n' > "$WORK/p1-bigger.tests"
+expect "target: an allowlisted target of 402 s fails, whoever changed it" 1 tb target "$WORK/p1-bigger.tests" "$WORK/p1-bigger.tests"
 # One slow pass is the runner's or a neighbour's, not the code's: the
 # faster pass is what the target costs (B575a). 36 s and 25 s is 50 s.
 expect "target: one pass of 36 s and one of 25 s passes, twice the faster" 0 tb target "$WORK/p1-over.tests" "$WORK/p2.tests"
 expect "target: an allowlisted target slow in one pass only passes" 0 tb target "$WORK/p1-big.tests" "$WORK/p2.tests"
+# The slower pass on its own, against the number for both.
+a_target 61; cp "$WORK/at.tests" "$WORK/at61.tests"; a_target 10
+expect "target: a slower pass of 61 s nobody changed warns" 0 tb target "$WORK/at61.tests" "$WORK/at.tests"
+tb_has "target: as the slower pass" "::warning::trovato-kernel::a_test took 61.0 s of test time in its slower pass alone"
+a_target 67; cp "$WORK/at.tests" "$WORK/at67.tests"; a_target 32
+expect "target: a slower pass of 67 s fails in a change to its file, whatever the faster one" 1 changing $KT/a_test.rs -- tb target "$WORK/at67.tests" "$WORK/at.tests"
+a_target 121; cp "$WORK/at.tests" "$WORK/at121.tests"; a_target 10
+expect "target: a slower pass of 121 s fails, whoever changed it" 1 tb target "$WORK/at121.tests" "$WORK/at.tests"
 printf 'trovato-kernel::slow_test one_slow_test 70.0\n' > "$WORK/p1-test.tests"
-expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.tests" "$WORK/p2.tests"
+expect "target: a test's allowlist entry does not cover its target" 1 tb target "$WORK/p1-test.tests" "$WORK/p1-test.tests"
 printf 'trovato-kernel::a_test with spaces in its name 70.0\n' > "$WORK/p1-spaces.tests"
 expect "target: a test name with spaces is read by its last field" 1 tb target "$WORK/p1-spaces.tests" "$WORK/p1-spaces.tests"
 tb_has "target: and counted whole" "@target trovato-kernel::a_test | 140.0 |"
 printf 'trovato-kernel::a_test one 30.01\n' > "$WORK/p1-edge.tests"
 printf 'trovato-kernel::a_test one 30.01\n' > "$WORK/p2-edge.tests"
-expect "target: 60.02 s against 60 fails, though it prints as 60.0" 1 tb target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+expect "target: 60.02 s against 60 warns, though it prints as 60.0" 0 tb target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
 printf '\n\n' > "$WORK/blank.tests"
+tb_has "target: and it does" "::warning::trovato-kernel::a_test took 60.0 s"
 expect "target: reports of blank lines fail" 1 tb target "$WORK/blank.tests" "$WORK/blank.tests"
 printf 'trovato-kernel::a_test one unavailable\n' > "$WORK/junk.tests"
 expect "target: a line whose time is not a number fails" 1 tb target "$WORK/p1.tests" "$WORK/junk.tests"
@@ -561,8 +689,16 @@ expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
 tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
 tb_has "shard: and the building" "pass 1: 700 s, of which 669 s building, linking and setting up"
 mkshard "$WORK/s/over" 900 400 true 20 10 1
-expect "shard: 1300 s fails" 1 tb shard "$WORK/s/over" 1
-tb_has "shard: the failure names the file and the line" "writing \`shard1 <seconds>\` in .config/ci-budgets.txt"
+expect "shard: 1300 s warns" 0 tb shard "$WORK/s/over" 1
+tb_has "shard: with its time and its limit" "::warning::this shard spent 1300 s normalized in its integration passes, over shard 1's 1200 s budget in .config/ci-budgets.txt"
+tb_has "shard: and where it blocks" "It blocks only over the 2000 s of wall time"
+mkshard "$WORK/s/edge" 900 300 true 20 10 1
+expect "shard: 1200 s passes" 0 tb shard "$WORK/s/edge" 1
+tb_has "shard: and is quiet" "inside the shard budget."
+mkshard "$WORK/s/wall" 1500 500 true 20 10 1
+expect "shard: 2000 s of wall time still passes" 0 tb shard "$WORK/s/wall" 1
+mkshard "$WORK/s/wall" 1500 501 true 20 10 1
+expect "shard: 2001 s of wall time fails" 1 tb shard "$WORK/s/wall" 1
 tb_has "shard: the failure lists the most expensive targets" "40.0 s  trovato-kernel::a_test"
 expect "shard: shard 4 is held to its own shard4 line" 0 tb shard "$WORK/s/over" 4
 tb_has "shard: and says so" "against shard 4's 1400 s budget"
@@ -572,7 +708,8 @@ expect "shard: 1300 s with no exact cache is reported, not failed" 0 tb shard "$
 tb_has "shard: and says why" "restored no exact cache"
 mkdir -p "$WORK/s/nested/ci-timings"
 mkshard "$WORK/s/nested/ci-timings" 900 400 true 20 10 1
-expect "shard: an artifact that kept target/'s layout is read too" 1 tb shard "$WORK/s/nested" 1
+expect "shard: an artifact that kept target/'s layout is read too" 0 tb shard "$WORK/s/nested" 1
+tb_has "shard: and its time" "::warning::this shard spent 1300 s normalized"
 mkshard "$WORK/s/notime" 700 300 true 20 10 1; rm "$WORK/s/notime/pass-2.time"
 expect "shard: a missing pass time fails" 1 tb shard "$WORK/s/notime" 1
 mkshard "$WORK/s/emptytime" 700 300 true 20 10 1; : > "$WORK/s/emptytime/pass-1.time"
@@ -609,11 +746,14 @@ expect "refresh dispatches flake gate" 0 grep -F 'gh workflow run flake-gate.yml
 expect "gate step preserves failure outcome" 0 grep -F "steps.gate.outcome == 'failure'" .github/workflows/flake-gate.yml
 expect "drift: targets near their weights pass" 0 tb drift "$WORK/d/1"
 mkshard "$WORK/d/far" 700 300 true 45 10 1
-expect "drift: 90 s against a weight of 40 fails" 1 tb drift "$WORK/d/far"
-tb_has "drift: the failure gives the main refresh candidate" "Main refresh candidate: trovato-kernel::a_test 90.0"
+expect "drift: 90 s against a weight of 40 warns" 0 tb drift "$WORK/d/far"
+tb_has "drift: and says so" "::warning::trovato-kernel::a_test measured 90.0 s"
+expect "drift: and never fails, in a change to its file either" 0 changing $KT/a_test.rs -- tb drift "$WORK/d/far"
+tb_has "drift: the warning gives the main refresh candidate" "Main refresh candidate: trovato-kernel::a_test 90.0"
 tb_has "drift: and the file" ".config/ci-test-weights.txt"
 mkshard "$WORK/d/fast" 700 300 true 8 10 1
-expect "drift: 16 s against a weight of 40 fails too" 1 tb drift "$WORK/d/fast"
+expect "drift: 16 s against a weight of 40 warns too" 0 tb drift "$WORK/d/fast"
+tb_has "drift: by name" "::warning::trovato-kernel::a_test measured 16.0 s"
 mkshard "$WORK/d/small" 700 300 true 20 10 6
 expect "drift: 12 s against a weight of 2 is within @default of it and passes" 0 tb drift "$WORK/d/small"
 mkshard "$WORK/d/new" 700 300 true 20 10 1
@@ -639,14 +779,13 @@ mkdrift() { # mkdrift <dir> <seconds a pass for w1> <for w2 to w6>
 db() { BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/dweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
 mkdrift "$WORK/d/slowrunner" 54 30
 expect "drift: 2.7 times its weight on a runner 1.5 times slower is 1.8 times at the index, and passes" 0 db drift "$WORK/d/slowrunner"
+if grep -q "::warning::" "$WORK/out"; then fail "drift: and is quiet"; else pass "drift: and is quiet"; fi
 mkdrift "$WORK/d/outlier" 50 20
-expect "drift: 2.5 times its weight with the others on theirs fails" 1 db drift "$WORK/d/outlier"
+expect "drift: 2.5 times its weight with the others on theirs warns" 0 db drift "$WORK/d/outlier"
 tb_has "drift: and gives the line at the index" "Main refresh candidate: trovato-kernel::w1_test 100.0"
-expect "drift: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/far"
-tb_has "drift: and still says so" "::warning::trovato-kernel::a_test measured 90.0 s"
 expect "drift: a missing shard fails" 1 tb drift "$WORK/d/1" "$WORK/d/no-such-shard"
 mkshard "$WORK/d/with space" 700 300 true 45 10 1
-expect "drift: a directory with a space in its name is one directory" 1 tb drift "$WORK/d/with space"
+expect "drift: a directory with a space in its name is one directory" 0 tb drift "$WORK/d/with space"
 tb_has "drift: and is read" "Main refresh candidate: trovato-kernel::a_test 90.0"
 mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
 expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
@@ -659,17 +798,27 @@ expect "suite: a runner 30% slower on every target passes" 0 sb suite "$WORK"/u/
 tb_has "suite: its index says so" "runner index 1.300"
 tb_has "suite: and it is normalized away" "the suite: 240 s of normalized test time"
 mksuite "$WORK/u/new" 5 5 new_test 7.5
-expect "suite: a new target adding 15 s, 6.3%, fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
-tb_has "suite: the failure gives the main refresh candidate" "suite 255 | <date and run>: <why the added time is worth it>"
-tb_has "suite: and the file" ".config/ci-budgets.txt"
+expect "suite: a new target adding 15 s, 6.3%, warns" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+tb_has "suite: with its time and its limit" "::warning::the suite's tests took 255 s of normalized test time, +6.2% over the 240 s baseline in .config/ci-budgets.txt"
+tb_has "suite: and where it blocks" "It blocks only over the 300 s cap"
+mksuite "$WORK/u/atcap" 5 5 new_test 30
+expect "suite: 300 s, its cap, passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/atcap
+mksuite "$WORK/u/overcap" 5 5 new_test 30.5
+expect "suite: 301 s fails, whoever changed what" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/overcap
+tb_has "suite: over the cap" "::error::the suite's tests took 301 s of normalized test time, over the 300 s cap"
+tb_has "suite: and an agent asks" "it never raises the cap or writes the owner's approval on its own"
+{ cat "$WORK/sbudgets.txt"; echo "suite 400 | a later baseline"; } > "$WORK/later.txt"
+expect "suite: a later baseline does not move the cap" 1 env BUDGETS="$WORK/later.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/overcap
+grep -v '^suite_cap ' "$WORK/sbudgets.txt" > "$WORK/nocap.txt"
+expect "suite: no cap fails" 1 env BUDGETS="$WORK/nocap.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 mksuite "$WORK/u/newslow" 6.5 6.5 new_test 9.75
-expect "suite: the same new target on a slow runner fails too" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/newslow
+expect "suite: the same new target on a slow runner warns too" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/newslow
+tb_has "suite: at the same total" "::warning::the suite's tests took 255 s"
 mksuite "$WORK/u/small" 5 5 new_test 5
 expect "suite: a new target adding 10 s, 4.2%, passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/small
 mksuite "$WORK/u/one" 12.5 5
-expect "suite: one target 15 s slower does not move the index, and fails" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/one
+expect "suite: one target 15 s slower does not move the index, and warns" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/one
 tb_has "suite: its shard's index stays 1" "shard 4: 75 s of tests, runner index 1.000"
-expect "suite: on main it warns instead" 0 env REPORT_ONLY=1 BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/one
 tb_has "suite: as a warning" "::warning::the suite's tests took 255 s"
 mkdir -p "$WORK/u/few"; echo 600 > "$WORK/u/few/pass-1.time"; echo 300 > "$WORK/u/few/pass-2.time"; echo true > "$WORK/u/few/cache-hit.txt"
 printf 'trovato-kernel::t1_test 10\ntrovato-kernel::t2_test 10\ntrovato-kernel::tiny_test 30\n' > "$WORK/u/few/pass-1.txt"; cp "$WORK/u/few/pass-1.txt" "$WORK/u/few/pass-2.txt"
@@ -703,7 +852,7 @@ expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "
 tb_has "summary: a shard's row" "| 3 | 900 s | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
 tb_has "summary: a slow runner's row" "| 2 | 882 s | 900 s | 1200 s | 74% | yes | 78 s | 1.300 | 60 s |"
 tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
-tb_has "summary: the suite's row" "| All | | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
+tb_has "summary: the suite's row" "| All | | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, warns over 252 s, fails over 300 s |"
 expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
 
 # The repository's budgets file: every gate reads its own number from it.
@@ -720,13 +869,176 @@ if grep -Eq '^shard[0-9]+[[:space:]]' "$ROOT/.config/ci-budgets.txt"; then fail 
 expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
 expect "budgets: the repository's file has a suite baseline, tolerance and index_min" 0 real suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
 expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
-for key in target shard drift suite_tolerance index_min; do
+for key in target shard drift suite_tolerance index_min target_block own_tolerance suite_cap; do
   grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
 done
 expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+expect "budgets: without its target_block line the target gate fails" 1 env BUDGETS="$WORK/missing-target_block.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+expect "budgets: without its own_tolerance line the target gate fails" 1 env BUDGETS="$WORK/missing-own_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+expect "budgets: without its suite_cap line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_cap.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
 expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+}
+
+time_limits_cases() {
+# ── ci-check-budget-raises.sh ────────────────────────────────────────────────
+# A repository of its own, whose base has these numbers.
+BR="$WORK/raises"
+mkdir -p "$BR/.config"
+g() { git -C "$BR" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@"; }
+raises_base() {
+  printf '%s\n' "# made up" "target 150" "shard 1100" "shard_wall 1500" "own_tolerance 10" "suite_cap 6919" "" "suite 5000 | older" "suite 5535 | 2026-12-29, a run: why"
+}
+raises_base > "$BR/.config/ci-budgets.txt"
+g init -q -b main; g add .; g commit -q -m base
+raises() { # raises <name> <0|1> <sed expression, or + and a line to add>
+  raises_base > "$BR/.config/ci-budgets.txt"
+  case "$3" in
+    +*) echo "${3#+}" >> "$BR/.config/ci-budgets.txt" ;;
+    *) sed "$3" "$BR/.config/ci-budgets.txt" > "$WORK/next"; mv "$WORK/next" "$BR/.config/ci-budgets.txt" ;;
+  esac
+  expect "raises: $1" "$2" env BUDGETS_REPO="$BR" "$ROOT/scripts/ci-check-budget-raises.sh" main
+}
+raised() { if grep -qF -- "$2" "$WORK/out"; then pass "raises: $1"; else fail "raises: $1"; sed 's/^/     /' "$WORK/out"; fi; }
+raises "nothing changed" 0 ''
+raises "a higher baseline" 1 '+suite 5800 | 2026-12-30, a run: my tests are worth it'
+raised "says which and from what" "suite raised from 5535 to 5800"
+raised "and that an agent asks" "an agent never writes that phrase on its own"
+raises "a higher baseline the owner approved" 0 '+suite 5800 | 2026-12-30, a run: why; approved by the owner 2026-12-30'
+raises "a lower baseline" 0 '+suite 5400 | 2026-12-30, a run: tests made faster'
+raises "a higher cap" 1 's/^suite_cap .*/suite_cap 7500/'
+raises "a higher cap the owner approved" 0 's/^suite_cap .*/suite_cap 7500 # approved by the owner 2027-01-02/'
+raises "a lower cap" 0 's/^suite_cap .*/suite_cap 6000/'
+raises "a higher target limit" 1 's/^target .*/target 151/'
+raises "a lower target limit" 0 's/^target .*/target 140/'
+raises "a higher shard ceiling" 1 's/^shard_wall .*/shard_wall 1501/'
+raises "more room for a change's own tests" 1 's/^own_tolerance .*/own_tolerance 11/'
+raises "an approval without a date" 1 's/^target .*/target 151 # approved by the owner/'
+raises "an approval on another line" 1 's/^target .*/# approved by the owner 2026-12-30\ntarget 151/'
+raises "a shard line of its own over the shard limit" 1 '+shard3 1200'
+raises "a shard line of its own under it" 0 '+shard3 1000'
+raises "a new number" 0 '+other 5'
+raises "a value that is no number" 1 's/^target .*/target lots/'
+raises "a changed comment" 0 's/^# made up/# made up again/'
+expect "raises: a base that is not a commit" 1 env BUDGETS_REPO="$BR" "$ROOT/scripts/ci-check-budget-raises.sh" no-such-commit
+printf 'target 200 # approved by the owner 2026-12-01\n' > "$BR/.config/ci-budgets.txt"; g commit -q -a -m approved
+printf 'target 250 # approved by the owner 2026-12-01\n' > "$BR/.config/ci-budgets.txt"
+expect "raises: an approval of the number before it" 1 env BUDGETS_REPO="$BR" "$ROOT/scripts/ci-check-budget-raises.sh" main
+rm "$BR/.config/ci-budgets.txt"
+expect "raises: no budgets file" 1 env BUDGETS_REPO="$BR" "$ROOT/scripts/ci-check-budget-raises.sh" main
+
+# ── ci-changed-files.sh ──────────────────────────────────────────────────────
+# An origin with `main` two commits past a branch, and the merge commit GitHub
+# makes of them; each case a clone of one commit, as CI checks out.
+CO="$WORK/origin"; mkdir -p "$CO/scripts"
+cp "$ROOT/scripts/ci-changed-files.sh" "$CO/scripts/"
+g() { git -C "$CO" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@"; }
+g init -q -b main; g config uploadpack.allowAnySHA1InWant true; g config uploadpack.allowFilter true
+echo 1 > "$CO/kept"; echo 1 > "$CO/theirs"; g add .; g commit -q -m base
+g switch -q -c topic; echo 2 > "$CO/ours"; echo 2 > "$CO/kept"; g add .; g commit -q -m ours
+g switch -q main; echo 2 > "$CO/theirs"; g commit -q -a -m theirs
+g switch -q -c pull; g merge -q --no-edit topic; g switch -q main
+echo 3 > "$CO/theirs"; g commit -q -a -m "theirs again"
+clone() { rm -rf "$WORK/clone"; git clone -q --depth=1 --branch "$1" "file://$CO" "$WORK/clone"; }
+listed() { # listed <name> <wanted, space separated> <variable>...
+  local name=$1 want=$2 got; shift 2
+  if got=$(env "$@" "$WORK/clone/scripts/ci-changed-files.sh" 2> "$WORK/out") && [ "$(printf '%s' "$got" | tr '\n' ' ' | sed 's/ $//')" = "$want" ]; then pass "changed files: $name"; else fail "changed files: $name (got: $got)"; sed 's/^/     /' "$WORK/out"; fi
+}
+clone pull; listed "a pull request's are its own, not main's" "kept ours" GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/1/merge
+clone topic; listed "a dispatched run's are its branch's" "kept ours" GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/topic
+clone main; listed "a push to main has none" "" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main
+clone topic; expect "changed files: a pull request's checkout that is no merge fails" 1 env GITHUB_EVENT_NAME=pull_request "$WORK/clone/scripts/ci-changed-files.sh"
+clone pull; git -C "$WORK/clone" remote set-url origin "file://$WORK/gone"
+expect "changed files: a base that cannot be fetched fails" 1 env GITHUB_EVENT_NAME=pull_request "$WORK/clone/scripts/ci-changed-files.sh"
+}
+
+time_issues_cases() {
+# ── ci-time-issues.sh ────────────────────────────────────────────────────────
+# The lasting growth step on timings CI recorded (run 47930242979, a fixture of
+# scripts/ci-time-budgets-test.sh), as runs of one shard, against a `gh` that
+# writes nothing: it lists the runs, hands out an older one's timings, and logs
+# what it was asked. The medians' and the issues' own cases are unit tests
+# (crates/ci-tools/src/time_issues_tests.rs).
+FX="$ROOT/scripts/ci-time-budgets-test/target-slow-47930242979"
+GHI="$WORK/ghi"; mkdir -p "$GHI/bin"
+cat > "$GHI/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$GHI/log"
+case "$1 $2" in
+  "run list") cat "$GHI/runs" ;;
+  "run view") echo 1 ;;
+  "run download") mkdir -p "$7"; cp -R "$GHI/older" "$7/test-timings-shard-1" ;;
+  "issue list") cat "$GHI/issues" ;;
+  "issue view") echo '{"comments":[]}' ;;
+  "issue create") echo "https://github.test/r/issues/1" ;;
+esac
+STUB
+chmod +x "$GHI/bin/gh"
+for i in 1 2 3 4 5 6 7 8; do echo "10$i 2026-12-2$((9 - i))T10:00:00Z"; done > "$GHI/runs"
+cp -R "$FX/a2/shard-1" "$GHI/older"
+slow_target=trovato-kernel::theme_choice_test
+sample() { # sample <run> <factor>: a recent run, with one target slower by it
+  mkdir -p "$GHI/samples/$1"; cp -R "$FX/a2/shard-1" "$GHI/samples/$1/test-timings-shard-1"
+  for f in pass-1.txt pass-2.txt pass-1.tests pass-2.tests; do
+    awk -v t="$slow_target" -v f="$2" '$1 == t { $NF = sprintf("%.3f", $NF * f) } { print }' "$FX/a2/shard-1/$f" > "$GHI/samples/$1/test-timings-shard-1/$f"
+  done
+}
+issues() { # issues <name> <0|1> [<flag>]: the step, with an empty log
+  : > "$GHI/log"
+  expect "issues: $1" "$2" env PATH="$GHI/bin:$PATH" GHI="$GHI" GITHUB_REPOSITORY=o/r BUDGETS="$FX/budgets.txt" WEIGHTS="$FX/weights.txt" \
+    ALLOW="$FX/slow-tests.txt" "$ROOT/scripts/ci-time-issues.sh" "$GHI/samples" ${3:+"$3"}
+}
+asked() { # asked <name> <times> <pattern>: how often gh was asked that
+  local n
+  n=$(grep -c -- "$3" "$GHI/log" || true)
+  if [ "$n" = "$2" ]; then pass "issues: $1"; else fail "issues: $1 ($n times)"; sed 's/^/     /' "$WORK/out" "$GHI/log"; fi
+}
+says() { if grep -qF -- "$2" "$3"; then pass "issues: $1"; else fail "issues: $1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$3"; fi; }
+echo '[]' > "$GHI/issues"
+sample 101 2; sample 102 2; sample 103 2
+issues "a target over its limit in the median of three runs" 0
+asked "opens one issue" 1 "^issue create "
+asked "labelled ci-time" 1 "^issue create --label ci-time --title CI time: target $slow_target is over its limit"
+says "with what it took before" "- before the slowdown: 119.1 s, the median of 5 runs from 2026-12-21 on; slower since 2026-12-26" "$GHI/log"
+says "and what the fix must do" "must bring the time back to 119.1 s or lower" "$GHI/log"
+asked "and changes nothing else" 0 "^issue \(edit\|close\|comment\)"
+printf '[{"number":7,"title":"CI time: target %s is over its limit","body":"- median: 238.2 s, over"}]\n' "$slow_target" > "$GHI/issues"
+issues "the same with that issue open" 0
+asked "opens none" 0 "^issue create "
+asked "and says nothing on it" 0 "^issue comment "
+printf '[{"number":7,"title":"CI time: target %s is over its limit","body":"- median: 200.0 s, over"}]\n' "$slow_target" > "$GHI/issues"
+issues "the same when its median rose by a tenth since" 0
+asked "comments once" 1 "^issue comment 7 "
+asked "and still opens none" 0 "^issue create "
+echo '[]' > "$GHI/issues"
+issues "a dry run" 0 --dry-run
+asked "writes nothing" 0 "^issue "
+rm -r "$GHI/samples/102" "$GHI/samples/103"; sample 102 1; sample 103 1
+issues "a target over its limit in one run of three" 0
+asked "opens none" 0 "^issue "
+asked "and reads no history" 0 "^run download "
+rm -r "$GHI/samples/103"; sample 101 2; sample 102 2
+issues "two usable runs" 0
+asked "open none" 0 "^issue "
+says "and it says so" "Only 2 usable run(s) of main, and a median takes 3: no issue is opened." "$WORK/out"
+rm -r "$GHI/samples"
+issues "no timings at all" 0
+says "say so too" "Only 0 usable run(s)" "$WORK/out"
+sample 101 2; sample 102 2; sample 103 2; : > "$GHI/samples/102/test-timings-shard-1/pass-2.tests"
+issues "a recent run whose report is empty fails" 1
+asked "and opens none" 0 "^issue create "
+
+# Every workflow that checks out sets git's low speed limits, which make a
+# stalled transfer fail so that actions/checkout tries again.
+for w in "$ROOT"/.github/workflows/*.yml; do
+  grep -q "uses: actions/checkout@" "$w" || continue
+  expect "workflows: $(basename "$w") gives up on a stalled checkout" 0 awk '
+    /^[a-z]/ { env = ($0 == "env:") }
+    env && /^  GIT_HTTP_LOW_SPEED_LIMIT: 1000$/ { a = 1 }
+    env && /^  GIT_HTTP_LOW_SPEED_TIME: 60$/ { b = 1 }
+    END { exit !(a && b) }' "$w"
+done
 }
 
 one_pass_cases() {
@@ -758,18 +1070,35 @@ tb_has "one pass, target: judged by the faster" "50.0 s  trovato-kernel::a_test"
 tb_has "one pass, target: and says which ran again" "run again and judged by the faster run: trovato-kernel::a_test"
 expect "one pass, drift: 45 s once and 25 s again passes" 0 tb drift "$O"
 mkone "$O" 500 45 46
-expect "one pass, slow test: 45 and 46 s fail" 1 tslow "$O"
-expect "one pass, target: 45 and 46 s fail" 1 ttarget "$O"
-expect "one pass, drift: 45 and 46 s against a weight of 40 fail" 1 tb drift "$O"
+expect "one pass, slow test: 45 and 46 s warn" 0 tslow "$O"
+tb_has "one pass, slow test: by the faster" "::warning::trovato-kernel::a_test the test took 45.0 s"
+expect "one pass, target: 45 and 46 s warn" 0 ttarget "$O"
+tb_has "one pass, target: by twice the faster" "::warning::trovato-kernel::a_test took 90.0 s"
+expect "one pass, drift: 45 and 46 s against a weight of 40 warn" 0 tb drift "$O"
+tb_has "one pass, drift: by name" "::warning::trovato-kernel::a_test measured 90.0 s"
+expect "one pass, slow test: 45 and 46 s fail in a change to the file" 1 changing $KT/a_test.rs -- tslow "$O"
+expect "one pass, target: 45 and 46 s fail in a change to the file" 1 changing $KT/a_test.rs -- ttarget "$O"
+mkone "$O" 500 61 62
+expect "one pass, slow test: 61 and 62 s fail" 1 tslow "$O"
+expect "one pass, target: 61 and 62 s fail" 1 ttarget "$O"
 # The slower run keeps its own limit, as between two passes.
 mkone "$O" 500 95 4
 expect "one pass, slow test: 95 s once fails over three times the budget, 4 s again or not" 1 tslow "$O"
-expect "one pass, target: 95 s once fails over the budget for both" 1 ttarget "$O"
+expect "one pass, target: 95 s once warns over the budget for both" 0 ttarget "$O"
+tb_has "one pass, target: as its slower pass" "::warning::trovato-kernel::a_test took 95.0 s of test time in its slower pass alone"
+mkone "$O" 500 125 4
+expect "one pass, target: 125 s once fails at twice the budget for both" 1 ttarget "$O"
 mkone "$O" 700 20
-expect "one pass, shard: 700 s, 1400 s twice, fails" 1 tb shard "$O" 1
+expect "one pass, shard: 700 s, 1400 s twice, warns" 0 tb shard "$O" 1
+expect "one pass, shard: and nothing is named to run again for a warning" 0 tb over "$O" 1
+if [ -s "$WORK/out" ]; then fail "one pass, shard: nothing"; else pass "one pass, shard: nothing"; fi
+mkone "$O" 1001 20
+expect "one pass, shard: 1001 s, 2002 s twice, fails" 1 tb shard "$O" 1
 expect "one pass, shard: and every target is named to run again" 0 tb over "$O" 1
 if [ "$(grep -c '^trovato-kernel::' "$WORK/out")" = 3 ]; then pass "one pass, shard: all three"; else fail "one pass, shard: all three"; fi
+mkone "$O" 690 20
 expect "one pass, shard: shard 4 is held to its own line" 0 tb shard "$O" 4
+tb_has "one pass, shard: and is inside it" "inside the shard budget."
 for gate in "tslow $O" "ttarget $O" "tb shard $O 1" "tb drift $O" "tb suite $O" "tb summary $O"; do
   for broken in "no mode, no second pass:rm $O/passes.txt" "a mode of two and no second pass:echo 2 > $O/passes.txt" \
     "a mode that is neither:echo one > $O/passes.txt" "a second pass there after all:cp $O/pass-1.txt $O/pass-2.txt" \
@@ -792,11 +1121,13 @@ expect "one pass, suite: four shards at the baseline pass" 0 sb suite "$WORK"/u/
 tb_has "one pass, suite: each pass counted twice" "the suite: 240 s of normalized test time"
 tb_has "one pass, suite: and it says so" "shard 4 ran one pass, counted twice"
 mkonesuite "$WORK/u/one2" 5 5 new_test 7.5
-expect "one pass, suite: 255 s is over the 252 s ceiling and fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one2
-tb_has "one pass, suite: in as many words" "::error::the suite's tests took 255 s of normalized test time"
-expect "one pass, suite: as the same 255 s over two passes does" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+expect "one pass, suite: 255 s is over the 252 s ceiling and warns" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one2
+tb_has "one pass, suite: in as many words" "::warning::the suite's tests took 255 s of normalized test time"
+expect "one pass, suite: as the same 255 s over two passes does" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+mkonesuite "$WORK/u/one4" 5 5 new_test 30.5
+expect "one pass, suite: 301 s is over the cap and fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one4
 mkonesuite "$WORK/u/one3" 5 5 new_test 10
-expect "one pass, suite: 260 s fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
+expect "one pass, suite: 260 s warns" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
 echo trovato-kernel::new_test > "$WORK/u/one3/again.list"; echo "trovato-kernel::new_test 1" > "$WORK/u/one3/again.txt"; cp "$WORK/u/one3/again.txt" "$WORK/u/one3/again.tests"
 expect "one pass, suite: a target that ran again counts both its runs" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
 tb_has "one pass, suite: 10 and 1 s" "the suite: 251 s of normalized test time"
@@ -822,33 +1153,36 @@ rerun() { SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" AL
 fresh() { mkone "$O" "$@"; rm "$O/again.list"; }
 fresh 500 20; AGAIN=0 expect "run again: nothing over, nothing runs" 0 rerun
 if grep -q ONLY= "$WORK/out" || [ -s "$O/again.list" ] || [ ! -f "$O/again.list" ]; then fail "run again: and that is written down"; else pass "run again: and that is written down"; fi
+fresh 500 45; AGAIN=0 expect "run again: a target over its budget nobody changed, a warning, does not run" 0 rerun
+if grep -q ONLY= "$WORK/out" || [ -s "$O/again.list" ] || [ ! -f "$O/again.list" ]; then fail "run again: and that is settled"; else pass "run again: and that is settled"; fi
 export AGAIN=25
-fresh 500 45; expect "run again: a target over its budget runs" 0 rerun
+fresh 500 45; expect "run again: in a change to its file it does" 0 changing $KT/a_test.rs -- rerun
+has "run again: that one alone" "$WORK/out" "ONLY=a_test "
+fresh 500 65; expect "run again: a target over the line where it blocks runs" 0 rerun
 has "run again: alone" "$WORK/out" "ONLY=a_test "
 expect "run again: and its faster run passes the slow test budget" 0 tslow "$O"
 expect "run again: and the target budget" 0 ttarget "$O"
-export AGAIN=46
-fresh 500 45; expect "run again: over a second time" 0 rerun
+export AGAIN=66
+fresh 500 65; expect "run again: over a second time" 0 rerun
 expect "run again: fails the slow test budget" 1 tslow "$O"
 expect "run again: and the target budget" 1 ttarget "$O"
-fresh 500 45; STUB_EXIT=1 expect "run again: a target that fails when it runs again fails" 1 rerun
+fresh 500 65; STUB_EXIT=1 expect "run again: a target that fails when it runs again fails" 1 rerun
 expect "run again: and settles nothing, so the budgets fail too" 1 ttarget "$O"
 export AGAIN=10
-fresh 700 20; expect "run again: a shard over its own budget" 0 rerun
+fresh 700 20; expect "run again: a shard over its own budget, a warning" 0 rerun
+if grep -q ONLY= "$WORK/out"; then fail "run again: runs nothing"; else pass "run again: runs nothing"; fi
+fresh 1010 20; expect "run again: a shard over its wall ceiling" 0 rerun
 has "run again: runs every target" "$WORK/out" "ONLY=a_test b_test small_test "
 # The second run of a whole shard is judged by the time it took: 400 s of it,
-# with the same tests as the 700 s one, is 1100 s; 650 s is 1350 s.
-fresh 700 20; AGAIN_TIME=400 expect "run again: a shard over its budget once" 0 rerun
+# with the same tests as the 1010 s one, is 1410 s; 1400 s is 2410 s.
+fresh 1010 20; AGAIN_TIME=400 expect "run again: a shard over its wall ceiling once" 0 rerun
 expect "run again: then under it with the faster run passes" 0 tb shard "$O" 1
 tb_has "run again: by its own time" "pass 2: 400 s"
 rm -f "$O/again.time"; expect "run again: a whole second run without its time fails" 1 tb shard "$O" 1
 tb_has "run again: and names it" "again.time is missing or empty"
-fresh 700 20; AGAIN_TIME=650 expect "run again: a shard over its budget twice" 0 rerun
-expect "run again: fails the shard budget" 1 tb shard "$O" 1
-tb_has "run again: by its own time too" "this shard spent 1350 s normalized"
-fresh 700 20; AGAIN_TIME=1400 expect "run again: a shard whose second run is the slow one" 0 rerun
-expect "run again: fails the wall ceiling" 1 tb shard "$O" 1
-tb_has "run again: with both runs' own times" "took 2100 s of wall time, over the 2000 s wall ceiling"
+fresh 1010 20; AGAIN_TIME=1400 expect "run again: a shard over its wall ceiling twice" 0 rerun
+expect "run again: fails it" 1 tb shard "$O" 1
+tb_has "run again: with both runs' own times" "took 2410 s of wall time, over the 2000 s wall ceiling"
 # Each gate alone asks for its target, by its own words.
 alone() { # alone <gate> <target> <seconds>...: a target over that gate's budget only, one test per <seconds>
   local gate=$1 t=$2 s sum=0; shift 2
@@ -857,7 +1191,7 @@ alone() { # alone <gate> <target> <seconds>...: a target over that gate's budget
   for s in "$@"; do sum=$((sum + s)); echo "trovato-kernel::$t test_$s $s" >> "$O/pass-1.tests"; done
   echo "trovato-kernel::$t $sum" >> "$O/pass-1.txt"
   : > "$O/again.list"
-  for g in "slow:tslow $O" "target:ttarget $O" "drift:tb drift $O"; do
+  for g in "slow:tslow $O" "target:ttarget $O"; do
     want=0; [ "${g%%:*}" != "$gate" ] || want=1
     # shellcheck disable=SC2086 # the gate and its arguments
     expect "run again, $gate alone: the ${g%%:*} budget ends $want" "$want" ${g#*:}
@@ -866,14 +1200,20 @@ alone() { # alone <gate> <target> <seconds>...: a target over that gate's budget
   expect "run again, $gate alone: runs" 0 rerun
   has "run again, $gate alone: its target" "$WORK/out" "ONLY=$t "
 }
-alone slow big_test 35
-alone target a_test 16 15
-alone drift small_test 7
+alone slow big_test 61
+alone target a_test 31 30
+# Drift asks for nothing: it never fails.
+fresh 500 20
+for f in txt tests; do sed 's/^\(trovato-kernel::small_test .*\)1$/\17/' "$O/pass-1.$f" > "$O/next"; mv "$O/next" "$O/pass-1.$f"; done
+expect "run again: a target off its weight" 0 rerun
+if grep -q ONLY= "$WORK/out"; then fail "run again: runs nothing for the drift"; else pass "run again: runs nothing for the drift"; fi
+expect "run again: which warns" 0 tb drift "$O"
+tb_has "run again: by name" "::warning::trovato-kernel::small_test measured 14.0 s"
 # An error that names no target of the shard is not dropped.
 echo "nonsense" > "$WORK/bad-allow.txt"
 fresh 500 20; expect "run again: a budget error about no target fails" 1 env SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/bad-allow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
 tb_has "run again: and is shown" "malformed line in .config/slow-tests.txt"
-fresh 700 20; echo "trovato-kernel::empty_test 0.00" >> "$O/pass-1.txt"
+fresh 1010 20; echo "trovato-kernel::empty_test 0.00" >> "$O/pass-1.txt"
 expect "run again: a shard with a target of no tests" 0 env EMPTY=empty_test SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
 expect "run again: which no budget misses" 0 ttarget "$O"
 unset AGAIN
@@ -4517,7 +4857,7 @@ not_logged "pin pr: does not touch merging" "pr merge"
 # Every group runs beside others, the longest started first, five at a time: a
 # macOS runner has three cores, the two watchdog groups nearly only wait, and more
 # at once would stretch the seconds some cases allow a process.
-for group in watchdog watchdog_stuck ci_tools recipe deploy last one_pass run_again drills time_budgets workflow budget local_script; do
+for group in watchdog watchdog_stuck ci_tools recipe deploy last one_pass run_again drills time_budgets time_limits time_issues workflow budget local_script; do
   room 5
   in_background "$group"
 done

@@ -71,7 +71,7 @@ starting processes, so a case that starts a hundred is what to look for.
 
 **Test time budgets**, one small job after the Test shards: the weights
 drift and suite gates, which need every shard's timings, and a job summary
-of each shard and the suite against their budgets.
+of each shard and the suite against their budgets. The drift only warns.
 
 **Cluster** runs `cluster_test` against two
 kernels behind a proxy, under nextest. Then it runs the hosting's restore
@@ -273,23 +273,21 @@ in their one pass mode; without it, a missing second pass fails as it always did
 In that mode every limit is the same, and:
 
 - the single pass counts twice wherever a budget counts two;
-- a target over its slow test, target or drift budget on the only pass runs
+- a target whose test or total would fail the run on the only pass runs
   again on the same database (the step *Run again what is over a budget*,
   `scripts/ci-rerun-over-budget.sh`), and is then judged by the faster of its
-  two runs, like every target on `main`. A shard over its own budget runs
-  every target again, and that run's own time is its second pass's. A target that fails when it runs again fails the shard;
+  two runs, like every target on `main`. What only warns does not run again. A
+  shard over its wall ceiling runs every target again, and that run's own time is its second pass's. A target that fails when it runs again fails the shard;
 - the suite gate, which runs after the shards and has no database to run
   anything again on, holds the single passes, counted twice, to the same
-  ceiling. A `suite` line for added test time changes `.config/`, so that pull
-  request runs both.
+  lines.
 
 This was measured on 2026-12-29 on the 75 newest green runs of both passes, by
 giving the gates each run's first pass alone. Every shard, target, slow test and
 drift verdict stayed what the two passes gave. The suite read from 0.46% under to
 1.64% over the two passes, 0.44% over on average, because the first pass meets a
-cold machine; one run in the 75, at 5503 s against a ceiling of 5532 s, would
-have failed for it. When a pull request that adds no test time fails the suite
-gate by that little, dispatch both passes on the branch to see which it is.
+cold machine. That is why the suite's two lines are 5% and 25% over its
+baseline and not nearer.
 
 The weights come from runs on `main` alone, and a shard of one pass is refused
 there too (`scripts/ci-complete-timings.sh`).
@@ -1456,13 +1454,43 @@ issues=true`. A pull request's gate ignores these inputs.
 
 ## The budgets
 
-| What | Budget | Where |
+A time has two lines (B575ch): over its **limit** is a warning, and over its
+**blocking line** a failure. So a pull request is red for time when its own
+tests are more than 10% over a limit, or when tests became far slower, and never
+because a passing test it did not touch landed a little over a line.
+
+| What | Limit: over it warns | Over this it blocks | Where |
+| --- | --- | --- | --- |
+| One test | 30 s, else on the allowlist with its time and reason | 60 s (`test_block 2`); in its slower pass alone 90 s | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
+| An allowlisted test | twice its recorded time | twice that | the same |
+| One target's test time, twice its faster pass, calibrated | 150 s, else twice its `@target` line, with its time and reason | 300 s, or twice that (`target_block 2`) | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
+| **A test or a target whose file the change adds or changes** | the same limit | **10% over the limit** (`own_tolerance 10`) | `scripts/ci-time-limits.sh` |
+| A shard's integration passes | 1100 s, its targets calibrated, set on four shards and kept on six since B619a | 1500 s of wall time, as measured (`shard_wall`) | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` |
+| The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | 6919 s (`suite_cap`), whatever the baseline | the same |
+| A target's weight in the partition | a factor of 2 either way (`drift 2`) | never | the same, `.config/ci-test-weights.txt` |
+
+**The 10% rule.** A pull request at most 10% over a time limit merges, its own
+tests included, and a follow-up pull request makes the tests faster. The warning
+says that one is owed. The 10% is measured from the limit, never from an earlier
+overrun, so one overrun makes no room for the next. A test is the change's own
+when the change adds or changes its source file: `tests/<target>.rs` or anything
+in `tests/<target>/` for an integration target, the file of its innermost module
+for a unit test, any file of the crate for its doc tests. That is read from the
+diff against the merge base (`scripts/ci-changed-files.sh`), only once something
+is over its limit, and a diff that cannot be read makes every test the change's
+own.
+
+The rule is the same on a pull request, on a push to `main` and on a dispatched
+run, in the Test shards, the Unit tests, the Doc tests and the Cluster job. On
+`main` the diff against the merge base is empty, so no test is anybody's own
+there. Each warning names the test or target, its time and its limit, and is
+listed in the job summary. A report that is missing, empty or malformed, and a
+malformed budget or allowlist line, still fail.
+
+What a job may take:
+
+| Job | Budget | Where |
 | --- | --- | --- |
-| One test | 30 s, else on the allowlist with its time and reason | `scripts/ci-slow-tests.sh`, `.config/slow-tests.txt` |
-| An allowlisted test | twice its recorded time | the same |
-| One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
-| A shard's integration passes, its targets calibrated | 1100 s, set on four shards and kept on six since B619a (the busiest measured 740 s replayed, a third under it), and 1500 s of wall time, as measured (`shard_wall`) | the same |
-| The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 21 and 19 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
 | Build tests | 21 minutes: expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine, plus half | `timeout-minutes` on the Build tests job |
@@ -1471,8 +1499,8 @@ issues=true`. A pull request's gate ignores these inputs.
 | Cluster | 40 minutes: expected under 10 | `timeout-minutes` on the Cluster job |
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
-`ci` profile, `.config/nextest.toml`). That is a warning; the 30 s line is the
-gate, and it applies to each test:
+`ci` profile, `.config/nextest.toml`). The 30 s limit is the gate's, and it
+applies to each test:
 
 - unit tests, from nextest's JUnit report;
 - integration tests, from libtest's `--report-time`, which a stable toolchain
@@ -1619,12 +1647,16 @@ job's wall clock, so a set of artifacts always gets the same answer. Their
 numbers live in one file, `.config/ci-budgets.txt`, with the runs they were
 measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
 
-| Gate | Where it runs | Budget | Fails when |
+| Gate | Where it runs | Limit | Over it when |
 | --- | --- | --- | --- |
 | Target | each Test shard, step *Target time budget* | `target 150` | a target's tests, their own times in its faster pass, doubled and divided by its calibration, come to more than 150 s, or more than twice its `@target` line in `.config/slow-tests.txt`; or its slower pass alone does |
-| Shard | each Test shard, step *Shard time budget* | `shard 1100` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget, or more than `shard_wall` seconds of wall time; it prints the shard's ten most expensive targets |
+| Shard | each Test shard, step *Shard time budget* | `shard 1100` | the shard's two integration passes, building and linking included as measured and each target divided by its calibration, take more than its budget; more than `shard_wall` seconds of wall time blocks; it prints the shard's ten most expensive targets |
 | Weights drift | *Test time budgets* job, after the Test shards | `drift 2` | a target, twice its faster pass divided by its calibration (below), measures more than twice, or less than half, its weight in `.config/ci-test-weights.txt` (and more than `@default` seconds away from it). Unlisted targets only produce notices |
 | Suite ratchet | *Test time budgets* job | the last `suite` line, plus `suite_tolerance 5` percent | every Test shard's targets, both passes, each divided by its calibration, add up to more than 5% over the baseline |
+
+Over a limit warns; "The budgets" above has the lines that block. The drift gate
+never does: it says that the partition is stale, which the daily refresh puts
+right.
 
 How each one measures:
 
@@ -1648,18 +1680,17 @@ How each one measures:
   own, `shard4`). Setup and the wait for Build tests are left out; they
   vary with the runner and the queue, not with the tests. `cache-hit.txt`
   says whether the passes ran on an exact rust-cache (`true` or `false`;
-  anything else fails), and a shard over budget without one is reported,
+  anything else fails), and a shard over `shard_wall` without one is reported,
   not failed: the dependency build used to be in the first pass. Since B219
   the passes compile nothing, whatever Build tests restored, so the Test
-  job always writes `true` and an overrun always fails.
+  job always writes `true` and that overrun always fails.
 - **Weights drift** and **Suite ratchet** need every shard, so they run in
   the *Test time budgets* job, which downloads every `test-timings-shard-N`
   artifacts after the Test shards; the two gates run when every shard
-  passed. On a push to `main` both warn instead of failing (the pull request
-  already passed them). The job summary shows each shard against its budget,
+  passed. The job summary shows each shard against its budget,
   its runner index and its normalized test time, and the suite against its
-  baseline, also when a shard failed its own budget, so drift is visible
-  before it fails anyone.
+  baseline, also when a shard failed its own budget, and lists what is over a
+  limit without blocking.
 - **Suite ratchet** measures the code, not the runner. GitHub's runners come
   in two kinds about 30% apart, so the four shards' wall time moved by about
   15% between runs of the same code, three times the 5% tolerance: the gate
@@ -1691,8 +1722,7 @@ How each one measures:
 ### What the gates measure since B575a, and why it is stable
 
 On an unchanged commit every gate gives the same verdict on any GitHub
-runner, so a pull request fails a time gate only when it made the tests
-slower. Until B575a about four in ten CI runs were red and most of those
+runner. Until B575a about four in ten CI runs were red and most of those
 were these gates judging the runner: in 10 of 18 failed runs of 2026-12-09
 and 10 a time gate was the only failure, and four went green on a rerun of
 the same commit. [The measurement](design/ci-flakes-2026-12/gate-inputs.md)
@@ -1735,22 +1765,24 @@ the suite baseline: the measurement changed, so it was re-measured on the
 run the previous line came from (3291 s then, 3133 s on the new measure),
 with the same 5% tolerance.
 
-Each gate still fails what it should. `scripts/ci-time-budgets-test.sh`
+Each gate still sees what it should. `scripts/ci-time-budgets-test.sh`
 runs the gates on four pairs of attempts CI recorded (the fixtures in
 `scripts/ci-time-budgets-test/`) and checks that each pair, which the old
 gate split, now gets one verdict, and that a tenth added to the suite (as
-new targets, or as its slowest targets slowed), a target more than doubled,
-six minutes of new tests in one shard, and a test grown past 30 s in both
-passes all still fail. It runs in the Test job's first shard and in
+new targets, or as its slowest targets slowed), six minutes of new tests in one
+shard, a target more than doubled and a test grown past 30 s in both passes
+all warn, and that a third added to the suite, or the last two in a file the
+change touches, fail. It runs in the Test job's first shard and in
 `scripts/pre-commit-check.sh`, in under ten seconds.
 
 The faster pass and the calibration each hide something, so each has a
 backstop that reads the raw seconds:
 
-- a test whose slower pass alone takes more than three times its budget
-  (90 s, or three times its allowlist line) fails the slow test gate, so a
+- a test off the allowlist whose slower pass alone takes more than three times
+  its budget (90 s) fails the slow test gate, whoever changed it, so a
   test that is slow only on a used database is still caught;
-- a target whose slower pass alone is over its limit fails the target gate;
+- a target's slower pass alone is held to the limit, and the blocking line, of
+  both passes;
 - a shard whose two passes take more than `shard_wall` (1500 s) of wall time
   fails the shard gate, whatever the runner index says, so a slowdown of
   every test by one factor, which the index reads as a slow runner, still
@@ -1776,23 +1808,73 @@ over its budget against made up timings.
 
 ### Fixing a red gate
 
-Each message names the file to edit and the line to write. There are three
-ways out, and a reviewer sees which one was taken:
+Each message names the test or target, its time and its limit. A red one is over
+its blocking line ("The budgets", above). There are three ways out, and a reviewer
+sees which one was taken:
 
 1. **Make the test faster.** The shard gate's table and the target gate's
-   list say where the time went. This is the fix to try first.
+   list say where the time went. This is the fix to try first, and the only one
+   for the suite's cap: join tests with older ones, share setup and remove
+   duplicates, as long as every behaviour that was checked is still checked, and
+   list in the pull request each test removed or merged with the one that now
+   covers it.
 2. **Check the nightly refresh.** Feature pull requests never edit
    `.config/ci-test-weights.txt`. Investigate listed drift and check the
    refresh pull request for stale weights.
-3. **Raise a budget, with a reason a reviewer reads.** For one target, an
-   `@target <package>::<target> | <seconds> | <reason>` line in
-   `.config/slow-tests.txt` (it still fails at twice the time). For the suite,
-   a new last line in `.config/ci-budgets.txt`: `suite <seconds> | <date and
-   run>: <why the added time is worth it>`, the normalized seconds the gate
-   printed. A pull request that made the suite faster may add a lower one.
-   Routine weights refreshes retain the existing suite budget. Check the
-   normalized total in the dispatched CI run before merging. The `shard` budgets move only
-   with the Test job's `timeout-minutes` and the table above.
+3. **Record why a target or a test takes longer**, with a reason a reviewer
+   reads: an `@target <package>::<target> | <seconds> | <reason>` line in
+   `.config/slow-tests.txt`, or a test's own line there. Its limit is then twice
+   that time.
+
+**No pull request raises a number in `.config/ci-budgets.txt` to get itself
+merged.** The suite's baseline rose from 3133 to 5535 s in 19 days, a line at a
+time, because the pull request it stopped could raise it, so it held nothing
+back. `scripts/ci-check-budget-raises.sh` (the Format job) compares each name's
+last line with the merge base and fails when the baseline, the cap or a limit is
+higher, unless the new line says `approved by the owner <YYYY-MM-DD>`. That is
+the owner's to say. An agent never writes that phrase on its own: over the cap it
+makes tests faster, or stops and asks. Lowering a number is free, and a pull
+request that made the suite faster may add a lower `suite` line. A `shard` budget
+moves only with the Test job's `timeout-minutes` and the tables above.
+
+### Lasting growth opens an issue
+
+A warning on one pull request is nobody's, so growth that lasts is reported.
+After the daily weights refresh, the *Lasting growth issues* job of
+`.github/workflows/refresh-weights.yml` takes the same timings of up to eight
+recent green `main` runs, and from them the median of each target, of each
+integration test and of the suite, measured as the gates measure them
+(`scripts/ci-time-budgets.sh values`). For each median over its limit, not its
+blocking line, it opens one issue labelled `ci-time` with the name, the median,
+the limit, the runs and the median before the slowdown. The suite's issue opens
+from 5% over the baseline, and lists the ten targets that grew most since the
+baseline's date and the days left to the cap at the pace of the last two weeks.
+
+- One slow run opens nothing, and with fewer than three usable runs nothing opens
+  and the job summary says so.
+- An open issue of the same title gets a comment only when the median has risen
+  by a tenth or more since it last gave one. Nothing closes an issue but a person.
+- What a time was before the slowdown is read from one older green run a day, as
+  far back as the artifacts are kept (30 days), fetched only when something is
+  over: the times are split in two where that leaves each part closest to its own
+  mean, and the median before the split is given when the later one is 5% higher.
+- **The fix brings the time back to that earlier median or lower, not just under
+  the limit**, by the first way of "Fixing a red gate".
+
+`scripts/ci-time-issues.sh <samples> --dry-run` prints what it would do. The
+rules are in `crates/ci-tools/src/time_issues.rs`, on the code that opens the
+`flake` issues.
+
+### A checkout that stalls
+
+From 2026-12-28 to 29 `actions/checkout` took 20 to 40 minutes in five runs: its
+`git fetch` of one commit got no more data from GitHub, and git waits for ever
+by default. Every workflow that checks out sets `GIT_HTTP_LOW_SPEED_LIMIT` (1000
+bytes a second) and `GIT_HTTP_LOW_SPEED_TIME` (60 s), so git gives such a
+transfer up after a minute. The action passes its environment to git and tries a
+failed fetch three times, 10 to 20 s apart. A called workflow does not inherit
+its caller's `env`, so each has its own copy, which
+`scripts/ci-scripts-test.sh` checks.
 
 The first baselines (2026-12-02), from the warm runs after B396 listed in the
 budgets file: the target with the most test time off the allowlist measured

@@ -11,6 +11,15 @@ permissions:
 
 concurrency: refresh-test-weights
 
+env:
+  # Git gives up on a transfer that has nearly stopped, under 1000 bytes a
+  # second for 60 seconds, so actions/checkout's own retry starts again; one
+  # stalled for 20 to 40 minutes until the job was cancelled (B575ch).
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
+  # Kept in lock-step with ci.yml's RUST_TOOLCHAIN and rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.97.0"
+
 jobs:
   refresh:
     if: github.ref == 'refs/heads/main'
@@ -28,19 +37,21 @@ jobs:
           gh run list --workflow ci.yml --event push --branch main --status success --limit 8 --json databaseId --jq '.[].databaseId' > candidates
           : > runs
           while read -r id; do
-            total=$(gh run view "$id" --json jobs --jq '[.jobs[].name | select(startswith("Test (shard "))] | length')
-            if gh run download "$id" -p "test-timings-shard-*" -D "samples/$id" &&
-               scripts/ci-complete-timings.sh "samples/$id" "$total"; then
-              echo "$id" >> runs
-            else
-              echo "::notice::Skipping incomplete timing run $id"
-              rm -rf "samples/$id"
-            fi
+            if scripts/ci-fetch-timings.sh "$id" "samples/$id"; then echo "$id" >> runs; fi
           done < candidates
           test -s runs
           scripts/ci-refresh-weights.sh samples/*/test-timings-shard-* > weights
           mv weights .config/ci-test-weights.txt
           if ! git diff --quiet -- .config/ci-test-weights.txt; then echo "changed=yes" >> "$GITHUB_ENV"; fi
+      # For the issues below, which read the same timings.
+      - name: Keep the timings
+        if: '!cancelled()'
+        uses: actions/upload-artifact@v4
+        with:
+          name: main-timings
+          path: samples/
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Publish weights
         id: publish
         if: env.changed == 'yes'
@@ -79,3 +90,36 @@ jobs:
           name: refreshed-weights
           path: .config/ci-test-weights.txt
           include-hidden-files: true
+
+  # Lasting growth opens an issue (B575ch): a test, a target or the suite whose
+  # median over those runs is over its time limit, which no longer turns a pull
+  # request red by itself (docs/testing-ci.md, "Lasting growth opens an issue").
+  # The only job here that may write issues, and it may write nothing else. It
+  # runs when the refresh failed too, on what timings that left: with fewer
+  # than three runs it opens nothing and says so.
+  time-issues:
+    name: Lasting growth issues
+    needs: refresh
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    # Catches a hang only: a build of crates/ci-tools and about 35 runs' timings.
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # By pattern, so that a refresh that kept no timings is no error here.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: main-timings
+          merge-multiple: true
+          path: ${{ runner.temp }}/samples
+      - name: Open or comment on the ci-time issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/ci-time-issues.sh "$RUNNER_TEMP/samples"

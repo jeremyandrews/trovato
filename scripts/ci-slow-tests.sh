@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 #
-# The per-test time budget: fail when a test runs longer than LIMIT seconds
-# (30) and is not on the allowlist in .config/slow-tests.txt.
+# The per-test time budget: warn when a test runs longer than LIMIT seconds
+# (30) and is not on the allowlist in .config/slow-tests.txt, and fail when it
+# is over the blocking line: twice the limit (`test_block` in
+# .config/ci-budgets.txt), or a tenth over it (`own_tolerance`) for a test
+# whose file this change touches (scripts/ci-time-limits.sh).
 #
 #   ./scripts/ci-slow-tests.sh target/nextest/ci/junit.xml target/ci-timings/*.tests
 #
@@ -23,8 +26,8 @@
 # that waited for the lock is charged the wait, and the last one in the queue
 # carries nearly the whole target's time.
 #
-# An allowlisted entry is not exempt for ever: it fails again at twice the time
-# it was recorded at, so a slow test that gets slower is still caught.
+# An allowlisted entry is not exempt for ever: its limit is twice the time it
+# was recorded at, so a slow test that gets slower is still caught.
 #
 # Why this exists: CI wall clock is set by the slowest shard, and a shard is a
 # sum of these. Nothing stopped one test from adding a minute to every pull
@@ -35,6 +38,10 @@ set -euo pipefail
 LIMIT="${LIMIT:-30}"
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ALLOW="${ALLOW:-$ROOT/.config/slow-tests.txt}"
+LIMITS_REPORT=""
+if [ "${OVER_BUDGET:-}" = report ]; then LIMITS_REPORT=list; fi
+# shellcheck source=scripts/ci-time-limits.sh
+. "$ROOT/scripts/ci-time-limits.sh"
 
 if [ "$#" -eq 0 ]; then
   echo "usage: $0 <junit.xml | timings.txt>..." >&2
@@ -48,6 +55,12 @@ WORK_HI=$(mktemp)
 ONE=$(mktemp -d)
 trap 'rm -rf "$ENTRIES" "$PASSES" "$CALIB" "$WORK_HI" "$ONE"' EXIT
 TESTS_REPORTS=""
+# shellcheck disable=SC2034 # ci-time-limits.sh reads it
+LIMITS_TMP=$ONE
+# How far over its limit a test blocks, as a factor, and how far one this
+# change touched may be over it, in percent.
+BLOCK=$("$ROOT/scripts/ci-time-budgets.sh" number test_block) || exit 1
+OWN=$("$ROOT/scripts/ci-time-budgets.sh" number own_tolerance) || exit 1
 
 # A shard that ran its tests once (a `passes.txt` of 1 beside its reports) is
 # read as the two passes scripts/ci-time-budgets.sh makes of it: the single one
@@ -134,15 +147,18 @@ echo "slowest entries:"
 # pipefail, fails the script on sort's SIGPIPE.
 sort -t "$(printf '\t')" -k2,2 -rn "$ENTRIES" | awk -F '\t' 'NR <= 10 { printf "  %8.1f s  %s\n", $2, $1 }'
 
-# Allowlist lines: `<name> | <recorded seconds> | <reason>`; `#` starts a comment.
-FAILED=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
+# Allowlist lines: `<name> | <recorded seconds> | <reason>`; `#` starts a
+# comment. One line an entry over its limit, for `judge`, and a malformed line
+# as an error of its own.
+advice="Make it faster, or add it to .config/slow-tests.txt with its measured time and the reason it cannot be."
+awk -F '\t' -v OFS='\t' -v limit="$LIMIT" -v allow="$ALLOW" -v block="$BLOCK" -v advice="$advice" -v bad="$ONE/malformed" -v every="$ONE/values" '
   BEGIN {
     while ((getline line < allow) > 0) {
       if (line ~ /^[ \t]*(#|$)/) continue
       # `@target` lines belong to the per target budget, scripts/ci-time-budgets.sh.
       if (line ~ /^[ \t]*@target[ \t]/) continue
       n = split(line, f, "|")
-      if (n < 3) { printf "malformed line in .config/slow-tests.txt (want name | seconds | reason): %s\n", line; continue }
+      if (n < 3) { printf "malformed line in .config/slow-tests.txt (want name | seconds | reason): %s\n", line > bad; continue }
       name = f[1]; gsub(/^[ \t]+|[ \t]+$/, "", name)
       rec[name] = f[2] + 0
     }
@@ -151,20 +167,22 @@ FAILED=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
     # A target entry covers the tests of that target: `<target> <test>`.
     key = $1
     if (!(key in rec)) { sp = index(key, " "); if (sp > 0 && (substr(key, 1, sp - 1) in rec)) key = substr(key, 1, sp - 1) }
+    l = (key in rec) ? 2 * rec[key] : limit
+    print "test", $1, $2, l > every
     if (key in rec) {
       if ($2 > 2 * rec[key])
-        printf "%s took %.1f s, over twice the %.1f s %s is allowlisted at\n", $1, $2, rec[key], key
+        print $1, $2, 2 * rec[key], 2 * rec[key] * block, sprintf("took %.1f s, over twice the %.1f s %s is allowlisted at", $2, rec[key], key), advice
     } else if ($2 > limit) {
-      printf "%s took %.1f s, over the %d s budget, and is not in .config/slow-tests.txt\n", $1, $2, limit
+      print $1, $2, limit, limit * block, sprintf("took %.1f s, over the %d s budget, and is not in .config/slow-tests.txt", $2, limit), advice
     }
-  }' "$ENTRIES")
+  }' "$ENTRIES" > "$ONE/over"
 
 # The backstop for the slower pass: a test that is fast in one pass and over
 # three times the budget in the other (a test that slows on a database used
-# once, say) still fails. One off stalls seen in CI (zz_operator_cli_test,
-# 61 to 75 s in one pass) stay under it. Allowlisted tests have their own
-# line, twice their recorded time, on the faster pass.
-SLOWER=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
+# once, say) still fails, whoever changed it. One off stalls seen in CI
+# (zz_operator_cli_test, 61 to 75 s in one pass) stay under it. Allowlisted
+# tests have their own line, twice their recorded time, on the faster pass.
+awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
   BEGIN {
     while ((getline line < allow) > 0) {
       if (line ~ /^[ \t]*(#|$)/ || line ~ /^[ \t]*@target[ \t]/) continue
@@ -174,15 +192,26 @@ SLOWER=$(awk -F '\t' -v limit="$LIMIT" -v allow="$ALLOW" '
   {
     key = $1; sp = index(key, " ")
     if ((key in rec) || (sp > 0 && (substr(key, 1, sp - 1) in rec))) next
-    if ($2 > 3 * limit) printf "%s took %.1f s in its slower pass, over three times the %d s budget, and is not in .config/slow-tests.txt\n", $1, $2, limit
-  }' "$WORK_HI")
-if [ -n "$SLOWER" ]; then FAILED=$(printf '%s\n%s' "$FAILED" "$SLOWER" | sed '/^$/d'); fi
+    if ($2 > 3 * limit) printf "::error::%s took %.1f s in its slower pass, over three times the %d s budget, and is not in .config/slow-tests.txt\n", $1, $2, limit
+  }' "$WORK_HI" > "$ONE/slower"
 
-if [ -n "$FAILED" ]; then
-  printf '%s\n' "$FAILED" | sed 's/^/::error::/'
-  # scripts/ci-time-budgets.sh `over` asks for the list, not the verdict.
-  [ "${OVER_BUDGET:-}" != report ] || exit 0
-  echo "Make it faster, or add it to .config/slow-tests.txt with its measured time and the reason it cannot be."
+failed=0
+if [ -s "$ONE/malformed" ]; then sed 's/^/::error::/' "$ONE/malformed"; failed=1; fi
+# Every value beside its limit, for scripts/ci-time-budgets.sh `values`.
+if [ "${OVER_BUDGET:-}" = values ]; then
+  if [ "$failed" -eq 0 ]; then cat "$ONE/values"; fi
+  exit "$failed"
+fi
+judge "$ONE/over" "$OWN" || failed=1
+if [ -s "$ONE/slower" ]; then cat "$ONE/slower"; failed=1; fi
+# scripts/ci-time-budgets.sh `over` asks for the list, not the verdict.
+[ "$LIMITS_REPORT" != list ] || exit 0
+if [ "$failed" -ne 0 ]; then
+  echo "$advice"
   exit 1
 fi
-echo "every test is inside the ${LIMIT} s budget or on the allowlist."
+if [ -s "$ONE/over" ]; then
+  echo "no test is over the line where its time blocks; the warnings above are over their limit."
+else
+  echo "every test is inside the ${LIMIT} s budget or on the allowlist."
+fi
