@@ -1915,7 +1915,8 @@ fn refill(elements: &mut std::collections::BTreeMap<String, FormElement>, posted
             | ElementType::Markup { .. }
             | ElementType::Fieldset { .. }
             | ElementType::Container
-            | ElementType::Widget { .. } => None,
+            | ElementType::Widget { .. }
+            | ElementType::HumanCheck { .. } => None,
             ElementType::Checkbox => Some(serde_json::Value::Bool(posted.contains(name))),
             ElementType::Checkboxes { .. } | ElementType::Select { multiple: true, .. } => {
                 Some(serde_json::json!(posted.values_of(name)))

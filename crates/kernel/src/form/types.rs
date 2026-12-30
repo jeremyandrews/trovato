@@ -197,6 +197,7 @@ impl Form {
                     ElementType::Fieldset { .. } | ElementType::Container => {}
                     ElementType::Markup { .. }
                     | ElementType::Submit { .. }
+                    | ElementType::HumanCheck { .. }
                     | ElementType::Password => continue,
                     _ => out.push(base(name).to_string()),
                 }
@@ -430,6 +431,16 @@ impl FormElement {
         })
     }
 
+    /// The human check widget for a validated description, or the notice
+    /// that the form cannot be sent when there is none. Only
+    /// `FormService::build` makes one.
+    pub(crate) fn human_check(widget: Option<&crate::services::human_check::Widget>) -> Self {
+        Self::new(ElementType::HumanCheck {
+            script: widget.map(|w| w.script.clone()),
+            widget_attributes: widget.map(|w| w.attributes.clone()).unwrap_or_default(),
+        })
+    }
+
     /// The value of attribute `name`, if set.
     pub fn attr(&self, name: &str) -> Option<&Value> {
         self.attributes.as_ref().and_then(|a| a.get(name))
@@ -633,6 +644,22 @@ pub enum ElementType {
         /// The widget name.
         widget: String,
     },
+
+    /// The human check widget (`form.human_check`, `services::human_check`),
+    /// rendered by `form/human_check.html`. Only the kernel adds it, after
+    /// every alteration, and it takes any a plugin put on a form out first.
+    /// Its contents are the provider's description as the kernel validated
+    /// it; `script` is `None` when the description was refused, and the form
+    /// then says it cannot be sent.
+    HumanCheck {
+        /// The provider's script, an `https` URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script: Option<String>,
+        /// The element's `class` and `data-*` attributes (apart from the
+        /// form element's own `attributes`, which the wrapper carries).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        widget_attributes: Vec<(String, String)>,
+    },
 }
 
 impl ElementType {
@@ -654,6 +681,7 @@ impl ElementType {
             ElementType::Container => "container",
             ElementType::Input { .. } => "input",
             ElementType::Widget { .. } => "widget",
+            ElementType::HumanCheck { .. } => "human_check",
         }
     }
 }

@@ -784,6 +784,7 @@ pub const KNOWN_TAPS: &[&str] = &[
     "tap_slot_message_send",
     "tap_slot_geo_geocode",
     "tap_slot_file_scan",
+    "tap_slot_form_human_check",
     // AI governance
     "tap_ai_request",
     // Superseded by the three assistant taps below, which are dispatched.

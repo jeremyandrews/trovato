@@ -71,6 +71,9 @@ const RESET_DONE_NOTICE: &str = "Your password has been reset. Sign in with your
 #[derive(Debug, Deserialize)]
 pub struct RequestResetInput {
     pub email: String,
+    /// Every other field, where a client sends the human check token.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The reset request form (step 1), `user_password_reset_request`.
@@ -219,6 +222,18 @@ async fn request_reset(
             Ok(input) => input,
             Err(rejection) => return rejection.into_response(),
         };
+        // It stands for `user_password_reset_request`: the human check token
+        // comes in the body.
+        if let Err(refused) = super::auth::json_human_check(
+            &state,
+            "user_password_reset_request",
+            &input.extra,
+            &client_ip.0,
+        )
+        .await
+        {
+            return refused.into_response();
+        }
         let (answer, send) = answer_for(&state);
         if send {
             queue_reset_mail(&state, client_ip.0, input.email).await;

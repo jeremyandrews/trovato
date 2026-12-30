@@ -2630,6 +2630,7 @@ impl ThemeEngine {
             ElementType::Fieldset { .. } => "form/fieldset.html",
             ElementType::Markup { .. } => "form/markup.html",
             ElementType::Container => "form/container.html",
+            ElementType::HumanCheck { .. } => "form/human_check.html",
         };
         // An admin form's element: its admin template when there is one.
         let admin_template = admin
