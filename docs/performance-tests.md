@@ -41,6 +41,10 @@ database of its own. It is built once per test binary:
    `topic-6`), 7 members (`gen_user_1` to `gen_user_7`) and an administrator
    (`gen_admin`). The seed is fixed, so every id, title
    and date is the same on every run.
+   The harness then adds three links to its `main` menu: one to the oldest
+   post by its address (`/perf-linked-post`), one to `/search` under it, and
+   one to another site. So the cold numbers of every page with menus include
+   the statement that finds which item a link's address leads to.
 4. A member and the administrator sign in.
 5. The site uses Redis database 13, which no other test uses, so emptying it
    touches no other test. Two performance runs at once against the same Redis
@@ -66,6 +70,9 @@ content type with a reference field is such a shape: every item page looks for
 items referring to it, once per reference field there is. The test removes
 what it added before it drops the guard, and checks its counts after that, so
 a failed check cannot leave the content behind (`page_with_media_references`).
+`front_page_in_a_second_language` does the same with a translation: it turns
+content translation on, gives the linked post Italian words, reads `/it`, and
+takes both away again.
 
 Each visit also checks that the visitor is who it says: a member's page shows
 the logout button and an anonymous visitor's does not. `measure` in the test
