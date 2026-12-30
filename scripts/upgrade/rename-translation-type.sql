@@ -109,10 +109,18 @@ BEGIN
     -- Listings of the type, tiles shown on its pages, groups that hold it.
     UPDATE gather_query SET definition = jsonb_set(definition, '{item_type}', to_jsonb(new))
         WHERE definition ->> 'item_type' = old AND (site IS NULL OR tenant_id = site);
-    UPDATE tile SET visibility = jsonb_set(visibility, '{item_types}', (
-            SELECT jsonb_agg(CASE WHEN v = to_jsonb(old) THEN to_jsonb(new) ELSE v END ORDER BY i)
-            FROM jsonb_array_elements(visibility -> 'item_types') WITH ORDINALITY x(v, i)))
-        WHERE visibility -> 'item_types' @> to_jsonb(ARRAY[old]) AND (site IS NULL OR tenant_id = site);
+    -- (Where the upgrade has stopped later, a tile's rules are its placement's.)
+    IF to_regclass('tile') IS NOT NULL THEN
+        UPDATE tile SET visibility = jsonb_set(visibility, '{item_types}', (
+                SELECT jsonb_agg(CASE WHEN v = to_jsonb(old) THEN to_jsonb(new) ELSE v END ORDER BY i)
+                FROM jsonb_array_elements(visibility -> 'item_types') WITH ORDINALITY x(v, i)))
+            WHERE visibility -> 'item_types' @> to_jsonb(ARRAY[old]) AND (site IS NULL OR tenant_id = site);
+    ELSE
+        UPDATE tile_placement SET conditions = jsonb_set(conditions, '{item_types}', (
+                SELECT jsonb_agg(CASE WHEN v = to_jsonb(old) THEN to_jsonb(new) ELSE v END ORDER BY i)
+                FROM jsonb_array_elements(conditions -> 'item_types') WITH ORDINALITY x(v, i)))
+            WHERE conditions -> 'item_types' @> to_jsonb(ARRAY[old]) AND (site IS NULL OR tenant_id = site);
+    END IF;
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (
             SELECT jsonb_agg(CASE WHEN v ->> 'item_type' = old
                 THEN jsonb_set(v, '{item_type}', to_jsonb(new)) ELSE v END ORDER BY i)

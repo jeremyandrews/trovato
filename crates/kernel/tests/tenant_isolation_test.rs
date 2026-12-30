@@ -15358,9 +15358,10 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         // B's export holds exactly B's items: the starter set's two and,
         // where the media types are installed, the one media item that owns
         // B's copy of the starter file (BG15 part 2a), each remapped into C.
-        // Its tiles are items too, in files of their own.
+        // Its tiles are items too, in files of their own, and its owner's
+        // profile goes with the account, which no export holds.
         let b_items: std::collections::BTreeSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind <> 6")
+            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind NOT IN (4, 6)")
                 .bind(tenant_b)
                 .fetch_all(&app.db)
                 .await

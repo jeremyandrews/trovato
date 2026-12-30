@@ -223,6 +223,18 @@ CREATE TRIGGER users_profile_deleted
     BEFORE DELETE ON users
     FOR EACH ROW EXECUTE FUNCTION users_profile_deleted();
 
+-- A deleted site's accounts go with it by a cascade, which comes after the check
+-- that no item is left on the site: their profiles go before.
+CREATE FUNCTION tenant_profiles_deleted() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM item WHERE tenant_id = OLD.id AND kind = 4;
+    RETURN OLD;
+END;
+$$;
+CREATE TRIGGER tenant_profiles_deleted
+    BEFORE DELETE ON tenant
+    FOR EACH ROW EXECUTE FUNCTION tenant_profiles_deleted();
+
 -- An account a new site takes over (it owns nothing else) takes its profile
 -- along, with the same id and what it holds. A version is never changed, its
 -- site included, so the profile starts there with one version: its history and

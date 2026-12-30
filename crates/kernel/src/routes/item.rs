@@ -1755,7 +1755,7 @@ async fn item_form_page(
     if let Some(item) = item
         && item.kind != crate::content::kind::CONTENT_CODE
     {
-        let tasks = super::item_tasks::form_tasks(state, user, item).await;
+        let tasks = Box::pin(super::item_tasks::form_tasks(state, user, item)).await;
         context.insert(super::item_tasks::ITEM_TASKS_KEY, &tasks);
     }
     // Where else the item is changed (B431): notices, never a refusal.
@@ -1764,7 +1764,15 @@ async fn item_form_page(
         let notices = super::stage_ui::edit_notices(state, user, working, item.id).await;
         context.insert("stage_notices", &notices);
     }
-    super::helpers::inject_site_context(state, session, &mut context, &action).await;
+    // Boxed, as on the item's page: the form and the page around it are deep
+    // enough together to fill a test thread's stack.
+    Box::pin(super::helpers::inject_site_context(
+        state,
+        session,
+        &mut context,
+        &action,
+    ))
+    .await;
     let html = state
         .theme()
         .tera()
@@ -2306,14 +2314,12 @@ async fn edit_item_form(
     // In a stage the form edits the stage's version of the item (B441).
     let stage = super::helpers::viewer_stage(&state, &user, &session).await;
 
-    let item = state
-        .items()
-        .load_in_stage(id, stage)
+    let item = Box::pin(state.items().load_in_stage(id, stage))
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;
 
-    refuse_unless_may_edit(&state, &user, &item).await?;
+    Box::pin(refuse_unless_may_edit(&state, &user, &item)).await?;
 
     let content_type = state
         .content_types()
@@ -2322,7 +2328,7 @@ async fn edit_item_form(
         .map_err(|e| AppError::internal_ctx(e, "load the item's type"))?
         .ok_or_else(|| AppError::not_found("content type"))?;
 
-    item_form_page(
+    Box::pin(item_form_page(
         &state,
         &session,
         &user,
@@ -2331,7 +2337,7 @@ async fn edit_item_form(
         None,
         &[],
         None,
-    )
+    ))
     .await
 }
 

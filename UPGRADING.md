@@ -34,7 +34,8 @@ script that renames a type `translation`, as [below](#renaming-the-type) in ever
 with `profile` for `translation`: put `profile` in the first `SET LOCAL` line of
 [`rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql), and look
 for `"profile"` in what still names the type. If the upgrade has already stopped, do it
-then and run `trovato migrate` again.
+then, without the line about `tile` in the query of step 4, and run `trovato migrate`
+again.
 
 **Nothing is left for you to do after it.** An account that a server of the previous
 release made during the upgrade gets its profile when its person opens their profile
