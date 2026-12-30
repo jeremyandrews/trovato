@@ -257,10 +257,12 @@ fn parse_definitions(raw: Option<serde_json::Value>) -> Vec<FieldDefinition> {
 /// the caller's transaction: what a write of one of its items is judged
 /// against. A type with no row has none of either. With them, the type's
 /// `settings.media` when it is a media type ([`crate::content::media`]),
-/// read in the same statement.
+/// read in the same statement. The type is the one the site of the stored item
+/// `item` has, or the request's site when there is none.
 pub(crate) async fn load_type_checks(
     conn: &mut PgConnection,
     item_type: &str,
+    item: Option<Uuid>,
 ) -> Result<(
     Vec<FieldDefinition>,
     crate::content::rules::TypeRules,
@@ -279,11 +281,12 @@ pub(crate) async fn load_type_checks(
         "SELECT settings -> 'fields', settings -> 'rules', settings -> 'title_constraints', \
                 title_label, CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, \
                 kind \
-         FROM item_type_of($1, $2)",
+         FROM item_type_of(COALESCE((SELECT tenant_id FROM item WHERE id = $4), $1), $2)",
     )
     .bind(crate::tenant_scope::write_tenant())
     .bind(item_type)
     .bind(crate::content::kind::MEDIA_KIND)
+    .bind(item)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields and rules")?;

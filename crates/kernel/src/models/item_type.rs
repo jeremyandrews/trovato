@@ -149,6 +149,19 @@ impl ItemType {
             && plain(&self.settings) == plain(&other.settings)
     }
 
+    /// Whether an item's search vector (`item_search_vector`) is the same under
+    /// `other` as under this: only then may a change from one to the other
+    /// leave the vectors stored as they are. A field newly limited to see is in
+    /// them until they are built again.
+    pub(crate) fn indexed_as(&self, other: &Self) -> bool {
+        let read = |row: &Self| {
+            let mut settings = row.settings.clone();
+            crate::content::declared::strip_type_settings(&mut settings);
+            ["fields", "search", "has_page"].map(|key| settings.get(key).cloned())
+        };
+        self.kind == other.kind && read(self) == read(other)
+    }
+
     /// The SHA-256 of the definition, without what is recorded of a plugin's
     /// declaration: what `template_origin` holds of a copied template.
     pub fn definition_sha256(&self) -> String {
@@ -499,6 +512,10 @@ impl ItemType {
     ///
     /// A file that says what the catalogue says makes no copy: a site that
     /// imports another's shipped type goes on reading it as shipped.
+    ///
+    /// A file that changes what a search finds of the type's items (a field it
+    /// limits to see, above all) builds their search vectors again in the same
+    /// transaction, so no search finds an item by words it no longer shows.
     pub async fn import_replace(pool: &PgPool, mut input: CreateItemType) -> Result<Self> {
         let mut tx = pool.begin().await.context("failed to start a type write")?;
         let mut settings = input
@@ -528,13 +545,32 @@ impl ItemType {
         input.check_kind(pool, new_on).await?;
         // A name nobody opened becomes a template of the main site's.
         let row = Self::upsert_in(&mut tx, input, site, true, true).await?;
-        if let Some(opened) = opened.filter(|opened| opened.unchanged_by(&row)) {
+        let Some(opened) = opened else {
+            // A new type has no items.
+            tx.commit()
+                .await
+                .context("failed to commit the type write")?;
+            return Ok(row);
+        };
+        if opened.unchanged_by(&row) {
             tx.rollback().await.context("failed to undo a type write")?;
             return Ok(opened.row);
+        }
+        let reindexed = !opened.row.indexed_as(&row);
+        if reindexed {
+            crate::search::reindex_type_in(
+                &mut tx,
+                Some(crate::tenant_scope::write_tenant()),
+                &row.type_name,
+            )
+            .await?;
         }
         tx.commit()
             .await
             .context("failed to commit the type write")?;
+        if reindexed {
+            crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        }
         Ok(row)
     }
 
@@ -546,6 +582,11 @@ impl ItemType {
     /// gives the site a copy, of the same kind and still the plugin's, so the
     /// catalogue's row stays as shipped and no other site sees the change (copy
     /// on write). A template of the main site's is changed in place.
+    ///
+    /// The catalogue's row is locked `FOR SHARE` for the copy: a plugin's
+    /// declaration waits, and no other site's item save or first change does.
+    /// Of two first changes on one site the second waits at the copy, for the
+    /// row the first wrote.
     ///
     /// The caller writes the row named by [`OpenedItemType::site`] in the same
     /// transaction, and rolls back when that changed nothing
@@ -562,16 +603,24 @@ impl ItemType {
                 copied: false,
             }));
         }
-        let Some(shared) = Self::lock_shared(conn, type_name).await? else {
-            return Ok(None);
-        };
-        if shared.template {
-            let main = tenant == crate::models::tenant::DEFAULT_TENANT_ID;
-            return Ok(main.then_some(OpenedItemType {
+        if tenant == crate::models::tenant::DEFAULT_TENANT_ID
+            && let Some(row) = Self::lock_template(conn, type_name).await?
+        {
+            return Ok(Some(OpenedItemType {
                 site: None,
-                row: shared.item_type,
+                row,
                 copied: false,
             }));
+        }
+        let catalogue: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM item_type WHERE type = $1 AND NOT template FOR SHARE",
+        )
+        .bind(type_name)
+        .fetch_optional(&mut *conn)
+        .await
+        .context("failed to lock the shipped item type")?;
+        if catalogue.is_none() {
+            return Ok(None);
         }
         let copied = Self::copy_to_site_in(conn, tenant, type_name).await?;
         // `false`: another request copied it since the look above.
@@ -672,9 +721,22 @@ impl ItemType {
             .context("failed to lock the item type")
     }
 
+    /// The main site's template `type_name`, its row locked until `conn`'s
+    /// transaction ends; `None` for any other name.
+    async fn lock_template(conn: &mut sqlx::PgConnection, type_name: &str) -> Result<Option<Self>> {
+        let sql = format!(
+            "SELECT {ITEM_TYPE_COLS} FROM item_type WHERE type = $1 AND template FOR UPDATE"
+        );
+        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to lock the item type")
+    }
+
     /// The row of `item_type` named `type_name`, locked until `conn`'s
     /// transaction ends: what plugin registration merges a declaration into
-    /// ([`crate::content::declared`]), and what a first change copies.
+    /// ([`crate::content::declared`]).
     pub(crate) async fn lock_shared(
         conn: &mut sqlx::PgConnection,
         type_name: &str,
@@ -691,8 +753,10 @@ impl ItemType {
     /// Make the main site's template `type_name` the catalogue's type `plugin`
     /// declares as `def`, on `conn`, and answer the catalogue's row: the main
     /// site keeps the template as its own copy, from now on the plugin's, so the
-    /// declaration is merged into it as into any copy. Every site without a type
-    /// of the name reads the plugin's, and its `system` role may create it.
+    /// declaration is merged into it as into any copy. So is a site's copy of the
+    /// template the site never changed; one it changed stays the site's alone.
+    /// Every site without a type of the name reads the plugin's, and its
+    /// `system` role may create it.
     pub(crate) async fn template_into_catalogue_in(
         conn: &mut sqlx::PgConnection,
         type_name: &str,
@@ -701,13 +765,42 @@ impl ItemType {
     ) -> Result<Self> {
         let main = crate::models::tenant::DEFAULT_TENANT_ID;
         Self::copy_to_site_in(conn, main, type_name).await?;
-        sqlx::query("UPDATE site_item_type SET plugin = $3 WHERE tenant_id = $1 AND type = $2")
-            .bind(main)
+        let origins: std::collections::HashMap<Uuid, String> = sqlx::query_as(
+            "SELECT tenant_id, template_sha256 FROM template_origin \
+             WHERE kind = 'item_type' AND template_id = $1",
+        )
+        .bind(type_name)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to read where the sites' copies came from")?
+        .into_iter()
+        .collect();
+        let sql = format!(
+            "SELECT tenant_id, {ITEM_TYPE_COLS} FROM site_item_type \
+             WHERE type = $1 ORDER BY tenant_id FOR UPDATE"
+        );
+        let own: Vec<SiteItemType> = sqlx::query_as(AssertSqlSafe(sql))
             .bind(type_name)
-            .bind(plugin)
-            .execute(&mut *conn)
+            .fetch_all(&mut *conn)
             .await
-            .context("failed to keep the main site's type")?;
+            .context("failed to lock the sites' own types")?;
+        let keep: Vec<Uuid> = own
+            .iter()
+            .filter(|s| {
+                s.tenant_id == main
+                    || origins.get(&s.tenant_id) == Some(&s.item_type.definition_sha256())
+            })
+            .map(|s| s.tenant_id)
+            .collect();
+        sqlx::query(
+            "UPDATE site_item_type SET plugin = $3 WHERE tenant_id = ANY($1) AND type = $2",
+        )
+        .bind(&keep)
+        .bind(type_name)
+        .bind(plugin)
+        .execute(&mut *conn)
+        .await
+        .context("failed to keep the sites' copies of the type")?;
         let shipped = Self::declared_by(plugin, def);
         let row = Self::put_shipped_in(conn, &shipped).await?;
         sqlx::query("SELECT grant_system_create($1)")
@@ -1000,6 +1093,12 @@ impl ItemType {
     /// that name left, in the same transaction
     /// ([`crate::models::Role::revoke_type_permissions`]), so a
     /// type made later under its name starts with no grant.
+    ///
+    /// # Errors
+    ///
+    /// On the main site, when it has no type of its own of the name and the
+    /// code ships one: every site reads that row, and the next start would
+    /// write a plugin's again. Or when the type has items, or a statement fails.
     pub async fn delete(pool: &PgPool, type_name: &str) -> Result<bool> {
         let site = crate::tenant_scope::site_host_tenant();
         let mut tx = pool.begin().await.context("failed to begin")?;
@@ -1028,12 +1127,18 @@ impl ItemType {
             .context("failed to delete item type")?;
         let mut deleted = own.rows_affected();
         if site.is_none() && deleted == 0 {
-            deleted = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            deleted = sqlx::query("DELETE FROM item_type WHERE type = $1 AND template")
                 .bind(type_name)
                 .execute(&mut *tx)
                 .await
                 .context("failed to delete item type")?
                 .rows_affected();
+            if deleted == 0 && Self::find_shared(&mut *tx, type_name).await?.is_some() {
+                anyhow::bail!(
+                    "item type '{type_name}' is shipped with the software and this site has not \
+                     changed it, so there is nothing of the site's to delete"
+                );
+            }
         }
         crate::models::Role::revoke_type_permissions(&mut *tx, type_name, site).await?;
         tx.commit().await.context("failed to commit")?;

@@ -9,6 +9,18 @@
 use anyhow::{Context, Result};
 use sqlx::PgPool;
 
+/// SQL: whether the type row `alias` limits its long text field (`body` or
+/// `field_body`) to see. Constant SQL around a name the kernel writes.
+pub(crate) fn limited_text_sql(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM jsonb_array_elements( \
+             CASE WHEN jsonb_typeof({alias}.settings->'fields') = 'array' \
+                  THEN {alias}.settings->'fields' ELSE '[]'::jsonb END) f \
+         WHERE f->>'field_name' IN ('body', 'field_body') \
+           AND f->'settings'->'access'->'view' = 'true'::jsonb)"
+    )
+}
+
 /// The types of the request's site whose long text field (`body` or
 /// `field_body`) is limited to see: none, and no statement, on the network host
 /// and a single site.
@@ -20,14 +32,10 @@ pub(super) async fn limited_types(pool: &PgPool) -> Result<LimitedTypes> {
     let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return Ok(LimitedTypes(Vec::new()));
     };
-    sqlx::query_scalar(
-        "SELECT t.type FROM item_types_of($1) t \
-         WHERE EXISTS (SELECT 1 FROM jsonb_array_elements( \
-             CASE WHEN jsonb_typeof(t.settings->'fields') = 'array' \
-                  THEN t.settings->'fields' ELSE '[]'::jsonb END) f \
-         WHERE f->>'field_name' IN ('body', 'field_body') \
-           AND f->'settings'->'access'->'view' = 'true'::jsonb)",
-    )
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT t.type FROM item_types_of($1) t WHERE {}",
+        limited_text_sql("t")
+    )))
     .bind(site)
     .fetch_all(pool)
     .await

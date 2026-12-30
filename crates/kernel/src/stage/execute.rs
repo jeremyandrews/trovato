@@ -952,7 +952,7 @@ async fn publish_revisions(
          FROM unnest($2::uuid[], $3::uuid[]) AS s(item_id, revision_id) \
          JOIN item_revision r ON r.id = s.revision_id AND r.item_id = s.item_id \
          WHERE i.id = s.item_id AND i.stage_id = $4 \
-         RETURNING i.id, i.type, i.fields",
+         RETURNING i.id, i.type, i.fields, i.tenant_id",
     )
     .bind(now)
     .bind(&items)
@@ -970,23 +970,25 @@ async fn publish_revisions(
     }
     // A file a published version holds has a media item, as after any save (the
     // save in the stage gave it one; an item deleted since may have been it); a
-    // type's field definitions are read once for the batch.
+    // type's field definitions are read once for the batch, as each item's own site
+    // has them.
     let mut definitions = HashMap::new();
     for row in &rows {
         let id: Uuid = row.get("id");
         let item_type: String = row.get("type");
         let fields: serde_json::Value = row.get("fields");
-        if !definitions.contains_key(&item_type) {
-            let loaded = crate::content::file_refs::load_field_definitions(tx, &item_type).await?;
-            definitions.insert(item_type.clone(), loaded);
+        let of = (row.get::<Uuid, _>("tenant_id"), item_type);
+        if !definitions.contains_key(&of) {
+            let loaded =
+                crate::content::file_refs::load_field_definitions_on(tx, &of.1, of.0).await?;
+            definitions.insert(of.clone(), loaded);
         }
-        let refs =
-            crate::content::file_refs::extract_file_references(&fields, &definitions[&item_type]);
+        let refs = crate::content::file_refs::extract_file_references(&fields, &definitions[&of]);
         crate::content::media::adopt_files(
             tx,
             crate::content::item_write::ItemRow {
                 id,
-                item_type: &item_type,
+                item_type: &of.1,
                 fields: &fields,
             },
             &refs.ids,

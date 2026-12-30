@@ -361,7 +361,7 @@ fn json_shape(value: &serde_json::Value) -> &'static str {
 
 /// The field definitions a `settings` object's `fields` list holds, those
 /// that parse.
-fn fields_of(settings: &serde_json::Value) -> Vec<FieldDefinition> {
+pub(crate) fn fields_of(settings: &serde_json::Value) -> Vec<FieldDefinition> {
     settings
         .get("fields")
         .and_then(serde_json::Value::as_array)
@@ -449,7 +449,8 @@ impl ContentTypeRegistry {
     ///
     /// This calls tap_item_info on all plugins, collects the returned
     /// ContentTypeDefinitions, and merges them into the catalogue and into
-    /// every site's copy. Returns what each plugin declares, by its name.
+    /// every site's copy. Returns what each plugin declares and the kernel
+    /// registered, by the plugin's name.
     pub async fn sync_from_plugins(
         &self,
         dispatcher: &TapDispatcher,
@@ -471,15 +472,17 @@ impl ContentTypeRegistry {
             match serde_json::from_str::<Vec<ContentTypeDefinition>>(&result.output) {
                 Ok(definitions) => {
                     for def in definitions {
-                        if let Err(e) = self.register_type(&def, &result.plugin_name).await {
-                            warn!(
+                        match self.register_type(&def, &result.plugin_name).await {
+                            Ok(true) => declared.push((result.plugin_name.clone(), def)),
+                            // The name is an operator's type, which the plugin
+                            // leaves alone: its declaration says nothing of it.
+                            Ok(false) => {}
+                            Err(e) => warn!(
                                 plugin = %result.plugin_name,
                                 type_name = %def.machine_name,
                                 error = %e,
                                 "failed to register content type"
-                            );
-                        } else {
-                            declared.push((result.plugin_name.clone(), def));
+                            ),
                         }
                     }
                 }
@@ -526,7 +529,10 @@ impl ContentTypeRegistry {
     ///
     /// A name the main site had given a type of its own becomes the
     /// catalogue's: the main site keeps its type as its own copy.
-    async fn register_type(&self, def: &ContentTypeDefinition, plugin_name: &str) -> Result<()> {
+    ///
+    /// `false`, writing nothing, when the name is an operator's type that this
+    /// plugin leaves alone.
+    async fn register_type(&self, def: &ContentTypeDefinition, plugin_name: &str) -> Result<bool> {
         // A declaration the kernel cannot hold is refused whole, as the admin
         // field form and a config import refuse it, rather than registered
         // with a field its forms would lose on every save.
@@ -547,7 +553,7 @@ impl ContentTypeRegistry {
             && let Some(row) = ItemType::find_shared(&self.inner.pool, &def.machine_name).await?
             && row.item_type.plugin != plugin_name
         {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut tx = self
@@ -576,7 +582,7 @@ impl ContentTypeRegistry {
                     .context("failed to commit the plugin type write")?;
                 self.cache_row(&row, None, false);
                 info!(type_name = %def.machine_name, "registered content type");
-                return Ok(());
+                return Ok(true);
             }
             // Another server's boot wrote it first: merge into its row.
             stored = ItemType::lock_shared(&mut tx, &def.machine_name).await?;
@@ -627,7 +633,7 @@ impl ContentTypeRegistry {
         }
 
         info!(type_name = %def.machine_name, "registered content type");
-        Ok(())
+        Ok(true)
     }
 
     /// Merge the declaration `def` into one stored row in `conn`'s transaction:
@@ -1040,6 +1046,9 @@ impl ContentTypeRegistry {
     /// comment type is none, nor are the tag, menu link and translation types,
     /// nor a tile type (BG15 part 13), drawn in regions; each is found by its
     /// name ([`Self::get`]).
+    ///
+    /// By label, then machine name: the order of every list made of it, on
+    /// every server and after every start.
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let tenant = crate::tenant_scope::write_tenant();
         let names: Vec<String> = {
@@ -1060,7 +1069,10 @@ impl ContentTypeRegistry {
                 .map(|(name, _f)| name.clone())
                 .collect()
         };
-        names.iter().filter_map(|name| self.cached(name)).collect()
+        let mut types: Vec<ContentTypeDefinition> =
+            names.iter().filter_map(|name| self.cached(name)).collect();
+        types.sort_by_cached_key(|t| (t.label.to_lowercase(), t.machine_name.clone()));
+        types
     }
 
     /// The types of [`Self::list`] `user` may create an item of, as

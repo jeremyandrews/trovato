@@ -318,7 +318,7 @@ async fn copy_item_type_in(
         None,
     )
     .await?;
-    if !crate::content::kind::is_kernels_own(name) {
+    if !crate::content::kind::is_kernels_own(&template.kind) {
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT r.id, 'create ' || $2 || ' content' FROM roles r \
@@ -455,6 +455,7 @@ async fn adopt_item_type(
         None => bail!("the main site has no item type {name:?} to copy"),
     };
     let mut fields = crate::content::type_import::field_names(&template.settings);
+    let mut reindexed = false;
     let done = if copy_item_type_in(&mut tx, tenant, &template).await? {
         Adopted::Copied { holds: fields }
     } else {
@@ -465,6 +466,12 @@ async fn adopt_item_type(
             return Ok(Adopted::Unchanged);
         }
         ItemType::replace_own_in(&mut tx, tenant, &template).await?;
+        // With the change, so that no search finds an item by the words of a
+        // field the template limits to see.
+        if !own.indexed_as(&template) {
+            crate::search::reindex_type_in(&mut tx, Some(tenant), name).await?;
+            reindexed = true;
+        }
         record_origin_in(
             &mut tx,
             tenant,
@@ -488,6 +495,9 @@ async fn adopt_item_type(
         crate::cache::generation::CacheKind::ContentTypes,
         tenant,
     );
+    if reindexed {
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+    }
     site_roles::roles_changed(tenant);
     Ok(done)
 }
@@ -538,17 +548,21 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
         else {
             continue;
         };
-        copies +=
+        let given =
             crate::services::catalogue_split::copy_to_sites(&mut tx, &template.item_type, false)
                 .await?;
+        copies += given.len() as u64;
+        // Only where a copy was made now: another site's owner may have taken
+        // the grant for the site's own type back.
         sqlx::query(
             "INSERT INTO role_permissions (role_id, permission) \
              SELECT r.id, 'create ' || s.type || ' content' FROM site_item_type s \
              JOIN roles r ON r.tenant_id = s.tenant_id AND r.machine_name = 'system' \
-             WHERE s.type = $1 \
+             WHERE s.type = $1 AND s.tenant_id = ANY($2) \
              ON CONFLICT DO NOTHING",
         )
         .bind(name)
+        .bind(&given)
         .execute(&mut *tx)
         .await
         .context("failed to let the sites create items of their type")?;

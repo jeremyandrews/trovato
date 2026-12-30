@@ -12,7 +12,7 @@ pub mod index_queue;
 pub mod prompts;
 pub mod sentiment;
 pub mod settings;
-mod site_limits;
+pub(crate) mod site_limits;
 pub(crate) mod snippet;
 
 pub use settings::{PriorityPage, SearchSettings};
@@ -1327,6 +1327,21 @@ pub(crate) async fn reindex_type(
     site: Option<Uuid>,
     item_type: &str,
 ) -> Result<u64> {
+    let mut tx = pool.begin().await.context("failed to begin")?;
+    let count = reindex_type_in(&mut tx, site, item_type).await?;
+    tx.commit().await.context("failed to commit the reindex")?;
+    crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+    Ok(count)
+}
+
+/// [`reindex_type`] in the caller's transaction, for a change to the type that
+/// no search may see without it. The caller bumps the items' generation once
+/// it committed.
+pub(crate) async fn reindex_type_in(
+    conn: &mut sqlx::PgConnection,
+    site: Option<Uuid>,
+    item_type: &str,
+) -> Result<u64> {
     let result = sqlx::query(
         r#"
         UPDATE item
@@ -1337,12 +1352,11 @@ pub(crate) async fn reindex_type(
     )
     .bind(item_type)
     .bind(site)
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("failed to reindex bundle")?;
-    crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
     // And the static index: every page of the type is rebuilt from the item.
-    crate::search::index_queue::enqueue_type(pool, site, item_type, "reindex").await?;
+    crate::search::index_queue::enqueue_type(&mut *conn, site, item_type, "reindex").await?;
 
     debug!(bundle = %item_type, count = %result.rows_affected(), "bundle reindexed");
     Ok(result.rows_affected())

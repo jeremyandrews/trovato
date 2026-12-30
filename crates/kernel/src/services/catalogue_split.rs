@@ -15,6 +15,11 @@
 //! - any other is the main site's **template**: every other site is given a
 //!   copy, which records its origin.
 //!
+//! A definition nobody changed is not always the very one shipped today: a
+//! plugin's update leaves the order of the fields and a field it stopped
+//! declaring, and a release may ship another form without changing what is
+//! stored. Those count as shipped, and stay as they are.
+//!
 //! **To divide another kind:** a function as [`item_types`], which does its work
 //! in the transaction [`begin`] opens and ends with [`finish`]. [`begin`] holds a
 //! lock, so of two servers starting together the second waits and finds it
@@ -27,7 +32,9 @@ use trovato_sdk::types::ContentTypeDefinition;
 use uuid::Uuid;
 
 use crate::catalogue::{self, DefinitionKind};
+use crate::content::declared;
 use crate::models::ItemType;
+use crate::models::item_type::SharedItemType;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::plugin::names;
 
@@ -47,13 +54,7 @@ pub async fn begin(
     pool: &PgPool,
     kind: DefinitionKind,
 ) -> Result<Option<Transaction<'static, Postgres>>> {
-    const DONE: &str = "SELECT EXISTS (SELECT 1 FROM catalogue_split WHERE kind = $1)";
-    let done: bool = sqlx::query_scalar(DONE)
-        .bind(kind.as_str())
-        .fetch_one(pool)
-        .await
-        .context("failed to read which definitions are divided")?;
-    if done {
+    if done(pool, kind).await? {
         return Ok(None);
     }
     let mut tx = pool.begin().await.context("failed to begin")?;
@@ -64,12 +65,22 @@ pub async fn begin(
         .execute(&mut *tx)
         .await
         .context("failed to wait for another start")?;
-    let done: bool = sqlx::query_scalar(DONE)
-        .bind(kind.as_str())
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to read which definitions are divided")?;
+    let done = done(&mut *tx, kind).await?;
     Ok((!done).then_some(tx))
+}
+
+/// Whether `kind` is divided. A server that found it was not, before it loaded
+/// the definitions, loads them again once it is, whichever server did it.
+///
+/// # Errors
+///
+/// When the statement fails.
+pub async fn done<'e>(pool: impl sqlx::PgExecutor<'e>, kind: DefinitionKind) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM catalogue_split WHERE kind = $1)")
+        .bind(kind.as_str())
+        .fetch_one(pool)
+        .await
+        .context("failed to read which definitions are divided")
 }
 
 /// Record that `kind` is divided, and commit `tx`.
@@ -98,9 +109,13 @@ pub struct Divided {
     pub changed: Vec<String>,
     /// The main site's own types, now templates.
     pub templates: Vec<String>,
-    /// Types of a plugin whose definition cannot be read now (it is disabled, and
-    /// is none of this repository's): left as they are, as if shipped.
+    /// Types of a plugin that is none of this repository's and does not declare
+    /// them now (it is disabled, did not load, or no longer ships them): left as
+    /// they are, as if shipped.
     pub unread: Vec<String>,
+    /// How many items had their search vector built again, because their type
+    /// limits its long text to see.
+    pub reindexed: u64,
     /// How many copies the sites were given.
     pub copies: u64,
 }
@@ -132,14 +147,17 @@ pub async fn item_types(
         .await
         .context("failed to read the plugins")?;
     // Until now the search vector of such an item held its title and its long
-    // text alone.
-    let own: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT tenant_id, type::text FROM site_item_type ORDER BY tenant_id, type")
-            .fetch_all(&mut *tx)
-            .await
-            .context("failed to read the sites' own types")?;
-    let rows: Vec<ItemType> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {} FROM item_type ORDER BY type FOR UPDATE",
+    // text alone, the text even when the type limits it to see: a search left
+    // it out as it read the vector, which it no longer does.
+    let own: Vec<(Uuid, String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT s.tenant_id, s.type::text, {} FROM site_item_type s ORDER BY s.tenant_id, s.type",
+        crate::search::site_limits::limited_text_sql("s")
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to read the sites' own types")?;
+    let rows: Vec<SharedItemType> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT template, {} FROM item_type ORDER BY type FOR UPDATE",
         crate::models::item_type::ITEM_TYPE_COLS
     )))
     .fetch_all(&mut *tx)
@@ -147,36 +165,56 @@ pub async fn item_types(
     .context("failed to read the item types")?;
 
     let mut divided = Divided::default();
-    for row in rows {
+    for SharedItemType {
+        template,
+        item_type: row,
+    } in rows
+    {
         let name = row.type_name.clone();
+        if template {
+            // Imported into the main site since the migration ran: no other site
+            // read it before, so none is given a copy.
+            divided.templates.push(name);
+            continue;
+        }
         match part_of(&row, declared, &known)? {
             Part::Shipped => divided.shipped += 1,
             Part::Changed(shipped) => {
-                divided.copies += copy_to_sites(&mut tx, &shipped, true).await?;
+                divided.copies += copy_to_sites(&mut tx, &shipped, true).await?.len() as u64;
                 ItemType::put_shipped_in(&mut tx, &shipped).await?;
                 divided.changed.push(name);
             }
             Part::Template => {
-                divided.copies += copy_to_sites(&mut tx, &row, false).await?;
+                divided.copies += copy_to_sites(&mut tx, &row, false).await?.len() as u64;
                 sqlx::query("UPDATE item_type SET template = TRUE WHERE type = $1")
                     .bind(&name)
                     .execute(&mut *tx)
                     .await
                     .context("failed to mark the main site's type")?;
+                fold_main_copy(&mut tx, &name).await?;
                 divided.templates.push(name);
             }
             Part::Unread => {
                 warn!(
                     type_name = %name,
                     plugin = %row.plugin,
-                    "the plugin of this item type is not enabled, so what it ships cannot be \
-                     read: the type is left as it is and counts as shipped"
+                    "the plugin of this item type does not declare it at this start (it is \
+                     disabled, did not load, or no longer ships the type): the type is left as it \
+                     is and counts as shipped"
                 );
                 divided.unread.push(name);
             }
         }
     }
-    for (tenant, item_type) in own {
+    // Within this start, before any search: a job later would leave the words of
+    // a limited text to be found until it ran.
+    for (tenant, item_type, limited) in &own {
+        if *limited {
+            divided.reindexed +=
+                crate::search::reindex_type_in(&mut tx, Some(*tenant), item_type).await?;
+        }
+    }
+    for (tenant, item_type, _) in own.into_iter().filter(|(_, _, limited)| !limited) {
         crate::host::enqueue_for_tenant(
             &mut *tx,
             tenant,
@@ -193,6 +231,7 @@ pub async fn item_types(
         changed = divided.changed.len(),
         templates = divided.templates.len(),
         copies = divided.copies,
+        reindexed = divided.reindexed,
         "every site has its own item types"
     );
     Ok(Some(divided))
@@ -230,7 +269,9 @@ fn part_of(
     Ok(match shipped {
         // One the code ships as another kind is not the code's.
         Some(shipped) if shipped.kind != row.kind => Part::Template,
-        Some(shipped) if shipped.same_definition(row) => Part::Shipped,
+        Some(shipped) if is_shipped(row, &shipped) => Part::Shipped,
+        // One an older version of its plugin shipped.
+        Some(_) if !of_kernel && as_last_declared(row) => Part::Shipped,
         Some(shipped) => Part::Changed(Box::new(shipped)),
         None if !of_kernel
             && known
@@ -241,6 +282,86 @@ fn part_of(
         }
         None => Part::Template,
     })
+}
+
+/// The settings of a kernel type's field that a later release ships and no
+/// migration gives a site already running, as `(type, field, setting)`: a stored
+/// type without one is as an earlier release shipped it.
+const SHIPPED_LATER: &[(&str, &str, &str)] = &[
+    // Given to the page type of a new site alone
+    // (`services::install::finish_site_setup`).
+    ("page", "body", "editor"),
+];
+
+/// Whether nobody changed `row`, which the code ships as `shipped`.
+fn is_shipped(row: &ItemType, shipped: &ItemType) -> bool {
+    let mut settings = row.settings.clone();
+    for (_, field, setting) in SHIPPED_LATER
+        .iter()
+        .filter(|(name, _, _)| *name == row.type_name)
+    {
+        let of = |settings: &serde_json::Value| -> Option<usize> {
+            settings.get("fields")?.as_array()?.iter().position(|f| {
+                f.get("field_name").and_then(serde_json::Value::as_str) == Some(*field)
+            })
+        };
+        let (Some(at), Some(from)) = (of(&settings), of(&shipped.settings)) else {
+            continue;
+        };
+        let given = &shipped.settings["fields"][from]["settings"][*setting];
+        if let Some(stored) = settings["fields"][at].as_object_mut().and_then(|f| {
+            f.entry("settings")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+        }) {
+            stored.entry(*setting).or_insert_with(|| given.clone());
+        }
+    }
+    row.label == shipped.label
+        && row.description == shipped.description
+        && row.has_title == shipped.has_title
+        && row.title_label == shipped.title_label
+        && row.kind == shipped.kind
+        && declared::as_shipped(&settings, &shipped.settings)
+}
+
+/// Whether `row` is as its plugin last declared it, by its own records.
+fn as_last_declared(row: &ItemType) -> bool {
+    row.has_title
+        && declared::as_last_declared(declared::Stored {
+            label: &row.label,
+            description: row.description.as_deref(),
+            title_label: row.title_label.as_deref(),
+            settings: &row.settings,
+        })
+}
+
+/// Write the copy the main site has of its template `name` over the template: a
+/// `trovato config import` between the migration and the first start took the
+/// type for a shipped one and made the copy. The other sites have been given
+/// what they read until now.
+async fn fold_main_copy(conn: &mut PgConnection, name: &str) -> Result<()> {
+    let written = sqlx::query(
+        "UPDATE item_type t SET label = s.label, description = s.description, \
+             has_title = s.has_title, title_label = s.title_label, plugin = s.plugin, \
+             settings = s.settings \
+         FROM site_item_type s \
+         WHERE t.type = $1 AND s.type = t.type AND s.tenant_id = $2 AND s.kind = t.kind",
+    )
+    .bind(name)
+    .bind(DEFAULT_TENANT_ID)
+    .execute(&mut *conn)
+    .await
+    .context("failed to write the main site's change into its type")?;
+    if written.rows_affected() > 0 {
+        sqlx::query("DELETE FROM site_item_type WHERE type = $1 AND tenant_id = $2")
+            .bind(name)
+            .bind(DEFAULT_TENANT_ID)
+            .execute(&mut *conn)
+            .await
+            .context("failed to remove the main site's copy of its own type")?;
+    }
+    Ok(())
 }
 
 /// The type `name` as `owner` ships it, `None` when this repository has no such
@@ -258,13 +379,13 @@ fn shipped_type(owner: &str, name: &str) -> Result<Option<ItemType>> {
 /// of the name: a changed type's to each, naming the plugin that ships it, so
 /// that its later declarations reach the copy; a template's to each site but
 /// the main one, recording its origin. A site being deleted meanwhile is waited
-/// for and passed over. How many were given one.
+/// for and passed over. The sites that were given one.
 pub(crate) async fn copy_to_sites(
     conn: &mut PgConnection,
     source: &ItemType,
     changed: bool,
-) -> Result<u64> {
-    let given = sqlx::query(
+) -> Result<Vec<Uuid>> {
+    sqlx::query_scalar(
         "WITH given AS ( \
              INSERT INTO site_item_type (tenant_id, type, label, description, has_title, \
                                          title_label, plugin, settings, kind) \
@@ -281,17 +402,16 @@ pub(crate) async fn copy_to_sites(
              FROM given WHERE NOT $3 \
              ON CONFLICT (tenant_id, kind, template_id) DO NOTHING \
          ) \
-         SELECT 1 FROM given",
+         SELECT tenant_id FROM given",
     )
     .bind(&source.type_name)
     .bind(&source.plugin)
     .bind(changed)
     .bind(DEFAULT_TENANT_ID)
     .bind(source.definition_sha256())
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await
-    .with_context(|| format!("failed to give the sites their own '{}'", source.type_name))?;
-    Ok(given.rows_affected())
+    .with_context(|| format!("failed to give the sites their own '{}'", source.type_name))
 }
 
 /// Build the search vectors of the items of one site's own type again, as a job

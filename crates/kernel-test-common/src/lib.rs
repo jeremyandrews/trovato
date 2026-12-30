@@ -2511,6 +2511,34 @@ pub async fn ship_type(pool: &sqlx::PgPool, name: &str) {
         .expect("ship an item type");
 }
 
+/// Delete the type `name` a test made, whichever kind of row it is, with its
+/// grants: [`ItemType::delete`](trovato_kernel::models::ItemType::delete)
+/// deletes what the main site wrote and refuses what the code ships, which a
+/// test's type counts as after `replace`, an upsert or [`ship_type`]. Whether
+/// there was one.
+///
+/// # Errors
+///
+/// When the type has items, or a statement fails.
+pub async fn remove_type(pool: &sqlx::PgPool, name: &str) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    let mut gone = 0;
+    for sql in [
+        "DELETE FROM site_item_type WHERE type = $1 \
+         AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'",
+        "DELETE FROM item_type WHERE type = $1",
+    ] {
+        gone += sqlx::query(sql)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
+    trovato_kernel::models::Role::revoke_type_permissions(&mut *tx, name, None).await?;
+    tx.commit().await?;
+    Ok(gone > 0)
+}
+
 /// Delete the main site's type `machine_name`: its own, and the shared row a test
 /// made for it.
 async fn delete_main_sites_type(pool: &sqlx::PgPool, machine_name: &str) {

@@ -973,9 +973,13 @@ must not take the fields or settings it declared for given: read the item, and
 leave out what a site took away.
 
 - A migration that seeds a type with `INSERT INTO item_type ... ON CONFLICT
-  (type) DO NOTHING` works as before. A later migration that changes the row
-  changes the shipped type, not the copies: declare the change in
-  `tap_item_info` instead.
+  (type) DO NOTHING` works as before.
+- **Never change a type with `UPDATE item_type` in a later migration.** It changes
+  the shipped type alone: a site that changed the type reads its own copy, which
+  the statement does not touch, so that site never gets the field or the setting,
+  and `site_item_type` is closed to plugins. Declare the change in
+  `tap_item_info`: the next start merges it into the shipped type and into every
+  copy, beside what each site changed.
 - Raw SQL that reads `item_type` gets the types of the site the request is for,
   each name once, with the columns `type`, `label`, `description`, `has_title`,
   `title_label`, `plugin`, `settings` and `kind`. `site_item_type` is closed to

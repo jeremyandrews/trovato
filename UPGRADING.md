@@ -21,7 +21,8 @@ before afterwards.
 3. Migrate (`trovato migrate`, or start one server with `MIGRATE_ON_START`).
 4. Start **one** server and wait until it answers. Its first start gives the
    sites their item types, once, before it answers a request. Then start the
-   others.
+   others. Run no other command, `trovato config import` included, before that
+   start.
 
 The previous release must not run beside this one, nor on the migrated
 database: it reads the main site's types from one table, where a type you
@@ -49,26 +50,47 @@ once. Now each site has its own:
 it read before. A shipped type nobody edited stays as it is. One you edited is
 copied to every site as you left it, and the shipped definition is restored
 beneath the copies. A type you wrote on the main site is copied to every existing
-site. No item changes. When a plugin that is not one of ours is disabled during
-the first start, its types are left as they are, and a warning in the log names
-them.
+site. No item changes. When a plugin that is not one of ours does not declare one
+of its types at the first start (it is disabled, did not load, or no longer has
+the type), the type is left as it is, and a warning in the log names it.
+
+A type counts as edited only when somebody edited it: the page type as an earlier
+release installed it, without the rich text editor, and a plugin's type as an
+older version of the plugin left it do not.
 
 Search on a site that has types it wrote itself gets better: until now an item
 of such a type was found by its title and its main text only, and now by every
 searchable field, as anywhere else. The index of those items is built by cron's
 queue after the first start, so the results fill in over the next few minutes.
+A type of a site that limits who may see its main text is the exception: its
+index is built within the first start, so that nobody finds an item by words they
+may not read. That start takes longer by about MEASURE.
 
 **Find out before you upgrade.** `trovato site catalogue` marks the shipped types
-you edited as `edited`: each site gets a copy of those. This lists the types that
+you edited as `edited`: each site gets a copy of those. It also marks the page
+type of an older install, which gets no copies. This lists the types that
 are no plugin's, the ones you wrote among them:
 
 ```sql
 SELECT type, label FROM item_type WHERE plugin = 'core' ORDER BY type;
 ```
 
-The migration stops, changes nothing and names the types and sites when it finds
-an item whose type its site does not have. No normal use leaves one. Delete such
-items, or give the site the type, and migrate again.
+The migration stops and names the types and sites when it finds an item whose type
+its site does not have. No normal use leaves one. This lists them before you
+upgrade:
+
+```sql
+SELECT i.tenant_id, i.type, count(*) FROM item i
+WHERE NOT EXISTS (SELECT 1 FROM item_type t WHERE t.type = i.type)
+  AND NOT EXISTS (SELECT 1 FROM site_item_type s
+                  WHERE s.tenant_id = i.tenant_id AND s.type = i.type)
+GROUP BY 1, 2;
+```
+
+Delete such items, or give the site the type, before you upgrade. When the
+migration has stopped already, it changed nothing itself, but the migrations
+before it in the same run are committed: do the same and run the migrations
+again, or restore the backup to go back to the previous release.
 
 ## An item's web address belongs to its revision
 

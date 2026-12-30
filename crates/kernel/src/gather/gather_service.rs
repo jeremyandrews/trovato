@@ -218,7 +218,7 @@ pub struct GatherService {
     /// Which fields of each item type are read from the copy column and
     /// its indexes, and whether the type's GIN is ready (B207), as
     /// `field_index::served` last reported.
-    served: std::sync::RwLock<HashMap<String, (HashSet<String>, bool)>>,
+    served: std::sync::RwLock<HashMap<String, super::field_index::ServedFields>>,
     /// Serializes this server's query writes with its reloads. A write holds it
     /// from its database write until `queries` is updated; a reload holds it
     /// from reading the rows until it has applied them. Without it a reload
@@ -765,12 +765,26 @@ impl GatherService {
     /// The fields of `item_type` Gather reads from the copy column, and
     /// whether the type's GIN over the whole copy is ready (B207). Empty
     /// until the first [`Self::refresh_served`].
+    ///
+    /// Only the fields the request's site has of the kind they are copied as: a
+    /// site's own type of the name may say a number where the copy holds the
+    /// text, which would answer nothing.
     pub fn served(&self, item_type: &str) -> (HashSet<String>, bool) {
-        self.served
+        let Some((copied, type_gin)) = self
+            .served
             .read()
             .ok()
             .and_then(|map| map.get(item_type).cloned())
-            .unwrap_or_default()
+        else {
+            return (HashSet::new(), false);
+        };
+        let kinds = self.field_kinds(Some(item_type));
+        let fields = copied
+            .into_iter()
+            .filter(|(field, kind)| kinds.get(field) == Some(kind))
+            .map(|(field, _)| field)
+            .collect();
+        (fields, type_gin)
     }
 
     /// Reload which fields are served from `item_field_index`: after the
@@ -787,26 +801,27 @@ impl GatherService {
         }
     }
 
-    /// Whether `item_type.field` is served from the copy column with an index.
-    fn field_served(&self, item_type: &str, field: &str) -> bool {
-        self.served
-            .read()
-            .is_ok_and(|map| map.get(item_type).is_some_and(|(f, _)| f.contains(field)))
+    /// Whether `item_type.field`, as the request's site has it, is served as
+    /// `kind` from the copy column with an index ([`Self::served`]).
+    fn field_served(&self, item_type: &str, field: &str, kind: FieldKind) -> bool {
+        let copied = self.served.read().is_ok_and(|map| {
+            map.get(item_type)
+                .is_some_and(|(fields, _)| fields.get(field) == Some(&kind))
+        });
+        copied && self.field_kinds(Some(item_type)).get(field) == Some(&kind)
     }
 
     /// Whether the list field `field` of `item_type` contains `placeholder`,
     /// on the field's index when it is served (B207).
     fn item_list_contains(&self, item_type: &str, field: &str, placeholder: &str) -> String {
-        let served = self.field_served(item_type, field)
-            && self.field_kinds(Some(item_type)).get(field) == Some(&FieldKind::List);
+        let served = self.field_served(item_type, field, FieldKind::List);
         super::field_sql::list_contains("item", field, served, placeholder)
     }
 
     /// The SQL reader of `field` of `kind` on `item`, from the copy when the
     /// field is served (B207).
     fn item_reader(&self, item_type: &str, field: &str, kind: FieldKind) -> String {
-        let served = self.field_served(item_type, field)
-            && self.field_kinds(Some(item_type)).get(field) == Some(&kind);
+        let served = self.field_served(item_type, field, kind);
         field_sql::read("item", field, kind, served)
     }
 
@@ -1221,8 +1236,7 @@ impl GatherService {
         }
 
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
-        let indexed = self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
-            && self.field_served(item_type, jsonb_key);
+        let indexed = self.field_served(item_type, jsonb_key, FieldKind::Text);
         let rows = access.rows();
         let sql = if indexed {
             // A walk down the field's index, one step per distinct value: each
@@ -1371,9 +1385,7 @@ impl GatherService {
         // has it. Each question stops at its first match and is answered from
         // an index, the option's or a scope field's, whichever the planner
         // finds cheaper; the alternative reads every item in scope.
-        if self.field_kinds(Some(item_type)).get(jsonb_key) == Some(&FieldKind::Text)
-            && self.field_served(item_type, jsonb_key)
-        {
+        if self.field_served(item_type, jsonb_key, FieldKind::Text) {
             let options = self
                 .fetch_distinct_values(source_field, item_type, access)
                 .await?;
@@ -1469,8 +1481,7 @@ impl GatherService {
                 binds.push(id.clone());
                 placeholders.push(format!("${}", binds.len()));
             }
-            let served = self.field_served(item_type, key)
-                && self.field_kinds(Some(item_type)).get(key.as_str()) == Some(&FieldKind::List);
+            let served = self.field_served(item_type, key, FieldKind::List);
             match super::field_sql::list_overlaps("item", key, served, &placeholders) {
                 Some(any) => sql.push_str(&format!(" AND {any}")),
                 None => sql.push_str(" AND FALSE"),

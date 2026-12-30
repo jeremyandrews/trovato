@@ -404,6 +404,27 @@ CREATE TRIGGER site_item_type_unique_guard BEFORE INSERT OR DELETE OR UPDATE OF 
 -- 3d. The grants that come and go with a type
 -- ---------------------------------------------------------------------------
 
+-- A site that has a type of its own by the name does not get the catalogue's, and
+-- its owner may have taken the grant for its own back.
+CREATE OR REPLACE FUNCTION grant_system_create(item_type TEXT) RETURNS VOID
+LANGUAGE plpgsql AS $$
+BEGIN
+    -- As before: a deletion of sites takes this lock alone before any row.
+    PERFORM pg_advisory_xact_lock_shared(96, 1);
+    INSERT INTO role_permissions (role_id, permission)
+    SELECT r.id, 'create ' || item_type || ' content'
+    FROM roles r
+    WHERE r.machine_name = 'system'
+      AND (r.tenant_id IS NULL OR site_implicit_role_may_hold('create ' || item_type || ' content'))
+      AND NOT EXISTS (
+          SELECT 1 FROM site_item_type s
+          WHERE s.tenant_id = COALESCE(r.tenant_id, '0193a5a0-0001-7000-8000-000000000001'::uuid)
+            AND s.type = item_type)
+    FOR KEY SHARE OF r
+    ON CONFLICT DO NOTHING;
+END;
+$$;
+
 -- A catalogue type is every site's, so every site's `system` role may create it;
 -- a template is the main site's, and a site that gets a copy of it gets the
 -- grant with the copy.
@@ -519,7 +540,8 @@ BEGIN
     candidate := needed.name;
     LOOP
         IF NOT EXISTS (SELECT 1 FROM item_type t WHERE t.type = candidate)
-           AND NOT EXISTS (SELECT 1 FROM site_item_type s WHERE s.type = candidate) THEN
+           AND NOT EXISTS (SELECT 1 FROM site_item_type s WHERE s.type = candidate
+                           AND s.tenant_id = COALESCE(p_tenant, '0193a5a0-0001-7000-8000-000000000001'::uuid)) THEN
             INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind)
             SELECT candidate,
                    needed.label || CASE WHEN candidate = needed.name THEN '' ELSE ' (media)' END,
@@ -562,6 +584,40 @@ $$;
 -- ---------------------------------------------------------------------------
 -- 3f. Search
 -- ---------------------------------------------------------------------------
+
+-- The search weights are kept by a type's name, for every site that has a type of
+-- it. They go with the last one, not with the row of `item_type`: a site goes on
+-- using them for its copy of a template the main site deletes.
+ALTER TABLE search_field_config DROP CONSTRAINT search_field_config_bundle_fkey;
+
+CREATE FUNCTION search_weights_have_a_type() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM item_type WHERE type = NEW.bundle)
+       AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = NEW.bundle) THEN
+        RAISE EXCEPTION 'no site has an item type %', NEW.bundle
+            USING ERRCODE = 'foreign_key_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER search_weights_have_a_type BEFORE INSERT OR UPDATE OF bundle ON search_field_config
+    FOR EACH ROW EXECUTE FUNCTION search_weights_have_a_type();
+
+CREATE FUNCTION search_weights_go_with_the_last_type() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM search_field_config
+    WHERE bundle = OLD.type
+      AND NOT EXISTS (SELECT 1 FROM item_type WHERE type = OLD.type)
+      AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = OLD.type);
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER search_weights_go_with_the_last_type AFTER DELETE ON item_type
+    FOR EACH ROW EXECUTE FUNCTION search_weights_go_with_the_last_type();
+CREATE TRIGGER search_weights_go_with_the_last_type AFTER DELETE ON site_item_type
+    FOR EACH ROW EXECUTE FUNCTION search_weights_go_with_the_last_type();
 
 -- The search vector of an item, by the settings its own site's type has. The
 -- caller names the site where it has the row at hand; without it the item's own
@@ -766,7 +822,7 @@ BEGIN
           GROUP BY 1, 2) m;
     IF missing IS NOT NULL THEN
         RAISE EXCEPTION 'items have a type their site does not have: %', missing
-            USING HINT = 'Nothing was changed, and the release before this still runs. Make the type, or delete the items, and start the upgrade again (UPGRADING.md).';
+            USING HINT = 'This migration changed nothing; those before it in this run are committed. Make the type, or delete the items, and run the migrations again (UPGRADING.md).';
     END IF;
 END
 $$;

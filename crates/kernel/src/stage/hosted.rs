@@ -450,9 +450,14 @@ pub(crate) async fn restore(
     }
 
     // Their files have their media items again, and their references are
-    // written, as for the original.
-    let definitions =
-        crate::content::file_refs::load_field_definitions(conn, original_type).await?;
+    // written, as for the original, whose site they are of.
+    let definitions = match kept.iter().find_map(|k| uuid_at(k, "id")) {
+        Some(first) => {
+            crate::content::file_refs::load_item_field_definitions(conn, first, original_type)
+                .await?
+        }
+        None => return Ok(()),
+    };
     let nothing = json!({});
     for one in kept {
         let Some(id) = uuid_at(one, "id") else {

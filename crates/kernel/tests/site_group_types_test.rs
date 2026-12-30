@@ -27,7 +27,6 @@ use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
 use serde_json::json;
 use trovato_kernel::group::{GroupType, GroupVisibility};
 use trovato_kernel::middleware::TenantResolution;
-use trovato_kernel::models::ItemType;
 use trovato_kernel::services::site_roles;
 use uuid::Uuid;
 
@@ -449,7 +448,7 @@ async fn network_group_type(app: &'static TestApp, name: &str) {
             .bind(&gt)
             .execute(&db)
             .await;
-        let _ = ItemType::delete(&db, &gt).await;
+        let _ = common::remove_type(&db, &gt).await;
     });
     app.state
         .groups()
@@ -829,7 +828,7 @@ fn a_site_type_named_like_a_shipped_item_type_is_refused() {
         let db = app.db.clone();
         let gone = name.clone();
         defer_cleanup(move || async move {
-            let _ = ItemType::delete(&db, &gone).await;
+            let _ = common::remove_type(&db, &gone).await;
         });
         app.state
             .content_types()
@@ -986,7 +985,7 @@ fn a_single_sites_group_type_screens_are_unchanged() {
                 .bind(&gt)
                 .execute(&db)
                 .await;
-            let _ = ItemType::delete(&db, &gt).await;
+            let _ = common::remove_type(&db, &gt).await;
         });
 
         let (status, html) = get(app, None, &cookies, LIST).await;

@@ -20,5 +20,10 @@ the type of the item's own site, and the search index of those items is built
 again after the upgrade. A test fails when new code reads the item
 types without a site.
 
+A gather filters and sorts a field as the item's own site defines it, also when
+the main site has another kind of field of that name. The lists of types are in
+one fixed order, by label. The main site can no longer delete a type that came
+with the system or a plugin.
+
 This upgrade needs planned downtime and a backup first: see `UPGRADING.md`. Every
 site has the same types after it as before.

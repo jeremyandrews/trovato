@@ -623,7 +623,7 @@ fn a_value_a_translation_does_not_show_opens_no_file() {
             .execute(&app.db)
             .await
             .unwrap();
-        ItemType::delete(&app.db, &name)
+        common::remove_type(&app.db, &name)
             .await
             .expect("the type goes");
     });

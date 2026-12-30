@@ -211,7 +211,7 @@ pub(super) async fn item_refusal(
     };
     if let Some(stored) = stored.as_ref().filter(|s| says_the_same(s, item))
         && (stored.fields == item.fields
-            || crate::content::media::type_settings(&mut conn, item_type)
+            || crate::content::media::type_settings(&mut conn, item_type, item.id)
                 .await?
                 .is_some())
     {
@@ -1690,12 +1690,18 @@ impl DirectConfigStorage {
             .map(|row| (row.item_type.clone(), row.fields.clone()));
         // A comment is placed on its host and a menu link in its menu, which a
         // config item cannot name.
-        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM item_type_of($1, $2)")
-            .bind(crate::tenant_scope::write_tenant())
-            .bind(&item.item_type)
-            .fetch_optional(&mut *tx)
-            .await
-            .context("failed to read the imported item's kind")?;
+        // Every rule below is of the type as the item's own site has it, which for
+        // a stored item is not always the import's.
+        let kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM item_type_of( \
+                 COALESCE((SELECT tenant_id FROM item WHERE id = $3), $1), $2)",
+        )
+        .bind(crate::tenant_scope::write_tenant())
+        .bind(&item.item_type)
+        .bind(item.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to read the imported item's kind")?;
         crate::content::menu_link_kind::refuse_unplaced(kind.as_deref())?;
         // The upsert keeps the stored item's type, so an import under another
         // type must not carry a different kind's fields into it: an input of
@@ -1705,12 +1711,13 @@ impl DirectConfigStorage {
             && *stored_type != item.item_type
         {
             let differs: bool = sqlx::query_scalar(
-                "SELECT COALESCE((SELECT item_kind_code(kind) FROM item_type_of($3, $1)), 0) \
-                 <> COALESCE((SELECT item_kind_code(kind) FROM item_type_of($3, $2)), 0)",
+                "SELECT COALESCE((SELECT item_kind_code(kind) FROM item_type_of(i.tenant_id, $1)), 0) \
+                 <> COALESCE((SELECT item_kind_code(kind) FROM item_type_of(i.tenant_id, $2)), 0) \
+                 FROM item i WHERE i.id = $3",
             )
             .bind(stored_type)
             .bind(&item.item_type)
-            .bind(crate::tenant_scope::write_tenant())
+            .bind(item.id)
             .fetch_one(&mut *tx)
             .await
             .context("failed to compare item kinds")?;
@@ -1731,6 +1738,7 @@ impl DirectConfigStorage {
             stored
                 .as_ref()
                 .map_or(item.item_type.as_str(), |(t, _)| t.as_str()),
+            item.id,
         )
         .await?;
         let mut fields = item.fields.clone();
@@ -1738,7 +1746,8 @@ impl DirectConfigStorage {
             .as_ref()
             .map_or(item.item_type.as_str(), |(t, _)| t.as_str());
         let (definitions, _, _, _) =
-            crate::content::file_refs::load_type_checks(&mut tx, written_type).await?;
+            crate::content::file_refs::load_type_checks(&mut tx, written_type, Some(item.id))
+                .await?;
         let coming = Arc::clone(&self.coming().ids);
         let unchecked = crate::content::field_values::check_links(
             &mut tx,
@@ -1830,8 +1839,7 @@ impl DirectConfigStorage {
                 .await?;
         }
 
-        let refs =
-            crate::content::file_refs::references_of(&mut tx, &item.item_type, &fields).await?;
+        let refs = crate::content::file_refs::extract_file_references(&fields, &definitions);
         // The upsert keeps a stored item's type; a value another item of it
         // holds refuses the import of this one.
         let item_type = stored

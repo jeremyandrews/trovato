@@ -26,7 +26,7 @@ use trovato_kernel::gather::{
 };
 use trovato_kernel::group::{GroupRole, GroupType, GroupVisibility, MemberState, RoleScope};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
-use trovato_kernel::models::{CreateItem, ItemType, User};
+use trovato_kernel::models::{CreateItem, User};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -223,7 +223,7 @@ impl Fixture {
         for t in &self.types {
             note(
                 &format!("delete item type {t}"),
-                ItemType::delete(&self.db, t).await.map(|_| ()),
+                common::remove_type(&self.db, t).await.map(|_| ()),
             );
         }
         note(
