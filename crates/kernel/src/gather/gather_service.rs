@@ -770,6 +770,16 @@ impl GatherService {
     /// site's own type of the name may say a number where the copy holds the
     /// text, which would answer nothing.
     pub fn served(&self, item_type: &str) -> (HashSet<String>, bool) {
+        self.served_as(item_type, &self.field_kinds(Some(item_type)))
+    }
+
+    /// [`Self::served`] for a caller that has read the site's `kinds`
+    /// ([`Self::field_kinds`]) already.
+    fn served_as(
+        &self,
+        item_type: &str,
+        kinds: &HashMap<String, FieldKind>,
+    ) -> (HashSet<String>, bool) {
         let Some((copied, type_gin)) = self
             .served
             .read()
@@ -778,7 +788,6 @@ impl GatherService {
         else {
             return (HashSet::new(), false);
         };
-        let kinds = self.field_kinds(Some(item_type));
         let fields = copied
             .into_iter()
             .filter(|(field, kind)| kinds.get(field) == Some(kind))
@@ -2987,7 +2996,7 @@ impl GatherService {
             _ => std::collections::BTreeMap::new(),
         };
         let (served, type_gin) = match (record_ctx, builder_def.item_type.as_deref()) {
-            (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
+            (None, Some(t)) if builder_def.base_table == "item" => self.served_as(t, &field_kinds),
             _ => (HashSet::new(), false),
         };
 
