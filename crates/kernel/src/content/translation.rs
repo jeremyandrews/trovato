@@ -765,10 +765,10 @@ pub struct TranslationWrite<'a> {
     /// they are, and only an item that cannot be translated at all is refused.
     /// A rule that came after the words were stored must not lose them.
     pub asked: Asked<'a>,
-    /// The version of the translation the writer was shown, when they were
-    /// shown one: a draft that waits and is another refuses the save
+    /// What the writer was shown of the translation: words that are not on the
+    /// site and are others refuse the save
     /// ([`DraftUnseen`](super::translation_drafts::DraftUnseen)).
-    pub seen: Option<Uuid>,
+    pub seen: super::translation_drafts::Seen,
     /// The Unix time the words are dated, now when `None`.
     pub at: Option<i64>,
     /// Who wrote them: the author of the version. The site's `system` account

@@ -68,10 +68,74 @@ pub struct Words {
 }
 
 impl Words {
-    /// Whether these are a draft, rather than words on the site or words that
-    /// were taken off it.
-    pub fn is_draft(&self) -> bool {
-        self.status != 1 && self.state.is_some()
+    /// Whether these are a draft in a type of `workflow`, rather than words on the
+    /// site or words that were taken off it.
+    pub fn is_draft(&self, workflow: Option<&ModerationWorkflow>) -> bool {
+        self.status != 1 && is_draft_state(workflow, self.state.as_deref())
+    }
+}
+
+/// Whether unpublished words that record `state` are a draft: not when the state
+/// is one whose words take the row, as Archived does, nor when there is none, as
+/// after a removal from a type that is not moderated. There a state may be left
+/// from before: the built in workflow says what it was, and any other is a draft,
+/// which nothing publishes by mistake.
+pub fn is_draft_state(workflow: Option<&ModerationWorkflow>, state: Option<&str>) -> bool {
+    let takes_the_row = |workflow: &ModerationWorkflow, state: &str| {
+        workflow.state(state).is_some_and(|s| s.default_revision)
+    };
+    state.is_some_and(|state| match workflow {
+        Some(workflow) => !takes_the_row(workflow, state),
+        None => !takes_the_row(&moderation::builtin_editorial(), state),
+    })
+}
+
+/// What the writer of a translation was shown of it, when they say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Seen {
+    /// They do not say, as a plugin does not. They are not asked.
+    #[default]
+    Unsaid,
+    /// That there was none.
+    Nothing,
+    /// This version.
+    Version(Uuid),
+}
+
+impl Seen {
+    /// Whether a save may go over `latest`: it is what they were shown, or what
+    /// everybody is.
+    fn covers(self, latest: &Words, waits: bool) -> bool {
+        match self {
+            Self::Unsaid => true,
+            _ if latest.status == 1 && !waits => true,
+            Self::Nothing => latest.version.is_none(),
+            Self::Version(seen) => latest.version == Some(seen),
+        }
+    }
+
+    /// Refuse a save over words `before` that are not on the site and that its
+    /// writer was not shown, in a type of `workflow`.
+    ///
+    /// # Errors
+    ///
+    /// [`DraftUnseen`].
+    pub fn check(
+        self,
+        before: Option<&InWork>,
+        workflow: Option<&ModerationWorkflow>,
+    ) -> Result<(), DraftUnseen> {
+        let Some(before) = before else {
+            return Ok(());
+        };
+        let latest = before.latest();
+        if self.covers(latest, before.waiting.is_some()) {
+            return Ok(());
+        }
+        Err(DraftUnseen {
+            version: latest.version,
+            draft: before.waiting.is_some() || latest.is_draft(workflow),
+        })
     }
 }
 
@@ -221,12 +285,12 @@ fn decide_plain(before: Option<&InWork>, asked: Asked<'_>, removes: bool) -> Dec
     if removes {
         return off_the_site;
     }
-    let drafted = before.is_some_and(|b| b.latest().is_draft());
+    let drafted = before.is_some_and(|b| b.latest().is_draft(None));
     let publishes = match asked {
         Asked::Copy | Asked::Record(true, _) => true,
         // A file says that the words are not on the site, not why.
         Asked::Record(false, _) => {
-            let draft = before.filter(|b| b.row.is_draft()).is_some();
+            let draft = before.filter(|b| b.row.is_draft(None)).is_some();
             return Decided::new(0, draft.then(|| DRAFT.to_string()));
         }
         Asked::Back(status, None, _) if status != 1 => return off_the_site,
@@ -248,7 +312,7 @@ fn decide_plain(before: Option<&InWork>, asked: Asked<'_>, removes: bool) -> Dec
 }
 
 /// How far an item's words in one language are, for the list of its languages.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Standing {
     /// The language.
     pub language: String,
@@ -263,17 +327,25 @@ pub struct Standing {
     pub state: Option<String>,
 }
 
-/// A save refused because a draft waits that its writer was not shown.
-/// Nothing was written.
+/// A save refused because the latest words are not on the site and its writer was
+/// not shown them ([`Seen`]). Nothing was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DraftUnseen;
+pub struct DraftUnseen {
+    /// The version they were not shown, which they are told of now.
+    pub version: Option<Uuid>,
+    /// Whether it is a draft, rather than words that were taken off the site.
+    pub draft: bool,
+}
 
 impl std::fmt::Display for DraftUnseen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
+        f.write_str(if self.draft {
             "Somebody saved a draft of this translation since you opened it, so yours was not \
-             saved. Read theirs under Revisions. To go on with your words, save them again.",
-        )
+             saved. Read theirs under Revisions. To go on with your words, save them again."
+        } else {
+            "Somebody took this translation off the site since you opened it, so your words \
+             were not saved. To go on with them, save them again."
+        })
     }
 }
 
@@ -296,18 +368,32 @@ impl ItemService {
         read_in_work(&mut conn, item_id, language, false).await
     }
 
-    /// How far each translation of `item_id` is, by language: for who may
-    /// translate it, since a draft is said to be there.
+    /// How far each translation of `item_id` is, by language, in a type of
+    /// `workflow`: for who may translate it, since a draft is said to be there.
     ///
     /// # Errors
     ///
     /// A failed read.
-    pub async fn translation_standings(&self, item_id: Uuid) -> Result<Vec<Standing>> {
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    pub async fn translation_standings(
+        &self,
+        item_id: Uuid,
+        workflow: Option<&ModerationWorkflow>,
+    ) -> Result<Vec<Standing>> {
+        /// The latest version of a language, and whether it waits.
+        #[derive(sqlx::FromRow)]
+        struct Latest {
+            language: String,
+            title: String,
+            published: bool,
+            state: Option<String>,
+            status: i16,
+            waits: bool,
+        }
+        let latest: Vec<Latest> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT t.language::text AS language, COALESCE(r.title, t.title) AS title, \
                     t.status = 1 AS published, r.moderation_state AS state, \
-                    COALESCE(r.status <> 1 AND (r.moderation_state IS NOT NULL \
-                                                OR r.id <> t.current_revision_id), FALSE) AS draft \
+                    COALESCE(r.status, t.status) AS status, \
+                    COALESCE(r.id <> t.current_revision_id, FALSE) AS waits \
              FROM item t LEFT JOIN item_revision r ON r.id = {latest} \
              WHERE t.host_id = $1 AND t.kind = 8 ORDER BY t.language",
             latest = crate::models::item::latest_version_sql("t.id")
@@ -315,7 +401,15 @@ impl ItemService {
         .bind(item_id)
         .fetch_all(self.pool())
         .await
-        .context("failed to list the item's languages")
+        .context("failed to list the item's languages")?;
+        let standing = |l: Latest| Standing {
+            draft: l.status != 1 && (l.waits || is_draft_state(workflow, l.state.as_deref())),
+            language: l.language,
+            title: l.title,
+            published: l.published,
+            state: l.state,
+        };
+        Ok(latest.into_iter().map(standing).collect())
     }
 }
 

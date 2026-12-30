@@ -7,9 +7,11 @@
 //! the log message `Domain move: <old> to <new>`; every other row is updated in
 //! place. That gives a translator nothing to do, so a translation that was up to
 //! date with its original gets a version that says it is of the new one, even
-//! when its own text did not hold the address. Plugin owned tables are left
-//! alone, except `redirect` (the redirects plugin's table, whose destinations are
-//! links by nature), which is touched only where it exists.
+//! when its own text did not hold the address. A draft that waits beside published
+//! words is rewritten too and goes on waiting; when only the draft holds the
+//! address, only the draft gets a version. Plugin owned tables are left alone,
+//! except `redirect` (the redirects plugin's table, whose destinations are links by
+//! nature), which is touched only where it exists.
 //!
 //! A link matches when it starts with `http://` or `https://`, then the old
 //! host (any letter case) and the host ends there: `https://old.example` does
@@ -79,17 +81,29 @@ const TARGETS: &[Target] = &[
 ];
 
 /// Items are rewritten as a new revision, so they have their own queries.
-/// A comment has its own; `/*WORDS*/` leaves it out of these ([`item_sql`]).
-const ITEM_COUNT: &str = "SELECT COUNT(*) FROM item WHERE /*WORDS*/ AND fields::text ~* $1";
-const ITEM_EXAMPLES: &str = "SELECT substring(fields::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM item WHERE /*WORDS*/ AND fields::text ~* $1 ORDER BY id LIMIT $2";
+/// A comment has its own; `/*WORDS*/` leaves it out of these, and `/*DRAFT*/` is
+/// whether a draft that waits beside the item holds the address ([`item_sql`]).
+const ITEM_COUNT: &str =
+    "SELECT COUNT(*) FROM item WHERE /*WORDS*/ AND (fields::text ~* $1 OR /*DRAFT*/)";
+/// The draft's text where the item's own does not hold the address.
+const ITEM_EXAMPLES: &str = "SELECT substring(CASE WHEN fields::text ~* $1 THEN fields::text \
+            ELSE (SELECT d.fields::text FROM item_revision d WHERE d.id = /*LATEST*/) END \
+        FROM '(?i)(.{0,30}' || $1 || '.{0,40})') \
+     FROM item WHERE /*WORDS*/ AND (fields::text ~* $1 OR /*DRAFT*/) ORDER BY id LIMIT $2";
 /// Locked, so no editor commits between an item's revision and its update, every
 /// original before the first translation (`stage::hosted`).
-const ITEM_IDS: &str = "SELECT id FROM item WHERE /*WORDS*/ AND kind <> 8 AND fields::text ~* $1 \
-     ORDER BY id FOR UPDATE";
+const ITEM_IDS: &str = "SELECT id FROM item WHERE /*WORDS*/ AND kind <> 8 \
+     AND (fields::text ~* $1 OR /*DRAFT*/) ORDER BY id FOR UPDATE";
 /// The translations that hold the address, and those of the items `$2`, which
-/// are held: with the item and whether they hold it.
-const TRANSLATION_IDS: &str = "SELECT id, host_id, fields::text ~* $1 FROM item \
-     WHERE kind = 8 AND (fields::text ~* $1 OR host_id = ANY($2)) ORDER BY id FOR UPDATE";
+/// are held.
+const TRANSLATION_IDS: &str = "SELECT id FROM item \
+     WHERE kind = 8 AND (fields::text ~* $1 OR /*DRAFT*/ OR host_id = ANY($2)) \
+     ORDER BY id FOR UPDATE";
+/// What holds the address of the rows `$2`. Asked once they are held: a draft
+/// can be published while the statement that holds them waits.
+const HELD: &str = "SELECT id, CASE WHEN kind = 8 THEN host_id END AS host_id, \
+     fields::text ~* $1 AS \"row\", /*DRAFT*/ AS draft \
+     FROM item WHERE id = ANY($2) ORDER BY id";
 const ITEM_REVISION: &str = "INSERT INTO item_revision \
      (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, \
       ai_generated, source_revision_id) \
@@ -122,6 +136,18 @@ struct Original {
     current_revision_id: Option<Uuid>,
 }
 
+/// An item that is held, and what of it holds the address.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+struct Held {
+    id: Uuid,
+    /// The original of a translation.
+    host_id: Option<Uuid>,
+    /// Its row, which readers have.
+    row: bool,
+    /// A draft that waits beside it.
+    draft: bool,
+}
+
 /// The rewrite of one origin into another.
 struct Rewrite<'a> {
     pattern: &'a str,
@@ -131,6 +157,47 @@ struct Rewrite<'a> {
 }
 
 impl Rewrite<'_> {
+    /// The draft that waits beside item `id`.
+    async fn waiting(&self, tx: &mut sqlx::PgConnection, id: Uuid) -> Result<Option<Uuid>> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT r.id FROM item i JOIN item_revision r ON r.id = {} \
+             WHERE i.id = $1 AND r.id <> i.current_revision_id",
+            crate::models::item::latest_version_sql("i.id")
+        )))
+        .bind(id)
+        .fetch_optional(tx)
+        .await
+        .with_context(|| format!("failed to look for a draft of item {id}"))
+    }
+
+    /// Write `draft`, a version of item `id`, again after the latest one with its
+    /// links rewritten.
+    async fn again(&self, tx: &mut sqlx::PgConnection, id: Uuid, draft: Uuid) -> Result<()> {
+        sqlx::query(DRAFT_REVISION)
+            .bind(self.pattern)
+            .bind(self.replacement)
+            .bind(Uuid::now_v7())
+            .bind(self.now)
+            .bind(self.log)
+            .bind(draft)
+            .execute(tx)
+            .await
+            .with_context(|| format!("failed to rewrite the draft of item {id}"))?;
+        Ok(())
+    }
+
+    /// Rewrite what holds the address of `held` and nothing else of it.
+    async fn alone(&self, tx: &mut sqlx::PgConnection, held: Held) -> Result<()> {
+        if held.row {
+            self.item(tx, held.id, None, true).await?;
+        } else if held.draft
+            && let Some(draft) = self.waiting(tx, held.id).await?
+        {
+            self.again(tx, held.id, draft).await?;
+        }
+        Ok(())
+    }
+
     /// Give item `id` a version with its links rewritten; the version, and its
     /// fields. A translation's says it was made from `source`, or from what the
     /// one before it says. Words without the address are as old as they were. A
@@ -142,15 +209,7 @@ impl Rewrite<'_> {
         source: Option<Uuid>,
         holds: bool,
     ) -> Result<(Uuid, Value)> {
-        let draft: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT r.id FROM item i JOIN item_revision r ON r.id = {} \
-             WHERE i.id = $1 AND r.id <> i.current_revision_id",
-            crate::models::item::latest_version_sql("i.id")
-        )))
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await
-        .with_context(|| format!("failed to look for a draft of item {id}"))?;
+        let draft = self.waiting(tx, id).await?;
         let revision = Uuid::now_v7();
         sqlx::query(ITEM_REVISION)
             .bind(self.pattern)
@@ -173,29 +232,20 @@ impl Rewrite<'_> {
             .await
             .with_context(|| format!("failed to rewrite item {id}"))?;
         if let Some(draft) = draft {
-            sqlx::query(DRAFT_REVISION)
-                .bind(self.pattern)
-                .bind(self.replacement)
-                .bind(Uuid::now_v7())
-                .bind(self.now)
-                .bind(self.log)
-                .bind(draft)
-                .execute(tx)
-                .await
-                .with_context(|| format!("failed to keep the draft of item {id}"))?;
+            self.again(tx, id, draft).await?;
         }
         Ok((revision, fields))
     }
 
-    /// Rewrite item `id` and its `translations`, each with whether it holds the
-    /// address. One that was up to date with the item is so after it, by a
-    /// version of its own where the item's new text would say otherwise; one
-    /// that was behind is behind the version it was.
+    /// Rewrite item `id`, whose row holds the address, and its `translations`.
+    /// One that was up to date with the item is so after it, by a version of its
+    /// own where the item's new text would say otherwise; one that was behind is
+    /// behind the version it was.
     async fn with_translations(
         &self,
         tx: &mut sqlx::PgConnection,
         id: Uuid,
-        translations: &[(Uuid, bool)],
+        translations: &[Held],
     ) -> Result<()> {
         if translations.is_empty() {
             self.item(tx, id, None, true).await?;
@@ -211,15 +261,16 @@ impl Rewrite<'_> {
         let definitions = load_item_field_definitions(tx, id, &was.item_type).await?;
         let (revision, fields) = self.item(tx, id, None, true).await?;
         let reworded = !changed_words(&definitions, &was.fields, &fields).is_empty();
-        for (translation, holds) in translations {
-            if !holds && !reworded {
+        for held in translations {
+            if !held.row && !reworded {
+                self.alone(tx, *held).await?;
                 continue;
             }
             let source: Option<Uuid> = sqlx::query_scalar(
                 "SELECT r.source_revision_id FROM item i \
                  JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $1",
             )
-            .bind(translation)
+            .bind(held.id)
             .fetch_optional(&mut *tx)
             .await?
             .flatten();
@@ -233,9 +284,11 @@ impl Rewrite<'_> {
                         &definitions,
                     )
                     .await?);
-            if fits || *holds {
-                self.item(tx, *translation, fits.then_some(revision), *holds)
+            if fits || held.row {
+                self.item(tx, held.id, fits.then_some(revision), held.row)
                     .await?;
+            } else {
+                self.alone(tx, *held).await?;
             }
         }
         Ok(())
@@ -245,7 +298,16 @@ impl Rewrite<'_> {
 /// One of the item statements above, for every item but the comments: a
 /// translation holds links too.
 fn item_sql(sql: &str) -> sqlx::AssertSqlSafe<String> {
-    sqlx::AssertSqlSafe(sql.replace("/*WORDS*/", crate::content::kind::not_comment_predicate()))
+    const DRAFT: &str = "EXISTS (SELECT 1 FROM item_revision d WHERE d.id = /*LATEST*/ \
+         AND d.id <> item.current_revision_id AND d.fields::text ~* $1)";
+    let sql = sql
+        .replace("/*WORDS*/", crate::content::kind::not_comment_predicate())
+        .replace("/*DRAFT*/", DRAFT)
+        .replace(
+            "/*LATEST*/",
+            &crate::models::item::latest_version_sql("item.id"),
+        );
+    sqlx::AssertSqlSafe(sql)
 }
 
 /// What one table and column holds.
@@ -484,14 +546,23 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
             .bind(&pattern)
             .fetch_all(&mut *tx)
             .await?;
-        let mut translations: HashMap<Uuid, Vec<(Uuid, bool)>> = HashMap::new();
-        for (id, original, holds) in sqlx::query_as::<_, (Uuid, Uuid, bool)>(TRANSLATION_IDS)
+        let languages: Vec<Uuid> = sqlx::query_scalar(item_sql(TRANSLATION_IDS))
             .bind(&pattern)
             .bind(&ids)
             .fetch_all(&mut *tx)
+            .await?;
+        let mut originals: Vec<Held> = Vec::new();
+        let mut translations: HashMap<Uuid, Vec<Held>> = HashMap::new();
+        for held in sqlx::query_as::<_, Held>(item_sql(HELD))
+            .bind(&pattern)
+            .bind([ids, languages].concat())
+            .fetch_all(&mut *tx)
             .await?
         {
-            translations.entry(original).or_default().push((id, holds));
+            match held.host_id {
+                Some(original) => translations.entry(original).or_default().push(held),
+                None => originals.push(held),
+            }
         }
         let rewrite = Rewrite {
             pattern: &pattern,
@@ -499,13 +570,17 @@ pub async fn run(pool: &PgPool, from: &str, to: &str, apply: bool) -> Result<Rew
             log: &log,
             now,
         };
-        for id in ids {
-            let of = translations.remove(&id).unwrap_or_default();
-            rewrite.with_translations(&mut tx, id, &of).await?;
+        for held in originals {
+            if held.row {
+                let of = translations.remove(&held.id).unwrap_or_default();
+                rewrite.with_translations(&mut tx, held.id, &of).await?;
+            } else {
+                rewrite.alone(&mut tx, held).await?;
+            }
         }
         // Those whose item does not hold the address, which stays as it is.
-        for (id, _) in translations.into_values().flatten() {
-            rewrite.item(&mut tx, id, None, true).await?;
+        for held in translations.into_values().flatten() {
+            rewrite.alone(&mut tx, held).await?;
         }
         for t in TARGETS {
             if !targets.iter().any(|r| r.table == t.table) {

@@ -18,7 +18,7 @@ use crate::content::moderation::Request;
 use crate::content::revision_compare::field_labels;
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
-use crate::content::translation_drafts::{self, Asked, InWork, Words};
+use crate::content::translation_drafts::{self, Asked, InWork};
 use crate::content::translation_history::{
     OriginalChange, TranslationDeletion, TranslationVersion,
 };
@@ -71,6 +71,9 @@ const SOURCE_NAME: &str = "_source_revision";
 
 /// The hidden field that names the version of the translation the form shows.
 const SEEN_NAME: &str = "_version";
+
+/// What [`SEEN_NAME`] holds when there was no translation to show.
+const SEEN_NOTHING: &str = "none";
 
 /// The box of a type without a workflow that says whether readers get the words.
 const PUBLISHED_NAME: &str = "_published";
@@ -156,7 +159,7 @@ struct Around {
     /// What asks whether readers get the words: the states of a moderated type's
     /// workflow, or [`published_box`].
     publishing: Vec<(String, FormElement)>,
-    /// The version of the translation it shows.
+    /// The version of the translation it was opened with, or [`SEEN_NOTHING`].
     seen: Option<String>,
 }
 
@@ -400,7 +403,12 @@ async fn translation_list(
 
     // What is not on the site is named only to who may translate the item, by
     // the state it is in.
-    let mut standings = match state.items().translation_standings(id).await {
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let standings = state
+        .items()
+        .translation_standings(id, workflow.as_ref())
+        .await;
+    let mut standings = match standings {
         Ok(standings) => standings,
         Err(e) => {
             tracing::error!(error = %e, item_id = %id, "failed to list the item's languages");
@@ -410,7 +418,6 @@ async fn translation_list(
     if !state.items().may_translate(&item, &user_ctx).await {
         standings.clear();
     }
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
     let standings: std::collections::HashMap<String, serde_json::Value> = standings
         .into_iter()
         .map(|s| {
@@ -627,6 +634,7 @@ async fn render_translation_edit(
         .collect();
     // Whether readers get the words: by the type's workflow, or by a box.
     let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let drafted = stored.is_some_and(|words| words.is_draft(workflow.as_ref()));
     let publishing = match &workflow {
         Some(workflow) => {
             let current = stored.map_or_else(
@@ -651,17 +659,19 @@ async fn render_translation_edit(
         }
         None => published_box(match posted {
             Some(posted) => posted.contains(PUBLISHED_NAME),
-            None => !stored.is_some_and(Words::is_draft),
+            None => !drafted,
         }),
     };
-    // The version whose words these are. A form shown again keeps the one it was
-    // made from, unless its save was refused for a draft it did not show.
-    let latest = stored
-        .and_then(|words| words.version)
-        .map(|v| v.to_string());
-    let seen = match posted.and_then(|p| p.get(SEEN_NAME)) {
-        Some(seen) => Some(seen.to_string()),
-        None => latest,
+    // The version whose words these are, or that there were none. A form shown
+    // again says what it was opened with, which can be nothing at all: whatever
+    // came meanwhile it did not show.
+    let seen = match posted {
+        Some(posted) => posted.get(SEEN_NAME).map(str::to_string),
+        None => Some(
+            stored
+                .and_then(|words| words.version)
+                .map_or_else(|| SEEN_NOTHING.to_string(), |version| version.to_string()),
+        ),
     };
     let form = translation_form(
         &item,
@@ -731,7 +741,7 @@ async fn render_translation_edit(
         ))
     });
     context.insert("compare_draft", &waiting);
-    let draft = !published && stored.is_some_and(Words::is_draft);
+    let draft = !published && drafted;
     context.insert("draft", &draft);
     context.insert("moderated", &workflow.is_some());
     if stored.is_some() {
@@ -1022,6 +1032,7 @@ async fn translation_save(
         "id": id, "language": lang, "title": title, "fields": fields,
         "machine_draft": posted.get(MACHINE_DRAFT_NAME) == Some("1"),
         "source_revision_id": id_in(SOURCE_NAME), "seen_revision_id": id_in(SEEN_NAME),
+        "seen_nothing": posted.contains(SEEN_NAME),
     });
     if let Some(chosen) = posted.get(STATE_NAME) {
         input["moderation_state"] = chosen.into();
@@ -1053,10 +1064,17 @@ async fn translation_save(
         tracing::error!(error = %refused, item_id = %id, language = %lang, "failed to save translation");
         return super::web_tool::failure(&refused, "Failed to save the translation.");
     };
-    // Told of a draft they had not seen, whoever saves again has seen it.
+    // Told of a draft they had not seen, whoever saves again has seen that one.
     let mut posted = posted;
-    if matches!(refused, ToolError::Conflict { .. }) {
+    if let ToolError::Conflict {
+        detail: Some(detail),
+        ..
+    } = &refused
+        && let Some(told) = detail.get("seen_revision_id")
+    {
+        let told = told.as_str().unwrap_or(SEEN_NOTHING).to_string();
         posted.0.retain(|(name, _)| name != SEEN_NAME);
+        posted.0.push((SEEN_NAME.to_string(), told));
     }
     Box::pin(render_translation_edit(
         &state,

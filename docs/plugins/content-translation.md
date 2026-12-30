@@ -56,9 +56,10 @@ translation** is there for who may archive.
 A translator needs `use editorial transition create_new_draft` (or the like of your
 own workflow) besides `translate content`.
 
-When somebody saved a draft while your form was open, saving says so and shows your
-words again. Compare them with the draft first: saving once more goes over it, and
-the draft stays in the versions.
+When somebody saved a draft while your form was open, a first one too, saving says so
+and shows your words again. Compare them with the draft first: saving once more goes
+over it, and the draft stays in the versions. It says so too when somebody took the
+translation off the site meanwhile.
 
 ### When the original changes
 

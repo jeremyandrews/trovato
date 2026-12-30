@@ -284,8 +284,8 @@ pub struct TranslationSave<'a> {
     pub machine_draft: Option<bool>,
     /// The version of the original they were written beside.
     pub source: Option<Uuid>,
-    /// The version of the translation the editor was shown.
-    pub seen: Option<Uuid>,
+    /// What the editor was shown of the translation.
+    pub seen: translation_drafts::Seen,
 }
 
 /// Input for checking item access.
@@ -2089,7 +2089,7 @@ impl ItemService {
                     machine_draft: None,
                 },
                 asked: Asked::Copy,
-                seen: None,
+                seen: translation_drafts::Seen::Unsaid,
                 at: None,
                 author: Some(user.id),
                 source: Source::Current,
@@ -2960,11 +2960,7 @@ impl ItemService {
         let before = stored
             .as_ref()
             .map(|s| if of_the_row { &s.row } else { s.latest() });
-        if let (Some(draft), Some(seen)) = (waiting, write.seen)
-            && draft.version != Some(seen)
-        {
-            return Err(translation_drafts::DraftUnseen.into());
-        }
+        write.seen.check(stored.as_ref(), workflow.as_ref())?;
         // As a config import of an item: on a moderated type the draft's own
         // state may have no way to what the record says.
         if matches!(write.asked, Asked::Record(..))
@@ -3179,6 +3175,21 @@ impl ItemService {
         if of_the_row && let Some(draft) = waiting.and_then(|w| w.version) {
             Item::keep_waiting(conn, draft, at).await?;
         }
+        // The files and items the words name, by the original's fields.
+        let named = |fields| super::references::Held::of(fields, &definitions);
+        let adopts = !named(&fields).is_empty();
+        if adopts {
+            // Those of a draft beside published words too, or the cleanup of unused
+            // uploads takes them. The media item made for a file opens it to
+            // nobody: a reference does, and those are the row's.
+            let refs = file_refs::extract_file_references(&fields, &definitions);
+            let row = super::item_write::ItemRow {
+                id,
+                item_type: &held.item_type,
+                fields: &fields,
+            };
+            super::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None).await?;
+        }
         if decided.forward {
             return Ok(TranslationWritten {
                 made: true,
@@ -3188,20 +3199,11 @@ impl ItemService {
             });
         }
 
-        // The files and items the words name, by the original's fields.
-        let named = |fields| super::references::Held::of(fields, &definitions);
-        if !named(&fields).is_empty()
+        if adopts
             || stored
                 .as_ref()
                 .is_some_and(|s| !named(&s.row.fields).is_empty())
         {
-            let refs = file_refs::extract_file_references(&fields, &definitions);
-            let row = super::item_write::ItemRow {
-                id,
-                item_type: &held.item_type,
-                fields: &fields,
-            };
-            super::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None).await?;
             super::references::rewrite(conn, &[id], false).await?;
         }
         Self::queue_translated_page(conn, write.item_id).await?;
@@ -3486,7 +3488,7 @@ impl ItemService {
                 machine_draft: None,
             },
             asked: Asked::Save(moderation::Request::Unnamed, user),
-            seen: None,
+            seen: translation_drafts::Seen::Unsaid,
             at: None,
             author: Some(user.id),
             source: Source::Current,
@@ -3536,7 +3538,7 @@ impl ItemService {
             language,
             change: TranslationChange::Remove,
             asked: Asked::Save(moderation::Request::Status(0), user),
-            seen: None,
+            seen: translation_drafts::Seen::Unsaid,
             at: None,
             author,
             source: Source::Current,
@@ -3681,7 +3683,7 @@ impl ItemService {
             asked: moderation::Request::Unnamed,
             machine_draft: None,
             source: None,
-            seen: None,
+            seen: translation_drafts::Seen::Unsaid,
         };
         Ok(self.translate_with(item_id, language, save, user).await?.0)
     }

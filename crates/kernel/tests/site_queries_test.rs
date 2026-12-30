@@ -639,7 +639,7 @@ fn a_plugins_translation_of_a_moderated_type_waits_for_review() {
             asked: trovato_kernel::content::moderation::Request::State("published"),
             machine_draft: None,
             source: None,
-            seen: None,
+            seen: trovato_kernel::content::translation_drafts::Seen::Unsaid,
         };
         items
             .translate_with(item, "it", save, &user(&["publish"]))

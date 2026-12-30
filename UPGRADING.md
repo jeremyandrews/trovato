@@ -10,7 +10,8 @@ is you **before** you upgrade.
 ## Translations of moderated types go through review
 
 **Who this affects:** a site that has a content type with moderation and translates
-its items, by hand or with a plugin.
+its items, by hand or with a plugin. For a type without moderation, read the last point
+of the list if a plugin saves translations on your site.
 
 **What changed:** saving a translation of such an item no longer publishes it at once.
 The words follow the workflow of the item's type: the first save of a language makes a
@@ -23,6 +24,11 @@ published ones and stay so. On a type without moderation saving publishes as bef
 - A plugin that calls `save-translation` makes a draft the first time. Later saves stay
   in the state the words are in; over published words that the user it acts for may not
   publish, a save makes a draft. `delete-translation` needs the right to archive.
+- On a type without moderation an editor can now leave a translation as a draft, by not
+  ticking **Published**. A plugin that saves the same language while that draft waits goes
+  on with the draft: its words are saved and nothing is published, until somebody saves
+  the language with **Published** ticked. The tool `item_translation_save` publishes when it
+  is told `published: true`. Without a draft a plugin's save publishes, as before.
 
 **Find out before you upgrade.** The types with moderation, and how many translations
 each has:
@@ -37,8 +43,9 @@ WHERE ty.settings ->> 'moderation' = 'true'
 GROUP BY 1, 2, 3 ORDER BY 1;
 ```
 
-No row, nothing to do. Otherwise, the roles that may translate, with the transitions of a
-workflow that each has:
+No row, nothing to do. Otherwise, the roles that may translate items of those types, with
+the transitions of a workflow that each has. Who may edit an item may translate it too,
+with a tool or through a plugin, and is in the list:
 
 ```sql
 SELECT r.name AS role,
@@ -46,8 +53,17 @@ SELECT r.name AS role,
            FILTER (WHERE p.permission LIKE 'use % transition %') AS transitions
 FROM roles r JOIN role_permissions p ON p.role_id = r.id
 GROUP BY r.id, r.name
-HAVING bool_or(p.permission = 'translate content') ORDER BY 1;
+HAVING bool_or(p.permission IN ('translate content', 'edit any content', 'edit own content')
+               OR EXISTS (SELECT 1 FROM item_type ty
+                          WHERE ty.settings ->> 'moderation' = 'true'
+                            AND p.permission IN ('edit any ' || ty.type, 'edit own ' || ty.type,
+                                                 'edit ' || ty.type || ' content')))
+ORDER BY 1;
 ```
+
+A role of a group type that gives `edit` on the group's content lets its holders translate
+that content as well. It is not in the list, since the transitions are asked of the roles of
+the site.
 
 For each role in it, choose on **Permissions**: `use editorial transition
 create_new_draft` (or that of the type's own workflow) lets it save drafts, and

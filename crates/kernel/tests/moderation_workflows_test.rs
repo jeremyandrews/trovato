@@ -1301,7 +1301,7 @@ fn config_import_refuses_to_drop_a_state_that_only_a_translation_holds() {
                 asked: moderation::Request::State(state),
                 machine_draft: None,
                 source: None,
-                seen: None,
+                seen: trovato_kernel::content::translation_drafts::Seen::Unsaid,
             };
             let items = app.state.items();
             let (_, draft) = items

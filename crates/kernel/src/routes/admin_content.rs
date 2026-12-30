@@ -703,9 +703,9 @@ async fn list_moderated(
                 (t.changed, row(&t.item_type, t.author_id, &t.state, more))
             }),
     );
-    // Both came newest first, each cut at the same number.
+    // Each was cut at the same number by itself, so that however many languages
+    // wait, they push no item out.
     listed.sort_by_key(|(changed, _)| std::cmp::Reverse(*changed));
-    listed.truncate(usize::try_from(MODERATED_ROWS).unwrap_or(usize::MAX));
     let listed: Vec<serde_json::Value> = listed.into_iter().map(|(_, row)| row).collect();
 
     // The filter: one select, its empty choice every non-published state.

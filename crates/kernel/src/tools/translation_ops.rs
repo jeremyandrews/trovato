@@ -13,7 +13,7 @@ use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
 use crate::content::moderation::Request;
 use crate::content::revision_compare::field_labels;
-use crate::content::translation_drafts::DraftUnseen;
+use crate::content::translation_drafts::{DraftUnseen, Seen};
 use crate::content::translation_history::{
     TranslationDeleted, TranslationDeletion, TranslationHistory,
 };
@@ -78,10 +78,14 @@ struct TranslationSaveInput {
     /// without this.
     #[serde(default)]
     source_revision_id: Option<Uuid>,
-    /// The version of the translation you were shown. When a draft that is
-    /// another waits now, nothing is saved.
+    /// The version of the translation you were shown. When its latest words are
+    /// not on the site and are another version by now, nothing is saved.
     #[serde(default)]
     seen_revision_id: Option<Uuid>,
+    /// Whether you were shown that there was no translation. When there is a
+    /// draft by now, nothing is saved. Not read beside `seen_revision_id`.
+    #[serde(default)]
+    seen_nothing: bool,
     /// Whether the words started from a machine translation. Without it the mark
     /// stays as it is.
     #[serde(default)]
@@ -136,7 +140,11 @@ fn item_translation_save() -> Tool {
                 asked,
                 machine_draft: input.machine_draft,
                 source: input.source_revision_id,
-                seen: input.seen_revision_id,
+                seen: match input.seen_revision_id {
+                    Some(version) => Seen::Version(version),
+                    None if input.seen_nothing => Seen::Nothing,
+                    None => Seen::Unsaid,
+                },
             };
             let (saved, draft) = ctx
                 .state
@@ -192,7 +200,11 @@ fn save_error(e: anyhow::Error, id: Uuid) -> ToolError {
         }
         Some(refused) => ToolError::invalid("/id", refused.to_string()),
         None => match e.downcast_ref::<DraftUnseen>() {
-            Some(unseen) => ToolError::conflict(unseen.to_string(), None),
+            Some(unseen) => {
+                // The version it is told of, for the save that follows.
+                let told = serde_json::json!({ "seen_revision_id": unseen.version });
+                ToolError::conflict(unseen.to_string(), Some(told))
+            }
             None => item_error(e, id),
         },
     }

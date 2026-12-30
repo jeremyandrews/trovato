@@ -711,6 +711,75 @@ fn a_published_deletion_that_is_undone_loses_no_version() {
     });
 }
 
+/// A draft that waits is not an old version, however long it has waited: the undo
+/// of a deletion brings it back past its kept time, for the item and for its
+/// translation, as the retention sweep leaves it. A past version that old stays
+/// gone.
+#[test]
+fn an_undone_deletion_keeps_a_draft_older_than_its_kept_time() {
+    run_test(async {
+        let site = Site::new().await;
+        let db = site.db();
+        let page = site.item(LIVE_STAGE_ID, "Page").await;
+        let italian = site.words(page, "it", None).await;
+        // Kept for a day, and made in 1970.
+        let mut drafts = Vec::new();
+        for id in [page, italian] {
+            for (title, at, status) in [("Past", 200, 1), ("Now", 300, 1), ("Draft", 400, 0)] {
+                let version = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, \
+                     created, log, moderation_state, retention_days) \
+                     SELECT $1, id, author_id, $3, $4, '{}', $5, $3, \
+                            CASE WHEN $4 = 1 THEN 'published' ELSE 'draft' END, 1 \
+                     FROM item WHERE id = $2",
+                )
+                .bind(version)
+                .bind(id)
+                .bind(title)
+                .bind(status)
+                .bind(i64::from(at))
+                .execute(db)
+                .await
+                .unwrap();
+                if status == 1 {
+                    sqlx::query(
+                        "UPDATE item SET current_revision_id = $1, title = $3 WHERE id = $2",
+                    )
+                    .bind(version)
+                    .bind(id)
+                    .bind(title)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                } else {
+                    drafts.push(version);
+                }
+            }
+        }
+        let waiting = async |id: Uuid| {
+            let latest = Item::latest_revision(db, id).await.unwrap();
+            latest.map(|revision| revision.id)
+        };
+        assert_eq!(
+            versions(db, page).await,
+            ["Page", "Past", "Now", "Draft"],
+            "the first has no kept time"
+        );
+
+        let deletion = site.publish_deletion(page).await;
+        assert_eq!(versions(db, page).await, Vec::<String>::new());
+        site.undo_clean(deletion).await;
+        assert_eq!(versions(db, page).await, ["Page", "Now", "Draft"]);
+        assert_eq!(waiting(page).await, Some(drafts[0]));
+        assert_eq!(
+            versions(db, italian).await,
+            ["it, first", "it, second", "Now", "Draft"]
+        );
+        assert_eq!(waiting(italian).await, Some(drafts[1]));
+    });
+}
+
 /// A record made before translations were items says nothing of them, and is
 /// undone as it always was.
 #[test]

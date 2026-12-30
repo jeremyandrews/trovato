@@ -404,6 +404,37 @@ pub(crate) fn latest_version_sql(item: &str) -> String {
     )
 }
 
+/// [`latest_version_sql`] over the rows of an item as a publish's record keeps
+/// them, JSON: its `revisions`, and the `published` stage revisions among them. In
+/// the same order, a stage's own revisions left out.
+pub(crate) fn latest_kept_version(
+    revisions: &[serde_json::Value],
+    published: &[serde_json::Value],
+) -> Option<Uuid> {
+    use serde_json::Value;
+    let id = |row: &Value, field: &str| {
+        let id = row.get(field).and_then(Value::as_str)?;
+        Uuid::parse_str(id).ok()
+    };
+    let at = |row: &Value, field: &str| row.get(field).and_then(Value::as_i64).unwrap_or(0);
+    let made = revisions
+        .iter()
+        .filter(|r| r.get("stage_id").is_none_or(Value::is_null))
+        .filter_map(|r| Some((at(r, "created"), id(r, "id")?, id(r, "id")?)))
+        .max();
+    let reached = published
+        .iter()
+        .filter_map(|p| {
+            Some((
+                at(p, "published_at"),
+                id(p, "publish_order")?,
+                id(p, "revision_id")?,
+            ))
+        })
+        .max();
+    made.max(reached).map(|(_, _, version)| version)
+}
+
 impl Item {
     /// Check if this item is published.
     pub fn is_published(&self) -> bool {

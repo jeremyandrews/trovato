@@ -2799,9 +2799,10 @@ impl History {
             .await
     }
 
-    /// Revision `revision` as the templates show it. One of a language that is
-    /// not published and has no state was made by taking the language off the
-    /// site; one that has a state on a type without a workflow is a draft.
+    /// Revision `revision` as the templates show it. On a type without a workflow
+    /// one of a language that is not published is a draft, or was made by taking
+    /// the language off the site
+    /// ([`crate::content::translation_drafts::is_draft_state`]).
     fn summary(
         &self,
         revision: &crate::models::ItemRevision,
@@ -2811,8 +2812,12 @@ impl History {
         let mut summary = revision_summary(revision, authors, self.current, workflow);
         if self.language.is_some() && revision.status != 1 {
             let state = revision.moderation_state.as_deref();
-            summary["off_site"] = serde_json::json!(state.is_none());
-            if workflow.is_none() && state.is_some() {
+            let draft = crate::content::translation_drafts::is_draft_state(workflow, state);
+            summary["off_site"] = match workflow {
+                Some(_) => state.is_none().into(),
+                None => (!draft).into(),
+            };
+            if workflow.is_none() && draft {
                 summary["state"] = "Draft".into();
             }
         }

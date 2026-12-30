@@ -716,7 +716,7 @@ fn marked<'a>(title: &'a str, fields: &'a Value, machine: bool) -> TranslationSa
         asked: Request::Unnamed,
         machine_draft: Some(machine),
         source: None,
-        seen: None,
+        seen: trovato_kernel::content::translation_drafts::Seen::Unsaid,
     }
 }
 

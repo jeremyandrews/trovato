@@ -724,7 +724,7 @@ pub async fn seed(
                             true,
                             &crate::tap::UserContext::administrator(Uuid::nil(), Vec::new()),
                         ),
-                        seen: None,
+                        seen: crate::content::translation_drafts::Seen::Unsaid,
                         at: Some(created),
                         author: None,
                         source: Source::Current,

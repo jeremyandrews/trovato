@@ -393,7 +393,7 @@ impl ItemService {
                 machine_draft: Some(version.ai_generated.unwrap_or(false)),
             },
             asked: Asked::Back(version.status, version.moderation_state.as_deref(), user),
-            seen: None,
+            seen: crate::content::translation_drafts::Seen::Unsaid,
             at: None,
             author: Some(user.id),
             source: Source::Version {

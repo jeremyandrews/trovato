@@ -518,7 +518,9 @@ be a draft, as every save that continues a draft is.
 
 Retention takes no draft that waits: of an item and of a language, the latest
 version on Live stays however old it is. It counted from its own date, so a draft
-nobody touched for the kept time was deleted (mended in T5, for items too).
+nobody touched for the kept time was deleted (mended in T5, for items too). The undo of
+a published deletion follows the same rule: it brings back what the sweep would have
+left, so a draft that waited longer than its kept time waits again.
 
 ### When the original changes
 
@@ -552,7 +554,9 @@ the form has the note without the advice to save.
 `trovato domain rewrite-links` gives the original a version with other text and
 nothing to translate. A translation that was up to date gets a version, in the same
 transaction, that says it is of the new one, whether or not it held the address
-itself; one that was behind stays behind.
+itself; one that was behind stays behind. Where only a draft that waits holds the
+address, only the draft gets a new version, for an item and for a language: what
+readers have is not touched. The count and the examples of a dry run have it.
 
 We rejected a button of its own: it would
 be a second way to say what the save says, with a route, a tool and a permission.
@@ -684,8 +688,22 @@ published ones.
   an item's is. The row keeps the published words, and every reader reads the row.
   A first translation that is a draft is a row that is not published.
 - **A save goes on from the latest words**, a waiting draft before the published
-  ones. A save made from a form that did not show that draft is refused once, and
-  the form comes back with what was typed. An item has no such check.
+  ones. A form says which version it shows, or that there was none. When the latest
+  words are not published and are not the ones it showed, the save is refused once and
+  the form comes back with what was typed: over a draft beside published words, over a
+  first draft, and after somebody took the language off the site. The refusal names the
+  version it was refused for, and the form that comes back has that one; a form shown
+  again for a mistake keeps the one it was opened with. A plugin or a tool that does not
+  say what it was shown is not asked. An item has no such check, and going back has none
+  either, on an item or a language.
+- **A draft or taken off** is told apart by the state: a state whose words take the row
+  (`default_revision`), as Archived does, is not a draft. On a type that is no longer
+  moderated the states of the built in workflow say it, and any other state is a draft,
+  so that nothing is published by mistake.
+- **Its files are kept.** A file that a draft names gets its media item when the draft is
+  saved, as with every save, so the cleanup of unused uploads leaves it. The references
+  are the row's, so nobody is served the file for reading the item before the words are
+  published.
 - **Remove** is the move from published to archived, asked of the published words. A
   draft that waits is written again on top, so it goes on waiting. Who has no such
   move cannot take a language off the site.

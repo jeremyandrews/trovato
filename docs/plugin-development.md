@@ -1708,7 +1708,8 @@ needs a move the acting user may not make is `ERR_ITEM_ACCESS_DENIED`. The words
 come back are those that were saved; `list_translations` and `item_translation` hold
 the published ones only. A person publishes a draft on the translate screen, or an
 agent with the tool `item_translation_save`. On any other type a save publishes,
-except when a person's draft waits: the save then goes on with that draft.
+except when a person's draft waits: the save then goes on with that draft and
+publishes nothing.
 
 A write is the same write a person makes on the edit form. It goes through the
 kernel's item service, so the other plugins' `tap_item_presave`,
