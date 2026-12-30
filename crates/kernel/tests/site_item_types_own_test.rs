@@ -31,6 +31,7 @@ use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, CreateItemType, ItemType, User};
 use trovato_kernel::services::{site_roles, site_templates, tenant_service};
+use trovato_kernel::stage::review::resolution_from;
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
 use trovato_kernel::tools::{self, Channel, Mode, Principal};
@@ -1619,6 +1620,114 @@ fn a_publish_reads_the_items_own_sites_fields() {
     });
 }
 
+/// An item deleted in a stage and put back by the undo of that publish, with its
+/// translation, has its files read by its own site's type: the main site's copy
+/// of the name says that the field is a text.
+#[test]
+fn an_undone_deletion_reads_the_items_own_sites_fields() {
+    run_test(async {
+        let site = seed_site("s5undo").await;
+        let name = type_with_a_file_on(&site, "minutes").await;
+        let mut attached = file_field("attached");
+        attached["settings"] = json!({ "translatable": true });
+        replace_own(&site, &name, "Our letter", vec![attached]).await;
+        let language = format!("x{}", &suffix()[4..]);
+        sqlx::query(
+            "INSERT INTO language (id, label, weight, is_default, direction) \
+             VALUES ($1, $1, 90, FALSE, 'ltr')",
+        )
+        .bind(&language)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        app().state.reload_languages().await.unwrap();
+        let (original, _) = upload(&site, site.owner, "minutes.txt").await;
+        let (translated, _) = upload(&site, site.owner, "verbale.txt").await;
+        let item = make_item(&site, &name, "Minutes", json!({ "attached": original }))
+            .await
+            .unwrap();
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app().state.items().save_translation(
+                item,
+                &language,
+                "Verbale",
+                &json!({ "attached": translated }),
+                &admin(),
+            ),
+        )
+        .await
+        .expect("a translation with a file of its own");
+        let owned = async |file: Uuid| -> bool {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM file_managed f JOIN item m ON m.id = f.media_id \
+                 WHERE f.id = $1)",
+            )
+            .bind(file)
+            .fetch_one(&app().db)
+            .await
+            .unwrap()
+        };
+        assert!(owned(original).await && owned(translated).await);
+
+        let stage = app()
+            .stage()
+            .create_stage(trovato_kernel::models::CreateStage {
+                label: "Cleaning".to_string(),
+                machine_name: type_name("cleaning"),
+                description: None,
+                visibility: None,
+                is_default: None,
+                weight: None,
+            })
+            .await
+            .expect("a stage")
+            .id;
+        sqlx::query(
+            "INSERT INTO stage_deletion (stage_id, entity_type, entity_id, deleted_at) \
+             VALUES ($1, 'item', $2, $3)",
+        )
+        .bind(stage)
+        .bind(item)
+        .bind(chrono::Utc::now().timestamp() + 60)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        let clean = resolution_from(&[], false);
+        let review = app().stage().review(stage, &admin(), &clean).await.unwrap();
+        let published = app()
+            .stage()
+            .publish_reviewed(stage, &admin(), &clean, &review.fingerprint)
+            .await
+            .expect("the deletion is published")
+            .publish_id
+            .expect("the publish is recorded");
+        // Neither file has its media item any more, as when somebody deleted them.
+        sqlx::query("UPDATE file_managed SET media_id = NULL WHERE id = ANY($1)")
+            .bind(vec![original, translated])
+            .execute(&app().db)
+            .await
+            .unwrap();
+        assert!(!owned(original).await && !owned(translated).await);
+
+        let (_, review) = app()
+            .stage()
+            .undo_review(published, &admin(), &clean)
+            .await
+            .unwrap();
+        app()
+            .stage()
+            .undo(published, &admin(), &clean, &review.fingerprint)
+            .await
+            .expect("the undo");
+        assert_eq!(
+            (owned(original).await, owned(translated).await),
+            (true, true),
+            "the item's file and the translation's have a media item again"
+        );
+    });
+}
+
 /// A field that a template or an imported file limits to see leaves the search of
 /// the site's stored items with the change.
 #[test]
@@ -2038,6 +2147,156 @@ fn the_search_weights_go_with_the_last_type() {
         assert!(gone.unwrap());
         assert_eq!(weights().await, 0, "a weight of no type is left");
         assert!(weigh().await.is_err(), "a weight for a type nobody has");
+    });
+}
+
+/// The first process of this database that waits for one `pid` holds a lock of.
+async fn waiting_for(pool: &PgPool, pid: i32) -> Option<i32> {
+    sqlx::query_scalar(
+        "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY (pg_blocking_pids(pid)) LIMIT 1",
+    )
+    .bind(pid)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn backend_of(tx: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(tx)
+        .await
+        .unwrap()
+}
+
+/// Until `task` waits for a lock `pid` holds, or is done without.
+async fn settled<T>(pool: &PgPool, pid: i32, task: &tokio::task::JoinHandle<T>) {
+    while !task.is_finished() && waiting_for(pool, pid).await.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// The last two types of a name deleted at once, by two sites, leave no search
+/// weight, and so does a weight added while the last is deleted, whichever of the
+/// two comes first.
+#[test]
+fn no_search_weight_outlives_two_transactions() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_file_copy("bg57s5_weights2").await;
+        let pool = db.pool().clone();
+        for name in ["a", "b"] {
+            sqlx::query(
+                "INSERT INTO tenant (id, name, machine_name, created) VALUES ($1, $2, $2, 1)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        const WEIGH: &str = "INSERT INTO search_field_config (id, bundle, field_name, weight) \
+                             VALUES (gen_random_uuid(), 'almanac', 'body_words', 'B')";
+        const DELETE: &str = "DELETE FROM site_item_type s USING tenant t \
+                              WHERE t.id = s.tenant_id AND s.type = 'almanac' \
+                                AND t.machine_name = ";
+        let own = async |sites: &[&str]| {
+            sqlx::query(
+                "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings) \
+                 SELECT id, 'almanac', 'Almanac', 'core', '{\"fields\": []}' FROM tenant \
+                 WHERE machine_name = ANY($1)",
+            )
+            .bind(sites)
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        // `second` runs beside `first`, which is open, and is committed after it.
+        let at_once = async |first: String, second: String| -> bool {
+            let mut tx = pool.begin().await.unwrap();
+            let holder = backend_of(&mut tx).await;
+            sqlx::query(sqlx::AssertSqlSafe(first))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let mut other = pool.begin().await.unwrap();
+            let beside = tokio::spawn(async move {
+                let done = sqlx::query(sqlx::AssertSqlSafe(second))
+                    .execute(&mut *other)
+                    .await;
+                (done, other)
+            });
+            settled(&pool, holder, &beside).await;
+            tx.commit().await.unwrap();
+            let (done, other) = beside.await.unwrap();
+            if done.is_ok() {
+                other.commit().await.unwrap();
+            }
+            done.is_ok()
+        };
+        let weights = async || -> i64 {
+            sqlx::query_scalar("SELECT count(*) FROM search_field_config WHERE bundle = 'almanac'")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let (a, b) = (format!("{DELETE}'a'"), format!("{DELETE}'b'"));
+
+        own(&["a", "b"]).await;
+        sqlx::query(WEIGH).execute(&pool).await.unwrap();
+        assert!(at_once(a.clone(), b).await, "the second delete");
+        assert_eq!(weights().await, 0, "two deletes at once left a weight");
+
+        own(&["a"]).await;
+        assert!(at_once(WEIGH.to_string(), a.clone()).await, "the delete");
+        assert_eq!(weights().await, 0, "a weight written before the delete");
+
+        own(&["a"]).await;
+        assert!(
+            !at_once(a, WEIGH.to_string()).await,
+            "a weight for a type that was going"
+        );
+        assert_eq!(weights().await, 0, "a weight written beside the delete");
+    });
+}
+
+/// A site that takes the main site's template again while the main site changes
+/// it waits for the change, and is given it.
+#[test]
+fn a_template_taken_while_it_is_changed_is_the_changed_one() {
+    run_test(async {
+        let main = main_site();
+        let name = type_name("gazette");
+        app()
+            .state
+            .content_types()
+            .create(&name, "Gazette", None, json!({ "fields": [] }))
+            .await
+            .unwrap();
+        let site = seed_site("s5take").await;
+        replace_own(&site, &name, "Ours", vec![]).await;
+        let mut change = app().db.begin().await.unwrap();
+        let holder = backend_of(&mut change).await;
+        tenant_scope::scope(
+            scope_of(main.tenant),
+            ItemType::open_for_write(&mut change, &name),
+        )
+        .await
+        .unwrap()
+        .expect("the template");
+        sqlx::query("UPDATE item_type SET label = 'New gazette' WHERE type = $1")
+            .bind(&name)
+            .execute(&mut *change)
+            .await
+            .unwrap();
+        let (machine, kind) = (site.machine.clone(), name.clone());
+        let taking = tokio::spawn(async move {
+            site_templates::adopt(&app().db, &machine, "item_type", &kind, true).await
+        });
+        settled(&app().db, holder, &taking).await;
+        change.commit().await.unwrap();
+        taking.await.unwrap().expect("the site takes the template");
+        // Taken as the command does, which leaves the server's cache to its own.
+        app().state.content_types().reload_from_db().await.unwrap();
+        assert_eq!(reads(&site, &name).await.unwrap().0, "New gazette");
     });
 }
 

@@ -583,10 +583,11 @@ impl ItemType {
     /// catalogue's row stays as shipped and no other site sees the change (copy
     /// on write). A template of the main site's is changed in place.
     ///
-    /// The catalogue's row is locked `FOR SHARE` for the copy: a plugin's
-    /// declaration waits, and no other site's item save or first change does.
-    /// Of two first changes on one site the second waits at the copy, for the
-    /// row the first wrote.
+    /// The row of `item_type` is locked before the site's own
+    /// ([`Self::hold_shared`]), a template on the main site for the change and any
+    /// other `FOR SHARE`: a plugin's declaration waits, and no other site's item
+    /// save or change does. Of two first changes on one site the second waits at
+    /// the copy, for the row the first wrote.
     ///
     /// The caller writes the row named by [`OpenedItemType::site`] in the same
     /// transaction, and rolls back when that changed nothing
@@ -596,6 +597,7 @@ impl ItemType {
         type_name: &str,
     ) -> Result<Option<OpenedItemType>> {
         let tenant = crate::tenant_scope::write_tenant();
+        let shared = Self::hold_for_site(conn, tenant, type_name).await?;
         if let Some(row) = Self::lock_own(conn, tenant, type_name).await? {
             return Ok(Some(OpenedItemType {
                 site: Some(tenant),
@@ -603,24 +605,16 @@ impl ItemType {
                 copied: false,
             }));
         }
-        if tenant == crate::models::tenant::DEFAULT_TENANT_ID
-            && let Some(row) = Self::lock_template(conn, type_name).await?
-        {
-            return Ok(Some(OpenedItemType {
-                site: None,
-                row,
-                copied: false,
-            }));
-        }
-        let catalogue: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM item_type WHERE type = $1 AND NOT template FOR SHARE",
-        )
-        .bind(type_name)
-        .fetch_optional(&mut *conn)
-        .await
-        .context("failed to lock the shipped item type")?;
-        if catalogue.is_none() {
-            return Ok(None);
+        match shared {
+            Some(shared) if !shared.template => {}
+            Some(shared) if tenant == crate::models::tenant::DEFAULT_TENANT_ID => {
+                return Ok(Some(OpenedItemType {
+                    site: None,
+                    row: shared.item_type,
+                    copied: false,
+                }));
+            }
+            _ => return Ok(None),
         }
         let copied = Self::copy_to_site_in(conn, tenant, type_name).await?;
         // `false`: another request copied it since the look above.
@@ -723,15 +717,68 @@ impl ItemType {
 
     /// The main site's template `type_name`, its row locked until `conn`'s
     /// transaction ends; `None` for any other name.
-    async fn lock_template(conn: &mut sqlx::PgConnection, type_name: &str) -> Result<Option<Self>> {
+    async fn lock_template(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
         let sql = format!(
-            "SELECT {ITEM_TYPE_COLS} FROM item_type WHERE type = $1 AND template FOR UPDATE"
+            "SELECT template, {ITEM_TYPE_COLS} FROM item_type \
+             WHERE type = $1 AND template FOR UPDATE"
         );
-        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+        sqlx::query_as::<_, SharedItemType>(AssertSqlSafe(sql))
             .bind(type_name)
             .fetch_optional(&mut *conn)
             .await
             .context("failed to lock the item type")
+    }
+
+    /// The row of `item_type` named `type_name`, kept from any change until
+    /// `conn`'s transaction ends, while others may hold it too.
+    ///
+    /// Whoever writes a site's own type and the row of `item_type`, or whose
+    /// write a trigger checks against that row, locks the row of `item_type`
+    /// first and the site's after it, as plugin registration does
+    /// ([`Self::lock_shared`], then [`Self::lock_copies`]). The advisory locks
+    /// (96, 2) and (96, 1) come before both, in that order.
+    pub(crate) async fn hold_shared(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
+        let sql =
+            format!("SELECT template, {ITEM_TYPE_COLS} FROM item_type WHERE type = $1 FOR SHARE");
+        sqlx::query_as::<_, SharedItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to hold the item type")
+    }
+
+    /// [`Self::hold_shared`] for a write by `tenant`: a template, which the main
+    /// site changes in place, is locked for that at once on the main site, so
+    /// that two changes there never both hold it and wait for each other.
+    async fn hold_for_site(
+        conn: &mut sqlx::PgConnection,
+        tenant: Uuid,
+        type_name: &str,
+    ) -> Result<Option<SharedItemType>> {
+        if tenant == crate::models::tenant::DEFAULT_TENANT_ID
+            && let Some(row) = Self::lock_template(conn, type_name).await?
+        {
+            return Ok(Some(row));
+        }
+        Self::hold_shared(conn, type_name).await
+    }
+
+    /// Take the shared side of the lock a statement deleting sites takes alone,
+    /// before it locks a row (`tenant_delete_waits_for_grants`): that statement
+    /// takes every type of its sites, each after the site's row, so a write that
+    /// holds a type and waits for a site's row waits for the whole of it instead.
+    pub(crate) async fn wait_for_site_deletions(conn: &mut sqlx::PgConnection) -> Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 1)")
+            .execute(&mut *conn)
+            .await
+            .context("failed to wait for the sites being deleted")?;
+        Ok(())
     }
 
     /// The row of `item_type` named `type_name`, locked until `conn`'s
@@ -1071,6 +1118,9 @@ impl ItemType {
     /// When a rule of the shipped type cannot hold for the values stored (a
     /// field the copy made not unique), or a statement fails.
     pub async fn restore(pool: &PgPool, type_name: &str) -> Result<bool> {
+        let mut tx = pool.begin().await.context("failed to begin")?;
+        Self::wait_for_site_deletions(&mut tx).await?;
+        Self::hold_shared(&mut tx, type_name).await?;
         let result = sqlx::query(
             "DELETE FROM site_item_type s USING item_type c \
              WHERE s.tenant_id = $1 AND s.type = $2 AND c.type = s.type AND c.kind = s.kind \
@@ -1079,9 +1129,10 @@ impl ItemType {
         .bind(crate::tenant_scope::write_tenant())
         .bind(type_name)
         .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("failed to put the item type back as shipped")?;
+        tx.commit().await.context("failed to commit")?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -1112,15 +1163,12 @@ impl ItemType {
                 .await
                 .context("failed to wait for the sites being made")?;
         }
-        // The side of the lock a type's deletion takes before it touches a
-        // grant: a statement deleting sites waits for this, or this for it
-        // (`item_type_revoke_system_create`).
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(96, 1)")
-            .execute(&mut *tx)
-            .await
-            .context("failed to lock the grants")?;
+        // Before it touches a grant, as `item_type_revoke_system_create` does.
+        Self::wait_for_site_deletions(&mut tx).await?;
+        let tenant = crate::tenant_scope::write_tenant();
+        let shared = Self::hold_for_site(&mut tx, tenant, type_name).await?;
         let own = sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1 AND type = $2")
-            .bind(crate::tenant_scope::write_tenant())
+            .bind(tenant)
             .bind(type_name)
             .execute(&mut *tx)
             .await
@@ -1133,7 +1181,7 @@ impl ItemType {
                 .await
                 .context("failed to delete item type")?
                 .rows_affected();
-            if deleted == 0 && Self::find_shared(&mut *tx, type_name).await?.is_some() {
+            if deleted == 0 && shared.is_some() {
                 anyhow::bail!(
                     "item type '{type_name}' is shipped with the software and this site has not \
                      changed it, so there is nothing of the site's to delete"

@@ -565,6 +565,7 @@ impl ContentTypeRegistry {
             .begin()
             .await
             .context("failed to start the plugin type write")?;
+        ItemType::wait_for_site_deletions(&mut tx).await?;
         let mut stored = ItemType::lock_shared(&mut tx, &def.machine_name).await?;
         if stored.is_none() {
             let input = CreateItemType {

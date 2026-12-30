@@ -449,7 +449,8 @@ async fn adopt_item_type(
         .execute(&mut *tx)
         .await
         .context("failed to wait for the item types")?;
-    let template = match ItemType::find_shared(&mut *tx, name).await? {
+    // Held, so that the copy is of the template as it is when this commits.
+    let template = match ItemType::hold_shared(&mut tx, name).await? {
         Some(row) if row.template => row.item_type,
         Some(_) => bail!("{name:?} is no template: every site has this item type already"),
         None => bail!("the main site has no item type {name:?} to copy"),
@@ -542,7 +543,7 @@ pub async fn give_item_types(pool: &PgPool, names: &[String]) -> Result<u64> {
         .context("failed to wait for the item types")?;
     let mut copies = 0;
     for name in names {
-        let Some(template) = ItemType::find_shared(&mut *tx, name)
+        let Some(template) = ItemType::hold_shared(&mut tx, name)
             .await?
             .filter(|row| row.template)
         else {

@@ -2556,6 +2556,19 @@ pub async fn ship_type(pool: &sqlx::PgPool, name: &str) {
 /// When the type has items, or a statement fails.
 pub async fn remove_type(pool: &sqlx::PgPool, name: &str) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
+    // The locks of `ItemType::delete`, in its order.
+    for sql in [
+        "SELECT pg_advisory_xact_lock_shared(96, 1)",
+        "SELECT 1 FROM item_type WHERE type = $1 FOR UPDATE",
+    ] {
+        let query = sqlx::query(sql);
+        let query = if sql.contains("$1") {
+            query.bind(name)
+        } else {
+            query
+        };
+        query.execute(&mut *tx).await?;
+    }
     let mut gone = 0;
     for sql in [
         "DELETE FROM site_item_type WHERE type = $1 \

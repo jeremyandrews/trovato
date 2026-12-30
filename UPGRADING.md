@@ -54,9 +54,14 @@ site. No item changes. When a plugin that is not one of ours does not declare on
 of its types at the first start (it is disabled, did not load, or no longer has
 the type), the type is left as it is, and a warning in the log names it.
 
-A type counts as edited only when somebody edited it: the page type as an earlier
-release installed it, without the rich text editor, and a plugin's type as an
-older version of the plugin left it do not.
+A type counts as edited when it differs from the one that is shipped. Two
+differences do not count: the page type as an earlier release installed it,
+without the rich text editor, and a plugin's type as an older version of the
+plugin left it. One does count although nobody edited the type. The upgrade that
+turns translations into items makes a field translatable where a translation
+holds a value of its own in it, and names each such field in its output. That
+looks the same as a choice of yours, so every site gets a copy of that type, and
+reads it exactly as before.
 
 Search on a site that has types it wrote itself gets better: until now an item
 of such a type was found by its title and its main text only, and now by every

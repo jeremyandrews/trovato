@@ -1332,8 +1332,8 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
             .await;
         assert_eq!(ways_in(&a, &member, &own).await, all(false));
 
-        // A network type goes from every role: a site's and the network's.
-        let network = network_type("gone").await;
+        // The main site's own type goes from every role: a site's and the main site's.
+        let network = template("gone").await;
         let permission = format!("create {network} content");
         site_roles::add_role(&app.db, &a.machine, "desk", &[&permission])
             .await
@@ -1344,7 +1344,8 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
             .add_permission(role, &permission)
             .await
             .unwrap();
-        assert!(common::remove_type(&app.db, &network).await.unwrap());
+        let deleted = trovato_kernel::models::ItemType::delete(&app.db, &network).await;
+        assert!(deleted.unwrap(), "the type was deleted");
         assert_eq!(held(desk).await, keep);
         assert!(held(role).await.is_empty());
         let left: i64 =
@@ -1463,11 +1464,13 @@ fn a_type_deleted_while_a_site_is_made_leaves_the_sites_copy_its_grants() {
     });
 }
 
-/// A type of the main site's made and deleted again while a site is being made
-/// leaves the new site's roles no grant without a type: the type was not there when the making
-/// began, so nothing but the delete's own wait for the site covers it (B660).
+/// A type of the main site's made while a site is being made, and deleted before
+/// it is: the delete waits for the site, which is given its own copy with the
+/// grants of one, and no role holds a grant without the type. The type was not
+/// there when the making began, so nothing but the delete's own wait covers it
+/// (B660): without it the type is gone before the site looks for templates.
 #[test]
-fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
+fn a_type_made_and_deleted_while_a_site_is_made_stays_the_sites_own() {
     run_test(async {
         let app = app();
         let a = seed_site("b660q").await;
@@ -1570,6 +1573,7 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }
+        assert!(!deleting.is_finished(), "the delete waits for the site");
         held_host.rollback().await.unwrap();
         let created = making.await.unwrap().expect("the site is made");
         remove_site_on_exit(created.tenant.id);
@@ -1577,18 +1581,18 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
 
         let left: Vec<String> = sqlx::query_scalar(
             "SELECT r.machine_name FROM role_permissions p JOIN roles r ON r.id = p.role_id \
-             WHERE p.permission = $1 AND r.tenant_id = $2",
+             WHERE p.permission = $1 AND r.tenant_id = $2 ORDER BY 1",
         )
         .bind(format!("create {network} content"))
         .bind(created.tenant.id)
         .fetch_all(&app.db)
         .await
         .unwrap();
-        assert_eq!(
-            left.is_empty(),
-            !has_own_type(created.tenant.id, &network).await,
-            "grants without the type, or the type without them: {left:?}"
+        assert!(
+            has_own_type(created.tenant.id, &network).await,
+            "the site has no copy of the type"
         );
+        assert_eq!(left, ["author", "system"], "the grants of the site's copy");
     });
 }
 

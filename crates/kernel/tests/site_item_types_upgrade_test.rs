@@ -764,3 +764,102 @@ async fn a_plugin_takes_the_untouched_copies_of_a_template() {
         assert_eq!(field_names(&seen["settings"]), fields, "{label} of {site}");
     }
 }
+
+/// A start that merges a plugin's declaration into each site's copy holds the
+/// plugin's type and waits for the copies one by one. A site that puts its copy
+/// back meanwhile, deletes it, or is deleted, waits for the start, and neither
+/// ends in a deadlock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_and_a_site_that_drops_its_copy_take_turns() {
+    let install =
+        Install::on(common::migrated_db::migrated_scratch_file_copy("bg57s5_turns").await);
+    let pool = install.db.pool().clone();
+    install.cookbook(&recipe(&["steps"]));
+    drop(install.start().await);
+    // The start asks for the copies in the order of the sites.
+    let first = bare_site(&pool, "first").await;
+    let copy = async |tenant: Uuid| {
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(
+            ItemType::copy_to_site_in(&mut conn, tenant, "s5_recipe")
+                .await
+                .unwrap()
+        );
+    };
+    copy(first).await;
+    let waiting_for = async |pid: i32| -> Option<i32> {
+        sqlx::query_scalar(
+            "SELECT pid FROM pg_locks \
+             WHERE NOT granted AND $1 = ANY (pg_blocking_pids(pid)) LIMIT 1",
+        )
+        .bind(pid)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(10));
+    for (n, what) in ["restore", "delete", "delete the site"]
+        .into_iter()
+        .enumerate()
+    {
+        let second = bare_site(&pool, &format!("second{n}")).await;
+        copy(second).await;
+        let mut held = pool.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM site_item_type WHERE tenant_id = $1 FOR UPDATE")
+            .bind(first)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let meanwhile = async {
+            let starting = loop {
+                if let Some(pid) = waiting_for(holder).await {
+                    break pid;
+                }
+                pause().await;
+            };
+            let db = pool.clone();
+            let dropping = tokio::spawn(tenant_scope::scope(scope_of(second), async move {
+                match what {
+                    "restore" => ItemType::restore(&db, "s5_recipe").await,
+                    "delete" => ItemType::delete(&db, "s5_recipe").await,
+                    _ => Ok(sqlx::query("DELETE FROM tenant WHERE id = $1")
+                        .bind(second)
+                        .execute(&db)
+                        .await
+                        .map(|done| done.rows_affected() > 0)?),
+                }
+            }));
+            while !dropping.is_finished() && waiting_for(starting).await.is_none() {
+                pause().await;
+            }
+            held.rollback().await.unwrap();
+            dropping.await.unwrap()
+        };
+        let field = format!("field{n}");
+        install.cookbook(&recipe(&["steps", &field]));
+        let (state, dropped) = tokio::join!(install.start(), meanwhile);
+        assert!(
+            dropped.unwrap_or_else(|e| panic!("{what}: {e:#}")),
+            "{what}"
+        );
+        let seen = tenant_scope::scope(scope_of(first), async {
+            state.content_types().get("s5_recipe")
+        })
+        .await
+        .expect("the first site's copy");
+        assert!(
+            seen.fields.iter().any(|f| f.field_name == field),
+            "{what}: the start lost to the site and left the plugin's new field out"
+        );
+        let left: Vec<Uuid> =
+            sqlx::query_scalar("SELECT tenant_id FROM site_item_type WHERE type = 's5_recipe'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, [first], "{what}");
+    }
+}

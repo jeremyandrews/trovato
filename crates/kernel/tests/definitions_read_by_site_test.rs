@@ -100,7 +100,7 @@ const KINDS: &[Kind] = &[Kind {
         ),
         (
             "crates/kernel-test-common/src/lib.rs",
-            10,
+            11,
             "fixtures that put a type and its copies back after a test",
         ),
     ],

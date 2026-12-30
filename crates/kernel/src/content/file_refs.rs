@@ -330,15 +330,16 @@ pub(crate) fn public_addresses(uris: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// What `fields`, the values of an item of `item_type`, reference, with the
-/// type's field definitions read on `conn`: for a writer that has not already
-/// extracted them.
+/// What `fields`, the values of the stored item `item` of `item_type`, reference,
+/// with the type's field definitions read on `conn` as the item's own site has
+/// them: for a writer that has not already extracted them.
 pub(crate) async fn references_of(
     conn: &mut PgConnection,
+    item: Uuid,
     item_type: &str,
     fields: &serde_json::Value,
 ) -> Result<FileReferences> {
-    let definitions = load_field_definitions(conn, item_type).await?;
+    let definitions = load_item_field_definitions(conn, item, item_type).await?;
     Ok(extract_file_references(fields, &definitions))
 }
 

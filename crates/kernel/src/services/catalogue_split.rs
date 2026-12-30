@@ -65,6 +65,8 @@ pub async fn begin(
         .execute(&mut *tx)
         .await
         .context("failed to wait for another start")?;
+    // And the second: the types are locked before the sites they are copied to.
+    ItemType::wait_for_site_deletions(&mut tx).await?;
     let done = done(&mut *tx, kind).await?;
     Ok((!done).then_some(tx))
 }

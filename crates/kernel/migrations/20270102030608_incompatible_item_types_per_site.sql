@@ -588,11 +588,22 @@ $$;
 -- The search weights are kept by a type's name, for every site that has a type of
 -- it. They go with the last one, not with the row of `item_type`: a site goes on
 -- using them for its copy of a template the main site deletes.
+--
+-- Two transactions that delete the last two types of a name, or one that deletes
+-- the last while another adds a weight, do not see each other's rows. So they
+-- take turns at a lock of the name, and look only once they have it: each
+-- statement of these functions sees what was committed before it. A deletion
+-- takes the lock after the type's rows. One that deletes several types, which is
+-- a deletion of sites, holds (96, 1) alone, whose shared side every other
+-- deletion of a type takes first, so no two wait for each other's names. A
+-- weight's writer holds the lock of one name and then waits for nothing but the
+-- weight's row.
 ALTER TABLE search_field_config DROP CONSTRAINT search_field_config_bundle_fkey;
 
 CREATE FUNCTION search_weights_have_a_type() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('search_weights:' || NEW.bundle, 0));
     IF NOT EXISTS (SELECT 1 FROM item_type WHERE type = NEW.bundle)
        AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = NEW.bundle) THEN
         RAISE EXCEPTION 'no site has an item type %', NEW.bundle
@@ -607,6 +618,7 @@ CREATE TRIGGER search_weights_have_a_type BEFORE INSERT OR UPDATE OF bundle ON s
 CREATE FUNCTION search_weights_go_with_the_last_type() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended('search_weights:' || OLD.type, 0));
     DELETE FROM search_field_config
     WHERE bundle = OLD.type
       AND NOT EXISTS (SELECT 1 FROM item_type WHERE type = OLD.type)
