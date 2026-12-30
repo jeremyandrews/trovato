@@ -345,7 +345,8 @@ pub(crate) async fn plugin_rows(
 /// The rows of every site are handled alike, wherever the account acted, and
 /// so is what `audit_network_actor` keeps of a network administrator's rows on
 /// a site. The deletion's own row is written to the trail of `recorded_on`, the
-/// account's site, when that site keeps one.
+/// account's site, when that site keeps one: the other statements name no
+/// column that a disabled plugin's table may not have yet.
 pub(crate) async fn handle_audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
@@ -399,7 +400,7 @@ pub(crate) async fn handle_audit(
                     ip_address = CASE WHEN n.user_id = $1 THEN '' ELSE n.ip_address END
                  FROM audit_log a WHERE a.id = n.row_id AND n.row_id IN (
                     SELECT row_id FROM audit_network_actor WHERE user_id = $1
-                    UNION SELECT id FROM audit_log WHERE entity_type = 'user' AND entity_id = $2 AND by_network)",
+                    UNION SELECT id FROM audit_log WHERE entity_type = 'user' AND entity_id = $2)",
             )
             .bind(id)
             .bind(id.to_string())

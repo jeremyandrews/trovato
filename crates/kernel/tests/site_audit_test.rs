@@ -1067,6 +1067,61 @@ fn an_erasure_names_the_site_and_is_replayed_with_and_without_one() {
     });
 }
 
+/// Erasing a network administrator's account takes who they were out of what
+/// the operator reads of their rows on a site too; the rows stay.
+#[test]
+fn an_erased_network_administrator_is_forgotten_on_every_site() {
+    run_test(async {
+        let site = seed_site("bg57s26gone").await;
+        let boss = network_admin().await;
+        let entity = format!("e{}", suffix());
+        site.record(
+            Some(boss.id),
+            "198.51.100.8",
+            &entity,
+            json!({ "by": boss.name, "title": "kept" }),
+        )
+        .await;
+        let left = || async {
+            sqlx::query_as::<_, (Option<Uuid>, String, Value)>(
+                "SELECT n.user_id, n.ip_address, n.details FROM audit_network_actor n \
+                 JOIN audit_log a ON a.id = n.row_id WHERE a.entity_id = $1",
+            )
+            .bind(&entity)
+            .fetch_all(&app().db)
+            .await
+            .unwrap()
+        };
+        let before = left().await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0, Some(boss.id));
+        assert_eq!(before[0].1, "198.51.100.8");
+
+        let db = app().db.clone();
+        let id = boss.id;
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM erased_account WHERE user_id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+        trovato_kernel::models::User::delete(&app().db, boss.id)
+            .await
+            .expect("delete the administrator");
+        let after = left().await;
+        assert_eq!(after.len(), 1);
+        assert_eq!((after[0].0, after[0].1.as_str()), (None, ""));
+        let details = after[0].2.to_string();
+        assert!(!details.contains(&boss.name), "{details}");
+        assert!(
+            details.contains("kept") && details.contains("actor_hash"),
+            "{details}"
+        );
+        let owner = site.sign_in().await;
+        assert_eq!(owner.count(&format!("{AUDIT}?q={entity}")).await, 1);
+    });
+}
+
 /// A plugin on a site reads the site's rows alone, writes none, and reaches
 /// neither the tool record nor the erasure ledger, by any database call.
 #[test]
