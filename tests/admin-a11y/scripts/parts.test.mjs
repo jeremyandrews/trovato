@@ -8,17 +8,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { main, partsOf, testsOf } from '../../theme-a11y/scripts/parts.mjs';
-import { checks, filesOf, testListOf } from './parts.mjs';
+import { checksIn, everyMode, filesOf, modesIn, testListOf } from './parts.mjs';
 
 const modes = ['light', 'dark', 'narrow', 'rtl'];
-const spec = (title) => ({ title, tests: modes.map((projectName) => ({ projectName })) });
-const report = {
-  suites: [
-    { title: 'axe.spec.mjs', specs: ['/admin', '/admin/content', '/admin/people'].map(spec) },
-    { title: 'lists.spec.mjs', specs: [spec('select all')], suites: [{ title: 'with JavaScript off', specs: [spec('select all')] }] },
-    { title: 'new.spec.mjs', specs: [spec('not in costs.json')] },
-  ],
+const reportIn = (chosen) => {
+  const spec = (title) => ({ title, tests: chosen.map((projectName) => ({ projectName })) });
+  return {
+    suites: [
+      { title: 'axe.spec.mjs', specs: ['/admin', '/admin/content', '/admin/people'].map(spec) },
+      { title: 'lists.spec.mjs', specs: [spec('select all')], suites: [{ title: 'with JavaScript off', specs: [spec('select all')] }] },
+      { title: 'new.spec.mjs', specs: [spec('not in costs.json')] },
+    ],
+  };
 };
+const report = reportIn(modes);
 const tests = testsOf(report);
 // The report of a part, as Playwright writes it for a `--test-list`.
 const ranBy = (part) => {
@@ -30,7 +33,7 @@ const ranBy = (part) => {
   });
   return { stats: { skipped: 1 }, suites: report.suites.map((suite) => keep(suite, suite.title)) };
 };
-const verified = (reports, count) => {
+const verified = (reports, count, whole = tests) => {
   const dir = mkdtempSync(join(tmpdir(), 'admin-parts-'));
   try {
     for (const [i, it] of reports.entries()) {
@@ -38,7 +41,7 @@ const verified = (reports, count) => {
       mkdirSync(join(dir, `admin-a11y-report-${i + 1}`));
       writeFileSync(join(dir, `admin-a11y-report-${i + 1}`, 'results.json'), JSON.stringify(it));
     }
-    return main({ ...checks, list: () => tests }, ['administration'], ['verify', dir, String(count)]);
+    return main({ ...checksIn(modes), list: () => whole }, ['administration'], ['verify', dir, String(count)]);
   } finally {
     rmSync(dir, { recursive: true });
   }
@@ -72,4 +75,33 @@ test('the check fails when a part is missing, repeated or short of a test', () =
   const short = structuredClone(two);
   short.suites[0].specs.pop();
   assert.equal(verified([one, short], 2), 1, 'a test left out');
+});
+
+const pair = ['light', 'rtl'];
+const pairTests = testsOf(reportIn(pair));
+
+test('two modes are dealt and checked by themselves', () => {
+  for (const count of [1, 2]) {
+    const parts = partsOf(filesOf(pairTests), count);
+    assert.ok(parts.every((part) => part.groups.every(({ file }) => /^\[(light|rtl)\] /.test(file))));
+    assert.equal(verified(parts.map(ranBy), count, pairTests), 0, `${count} parts`);
+  }
+});
+
+test('the check fails on a report of a mode too few or too many', () => {
+  assert.equal(verified([reportIn(pair)], 1, pairTests), 0);
+  assert.equal(verified([reportIn(['light'])], 1, pairTests), 1, 'rtl was not run');
+  assert.equal(verified([reportIn(['light', 'dark'])], 1, pairTests), 1, 'dark for rtl');
+  assert.equal(verified([reportIn(['light', 'narrow', 'rtl'])], 1, pairTests), 1, 'narrow was not asked for');
+  assert.equal(verified([reportIn(pair)], 1), 1, 'two modes where every mode was wanted');
+});
+
+test('the modes are those npm test runs, or a list of them', () => {
+  assert.deepEqual(everyMode, modes);
+  assert.deepEqual(modesIn(undefined), modes);
+  assert.deepEqual(modesIn(''), modes);
+  assert.deepEqual(modesIn('["light","rtl"]'), pair);
+  for (const odd of ['["light","sepia"]', '["webkit"]', '[]', '"light"', 'all', '{}']) {
+    assert.throws(() => modesIn(odd), undefined, odd);
+  }
 });

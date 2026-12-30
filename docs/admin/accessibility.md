@@ -29,9 +29,15 @@ Running the browser checks locally, against a site started with
 cd tests/admin-a11y
 npm ci && npx playwright install chromium
 ADMIN_A11Y_BASE=http://localhost:3000 ADMIN_A11Y_USER=gen_admin ADMIN_A11Y_PASSWORD=… npm test
+npx playwright test --project=narrow specs/axe.spec.mjs   # one mode, every page
 npm run screenshots                                   # docs/images/b199/
 ADMIN_A11Y_RECORD_ARIA=1 npx playwright test --project=light specs/aria.spec.mjs   # screen-reader/
 ```
+
+`npm test` runs all four modes. A pull request that changes no stylesheet checks
+two of them, `light` and `rtl` ([In CI](#in-ci)), so before pushing a change to
+an admin page, run the one it could break: `--project=narrow` for a table, a form
+or anything wide, `--project=dark` for a color.
 
 A parameterised route (an edit page) is opened at an address found by
 following links from its listing. Only the routes in `EXPECTED_UNSEEDED`
@@ -44,31 +50,42 @@ checks).
 
 ### In CI
 
-The checks run in two parts, each a CI job with its own database, Redis,
-seeded site and server, because the right to left mode changes the
-administrator's language: two workers on one site would change it under each
-other. `a11y-kernel` in `ci.yml` builds the kernel and the plugins once, for
-these parts and for the Theme accessibility job's, and holds the number of
-parts (`ADMIN_PARTS`). A part refuses a kernel built from another commit.
+A pull request that changes a stylesheet, or a file these checks run on, is
+checked in all four modes, and so is every push to `main`, every dispatched run
+and the nightly run. Every other pull request is checked in `light` and `rtl`, on
+every page, and leaves `dark` and `narrow` to `main`
+([testing-ci.md](../testing-ci.md#what-a-pull-request-may-skip) has the rule and
+the evidence for the pair).
+
+The checks run in parts, two for four modes and one for two, each a CI job with
+its own database, Redis, seeded site and server, because the right to left mode
+changes the administrator's language: two workers on one site would change it
+under each other. `a11y-kernel` in `ci.yml` builds the kernel and the plugins
+once, for these parts and for the Theme accessibility job's; `admin-a11y-modes`
+says which modes, and in how many parts (`scripts/ci-admin-a11y-modes.sh`). A
+part refuses a kernel built from another commit.
 
 `tests/admin-a11y/scripts/parts.mjs` deals the tests out, with the Theme
 accessibility job's code ([themes.md](../design/themes.md), "The parts of a
 theme's checks"). It asks Playwright for the full list and keeps a spec file
-in one mode whole, so `axe.spec.mjs`, half of the time, is spread as four
-pieces. Each piece, dearest first, goes to the part with the least so far, by
-the times in `scripts/costs.json`. Those times only balance the parts: a spec
-file missing from them still runs.
+in one mode whole, so `axe.spec.mjs`, half of the time, is one piece a mode. Each
+piece, dearest first, goes to the part with the least so far, by the times in
+`scripts/costs.json`. Those times only balance the parts: a spec file missing
+from them still runs.
 
 The last job, `Admin accessibility`, is the one result to look for. It fails
 unless every part passed and the parts' own reports hold every test of the
-full list exactly once, and it is red when the run is cancelled. Each part
-keeps its report for seven days as `admin-a11y-report-<part>`, and one that
-fails or is cut off keeps its traces and server log as
+full list of the modes this run was to check exactly once, and it is red when
+the run is cancelled. Its summary names the modes checked and those left to
+`main`. Each part keeps its report for seven days as `admin-a11y-report-<part>`,
+and one that fails or is cut off keeps its traces and server log as
 `admin-a11y-failures-<part>`.
 
 A part's limit of 40 minutes is there to catch a hang. When the slowest part
-nears 20 minutes, raise `ADMIN_PARTS` by one; nothing else changes. To run one
-part locally: `node scripts/parts.mjs run 1/2`, with the variables above.
+nears 20 minutes, raise its number of parts in `scripts/ci-admin-a11y-modes.sh`
+by one; only the cases of `scripts/ci-scripts-test.sh` that name the number change
+with it. To run one part locally: `node scripts/parts.mjs run 1/2`, with the
+variables above, and `MODES='["light","rtl"]'` for those modes alone.
 
 ## What a screen reader user hears
 

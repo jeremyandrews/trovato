@@ -113,14 +113,16 @@ env:
 jobs:
   # What this run needs of Coverage and the Theme accessibility checks, the two
   # costliest groups of jobs (111 and 143 of a full run's 552 job minutes, run
-  # 52307350749), of the Test shards' second pass (another 55), and whether the
-  # Cluster job needs the release image built. The one place that decides: the
+  # 52307350749), of the Test shards' second pass (another 55), whether the
+  # Cluster job needs the release image built, and the modes of the Admin
+  # accessibility checks (B575ce). The one place that decides: the
   # rule, its reasons and its tests are crates/ci-tools/src/changed_jobs.rs, and
   # docs/testing-ci.md, "What a pull request may skip", has the evidence. A list
   # of files that cannot be read or is cut short runs everything. Coverage and
   # the release image are skipped only on `false`, and the theme checks leave a
   # theme out only on `none` or a list of themes, from a job that succeeded, so if this one fails, or is skipped, as on every event but a pull
-  # request, nothing is skipped for it. `second_pass` is here for the job
+  # request, nothing is skipped for it: the administration too is then checked
+  # in every mode. `second_pass` is here for the job
   # summary: a Test shard works the same answer out for itself, so that no
   # shard waits for this job to find a runner (scripts/ci-test-passes.sh).
   changes:
@@ -136,6 +138,7 @@ jobs:
       themes: ${{ steps.decide.outputs.themes }}
       release_image: ${{ steps.decide.outputs.release_image }}
       second_pass: ${{ steps.decide.outputs.second_pass }}
+      admin_modes: ${{ steps.decide.outputs.admin_modes }}
     steps:
       # A pull request's checkout is its merge commit; the base is its first
       # parent, one commit deeper.
@@ -2199,17 +2202,58 @@ jobs:
   # The administration in a real browser: axe (WCAG 2.0, 2.1 and 2.2, A and
   # AA) on every GET page in docs/admin/inventory.md, in four modes (light,
   # dark, 320 px wide, and the right-to-left pseudo locale), plus keyboard
-  # checks and accessibility-tree snapshots. A fresh site is generated for it
+  # checks and accessibility-tree snapshots. A pull request that changes no
+  # stylesheet and nothing these jobs run on checks every page in two of the
+  # modes, light and right to left, and leaves the others to `main` (B575ce;
+  # crates/ci-tools/src/changed_jobs.rs, docs/testing-ci.md). A fresh site is generated for it
   # (tests/admin-a11y/scripts/seed-site.sh); docs/admin/accessibility.md says
   # how to run the same locally. The checks run in parts, each with a
   # database, Redis and server of its own, since the right-to-left mode
   # changes the administrator's language for every page the server serves
-  # them. `a11y-kernel` below builds the kernel and the plugins once and
-  # holds the number of parts, and `admin-a11y-all` says whether they all
-  # passed and ran every test between them.
+  # them. `a11y-kernel` below builds the kernel and the plugins once,
+  # `admin-a11y-modes` says which modes and in how many parts, and
+  # `admin-a11y-all` says whether they all passed and ran every test between
+  # them.
+  #
+  # The modes have a job of their own, beside `a11y-kernel`, so that the kernel,
+  # which the theme checks and the Cluster job wait for too, never waits for the
+  # `changes` job. It takes seconds and is done long before the kernel is.
+  admin-a11y-modes:
+    name: Admin accessibility modes
+    needs: changes
+    # Whatever became of `changes`: without its answer, every mode.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    outputs:
+      modes: ${{ steps.list.outputs.modes }}
+      parts: ${{ steps.list.outputs.parts }}
+      count: ${{ steps.list.outputs.count }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            scripts/ci-admin-a11y-modes.sh
+            tests/admin-a11y/package.json
+          sparse-checkout-cone-mode: false
+      - name: List the modes and number the parts
+        id: list
+        env:
+          RULE: ${{ needs.changes.outputs.admin_modes }}
+          CHANGES: ${{ needs.changes.result }}
+        run: |
+          set -o pipefail
+          ./scripts/ci-admin-a11y-modes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"
+
   admin-a11y:
-    name: Admin accessibility (${{ matrix.part }}/${{ needs.a11y-kernel.outputs.admin-count }})
-    needs: [a11y-kernel]
+    name: Admin accessibility (${{ matrix.part }}/${{ needs.admin-a11y-modes.outputs.count }})
+    needs: [admin-a11y-modes, a11y-kernel]
+    # Said outright: the default also asks for the success of `changes`, which
+    # admin-a11y-modes waits for, and which is skipped on every event but a pull
+    # request.
+    if: ${{ !cancelled() && needs.admin-a11y-modes.result == 'success' && needs.a11y-kernel.result == 'success' }}
     runs-on: ubuntu-latest
     # The CI mirror's images are packages of this repository (B620).
     permissions:
@@ -2221,7 +2265,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(needs.a11y-kernel.outputs.admin-parts) }}
+        part: ${{ fromJSON(needs.admin-a11y-modes.outputs.parts) }}
     services:
       postgres:
         image: ghcr.io/jeremyandrews/ci-mirror/postgres:16
@@ -2263,7 +2307,8 @@ jobs:
       ADMIN_A11Y_USER: gen_admin
       # A throwaway site on the runner; not a secret.
       ADMIN_A11Y_PASSWORD: a11y-check-only
-      PART: ${{ matrix.part }}/${{ needs.a11y-kernel.outputs.admin-count }}
+      PART: ${{ matrix.part }}/${{ needs.admin-a11y-modes.outputs.count }}
+      MODES: ${{ needs.admin-a11y-modes.outputs.modes }}
     steps:
       - uses: actions/checkout@v5
       # The role the job connects as is no superuser; the step fails if it is.
@@ -2330,12 +2375,14 @@ jobs:
           retention-days: 7
 
   # The one result to look for, or to require: every part passed, and between
-  # them they ran each test once. The list they are held to is read here
-  # afresh, not from the parts. It runs even when the run is cancelled, and is
+  # them they ran each test of the modes this run was to check once. The modes
+  # are worked out here again from the `changes` job's answer, and the list of
+  # tests is read here afresh, not from the parts; the summary names the modes
+  # checked and those left to `main`. It runs even when the run is cancelled, and is
   # red then: a skipped job counts as passed where a check is required.
   admin-a11y-all:
     name: Admin accessibility
-    needs: [a11y-kernel, admin-a11y]
+    needs: [changes, admin-a11y-modes, a11y-kernel, admin-a11y]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions:
@@ -2346,12 +2393,20 @@ jobs:
       - name: Every part passed
         if: ${{ always() }}
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULTS: ${{ needs.admin-a11y-modes.result }} ${{ needs.a11y-kernel.result }} ${{ needs.admin-a11y.result }}
         run: |
-          echo "kernel, parts: $RESULTS"
-          [ "$RESULTS" = "success success" ] || { echo "::error::an Admin accessibility part or its kernel did not pass"; exit 1; }
+          echo "modes, kernel, parts: $RESULTS"
+          [ "$RESULTS" = "success success success" ] || { echo "::error::an Admin accessibility part, its kernel or the job that names the modes did not pass"; exit 1; }
       - uses: actions/checkout@v5
         if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+      - name: The parts ran in the modes this run was to check
+        id: modes
+        if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
+        env:
+          RULE: ${{ needs.changes.outputs.admin_modes }}
+          CHANGES: ${{ needs.changes.result }}
+          CHECKED: ${{ needs.admin-a11y-modes.outputs.modes }}
+        run: ./scripts/ci-admin-a11y-result.sh "$RULE" "$CHANGES" "$CHECKED"
       - uses: actions/setup-node@v5
         if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
         with:
@@ -2367,7 +2422,8 @@ jobs:
         if: ${{ !cancelled() && needs.a11y-kernel.result == 'success' }}
         working-directory: tests/admin-a11y
         env:
-          PARTS: ${{ needs.a11y-kernel.outputs.admin-count }}
+          MODES: ${{ steps.modes.outputs.modes }}
+          PARTS: ${{ steps.modes.outputs.count }}
         run: |
           set -o pipefail
           npm ci
@@ -2383,19 +2439,10 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 30
-    outputs:
-      admin-parts: ${{ steps.parts.outputs.parts }}
-      admin-count: ${{ env.ADMIN_PARTS }}
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      # The fewest that keep each part of the administration's checks under
-      # 20 minutes on a slow runner (docs/admin/accessibility.md).
-      ADMIN_PARTS: 2
     steps:
       - uses: actions/checkout@v5
-      - name: Number the administration's parts
-        id: parts
-        run: echo "parts=$(jq -nc --argjson n "$ADMIN_PARTS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
       - name: Test how the administration's parts are dealt and checked
         run: node --test tests/admin-a11y/scripts/parts.test.mjs
       - uses: dtolnay/rust-toolchain@master

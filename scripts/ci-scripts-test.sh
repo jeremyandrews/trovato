@@ -6,7 +6,9 @@
 # shard, drift and suite budgets, on a shard of one pass too) with what runs a
 # target again (scripts/ci-rerun-over-budget.sh) and what decides the passes
 # (scripts/ci-test-passes.sh), which themes a run checks and how they are
-# reported (scripts/ci-theme-a11y-themes.sh and -result.sh), and the plugin build parity guard
+# reported (scripts/ci-theme-a11y-themes.sh and -result.sh), the same for the modes of the
+# administration's checks (scripts/ci-admin-a11y-modes.sh and -result.sh), and
+# the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
 # scripts/ci-check-pinned-images.sh), the image build's dependency recipe check
@@ -925,7 +927,7 @@ if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budget
 
 # The last Admin accessibility job runs whatever became of its parts, a
 # cancelled run included, and its own check is run here on each outcome: only
-# a kernel and parts that all succeeded pass.
+# modes, a kernel and parts that all succeeded pass.
 a11y_verdict_always() {
   awk '
     /^  admin-a11y-all:/ { on = 1; next }
@@ -943,8 +945,8 @@ awk '/^  admin-a11y-all:/ { on = 1; next } on && /^  [a-z]/ { exit }
   on && /^      - / { step = /- name: Every part passed$/; run = 0 }
   step && run { sub(/^          /, ""); print }
   step && /^        run: \|$/ { run = 1 }' "$ROOT/.github/workflows/ci.yml" > "$WORK/a11y-verdict.sh"
-expect "admin a11y: the kernel and every part passed" 0 env RESULTS="success success" bash -e "$WORK/a11y-verdict.sh"
-for results in "success failure" "success cancelled" "success skipped" "failure skipped" "cancelled skipped"; do
+expect "admin a11y: the modes, the kernel and every part passed" 0 env RESULTS="success success success" bash -e "$WORK/a11y-verdict.sh"
+for results in "success success failure" "success success cancelled" "success success skipped" "success failure skipped" "success cancelled skipped" "failure success skipped" "cancelled success skipped" "skipped success skipped" "success success " ""; do
   expect "admin a11y: '$results' fails" 1 env RESULTS="$results" bash -e "$WORK/a11y-verdict.sh"
 done
 
@@ -1062,12 +1064,17 @@ skip_wiring() { # skip_wiring <ci.yml>
   split_jobs "$1"
   # The file names in the workflow's order, which is the order grep lists them in.
   readers=$(cd "$WORK/jobs" && xargs grep -lE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$' < "$WORK/jobs.list" | tr '\n' ' ')
-  if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
+  if [ "$readers" != "coverage admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
   if ! job_has changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
   if ! job_has coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
   if ! job_has theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
+  if ! job_has admin-a11y-modes -xF "    if: \${{ !cancelled() }}"; then echo "admin-a11y-modes' if: is not the expected one"; ok=1; fi
+  if ! job_has admin-a11y-modes -F './scripts/ci-admin-a11y-modes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "admin-a11y-modes does not run ci-admin-a11y-modes.sh"; ok=1; fi
+  if ! job_has admin-a11y -xF '      MODES: ${{ needs.admin-a11y-modes.outputs.modes }}'; then echo "the administration's parts are not told the modes"; ok=1; fi
+  if ! job_has admin-a11y-all -F './scripts/ci-admin-a11y-result.sh "$RULE" "$CHANGES" "$CHECKED"'; then echo "admin-a11y-all does not run ci-admin-a11y-result.sh"; ok=1; fi
+  if ! job_has admin-a11y-all -xF '          MODES: ${{ steps.modes.outputs.modes }}'; then echo "admin-a11y-all does not hold the reports to the modes it worked out itself"; ok=1; fi
   # The Test shards' passes: the condition of each step in the chain. What
   # lets one run without the second pass is the rule's 1 and the step in the
   # second pass's place, never a second pass that was merely skipped.
@@ -1108,6 +1115,10 @@ skip_wiring_edit "a Cluster job that does not check the results fails" 's/ci-clu
 skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
 skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
     needs: changes/'
+skip_wiring_edit "the administration's modes skipped when the changes job is fail" "/^  admin-a11y-modes:\$/,/^  admin-a11y:\$/s/if: .*/if: needs.changes.result == 'success'/"
+skip_wiring_edit "parts of the administration that are not told the modes fail" '/^      MODES: /d'
+skip_wiring_edit "a last job that takes the administration's modes from the parts' job fails" 's/steps.modes.outputs.modes/needs.admin-a11y-modes.outputs.modes/'
+skip_wiring_edit "a last job that does not work the administration's modes out fails" 's/ci-admin-a11y-result.sh/true/'
 skip_wiring_edit "the Test shards waiting for the changes job fails" 's/^  test:$/&\
     needs: [changes]/'
 skip_wiring_edit "budgets that run after a second pass skipped for any reason fail" "s/steps.pass2.outcome == 'success' || (steps.passes.outputs.passes == '1' \&\& steps.again.outcome == 'success')/steps.pass2.outcome != 'failure'/"
@@ -1115,6 +1126,44 @@ skip_wiring_edit "a guard that runs without either fails" "s/(steps.grow.outcome
 skip_wiring_edit "a second pass skipped when the shard has no answer fails" "s/steps.passes.outputs.passes != '1'/steps.passes.outputs.passes == '2'/"
 skip_wiring_edit "a shard that is one pass unless told two fails" 's/PASSES:-2/PASSES:-1/'
 skip_wiring_edit "a last job that does not check the results fails" 's/ci-theme-a11y-result.sh/true/'
+
+# The modes of the administration's checks, and the last job's own word on them
+# (B575ce): the answer of a changes job that succeeded, or every mode.
+MODES4='["light","dark","narrow","rtl"]' PAIR='["light","rtl"]'
+admin_modes() { # admin_modes <name> <modes> <left> <count> <parts> <rule> <changes>
+  if [ "$("$ROOT/scripts/ci-admin-a11y-modes.sh" "$6" "$7" 2> /dev/null)" = "modes=$2
+left=$3
+count=$4
+parts=$5" ]; then pass "admin modes: $1"; else fail "admin modes: $1"; fi
+}
+admin_modes "a list is those modes in one part, and the rest are left" "$PAIR" '["dark","narrow"]' 1 '[1]' "$PAIR" success
+admin_modes "in the order of the checks, each once" "$PAIR" '["dark","narrow"]' 1 '[1]' '["rtl","light","light"]' success
+admin_modes "three modes take two parts" '["light","dark","narrow"]' '["rtl"]' 2 '[1,2]' '["light","dark","narrow"]' success
+admin_modes "all is every mode in two parts" "$MODES4" '[]' 2 '[1,2]' all success
+admin_modes "a list from a changes job that failed is every mode" "$MODES4" '[]' 2 '[1,2]' "$PAIR" failure
+admin_modes "a list from a changes job that was cancelled is every mode" "$MODES4" '[]' 2 '[1,2]' "$PAIR" cancelled
+admin_modes "no changes job, as on main, is every mode" "$MODES4" '[]' 2 '[1,2]' "" skipped
+for odd in "" none true light '[]' '{}' '"light"' '["light"' '["light",1]' '["light","sepia"]' '["light","webkit"]' '["light"] ["narrow"]' '["light"] junk'; do
+  admin_modes "an answer of '$odd' is every mode" "$MODES4" '[]' 2 '[1,2]' "$odd" success
+done
+
+# admin_result <RULE> <CHANGES> <CHECKED>
+admin_result() { : > "$WORK/admin.md"; : > "$WORK/admin.out"; GITHUB_OUTPUT="$WORK/admin.out" GITHUB_STEP_SUMMARY="$WORK/admin.md" "$ROOT/scripts/ci-admin-a11y-result.sh" "$@"; }
+expect "admin result: the modes of the answer pass" 0 admin_result "$PAIR" success "$PAIR"
+has "admin result: and the job summary names them and the rest" "$WORK/admin.md" 'Modes checked: light, rtl. Left to `main`, which checks every mode: dark, narrow.'
+has "admin result: and the reports are held to them" "$WORK/admin.out" "modes=$PAIR"
+expect "admin result: every mode passes" 0 admin_result all success "$MODES4"
+has "admin result: and the job summary says every mode" "$WORK/admin.md" "The administration was checked in every mode: light, dark, narrow, rtl."
+expect "admin result: every mode on main passes" 0 admin_result "" skipped "$MODES4"
+expect "admin result: every mode after a failed changes job passes" 0 admin_result "$PAIR" failure "$MODES4"
+expect "admin result: two modes after a failed changes job fail" 1 admin_result "$PAIR" failure "$PAIR"
+expect "admin result: two modes where every mode was wanted fail" 1 admin_result all success "$PAIR"
+has "admin result: and the reports are held to every mode" "$WORK/admin.out" "modes=$MODES4"
+if [ -s "$WORK/admin.md" ]; then fail "admin result: and the job summary claims nothing"; else pass "admin result: and the job summary claims nothing"; fi
+expect "admin result: two modes on an unknown mode fail" 1 admin_result '["light","sepia"]' success "$PAIR"
+expect "admin result: one mode of the two fails" 1 admin_result "$PAIR" success '["light"]'
+expect "admin result: every mode where two were wanted fails" 1 admin_result "$PAIR" success "$MODES4"
+expect "admin result: no modes named fail" 1 admin_result "$PAIR" success ""
 
 # A checkout of four themes, one with a name that would write to a log.
 for t in cronaca foglio pietra trovato_rs; do mkdir -p "$WORK/repo/themes/$t"; : > "$WORK/repo/themes/$t/theme.toml"; done
