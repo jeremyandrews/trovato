@@ -60,12 +60,13 @@ async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
 /// Whether the run's site has item `id`, about to be deleted, locking first,
 /// when it is a menu link, its menu: as every writer of links does, before any
 /// item row (`content::menu_tree`). [`Item::delete_in`] locks the item's own
-/// row. An id another site holds fails ([`refuse_other_site`]).
+/// row. An id another site holds fails ([`refuse_other_site`]), its menu left
+/// alone.
 async fn stored_for_delete(run: &mut Run<'_>, id: Uuid) -> Result<bool> {
     let sql = format!(
         "WITH {} SELECT EXISTS (SELECT 1 FROM item WHERE id = $2 AND tenant_id = $1), \
          (SELECT count(*) FROM held)",
-        crate::content::menu_tree::hold_menu_of_deleted_cte()
+        crate::content::menu_tree::hold_menu_of_deleted_cte(Some("$1"))
     );
     let (stored, _): (bool, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(run.tenant)

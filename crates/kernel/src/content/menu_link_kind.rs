@@ -16,8 +16,6 @@
 //! nested deeper than their menu says (`menu.max_depth`) and are not too many
 //! is checked under a lock on the menu ([`crate::content::menu_tree`]).
 
-use std::collections::BTreeSet;
-
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgConnection};
@@ -206,18 +204,9 @@ fn bad_parent() -> anyhow::Error {
 }
 
 /// The link `fields` say theirs is under: `Ok(None)` for none, `Err` for a value
-/// that names none or several.
+/// that names no link id as one is written ([`super::menu_tree::parent_in`]).
 fn parent_of(fields: &Value) -> Result<Option<Uuid>> {
-    let value = &fields[PARENT];
-    if super::constraints::is_empty(Some(value)) {
-        return Ok(None);
-    }
-    let mut ids = BTreeSet::new();
-    super::references::ids_in(value, &mut ids);
-    match (ids.pop_first(), ids.is_empty()) {
-        (Some(id), true) => Ok(Some(id)),
-        _ => Err(bad_parent()),
-    }
+    super::menu_tree::parent_in(fields).map_err(|_| bad_parent())
 }
 
 /// Where a link of a menu is, for its check.
@@ -275,7 +264,9 @@ impl ItemService {
     /// another link of the same menu. One statement when it has a parent, or
     /// none when `previous` names the same one.
     ///
-    /// Circles, depth and counts are not checked (see the module).
+    /// A link named as its own parent is refused as a loop; the other loops,
+    /// depth and counts are checked under the menu's lock
+    /// ([`crate::content::menu_tree`]).
     pub(super) async fn check_menu_link(
         &self,
         link: LinkIn<'_>,
@@ -302,7 +293,7 @@ impl ItemService {
         }
         let (menu, id) = match link {
             LinkIn::New(menu) => (Some(menu), None),
-            LinkIn::Stored(id) if id == parent => return Err(bad_parent()),
+            LinkIn::Stored(id) if id == parent => return Err(super::menu_tree::cycle()),
             LinkIn::Stored(id) => (None, Some(id)),
         };
         let found: bool = sqlx::query_scalar(AssertSqlSafe(format!(

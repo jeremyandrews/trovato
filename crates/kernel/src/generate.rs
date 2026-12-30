@@ -397,6 +397,28 @@ pub async fn generate(
              (`trovato plugin install trovato_blog && trovato plugin enable trovato_blog`)"
         );
     }
+    if options.menu_links > 0 {
+        // Every site has the menu; one whose setup has not run has no record.
+        sqlx::query(
+            "INSERT INTO menu (tenant_id, name, label) VALUES ($1, 'main', 'Main menu') \
+             ON CONFLICT (tenant_id, name) DO NOTHING",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .execute(pool)
+        .await
+        .context("making the main menu")?;
+        // The menu takes them all, as deep as they go, or nothing is written;
+        // each batch checks again under the lock.
+        let mut tx = pool.begin().await?;
+        hold_for_links(
+            &mut tx,
+            "main",
+            i64::try_from(options.menu_links)?,
+            options.menu_links,
+        )
+        .await?;
+        tx.commit().await?;
+    }
     if options.tiles > 0 {
         let tile_types: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM item_type WHERE kind = 'tile' AND type = ANY($1)",
@@ -719,15 +741,6 @@ pub async fn generate(
 
     if options.menu_links > 0 {
         let started = Instant::now();
-        // Every site has the menu; one whose setup has not run has no record.
-        sqlx::query(
-            "INSERT INTO menu (tenant_id, name, label) VALUES ($1, 'main', 'Main menu') \
-             ON CONFLICT (tenant_id, name) DO NOTHING",
-        )
-        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .execute(pool)
-        .await
-        .context("making the main menu")?;
         run_batches(
             pool,
             "menu links",
@@ -955,6 +968,33 @@ fn segment_sql(n: &str) -> String {
     sql
 }
 
+/// Lock `menu` of the site written now, as every writer of links does, and
+/// check that it takes `adding` links more, of the tree `menu_links_sql`
+/// writes for `total`: two levels deep, or one for a single link. Under the
+/// lock, so no other write fills the menu meanwhile.
+async fn hold_for_links(
+    conn: &mut sqlx::PgConnection,
+    menu: &str,
+    adding: i64,
+    total: u64,
+) -> Result<()> {
+    use crate::content::menu_tree::{DEPTH_LIMIT, MAX_LINKS, count_links, locked_menus};
+    let held = locked_menus(conn, &[menu]).await?;
+    let max_depth = held.first().map_or(1, |(_, depth)| *depth);
+    let depth = if total > 1 { 2 } else { 1 };
+    if max_depth.clamp(1, DEPTH_LIMIT) < depth {
+        bail!("the menu {menu} is {max_depth} level deep, and the links generated are {depth}");
+    }
+    let have = count_links(conn, crate::tenant_scope::write_tenant(), menu).await?;
+    if have + adding > MAX_LINKS {
+        bail!(
+            "the menu {menu} holds {have} links, and {adding} more would be more than {MAX_LINKS}, \
+             the most a menu holds"
+        );
+    }
+    Ok(())
+}
+
 /// Run `sql` for every batch of `1..=total`, `options.parallel` statements at
 /// a time. The statement's parameters are the batch's first row number, then
 /// `extra` in order, then the batch's last row number.
@@ -1002,7 +1042,7 @@ async fn run_batches(
                     // writer of links does (`content::menu_tree`).
                     Some(menu) => {
                         let mut tx = pool.begin().await?;
-                        crate::content::menu_tree::lock_menus(&mut tx, &[menu]).await?;
+                        hold_for_links(&mut tx, menu, i64::try_from(hi - lo + 1)?, total).await?;
                         query.execute(&mut *tx).await?;
                         tx.commit().await?;
                     }

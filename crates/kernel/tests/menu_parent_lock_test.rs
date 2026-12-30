@@ -288,10 +288,17 @@ async fn crossed(
     for task in tasks {
         let result = task.await.expect("the move ends");
         match &result {
-            Ok(_) => applied += 1,
+            Ok(Some(_)) => applied += 1,
+            Ok(None) => panic!("the link to move is not found"),
             Err(_) => assert_eq!(parent_code(&result), "cycle"),
         }
     }
+    // As many of the moves are stored as were applied.
+    let mut stored = 0;
+    for (id, parent) in moves {
+        stored += usize::from(parent_of(id).await == Some(parent));
+    }
+    assert_eq!(stored, applied, "each applied move is stored, and no other");
     let mut looped = false;
     for link in links {
         looped |= in_a_loop(*link).await;
@@ -748,26 +755,23 @@ fn an_import_locks_the_menu_before_the_link_it_deletes() {
             "{}\n",
             json!({ "type": "delete", "kind": "item", "id": link })
         );
-        let importing = site.own.within(trovato_kernel::import::import(
-            &host_app().state,
-            line.as_bytes(),
-            false,
-        ));
+        let importing = {
+            let site = Arc::clone(&site);
+            tokio::spawn(async move {
+                site.own
+                    .within(trovato_kernel::import::import(
+                        &host_app().state,
+                        line.as_bytes(),
+                        false,
+                    ))
+                    .await
+            })
+        };
+        assert!(
+            waits_for(holder, &importing).await,
+            "the import ended without waiting for the menu"
+        );
         let writing = async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(holder)
-                .fetch_one(pool())
-                .await
-                .unwrap();
-                if waiting {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
             let free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR KEY SHARE NOWAIT")
                 .bind(link)
                 .execute(&mut *other)
@@ -776,6 +780,7 @@ fn an_import_locks_the_menu_before_the_link_it_deletes() {
             free.map(|_| ())
         };
         let (report, free) = tokio::join!(importing, writing);
+        let report = report.expect("the import ends");
         free.expect("the import has not locked the link before its menu");
         assert_eq!(report.expect("imports").of("item").deleted, 1);
         assert_eq!(site.count("side").await, 0, "the link is deleted");
@@ -816,5 +821,371 @@ fn deleting_a_link_of_a_loop_leaves_no_link_its_own_parent() {
         assert_eq!(parent_of(b).await, None, "B is at the top");
         // The tree is whole again: B takes a link under it.
         site.link("side", "Under B", Some(b)).await;
+    });
+}
+
+/// Whether a backend comes to wait for the backend `holder` before `task`
+/// ends: polled, never slept on.
+async fn waits_for<T>(holder: i32, task: &tokio::task::JoinHandle<T>) -> bool {
+    loop {
+        let done = task.is_finished();
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(pool())
+        .await
+        .unwrap();
+        if waiting {
+            return true;
+        }
+        if done {
+            return false;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A transaction holding the lock on `menu` of `site`, and its backend.
+async fn hold_menu(site: &Site, menu: &str) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = pool().begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM menu WHERE tenant_id = $1 AND name = $2 FOR NO KEY UPDATE",
+    )
+    .bind(site.own.tenant)
+    .bind(menu)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    (tx, holder)
+}
+
+/// An edit of a link through the model's own `Item::update`, which does not
+/// lock the menu first, while another write holds the menu and then needs the
+/// link's row (as a delete of its parent does): the edit lets go of the row
+/// and waits for the menu, so neither ends in a deadlock.
+#[test]
+fn an_edit_past_item_service_waits_for_the_menu_holding_no_row() {
+    run_test(async {
+        let site = site("bg15t-model-wait").await;
+        site.menu("side", 9).await;
+        let top = site.link("side", "Top", None).await;
+        let child = site.link("side", "Child", Some(top)).await;
+        let mut fields = stored_fields(child).await;
+        fields["weight"] = json!(7);
+        let change = edit(fields);
+
+        let (mut other, holder) = hold_menu(&site, "side").await;
+        let editing = {
+            let site = Arc::clone(&site);
+            tokio::spawn(async move {
+                site.own
+                    .within(Item::update(pool(), child, site.owner, change))
+                    .await
+            })
+        };
+        assert!(
+            waits_for(holder, &editing).await,
+            "the edit ended without waiting for the menu"
+        );
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+            .bind(child)
+            .execute(&mut *other)
+            .await
+            .expect("the menu's holder takes the link's row: the edit holds none");
+        other.commit().await.expect("the holder commits");
+        let edited = editing.await.expect("the edit ends");
+        assert!(edited.expect("the edit is applied").is_some());
+        assert_eq!(stored_fields(child).await["weight"], json!(7));
+        assert_eq!(parent_of(child).await, Some(top));
+    });
+}
+
+/// An unscoped `trovato import` that names another site's link refuses it
+/// without waiting for that site's menu.
+#[test]
+fn an_import_leaves_another_sites_menu_alone() {
+    run_test(async {
+        let site = site("bg15t-import-foreign").await;
+        site.menu("side", 9).await;
+        let link = site.link("side", "Theirs", None).await;
+        let (other, holder) = hold_menu(&site, "side").await;
+        let line = format!(
+            "{}\n",
+            json!({ "type": "delete", "kind": "item", "id": link })
+        );
+        let importing = tokio::spawn(async move {
+            trovato_kernel::import::import(&host_app().state, line.as_bytes(), false).await
+        });
+        assert!(
+            !waits_for(holder, &importing).await,
+            "the import waited for another site's menu"
+        );
+        let _ = other.rollback().await;
+        let refused = importing.await.expect("the import ends");
+        assert!(refused.is_err(), "another site's link is refused");
+        assert_eq!(site.count("side").await, 1, "the link is still there");
+    });
+}
+
+// =============================================================================
+// Parents written another way
+// =============================================================================
+
+/// A parent is a link's id as a link is written: hyphenated and lower case.
+/// One written any other way names no link and is refused, so the checks,
+/// which read the stored rows by SQL, never miss a parent.
+#[test]
+fn a_parent_written_another_way_is_refused() {
+    run_test(async {
+        let site = site("bg15t-parent-form").await;
+        site.menu("side", 9).await;
+        let a = site.link("side", "A", None).await;
+        let b = site.link("side", "B", None).await;
+        for other in [
+            json!(a.simple().to_string()),
+            json!(a.to_string().to_uppercase()),
+            json!({ "target_id": a }),
+        ] {
+            let mut fields = stored_fields(b).await;
+            fields["parent"] = other.clone();
+            let refused = site.update(b, edit(fields)).await;
+            assert_eq!(parent_code(&refused), "shape", "{other}");
+            assert_eq!(parent_of(b).await, None, "{other}: B stays at the top");
+        }
+        // Written the one way, the loop it would have hidden is refused.
+        site.move_to(b, Some(a)).await.expect("B under A");
+        assert_eq!(parent_code(&site.move_to(a, Some(b)).await), "cycle");
+    });
+}
+
+// =============================================================================
+// Repairs that would make it worse
+// =============================================================================
+
+/// In a menu already too deep, a link moved from one too deep branch to a
+/// deeper one is refused, and taken where it is as deep or less.
+#[test]
+fn a_move_deeper_in_a_menu_already_too_deep_is_refused() {
+    run_test(async {
+        let site = site("bg15t-overdeep").await;
+        site.menu("side", 3).await;
+        let chain = |names: &'static [&'static str]| {
+            let site = Arc::clone(&site);
+            async move {
+                let mut ids = Vec::new();
+                for name in names {
+                    ids.push(site.link("side", name, None).await);
+                }
+                for pair in ids.windows(2) {
+                    force_parent(pair[1], pair[0]).await;
+                }
+                ids
+            }
+        };
+        // P5 at depth 5, Q4 at depth 4, and the leaf under Q4 at depth 5.
+        let p = chain(&["P1", "P2", "P3", "P4", "P5"]).await;
+        let q = chain(&["Q1", "Q2", "Q3", "Q4", "Leaf"]).await;
+        let leaf = q[4];
+        let deeper = site.move_to(leaf, Some(p[4])).await;
+        assert_eq!(parent_code(&deeper), "max_depth");
+        assert_eq!(parent_of(leaf).await, Some(q[3]), "the leaf stays");
+        site.move_to(leaf, Some(p[3]))
+            .await
+            .expect("as deep as it was");
+        site.move_to(leaf, Some(q[2])).await.expect("less deep");
+        assert_eq!(parent_of(leaf).await, Some(q[2]));
+    });
+}
+
+/// A loop stored past the checks takes in no link that was not in it: a move
+/// that would is refused, one that makes the loop smaller is taken, and the
+/// loop can be cut.
+#[test]
+fn a_loop_takes_in_no_other_link() {
+    run_test(async {
+        let site = site("bg15t-loop-grow").await;
+        site.menu("side", 9).await;
+        // A under B and B under A, with C under B.
+        let a = site.link("side", "A", None).await;
+        let b = site.link("side", "B", Some(a)).await;
+        let c = site.link("side", "C", Some(b)).await;
+        force_parent(a, b).await;
+        for (id, parent) in [(a, c), (b, c)] {
+            let grown = site.move_to(id, Some(parent)).await;
+            assert_eq!(parent_code(&grown), "cycle");
+        }
+        assert_eq!(parent_of(a).await, Some(b));
+        assert_eq!(parent_of(b).await, Some(a));
+        assert!(!in_a_loop(c).await, "C is in no loop");
+
+        // A loop of three, A under B under C under A, made smaller: A under C.
+        force_parent(c, a).await;
+        force_parent(b, c).await;
+        assert!(in_a_loop(a).await && in_a_loop(b).await && in_a_loop(c).await);
+        site.move_to(a, Some(c))
+            .await
+            .expect("a smaller loop of links that were in it");
+        assert!(!in_a_loop(b).await, "B is out of the loop");
+        site.move_to(a, None).await.expect("cut the loop");
+        assert!(!in_a_loop(a).await && !in_a_loop(c).await);
+    });
+}
+
+/// Deleting a link stored as its own parent moves the links under it to the
+/// top, in their fields and their new revision.
+#[test]
+fn deleting_a_link_its_own_parent_moves_its_children_to_the_top() {
+    run_test(async {
+        let site = site("bg15t-self-delete").await;
+        site.menu("side", 9).await;
+        let a = site.link("side", "A", None).await;
+        let b = site.link("side", "B", Some(a)).await;
+        force_parent(a, a).await;
+        assert!(site.delete(a).await.expect("the delete is applied"));
+        assert_eq!(parent_of(b).await, None, "B is at the top");
+        let revision: Option<Value> = sqlx::query_scalar(
+            "SELECT r.fields -> 'parent' FROM item i \
+             JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $1",
+        )
+        .bind(b)
+        .fetch_one(pool())
+        .await
+        .unwrap();
+        assert_eq!(revision, None, "B's revision has no parent");
+        site.link("side", "Under B", Some(b)).await;
+    });
+}
+
+// =============================================================================
+// Menu records
+// =============================================================================
+
+/// A menu's `max_depth` is not lowered below its links: a config import of
+/// the record is refused while a link is deeper, and changes nothing.
+#[test]
+fn a_menu_is_not_made_shallower_than_its_links() {
+    run_test(async {
+        let site = site("bg15t-shallower").await;
+        site.menu("side", 9).await;
+        let a = site.link("side", "A", None).await;
+        let b = site.link("side", "B", Some(a)).await;
+        site.link("side", "C", Some(b)).await;
+        let save = |depth: i32| {
+            let site = Arc::clone(&site);
+            async move {
+                let mut menu = Menu::named("side", "side");
+                menu.max_depth = depth;
+                site.own.within(menu.save(pool())).await
+            }
+        };
+        save(2).await.expect_err("a link is at depth 3");
+        let depth: i32 =
+            sqlx::query_scalar("SELECT max_depth FROM menu WHERE tenant_id = $1 AND name = 'side'")
+                .bind(site.own.tenant)
+                .fetch_one(pool())
+                .await
+                .unwrap();
+        assert_eq!(depth, 9, "the record is unchanged");
+        save(3).await.expect("as deep as the links");
+        save(12).await.expect("deeper");
+    });
+}
+
+// =============================================================================
+// Generated links
+// =============================================================================
+
+/// `trovato generate --menu-links` writes no link its menu cannot take: none
+/// deeper than the menu allows, and none past 10,000.
+#[test]
+fn generated_links_fit_their_menu() {
+    run_test(async {
+        let db = trovato_test_utils::ScratchDb::create("bg15t_gen").await;
+        let pool = db.pool();
+        let dir = common::project_root().join("crates/kernel/migrations");
+        sqlx::migrate::Migrator::new(dir.as_path())
+            .await
+            .expect("the migrations")
+            .run(pool)
+            .await
+            .expect("migrate");
+        sqlx::query(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, \
+             plugin, settings) \
+             VALUES ('blog', 'Blog', '', true, 'Title', 'core', '{\"fields\": []}')",
+        )
+        .execute(pool)
+        .await
+        .expect("the blog type");
+        let default_site = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        sqlx::query(
+            "INSERT INTO menu (tenant_id, name, label, max_depth) VALUES ($1, 'main', 'Main', 1) \
+             ON CONFLICT (tenant_id, name) DO UPDATE SET max_depth = 1",
+        )
+        .bind(default_site)
+        .execute(pool)
+        .await
+        .expect("a menu one level deep");
+        let links = |pool: &PgPool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item WHERE kind = 7")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count")
+            }
+        };
+        let options = |menu_links| trovato_kernel::generate::GenerateOptions {
+            items: 5,
+            comments: 0,
+            tags: 2,
+            users: 2,
+            media: 0,
+            menu_links,
+            tiles: 0,
+            seed: 5,
+            batch: 7,
+            parallel: 2,
+        };
+        let generate = |menu_links| {
+            let pool = pool.clone();
+            async move {
+                trovato_kernel::generate::generate(
+                    &pool,
+                    &options(menu_links),
+                    "bg15t-password-0",
+                    |_| {},
+                )
+                .await
+            }
+        };
+        generate(20).await.expect_err("two levels in a menu of one");
+        assert_eq!(links(pool).await, 0, "no link is written");
+
+        // A menu of 9,990 links takes no 20 more.
+        sqlx::query("UPDATE menu SET max_depth = 9 WHERE tenant_id = $1 AND name = 'main'")
+            .bind(default_site)
+            .execute(pool)
+            .await
+            .unwrap();
+        // The anonymous user, whom the migrations make.
+        let author = Uuid::nil();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
+                               fields, tenant_id, menu_name) \
+             SELECT gen_random_uuid(), 'menu_link', 'Link ' || n, 1, $1, 0, 0, $2, \
+                    jsonb_build_object('link', jsonb_build_object('uri', '/x')), $3, 'main' \
+             FROM generate_series(1, $4) n",
+        )
+        .bind(author)
+        .bind(LIVE_STAGE_ID)
+        .bind(default_site)
+        .bind(MAX_LINKS - 10)
+        .execute(pool)
+        .await
+        .expect("fill the menu");
+        generate(20).await.expect_err("more than a menu holds");
+        assert_eq!(links(pool).await, MAX_LINKS - 10, "no link is written");
     });
 }

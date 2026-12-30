@@ -801,7 +801,8 @@ impl Item {
     /// a refusal.
     ///
     /// With `link`, the item is a menu link, and its menu is locked before its
-    /// row ([`crate::content::menu_tree`]).
+    /// row ([`crate::content::menu_tree`]). Without, a menu link whose menu
+    /// another write holds is written again from the start with it.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
@@ -814,28 +815,49 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
-        link: bool,
+        mut link: bool,
     ) -> Result<Option<Self>> {
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-        let menu = if link {
-            crate::content::menu_tree::lock_menu_of_link(&mut tx, id).await?
-        } else {
-            None
+        let mut input = input;
+        let (tx, found) = loop {
+            let mut tx = pool.begin().await.context("failed to start transaction")?;
+            let menu = if link {
+                crate::content::menu_tree::lock_menu_of_link(&mut tx, id, false)
+                    .await?
+                    .unwrap_or_default()
+            } else {
+                None
+            };
+            let written = Self::update_in(
+                &mut tx,
+                id,
+                author_id,
+                input,
+                refs,
+                moderation_state,
+                decided_on,
+                check,
+                adoption,
+                expected,
+                menu.as_deref(),
+            )
+            .await;
+            match written {
+                Ok(found) => break (tx, found),
+                // A menu link, whose menu another write holds: again, the menu
+                // first. The rollback frees the row it waits for.
+                Err(e) if !link => {
+                    match e.downcast::<crate::content::menu_tree::MenuNotHeld<UpdateItem>>() {
+                        Ok(crate::content::menu_tree::MenuNotHeld(again)) => {
+                            tx.rollback().await.context("failed to roll back")?;
+                            input = again;
+                            link = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         };
-        let found = Self::update_in(
-            &mut tx,
-            id,
-            author_id,
-            input,
-            refs,
-            moderation_state,
-            decided_on,
-            check,
-            adoption,
-            expected,
-            menu.as_deref(),
-        )
-        .await?;
         if !found {
             return Ok(None);
         }
@@ -857,7 +879,8 @@ impl Item {
     /// # Errors
     ///
     /// As [`Self::update_with_file_refs`], and [`RevisionChanged`]; the caller
-    /// rolls back.
+    /// rolls back. Without `menu`, a menu link whose menu another write holds
+    /// is `MenuNotHeld` (`content::menu_tree`), carrying `input` back.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -879,10 +902,17 @@ impl Item {
             return Ok(false);
         };
         // A menu link whose writer did not lock its menu first is checked
-        // under the lock all the same, taken now (`content::menu_tree`).
+        // under the lock all the same, taken now without waiting: a write that
+        // holds it may wait for this row (`content::menu_tree`). When one
+        // does, the writer starts again with the menu locked first.
         let unlocked_menu = match menu {
             None if current.kind == crate::content::kind::MENU_LINK_CODE => {
-                crate::content::menu_tree::lock_menu_of_link(tx, id).await?
+                match crate::content::menu_tree::lock_menu_of_link(tx, id, true).await? {
+                    Ok(menu) => menu,
+                    Err(()) => {
+                        return Err(crate::content::menu_tree::MenuNotHeld(input).into());
+                    }
+                }
             }
             _ => None,
         };
@@ -1194,7 +1224,7 @@ impl Item {
         let (mut paths, _): (Vec<String>, i64) = sqlx::query_as(AssertSqlSafe(format!(
             "WITH {} SELECT ARRAY(SELECT alias FROM url_alias WHERE source = $1{}), \
              (SELECT count(*) FROM held)",
-            crate::content::menu_tree::hold_menu_of_deleted_cte(),
+            crate::content::menu_tree::hold_menu_of_deleted_cte(None),
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(&source)
