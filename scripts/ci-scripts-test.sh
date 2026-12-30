@@ -4802,6 +4802,16 @@ if [ "$(grep -c '^- \*\*RUSTSEC' "$WORK/out")" = 50 ]; then pass "issue: names a
 has "issue: and says how many more" "$WORK/out" "- and 10 more; the audit output lists them all."
 if [ "$(awk '{ if (length($0) > m) m = length($0) } END { print m }' "$WORK/out")" -le 300 ]; then pass "issue: no line longer than 300"; else fail "issue: no line longer than 300"; fi
 
+# More than a pipe holds: a reader that leaves at the fiftieth breaks the pipe
+# every time, and not only when the writer is slow.
+: > "$WORK/audit-hundreds.log"
+long="$(printf 'x%.0s' $(seq 1 400))"
+for i in $(seq 1 400); do
+  printf 'Crate:     c%s\nID:        RUSTSEC-2026-%04d\nSolution:  %s\n\n' "$i" "$i" "$long" >> "$WORK/audit-hundreds.log"
+done
+expect "issue: findings of 400 vulnerabilities" 0 sai findings "$WORK/audit-hundreds.log"
+has "issue: and says how many of the 400 it leaves out" "$WORK/out" "- and 350 more; the audit output lists them all."
+
 echo "body" > "$WORK/issue-body.md"
 gh_state open-none
 expect "issue: open with none open" 0 sai open "$WORK/issue-body.md"

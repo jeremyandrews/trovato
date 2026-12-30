@@ -1,5 +1,5 @@
 ["search.anonymous.cold"]
-queries = 13
+queries = 14
 cache_gets = 13
 cache_misses = 7
 cache_sets = 1
@@ -51,3 +51,7 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["search.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["search.anonymous.cold".statements."select:url_alias:b4064c9e"]
+count = 1
+sql = "select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc"

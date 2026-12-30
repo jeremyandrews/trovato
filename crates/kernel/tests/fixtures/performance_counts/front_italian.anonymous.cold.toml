@@ -1,0 +1,65 @@
+["front_italian.anonymous.cold"]
+queries = 14
+cache_gets = 20
+cache_misses = 12
+cache_sets = 0
+plugin_calls = 0
+host_calls = 0
+gathers = 1
+renders = 1
+
+["front_italian.anonymous.cold".statements."commit:-:9505cacb"]
+count = 1
+sql = "commit"
+
+["front_italian.anonymous.cold".statements."select:item:03fd4e02"]
+count = 1
+sql = "select i.id, t.title, i.title from item t join item i on i.id = t.host_id where t.host_id = any($?) and t.language = $? and t.kind = ? and t.status = ?"
+
+["front_italian.anonymous.cold".statements."select:item:c0efed0c"]
+count = 1
+sql = 'select count(*) from "item" where "item"."status" = ? and (((item.kind = ? and item.status = ?) or (item.kind = ? and exists (select ? from item_reference r join item src on src.id = r.source_id where r.target_id = item.id and r.tenant_id = item.tenant_id and src.tenant_id = item.tenant_id and r.stage_id = ? and src.stage_id = ? and not exists (select ? from group_type gt where gt.machine_name = src.type) and not exists (select ? from group_relationship gc where gc.target_type = ? and gc.target_id = src.id and gc.kind = ?) and (src.fields -> r.field -> ?) is null and (src.kind = ? and src.status = ?))))) and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ?'
+
+["front_italian.anonymous.cold".statements."select:item_translation:425f4924"]
+count = 1
+sql = "select *, (select jsonb_build_object(?, w.title, ?, w.fields) from item_translation w where w.item_id = tile.tile_id and w.language = $?) as words from (select p.id, p.machine_name, i.title as label, p.region, p.weight, (p.status = ? and i.status = ?)::int as status, i.stage_id, i.created, i.changed, p.tenant_id, p.tile_id, p.theme, p.conditions, i.type as item_type, i.fields, t.settings->?->>? as renderer from tile_placement p join item i on i.id = p.tile_id join item_type t on t.type = i.type) tile where theme in (?) and stage_id = $? and status = ? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || machine_name)::uuid) order by weight asc, label asc, id asc"
+
+["front_italian.anonymous.cold".statements."select:menu_link:d2763d45"]
+count = 1
+sql = "select id, menu_name, path, title, parent_id, weight, hidden, plugin, stage_id, created, changed from menu_link where stage_id = $? and (tenant_id = ?::uuid or id <> md5(tenant_id::text || ? || path)::uuid) order by menu_name asc, weight asc, title asc"
+
+["front_italian.anonymous.cold".statements."select:role_permissions:fd553152"]
+count = 1
+sql = "select permission from role_permissions where role_id = $?"
+
+["front_italian.anonymous.cold".statements."select:select:4fc27279"]
+count = 1
+sql = 'select row_to_json(t) from (select "item".*, coalesce("_tr"."title", "item"."title") as "title", coalesce("item"."fields" || ("_tr"."fields" - ?::text[]), "item"."fields") as "fields", coalesce((select "_n"."value" from "item_aggregate" as "_n" where "_n"."name" = ? and "_n"."key" = cast("item"."id" as text) and "_n"."scope" = ?), ?) as "comment_count", "item"."id" as "_access_id", "item"."type" as "_access_type", "item"."status" as "_access_status", "item"."author_id" as "_access_author_id", "item"."stage_id" as "_access_stage_id", "item"."kind" as "_access_kind" from "item" left join (select "host_id" as "item_id", "language", "title", "fields" from "item" where "kind" = ? and "status" = ?) as "_tr" on "item"."id" = "_tr"."item_id" and "_tr"."language" = ? where "item"."status" = ? and (((item.kind = ? and item.status = ?) or (item.kind = ? and exists (select ? from item_reference r join item src on src.id = r.source_id where r.target_id = item.id and r.tenant_id = item.tenant_id and src.tenant_id = item.tenant_id and r.stage_id = ? and src.stage_id = ? and not exists (select ? from group_type gt where gt.machine_name = src.type) and not exists (select ? from group_relationship gc where gc.target_type = ? and gc.target_id = src.id and gc.kind = ?) and (src.fields -> r.field -> ?) is null and (src.kind = ? and src.status = ?))))) and "item"."stage_id" = ? and (item.kind = ?) and "item"."type" = ? order by "item"."created" desc, "item"."id" desc limit ? offset ?) t'
+
+["front_italian.anonymous.cold".statements."select:site_config:5ae99b77"]
+count = 1
+sql = "select key, value, updated from site_config where tenant_id = $?"
+
+["front_italian.anonymous.cold".statements."select:site_config:897f0424"]
+count = 1
+sql = "select value from site_config where key = $? and tenant_id = $?"
+
+["front_italian.anonymous.cold".statements."select:url_alias:2c11c267"]
+count = 1
+sql = "select a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed, (a.alias = any($?)) as exact, (select o.alias from url_alias o where o.source = a.source and o.stage_id = a.stage_id and o.language = $? order by o.created desc, o.id desc limit ?) as own_alias from url_alias a where (a.alias = any($?) or lower(a.alias) = lower($?)) and a.stage_id = $? order by (a.alias = any($?)) desc, case when a.language = $? then ? when a.language = ? then ? else ? end, a.created desc, a.id desc limit ?"
+
+["front_italian.anonymous.cold".statements."select:url_alias:8f9302ee"]
+count = 1
+sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["front_italian.anonymous.cold".statements."select:url_alias:b4064c9e"]
+count = 1
+sql = "select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc"
+
+["front_italian.anonymous.cold".statements."select:users:f3c15ad8"]
+count = 1
+sql = "select * from users where id = any($?)"
+
+["front_italian.anonymous.cold".statements."set:-:a19f4b64"]
+count = 1
+sql = "set local statement_timeout = ?"
