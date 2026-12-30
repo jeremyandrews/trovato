@@ -45,7 +45,7 @@ const KINDS: &[Kind] = &[Kind {
     allowed: &[
         (
             "crates/kernel/src/models/item_type.rs",
-            26,
+            27,
             "the model: the rule itself, its writes and its reads of one table by design",
         ),
         (

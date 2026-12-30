@@ -87,12 +87,17 @@ pub struct SharedItemType {
     pub item_type: ItemType,
 }
 
-/// A type as a site reads it, with whether it is the site's own.
+/// A type as a site reads it, with the row it is read from.
 #[derive(sqlx::FromRow)]
-struct VisibleItemType {
-    own: bool,
+pub struct VisibleItemType {
+    /// Whether it is the site's own row (`site_item_type`) and not a shared one.
+    pub own: bool,
+    /// Whether it is a shared row that only the main site reads
+    /// ([`SharedItemType::template`]).
+    pub template: bool,
+    /// The type itself.
     #[sqlx(flatten)]
-    item_type: ItemType,
+    pub item_type: ItemType,
 }
 
 /// A type opened for a change by [`ItemType::open_for_write`], its row locked.
@@ -266,24 +271,27 @@ impl ItemType {
     ) -> Result<Option<Self>> {
         Ok(Self::find_with_owner(pool, tenant, type_name)
             .await?
-            .map(|(_own, row)| row))
+            .map(|row| row.item_type))
     }
 
-    /// [`Self::find_for`], with whether the type found is the site's own row
-    /// (`site_item_type`) and not a shared one.
+    /// [`Self::find_for`], with the row the type is read from. One statement:
+    /// a page that finds the registry's copy expired runs it.
     pub async fn find_with_owner<'e>(
         pool: impl sqlx::PgExecutor<'e>,
         tenant: Uuid,
         type_name: &str,
-    ) -> Result<Option<(bool, Self)>> {
-        let sql = format!("SELECT own, {ITEM_TYPE_COLS} FROM item_type_of($1, $2)");
-        let row = sqlx::query_as::<_, VisibleItemType>(AssertSqlSafe(sql))
+    ) -> Result<Option<VisibleItemType>> {
+        let sql = format!(
+            "SELECT own, NOT own AND EXISTS (SELECT 1 FROM item_type c \
+                                             WHERE c.type = $2 AND c.template) AS template, \
+                    {ITEM_TYPE_COLS} FROM item_type_of($1, $2)"
+        );
+        sqlx::query_as::<_, VisibleItemType>(AssertSqlSafe(sql))
             .bind(tenant)
             .bind(type_name)
             .fetch_optional(pool)
             .await
-            .context("failed to fetch item type")?;
-        Ok(row.map(|row| (row.own, row.item_type)))
+            .context("failed to fetch item type")
     }
 
     /// The row of `item_type` with this machine name, whatever the request's

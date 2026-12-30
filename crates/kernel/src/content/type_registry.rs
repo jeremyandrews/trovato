@@ -1028,16 +1028,12 @@ impl ContentTypeRegistry {
         }
         let tenant = crate::tenant_scope::write_tenant();
         let found = ItemType::find_with_owner(&self.inner.pool, tenant, type_name).await?;
-        let Some((own, row)) = found else {
+        let Some(found) = found else {
             return Ok(None);
         };
-        let def = self.definition_from_row(&row);
-        // Whether a shared row is a template only a look at the row says.
-        let template = !own
-            && ItemType::find_shared(&self.inner.pool, type_name)
-                .await?
-                .is_some_and(|shared| shared.template);
-        self.cache_row(&row, own.then_some(tenant), template);
+        let def = self.definition_from_row(&found.item_type);
+        let owner = found.own.then_some(tenant);
+        self.cache_row(&found.item_type, owner, found.template);
         Ok(Some(def))
     }
 
