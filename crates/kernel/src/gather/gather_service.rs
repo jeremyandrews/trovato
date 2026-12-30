@@ -2042,7 +2042,10 @@ impl GatherService {
                 resolved_definition.item_type.clone(),
             )
         {
-            let named = |field: &str| field.strip_prefix("fields.").map(str::to_string);
+            let named = |field: &str| {
+                let path = field.strip_prefix("fields.")?;
+                Some(access::governing_field(path).to_string())
+            };
             let asked: Vec<String> = resolved_definition
                 .filters
                 .iter()
@@ -2961,6 +2964,17 @@ impl GatherService {
         } else {
             (HashMap::new(), HashSet::new())
         };
+        // What a translation leaves to its original, when one is laid over.
+        let parts = match self.content_types.get() {
+            Some(types)
+                if context.language.is_some()
+                    && record_ctx.is_none()
+                    && builder_def.base_table == "item" =>
+            {
+                types.translated_parts(builder_def.item_type.as_deref())
+            }
+            _ => std::collections::BTreeMap::new(),
+        };
         let (served, type_gin) = match (record_ctx, builder_def.item_type.as_deref()) {
             (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
             _ => (HashSet::new(), false),
@@ -3026,6 +3040,7 @@ impl GatherService {
             .with_group_predicate(group_predicate)
             .with_extensions(self.extensions.clone())
             .with_language(context.language.clone())
+            .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
@@ -4937,6 +4952,19 @@ impl GatherService {
             {
                 errors.push(format!(
                     "Select field table alias '{alias}' contains invalid characters"
+                ));
+            }
+        }
+
+        // The words of a translation are parts of fields, each with its own
+        // access decision: a gather names one of them, never all at once.
+        let named = definition.fields.iter().map(|f| &f.field_name);
+        let named = named.chain(definition.all_filters().into_iter().map(|f| &f.field));
+        for name in named.chain(definition.sorts.iter().map(|s| &s.field)) {
+            if access::names_all_words(name) {
+                errors.push(format!(
+                    "Field '{name}' is the translated words of every field: name the field \
+                     too, as in '{name}.<field>.title'"
                 ));
             }
         }

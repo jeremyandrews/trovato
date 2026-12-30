@@ -32,7 +32,7 @@
 //! site and a role by their machine names ([`add_role`],
 //! [`remove_permissions`], [`delete_role`]). The site's own role screens and
 //! the role tools (`tools::role_ops`) act on one role of one site by its id
-//! ([`create_site_role`], [`rename_site_role`], [`set_site_role_grants`],
+//! ([`create_site_role`], [`update_site_role`], [`set_site_role_grants`],
 //! [`delete_site_role`]). Both write through the same functions here, so both
 //! meet the same refusals ([`RoleRefused`]) and leave the same security
 //! events the network's roles do. Who may make a change is the caller's
@@ -51,7 +51,7 @@ use crate::models::role::well_known::{
     ANONYMOUS_MACHINE_NAME, ANONYMOUS_ROLE_ID, ANONYMOUS_ROLE_LABEL, AUTHENTICATED_MACHINE_NAME,
     AUTHENTICATED_ROLE_ID, AUTHENTICATED_ROLE_LABEL,
 };
-use crate::models::role::{GrantDiff, refuse_retired, site_role_may_hold};
+use crate::models::role::{ANONYMOUS_NO_FACTOR, GrantDiff, refuse_retired, site_role_may_hold};
 use crate::models::tenant::{DEFAULT_TENANT_ID, Tenant};
 use crate::services::audit::AuditTrail;
 use crate::services::people::ADMINISTER_SITE_MEMBERS;
@@ -369,7 +369,7 @@ pub(crate) struct RoleAdded {
 /// A role of the site as a write on it reads it, its label as
 /// [`Role::name`].
 const ROLE_COLUMNS: &str = "id, machine_name, COALESCE(local_name, machine_name) AS name, \
-     created, is_admin, tenant_id";
+     created, is_admin, requires_second_factor, tenant_id";
 
 /// [`create_role_in`], counting the grants it wrote. A role it makes is
 /// labelled `label`, or its name when that is `None`; a role the site has
@@ -873,14 +873,31 @@ pub(crate) async fn lock_labels(conn: &mut sqlx::PgConnection, tenant: Uuid) -> 
 ///
 /// # Errors
 ///
-/// [`RoleRefused`] when either name cannot be the role's, or a statement's
-/// failure; then nothing is written.
+/// As [`create_site_role_requiring`].
 pub async fn create_site_role(
     pool: &PgPool,
     audit: &AuditTrail,
     tenant: Uuid,
     machine_name: &str,
     label: &str,
+) -> Result<Role> {
+    create_site_role_requiring(pool, audit, tenant, machine_name, label, false).await
+}
+
+/// [`create_site_role`], requiring a second factor of its holders when
+/// `requires_second_factor` says so.
+///
+/// # Errors
+///
+/// [`RoleRefused`] when either name cannot be the role's, or a statement's
+/// failure; then nothing is written.
+pub async fn create_site_role_requiring(
+    pool: &PgPool,
+    audit: &AuditTrail,
+    tenant: Uuid,
+    machine_name: &str,
+    label: &str,
+    requires_second_factor: bool,
 ) -> Result<Role> {
     let label = label.trim();
     let mut tx = pool.begin().await?;
@@ -891,11 +908,43 @@ pub async fn create_site_role(
     if let Some(problem) = machine_name_problem(&mut *tx, tenant, machine_name).await? {
         return Err(RoleRefused::MachineName(problem).into());
     }
-    let role = insert_role_in(&mut tx, audit, tenant, machine_name, label).await?;
+    let mut role = insert_role_in(&mut tx, audit, tenant, machine_name, label).await?;
+    if requires_second_factor {
+        set_requires_factor(&mut tx, tenant, &mut role, true).await?;
+        audit
+            .security_in(
+                &mut tx,
+                role_event(SecurityEventKind::RoleChanged, role.id, &role.name)
+                    .detail("requires_second_factor_was", false)
+                    .detail("requires_second_factor_now", true),
+            )
+            .await?;
+    }
     tx.commit().await?;
     roles_changed(tenant);
     record_role(audit, "create", role.id, &role.name).await;
     Ok(role)
+}
+
+/// Set whether the site's role `role` requires a second factor, on `conn`.
+async fn set_requires_factor(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    role: &mut Role,
+    required: bool,
+) -> Result<()> {
+    if required && role.machine_name == ANONYMOUS {
+        return Err(RoleRefused::Kept(ANONYMOUS_NO_FACTOR.to_string()).into());
+    }
+    sqlx::query("UPDATE roles SET requires_second_factor = $3 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(role.id)
+        .bind(required)
+        .execute(conn)
+        .await
+        .context("failed to set whether the role requires a second factor")?;
+    role.requires_second_factor = Some(required);
+    Ok(())
 }
 
 /// Refuse a change to the site's [`SYSTEM`] role, which its people see and do
@@ -933,45 +982,52 @@ pub const OWNER_KEEPS_ALL: &str = "The owner role always keeps every permission 
                                    that someone can always manage it. Give people another role \
                                    to let them do less.";
 
-/// Change the label of the site's role `id`, with its `role.changed`. `label`
+/// Change the label of the site's role `id`, and whether it requires a second
+/// factor when `requires_second_factor` says, with its `role.changed`. `label`
 /// is trimmed. The machine name stays, so nothing that refers to the role is
-/// affected. The label it already has is no change and no event.
+/// affected. What it already has is no change and no event.
 ///
 /// # Errors
 ///
 /// [`RoleRefused`], or a statement's failure; then nothing is written.
-pub async fn rename_site_role(
+pub async fn update_site_role(
     pool: &PgPool,
     audit: &AuditTrail,
     tenant: Uuid,
     id: Uuid,
     label: &str,
+    requires_second_factor: Option<bool>,
 ) -> Result<Role> {
     let label = label.trim();
     let mut tx = pool.begin().await?;
     lock_labels(&mut tx, tenant).await?;
     let mut role = role_by_id_in(&mut tx, tenant, id).await?;
     refuse_read_only(&role.machine_name)?;
-    if role.name == label {
+    let required = requires_second_factor.filter(|wanted| *wanted != role.requires_factor());
+    if role.name == label && required.is_none() {
         return Ok(role);
     }
-    if let Some(problem) = label_problem(&mut *tx, tenant, Some(id), label).await? {
-        return Err(RoleRefused::Label(problem).into());
+    if role.name != label {
+        if let Some(problem) = label_problem(&mut *tx, tenant, Some(id), label).await? {
+            return Err(RoleRefused::Label(problem).into());
+        }
+        sqlx::query("UPDATE roles SET local_name = $3 WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(id)
+            .bind(label)
+            .execute(&mut *tx)
+            .await
+            .context("failed to change the role's label")?;
+        role.name = label.to_string();
     }
-    sqlx::query("UPDATE roles SET local_name = $3 WHERE tenant_id = $1 AND id = $2")
-        .bind(tenant)
-        .bind(id)
-        .bind(label)
-        .execute(&mut *tx)
-        .await
-        .context("failed to change the role's label")?;
-    role.name = label.to_string();
-    audit
-        .security_in(
-            &mut tx,
-            role_event(SecurityEventKind::RoleChanged, role.id, &role.name),
-        )
-        .await?;
+    let mut event = role_event(SecurityEventKind::RoleChanged, role.id, &role.name);
+    if let Some(required) = required {
+        event = event
+            .detail("requires_second_factor_was", !required)
+            .detail("requires_second_factor_now", required);
+        set_requires_factor(&mut tx, tenant, &mut role, required).await?;
+    }
+    audit.security_in(&mut tx, event).await?;
     tx.commit().await?;
     roles_changed(tenant);
     record_role(audit, "update", role.id, &role.name).await;
@@ -1236,7 +1292,7 @@ pub async fn list_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<String>> {
 pub async fn assignable_roles(pool: &PgPool, tenant: Uuid) -> Result<Vec<Role>> {
     sqlx::query_as::<_, Role>(
         "SELECT id, machine_name, COALESCE(local_name, machine_name) AS name, created, \
-                is_admin, tenant_id \
+                is_admin, requires_second_factor, tenant_id \
          FROM roles WHERE tenant_id = $1 AND machine_name <> ALL($2) \
          ORDER BY COALESCE(local_name, machine_name)",
     )

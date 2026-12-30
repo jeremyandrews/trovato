@@ -26,10 +26,9 @@ const ITEM_TYPE: &str = "language_nav_test";
 
 /// The shared app with content translation on, which every test here reads.
 ///
-/// Translated menu labels come from `item_translation`, which the kernel reads
-/// only where `trovato_content_translation` is enabled (B371). The table comes
-/// first, so no request made between the two steps reads a table that does not
-/// exist yet.
+/// Translated menu labels come from the translations of the items a menu links
+/// to, which the kernel reads only where `trovato_content_translation` is
+/// enabled (B371).
 async fn app() -> &'static TestApp {
     let app = shared_app().await;
     common::ensure_translation_table(app);
@@ -126,11 +125,7 @@ async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
             .execute(&db)
             .await
             .ok();
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&db)
-            .await
-            .ok();
+        common::remove_translations(&db, id).await;
         items.delete(id, &admin()).await.ok();
         trovato_kernel::menu::navigation::invalidate_config_menus();
     });
@@ -154,17 +149,7 @@ async fn create_page(app: &TestApp, slug: &str, title: &str) -> Page {
 }
 
 async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, $2, $3, '{}'::jsonb) \
-         ON CONFLICT (item_id, language) DO UPDATE SET title = EXCLUDED.title",
-    )
-    .bind(item)
-    .bind(language)
-    .bind(title)
-    .execute(&app.db)
-    .await
-    .expect("record translation");
+    common::translate(&app.db, item, language, title, serde_json::json!({})).await;
     // Raw SQL, past the model that would invalidate the menu cache, and a
     // translation changes a menu entry's label and address.
     trovato_kernel::menu::navigation::invalidate_config_menus();
@@ -531,7 +516,7 @@ fn a_gather_page_localizes_its_menus() {
 
 /// With content translation off, nothing is translated, and nothing breaks.
 ///
-/// The kernel read `item_translation`, the content translation plugin's table,
+/// The kernel read `item_translation`, then the content translation plugin's table,
 /// whether or not the plugin was on. On a site with two languages and no such
 /// plugin, every gather page outside the default language answered 500 (the
 /// gather joined the missing table) and every menu on it came back empty (the

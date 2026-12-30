@@ -385,6 +385,10 @@ async fn make_and_drop_tag(app: &TestApp, items: &ItemService, item_type: &str) 
         )
         .await
         .expect("create the tag");
+    items
+        .translate(tag.id, "it", "Nato", &json!({}), &admin())
+        .await
+        .expect("translate the tag");
     assert!(items.delete_tag(tag.id, &admin()).await.expect("delete it"));
 }
 
@@ -451,6 +455,22 @@ fn a_plugin_that_names_media_hears_each_tap_once_with_the_kind() {
         make_and_drop_tag(app, &items, &tag).await;
         let of_tag = heard(&app.db, &tag).await;
         assert!(of_tag.is_empty(), "a kind not named: {:?}", taps(&of_tag));
+    });
+}
+
+/// No item tap hears of a tag, or of its translation, whatever the manifest
+/// names: the category tag taps tell of both.
+#[test]
+fn a_plugin_that_names_tag_hears_no_item_tap_of_a_translated_tag() {
+    run_test(async {
+        let app = shared_app().await;
+        ensure_log(&app.db).await;
+        common::ensure_translation_table(app);
+        let items = service_from(app, &copy_naming(&["tag"]));
+        let tag = type_of(app, "tag").await;
+        make_and_drop_tag(app, &items, &tag).await;
+        let of_tag = heard(&app.db, &tag).await;
+        assert!(of_tag.is_empty(), "{:?}", taps(&of_tag));
     });
 }
 

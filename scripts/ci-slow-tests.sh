@@ -45,8 +45,27 @@ ENTRIES=$(mktemp)
 PASSES=$(mktemp)
 CALIB=$(mktemp)
 WORK_HI=$(mktemp)
-trap 'rm -f "$ENTRIES" "$PASSES" "$CALIB" "$WORK_HI"' EXIT
+ONE=$(mktemp -d)
+trap 'rm -rf "$ENTRIES" "$PASSES" "$CALIB" "$WORK_HI" "$ONE"' EXIT
 TESTS_REPORTS=""
+
+# A shard that ran its tests once (a `passes.txt` of 1 beside its reports) is
+# read as the two passes scripts/ci-time-budgets.sh makes of it: the single one
+# twice, but for the targets that ran again. Without that file, a report that is
+# missing fails, below.
+for report in "$@"; do
+  case "$report" in */pass-[0-9]*.tests) ;; *) continue ;; esac
+  d=$(dirname "$report")
+  if [ -e "$d/passes.txt" ] && [ "$(cat "$d/passes.txt")" = 1 ]; then
+    if [ "$#" -ne 2 ] || [ "$1" != "$d/pass-1.tests" ] || [ "$2" != "$d/pass-2.tests" ]; then
+      echo "::error::a shard of one pass is checked by its pass-1.tests and pass-2.tests alone"
+      exit 1
+    fi
+    "$ROOT/scripts/ci-time-budgets.sh" two-passes "$d" "$ONE" || exit 1
+    set -- "$ONE/pass-1.tests" "$ONE/pass-2.tests"
+    break
+  fi
+done
 
 for report in "$@"; do
   if [ ! -s "$report" ]; then
@@ -161,6 +180,8 @@ if [ -n "$SLOWER" ]; then FAILED=$(printf '%s\n%s' "$FAILED" "$SLOWER" | sed '/^
 
 if [ -n "$FAILED" ]; then
   printf '%s\n' "$FAILED" | sed 's/^/::error::/'
+  # scripts/ci-time-budgets.sh `over` asks for the list, not the verdict.
+  [ "${OVER_BUDGET:-}" != report ] || exit 0
   echo "Make it faster, or add it to .config/slow-tests.txt with its measured time and the reason it cannot be."
   exit 1
 fi

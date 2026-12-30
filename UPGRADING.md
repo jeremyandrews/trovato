@@ -49,6 +49,250 @@ oauth clients`, or a role with no permission) is not copied.
 A role you would not want on new sites can be deleted from the network before
 you create them; deleting it later changes no site that already has a copy.
 
+## Translations are items: planned downtime
+
+**Who this affects:** every site. A site with translations needs planned downtime,
+and going back to the old version afterwards needs the backup. A site without
+translations needs the stop too, and it is over at once.
+
+**What changed:**
+
+- The words of an item in another language are an item of the type `translation`,
+  with versions. Saving a translation keeps the words that were there before.
+  **Remove** takes it off the site and keeps its words: open the language on the
+  item's **Translate** screen and save it, and it is back.
+- A value that means the same in every language (a number, a date, a photo, a
+  reference, the address of a link) is the item's own in every language. Change it
+  once, and it changes everywhere. A field's form has a new choice, **In other
+  languages**, for a photo with words in it, or an address for each language.
+- **No page changes on the day you upgrade, but for three mends.** Where a translation
+  shows another photo or price than its item today, the upgrade sets that choice for
+  the field, so it still does, and names the field in its output. The mends:
+  - A picture or file that a translation uses, in a field or in its text, is served to
+    everyone who may view the item that is translated, as one that the item uses
+    itself is. Visitors were refused it when nothing else they may view used it, and
+    saw a broken picture or a link that did not work on the translated page. The
+    translated item decides, not the translation: an unpublished one, or one in a
+    private group or on a stage, opens nothing. **This opens a file that was hidden on
+    purpose too**, when a translation links to one that only an unpublished item, a
+    private group or a stage uses: nobody was asked when that link was saved. A query
+    under "Before you upgrade" lists every such file.
+  - Beside a translation whose stored fields are JSON `null`, a listing now shows the
+    item's own picture and summary, as the item's page did.
+  - A listing that has a column for the title of a link shows none where the
+    translation's link has no title, as the item's page does. It showed the title in
+    the item's language.
+- Deleting an item deletes its translations, and undoing the deletion brings them
+  back with every version. They used to stay behind in the database.
+- Erasing the account of a translator keeps the translations of other people's items.
+- `trovato domain rewrite-links` rewrites links inside translations too.
+- `item_translation` is a view, for your own gathers and for a plugin that reads it.
+  It has the columns it had and shows the published translations on Live. Nothing
+  can be written through it: a plugin uses `save-translation` and
+  `delete-translation`. In its `fields`, a link whose address is the item's is its title alone, under
+  `_words`, and a value that is the item's own is left out.
+
+### Before you upgrade
+
+Ask, on the release you run now, which translations cannot be items. The first one
+found stops the upgrade with "cannot become an item". Nothing is moved then, but
+the migrations before it have run, and the new release does not start until this is
+repaired.
+
+```sql
+SELECT 'translation' AS what, t.item_id::text AS item, t.language, left(t.title, 60) AS title, i.kind,
+       length(t.title) AS title_length, i.language AS item_language, NULL AS publish
+FROM item_translation t JOIN item i ON i.id = t.item_id
+WHERE i.kind IN (1, 3) OR length(t.title) > 255 OR t.language = i.language
+   OR t.language NOT IN (SELECT id FROM language)
+UNION ALL
+SELECT 'retired stage copy', c.original_id::text, c.language, left(c.title, 60), i.kind, length(c.title), i.language, NULL
+FROM stage_retired_copy_translation c JOIN item i ON i.id = c.original_id
+WHERE i.kind IN (1, 3) OR length(c.title) > 255 OR c.language = i.language
+   OR c.language NOT IN (SELECT id FROM language)
+UNION ALL
+SELECT 'undo record', d.kept -> 'row' ->> 'id', t.word ->> 'language', left(t.word ->> 'title', 60),
+       (d.kept -> 'row' ->> 'kind')::int, length(t.word ->> 'title'), d.kept -> 'row' ->> 'language', p.id::text
+FROM stage_publish p
+CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL (SELECT e.entry -> 'before') d(kept)
+CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(d.kept -> 'translations')
+    WHEN 'array' THEN d.kept -> 'translations' ELSE '[]' END) t(word)
+WHERE p.undone_by IS NULL AND d.kept ->> 'entity' = 'item'
+  AND ((d.kept -> 'row' ->> 'kind')::int IN (1, 3) OR length(t.word ->> 'title') > 255
+       OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
+       OR t.word ->> 'language' NOT IN (SELECT id FROM language));
+```
+
+A site that never had the translation plugin, or no stages, has not got every one of
+these tables, and 0.107 keeps no undo records (`stage_publish.undo`); leave out the
+part the database does not know. No row, nothing to do.
+Otherwise, by what the row says:
+
+| The row | Do this |
+|---|---|
+| `language` is not a language of the site | Add it under **Languages**. It has to stay: a language that has translations is not deleted, and one taken off the site counts, because its words are kept and nothing deletes them for good yet. If you want neither the words nor the language, delete these rows of `item_translation` before you upgrade |
+| `title_length` is over 255 | The script below cuts it. Or give it a shorter title on the **Translate** screen first |
+| `kind` is 1 (a comment) or 3 (a form submission) | Nobody could have written it on a screen. The script below takes it out of the way |
+| `language` is `item_language` | The item is written in that language, so its own words are the ones to keep. But where the site's default language is another one, a page in the item's language shows this row in place of the item's words: open the page, and copy what you want to keep into the item first. Then the script below takes the row out of the way |
+| `what` is `undo record` | Add the language, if that is what is missing. Otherwise save the words with the query below, and then remove the record: `trovato stage prune-publishes --older-than <days>` deletes every record that is older. Those publishes can no longer be undone |
+
+The script is
+[`scripts/upgrade/repair-translations.sql`](scripts/upgrade/repair-translations.sql)
+of the new release:
+`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f repair-translations.sql`. It first
+copies each row it touches, with every column, to a table of its own,
+`translation_set_aside`, which nothing reads. The copies stay there, after the upgrade
+too, until you drop that table. After it, or at once when the upgrade had already stopped, start the
+upgrade again.
+
+The words in the undo records, all of them, with the publish each belongs to:
+
+```sql
+SELECT p.id AS publish, p.stage_label AS stage, e.entry -> 'before' ->> 'title' AS item,
+       t.word ->> 'language' AS language, t.word ->> 'title' AS title, t.word -> 'fields' AS fields
+FROM stage_publish p
+CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(e.entry -> 'before' -> 'translations')
+    WHEN 'array' THEN e.entry -> 'before' -> 'translations' ELSE '[]' END) t(word)
+WHERE p.undone_by IS NULL AND e.entry -> 'before' ->> 'entity' = 'item'
+ORDER BY p.started, 3, 4;
+```
+
+**Ask which files the upgrade opens to visitors.** This lists each file that a
+translation names, in a field or in its text, that its item does not use itself, and
+that no published item outside a group uses. It is written for 0.107. On a database that
+is past 0.107, put the rest of the first `-- 0.108` line in place of the line above it,
+and take the comment off the second:
+
+```sql
+WITH uses (file, item) AS (
+  SELECT file_id, item_id FROM file_reference
+  -- 0.108 has no such table: SELECT f.id, r.source_id FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id
+), named (item, language, field, key) AS (
+  SELECT t.item_id, t.language, e.key, k.key
+  FROM item_translation t
+  CROSS JOIN LATERAL jsonb_each(CASE jsonb_typeof(t.fields) WHEN 'object' THEN t.fields ELSE '{}' END) e
+  CROSS JOIN LATERAL jsonb_path_query(e.value, 'strict $.** ? (@.type() == "string")') s(value)
+  CROSS JOIN LATERAL (
+    SELECT replace(regexp_replace(lower(s.value #>> '{}'), '^\s*(urn:uuid:)?\{?|\}?\s*$', '', 'g'), '-', '')
+    UNION ALL
+    SELECT 'local://' || m[1]
+    FROM regexp_matches(s.value #>> '{}', '(?:local://|/files/)([A-Za-z0-9/_.~-]*)', 'g') m
+  ) k(key)
+)
+SELECT DISTINCT i.id AS item, i.title, n.language, n.field, f.filename AS file,
+       (SELECT name FROM users WHERE id = f.owner_id) AS uploaded_by,
+       (SELECT string_agg(DISTINCT o.title, ', ') FROM uses u JOIN item o ON o.id = u.item
+        WHERE u.file = f.id) AS used_by
+FROM named n
+JOIN (SELECT id, replace(id::text, '-', '') AS key FROM file_managed
+      UNION ALL SELECT id, uri FROM file_managed
+      -- 0.108 has these too: UNION ALL SELECT id, replace(media_id::text, '-', '') FROM file_managed UNION ALL SELECT id, 'local://' || substr(public_path, 8) FROM file_managed
+     ) k ON k.key = n.key
+JOIN file_managed f ON f.id = k.id AND f.status = 1
+JOIN item i ON i.id = n.item AND i.tenant_id = f.tenant_id
+WHERE NOT EXISTS (SELECT 1 FROM uses u WHERE u.file = f.id AND u.item = i.id)
+  AND NOT EXISTS (SELECT 1 FROM uses u JOIN item o ON o.id = u.item
+                  WHERE u.file = f.id AND o.status = 1
+                    AND o.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+                    AND NOT EXISTS (SELECT 1 FROM group_relationship g
+                                    WHERE g.target_type = 'item' AND g.target_id = o.id))
+ORDER BY 2, 3, 4;
+```
+
+`used_by` names the items that use the file today, none of which a visitor may view. A
+row with nothing there is most often a picture that was meant for the translation. Where
+readers of the translated item should not have the file, take the link or the value out
+of the translation on its **Translate** screen before you upgrade.
+
+Then ask what of your own hangs on the table: a view, a foreign key, a function that
+takes its rows. The upgrade replaces the table by a view, and stops at once with "cannot
+become a view while these use it" rather than remove what is yours.
+
+```sql
+SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid) AS object
+FROM pg_depend d
+JOIN pg_class c ON c.oid = to_regclass('item_translation')
+JOIN pg_type t ON t.oid = c.reltype
+WHERE d.deptype = 'n'
+  AND ((d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid)
+       OR (d.refclassid = 'pg_type'::regclass AND d.refobjid IN (t.oid, t.typarray))
+       OR (d.refclassid = 'pg_constraint'::regclass
+           AND d.refobjid IN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = c.oid)));
+```
+
+A stock site has none. Keep the definition of each one it prints, drop it, and make it
+again after the upgrade: `item_translation` is there under its name and with its columns.
+A foreign key cannot be made again, because it would point at a view. Point it at the
+item (`item_id`) instead. Three things of your own go with the table and do not stop the
+upgrade, so note them: a `GRANT` on it and its membership of a publication have to be
+made again (a publication takes no view: publish `item`), and an index of your own on it
+is gone, because a view has none.
+
+**The words of items that were deleted** went on lying in the table. They are not
+moved, and this is the last time you can read them. Save what this prints if you
+want any of it:
+
+```sql
+SELECT t.* FROM item_translation t
+WHERE NOT EXISTS (SELECT 1 FROM item i WHERE i.id = t.item_id);
+```
+
+### The upgrade
+
+Stop every server of the site, back up the database, and start the new version,
+which migrates before it serves. Translations move 10,000 at a time, and an
+upgrade that is interrupted goes on where it stopped when you start it again.
+120,000 translations, 16 MB of words, took a little over a minute on a laptop. While
+they move they are there twice: have free disk of about twice what this prints, of
+which half is given back at the end.
+
+```sql
+SELECT pg_size_pretty(pg_total_relation_size('item_translation'));
+```
+
+### Afterwards
+
+- **Export the item types your config files hold**, when the output named a field
+  that is now translatable, or this prints one. An import of the old file is
+  refused while a translation holds a value of its own there.
+
+```sql
+SELECT t.type, NULL AS site, f ->> 'field_name' AS field
+FROM item_type t CROSS JOIN jsonb_array_elements(t.settings -> 'fields') f
+WHERE f -> 'settings' -> 'translatable' = 'true'
+UNION ALL
+SELECT t.type, t.tenant_id::text, f ->> 'field_name'
+FROM site_item_type t CROSS JOIN jsonb_array_elements(t.settings -> 'fields') f
+WHERE f -> 'settings' -> 'translatable' = 'true';
+```
+
+  `site` is empty for the types every site shares, and the site's id for a type a
+  hosted site made or changed for itself.
+
+  Where such a value is only an old copy, choose **The same in every language** on
+  the field's form. It lists the translations, and asks.
+- **Undoing a publish from before the upgrade** that changed or deleted a translated
+  item reports a conflict, because its record does not say what the translations were.
+  Look at the item, and choose **Overwrite**.
+- **For plugin authors:** drop `item_translation` from `db_tables` where you only wrote
+  to it. Reading it still needs the line. Drop it from `site_tables` in any case: a
+  manifest that has it there no longer loads, because a view is no plugin's table. A query over `item` that names no kind now
+  finds translations too: say `kind = 0`, which is content.
+
+## A role can require a second factor
+
+Nothing to do. The setting is off until an administrator ticks "Requires a second
+factor" on a role; tick it only when every server is upgraded, since the previous
+version does not know it. [docs/admin-permissions.md](docs/admin-permissions.md#requiring-a-second-factor)
+has the rules, and [docs/api-reference.md](docs/api-reference.md) what a script that
+signs in at `POST /user/login/json` as such an account gets.
+
+**Before you tick it** for administrators, check that `ENCRYPTION_KEY` is set, set up your
+own second factor, and keep a shell on the server at hand. The role form warns when the
+key is missing.
+
 ## Signing in asks for the second factor
 
 **Who this affects:** every account that turned on two-factor authentication at
@@ -421,13 +665,10 @@ A title does not cure a translation of a comment or of a form submission, or one
 into the language the item is written in now, and the screen refuses both. Where the site's default is
 another language, a page in the item's language shows such a row in place of the
 item's own words, so copy what you want to keep into the item first. Then remove
-the stored row, with the two values the query printed. Deleting only the file
-does not help, because the next export writes it again:
-
-```sql
-DELETE FROM item_translation
-WHERE item_id = '<item id>' AND language = '<language>';
-```
+the stored row. Deleting only the file
+does not help, because the next export writes it again. The upgrade that makes
+translations items asks for this too, and brings a script that does it and keeps a
+copy: ["Translations are items"](#translations-are-items-planned-downtime).
 
 Run `trovato cache clear`, then export again. `trovato config import <dir>
 --dry-run` names every file that is still refused, and writes nothing.
@@ -1650,6 +1891,25 @@ these. Once a statement has its lock, the table waits until the migration's
 transaction commits, so a migration keeps the work under an exclusive lock
 short and leaves backfills to a batched job.
 
+### Skipping releases
+
+`trovato migrate`, and a server that migrates as it starts, go from one release
+to the next. A schema that is further behind is refused before anything is
+applied, because servers of the old release may still be running on it. The
+message names the releases to go through, in order. To take them all at once,
+within one major version:
+
+```sh
+# stop every server, take a backup, then with the new release:
+trovato migrate --servers-stopped
+```
+
+A new major version upgrades only from the last release of the one before it,
+with or without the flag. After skipping releases, the way back is the backup:
+the schema supports only the release just before the new one. `trovato migrate
+--check` says whether a release may migrate the schema, and changes nothing. A
+site upgraded from a release that did not record its version yet is not refused.
+
 ### Rolling back
 
 **Redeploy the previous image or binary. Never roll back the schema.** There
@@ -1661,8 +1921,14 @@ accepts migrations it does not know unless one is marked incompatible.
 - One server: reinstall the previous binary and restart it. With the default
   `MIGRATE_ON_START=true` it finds nothing to apply and starts.
 
-When the newer release is fixed, upgrade again. Its migrations are already
-applied, so `trovato migrate` finds nothing to do.
+When the newer release is fixed, upgrade again. If the fix is a later release,
+stop the servers before you migrate: the rule above goes by the schema's release,
+and the servers run an older one. `deploy.sh` refuses this by itself.
+
+**Not past a security release.** The entry of a release that fixes a security
+hole has the line `Rollback floor: yes`, alone. Once that release has migrated
+the schema, an older server, from 0.108.0 on, does not become ready, and
+`rollback.sh` refuses its image. Go forward to a fixed release instead.
 
 ## v0.107.0 — 2026-12-16
 

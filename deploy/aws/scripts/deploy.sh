@@ -23,6 +23,33 @@ digest="${image##*@sha256:}"
 export IMAGE="$image" RELEASE="${digest:0:12}"
 job="migrate-$RELEASE"
 
+echo "== checking that $image may migrate the schema"
+says="$(ask_image "$site" "$image" check '"migrate", "--check"')" ||
+    die "$image may not migrate $site's schema (above); nothing has changed. If it skips releases, deploy each one named above in order, or stop the site and migrate first (README, Deploying and rolling back)"
+floor="$(sed -n 's/^Rollback floor: //p' <<<"$says")"
+oldest="$(sed -n 's/^Previous release: //p' <<<"$says")"
+[[ -n "$floor" && -n "$oldest" ]] || die "$image did not say its previous release and rollback floor; nothing has changed"
+# For rollback.sh: the oldest release that runs on the schema this one leaves,
+# and the newest security release this one contains.
+marks=("trovato.io/previous-release=$oldest")
+[[ "$floor" == none ]] || marks+=("trovato.io/rollback-floor=$floor")
+# The check above goes by the schema. After a rollback, or in a rollout that has
+# not finished, servers older than the schema still run: ask what each one runs.
+pods="$(kubectl -n "$site" get pods -l app.kubernetes.io/name=trovato,app.kubernetes.io/component=server -o json)" ||
+    die "could not list $site's servers; nothing has changed"
+running="$(jq -r '[.items[] | select(.status.phase | IN("Succeeded", "Failed") | not) | .spec.containers[0].image] | unique[]' <<<"$pods")"
+for old in $running; do
+    [[ "$old" != "$image" ]] || continue
+    release="$(image_release "$site" "$old")" || die "the running $old did not say which release it is; nothing has changed"
+    grep -qxE "(Release|Previous release): ${release//./\\.}" <<<"$says" ||
+        die "$site has servers running $release, which cannot run on the schema of $image. Nothing has changed. Finish the rollout or deploy the releases between them in order, or stop the site first (README, Deploying and rolling back)"
+done
+# Before the migration: were this script cut off after it, a rollback would
+# otherwise go by the marks of the release before.
+if site_has "$site" deployment; then
+    kubectl -n "$site" annotate deployment/trovato "${marks[@]}" --overwrite >/dev/null
+fi
+
 echo "== migrating with $image"
 # A Job that failed before is deleted, so a retry of the same release runs
 # the migrations again instead of reporting the old failure.
@@ -61,6 +88,7 @@ else
         "$AWS_DIR/scripts/mail-setup.sh" "$site" "$image"
     fi
     kubectl apply -f "$dir/50-deployment.yaml"
+    kubectl -n "$site" annotate deployment/trovato "${marks[@]}" --overwrite >/dev/null
 fi
 # A new release ends any rollback that stopped half way (rollback.sh).
 kubectl -n "$site" annotate deployment/trovato kubernetes.io/change-cause="deploy $image" trovato.io/rolling-back-from- --overwrite

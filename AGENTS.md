@@ -55,7 +55,8 @@ The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
 not a superuser and must not need one
 ([docs/docker-development.md](docs/docker-development.md#the-database-roles)).
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
-CI runs the integration targets in six shards with a database each, twice;
+CI runs the integration targets in six shards with a database each, twice on
+`main` and once on most pull requests;
 [docs/testing-ci.md](docs/testing-ci.md) says how.
 
 Refresh the generated facts below after changing what they list:
@@ -63,6 +64,16 @@ Refresh the generated facts below after changing what they list:
 ```sh
 UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 ```
+
+## Push once
+
+Each push to a branch with an open pull request cancels its running CI and starts
+another, on runners every pull request shares
+([CONTRIBUTING.md](CONTRIBUTING.md#push-once)). So:
+
+- run the checks your change touches locally, gather the fixes, and push once;
+- when CI is red, read every failure of the run before pushing a fix;
+- do not push only to save work.
 
 ## Adding a route or an admin screen
 

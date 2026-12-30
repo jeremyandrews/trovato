@@ -21,13 +21,16 @@ use uuid::Uuid;
 use super::builtin::internal;
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
+use super::principal::{Channel, Credential};
 use super::registry::{Registry, RegistryError};
 use crate::i18n::UiMessage;
 use crate::models::Role;
-use crate::models::role::well_known::{ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID};
+use crate::models::role::well_known::{
+    ANONYMOUS_MACHINE_NAME, ANONYMOUS_ROLE_ID, AUTHENTICATED_ROLE_ID,
+};
 use crate::models::role::{
-    LastAdministrator, RetiredPermission, machine_name_from_label, refuse_retired,
-    site_role_may_hold,
+    ANONYMOUS_NO_FACTOR, LastAdministrator, RetiredPermission, machine_name_from_label,
+    refuse_retired, site_role_may_hold,
 };
 use crate::services::audit::AuditActor;
 use crate::services::people::{ADMINISTER_SITE_MEMBERS, ADMINISTER_USERS, Authority, site};
@@ -52,6 +55,19 @@ pub const DELETE_NOT_COVERED: &str =
 /// The refusal of a new label for what the role carries.
 pub const RENAME_NOT_COVERED: &str =
     "You may not rename a role carrying permissions you do not hold.";
+
+/// Why the second factor setting is not somebody's to change.
+pub const FACTOR_NOT_COVERED: &str =
+    "Only an administrator may change whether a role requires a second factor.";
+
+/// Why a role that requires a second factor is not somebody's to delete.
+pub const DELETE_REQUIRES_FACTOR: &str =
+    "Only an administrator may delete a role that requires a second factor.";
+
+/// Why it cannot be turned on where nobody could set a factor up.
+pub const NO_FACTOR_POSSIBLE: &str = "Nobody could set up a second factor here, so whoever holds \
+     the role would be locked out: this server has no ENCRYPTION_KEY, and passkeys do not work \
+     at this address.";
 
 /// The every permission setting: the network's alone.
 const NETWORK_ONLY_PROPERTIES: &[&str] = &["is_admin"];
@@ -163,6 +179,8 @@ pub struct RoleOutput {
     /// Whether it has every permission, whatever it lists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_admin: Option<bool>,
+    /// Whether whoever holds it must have a second factor to sign in.
+    pub requires_second_factor: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -193,6 +211,7 @@ pub async fn list(state: &AppState) -> anyhow::Result<Vec<RoleOutput>> {
                 found.permissions.clone_from(&every);
             }
             out.push(RoleOutput {
+                requires_second_factor: found.role.requires_factor(),
                 id: found.role.id,
                 machine_name: found.role.machine_name,
                 label: found.role.name,
@@ -205,6 +224,7 @@ pub async fn list(state: &AppState) -> anyhow::Result<Vec<RoleOutput>> {
     }
     for role in state.roles().list().await? {
         out.push(RoleOutput {
+            requires_second_factor: role.requires_factor(),
             id: role.id,
             members: state.roles().member_count(role.id).await?,
             permissions: state.roles().get_permissions(role.id).await?,
@@ -326,9 +346,53 @@ pub async fn create_problems(
     Ok(problems)
 }
 
+/// What is wrong with a role requiring a second factor from now on, if
+/// anything: that nobody signs in as it (`role`, none for a new one), or that
+/// nobody could set a factor up here.
+pub fn factor_problem(state: &AppState, role: Option<&Role>) -> Option<(&'static str, UiMessage)> {
+    let problem = if role.is_some_and(is_anonymous) {
+        ANONYMOUS_NO_FACTOR
+    } else if FactorSetup::here(state) == FactorSetup::Impossible {
+        NO_FACTOR_POSSIBLE
+    } else {
+        return None;
+    };
+    Some(("requires_second_factor", UiMessage::new(problem)))
+}
+
+/// Whether `role` is the role of visitors who are not signed in, the network's
+/// or a site's own.
+pub fn is_anonymous(role: &Role) -> bool {
+    role.id == ANONYMOUS_ROLE_ID || role.machine_name == ANONYMOUS_MACHINE_NAME
+}
+
+/// Which second factors can be set up where the request is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactorSetup {
+    /// An authenticator app, and whatever else there is.
+    App,
+    /// Passkeys alone: the server has no `ENCRYPTION_KEY`.
+    PasskeysOnly,
+    /// None.
+    Impossible,
+}
+
+impl FactorSetup {
+    /// What there is here.
+    pub fn here(state: &AppState) -> Self {
+        if state.secret_box().is_some() {
+            Self::App
+        } else if state.factors_here().rp_id.is_some() {
+            Self::PasskeysOnly
+        } else {
+            Self::Impossible
+        }
+    }
+}
+
 /// Everything wrong with labelling the role `role` of here `label`, and with
-/// its every permission setting becoming `is_admin`, as [`create_problems`]
-/// says it.
+/// its every permission setting becoming `is_admin` and its second factor
+/// setting `requires_second_factor`, as [`create_problems`] says it.
 ///
 /// # Errors
 ///
@@ -338,8 +402,12 @@ pub async fn update_problems(
     role: &Role,
     label: &str,
     is_admin: Option<bool>,
+    requires_second_factor: Option<bool>,
 ) -> anyhow::Result<Vec<(&'static str, UiMessage)>> {
     let mut problems = Vec::new();
+    if requires_second_factor == Some(true) && !role.requires_factor() {
+        problems.extend(factor_problem(state, Some(role)));
+    }
     if let Some(site) = site() {
         // The label it has is kept, whatever else has it too.
         if label.trim() != role.name
@@ -392,6 +460,36 @@ fn require_administrator(ctx: &ToolContext, is_admin: Option<bool>) -> Result<()
     Ok(())
 }
 
+/// Only a person at a browser, from the role's form, says whether a role
+/// requires a second factor, on or off: never a token, an MCP client or an
+/// assistant, and not as a proposal either. Any of those could otherwise take
+/// off the protection that is there for a stolen credential, or hold people
+/// back whom nobody meant to.
+///
+/// Deleting a role that requires one takes the requirement off too, so that is
+/// a person's as well.
+fn require_person(ctx: &ToolContext, changes_it: bool) -> Result<(), ToolError> {
+    if changes_it
+        && (ctx.principal.credential != Credential::Session
+            || ctx.channel != Channel::Form
+            || ctx.proposal_id.is_some())
+    {
+        return Err(ToolError::forbidden(
+            "Only a person at the role's page in a browser may change whether a role requires a \
+             second factor, or delete a role that does.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `authority` may change if a role requires a second factor: an
+/// administrator, of the network or of the site. The permissions a role lists
+/// do not say who holds it: one with none may be there only to make the
+/// administrators have a factor, and `authenticated` holds everybody.
+pub fn may_set_factor(authority: &Authority) -> bool {
+    matches!(authority, Authority::Unrestricted)
+}
+
 /// A role to add.
 #[derive(Debug, Deserialize, JsonSchema)]
 struct CreateInput {
@@ -406,10 +504,21 @@ struct CreateInput {
     /// Whether the role has every permission. Only an administrator may say.
     #[serde(default)]
     is_admin: Option<bool>,
+    /// Whether whoever holds the role must have a second factor to sign in.
+    /// Only a person at the role's page in a browser may say.
+    #[serde(default)]
+    requires_second_factor: Option<bool>,
 }
 
 async fn check_create(ctx: &ToolContext, input: &CreateInput) -> Result<String, ToolError> {
     require_administrator(ctx, input.is_admin)?;
+    require_person(ctx, input.requires_second_factor.is_some())?;
+    if input.requires_second_factor == Some(true) {
+        if !may_set_factor(&Authority::of_context(&ctx.user)) {
+            return Err(ToolError::forbidden(FACTOR_NOT_COVERED));
+        }
+        refuse(factor_problem(&ctx.state, None).as_slice())?;
+    }
     let machine_name = new_machine_name(input.machine_name.as_deref(), &input.label);
     let problems = create_problems(&ctx.state, &input.label, &machine_name)
         .await
@@ -432,22 +541,24 @@ fn role_create() -> Tool {
             let created = as_caller(&ctx, async {
                 match site() {
                     Some(site) => {
-                        site_roles::create_site_role(
+                        site_roles::create_site_role_requiring(
                             state.db(),
                             state.audit_trail(),
                             site,
                             &machine_name,
                             &input.label,
+                            input.requires_second_factor.unwrap_or(false),
                         )
                         .await
                     }
                     None => {
                         state
                             .roles()
-                            .create_role(
+                            .create_role_requiring(
                                 Some(&machine_name),
                                 &input.label,
                                 input.is_admin.unwrap_or(false),
+                                input.requires_second_factor.unwrap_or(false),
                             )
                             .await
                     }
@@ -485,6 +596,11 @@ struct UpdateInput {
     /// Only an administrator may say.
     #[serde(default)]
     is_admin: Option<bool>,
+    /// Whether whoever holds the role must have a second factor to sign in;
+    /// left out, it stays as it is. Only a person at the role's page in a
+    /// browser may say.
+    #[serde(default)]
+    requires_second_factor: Option<bool>,
 }
 
 /// The role `id` of here, when `authority` may change its label. On a site's
@@ -514,9 +630,19 @@ async fn check_update(ctx: &ToolContext, input: &UpdateInput) -> Result<Role, To
     let authority = Authority::of_context(&ctx.user);
     let role = renamable(&ctx.state, &authority, input.id).await?;
     require_administrator(ctx, input.is_admin)?;
-    let problems = update_problems(&ctx.state, &role, &input.label, input.is_admin)
-        .await
-        .map_err(internal)?;
+    require_person(ctx, input.requires_second_factor.is_some())?;
+    if input.requires_second_factor.is_some() && !may_set_factor(&authority) {
+        return Err(ToolError::forbidden(FACTOR_NOT_COVERED));
+    }
+    let problems = update_problems(
+        &ctx.state,
+        &role,
+        &input.label,
+        input.is_admin,
+        input.requires_second_factor,
+    )
+    .await
+    .map_err(internal)?;
     refuse(&problems)?;
     Ok(role)
 }
@@ -534,19 +660,25 @@ fn role_update() -> Tool {
             let state = &ctx.state;
             let renamed = as_caller(&ctx, async {
                 match site() {
-                    Some(site) => site_roles::rename_site_role(
+                    Some(site) => site_roles::update_site_role(
                         state.db(),
                         state.audit_trail(),
                         site,
                         input.id,
                         &input.label,
+                        input.requires_second_factor,
                     )
                     .await
                     .map(Some),
                     None => {
                         state
                             .roles()
-                            .update_with(input.id, &input.label, input.is_admin)
+                            .update_requiring(
+                                input.id,
+                                &input.label,
+                                input.is_admin,
+                                input.requires_second_factor,
+                            )
                             .await
                     }
                 }
@@ -809,6 +941,9 @@ pub async fn deletable(
     if !authority.covers_role(&role, &permissions) {
         return Err(ToolError::forbidden(DELETE_NOT_COVERED));
     }
+    if role.requires_factor() && !may_set_factor(authority) {
+        return Err(ToolError::forbidden(DELETE_REQUIRES_FACTOR));
+    }
     Ok(role)
 }
 
@@ -847,6 +982,7 @@ fn role_delete() -> Tool {
             let state = &ctx.state;
             let authority = Authority::of_context(&ctx.user);
             let role = deletable(state, &authority, input.id).await?;
+            require_person(&ctx, role.requires_factor())?;
             // Counted before the delete, which takes the assignments with it.
             let members = members(state, role.id).await.map_err(internal)?;
             let deleted = as_caller(&ctx, async {
@@ -880,6 +1016,7 @@ fn role_delete() -> Tool {
     .with_describe(|ctx: ToolContext, input: DeleteInput| async move {
         let authority = Authority::of_context(&ctx.user);
         let role = deletable(&ctx.state, &authority, input.id).await?;
+        require_person(&ctx, role.requires_factor())?;
         let members = members(&ctx.state, role.id).await.map_err(internal)?;
         Ok(Description {
             summary: format!(

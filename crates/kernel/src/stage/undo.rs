@@ -397,8 +397,8 @@ impl Table {
 /// A deletion entry: the whole row of what went, and for an item what went
 /// with it (its revisions, the record of which were published from a stage,
 /// its translations with all of theirs, and the Live aliases and menu links its
-/// delete took). `translations` is the rows of `item_translation`;
-/// `translation_items` the translations that are items.
+/// delete took). A record from before translations were items has their rows
+/// under `translations` instead of `translation_items`.
 pub(crate) async fn deletion_before(
     conn: &mut PgConnection,
     review: &StageReview,
@@ -430,24 +430,6 @@ pub(crate) async fn deletion_before(
             .fetch_all(&mut *conn)
             .await
             .context("failed to keep the deleted item's published revisions")?;
-            // Translations are a plugin's table, kept when it is installed.
-            let has_translations: bool =
-                sqlx::query_scalar("SELECT to_regclass('item_translation') IS NOT NULL")
-                    .fetch_one(&mut *conn)
-                    .await
-                    .context("failed to look for translations")?;
-            let translations: Vec<Value> = if has_translations {
-                sqlx::query_scalar(
-                    "SELECT to_jsonb(t) FROM item_translation t WHERE t.item_id = $1 \
-                     ORDER BY t.language",
-                )
-                .bind(id)
-                .fetch_all(&mut *conn)
-                .await
-                .context("failed to keep the deleted item's translations")?
-            } else {
-                Vec::new()
-            };
             let translation_items = super::hosted::keep(conn, id).await?;
             // An alias or menu link this publish also deletes by its own
             // record is kept by that record, not twice.
@@ -507,7 +489,6 @@ pub(crate) async fn deletion_before(
                 "row": row,
                 "revisions": revisions,
                 "published": published,
-                "translations": translations,
                 "translation_items": translation_items,
                 "aliases": aliases,
                 "menu_links": menu_links,
@@ -815,10 +796,8 @@ async fn insert_links(
 }
 
 /// Put back what a deletion took from Live, with original ids, on the undo
-/// stage: an item with its revisions and its translations that are items (the
-/// rows of `item_translation` are never deleted by a publish, so they are still
-/// there), and the aliases and menu links its
-/// delete removed; or the alias or menu link row.
+/// stage: an item with its revisions and its translations with theirs, and the
+/// aliases and menu links its delete removed; or the alias or menu link row.
 pub(crate) async fn restore_deletion(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -866,6 +845,7 @@ async fn restore_item_row(
         .get("translation_items")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
+    let rows = super::hosted::rows_of_an_older_record(before, translations);
     super::hosted::refuse_unless_restorable(
         conn,
         before
@@ -873,6 +853,7 @@ async fn restore_item_row(
             .and_then(Value::as_str)
             .unwrap_or_default(),
         translations,
+        &rows,
     )
     .await?;
     let current = uuid_at(row, "current_revision_id");
@@ -962,6 +943,7 @@ async fn restore_item_row(
     // Its translations, now that it is there: one of them may be among the
     // items that refer to it.
     super::hosted::restore(conn, target, &item_type, translations, expired).await?;
+    super::hosted::restore_rows(conn, id, &item_type, &rows).await?;
     // The items that referred to it write those references again.
     let referred: Vec<Uuid> = before
         .get("referenced_by")
@@ -1047,7 +1029,8 @@ impl UndoCounts {
                 ("menu_links", _, _) => c.links_removed += 1,
                 ("deletions", _, Some(ITEM)) if before.get("row").is_some() => {
                     c.items_restored += 1;
-                    c.item_translations_restored += count("translation_items");
+                    c.item_translations_restored +=
+                        count("translation_items").max(count("translations"));
                     c.item_aliases_restored += count("aliases");
                     c.item_links_restored += count("menu_links");
                 }

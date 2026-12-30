@@ -181,6 +181,7 @@ pub(crate) fn account_deleted_event(user_id: Uuid) -> SecurityEvent {
         .detail("comments_tombstoned", 0)
         .detail("files_deleted", 0)
         .detail("revisions_anonymized", 0)
+        .detail("translations_anonymized", 0)
 }
 
 /// An account [`UserService::update_in`] changed: the account as it is now,
@@ -996,6 +997,7 @@ impl UserService {
                 .detail("comments_tombstoned", counts.tombstones)
                 .detail("files_deleted", counts.files)
                 .detail("revisions_anonymized", counts.revisions)
+                .detail("translations_anonymized", counts.translations)
                 .detail("audit_rows_pseudonymized", audit_kept)
                 .detail("audit_rows_erased", audit_erased)
                 .detail("sessions_revoked", sessions_revoked)

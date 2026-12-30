@@ -373,6 +373,19 @@ impl RoleService {
         label: &str,
         is_admin: bool,
     ) -> Result<Role> {
+        self.create_role_requiring(machine_name, label, is_admin, false)
+            .await
+    }
+
+    /// [`Self::create_role`], requiring a second factor of the role's holders
+    /// when `requires_second_factor` says so.
+    pub async fn create_role_requiring(
+        &self,
+        machine_name: Option<&str>,
+        label: &str,
+        is_admin: bool,
+        requires_second_factor: bool,
+    ) -> Result<Role> {
         let mut tx = self.inner.pool.begin().await?;
         let mut role = match machine_name {
             Some(machine_name) => {
@@ -383,13 +396,14 @@ impl RoleService {
         if is_admin && let Some(set) = Role::set_is_admin(&mut *tx, role.id, true).await? {
             role = set;
         }
-        self.inner
-            .audit
-            .security_in(
-                &mut tx,
-                role_event(SecurityEventKind::RoleCreated, role.id, &role.name),
-            )
-            .await?;
+        let mut event = role_event(SecurityEventKind::RoleCreated, role.id, &role.name);
+        if requires_second_factor
+            && let Some(set) = Role::set_requires_second_factor(&mut *tx, role.id, true).await?
+        {
+            role = set;
+            event = event.detail("requires_second_factor_now", true);
+        }
+        self.inner.audit.security_in(&mut tx, event).await?;
         tx.commit().await?;
         info!(role_id = %role.id, machine_name = %role.machine_name, name = %role.name, "role created");
         self.record_role("create", role.id, &role.name).await;
@@ -417,6 +431,19 @@ impl RoleService {
         id: Uuid,
         name: &str,
         is_admin: Option<bool>,
+    ) -> Result<Option<Role>> {
+        self.update_requiring(id, name, is_admin, None).await
+    }
+
+    /// [`Self::update_with`], and whether the role requires a second factor
+    /// when `requires_second_factor` is given. That one setting changes no
+    /// session: it is read when somebody signs in.
+    pub async fn update_requiring(
+        &self,
+        id: Uuid,
+        name: &str,
+        is_admin: Option<bool>,
+        requires_second_factor: Option<bool>,
     ) -> Result<Option<Role>> {
         // The two implicit roles are held by nobody's assignment, so a role
         // property read from assignments would never reach their holders:
@@ -449,8 +476,20 @@ impl RoleService {
                     .await?;
             }
         }
+        let mut factor_change: Option<(bool, bool)> = None;
+        if let (Some(required), Some(current)) = (requires_second_factor, role.as_ref())
+            && current.requires_factor() != required
+        {
+            factor_change = Some((!required, required));
+            role = Role::set_requires_second_factor(&mut *tx, id, required).await?;
+        }
         if let Some(ref r) = role {
             let mut event = role_event(SecurityEventKind::RoleChanged, r.id, &r.name);
+            if let Some((was, now)) = factor_change {
+                event = event
+                    .detail("requires_second_factor_was", was)
+                    .detail("requires_second_factor_now", now);
+            }
             if let Some((was, now)) = property_change {
                 event = event.detail("was_admin", was).detail("is_admin", now);
             }

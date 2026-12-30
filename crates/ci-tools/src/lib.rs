@@ -30,8 +30,9 @@
 //!   file by hand, and names the command beside a changed generated file
 //!   ([`shared_files`]); it never fails.
 //!
-//! And one that decides rather than checks: `ci-changed-jobs`, whether a pull
-//! request needs the Coverage job and the theme checks ([`changed_jobs`]).
+//! And one that decides rather than checks: `ci-changed-jobs`, what a pull
+//! request needs of the Coverage job, the theme checks, the Test shards'
+//! second pass and the release image ([`changed_jobs`]).
 //!
 //! And one that is only a unit test, on the repository's own files:
 //! `database_role`, that no CI job or Compose file connects as a superuser.

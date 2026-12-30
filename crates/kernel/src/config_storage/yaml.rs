@@ -1841,6 +1841,15 @@ async fn same_as_stored(
     let Some(stored) = stored else {
         return Ok(false);
     };
+    if let (ConfigEntity::Role(stored), ConfigEntity::Role(incoming)) = (stored, &pe.entity)
+        && incoming.requires_second_factor.is_none()
+    {
+        // What a file leaves out is kept, so it is no difference.
+        let mut filled = incoming.clone();
+        filled.requires_second_factor = stored.requires_second_factor;
+        return Ok(entity_yaml(&ConfigEntity::Role(stored.clone()))
+            == entity_yaml(&ConfigEntity::Role(filled)));
+    }
     let written = entity_yaml(stored);
     Ok(written.is_some()
         && written == entity_yaml(&pe.entity)
@@ -2276,6 +2285,7 @@ async fn validate_references(
     };
     validate_item_translations(storage, pool, parsed, failures).await;
     validate_kernels_own_types(pool, parsed, failures).await;
+    validate_translated_fields(pool, parsed, failures).await;
     validate_item_type_fields(parsed, &kinds, failures);
     validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
@@ -2479,6 +2489,97 @@ async fn validate_kernels_own_types(
             error,
         });
     }
+}
+
+/// The most translations a refusal of an import names.
+const HELD_NAMED: i64 = 5;
+
+/// Refuse an imported item type that would make less of a field translated
+/// while translations hold a value of their own there: readers of those
+/// languages would get the original's. The upgrade that made translations items
+/// turned the setting on for such a field, so a file from before it does this.
+/// Whoever means it says so on the field's form, and imports again.
+async fn validate_translated_fields(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(item_type) = pe.entity.as_item_type() else {
+            continue;
+        };
+        match translated_fields_problems(pool, item_type).await {
+            Ok(problems) => {
+                failures.extend(problems.into_iter().map(|error| ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error,
+                }));
+            }
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!(
+                    "failed to look for translated values of '{}': {e:#}",
+                    item_type.type_name
+                ),
+            }),
+        }
+    }
+}
+
+/// What [`validate_translated_fields`] refuses of one type, a message for each
+/// field.
+async fn translated_fields_problems(
+    pool: &PgPool,
+    item_type: &crate::models::ItemType,
+) -> Result<Vec<String>> {
+    use crate::content::translation::{Part, values_held};
+
+    let Some(stored) = crate::models::ItemType::find_by_type(pool, &item_type.type_name).await?
+    else {
+        return Ok(Vec::new());
+    };
+    let fields = |settings: &serde_json::Value| -> Vec<FieldDefinition> {
+        settings
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| serde_json::from_value(d.clone()).ok())
+            .collect()
+    };
+    let after = fields(&item_type.settings);
+    let mut problems = Vec::new();
+    let mut conn = pool.acquire().await?;
+    for before in fields(&stored.settings) {
+        let Some(field) = after.iter().find(|f| f.field_name == before.field_name) else {
+            continue;
+        };
+        let (count, first) = values_held(
+            &mut conn,
+            &item_type.type_name,
+            None,
+            &field.field_name,
+            (Part::of(&before), Part::of(field)),
+            HELD_NAMED,
+        )
+        .await?;
+        if count == 0 {
+            continue;
+        }
+        let named: Vec<String> = first
+            .iter()
+            .map(|t| format!("item {} in '{}'", t.item_id, t.language))
+            .collect();
+        problems.push(format!(
+            "field '{}': {count} translation(s) hold a value of their own, which would not be \
+             shown any more ({}{}). Export the type to keep its `translatable` setting, or \
+             choose what is translated on the field's form first",
+            field.field_name,
+            named.join(", "),
+            if count > HELD_NAMED { ", ..." } else { "" },
+        ));
+    }
+    Ok(problems)
 }
 
 /// Refuse an imported item type whose field definitions the kernel cannot
