@@ -201,6 +201,15 @@ impl GatherService {
         {
             rule = format!("({rule} OR {links})");
         }
+        // And profiles by theirs.
+        if lists.profiles
+            && let Some((profiles, _)) = visibility
+                .site_rule
+                .as_ref()
+                .and_then(crate::access::sql::SiteRule::profile_sql)
+        {
+            rule = format!("({rule} OR {profiles})");
+        }
 
         let mut rows = format!(" AND {}", kinds_predicate(&definition.kinds));
         if visibility.stage_ids.is_empty() {

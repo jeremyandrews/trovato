@@ -746,6 +746,7 @@ impl ItemService {
                 target_viewable: false,
                 original: None,
                 tile_permission: None,
+                account_active: false,
             },
             stage: crate::access::StageFacts::live(),
             groups: crate::access::GroupAccessFacts::none(),

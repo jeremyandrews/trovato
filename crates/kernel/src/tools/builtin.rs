@@ -256,6 +256,10 @@ pub(super) fn write_error(e: anyhow::Error) -> ToolError {
             _ => ToolError::conflict(refused.to_string(), None),
         };
     }
+    // A profile made or deleted as another item is.
+    if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
+        return ToolError::conflict(refused.to_string(), None);
+    }
     match e.downcast_ref::<WriteDenied>() {
         Some(denied) => ToolError::forbidden(denied.to_string()),
         None => internal(e),
@@ -309,6 +313,7 @@ pub(super) fn item_error(e: anyhow::Error, id: Uuid) -> ToolError {
         || e.is::<owned_vocabulary::TermsNotOwned>()
         || e.is::<crate::content::InvalidFieldValues>()
         || e.is::<crate::content::kind::LiveOnly>()
+        || e.is::<crate::content::profile_kind::ProfileRefused>()
         || e.downcast_ref::<crate::content::comment_kind::CommentRefused>()
             .is_some_and(|r| *r != crate::content::comment_kind::CommentRefused::Denied)
         || e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>()

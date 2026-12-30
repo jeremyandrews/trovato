@@ -241,6 +241,10 @@ impl Language {
     /// - The language is the site default
     /// - Items or URL aliases still reference it
     ///
+    /// A profile is written in the site's default language with its account, and is
+    /// no content of the language's: one that was made while this was the default
+    /// moves to the present one.
+    ///
     /// All checks and the delete run in a single transaction with
     /// `FOR UPDATE` to prevent TOCTOU races.
     pub async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
@@ -259,6 +263,15 @@ impl Language {
             Some(false) => {}
             None => return Ok(false),
         }
+
+        sqlx::query(
+            "UPDATE item SET language = (SELECT id FROM language WHERE is_default LIMIT 1) \
+             WHERE language = $1 AND kind = 4",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to move profiles to the default language")?;
 
         // Check for referencing items
         let (item_count, translations): (i64, i64) = sqlx::query_as(

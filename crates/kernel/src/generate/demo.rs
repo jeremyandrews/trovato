@@ -316,7 +316,8 @@ pub async fn seed(
     for (name, display_name, admin) in people.chain([("demo_admin", "Demo administrator", true)]) {
         sqlx::query(
             "INSERT INTO users (id, name, display_name, pass, mail, status, created, \
-             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW())",
+             pass_changed) VALUES ($1, $2, $3, $4, $2 || '@example.invalid', 1, to_timestamp(1672531200), NOW()) \
+             RETURNING create_profiles(ARRAY[id])",
         )
         .bind(id(&format!("user:{name}")))
         .bind(name)
@@ -437,7 +438,8 @@ pub async fn seed(
                  SELECT $1, name, display_name, pass, mail, status, created, pass_changed, $3 \
                  FROM users WHERE id = $2 \
                  ON CONFLICT (id) DO UPDATE SET pass = EXCLUDED.pass, \
-                 pass_changed = EXCLUDED.pass_changed",
+                 pass_changed = EXCLUDED.pass_changed \
+                 RETURNING create_profiles(ARRAY[id])",
             )
             .bind(own)
             .bind(source)

@@ -306,7 +306,19 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
         common::ensure_translation_table(app);
         let items = content_plugin(app);
 
-        for kind in ["media", "tag", "form", "profile"] {
+        // A profile is made and deleted with its account; a save of it is an
+        // account's change (`profile_items_test.rs`) and no item tap.
+        let (_, profile) = person(app).await;
+        let change = serde_json::from_value(json!({ "fields": { "notify_push": true } })).unwrap();
+        items
+            .update(profile, change, &admin())
+            .await
+            .expect("save the profile")
+            .expect("it is there");
+        let of_profiles = heard(&app.db, "profile").await;
+        assert!(of_profiles.is_empty(), "{:?}", taps(&of_profiles));
+
+        for kind in ["media", "tag", "form"] {
             let item_type = type_of(app, kind).await;
             if kind == "media" {
                 live_a_life(&items, &item_type).await;
@@ -344,6 +356,38 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
             }
         }
     });
+}
+
+/// An account of the test's own with its profile, removed when the test ends:
+/// `(account, profile)`.
+async fn person(app: &TestApp) -> (Uuid, Uuid) {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, name, pass, mail, status) \
+         VALUES ($1, 'k5bt_' || $1, '', $1 || '@example.invalid', 1)",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    sqlx::query("SELECT create_profiles(ARRAY[$1])")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let profile = sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    (id, profile)
 }
 
 /// Create and delete one tag of `item_type`, a type of kind tag, in a category
@@ -484,6 +528,14 @@ fn naming_a_kind_asks_the_plugin_for_no_access_answer() {
         let items = service_from(app, &copy_naming(&["media", "tag", "form", "profile"]));
         let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
         for kind in ["content", "media", "tag", "form", "profile"] {
+            if kind == "profile" {
+                let (_, id) = person(app).await;
+                let item = items.load(id).await.unwrap().unwrap();
+                assert!(!items.check_access(&item, "view", &viewer).await.unwrap());
+                let asked = heard(&app.db, "profile").await;
+                assert!(asked.is_empty(), "{:?}", taps(&asked));
+                continue;
+            }
             let item_type = type_of(app, kind).await;
             let id = Uuid::now_v7();
             sqlx::query(

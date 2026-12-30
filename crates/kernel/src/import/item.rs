@@ -764,6 +764,9 @@ pub(crate) async fn delete_item(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> 
              keeps its words"
         );
     }
+    if kind == crate::content::kind::PROFILE_CODE {
+        anyhow::bail!("item {id} is an account's profile, which is deleted with the account");
+    }
     // The outline plugin keeps no tap for a deleted item: a page in an outline
     // is taken out of it first, its children going to its parent.
     super::book::forget_item(run, id).await?;

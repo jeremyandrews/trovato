@@ -35,8 +35,12 @@ pub(super) fn offered(state: &AppState) -> bool {
 /// content and lacks it translates with the tools and goes back in the history
 /// ([`crate::content::ItemService::may_translate`]). Any other kind asks that
 /// rule alone, which is who may edit the item: `translate content` opens none.
+///
+/// No screen translates a profile yet.
 pub(super) async fn may_open(state: &AppState, viewer: &UserContext, item: &Item) -> bool {
-    if item.kind == CONTENT_CODE {
+    if item.kind == crate::content::kind::PROFILE_CODE {
+        false
+    } else if item.kind == CONTENT_CODE {
         viewer.can(TRANSLATE_CONTENT)
     } else {
         state.items().may_translate(item, viewer).await

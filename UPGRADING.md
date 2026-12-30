@@ -7,6 +7,43 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Every account has a profile item
+
+**Who this affects:** every site. No downtime is needed: servers of the previous
+release keep working while the new one migrates the database.
+
+**What changed:** each person's account has one profile, an item that holds what they
+say about themselves and how they want to be told of things. The upgrade makes one for
+every account there is, 10,000 at a time, and the kernel makes and deletes it with the
+account from then on. No page shows its fields yet.
+
+**The name `profile` is taken from this release on.** An item type of a site's own with
+that name, or of the kind `profile`, stops the upgrade before anything is changed, and
+the previous release keeps running. This finds one, and no row means there is nothing
+to do:
+
+```sql
+SELECT type, kind, NULL::uuid AS site FROM item_type
+WHERE type = 'profile' OR kind = 'profile'
+UNION ALL
+SELECT type, NULL, tenant_id FROM site_item_type WHERE type = 'profile';
+```
+
+A plugin that declares the type has to give it another name in a release of its own. For
+a type made in the admin, make a type with another name and the same fields, move
+its items there with a config export and import, and delete the old one.
+
+**After the last server of the previous release has stopped**, run this once. An
+account such a server made during the upgrade has no profile until its person opens
+their profile page, and this makes it at once. Running it again does nothing:
+
+```sql
+CALL profiles_for_accounts(10000);
+```
+
+**If the upgrade stops while it builds the index** `idx_item_profile_author`, run
+`DROP INDEX CONCURRENTLY IF EXISTS idx_item_profile_author;` and start it again.
+
 ## Stored translations of media items and tiles show on the site
 
 **Who this affects:** a site that translates (the content translation plugin is on)

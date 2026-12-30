@@ -1218,6 +1218,11 @@ fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>>
             refused.to_string(),
         )]);
     }
+    if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
+        return Some(vec![crate::form::ValidationError::form(
+            refused.to_string(),
+        )]);
+    }
     e.downcast_ref::<crate::content::InvalidFieldValues>()
         .map(|invalid| {
             invalid

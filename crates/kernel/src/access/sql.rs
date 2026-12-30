@@ -6,7 +6,8 @@
 //! the literal `item.kind = 0`, media, `item.kind = 5`, by the media rule
 //! of [`super::media`], tiles, `item.kind = 6`, by the tile rule of
 //! [`super::tile`], and, apart, menu links, `item.kind = 7`, by the rule of
-//! [`super::menu_link`]), step 2's Internal stage rule, step
+//! [`super::menu_link`], and profiles, `item.kind = 4`, by the rule of
+//! [`super::profile`]), step 2's Internal stage rule, step
 //! 4's published fast path and step 6's [`ROLE_GRANTS`], each
 //! grant read back from the viewer's permissions with
 //! [`super::decide::RoleGrant::granted_types`]. The agreement test
@@ -130,6 +131,7 @@ pub struct SiteRule {
     media: Option<String>,
     tile: Option<String>,
     link: Option<(String, bool)>,
+    profile: Option<(String, bool)>,
     reads_author: bool,
     content_reads_author: bool,
 }
@@ -181,6 +183,17 @@ impl SiteRule {
             .map(|(sql, reads)| (sql.as_str(), *reads))
     }
 
+    /// The profile part, which [`Self::as_sql`] leaves out: what the rule
+    /// admits of profile rows (BG11 part 14), with whether it reads the author
+    /// placeholder; `None` when it admits none. For a listing that asks for
+    /// profiles, so that no other listing's statement carries it. Exact for
+    /// every viewer.
+    pub fn profile_sql(&self) -> Option<(&str, bool)> {
+        self.profile
+            .as_ref()
+            .map(|(sql, reads)| (sql.as_str(), *reads))
+    }
+
     /// Whether the expression reads the author placeholder, so its caller
     /// must bind the viewer's id there.
     pub fn reads_author(&self) -> bool {
@@ -222,8 +235,8 @@ pub const PUBLISHED_ONLY: &str = "(item.kind = 0 AND item.status = 1)";
 ///
 /// - the Kind step: a row of any kind but content, media and tile is refused
 ///   (every allowing branch carries `item.kind = 0`, `item.kind = 5` or
-///   `item.kind = 6`), and a menu link is admitted by [`SiteRule::link_sql`]
-///   alone;
+///   `item.kind = 6`), a menu link is admitted by [`SiteRule::link_sql`]
+///   alone, and a profile by [`SiteRule::profile_sql`] alone;
 /// - step 2: an anonymous viewer is refused every Internal stage;
 /// - step 4: viewing a published item on a stage that is not Internal, with
 ///   `access content`;
@@ -268,6 +281,12 @@ pub fn site_rule_sql(
             _ => (l, reads),
         }
     });
+    let profile = profile_rule(viewer, op, author_param).map(|(p, reads)| {
+        match (not_internal(internal_stages), viewer.authenticated) {
+            (Some(n), false) => (format!("({n} AND {p})"), reads),
+            _ => (p, reads),
+        }
+    });
     // The tile rule (BG15 part 13), with step 2 as for media.
     let tile = tile_rule(viewer, op).map(|t| {
         match (not_internal(internal_stages), viewer.authenticated) {
@@ -291,6 +310,7 @@ pub fn site_rule_sql(
         media,
         tile,
         link,
+        profile,
         reads_author: content_reads_author || media_reads_author,
         content_reads_author,
     }
@@ -455,6 +475,39 @@ fn link_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(Stri
         ),
         reads_author,
     ))
+}
+
+/// The profile rule ([`super::profile::step_profile`]) over the `item` row, for
+/// profile rows alone (the literal `item.kind = 4`), with whether it reads the
+/// author placeholder: [`SiteRule::profile_sql`]. `None` when it admits no row.
+fn profile_rule(viewer: &ViewerFacts, op: &str, author_param: &str) -> Option<(String, bool)> {
+    use super::profile::{ACCESS_USER_PROFILES, ADMINISTER_USERS, PROFILE_WRITES};
+    let view = op == "view";
+    if !view && !PROFILE_WRITES.contains(&op) {
+        return None;
+    }
+    let profiles = crate::content::kind::profile_predicate_qualified();
+    if has_permission(viewer, ADMINISTER_USERS) {
+        return Some((profiles.to_string(), false));
+    }
+    let own = viewer
+        .signed_in_person()
+        .then(|| format!("item.author_id = {author_param}"));
+    let read = (view && has_permission(viewer, ACCESS_USER_PROFILES)).then(|| {
+        "EXISTS (SELECT 1 FROM users account WHERE account.id = item.author_id \
+         AND account.tenant_id = item.tenant_id AND account.status = 1)"
+            .to_string()
+    });
+    let reads_author = own.is_some();
+    match (own, read) {
+        (None, None) => None,
+        (Some(own), Some(read)) => {
+            Some((format!("({profiles} AND ({own} OR {read}))"), reads_author))
+        }
+        (Some(one), None) | (None, Some(one)) => {
+            Some((format!("({profiles} AND {one})"), reads_author))
+        }
+    }
 }
 
 /// "Used by an item the viewer may view" over the `item` row (a media row):
@@ -731,6 +784,38 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// The profile rule is apart from the others, as the menu link rule is: no
+    /// other listing's statement has it, and no content grant opens a profile.
+    #[test]
+    fn the_profile_rule_is_apart_and_opened_by_no_content_grant() {
+        let part = |authenticated, perms: &[&str], op| {
+            let rule = site_rule_sql(&viewer(authenticated, perms), op, &[], "$3");
+            assert!(!rule.as_sql().contains("kind = 4"), "{rule:?}");
+            rule.profile_sql()
+                .map(|(sql, reads)| (sql.to_string(), reads))
+        };
+        let content = ["access content", "view any content", "edit any content"];
+        for op in ["view", "update", "edit", "delete"] {
+            assert_eq!(part(false, &content, op), None, "{op}");
+            assert_eq!(
+                part(true, &content, op),
+                Some(("(item.kind = 4 AND item.author_id = $3)".to_string(), true)),
+                "{op}"
+            );
+            assert_eq!(
+                part(true, &["administer users"], op),
+                Some(("item.kind = 4".to_string(), false)),
+                "{op}"
+            );
+        }
+        for op in ["create", "publish"] {
+            assert_eq!(part(true, &["administer users"], op), None, "{op}");
+        }
+        let (sql, reads) = part(false, &["access user profiles"], "view").unwrap_or_default();
+        assert!(sql.contains("account.status = 1") && !reads, "{sql}");
+        assert_eq!(part(false, &["access user profiles"], "edit"), None);
     }
 
     #[test]

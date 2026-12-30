@@ -363,6 +363,9 @@ pub(crate) fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
             _ => AppError::conflict(refused.to_string()),
         };
     }
+    if let Some(refused) = e.downcast_ref::<crate::content::profile_kind::ProfileRefused>() {
+        return AppError::conflict(refused.to_string());
+    }
     // A value the one field check refused (a constraint, cardinality, a tag
     // outside the field's category) is the client's to fix: 422, naming each
     // one with its own code.
@@ -690,7 +693,7 @@ async fn view_item(
 
     // Load the item, then its view tap. One of another kind goes no further
     // than its own address, so no plugin hears of a view that is not there.
-    let viewed = match state.items().load_in_stage(id, stage).await {
+    let viewed = match state.items().load_to_view(id, stage).await {
         Ok(Some(item)) if item.kind != crate::content::kind::CONTENT_CODE => {
             return match own_address(&state, &user, &item, ItemAddress::Page).await {
                 Some(address) => Ok(moved_to(address)),
@@ -3733,7 +3736,7 @@ async fn get_item_api(
     let stage = super::helpers::viewer_stage(&state, &user, &session).await;
     let item = state
         .items()
-        .load_in_stage(id, stage)
+        .load_to_view(id, stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;

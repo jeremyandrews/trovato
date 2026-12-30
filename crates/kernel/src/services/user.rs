@@ -933,6 +933,9 @@ impl UserService {
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
         super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
+        // The person's profile goes whatever becomes of their posts, and before
+        // these are handed on.
+        crate::content::profile_kind::delete_of(&mut tx, id).await?;
         let item_service = self.inner.tap_services.item_service();
         if reassign {
             User::reattribute_content(&mut tx, id).await?;

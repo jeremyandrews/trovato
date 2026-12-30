@@ -526,18 +526,21 @@ impl GatherQueryBuilder {
                         }
                     }
                 };
+                // Menu links and profiles by theirs, where the gather asks for them.
                 let links = rule.link_sql().filter(|_| lists.links);
-                query.and_where(Expr::cust(match links {
-                    Some((links, _)) => format!("({admitted} OR {links})"),
-                    None => admitted,
-                }));
+                let profiles = rule.profile_sql().filter(|_| lists.profiles);
+                let admitted = [links, profiles]
+                    .into_iter()
+                    .flatten()
+                    .fold(admitted, |rule, (part, _)| format!("({rule} OR {part})"));
+                query.and_where(Expr::cust(admitted));
                 return;
             }
             // A media row is decided by the media rule alone, which no group
             // and no status reaches (an unpublished media item a published
             // post uses is visible): the narrowing below is for content rows,
             // and a media row is left to the post fetch `check_access` pass, as
-            // a menu link, a comment and a translation are.
+            // a menu link, a profile, a comment and a translation are.
             let content_only = |expr: SimpleExpr| {
                 let others = [
                     (
@@ -547,6 +550,10 @@ impl GatherQueryBuilder {
                     (
                         lists.links,
                         crate::content::kind::menu_link_predicate_qualified(),
+                    ),
+                    (
+                        lists.profiles,
+                        crate::content::kind::profile_predicate_qualified(),
                     ),
                     (
                         lists.translations,

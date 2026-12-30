@@ -149,7 +149,7 @@ pub const REGISTRY: &[Entry] = &[
     Entry {
         column: "item.author_id",
         action: Action::DeleteContent,
-        reason: "Remove authored items and their dependent content; a comment with replies keeps its place, empty and with no author.",
+        reason: "Remove authored items and their dependent content, the account's profile first and whatever becomes of its posts; a comment with replies keeps its place, empty and with no author.",
     },
     Entry {
         column: "item_revision.author_id",

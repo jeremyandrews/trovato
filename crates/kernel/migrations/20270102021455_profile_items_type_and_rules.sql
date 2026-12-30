@@ -1,0 +1,256 @@
+-- Every account has a profile item, 1 of 3: the type, the rules and what makes
+-- them (BG11 part 14).
+--
+-- A profile is an item of the kind `profile` (code 4, a row of `item_kind` since
+-- 20261231003300), written by the kernel with the account and deleted with it.
+-- It holds what a person says about themselves and how they want to be told of
+-- things. Their name, address, password and state stay on `users`.
+--
+-- What this file does:
+--
+--   1. Stops the upgrade when the site has a type that would be in the way.
+--      Nothing is changed then, and the release before this still runs.
+--   2. Makes the one type of the kind, `profile`, and keeps it the only one.
+--   3. `create_profiles`, the one function that writes a profile, and
+--      `profiles_for_accounts`, which calls it for the accounts there are. The
+--      next two files make the index and run it.
+--   4. Triggers that keep an account and its profile together: a profile keeps
+--      its author, goes with the account and is on the account's site. They
+--      hold for the statements of the release before this too, which is still
+--      serving while these files run and does not know of profiles.
+--
+-- Additive: that release keeps working. An account it makes meanwhile has no
+-- profile until its person opens their profile to edit it.
+
+-- ---------------------------------------------------------------------------
+-- 1. What would be in the way
+-- ---------------------------------------------------------------------------
+
+DO $$
+DECLARE
+    taken TEXT;
+BEGIN
+    SELECT string_agg(format('%s (kind %s)', type, kind), ', ' ORDER BY type) INTO taken
+    FROM item_type WHERE type = 'profile' OR kind = 'profile';
+    IF taken IS NOT NULL THEN
+        RAISE EXCEPTION 'the item type `profile` and the kind of that name are the kernel''s own from this release, and this site has: %', taken
+            USING HINT = 'UPGRADING.md, "Every account has a profile item", says how to rename such a type. Nothing was changed.';
+    END IF;
+    SELECT string_agg(tenant_id::text, ', ' ORDER BY tenant_id) INTO taken
+    FROM site_item_type WHERE type = 'profile';
+    IF taken IS NOT NULL THEN
+        RAISE EXCEPTION 'the item type `profile` is the kernel''s own from this release, and these sites have a type of that name: %', taken
+            USING HINT = 'UPGRADING.md, "Every account has a profile item", says how to rename such a type. Nothing was changed.';
+    END IF;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 2. The type
+-- ---------------------------------------------------------------------------
+
+-- A kind whose items no editor makes by `create {type} content` gives the `system`
+-- role no such permission. The list had lost some of these kinds; a grant a type
+-- of theirs was given meanwhile opens nothing, and is left.
+CREATE OR REPLACE FUNCTION item_type_grant_system_create() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.kind NOT IN ('comment', 'tag', 'profile', 'menu_link', 'translation', 'tile') THEN
+        PERFORM grant_system_create(NEW.type);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+INSERT INTO item_type (type, label, description, has_title, title_label, plugin, kind, settings)
+VALUES ('profile', 'Profile', 'What a person says about themselves, and how they are told of things. Made with each account.',
+        FALSE, 'Title', 'core', 'profile', '{
+  "has_page": false,
+  "fields": [
+    {"field_name": "notify_email", "label": "Notify me by email", "field_type": "Boolean",
+     "required": false, "cardinality": 1, "settings": {"visibility": "private"}},
+    {"field_name": "notify_site", "label": "Notify me on the site", "field_type": "Boolean",
+     "required": false, "cardinality": 1, "settings": {"visibility": "private"}},
+    {"field_name": "notify_push", "label": "Notify me on my devices", "field_type": "Boolean",
+     "required": false, "cardinality": 1, "settings": {"visibility": "private"}},
+    {"field_name": "digest_frequency", "label": "How often to send a digest", "field_type": "List",
+     "required": false, "cardinality": 1, "settings": {"visibility": "private", "allowed_values": [
+       {"key": "immediately", "label": "Immediately"}, {"key": "daily", "label": "Daily"},
+       {"key": "weekly", "label": "Weekly"}, {"key": "never", "label": "Never"}]}},
+    {"field_name": "quiet_hours_start", "label": "Quiet hours start", "field_type": {"Text": {"max_length": 5}},
+     "required": false, "cardinality": 1,
+     "settings": {"visibility": "private", "constraints": {"pattern": "([01][0-9]|2[0-3]):[0-5][0-9]"}}},
+    {"field_name": "quiet_hours_end", "label": "Quiet hours end", "field_type": {"Text": {"max_length": 5}},
+     "required": false, "cardinality": 1,
+     "settings": {"visibility": "private", "constraints": {"pattern": "([01][0-9]|2[0-3]):[0-5][0-9]"}}}
+  ]
+}');
+
+-- `profile` is of the kind `profile`, and nothing else is: with `type` the key
+-- of the table, there is one type of the kind.
+CREATE FUNCTION item_type_one_profile() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF (NEW.type = 'profile') IS DISTINCT FROM (NEW.kind = 'profile')
+       OR (TG_OP = 'UPDATE' AND OLD.type = 'profile' AND NEW.type <> 'profile') THEN
+        RAISE EXCEPTION 'the item type `profile` is the one type of the kind `profile`: `%` cannot be a type of the kind `%`',
+            NEW.type, NEW.kind
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'item_type_one_profile';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER item_type_one_profile
+    BEFORE INSERT OR UPDATE OF type, kind ON item_type
+    FOR EACH ROW EXECUTE FUNCTION item_type_one_profile();
+
+-- ---------------------------------------------------------------------------
+-- 3. What makes a profile
+-- ---------------------------------------------------------------------------
+
+-- The profile of each of `p_accounts` that has none, with its first version:
+-- on the account's site, on Live, in the site's default language, holding the
+-- defaults of the notification fields and nothing of the account. A service
+-- account and the anonymous one are nobody's and get none. Returns how many it
+-- made.
+--
+-- Every path that writes an account calls this in the same transaction, most of
+-- them in the `RETURNING` of the statement that writes it, which sees the row.
+-- Asked twice, also by two sessions at once, it makes one: the second waits for
+-- the first at `idx_item_profile_author`.
+CREATE FUNCTION create_profiles(p_accounts UUID[]) RETURNS BIGINT
+LANGUAGE plpgsql AS $$
+DECLARE
+    made BIGINT;
+BEGIN
+    WITH wanted AS (
+        SELECT u.id AS account, u.tenant_id, translation_new_id() AS item,
+               translation_new_id() AS revision,
+               extract(epoch FROM clock_timestamp())::bigint AS at
+        FROM users u
+        WHERE u.id = ANY (p_accounts) AND u.service_kind IS NULL
+          AND u.id <> '00000000-0000-0000-0000-000000000000'
+          AND NOT EXISTS (SELECT 1 FROM item i WHERE i.author_id = u.id AND i.kind = 4)
+    ), profile AS (
+        INSERT INTO item (id, current_revision_id, type, title, author_id, status, created,
+                          changed, fields, language, item_group_id, tenant_id)
+        SELECT w.item, w.revision, 'profile', 'Profile', w.account, 1, w.at, w.at,
+               '{"notify_email": true, "notify_site": true, "notify_push": false}',
+               COALESCE((SELECT id FROM language WHERE is_default LIMIT 1), 'en'),
+               w.item, w.tenant_id
+        FROM wanted w
+        ON CONFLICT (author_id) WHERE kind = 4 DO NOTHING
+        RETURNING id, current_revision_id, title, author_id, status, created, fields, tenant_id
+    )
+    INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, tenant_id)
+    SELECT p.current_revision_id, p.id, p.author_id, p.title, p.status, p.fields, p.created,
+           p.tenant_id
+    FROM profile p;
+    GET DIAGNOSTICS made = ROW_COUNT;
+    RETURN made;
+END;
+$$;
+
+-- `create_profiles` for every account of every site, `batch` accounts at a
+-- time, each batch committed on its own. A run that was stopped is run again:
+-- what it wrote stays, and it walks past it.
+--
+-- It stays after the upgrade. A server of the previous release that was still
+-- running can make accounts without a profile, and
+-- `CALL profiles_for_accounts(10000);` finds them (UPGRADING.md).
+CREATE PROCEDURE profiles_for_accounts(batch INT) LANGUAGE plpgsql AS $$
+DECLARE
+    after UUID := '00000000-0000-0000-0000-000000000000';
+    last UUID;
+    accounts UUID[];
+BEGIN
+    LOOP
+        SELECT b.id INTO last FROM (
+            SELECT u.id FROM users u
+            WHERE u.id > after AND u.service_kind IS NULL
+              AND NOT EXISTS (SELECT 1 FROM item i WHERE i.author_id = u.id AND i.kind = 4)
+            ORDER BY u.id LIMIT batch
+        ) b ORDER BY b.id DESC LIMIT 1;
+        EXIT WHEN last IS NULL;
+        -- Locked by a statement of their own: an account deleted meanwhile is
+        -- gone from the next one, and one still here is not deleted before
+        -- this commits.
+        SELECT array_agg(l.id) INTO accounts FROM (
+            SELECT u.id FROM users u
+            WHERE u.id > after AND u.id <= last AND u.service_kind IS NULL
+              AND NOT EXISTS (SELECT 1 FROM item i WHERE i.author_id = u.id AND i.kind = 4)
+            ORDER BY u.id FOR KEY SHARE OF u
+        ) l;
+        IF accounts IS NOT NULL THEN
+            PERFORM create_profiles(accounts);
+        END IF;
+        COMMIT;
+        after := last;
+    END LOOP;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 4. An account and its profile
+-- ---------------------------------------------------------------------------
+
+-- A profile's author never changes. What hands every item of an account that is
+-- being deleted to the `deleted user` account, or to the anonymous one, as the
+-- release before this does, passes the profile by: it goes with the account.
+CREATE FUNCTION item_profile_keeps_its_author() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.author_id = '00000000-0000-0000-0000-000000000000'
+       OR EXISTS (SELECT 1 FROM users WHERE id = NEW.author_id AND service_kind IS NOT NULL) THEN
+        RETURN NULL;
+    END IF;
+    RAISE EXCEPTION 'item % is the profile of account %, and cannot become another account''s',
+        OLD.id, OLD.author_id
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'item_profile_keeps_its_author';
+END;
+$$;
+CREATE TRIGGER item_profile_keeps_its_author
+    BEFORE UPDATE OF author_id ON item
+    FOR EACH ROW WHEN (OLD.kind = 4 AND OLD.author_id IS DISTINCT FROM NEW.author_id)
+    EXECUTE FUNCTION item_profile_keeps_its_author();
+
+-- Whatever deletes an account deletes its profile, with its versions,
+-- translations and references, which cascade. The row is locked before this
+-- runs, so a profile that is being made meanwhile is there to be found.
+CREATE FUNCTION users_profile_deleted() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM item WHERE author_id = OLD.id AND kind = 4;
+    RETURN OLD;
+END;
+$$;
+CREATE TRIGGER users_profile_deleted
+    BEFORE DELETE ON users
+    FOR EACH ROW EXECUTE FUNCTION users_profile_deleted();
+
+-- An account a new site takes over (it owns nothing else) takes its profile
+-- along, with the same id and what it holds. A version is never changed, its
+-- site included, so the profile starts there with one version: its history and
+-- its translations stay behind with the site it left.
+CREATE FUNCTION users_profile_follows() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    kept item%ROWTYPE;
+    words JSONB;
+BEGIN
+    DELETE FROM item WHERE author_id = NEW.id AND kind = 4 RETURNING * INTO kept;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    words := kept.fields;
+    kept.tenant_id := NEW.tenant_id;
+    kept.current_revision_id := translation_new_id();
+    WITH profile AS (
+        INSERT INTO item SELECT kept.* RETURNING *
+    )
+    INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, tenant_id)
+    SELECT p.current_revision_id, p.id, p.author_id, p.title, p.status, words, p.changed, p.tenant_id
+    FROM profile p;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER users_profile_follows
+    AFTER UPDATE OF tenant_id ON users
+    FOR EACH ROW WHEN (OLD.tenant_id IS DISTINCT FROM NEW.tenant_id)
+    EXECUTE FUNCTION users_profile_follows();

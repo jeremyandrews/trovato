@@ -3598,9 +3598,14 @@ impl GatherService {
             })
             .collect();
 
+        let rows = page
+            .items
+            .iter()
+            .map(|item| (item.id, item.item_type.as_str(), item.author_id));
+        let profiles = ItemService::profile_rows(&mut *db, rows, viewer).await;
         // A `false` decision means "drop this field".
         let decisions = items
-            .field_access_decisions_page_on(db, viewer, &asked, "view")
+            .field_access_decisions_page_on(db, viewer, &asked, "view", &profiles)
             .await;
 
         for (row, decisions) in page.rows.iter_mut().zip(&decisions) {

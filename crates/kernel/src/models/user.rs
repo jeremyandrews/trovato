@@ -306,27 +306,7 @@ impl User {
 
     /// Create a new user (active by default).
     pub async fn create<'e, E: sqlx::PgExecutor<'e>>(pool: E, input: CreateUser) -> Result<Self> {
-        let id = Uuid::now_v7();
-        let pass = stored_password(&input.password)?;
-
-        let user = sqlx::query_as::<_, User>(
-            r#"
-            INSERT INTO users (id, name, pass, mail, display_name, pass_changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $6)
-            RETURNING *
-            "#,
-        )
-        .bind(id)
-        .bind(&input.name)
-        .bind(&pass)
-        .bind(&input.mail)
-        .bind(&input.display_name)
-        .bind(crate::tenant_scope::write_tenant())
-        .fetch_one(pool)
-        .await
-        .context("failed to create user")?;
-
-        Ok(user)
+        Self::create_with_status(pool, input, 1).await
     }
 
     /// Create a new user with a specific status.
@@ -343,6 +323,9 @@ impl User {
 
     /// [`Self::create_with_status`] with the password already hashed, so a
     /// caller can hash (slow, by design) before it opens a transaction.
+    ///
+    /// The account's profile is written by the same statement (BG11 part 14): a
+    /// person's account is never there without one.
     pub(crate) async fn insert_hashed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         input: CreateUser,
@@ -354,7 +337,7 @@ impl User {
             r#"
             INSERT INTO users (id, name, pass, mail, status, display_name, pass_changed, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $3 = '' THEN NULL ELSE NOW() END, $7)
-            RETURNING *
+            RETURNING *, create_profiles(ARRAY[id])
             "#,
         )
         .bind(id)
@@ -761,6 +744,7 @@ impl User {
         id: Uuid,
     ) -> Result<bool> {
         crate::services::user_erasure::plugin_rows(tx, id, &[]).await?;
+        crate::content::profile_kind::delete_of(tx, id).await?;
         crate::services::user_erasure::erase(tx, id, None).await?;
         crate::services::user_erasure::handle_audit(tx, id, None, false).await?;
         Self::delete_row(tx, id).await

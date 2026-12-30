@@ -344,7 +344,7 @@ impl ItemService {
             return;
         }
         let decisions = self
-            .field_access_decisions_page(viewer, &asked, "view")
+            .field_access_decisions_page(viewer, &asked, "view", &Default::default())
             .await;
         let mut decisions = decisions.into_iter();
         media.retain_mut(|row| {

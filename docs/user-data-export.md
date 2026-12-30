@@ -35,6 +35,7 @@ The document is one JSON object. Its shape is fixed by
 | `plugins` | object | Data contributed by plugins, keyed by plugin name (see below) |
 | `plugin_errors` | array | `{"plugin", "error"}` for each plugin that could not contribute |
 | `items` | array | Authored items, as ActivityStreams objects |
+| `profile_fields` | array | The account's profile, and each translation of it: `id`, `changed` (Unix seconds), `language` and `fields`, the raw field values (not ActivityStreams, a Trovato record) |
 | `comments` | array | Authored comments, as ActivityStreams objects |
 | `votes` | array | The account's own votes: `kind`, `target_type`, `target_id`, `value`, `reaction`, `created`, `changed` (not ActivityStreams, a Trovato record) |
 | `not_included` | array of strings | What the export leaves out, in words |

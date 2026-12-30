@@ -1238,7 +1238,9 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
       `menu::item_links` show the translated text already.
     - **Tags** wait for their move (BG11 part 13). It gives them a line in
       `translation_home::Home::of`, and a tab on the form of a term.
-    - **Profiles** are a kind by name alone, with no item of theirs to translate.
+    - **Profiles** are items (BG11 part 14), and their fields can be translated: a
+      translation follows its profile's access and is deleted with it. No screen
+      offers it yet.
     - Comments and form submissions are never translated.
 
 | Part | Size | Before 1.0.0 | Why | Waits on |

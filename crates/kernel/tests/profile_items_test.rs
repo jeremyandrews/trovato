@@ -1098,8 +1098,13 @@ fn a_profile_has_no_page_or_form_of_content() {
 fn a_persons_data_holds_their_profile_and_nobody_elses() {
     run_test(async {
         let app = shared_app().await;
-        let (name, cookies) = common::owned_login(app, "bg11p14_mine", false).await;
-        let id = common::user_id_of(app, &name).await;
+        let id = person(app, "bg11p14_mine").await;
+        let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let cookies = app.login(&name, PASSWORD).await;
         let profile = one_profile(&app.db, id, "the account").await;
         let other = person(app, "bg11p14_theirs").await;
         let theirs = one_profile(&app.db, other, "the other").await;
