@@ -517,15 +517,14 @@ fn a_warm_page_with_four_menus_runs_no_menu_or_alias_query() {
 
         // Four config menus, one link of them to a translated page by its alias.
         let target = page_at(app, &format!("/b74-qc-{s}"), &format!("B74 qc page {s}")).await;
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'it', $2, '{}'::jsonb) ON CONFLICT (item_id, language) DO NOTHING",
+        common::translate(
+            &app.db,
+            target,
+            "it",
+            &format!("B74 pagina {s}"),
+            serde_json::json!({}),
         )
-        .bind(target)
-        .bind(format!("B74 pagina {s}"))
-        .execute(&app.db)
-        .await
-        .expect("translate");
+        .await;
         link(
             app,
             "main",

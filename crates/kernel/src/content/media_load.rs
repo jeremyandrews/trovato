@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use super::item_service::ItemService;
 use crate::access::ViewerFacts;
-use crate::content::kind::MEDIA_CODE;
+use crate::content::kind::{MEDIA_CODE, TRANSLATION_CODE};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::tap::UserContext;
 
@@ -194,7 +194,10 @@ fn media_sql(staged: bool) -> String {
            AND f.tenant_id = m.tenant_id AND (f.media_stage_id IS NULL{file_stage}) \
          WHERE $4 OR ($6 AND f.id IS NOT NULL) OR m.author_id = $5 OR ({shown} AND EXISTS ( \
                SELECT 1 FROM item_reference r JOIN item s ON s.id = r.source_id \
-               WHERE r.target_id = m.id AND r.source_id = ANY($2) \
+               WHERE r.target_id = m.id AND (r.source_id = ANY($2) \
+                 OR (s.kind = {TRANSLATION_CODE} AND s.status = 1 AND s.host_id = ANY($2) \
+                     AND EXISTS (SELECT 1 FROM item o WHERE o.id = s.host_id \
+                         AND translation_shows(o.type, o.tenant_id, r.field)))) \
                AND r.tenant_id = m.tenant_id AND s.tenant_id = m.tenant_id \
                AND r.stage_id = COALESCE(f.media_stage_id, s.stage_id) AND {by_value}))",
         alt = crate::content::media::alt_sql("m"),

@@ -11,8 +11,10 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use tower_sessions::Session;
+use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
+use crate::content::translation::{self, Part};
 use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
@@ -1806,6 +1808,63 @@ struct FieldEditValues {
     constraints: ConstraintValues,
     /// A Media field's types and image style, `None` for any other kind.
     media: Option<MediaSettings>,
+    /// How much of the field is translated.
+    translated: Part,
+    /// The translations a refused choice would hide a value of.
+    held: Option<HeldValues>,
+}
+
+/// The translations that hold a value of the field which the choice asked for
+/// would not show: their number, and the first few as the list shows them.
+struct HeldValues {
+    count: i64,
+    /// The address of each translation's screen, its title and its language.
+    first: Vec<(String, String, String)>,
+}
+
+/// The name of the choice how much of a field is translated.
+const TRANSLATED: &str = "translated";
+
+/// The box that confirms a choice which hides what translations hold.
+const TRANSLATED_CONFIRM: &str = "translated_confirm";
+
+/// The most translations the form names.
+const HELD_SHOWN: i64 = 10;
+
+/// `part` as the form names it.
+fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Whole => "each",
+        Part::Title => "title",
+        Part::Shared => "same",
+    }
+}
+
+/// The parts a field can be translated in, as the form offers them: the title
+/// alone of a link.
+fn part_options(field: &trovato_sdk::types::FieldDefinition) -> Vec<(Part, &'static str)> {
+    let mut options = Vec::new();
+    if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
+        options.push((
+            Part::Title,
+            "Each language has its own title, and the same address",
+        ));
+        options.push((Part::Whole, "Each language has its own address and title"));
+    } else {
+        options.push((Part::Whole, "Each language has its own value"));
+    }
+    options.push((Part::Shared, "The same in every language"));
+    options
+}
+
+/// What `field`'s settings hold for `part`: nothing where it is what a field of
+/// its type is anyway.
+fn part_setting(field: &trovato_sdk::types::FieldDefinition, part: Part) -> serde_json::Value {
+    if part == Part::by_type(&field.field_type) {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Bool(part == Part::Whole)
+    }
 }
 
 /// The constraint controls of the field edit form, as the form shows them:
@@ -2135,6 +2194,71 @@ fn allowed_values_text(field: &trovato_sdk::types::FieldDefinition) -> String {
         .join("\n")
 }
 
+/// The translations that hold a value of `field` which readers would not be
+/// shown if `after` of it were translated, `None` when there are none.
+async fn held_values(
+    state: &AppState,
+    type_name: &str,
+    field: &trovato_sdk::types::FieldDefinition,
+    after: Part,
+) -> anyhow::Result<Option<HeldValues>> {
+    let mut conn = state.db().acquire().await?;
+    let (count, first) = translation::values_held(
+        &mut conn,
+        type_name,
+        crate::tenant_scope::site_host_tenant(),
+        &field.field_name,
+        (Part::of(field), after),
+        HELD_SHOWN,
+    )
+    .await?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let names: std::collections::HashMap<String, String> =
+        crate::models::Language::list_all(state.db())
+            .await?
+            .into_iter()
+            .map(|l| (l.id, l.label))
+            .collect();
+    let first = first
+        .into_iter()
+        .map(|held| {
+            (
+                format!(
+                    "/admin/content/{}/translate/{}",
+                    held.item_id, held.language
+                ),
+                held.title,
+                names.get(&held.language).cloned().unwrap_or(held.language),
+            )
+        })
+        .collect();
+    Ok(Some(HeldValues { count, first }))
+}
+
+/// The list of [`HeldValues`], each translation a link to its screen.
+fn held_values_markup(text: &super::admin_nav::AdminText, held: &HeldValues) -> String {
+    let mut out = String::from(r#"<ul class="held-translations">"#);
+    for (address, title, language) in &held.first {
+        out.push_str(&format!(
+            r#"<li><a href="{}">{}</a> ({})</li>"#,
+            html_escape(address),
+            crate::i18n::data_html(title),
+            crate::i18n::data_html(language),
+        ));
+    }
+    let rest = held.count - held.first.len() as i64;
+    if rest > 0 {
+        out.push_str(&format!(
+            "<li>{}</li>",
+            text.html("and {count} more", &[("count", &rest.to_string())])
+        ));
+    }
+    out.push_str("</ul>");
+    out
+}
+
 /// The constraints fieldset of the field edit form: a control for each
 /// constraint `field`'s type can hold, showing `values`; `None` for a type
 /// that holds none.
@@ -2366,6 +2490,52 @@ fn field_edit_form(
                 .weight(2),
         );
     }
+    form = form.element(
+        TRANSLATED,
+        FormElement::radio(
+            part_options(field)
+                .into_iter()
+                .map(|(part, label)| (part_name(part).to_string(), label.to_string()))
+                .collect(),
+        )
+        .title("In other languages")
+        .description(
+            if matches!(
+                field.field_type,
+                trovato_sdk::types::FieldType::Text { .. }
+                    | trovato_sdk::types::FieldType::TextLong
+                    | trovato_sdk::types::FieldType::Link
+            ) {
+                "What translators are asked for. A value that is the same in every language is \
+                 changed once, on the item itself."
+            } else {
+                "A value that is the same in every language is changed once, on the item itself. \
+                 The translation form does not ask for this kind of value yet: a language gets \
+                 its own through an import, the API or a plugin."
+            },
+        )
+        .default_value(part_name(values.translated))
+        .required()
+        .weight(3),
+    );
+    if let Some(held) = &values.held {
+        form = form
+            .element(
+                "translated_held",
+                FormElement::markup(held_values_markup(text, held)).weight(3),
+            )
+            .element(
+                TRANSLATED_CONFIRM,
+                FormElement::checkbox()
+                    .title("Show the item's own value in these translations")
+                    .description(
+                        "The values stay in the translations and are shown again if you change \
+                         this back.",
+                    )
+                    .default_value(false)
+                    .weight(3),
+            );
+    }
     form = form
         .element(
             "required",
@@ -2458,6 +2628,8 @@ async fn render_field_edit(
             .then(|| rich_text::editor_of(field).to_string()),
         constraints: ConstraintValues::of(field),
         media: MediaSettings::of(field),
+        translated: Part::of(field),
+        held: None,
     });
     let media_options = match MediaSettings::of(field) {
         Some(held) => MediaOptions::of(state, &held).await,
@@ -2682,6 +2854,53 @@ async fn edit_field_submit(
         None => None,
     };
 
+    // A form that did not offer the choice changes nothing.
+    let translated = match posted.get(TRANSLATED) {
+        None => Part::of(field),
+        Some(chosen) => {
+            let offered = part_options(field);
+            match offered.iter().find(|(part, _)| part_name(*part) == chosen) {
+                Some((part, _)) => *part,
+                None => {
+                    errors.push(ValidationError::field(
+                        TRANSLATED,
+                        "Choose what the field is in other languages.",
+                    ));
+                    Part::of(field)
+                }
+            }
+        }
+    };
+    // What readers would no longer be shown is named first, and hidden only
+    // when the person says so.
+    let mut held = None;
+    if !posted.contains(TRANSLATED_CONFIRM) {
+        match held_values(&state, &type_name, field, translated).await {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                errors.push(ValidationError::field(
+                    TRANSLATED,
+                    if found.count == 1 {
+                        "1 translation has its own value here, which would no longer be shown. \
+                         Tick the box below to do it anyway."
+                            .to_string()
+                    } else {
+                        format!(
+                            "{} translations have their own values here, which would no longer \
+                             be shown. Tick the box below to do it anyway.",
+                            found.count
+                        )
+                    },
+                ));
+                held = Some(found);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to look for translated values");
+                return render_server_error("Failed to update field.");
+            }
+        }
+    }
+
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await
         {
@@ -2698,6 +2917,8 @@ async fn edit_field_submit(
                     editor,
                     constraints: constraint_values,
                     media,
+                    translated,
+                    held,
                 };
                 return render_field_edit(
                     &state,
@@ -2773,6 +2994,9 @@ async fn edit_field_submit(
             },
         ));
     }
+    if translated != Part::of(field) {
+        settings_changes.push((translation::SETTING, part_setting(field, translated)));
+    }
     let edit = crate::content::FieldEdit {
         label: &label,
         required,
@@ -2844,32 +3068,43 @@ async fn edit_field_submit(
 
 /// How many stored items of `type_name` hold a value in `field` that its
 /// constraints, as now set, refuse: each judged as a new value would be
-/// ([`crate::content::constraints::check`]), an empty one not counted. On a
-/// site's host the site's items alone; elsewhere every item of the type,
-/// which a network type has on every site.
+/// ([`crate::content::constraints::check`]), an empty one not counted. An item
+/// counts once, for a value of its own or of a published translation that is
+/// shown instead of it. On a site's host the site's items alone; elsewhere
+/// every item of the type, which a network type has on every site.
 async fn count_breaking(
     state: &AppState,
     type_name: &str,
     field: &trovato_sdk::types::FieldDefinition,
 ) -> anyhow::Result<i64> {
     use tokio_stream::StreamExt;
-    const VALUES: &str =
-        "SELECT fields -> $2 FROM item WHERE type = $1 AND jsonb_exists(fields, $2)";
-    const SITE_VALUES: &str = "SELECT fields -> $2 FROM item \
-         WHERE type = $1 AND jsonb_exists(fields, $2) AND tenant_id = $3";
+    const VALUES: &str = "SELECT id, fields -> $2 FROM item \
+           WHERE type = $1 AND jsonb_exists(fields, $2) \
+         UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2)";
+    const SITE_VALUES: &str = "SELECT id, fields -> $2 FROM item \
+           WHERE type = $1 AND jsonb_exists(fields, $2) AND tenant_id = $4 \
+         UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2) AND i.tenant_id = $4";
+    let each =
+        crate::content::translation::Part::of(field) == crate::content::translation::Part::Whole;
     let query = match crate::tenant_scope::site_host_tenant() {
-        Some(site) => sqlx::query_scalar::<_, serde_json::Value>(SITE_VALUES)
+        Some(site) => sqlx::query_as::<_, (Uuid, serde_json::Value)>(SITE_VALUES)
             .bind(type_name)
             .bind(&field.field_name)
+            .bind(each)
             .bind(site),
-        None => sqlx::query_scalar::<_, serde_json::Value>(VALUES)
+        None => sqlx::query_as::<_, (Uuid, serde_json::Value)>(VALUES)
             .bind(type_name)
-            .bind(&field.field_name),
+            .bind(&field.field_name)
+            .bind(each),
     };
     let mut rows = query.fetch(state.db());
-    let mut count = 0;
-    while let Some(value) = rows.next().await {
-        let value = value?;
+    let mut breaking = std::collections::HashSet::new();
+    while let Some(row) = rows.next().await {
+        let (item, value) = row?;
         let mut input = serde_json::Map::new();
         input.insert(field.field_name.clone(), value);
         let input = serde_json::Value::Object(input);
@@ -2877,10 +3112,10 @@ async fn count_breaking(
             .iter()
             .any(|e| e.code != crate::content::constraints::REQUIRED)
         {
-            count += 1;
+            breaking.insert(item);
         }
     }
-    Ok(count)
+    Ok(i64::try_from(breaking.len())?)
 }
 
 /// Whether `after`, a field's new `settings.constraints`, sets or changes a
@@ -2914,7 +3149,8 @@ fn title_tightened(
 
 /// How many stored items of `type_name` have a title `rules` (the title's
 /// constraints) refuse, each judged as a new title would be
-/// ([`crate::content::rules::check`]). On a site's host the site's items
+/// ([`crate::content::rules::check`]). An item counts once, for its own title
+/// or that of a published translation. On a site's host the site's items
 /// alone; elsewhere every item of the type.
 async fn count_breaking_titles(
     state: &AppState,
@@ -2922,29 +3158,36 @@ async fn count_breaking_titles(
     rules: &crate::content::rules::TypeRules,
 ) -> anyhow::Result<i64> {
     use tokio_stream::StreamExt;
-    const TITLES: &str = "SELECT title FROM item WHERE type = $1";
-    const SITE_TITLES: &str = "SELECT title FROM item WHERE type = $1 AND tenant_id = $2";
+    // A translation without a title shows the original's.
+    const TITLES: &str = "SELECT id, title FROM item WHERE type = $1 \
+         UNION ALL SELECT i.id, t.title FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND t.title <> ''";
+    const SITE_TITLES: &str = "SELECT id, title FROM item WHERE type = $1 AND tenant_id = $2 \
+         UNION ALL SELECT i.id, t.title FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND i.tenant_id = $2 AND t.title <> ''";
     let query = match crate::tenant_scope::site_host_tenant() {
-        Some(site) => sqlx::query_scalar::<_, String>(SITE_TITLES)
+        Some(site) => sqlx::query_as::<_, (Uuid, String)>(SITE_TITLES)
             .bind(type_name)
             .bind(site),
-        None => sqlx::query_scalar::<_, String>(TITLES).bind(type_name),
+        None => sqlx::query_as::<_, (Uuid, String)>(TITLES).bind(type_name),
     };
     let empty = serde_json::Value::Object(serde_json::Map::new());
     let mut rows = query.fetch(state.db());
-    let mut count = 0;
-    while let Some(title) = rows.next().await {
-        let title = title?;
+    let mut breaking = std::collections::HashSet::new();
+    while let Some(row) = rows.next().await {
+        let (item, title) = row?;
         let values = crate::content::rules::Values {
             title: &title,
             fields: &empty,
             status: None,
         };
         if !crate::content::rules::check(rules, &[], values, None).is_empty() {
-            count += 1;
+            breaking.insert(item);
         }
     }
-    Ok(count)
+    Ok(i64::try_from(breaking.len())?)
 }
 
 /// Ask before deleting a field.

@@ -110,6 +110,11 @@ pub enum AppError {
     #[error("second factor: {message}")]
     SecondFactor { code: &'static str, message: String },
 
+    /// 403 whose `code` says what the account has to do first, or how else it
+    /// signs in, so a client can act on it.
+    #[error("{message}")]
+    ActionRequired { code: &'static str, message: String },
+
     /// Any other refusal or failure a route answers with its own status and a
     /// message safe to show the caller. The code is the status's name.
     #[error("{status}: {message}")]
@@ -144,6 +149,14 @@ impl AppError {
     /// A sign in short of its second factor: 401 with its own `code`.
     pub fn second_factor(code: &'static str, message: impl Into<String>) -> Self {
         Self::SecondFactor {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// A refusal that names what to do about it: 403 with its own `code`.
+    pub fn action_required(code: &'static str, message: impl Into<String>) -> Self {
+        Self::ActionRequired {
             code,
             message: message.into(),
         }
@@ -295,6 +308,9 @@ impl AppError {
             ),
             AppError::SecondFactor { code, message } => {
                 (StatusCode::UNAUTHORIZED, *code, message.clone(), None)
+            }
+            AppError::ActionRequired { code, message } => {
+                (StatusCode::FORBIDDEN, *code, message.clone(), None)
             }
             AppError::Forbidden { reason } => {
                 (StatusCode::FORBIDDEN, "forbidden", reason.clone(), None)

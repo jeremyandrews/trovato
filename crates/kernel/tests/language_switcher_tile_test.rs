@@ -133,10 +133,7 @@ async fn page(app: &TestApp, slug: &str, title: &str, languages: &[&str]) -> (Uu
             .bind(format!("/item/{id}"))
             .execute(&pool)
             .await;
-        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
+        common::remove_translations(&pool, id).await;
     });
 
     (id, alias)
@@ -144,17 +141,7 @@ async fn page(app: &TestApp, slug: &str, title: &str, languages: &[&str]) -> (Uu
 
 async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
     common::ensure_translation_table(app);
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, $2, $3, '{}'::jsonb) \
-         ON CONFLICT (item_id, language) DO UPDATE SET title = EXCLUDED.title",
-    )
-    .bind(item)
-    .bind(language)
-    .bind(title)
-    .execute(&app.db)
-    .await
-    .expect("record translation");
+    common::translate(&app.db, item, language, title, serde_json::json!({})).await;
 }
 
 /// Place a `language_switcher` tile in the sidebar. Removed when the test ends.

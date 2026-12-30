@@ -233,14 +233,7 @@ async fn holder(permissions: &[&str]) -> (Uuid, String) {
 }
 
 async fn translate_into_italian(item: Uuid) {
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, 'it', 'Tradotto', '{}'::jsonb)",
-    )
-    .bind(item)
-    .execute(&app().db)
-    .await
-    .expect("record translation");
+    common::translate(&app().db, item, "it", "Tradotto", serde_json::json!({})).await;
 }
 
 /// Make `stage` the session's stage, as the stage switcher does.

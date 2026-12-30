@@ -6,7 +6,9 @@
 #   ci-build-previous.sh <tree> <out>
 #
 # Does nothing when <out> already holds the kernel of <tree>'s commit, restored
-# from the cache. The cache's key holds this file's hash, so a change to how
+# from the cache, and that program itself says it is <tree>'s release: the
+# commit beside it is only a label, and with another kernel under it, this
+# branch's say, the rollback proof would prove nothing. The cache's key holds this file's hash, so a change to how
 # the kernel is built is a new entry (ci.yml says what else is in the key).
 #
 # Debug symbols are stripped: nothing the rollback test reads is in them, and
@@ -21,8 +23,13 @@ fi
 tree=$1 out=$2
 commit=$(git -C "$tree" rev-parse HEAD)
 if [ -x "$out/trovato" ] && [ "$(cat "$out/commit" 2> /dev/null)" = "$commit" ]; then
-  echo "the previous kernel ($commit) is cached: $(du -h "$out/trovato" | cut -f1)"
-  exit 0
+  want="trovato $(sed -n 's/^version = "\(.*\)"$/\1/p' "$tree/Cargo.toml" | head -n 1)"
+  says=$("$out/trovato" --version 2>&1) || true
+  if [ "$says" = "$want" ]; then
+    echo "the previous kernel ($commit, $says) is cached: $(du -h "$out/trovato" | cut -f1)"
+    exit 0
+  fi
+  echo "::warning::the cached previous kernel is labelled $commit, $want, and says '$says': building it instead"
 fi
 # A target directory of its own: target/ is where the prebuilt tests go.
 target="$out.target"

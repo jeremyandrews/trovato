@@ -28,6 +28,7 @@ on:
       - '!**/*.md'
       - '!deploy/aws/sites/**'
       - 'KNOWN-ISSUES.md'
+      - 'UPGRADING.md'
       - 'docs/admin/inventory.md'
       - 'docs/design/tools-coverage.md'
       - 'docs/plugin-capabilities.md'
@@ -42,6 +43,7 @@ on:
       - '!**/*.md'
       - '!deploy/aws/sites/**'
       - 'KNOWN-ISSUES.md'
+      - 'UPGRADING.md'
       - 'docs/admin/inventory.md'
       - 'docs/design/tools-coverage.md'
       - 'docs/plugin-capabilities.md'
@@ -109,15 +111,18 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # Whether this run needs Coverage and the Theme accessibility checks, the
-  # two costliest groups of jobs (111 and 143 of a full run's 552 job minutes,
-  # run 52307350749), and whether the Cluster job needs the release image
-  # built. The one place that decides: the rule, its reasons and its
-  # tests are crates/ci-tools/src/changed_jobs.rs, and docs/testing-ci.md,
-  # "What a pull request may skip", has the evidence. A list of files that
-  # cannot be read or is cut short answers yes to all. The jobs skip only on
-  # the answer `false` of a job that succeeded, so if this one fails, or is
-  # skipped, as on every event but a pull request, nothing is skipped for it.
+  # What this run needs of Coverage and the Theme accessibility checks, the two
+  # costliest groups of jobs (111 and 143 of a full run's 552 job minutes, run
+  # 52307350749), of the Test shards' second pass (another 55), and whether the
+  # Cluster job needs the release image built. The one place that decides: the
+  # rule, its reasons and its tests are crates/ci-tools/src/changed_jobs.rs, and
+  # docs/testing-ci.md, "What a pull request may skip", has the evidence. A list
+  # of files that cannot be read or is cut short runs everything. Coverage and
+  # the release image are skipped only on `false`, and the theme checks leave a
+  # theme out only on `none` or a list of themes, from a job that succeeded, so if this one fails, or is skipped, as on every event but a pull
+  # request, nothing is skipped for it. `second_pass` is here for the job
+  # summary: a Test shard works the same answer out for itself, so that no
+  # shard waits for this job to find a runner (scripts/ci-test-passes.sh).
   changes:
     name: Which checks this change needs
     if: github.event_name == 'pull_request'
@@ -130,6 +135,7 @@ jobs:
       coverage: ${{ steps.decide.outputs.coverage }}
       themes: ${{ steps.decide.outputs.themes }}
       release_image: ${{ steps.decide.outputs.release_image }}
+      second_pass: ${{ steps.decide.outputs.second_pass }}
     steps:
       # A pull request's checkout is its merge commit; the base is its first
       # parent, one commit deeper.
@@ -673,9 +679,6 @@ jobs:
           cargo metadata --locked --format-version 1 > target/ci-prebuilt/cluster-test-cargo.json
           ./scripts/ci-pack-prebuilt.sh target/ci-prebuilt/prebuilt-cluster-test.txt "$RUNNER_TEMP/prebuilt-cluster-test.tar.zst" \
             target/ci-prebuilt/cluster-test-binaries.json target/ci-prebuilt/cluster-test-cargo.json
-      - name: Build and pack the image's plugins
-        working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
-        run: ./scripts/ci-image-plugins.sh "$RUNNER_TEMP/image-plugins.tar"
       # The Flake gate reads this one too, when a change touches cluster_test.
       - name: Keep the cluster tests
         uses: actions/upload-artifact@v4
@@ -687,7 +690,15 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 1
+      # On a pull request alone: any other run tests the release image. One that
+      # builds the release image makes these for nothing, under a minute: this
+      # job does not wait for the `changes` job, which would hold up the shards.
+      - name: Build and pack the image's plugins
+        if: github.event_name == 'pull_request'
+        working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
+        run: ./scripts/ci-image-plugins.sh "$RUNNER_TEMP/image-plugins.tar"
       - name: Keep the image's plugins
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: prebuilt-image-plugins
@@ -1021,7 +1032,11 @@ jobs:
         id: count
         run: echo "count=$TOTAL_SHARDS" >> "$GITHUB_OUTPUT"
 
+      # Two commits deep, so that a pull request's merge commit has its base
+      # ("How many times the tests run", below).
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
       # The role the job connects as is no superuser; the step fails if it is.
       - name: Make the database role
         env:
@@ -1053,6 +1068,19 @@ jobs:
       # If something here ever does need the schema before the tests, add
       # sqlx-cli back for that step alone and say why; do not restore a blanket
       # migrate.
+
+      # Once or twice (B575bx): the `changes` job's `second_pass`, worked out
+      # here from this checkout, because a shard that needed that job would wait
+      # for it to find a runner. The shard would only wait for Build tests in
+      # the meantime. The script answers 2 whenever it has no answer. The tools
+      # are built outside `target/`, which the unpacking below fills.
+      - name: How many times the tests run
+        id: passes
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ci-tools
+        run: ./scripts/ci-test-passes.sh "$EVENT" "$CHANGED_FILES"
 
       # The search index gates (crates/kernel/tests/search_index_gates_test.rs)
       # compare the native index with a build by the pinned Pagefind CLI (gate
@@ -1113,17 +1141,28 @@ jobs:
           path: ${{ runner.temp }}
       - name: Unpack the tests
         id: unpack
+        env:
+          PASSES: ${{ steps.passes.outputs.passes }}
         run: |
           set -o pipefail
           zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp target/ci-timings
+          # What every time budget reads a missing second pass by: only a 1
+          # here makes it anything but a failure (scripts/ci-time-budgets.sh).
+          echo "${PASSES:-2}" > target/ci-timings/passes.txt
           df -h /
 
       # From here on, no step takes the default `success()` condition: each
       # runs when the step before it in its chain succeeded, so the budget
       # steps after the second pass still run when a guard between fails. Any
       # failed step still fails the job.
+      #
+      # On a run of one pass the chain goes from the first pass to "Run again
+      # what is over a budget", which takes the second pass's place, and on.
+      # Every condition that lets a step run without the second pass names
+      # `passes == '1'` and that step, so a second pass skipped or cancelled
+      # for any other reason stops the chain as it always did.
       #
       # Integration tests, split across the shards. The enumeration and the
       # partition live in `scripts/ci-test-shard.sh` — a script rather than
@@ -1167,7 +1206,7 @@ jobs:
       #                a guard on the growth and not on the symptom.
       - name: Snapshot the shared fixture between passes
         id: snapshot
-        if: ${{ !cancelled() && steps.pass1.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.pass1.outcome == 'success' && steps.passes.outputs.passes != '1' }}
         run: |
           set -euo pipefail
           command -v psql >/dev/null 2>&1 || sudo apt-get install -y -qq postgresql-client
@@ -1202,10 +1241,16 @@ jobs:
       #                 Coverage job, and the slowest shard still finishes inside
       #                 it.
       #
-      # So this is a step on every pull request rather than the nightly it could
-      # have been. A nightly finds the regression after it is merged, by which
-      # time the branch that caused it has moved on — and at three minutes a
-      # shard, off the critical path, there is nothing to buy by waiting.
+      # So it was a step on every pull request until B575bx. By then it took 9 to
+      # 10 minutes on each of six shards, about 55 job minutes a run, on runners
+      # every open pull request shares. Now it runs on every push to `main` and
+      # every dispatched run, and on a pull request that touches the shared
+      # fixture or the CI itself (crates/ci-tools/src/changed_jobs.rs). The
+      # Flake gate still runs each test a pull request adds or changes two at a
+      # time on one database, up to 20 times (docs/testing-ci.md, "The flake
+      # gate"), and the nightly flake hunt runs both passes. What can now show
+      # only after a merge is a change to the kernel that breaks an old test's
+      # second run, or a test too slow for the gate to repeat.
       - name: Re-run integration tests on the same database (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         id: pass2
         if: ${{ !cancelled() && steps.snapshot.outcome == 'success' }}
@@ -1216,6 +1261,19 @@ jobs:
           TEST_TIMINGS_FILE: target/ci-timings/pass-2.tests
           PASS_TIME_FILE: target/ci-timings/pass-2.time
         run: ./scripts/ci-test-shard.sh
+
+      # The place of the second pass on a run of one (B575bx): each target that
+      # is over its slow test, target or drift budget on the only pass runs
+      # again on the same database, and every target does when the shard is over
+      # its own, so that a budget judges it by the faster of two passes, as on
+      # `main`. Most runs run nothing here.
+      - name: Run again what is over a budget
+        id: again
+        if: ${{ !cancelled() && steps.pass1.outcome == 'success' && steps.passes.outputs.passes == '1' }}
+        env:
+          SHARD: ${{ matrix.shard }}
+          PREBUILT: target/ci-prebuilt/manifest.txt
+        run: ./scripts/ci-rerun-over-budget.sh target/ci-timings
 
       # A pass must not leave state behind.
       #
@@ -1296,7 +1354,7 @@ jobs:
       # see the note at the top of this job. That gap is documented, not closed.
       - name: Shared-fixture contamination guard
         id: guard
-        if: ${{ !cancelled() && steps.grow.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.grow.outcome == 'success' || (steps.passes.outputs.passes == '1' && steps.again.outcome == 'success')) }}
         run: |
           set -euo pipefail
           # Do not assume the runner image ships psql: a missing binary here
@@ -1333,6 +1391,10 @@ jobs:
       # Every report a shard should have is passed whether or not it exists,
       # and the script fails on a missing or empty one: a report that went
       # missing would otherwise leave its tests out of the budget, unnoticed.
+      # Only on a run of one pass, which `passes.txt` beside the reports says,
+      # is the second one worked out instead: the first again, but for what
+      # "Run again what is over a budget" ran. The two budgets below read the
+      # same.
       - name: Slow test budget
         if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
         run: ./scripts/ci-slow-tests.sh target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
@@ -1348,7 +1410,7 @@ jobs:
       # Both read only the timings, so they follow the second pass, not the
       # guards after it: a guard that fails does not hide them.
       - name: Target time budget
-        if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.pass2.outcome == 'success' || (steps.passes.outputs.passes == '1' && steps.again.outcome == 'success')) }}
         run: ./scripts/ci-time-budgets.sh target target/ci-timings/pass-1.tests target/ci-timings/pass-2.tests
 
       # The per shard budget: this shard's two integration passes against
@@ -1360,13 +1422,14 @@ jobs:
       # now, so a cold cache (Build tests') cannot slow it: the shard
       # records `true`, and an overrun always fails.
       - name: Shard time budget
-        if: ${{ !cancelled() && steps.pass2.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.pass2.outcome == 'success' || (steps.passes.outputs.passes == '1' && steps.again.outcome == 'success')) }}
         run: |
           echo true > target/ci-timings/cache-hit.txt
           ./scripts/ci-time-budgets.sh shard target/ci-timings ${{ matrix.shard }}
 
       # The measured times, kept so the partition in .config/ci-test-weights.txt
-      # can be refreshed from real runs (docs/testing-ci.md says how).
+      # can be refreshed from real runs (docs/testing-ci.md says how), those of
+      # both passes on `main` alone.
       - name: Keep the test timings
         if: always()
         uses: actions/upload-artifact@v4
@@ -2360,15 +2423,17 @@ jobs:
   # resolves for every theme before any part starts.
   #
   # A pull request skips this job and the parts when every file it changes is
-  # on the list of paths proven unable to change a theme (B575bv); the
-  # `changes` job decides, any other path runs them all, and the last job
-  # says when they were skipped. `a11y-kernel` is built all the same, for the
+  # on the list of paths proven unable to change a theme (B575bv). Otherwise it
+  # checks two standing themes and any theme it changes (B575bx), or every
+  # theme when it changes what these jobs run on; `main` and the nightly run
+  # check every theme. The `changes` job decides, and the last job names what
+  # was checked and what was not. `a11y-kernel` is built all the same, for the
   # administration's checks.
   theme-a11y-themes:
     name: Theme accessibility themes
     needs: changes
-    # Skipped only on the answer `false` of a `changes` job that succeeded.
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'false') }}
+    # Skipped only on the answer `none` of a `changes` job that succeeded.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -2388,20 +2453,18 @@ jobs:
             themes/*/theme.toml
             tests/theme-a11y/specs/manifest.mjs
             tests/theme-a11y/scripts/
+            scripts/ci-theme-a11y-themes.sh
           sparse-checkout-cone-mode: false
+      # Every theme, or those the `changes` job named: an answer that cannot be
+      # read is every theme (the script).
       - name: List the themes
         id: list
+        env:
+          RULE: ${{ needs.changes.outputs.themes }}
+          CHANGES: ${{ needs.changes.result }}
         run: |
-          names=()
-          for f in themes/*/theme.toml; do
-            [ -f "$f" ] || continue
-            dir=${f%/theme.toml}
-            names+=("${dir#themes/}")
-          done
-          [ ${#names[@]} -gt 0 ] || { echo "::error::no themes/*/theme.toml found"; exit 1; }
-          themes=$(printf '%s\n' "${names[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
-          echo "themes: $themes"
-          echo "themes=$themes" >> "$GITHUB_OUTPUT"
+          set -o pipefail
+          ./scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"
           echo "parts=$(jq -nc --argjson n "$PARTS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
       - name: Resolve each theme's demo site
         run: node --test tests/theme-a11y/scripts/manifest.test.mjs
@@ -2426,7 +2489,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The themes under themes/, found by theme-a11y-themes, in parts.
+        # The themes theme-a11y-themes chose of those under themes/, in parts.
         theme: ${{ fromJSON(needs.theme-a11y-themes.outputs.themes) }}
         part: ${{ fromJSON(needs.theme-a11y-themes.outputs.parts) }}
     services:
@@ -2523,11 +2586,13 @@ jobs:
             ${{ runner.temp }}/trovato.log
           retention-days: 14
 
-  # The one result to look for, or to require: every part of every theme
-  # passed, and between them a theme's parts ran each of its tests once. The
-  # list they are held to is read here afresh, not from the parts. Or the
-  # `changes` job said none of them was needed: then it passes and its summary
-  # says so. A part skipped for any other reason fails it.
+  # The one result to look for, or to require: every part of every theme this
+  # run was to check passed, and between them a theme's parts ran each of its
+  # tests once. The themes are worked out here again from the `changes` job's
+  # answer, and the tests they are held to are listed here afresh, not read
+  # from the parts; the summary names the themes checked and those left to
+  # `main`. Or that job said no theme was needed: then it passes and its
+  # summary says so. A part skipped for any other reason fails it.
   theme-a11y-all:
     name: Theme accessibility
     needs: [changes, theme-a11y-themes, a11y-kernel, theme-a11y]
@@ -2546,7 +2611,8 @@ jobs:
           THEMES: ${{ needs.theme-a11y-themes.result }}
           KERNEL: ${{ needs.a11y-kernel.result }}
           PARTS: ${{ needs.theme-a11y.result }}
-        run: ./scripts/ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS"
+          CHECKED: ${{ needs.theme-a11y-themes.outputs.themes }}
+        run: ./scripts/ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"
       - uses: actions/setup-node@v5
         if: ${{ !cancelled() && needs.theme-a11y-themes.result == 'success' }}
         with:

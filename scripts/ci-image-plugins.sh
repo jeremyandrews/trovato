@@ -23,16 +23,28 @@ if [ "$#" -ne 1 ] || [ -z "$1" ]; then
   exit 2
 fi
 
-# The `-p <name>` words of the one RUN that builds for wasm32-wasip1, its
-# continuation lines joined.
-list=$(awk '
+# The `-p <name>` words of the RUN that builds for wasm32-wasip1, its
+# continuation lines joined. Only that one spelling is read, and a build
+# written any other way (`--package`, `-pname`, `--workspace`, a second
+# command) fails here: a word passed over would be a plugin the release image
+# has and the test image lacks, with nothing to say so.
+if ! list=$(awk '
   /^[[:space:]]*#/ { next }
   /\\$/ { buf = buf substr($0, 1, length($0) - 1) " "; next }
   { line = buf $0; buf = "" }
-  line ~ /^RUN cargo build / && line ~ /--target wasm32-wasip1/ {
+  line ~ /cargo/ && line ~ /build/ && line ~ /wasm32-wasip1/ {
     n = split(line, w, /[[:space:]]+/)
-    for (i = 1; i < n; i++) if (w[i] == "-p") print w[i + 1]
-  }' "$DOCKERFILE")
+    if (w[1] != "RUN" || w[2] != "cargo" || w[3] != "build") { print w[1] " " w[2] " " w[3] > "/dev/stderr"; exit 1 }
+    for (i = 4; i <= n; i++) {
+      if (w[i] == "" || w[i] == "--release" || w[i] == "--locked") continue
+      if (w[i] == "--target" && w[i + 1] == "wasm32-wasip1") { i++; continue }
+      if (w[i] == "-p" && w[i + 1] ~ /^[a-z][a-z0-9_]*$/) { print w[++i]; continue }
+      print w[i] > "/dev/stderr"; exit 1
+    }
+  }' "$DOCKERFILE"); then
+  echo "::error::$DOCKERFILE builds the plugins with words this script does not read (above); write each as \`-p <plugin>\`, or teach it" >&2
+  exit 1
+fi
 if [ -z "$list" ]; then
   echo "::error::$DOCKERFILE has no \`RUN cargo build --target wasm32-wasip1 ... -p <plugin>\`, which this script reads the image's plugins from" >&2
   exit 1

@@ -833,7 +833,7 @@ pub struct QueryContext {
     /// Optional language code for translation overlay.
     ///
     /// When set to a non-default language, the gather query builder will
-    /// LEFT JOIN `item_translation` and COALESCE `title` and `fields` so
+    /// LEFT JOIN the published translation items and COALESCE `title` and `fields` so
     /// that translated content is returned when available, falling back to
     /// the original values.
     pub language: Option<String>,

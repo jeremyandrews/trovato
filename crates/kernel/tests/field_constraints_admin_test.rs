@@ -907,6 +907,84 @@ fn a_constraint_stored_items_break_is_set_with_their_count() {
     });
 }
 
+/// What only a translation breaks is counted too, as its item and once with it:
+/// a value and a title a page shows, not those of a translation that was
+/// removed, nor what it still holds of a field that is the same in every
+/// language.
+#[test]
+fn a_constraint_a_translation_breaks_counts_its_item() {
+    run_test(async {
+        let app = shared_app().await;
+        let item_type = probe_type(app).await;
+        let (bucket, cookies) = admin_session(app, "fca-words").await;
+        for (code, words, title, status) in [
+            ("ok", "troppolungo", "una traduzione lunga", 1_i16),
+            ("muchtoolong", "tropplungo", "tenu", 1),
+            ("ok", "troppolungo", "una traduzione lunga", 0),
+            ("ok", "no", "tenu", 1),
+        ] {
+            let held = json!({ "code": code, "rank": 1 });
+            let item = item_holding(&app.db, &item_type, held).await;
+            translation_holding(&app.db, item, json!({ "code": words, "rank": 50 })).await;
+            sqlx::query("UPDATE item SET title = $2, status = $3 WHERE host_id = $1 AND kind = 8")
+                .bind(item)
+                .bind(title)
+                .bind(status)
+                .execute(&app.db)
+                .await
+                .expect("title the translation");
+        }
+
+        let set = async |field: &str, pairs: &[(&str, &str)]| -> String {
+            let (status, location, html) =
+                submit_field(app, &cookies, &bucket, &item_type, field, pairs).await;
+            assert!(status.is_redirection(), "{field} is set: {html}");
+            get_page(app, None, &cookies, &bucket, location.as_deref().unwrap())
+                .await
+                .1
+        };
+        let code = [
+            ("label", "Code"),
+            ("cardinality", "1"),
+            ("max_length", "5"),
+            ("op", ""),
+        ];
+        let html = set("code", &code).await;
+        assert!(
+            html.contains("2 items already hold a value this field now refuses"),
+            "{html}"
+        );
+        let rank = [
+            ("label", "Rank"),
+            ("cardinality", "1"),
+            ("max", "10"),
+            ("op", ""),
+        ];
+        let html = set("rank", &rank).await;
+        assert!(!html.contains("this field now refuses"), "{html}");
+
+        let edit = format!("/admin/structure/types/{item_type}/edit");
+        let mut pairs = type_form_pairs(&item_type, &item_type);
+        pairs.extend([("title_max_length", "12"), ("op", "")]);
+        let (status, _, html) = submit(
+            app,
+            None,
+            &cookies,
+            &bucket,
+            &edit,
+            "content_type_form",
+            &pairs,
+        )
+        .await;
+        assert!(status.is_redirection(), "the title rule is set: {html}");
+        let (_, html) = get_page(app, None, &cookies, &bucket, &edit).await;
+        assert!(
+            html.contains("1 item already has a title these title rules refuse"),
+            "{html}"
+        );
+    });
+}
+
 // =============================================================================
 // A plugin's declaration, merged setting by setting at every boot
 // =============================================================================
@@ -1291,6 +1369,20 @@ async fn item_holding(pool: &sqlx::PgPool, item_type: &str, fields: Value) -> Uu
     id
 }
 
+/// The French translation of `item`, holding `fields` as the kernel stores them.
+async fn translation_holding(pool: &sqlx::PgPool, item: Uuid, fields: Value) {
+    sqlx::query("INSERT INTO language (id, label) VALUES ('fr', 'French') ON CONFLICT DO NOTHING")
+        .execute(pool)
+        .await
+        .expect("the site's second language");
+    sqlx::query("SELECT translation_into_item($1, 'fr', 'tenu', $2, 1, 1, false, 1)")
+        .bind(item)
+        .bind(fields)
+        .execute(pool)
+        .await
+        .expect("a translation of the item");
+}
+
 /// Run the `trovato` binary against `database_url`: its exit code and
 /// everything it printed.
 async fn cli(database_url: &str, args: &[&str]) -> (Option<i32>, String) {
@@ -1511,23 +1603,13 @@ fn an_import_counts_translated_values_and_judges_empty_as_the_kernel_does() {
         ] {
             item_holding(&pool, name, json!({ "code": "a", "legacy": empty })).await;
         }
-        // The content translation plugin's table, as its first migration
-        // makes it.
-        sqlx::raw_sql(include_str!(
-            "../../../plugins/trovato_content_translation/migrations/001_create_item_translation.sql"
-        ))
-        .execute(&pool)
-        .await
-        .expect("the translation table");
         let translated = item_holding(&pool, name, json!({ "code": "b" })).await;
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, fields) VALUES ($1, 'fr', $2)",
+        translation_holding(
+            &pool,
+            translated,
+            json!({ "code": "b", "legacy": "traduit" }),
         )
-        .bind(translated)
-        .bind(json!({ "code": "b", "legacy": "traduit" }))
-        .execute(&pool)
-        .await
-        .expect("a translation holding the field");
+        .await;
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1544,7 +1626,7 @@ fn an_import_counts_translated_values_and_judges_empty_as_the_kernel_does() {
         let (label, _, _) = stored(&pool, name).await;
         assert_eq!(label, "Import probe", "the refused import wrote the type");
 
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
+        sqlx::query("UPDATE item SET status = 0 WHERE host_id = $1 AND kind = 8")
             .bind(translated)
             .execute(&pool)
             .await
@@ -1555,6 +1637,91 @@ fn an_import_counts_translated_values_and_judges_empty_as_the_kernel_does() {
         let (label, _, _) = stored(&pool, name).await;
         db.drop_at_exit();
         assert_eq!(label, "Renamed probe");
+    });
+}
+
+/// The title a translation has of a link is a value of the field, though it is
+/// stored apart from the link, and so is a value of the translation of an item
+/// on a stage. Each item counts once, a title that is blank holds nothing, and
+/// the words of a removed translation do not count.
+#[test]
+fn a_links_translated_title_and_a_translation_on_a_stage_count() {
+    run_test(async {
+        use trovato_kernel::content::type_import::count_holding_in;
+        let db = common::migrated_db::migrated_scratch_file_copy("fca_link").await;
+        let pool = db.pool().clone();
+        let name = "fca_link_probe";
+        let mut stored = stored_type(name);
+        stored.settings = json!({ "fields": [
+            { "field_name": "booking", "field_type": "Link", "label": "Booking" },
+            { "field_name": "legacy", "field_type": "TextLong", "label": "Legacy" }
+        ] });
+        DirectConfigStorage::new(pool.clone())
+            .save(&ConfigEntity::ItemType(stored))
+            .await
+            .expect("store the probe type");
+        let held = async || -> Vec<i64> {
+            let fields = ["booking".to_string(), "legacy".to_string()];
+            count_holding_in(&pool, None, name, &fields)
+                .await
+                .unwrap()
+                .into_values()
+                .collect()
+        };
+        let link = json!({ "booking": { "uri": "/book", "title": "Book" } });
+        let empty_link = async |item: Uuid| {
+            sqlx::query("UPDATE item SET fields = '{}' WHERE id = $1")
+                .bind(item)
+                .execute(&pool)
+                .await
+                .unwrap();
+        };
+        let titled = item_holding(&pool, name, link.clone()).await;
+        let words = json!({ "booking": { "uri": "/book", "title": "Réserver" } });
+        translation_holding(&pool, titled, words).await;
+        assert_eq!(held().await, [1, 0], "the item and its translation are one");
+        empty_link(titled).await;
+        assert_eq!(held().await, [1, 0], "the title alone");
+        let blank = item_holding(&pool, name, link).await;
+        translation_holding(
+            &pool,
+            blank,
+            json!({ "booking": { "uri": "/book", "title": "" } }),
+        )
+        .await;
+        empty_link(blank).await;
+        assert_eq!(held().await, [1, 0], "a blank title holds nothing");
+        sqlx::query("UPDATE item SET status = 0 WHERE host_id = $1 AND kind = 8")
+            .bind(titled)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(held().await, [0, 0], "removed");
+
+        let stage = trovato_kernel::models::stage::Stage::create(
+            &pool,
+            trovato_kernel::models::stage::CreateStage {
+                label: "Spring".to_string(),
+                machine_name: "spring".to_string(),
+                description: None,
+                visibility: None,
+                is_default: None,
+                weight: None,
+            },
+        )
+        .await
+        .expect("a stage");
+        let staged = item_holding(&pool, name, json!({})).await;
+        sqlx::query("UPDATE item SET stage_id = $1 WHERE id = $2")
+            .bind(stage.id)
+            .bind(staged)
+            .execute(&pool)
+            .await
+            .unwrap();
+        translation_holding(&pool, staged, json!({ "legacy": "tenu" })).await;
+        let counted = held().await;
+        db.drop_at_exit();
+        assert_eq!(counted, [0, 1], "on a stage");
     });
 }
 

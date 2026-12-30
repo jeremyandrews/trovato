@@ -16,7 +16,7 @@
 #
 # CI's Cluster image job builds this file on every push to main, and on a pull
 # request that changes something the build reads specially (this file, a
-# manifest, the toolchain, a CI script; crates/ci-tools/src/changed_jobs.rs has
+# manifest, the toolchain, a script it runs; crates/ci-tools/src/changed_jobs.rs has
 # the list). The dependencies take 9 to 20 minutes there and the kernel after
 # them 11 to 16 (December 2026). The `cook` stage below is cached on each push
 # to main and read by every run, so a branch that does not change dependencies
