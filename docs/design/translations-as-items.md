@@ -516,6 +516,12 @@ before they apply what an agent proposed, names them too. Nothing is said of a v
 that going back to changes nothing on the site: on a moderated type that save can
 be a draft, as every save that continues a draft is.
 
+Retention takes no draft that waits: of an item and of a language, the latest
+version on Live stays however old it is. It counted from its own date, so a draft
+nobody touched for the kept time was deleted (mended in T5, for items too). The undo of
+a published deletion follows the same rule: it brings back what the sweep would have
+left, so a draft that waited longer than its kept time waits again.
+
 ### When the original changes
 
 Each version of a translation says which version of the original it was made from.
@@ -548,7 +554,9 @@ the form has the note without the advice to save.
 `trovato domain rewrite-links` gives the original a version with other text and
 nothing to translate. A translation that was up to date gets a version, in the same
 transaction, that says it is of the new one, whether or not it held the address
-itself; one that was behind stays behind.
+itself; one that was behind stays behind. Where only a draft that waits holds the
+address, only the draft gets a new version, for an item and for a language: what
+readers have is not touched. The count and the examples of a dry run have it.
 
 We rejected a button of its own: it would
 be a second way to say what the save says, with a route, a tool and a permission.
@@ -669,10 +677,55 @@ model.
 The author of a translation has no rights from being its author. "Edit own" is
 about the original's author.
 
-**Moderation.** From T5 a translation of a moderated type follows the
-workflow of that type, with a state on each of its versions: a translator who
-may not publish makes a draft. Translations that exist are published ones and
-stay so. For a type without moderation nothing changes: saving publishes.
+**Moderation.** A translation of a moderated type follows the workflow of that
+type, with a state on each of its versions: a translator who may not publish makes
+a draft. `content::moderation` decides, with the original's type and the state of
+the language's own latest words (`content::translation_drafts::decide`), under the
+lock the write holds. Translations from before T5 have no state and are read as
+published ones.
+
+- **A draft beside published words** is a version that is not current, on Live, as
+  an item's is. The row keeps the published words, and every reader reads the row.
+  A first translation that is a draft is a row that is not published.
+- **A save goes on from the latest words**, a waiting draft before the published
+  ones. A form says which version it shows, or that there was none. When the latest
+  words are not published and are not the ones it showed, the save is refused once and
+  the form comes back with what was typed: over a draft beside published words, over a
+  first draft, and after somebody took the language off the site. The refusal names the
+  version it was refused for, and the form that comes back has that one; a form shown
+  again for a mistake keeps the one it was opened with. A plugin or a tool that does not
+  say what it was shown is not asked. An item has no such check, and going back has none
+  either, on an item or a language.
+- **A draft or taken off** is told apart by the state: a state whose words take the row
+  (`default_revision`), as Archived does, is not a draft. On a type that is no longer
+  moderated the states of the built in workflow say it, and any other state is a draft,
+  so that nothing is published by mistake.
+- **Its files are kept.** A file that a draft names gets its media item when the draft is
+  saved, as with every save, so the cleanup of unused uploads leaves it. The references
+  are the row's, so nobody is served the file for reading the item before the words are
+  published.
+- **Remove** is the move from published to archived, asked of the published words. A
+  draft that waits is written again on top, so it goes on waiting. Who has no such
+  move cannot take a language off the site.
+- **Going back** asks for the status of the old version, as on an item: a published
+  version is published again, and a draft over published words archives them. While
+  a draft waits, going back to a published version goes on with the draft: the old
+  words wait in its place until somebody publishes them.
+- **An import** that would change words a draft waits beside is refused on a moderated
+  type, as for an item.
+- **A clone** is new content: its languages get the published words, in the default
+  state.
+
+For a type without moderation nothing changes for whoever saves as before: saving
+publishes. The form has a box, **Published**, and without it the words are a draft,
+beside the published ones or alone. Whoever may translate may use it. Such a draft
+records the state `draft`: a version that is not published and has no state was
+made by a removal, and the two are shown, and gone back to, differently. There an
+import publishes its words and the draft goes on waiting beside them.
+
+The list of moderated content is the one place where a translation has a row of its
+own. A row is for who may translate the original, and leads to the version that
+waits.
 
 Comments and form submissions are not translated: they are what one person
 said, in the language they said it in.
@@ -854,16 +907,16 @@ Saving is the one thing that costs more, and it is what buys the history.
 |---|---|
 | `list-translations` | the same: published, on Live, at most 100 ids |
 | `get-item`, `save-item`, `delete-item` with a translation's own id | as for an id that is not there |
-| `save-translation` | the same call and answers. It makes a version. A shared field in it is left out; a whole link is accepted and its title kept |
-| `delete-translation` | the same call and answers. The words stay in the history |
+| `save-translation` | the same call and answers. It makes a version. A shared field in it is left out; a whole link is accepted and its title kept. On a moderated type it goes on in the state the words are in, or makes a draft beside published words the user may not publish; a first one starts as new content does; a move the user may not make is `-60` |
+| `delete-translation` | the same call and answers. The words stay in the history. On a moderated type it is the move to archived, or `-60` |
 | A join or query on `item_translation` | the same names and columns, from the view. An open draft never shows. In `fields`, a translated link is its title under `_words` |
 | `db` writes to `item_translation` | refused. The plugin guide already said not to |
 | The table in `db_tables` | any plugin may name it, to read. The kernel's other tables stay closed to `db` |
 | `tap_item_update` | fires with the original when its words on Live change, as today. Of a tag `tap_categories_term_update` fires instead, with the tag as stored: no item tap hears of a tag |
 | Other item taps | never fire for a translation |
 
-On a moderated type `save-translation` follows the workflow from T5: it does
-what `save-item` does there. That is a change of when readers see the words,
+On a moderated type `save-translation` follows the workflow since T5: it does
+what `save-item` that names no state does there. That is a change of when readers see the words,
 so it is made before 1.0.0. Everything a plugin may want later (versions of a
 translation, drafts, an expected version on a save) can be added; nothing here
 stands in its way.
@@ -1043,7 +1096,7 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    without the right to edit the original can go back in a translation of
    content.
 
-5. **T5. Drafts and review for translations.**
+5. **T5. Drafts and review for translations.** Done.
    Scope: a published box on the translation form; for a moderated type its
    workflow, with states, transitions and the moderated content list, which
    shows the language.
@@ -1051,7 +1104,10 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    Screenshots: the form, the moderated list.
    Tests that fail today, `translation_moderation_test.rs`: a translator's
    draft is not public; the published words stay up while it waits; an English
-   draft and an Italian fix do not touch each other.
+   draft and an Italian fix do not touch each other. Besides: who may not publish
+   does so by no route; a removal, an import, a moved site and retention leave a
+   draft waiting; a state that only a translation holds is not dropped from its
+   workflow.
 
 6. **T6. Translations on stages.**
    Scope: saving, removing and starting a language in a stage; review entries
@@ -1167,7 +1223,7 @@ What a part builds, and what the later parts do with it.
 | T2 | the one write function, the overlay function, the two predicates | T3 changes where the function writes and adds the rule about shared fields; T5 and T6 add a state and a stage to it; T8 adds blocks to the overlay; T9 uses the predicate |
 | T3 | the kind, the unique index, the access step, `settings.translatable`, `_words`, `source_revision_id`, the view | T4 to T11 use them as they are; T6 gives a language an entry of its own beside its original's; T8 adds blocks to `_words` |
 | T4 | the version screens (`routes::item::History`), `Source` on a write of a translation, `content/translation_history.rs` | T5 adds states to them, T6 the stage's versions, T7 the address, T11 shows them on more kinds |
-| T5 | drafts and states | T6 carries them on a stage, T11 on more kinds |
+| T5 | drafts and states: `content/translation_drafts.rs` (`Asked`, `decide`, `InWork`), the tools `item_translation_save` and `item_translation_remove`, the rows of the moderated list | T6 carries them on a stage, T11 on more kinds |
 | T6 | stage entries for a language, `hold` | T7 adds the address to the entry, T11 more kinds |
 | T7 | an address on a translation's version | T9 links results to it, T11 uses it for media and tags with a page |
 | T8 | words by block | T9 searches them |

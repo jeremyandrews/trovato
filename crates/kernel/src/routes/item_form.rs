@@ -101,6 +101,8 @@ pub(crate) async fn build(
             &text,
             &moderation.workflow,
             &moderation.state,
+            "moderation_state",
+            "You may not change the state of this item.",
         ));
     }
     let stage = super::helpers::viewer_stage(state, user, session).await;
@@ -519,14 +521,17 @@ pub(crate) async fn moderation_context(
     }
 }
 
-/// The moderation control: the current state, and a `moderation_state`
-/// select of the states this user may move the item to, defaulting to the
-/// current one when they may stay. The service decides the transition again.
-fn moderation_element(
+/// The moderation control: the current state, and a select called `name` of the
+/// states this user may move the item, or its words in one language, to,
+/// defaulting to the current one when they may stay. The service decides the
+/// transition again. `none` is said to a user who may make no move.
+pub(super) fn moderation_element(
     user: &UserContext,
     text: &super::admin_nav::AdminText,
     workflow: &crate::content::moderation::ModerationWorkflow,
     current: &str,
+    name: &str,
+    none: &str,
 ) -> (String, FormElement) {
     let targets = workflow.targets(current, user);
     let current_label = workflow.label(current);
@@ -548,7 +553,7 @@ fn moderation_element(
             "_moderation_none",
             FormElement::markup(format!(
                 r#"<p class="moderation-none">{}</p>"#,
-                text.html("You may not change the state of this item.", &[])
+                text.html(none, &[])
             ))
             .weight(1),
         );
@@ -566,7 +571,7 @@ fn moderation_element(
             .weight(1);
         // Required, so the template offers no empty "- Select -" of its own.
         select.required = true;
-        fieldset = fieldset.child("moderation_state", select);
+        fieldset = fieldset.child(name, select);
     }
     ("moderation".to_string(), fieldset)
 }

@@ -2779,6 +2779,8 @@ pub(super) struct History {
     pub revisions: Vec<crate::models::ItemRevision>,
     /// The version that is current.
     pub current: Option<Uuid>,
+    /// The draft of a language that waits beside it.
+    pub waiting: Option<Uuid>,
     /// Where the pages are: the list is at `{base}/revisions`.
     pub base: String,
     /// The language whose versions they are, by its code and its name.
@@ -2789,6 +2791,7 @@ impl From<ItemRevisions> for History {
     fn from(ItemRevisions { item, revisions }: ItemRevisions) -> Self {
         Self {
             current: item.current_revision_id,
+            waiting: None,
             base: format!("/item/{}", item.id),
             item,
             revisions,
@@ -2815,23 +2818,22 @@ impl History {
         context
     }
 
-    /// The item's type's moderation workflow; `None` on a type that is not
-    /// moderated, and for a translation, which has no state of its own.
+    /// The item's type's moderation workflow, which is its translations' too;
+    /// `None` on a type that is not moderated.
     async fn workflow(
         &self,
         state: &AppState,
     ) -> Option<crate::content::moderation::ModerationWorkflow> {
-        if self.language.is_some() {
-            return None;
-        }
         state
             .items()
             .moderation_workflow(&self.item.item_type)
             .await
     }
 
-    /// Revision `revision` as the templates show it. One of a language that is
-    /// not published was made by taking the language off the site.
+    /// Revision `revision` as the templates show it. On a type without a workflow
+    /// one of a language that is not published is a draft, or was made by taking
+    /// the language off the site
+    /// ([`crate::content::translation_drafts::is_draft_state`]).
     fn summary(
         &self,
         revision: &crate::models::ItemRevision,
@@ -2839,7 +2841,18 @@ impl History {
         workflow: Option<&crate::content::moderation::ModerationWorkflow>,
     ) -> serde_json::Value {
         let mut summary = revision_summary(revision, authors, self.current, workflow);
-        summary["off_site"] = serde_json::json!(self.language.is_some() && revision.status != 1);
+        if self.language.is_some() && revision.status != 1 {
+            let state = revision.moderation_state.as_deref();
+            let draft = crate::content::translation_drafts::is_draft_state(workflow, state);
+            summary["off_site"] = match workflow {
+                Some(_) => state.is_none().into(),
+                None => (!draft).into(),
+            };
+            if workflow.is_none() && draft {
+                summary["state"] = "Draft".into();
+            }
+        }
+        summary["waits"] = serde_json::json!(self.waiting == Some(revision.id));
         summary
     }
 }
@@ -3168,6 +3181,11 @@ pub(super) async fn version_page(
     );
     context.insert("current_revision_id", &history.current);
     context.insert("left_behind", &left_behind);
+    // The translation form asks for the permission by name.
+    context.insert(
+        "may_open",
+        &(history.language.is_some() && viewer.can(crate::content::TRANSLATE_CONTENT)),
+    );
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),

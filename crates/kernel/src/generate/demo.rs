@@ -26,6 +26,7 @@ use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use crate::content::translation::{Source, TranslationChange, TranslationWrite};
+use crate::content::translation_drafts::Asked;
 use crate::display::lens::{self, LabelPosition, LensField};
 use crate::file::service::{FileStatus, MetadataChoice, StoreFile};
 use crate::models::tile_store::TileRow;
@@ -718,9 +719,12 @@ pub async fn seed(
                                 "field_body": { "value": it.body.trim(), "format": post.format },
                             }),
                             machine_draft: None,
-                            published: true,
                         },
-                        copied: false,
+                        asked: Asked::Record(
+                            true,
+                            &crate::tap::UserContext::administrator(Uuid::nil(), Vec::new()),
+                        ),
+                        seen: crate::content::translation_drafts::Seen::Unsaid,
                         at: Some(created),
                         author: None,
                         source: Source::Current,

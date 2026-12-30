@@ -3628,11 +3628,15 @@ async fn validate_moderation_workflows(
         }
         for state in removed {
             let count: i64 = match sqlx::query_scalar(
+                // The versions of a translation are in the workflow of the
+                // original's type.
                 "SELECT COUNT(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
-                 WHERE r.moderation_state = $1 AND i.type = ANY($2)",
+                 LEFT JOIN item o ON o.id = i.host_id AND i.kind = $3 \
+                 WHERE r.moderation_state = $1 AND COALESCE(o.type, i.type) = ANY($2)",
             )
             .bind(state)
             .bind(&types_using)
+            .bind(crate::content::kind::TRANSLATION_KIND)
             .fetch_one(pool)
             .await
             {

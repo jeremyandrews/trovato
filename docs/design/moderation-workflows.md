@@ -231,6 +231,11 @@ then a placement in the new type's.
 its dry run; each save asks again on the row it has locked. The version the
 import writes records the state the item got.
 
+**Translations.** The words of an item in another language are in the workflow of
+the item's type, each language by itself, from the state of its own latest version.
+`content::translation_drafts::decide` asks the functions above and holds no rule of
+its own; see [Translations as items](translations-as-items.md#who-may-do-what).
+
 ## 5. `config import`
 
 A `moderation.workflows` value is checked twice, as the stage workflow's
@@ -253,7 +258,8 @@ value is:
   database and the rest of the import set: a content type, stored or
   arriving in the same import, naming a workflow that is in neither the
   incoming value nor already stored; and a workflow change that drops a state
-  some stored `item_revision` of a type using that workflow still holds: one
+  some stored `item_revision` of a type using that workflow, or of a
+  translation of one of its items, still holds: one
   count query per removed state, scoped to the types using it, since nothing
   in this feature rewrites a stored revision (`UPGRADING.md`).
 
