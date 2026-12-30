@@ -1,5 +1,5 @@
 ["media_refs_1.anonymous.cold"]
-queries = 16
+queries = 17
 cache_gets = 14
 cache_misses = 12
 cache_sets = 0
@@ -55,6 +55,10 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["media_refs_1.anonymous.cold".statements."select:stage_config:032c5e0e"]
 count = 1
 sql = "select f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, coalesce(nullif(btrim(case jsonb_typeof(m.fields -> ?) when ? then m.fields -> ? ->> ? else m.fields ->> ? end), ?), nullif(btrim(case jsonb_typeof(m.fields -> ?) when ? then m.fields -> ? ->> ? else m.fields ->> ? end), ?), case when m.fields ->> ? in (?) then ? end) as alt, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, m.author_id as media_author, f.media_stage_id is null or exists (select ? from stage_config sc join category_tag ct on ct.id = sc.tag_id and ct.category_id = ? where sc.tag_id = f.media_stage_id) as stage_exists, exists (select ? from item_reference r where r.target_id = f.media_id and (select (s.fields -> r.field -> ?) is null from item s where s.id = r.source_id)) as used, coalesce(f.media_id = $? and f.media_stage_id is null, false) as held, coalesce(case when f.media_stage_id is null and m.stage_id = ? then (exists (select ? from item_aggregate a where a.name = ? and a.key = f.media_id::text and a.scope = ? and a.value > ?) and exists (select ? from (select r.source_id from item_reference r where r.target_id = f.media_id and r.public_use limit ?) u where (select s.status = ? and s.stage_id = ? from item s where s.id = u.source_id))) end, false) as public from file_managed f left join item m on m.id = f.media_id and m.tenant_id = f.tenant_id where f.uri = any($?) or f.id = any($?) or (f.public_path = any($?) and f.tenant_id = $?)"
+
+["media_refs_1.anonymous.cold".statements."select:url_alias:b4064c9e"]
+count = 1
+sql = "select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc"
 
 ["media_refs_1.anonymous.cold".statements."select:url_alias:d98a1798"]
 count = 1

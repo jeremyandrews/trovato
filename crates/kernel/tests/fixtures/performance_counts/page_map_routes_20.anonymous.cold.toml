@@ -1,5 +1,5 @@
 ["page_map_routes_20.anonymous.cold"]
-queries = 11
+queries = 12
 cache_gets = 16
 cache_misses = 8
 cache_sets = 0
@@ -43,6 +43,10 @@ sql = "select value from site_config where key = $? and tenant_id = $?"
 ["page_map_routes_20.anonymous.cold".statements."select:url_alias:8f9302ee"]
 count = 1
 sql = "select distinct on (source) source, alias from url_alias where source = any($?) and stage_id = any($?) order by source, (language = $?) desc, created desc, id desc"
+
+["page_map_routes_20.anonymous.cold".statements."select:url_alias:b4064c9e"]
+count = 1
+sql = "select distinct on (alias) alias, source from url_alias where alias = any($?) and stage_id = any($?) order by alias, (language = $?) desc, created desc, id desc"
 
 ["page_map_routes_20.anonymous.cold".statements."select:users:37216782"]
 count = 1
