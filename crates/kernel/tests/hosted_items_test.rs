@@ -597,7 +597,7 @@ fn a_publish_and_its_undo_carry_the_translations() {
 
 /// A publish that deletes an item says its translations go with it, and its
 /// undo brings each one back with its own id, every version, its publish
-/// history and its references.
+/// history and its references. A draft that waits is one of the versions.
 #[test]
 fn a_published_deletion_that_is_undone_loses_no_version() {
     run_test(async {
@@ -643,6 +643,26 @@ fn a_published_deletion_that_is_undone_loses_no_version() {
         .execute(db)
         .await
         .unwrap();
+        // A draft that waits beside the Italian words.
+        let draft = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+             log, moderation_state) \
+             SELECT $1, id, author_id, 'it, draft', 0, '{}', $3, 'Draft', 'draft' \
+             FROM item WHERE id = $2",
+        )
+        .bind(draft)
+        .bind(italian)
+        .bind(now())
+        .execute(db)
+        .await
+        .unwrap();
+        let waits = async || {
+            let items = site.app.state.items();
+            let words = items.translation_in_work(page, "it").await.unwrap();
+            words.and_then(|w| w.waiting).and_then(|w| w.version)
+        };
+        assert_eq!(waits().await, Some(draft));
         let before = words_of(db, page).await;
 
         let stage = site.stage().await;
@@ -680,6 +700,7 @@ fn a_published_deletion_that_is_undone_loses_no_version() {
         let undone = site.undo_clean(published).await;
         assert_eq!(stages_of_words(db, page).await, [LIVE_STAGE_ID]);
         assert_eq!(words_of(db, page).await, before);
+        assert_eq!(waits().await, Some(draft), "the draft waits again");
         assert_eq!(addresses().await, had);
 
         // And round again: the undo of the undo, and its undo.

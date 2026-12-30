@@ -1152,7 +1152,7 @@ impl Item {
                AND r.id IS DISTINCT FROM i.current_revision_id \
                AND NOT EXISTS (SELECT 1 FROM stage_item_revision s WHERE s.revision_id = r.id) \
                AND r.id <> ALL($3) \
-               AND r.id IS DISTINCT FROM {latest} \
+               AND (i.current_revision_id IS NULL OR r.id IS DISTINCT FROM {latest}) \
              ORDER BY r.created + r.retention_days::bigint * 86400, r.id \
              LIMIT $2",
             latest = latest_version_sql("i.id")
