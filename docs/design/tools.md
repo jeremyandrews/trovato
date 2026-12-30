@@ -257,6 +257,8 @@ is served by the kernel over HTTP at `/mcp` (B419f).
 | `item_unpublish` | write | `publish content` (as `item_publish`) |
 | `item_revert` | write | `access content` (the object level check in the handler) |
 | `item_revision_delete` | destructive | `access content` (the object level check in the handler) |
+| `item_translation_save` | write | `access content` (then who may translate the item, and the workflow of a moderated type, in the service) |
+| `item_translation_remove` | write | `access content` (then as `item_translation_save`) |
 | `item_translation_revert` | write | `access content` (then who may translate the item, in the service) |
 | `item_translation_delete` | destructive | `access content` (then who may delete the item, in the service) |
 | `item_clone` | write | `access content` (the service requires `may_clone` and view access to the source) |

@@ -816,6 +816,32 @@ pub(crate) async fn restore_deletion(
     }
 }
 
+/// The versions of a deleted item, or of a translation of it, that its undo puts
+/// back: all of `record`'s but the past ones whose kept time has run out by `now`.
+/// Those stay gone, as the retention sweep would have removed them
+/// (`Item::expired_revisions`). It spares the version that was `current` and the
+/// latest one, a draft that waits, and so does this.
+pub(crate) fn kept_versions(record: &Value, current: Option<Uuid>, now: i64) -> Vec<&Value> {
+    let list = |field: &str| {
+        record
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let latest = crate::models::item::latest_kept_version(list("revisions"), list("published"));
+    list("revisions")
+        .iter()
+        .filter(|revision| {
+            let id = uuid_at(revision, "id");
+            let days = revision.get("retention_days").and_then(Value::as_i64);
+            let created = revision.get("created").and_then(Value::as_i64).unwrap_or(0);
+            id == current
+                || id == latest
+                || days.is_none_or(|d| created.saturating_add(d.saturating_mul(86_400)) > now)
+        })
+        .collect()
+}
+
 /// Bring a deleted item back onto `target`'s stage with its original id, its
 /// revisions, its translations with theirs, and the aliases and menu links that
 /// went with it.
@@ -862,21 +888,7 @@ async fn restore_item_row(
         object.insert("current_revision_id".to_string(), Value::Null);
     }
     insert_row(conn, target, Table::Item, &first).await?;
-    // A past revision whose own retention window has passed since stays
-    // gone, as the retention sweep would have removed it.
-    let expired = |revision: &Value, current: Option<Uuid>| {
-        let days = revision.get("retention_days").and_then(Value::as_i64);
-        let created = revision.get("created").and_then(Value::as_i64).unwrap_or(0);
-        uuid_at(revision, "id") != current
-            && days.is_some_and(|d| created.saturating_add(d.saturating_mul(86_400)) <= target.now)
-    };
-    for revision in before
-        .get("revisions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|r| !expired(r, current))
-    {
+    for revision in kept_versions(before, current, target.now) {
         sqlx::query(
             "INSERT INTO item_revision SELECT * FROM jsonb_populate_record(NULL::item_revision, $1)",
         )
@@ -942,7 +954,7 @@ async fn restore_item_row(
     .await?;
     // Its translations, now that it is there: one of them may be among the
     // items that refer to it.
-    super::hosted::restore(conn, target, &item_type, translations, expired).await?;
+    super::hosted::restore(conn, target, &item_type, translations).await?;
     super::hosted::restore_rows(conn, id, &item_type, &rows).await?;
     // The items that referred to it write those references again.
     let referred: Vec<Uuid> = before
@@ -1674,6 +1686,39 @@ mod tests {
         assert_eq!(undo[1]["before"]["revisions"][1]["author_id"], json!(other));
         let entries: Vec<UndoEntry> = serde_json::from_value(undo).unwrap();
         assert_eq!(UndoCounts::of(&entries).items_restored, 1);
+    }
+
+    #[test]
+    fn past_versions_run_out_and_the_current_and_the_latest_do_not() {
+        const DAY: i64 = 86_400;
+        let id = |n: u128| Uuid::from_u128(n).to_string();
+        let version = |n: u128, created: i64, days: Option<i64>, stage: Option<u128>| {
+            json!({ "id": id(n), "created": created, "retention_days": days,
+                    "stage_id": stage.map(id) })
+        };
+        let kept = |record: &Value, now: i64| -> Vec<u128> {
+            kept_versions(record, Some(Uuid::from_u128(2)), now)
+                .into_iter()
+                .filter_map(|v| uuid_at(v, "id"))
+                .map(|id| id.as_u128())
+                .collect()
+        };
+        // 1 is past, 2 current, 3 a draft gone over by 4 within the same second,
+        // 5 a stage's own, newer than any, and 6 is kept for good.
+        let mut record = json!({ "revisions": [
+            version(1, 1, Some(1), None), version(2, 2, Some(1), None),
+            version(4, 3, Some(1), None), version(3, 3, Some(1), None),
+            version(5, 9, Some(1), Some(77)), version(6, 1, None, None),
+        ], "published": [] });
+        assert_eq!(kept(&record, 10 * DAY), [2, 4, 6]);
+        assert_eq!(kept(&record, 5), [1, 2, 4, 3, 5, 6], "none ran out");
+        // Published after the draft was made, it is the latest there is.
+        record["published"] = json!([{ "revision_id": id(5), "published_at": 20,
+                                       "publish_order": id(1) }]);
+        assert_eq!(kept(&record, 10 * DAY), [2, 5, 6]);
+        // Published before it, it is a past one.
+        record["published"][0]["published_at"] = json!(1);
+        assert_eq!(kept(&record, 10 * DAY), [2, 4, 6]);
     }
 
     #[test]
