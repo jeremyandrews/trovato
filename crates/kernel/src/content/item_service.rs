@@ -220,6 +220,16 @@ pub(crate) struct ViewedThrough {
     comments: Option<HashSet<Uuid>>,
 }
 
+/// What the writer of a translation may not view, for
+/// [`ItemService::write_translation`]: nothing, for a write without a writer.
+#[derive(Default)]
+pub(crate) struct Unseen {
+    /// The media items the words come to name ([`ItemService::unseen_new_media`]).
+    media: HashSet<Uuid>,
+    /// The fields of the original that are translated.
+    fields: HashSet<String>,
+}
+
 /// The `fields` a writer sends of a translation of an item that holds
 /// `original`, with the title of each link a file or a plugin gives under
 /// [`translation::WORDS`] in the link itself. A link of a field that is
@@ -2837,9 +2847,10 @@ impl ItemService {
     /// ([`Self::store_translation`]). The links of the words are judged here as
     /// an item's are, but for one the stored translation has, or the item
     /// itself, and for copied words.
-    /// `unseen` are the media items the writer may not view
-    /// ([`Self::unseen_new_media`]), refused as ids that name nothing; none for a
-    /// write without a writer.
+    /// `unseen` is what the writer may not view: a media item is refused as an id
+    /// that names nothing, and when a field of the original changed since the
+    /// words were made, they are still made from the version they were, so that
+    /// whoever may view it is still told.
     ///
     /// The words are an item of kind `translation` on the item, on its stage and
     /// site, one for each language, and each write that changes them makes a
@@ -2861,7 +2872,7 @@ impl ItemService {
     pub(crate) async fn write_translation(
         conn: &mut sqlx::PgConnection,
         write: &TranslationWrite<'_>,
-        unseen: &HashSet<Uuid>,
+        unseen: &Unseen,
     ) -> Result<TranslationWritten> {
         /// The item, as far as its translations need it.
         #[derive(sqlx::FromRow)]
@@ -2975,7 +2986,7 @@ impl ItemService {
                 &definitions,
                 Some(was),
                 &Default::default(),
-                unseen,
+                &unseen.media,
             )
             .await?;
             let refused = translation::refused_values(&definitions, was, &fields);
@@ -2997,11 +3008,31 @@ impl ItemService {
         let words_stay = before
             .as_ref()
             .is_some_and(|b| b.status == status && b.title == title && b.fields == fields);
+        let shown = match write.source {
+            Source::Shown(shown) => Some(shown),
+            Source::Current | Source::Version { .. } => None,
+        };
+        // A change its writer may not view is one they say nothing of.
+        let untold = match &before {
+            Some(b) if !removes && !matches!(write.source, Source::Version { .. }) => {
+                Self::changed_unseen(
+                    conn,
+                    write.item_id,
+                    (b.source_revision_id, shown),
+                    &held.fields,
+                    &definitions,
+                    &unseen.fields,
+                )
+                .await?
+            }
+            _ => false,
+        };
         let still_fits = match (&before, write.source) {
             // The one on the screen is still the current one: what the words are
             // said to fit is what they are over.
             (Some(b), Source::Shown(shown))
                 if words_stay
+                    && !untold
                     && b.ai_generated == ai_generated
                     && held.current_revision_id == Some(shown) =>
             {
@@ -3046,7 +3077,7 @@ impl ItemService {
         // What the version says it was made from, and whether that is taken as it
         // is: words that are taken off the site are the words they were.
         let (source, exactly) = match write.source {
-            _ if removes => (before.as_ref().and_then(|b| b.source_revision_id), true),
+            _ if removes || untold => (before.as_ref().and_then(|b| b.source_revision_id), true),
             Source::Current => (None, false),
             Source::Shown(shown) => (Some(shown), false),
             Source::Version { source, .. } => (source, true),
@@ -3150,7 +3181,7 @@ impl ItemService {
     /// the version of it a translation says it was made from, and the item `now`,
     /// its title and fields. Words that do not say what they were made from, or
     /// whose version is gone, have not been compared with any.
-    async fn original_changed(
+    pub(crate) async fn original_changed(
         conn: &mut sqlx::PgConnection,
         id: Uuid,
         source: Option<Uuid>,
@@ -3168,6 +3199,40 @@ impl ItemService {
         Ok(then.is_none_or(|(title, fields)| {
             title != now.0 || !translation::changed_words(definitions, &fields, now.1).is_empty()
         }))
+    }
+
+    /// Whether a translated field of item `id` that is one of `unseen` differs
+    /// between `source`, the version a translation was made from, and the one
+    /// its writer was `shown`, or else the item's fields `now`. What the words
+    /// were made from can be unknown or gone, and then so is this.
+    async fn changed_unseen(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        (source, shown): (Option<Uuid>, Option<Uuid>),
+        now: &serde_json::Value,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+        unseen: &HashSet<String>,
+    ) -> Result<bool> {
+        let Some(source) = source.filter(|s| !unseen.is_empty() && Some(*s) != shown) else {
+            return Ok(false);
+        };
+        let ids: Vec<Uuid> = [Some(source), shown].into_iter().flatten().collect();
+        let mut versions: HashMap<Uuid, serde_json::Value> = sqlx::query_as(
+            "SELECT id, fields FROM item_revision WHERE id = ANY($1) AND item_id = $2",
+        )
+        .bind(ids)
+        .bind(id)
+        .fetch_all(conn)
+        .await
+        .context("failed to read what the translation was made from")?
+        .into_iter()
+        .collect();
+        let Some(then) = versions.remove(&source) else {
+            return Ok(false);
+        };
+        let shown = shown.and_then(|shown| versions.remove(&shown));
+        let changed = translation::changed_words(definitions, &then, shown.as_ref().unwrap_or(now));
+        Ok(changed.iter().any(|name| unseen.contains(name)))
     }
 
     /// Refuse a save of `write` that nobody may make ([`translation::refusal`]);
@@ -3219,7 +3284,7 @@ impl ItemService {
         // to it like to any other write ([`Self::gate_field_writes`] has the
         // rules), keyed on the item's type.
         let mut gated = None;
-        let mut unseen = HashSet::new();
+        let mut unseen = Unseen::default();
         if let TranslationChange::Save { fields, .. } = write.change {
             let Some(item) = self.load(write.item_id).await? else {
                 return Err(TranslationRefused::NoItem.into());
@@ -3243,10 +3308,14 @@ impl ItemService {
             .await
             .context("failed to read the stored translation")?;
             drop(conn);
+            if stored.is_some() {
+                unseen.fields = self.unseen_words(&item, &definitions, user).await;
+            }
             // Links whole on both sides, so that a field is one name.
             let whole = |words| translation::whole_words(words, &item.fields, &definitions);
-            let stored = stored.as_ref().map(whole);
-            let fields = &whole_sent(fields, &item.fields, &definitions);
+            let (words, kept) = (fields, stored);
+            let stored = kept.as_ref().map(whole);
+            let fields = &whole_sent(words, &item.fields, &definitions);
             let block = self.field_access_block(item.id, user).await;
             gated = self
                 .gate_field_writes_for(
@@ -3257,6 +3326,26 @@ impl ItemService {
                     block.as_ref(),
                 )
                 .await?;
+            if let (Source::Version { .. }, Some(kept), Some(gated)) =
+                (write.source, &kept, gated.as_mut())
+            {
+                let names: Vec<String> = definitions.iter().map(|d| d.field_name.clone()).collect();
+                let may: HashSet<String> = self
+                    .accessible_fields_of(user, &item, &names, "edit")
+                    .await
+                    .into_iter()
+                    .collect();
+                let refused = translation::bring_back_titles(
+                    &definitions,
+                    &item.fields,
+                    (words, kept),
+                    |name| may.contains(name),
+                    gated,
+                );
+                if !refused.is_empty() {
+                    return Err(WriteDenied::Fields(refused).into());
+                }
+            }
             // A first translation starts from the item's own layout, so
             // carrying it over unchanged is not a change to it.
             self.validate_page_builder_fields(
@@ -3269,7 +3358,7 @@ impl ItemService {
             .await?;
             if !write.copied {
                 let saved = gated.as_ref().unwrap_or(fields);
-                unseen = self
+                unseen.media = self
                     .unseen_new_media(
                         saved,
                         &definitions,
@@ -3405,7 +3494,7 @@ impl ItemService {
             source: Source::Current,
         };
         let mut tx = self.inner.pool.begin().await?;
-        let removed = Self::write_translation(&mut tx, &write, &HashSet::new())
+        let removed = Self::write_translation(&mut tx, &write, &Unseen::default())
             .await?
             .changed;
         tx.commit()

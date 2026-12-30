@@ -1164,4 +1164,5 @@ After a domain move: counts, per table and column, the stored rows that hold a
 link to the old origin (either scheme, host boundary respected) with up to 10
 examples. Without `--apply` nothing changes. `--apply` rewrites them in one
 transaction, item fields as a new revision logged `Domain move: <old> to <new>`,
-and drops the affected caches. See [changing the domain](operations/changing-domain.md).
+and drops the affected caches. A translation that was up to date with its item stays
+so: it gets a revision too when the item's text changed. See [changing the domain](operations/changing-domain.md).

@@ -15,19 +15,20 @@
 //! - Who may delete the original deletes a translation for good. It is the only
 //!   thing here that deletes words.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tracing::info;
 use uuid::Uuid;
 
 use super::item_service::{ItemService, RevisionAccess, RevisionSelection};
-use super::translation::{self, Source, TranslationChange, TranslationWrite};
-use super::{ItemTranslation, kind};
+use super::translation::{self, Part, Source, TranslationChange, TranslationWrite};
+use super::{ItemTranslation, kind, moderation, revision_compare};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Item, ItemRevision};
 use crate::tap::UserContext;
+use trovato_sdk::types::FieldDefinition;
 
 /// The versions of a translation that a user asked for, each cut to the fields
 /// that user may view.
@@ -61,6 +62,9 @@ pub struct TranslationReverted {
     pub translation: ItemTranslation,
     /// Whether that made a version: not when the words were these already.
     pub changed: bool,
+    /// Whether the words are those of the old version now. Not when some of them
+    /// stay there, or when it has none of a field the user may not change.
+    pub same: bool,
     /// The fields whose words stayed in the old version.
     pub left_behind: Vec<String>,
 }
@@ -77,6 +81,9 @@ pub struct OriginalChange {
     pub title: bool,
     /// The translated fields that changed, of those the user may view.
     pub fields: Vec<String>,
+    /// Whether a save by the user settles it: not when a field changed that they
+    /// may not view, which is for somebody else to look at.
+    pub settled_by_save: bool,
 }
 
 /// What a language's readers are shown differently once an item goes back.
@@ -86,8 +93,44 @@ pub struct LanguageChange {
     pub language: String,
     /// Whether the item is on the site.
     pub published: bool,
+    /// Whether the title: a language can be without one of its own.
+    pub title: bool,
     /// Its fields, in the order of the type.
     pub fields: Vec<String>,
+}
+
+/// The changes of [`ItemService::languages_changed_by_revert`] to one version as
+/// a person is told of them: the languages that change in the same way together,
+/// by their `names`, and what changes, by its label.
+pub fn told_together(
+    changes: &[LanguageChange],
+    definitions: &[FieldDefinition],
+    names: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut said: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for change in changes {
+        let mut what = Vec::new();
+        if change.published {
+            what.push(crate::i18n::text("Published", &[]));
+        }
+        if change.title {
+            what.push(crate::i18n::text("Title", &[]));
+        }
+        if !change.fields.is_empty() {
+            what.push(revision_compare::field_labels(definitions, &change.fields));
+        }
+        let name = names.get(&change.language).unwrap_or(&change.language);
+        said.entry(what.join(", ")).or_default().push(name);
+    }
+    let mut together: Vec<(String, String)> = said
+        .into_iter()
+        .map(|(what, mut languages)| {
+            languages.sort_unstable();
+            (languages.join(", "), what)
+        })
+        .collect();
+    together.sort();
+    together
 }
 
 /// What Delete for good would take.
@@ -99,8 +142,9 @@ pub struct TranslationDeletion {
     pub published: bool,
     /// How many versions it has, a stage's too.
     pub versions: i64,
-    /// The newest of them, which the deletion is asked against.
-    pub newest: Option<Uuid>,
+    /// The newest of them; nil when there is none. The deletion is asked against
+    /// both.
+    pub newest: Uuid,
     /// The stages that hold one, by name.
     pub stages: Vec<String>,
 }
@@ -112,7 +156,7 @@ pub enum TranslationDeleted {
     NotFound,
     /// The user may view the item but not delete it.
     Forbidden,
-    /// A version was saved after the one the user was told of.
+    /// There are other versions than those the user was told of.
     Changed,
     /// A load, an access decision or the delete failed.
     Failed(anyhow::Error),
@@ -242,6 +286,22 @@ impl ItemService {
         })
     }
 
+    /// The fields of `item` that are translated and that `user` may not view.
+    pub(crate) async fn unseen_words(
+        &self,
+        item: &Item,
+        definitions: &[FieldDefinition],
+        user: &UserContext,
+    ) -> HashSet<String> {
+        let translated = definitions.iter().filter(|d| Part::of(d) != Part::Shared);
+        let mut names: HashSet<String> = translated.map(|d| d.field_name.clone()).collect();
+        let visible = self
+            .visible_of(item, names.iter().cloned().collect(), user)
+            .await;
+        names.retain(|name| !visible.contains(name));
+        names
+    }
+
     /// Those of `names`, fields of `item`, that `user` may view.
     async fn visible_of(
         &self,
@@ -322,6 +382,23 @@ impl ItemService {
             },
         };
         let (translation, made) = self.store_translation(write, user).await?;
+        let said = |words: &Value| {
+            let words = translation::declared_words(&definitions, words);
+            let mut title = json!({});
+            // Beside whole links, a title of one the original has not got.
+            translation::bring_back_titles(
+                &definitions,
+                &item.fields,
+                (&words, &Value::Null),
+                |_| true,
+                &mut title,
+            );
+            let whole = translation::whole_words(&words, &item.fields, &definitions);
+            (whole, title)
+        };
+        let same = translation.title == version.title
+            && left_behind.is_empty()
+            && said(&translation.fields) == said(&version.fields);
         if made {
             self.translation_written(&item, user).await?;
             info!(item_id = %item_id, language, revision_id = %revision_id, "translation reverted");
@@ -329,6 +406,7 @@ impl ItemService {
         Ok(TranslationReverted {
             translation,
             changed: made,
+            same,
             left_behind: left_behind
                 .into_iter()
                 .filter(|name| visible.contains(name))
@@ -388,21 +466,25 @@ impl ItemService {
                     kept,
                     title,
                     fields,
+                    settled_by_save: true,
                 },
             );
         }
         let names = changes.values().flat_map(|c| c.fields.iter().cloned());
         let visible = self.visible_of(original, names.collect(), user).await;
         changes.retain(|_, c| {
+            c.settled_by_save = c.fields.iter().all(|name| visible.contains(name));
             c.fields.retain(|name| visible.contains(name));
             !c.kept || c.title || !c.fields.is_empty()
         });
         Ok(changes)
     }
 
-    /// What going back to each of `revisions` would change for the readers of
-    /// `item`'s translations, beside the item's own: a fact that is the same in
-    /// every language, and a text a language has not translated. `revisions` are
+    /// What going back to each of `revisions` as `user` would change for the
+    /// readers of `item`'s translations, beside the item's own: a fact that is the
+    /// same in every language, and a text or a title a language has not of its
+    /// own. Going back can only make a draft, on a moderated type, or be refused,
+    /// and then it changes nothing. `revisions` are
     /// the item's history as [`Self::load_revisions`] cut it, so a field the
     /// user may not view is not named. Only versions that change something, and
     /// languages on the site, are here.
@@ -414,6 +496,7 @@ impl ItemService {
         &self,
         item: &Item,
         revisions: &[ItemRevision],
+        user: &UserContext,
     ) -> Result<HashMap<Uuid, Vec<LanguageChange>>> {
         let current = revisions
             .iter()
@@ -421,8 +504,8 @@ impl ItemService {
         let Some(current) = current.filter(|_| kind::translatable(item.kind)) else {
             return Ok(HashMap::new());
         };
-        let translations: Vec<(String, Value)> = sqlx::query_as(
-            "SELECT language::text, fields FROM item \
+        let translations: Vec<(String, String, Value)> = sqlx::query_as(
+            "SELECT language::text, title, fields FROM item \
              WHERE host_id = $1 AND kind = 8 AND status = 1 ORDER BY language",
         )
         .bind(item.id)
@@ -433,15 +516,44 @@ impl ItemService {
             return Ok(HashMap::new());
         }
         let definitions = self.field_definitions(&item.item_type);
+        let moderated = match self.moderation_workflow(&item.item_type).await {
+            Some(workflow) => {
+                let latest = Item::latest_revision(self.pool(), item.id).await?;
+                let from = Self::moderation_state_of(&workflow, item, latest.as_ref());
+                Some((workflow, from))
+            }
+            None => None,
+        };
+        let status = |r: &ItemRevision| kind::status_of_item(item.kind, r.status);
+        // The status the item has once it went back to `r`, as its save decides
+        // (`Self::revert_to_revision`).
+        let becomes = |r: &ItemRevision| match &moderated {
+            None => Some(status(r)),
+            Some((workflow, from)) => {
+                let row = moderation::Row {
+                    status: item.status,
+                    content: (),
+                };
+                let asked = moderation::Request::Status(status(r));
+                moderation::apply_save(workflow, from, asked, user, row, ())
+                    .ok()
+                    .filter(|saved| !saved.forward)
+                    .map(|saved| saved.row.status)
+            }
+        };
         let mut changed = HashMap::new();
         for revision in revisions.iter().filter(|r| r.id != current.id) {
-            let status = |r: &ItemRevision| kind::status_of_item(item.kind, r.status);
-            let published = status(revision) != status(current);
+            let Some(becomes) = becomes(revision) else {
+                continue;
+            };
+            let published = becomes != status(current);
+            let titled = revision.title != current.title;
             let of: Vec<LanguageChange> = translations
                 .iter()
-                .map(|(language, words)| LanguageChange {
+                .map(|(language, title, words)| LanguageChange {
                     language: language.clone(),
                     published,
+                    title: titled && title.is_empty(),
                     fields: translation::changed_under(
                         &definitions,
                         words,
@@ -449,7 +561,7 @@ impl ItemService {
                         &revision.fields,
                     ),
                 })
-                .filter(|c| c.published || !c.fields.is_empty())
+                .filter(|c| c.published || c.title || !c.fields.is_empty())
                 .collect();
             if !of.is_empty() {
                 changed.insert(revision.id, of);
@@ -525,8 +637,8 @@ impl ItemService {
     /// (`Item::delete_taking_in`). Who may delete the original may. The number
     /// of versions that went.
     ///
-    /// `newest` is the newest version the user was told of
-    /// ([`Self::translation_deletion`]); with one saved since, nothing is
+    /// `told` is the newest version and the number of them the user was told of
+    /// ([`Self::translation_deletion`]); when either is another now, nothing is
     /// deleted. The original is held first, as each write of a translation holds
     /// it, so a save at the same moment is before the deletion, and seen by it,
     /// or after, and starts the language afresh.
@@ -541,7 +653,7 @@ impl ItemService {
         &self,
         item_id: Uuid,
         language: &str,
-        newest: Option<Uuid>,
+        told: (Uuid, i64),
         user: &UserContext,
     ) -> std::result::Result<i64, TranslationDeleted> {
         Self::refuse_if_too_deep().map_err(TranslationDeleted::Failed)?;
@@ -570,10 +682,10 @@ impl ItemService {
         .await
         .map_err(failed)?;
         let (id, status) = stored.ok_or(TranslationDeleted::NotFound)?;
-        let (versions, last) = versions_of(&mut tx, id)
+        let (versions, newest) = versions_of(&mut tx, id)
             .await
             .map_err(TranslationDeleted::Failed)?;
-        if newest.is_some() && newest != last {
+        if told != (newest, versions) {
             return Err(TranslationDeleted::Changed);
         }
         Item::delete_taking_in(&mut tx, id)
@@ -608,10 +720,12 @@ impl ItemService {
     }
 }
 
-/// How many versions translation `id` has, a stage's too, and the newest.
-async fn versions_of(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<(i64, Option<Uuid>)> {
+/// How many versions translation `id` has, a stage's too, and the newest, nil for
+/// none.
+async fn versions_of(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<(i64, Uuid)> {
     sqlx::query_as(
-        "SELECT count(*), (array_agg(id ORDER BY created DESC, id DESC))[1] \
+        "SELECT count(*), COALESCE((array_agg(id ORDER BY created DESC, id DESC))[1], \
+                                   '00000000-0000-0000-0000-000000000000') \
          FROM item_revision WHERE item_id = $1",
     )
     .bind(id)

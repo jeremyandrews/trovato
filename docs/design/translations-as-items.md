@@ -495,6 +495,13 @@ original that I2 was made from, not from today's: the words are that old. It is 
 the site if I2 was, so going back to the version of a removal takes the language
 off the site again. Going back to the words that are there makes no version.
 
+A title of a link that the original has not got now is in no whole link. I2's
+comes back all the same, under `_words`, where it waits for the link; and when I2
+had none, a later title goes. A field that the translator may not change and that
+I2 has other words for refuses the whole step. Where I2 has none, the field stays as
+it is, and when that is all that differs the screen says that the translation stays
+as it is, not that it has these words already.
+
 The history has one address, under the original:
 `/admin/content/{id}/translate/{lang}/revisions`. The screens are the item's own
 (`routes::item::history_page` and its neighbours). The version screens of an item
@@ -503,8 +510,11 @@ answer 404 to a translation's id.
 Going back on the **original** does change shared facts, for all languages,
 because there is one price. The list of its versions names, at each version, the
 languages that going back to it would change besides, and in which fields: a
-shared fact, a text a language has not translated, and whether the item is on the
-site.
+shared fact, a text or a title a language has not got of its own, and whether the
+item is on the site. The description of the tool `item_revert`, which a person reads
+before they apply what an agent proposed, names them too. Nothing is said of a version
+that going back to changes nothing on the site: on a moderated type that save can
+be a draft, as every save that continues a draft is.
 
 ### When the original changes
 
@@ -515,13 +525,32 @@ title, a field that is translated whole, the title of a link. A new price is
 nobody's work, so it is not mentioned. A translation that does not say what it was
 made from, as those from before T3 do not, has no note until it is saved again.
 
+The version it was made from can be gone: the site keeps versions for a time, and
+`trovato item revision-delete` deletes one. Then nobody knows whether the words of
+the original changed. The note says that, in words of its own, and the list of
+languages does not call it a change. A save clears it like the other.
+
 A translator who finds that the words still fit **saves them as they are**. A save
 without changes makes no version, but for this one: the form names the version of
 the original it showed, and when that is the current one and its words are not those
-the translation was made from, or that is not known, the save makes a version with the same words that says it was made from the new one. It
-is as old as the words were, and its log reads "Checked against the original". A
+the translation was made from, or that is not known, the save makes a version with
+the same words that says it was made from the new one. It is as old as the words were, and its log reads "Checked against the original". A
 plugin or an import that writes the words that are there does not say what it
-looked at, and still makes no version. We rejected a button of its own: it would
+looked at, and still makes no version.
+
+A translator is told only of fields they may view, so their save says nothing of the
+others. When one of those changed too, a version they save keeps what the one before
+it was made from, and whoever may view the field still has the note. Theirs stays as
+well when something changed that they do see, and says who can settle it. A save of
+theirs without changes makes no version then. Who may read the history but not open
+the form has the note without the advice to save.
+
+`trovato domain rewrite-links` gives the original a version with other text and
+nothing to translate. A translation that was up to date gets a version, in the same
+transaction, that says it is of the new one, whether or not it held the address
+itself; one that was behind stays behind.
+
+We rejected a button of its own: it would
 be a second way to say what the save says, with a route, a tool and a permission.
 
 ### On a stage: one language, or all of them
@@ -587,8 +616,12 @@ switcher and every link work as they do now.
 - **A translation, "Delete for good"**: deletes the item and its versions,
   after a page that says how many versions go and which stages hold one. It
   needs the permission that deletes the original. It holds the original first, as
-  every write of a translation does, and deletes nothing when a version was saved
-  after the page was shown: the page asks again.
+  every write of a translation does. The newest version and the number of them are
+  sent with the request, and when either is another by then nothing is deleted and
+  the page asks again: the newest alone would miss a version with an older date. The
+  tool `item_translation_delete` needs both too. A call without them is refused, and
+  the refusal says what they are, so a proposal names what it takes, and one applied
+  days later, or sent twice, takes nothing it did not name.
 - **One version**: as for any item, `trovato item revision-delete`. A current
   or pending version is refused. The screens of a language do not offer it, so
   that only Delete for good deletes words there.
@@ -630,7 +663,7 @@ model.
 | Translate **content** | who may edit it; or who has `translate content` and may see it, as today |
 | Translate **media, tiles, menu links, tags, profiles** | who may edit that item, by its own kind's rule, as today |
 | Publish a translation of a moderated type | the transitions of the original type's workflow |
-| Read or write one field | `tap_field_access`, asked with the original's type and the original |
+| Read or write one field | `tap_field_access`, asked with the original's type and the original; the translate form has no box for a field its translator may not view, and its save keeps the words of it |
 | Delete for good | who may delete the original |
 
 The author of a translation has no rights from being its author. "Edit own" is

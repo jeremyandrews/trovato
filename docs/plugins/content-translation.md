@@ -41,7 +41,11 @@ There are no settings. The languages you can translate into are the ones at
 When the words of the original change after a translation was saved, the screens of
 that language say so and name what changed. Bring the translation up to date, or, if
 it still fits, save it as it is: the note goes away. A change that needs no
-translation, such as a price, is not mentioned.
+translation, such as a price, is not mentioned. A field that you may not view is not
+in the form, and saving keeps its translation. When such a field changed too, the
+note stays until someone who may view it has saved the translation. When the version
+of the original that a translation was written from is no longer kept, the note says
+that it is not known whether the original changed since.
 
 Going back on the original (its own **Revisions**) can change other languages too,
 since a price or a photo is the same in all of them. Each version in that list says

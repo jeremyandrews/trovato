@@ -623,6 +623,49 @@ pub fn declared_words(definitions: &[FieldDefinition], words: &Value) -> Value {
     out
 }
 
+/// Make `sent`, what is stored of `old`, a version that is gone back to, say what
+/// `old` said of the title of each link that `original` has not got now. Such a
+/// title is in no whole link, so a write is not asked about it and would carry
+/// on the one of `stored`, the translation as it is. `may_edit` is asked of a
+/// field whose title would change: one that may not be changed stays as it is
+/// when `old` had none, and is returned when it had another.
+pub(crate) fn bring_back_titles(
+    definitions: &[FieldDefinition],
+    original: &Value,
+    (old, stored): (&Value, &Value),
+    may_edit: impl Fn(&str) -> bool,
+    sent: &mut Value,
+) -> Vec<String> {
+    let mut refused = Vec::new();
+    let links = definitions.iter().filter(|d| {
+        matches!(d.field_type, FieldType::Link)
+            && Part::of(d) != Part::Shared
+            && !original.get(&d.field_name).is_some_and(Value::is_object)
+    });
+    for link in links {
+        let name = link.field_name.as_str();
+        let (was, is) = (title_of(old, name), title_of(stored, name));
+        if was == is {
+            continue;
+        }
+        if !may_edit(name) {
+            if was.is_some() {
+                refused.push(name.to_string());
+            }
+            continue;
+        }
+        // An entry without a title says that the language has none.
+        let part = was.map_or_else(|| json!({}), |title| json!({ "title": title }));
+        if let Some(fields) = sent.as_object_mut() {
+            let parts = fields.entry(WORDS).or_insert_with(|| json!({}));
+            if let Some(parts) = parts.as_object_mut() {
+                parts.insert(name.to_string(), part);
+            }
+        }
+    }
+    refused
+}
+
 /// The fields a translator has something to do for when an original changes from
 /// `then` to `now`, in the order of the type: those that are translated, and of
 /// a link only its title.

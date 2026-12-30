@@ -1,19 +1,28 @@
 {#- What an editor of a translation is told of its original and its history. -#}
 
 {#- The original's words changed since the translation was written. `change` is
-    {title, fields, kept, compare}: whether its title changed, the labels of the
-    fields that did, whether the version it was written from is still there, and
-    the address that compares the two, for who may read it. -#}
+    {title, fields, kept, compare, advice}: whether its title changed, the labels
+    of the fields that did, whether the version it was written from is still
+    there (without it nobody knows what changed, if anything), the address that
+    compares the two, for who may read it, and what takes the note away: `save`,
+    a save of the form; `others`, a save by who may view a field that changed and
+    that this viewer may not; absent, for who cannot open the form. -#}
 {% macro original_changed(change) %}
 <div class="notice notice--warning translation-note" role="status">
     <p>
-        {% if not change.kept %}{{ t(s="The original changed since this translation was written.") }}
+        {% if not change.kept %}{{ t(s="The version of the original this translation was written from is no longer kept, so it is not known whether the original changed since.") }}
         {% elif change.title and change.fields %}{{ t(s="The original changed since this translation was written: Title, {fields}.", fields=change.fields) }}
         {% elif change.title %}{{ t(s="The original changed since this translation was written: Title.") }}
         {% else %}{{ t(s="The original changed since this translation was written: {fields}.", fields=change.fields) }}{% endif %}
         {% if change.compare %}<a href="{{ change.compare }}">{{ t(s="See what changed in the original") }}</a>{% endif %}
     </p>
+    {% if change.advice and change.advice == "others" %}
+    <p>{{ t(s="Bring the translation up to date. This note stays until someone who may see all of the item's fields has saved the translation too.") }}</p>
+    {% elif change.advice and not change.kept %}
+    <p>{{ t(s="Compare the translation with the original. If it fits, save it as it is: this note then goes away.") }}</p>
+    {% elif change.advice %}
     <p>{{ t(s="Bring the translation up to date. If it still fits, save it as it is: this note then goes away.") }}</p>
+    {% endif %}
 </div>
 {% endmacro original_changed %}
 

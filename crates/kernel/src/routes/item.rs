@@ -14,6 +14,7 @@ use tower_sessions::Session;
 use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
+use crate::content::translation_history::told_together;
 use crate::content::{FieldMode, ItemRevisions, RevisionAccess, RevisionSelection};
 use crate::error::AppError;
 use crate::form::FormElement;
@@ -2959,16 +2960,24 @@ async fn list_revisions(
     if offers.revert {
         let changes = state
             .items()
-            .languages_changed_by_revert(&loaded.item, &loaded.revisions)
+            .languages_changed_by_revert(&loaded.item, &loaded.revisions, &viewer)
             .await;
         match changes {
             Ok(changes) if changes.is_empty() => {}
             Ok(changes) => {
-                let names = language_names(&state).await;
+                let names = crate::models::Language::names(state.db()).await;
                 let definitions = state.items().field_definitions(&loaded.item.item_type);
                 offers.notes = changes
                     .into_iter()
-                    .map(|(id, of)| (id, also_changes(&of, &definitions, &names)))
+                    .map(|(id, of)| {
+                        let also: Vec<_> = told_together(&of, &definitions, &names)
+                            .into_iter()
+                            .map(|(languages, fields)| {
+                                serde_json::json!({ "languages": languages, "fields": fields })
+                            })
+                            .collect();
+                        (id, serde_json::json!({ "also_changes": also }))
+                    })
                     .collect();
             }
             Err(e) => {
@@ -2978,68 +2987,6 @@ async fn list_revisions(
         }
     }
     history_page(&state, &session, &viewer, &loaded.into(), &offers, None).await
-}
-
-/// The site's languages by code: Spanish, not es.
-pub(super) async fn language_names(state: &AppState) -> std::collections::BTreeMap<String, String> {
-    crate::models::Language::list_all(state.db())
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "failed to load the languages' names");
-            Vec::new()
-        })
-        .into_iter()
-        .map(|l| (l.id, l.label))
-        .collect()
-}
-
-/// The labels of `fields`, as a page lists them.
-pub(super) fn field_labels(
-    definitions: &[trovato_sdk::types::FieldDefinition],
-    fields: &[String],
-) -> String {
-    let labels: Vec<String> = fields
-        .iter()
-        .map(|name| crate::content::revision_compare::field_label(definitions, name))
-        .collect();
-    labels.join(", ")
-}
-
-/// What a row says of `changes`: the languages that change in the same fields
-/// together.
-fn also_changes(
-    changes: &[crate::content::translation_history::LanguageChange],
-    definitions: &[trovato_sdk::types::FieldDefinition],
-    names: &std::collections::BTreeMap<String, String>,
-) -> serde_json::Value {
-    let mut said: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for change in changes {
-        let mut what = field_labels(definitions, &change.fields);
-        if change.published {
-            let on_site = crate::i18n::text("Published", &[]);
-            what = if what.is_empty() {
-                on_site
-            } else {
-                format!("{on_site}, {what}")
-            };
-        }
-        let name = names.get(&change.language).unwrap_or(&change.language);
-        said.entry(what).or_default().push(name.clone());
-    }
-    let mut also: Vec<(String, String)> = said
-        .into_iter()
-        .map(|(fields, mut languages)| {
-            languages.sort();
-            (languages.join(", "), fields)
-        })
-        .collect();
-    also.sort();
-    let also: Vec<_> = also
-        .into_iter()
-        .map(|(languages, fields)| serde_json::json!({ "languages": languages, "fields": fields }))
-        .collect();
-    serde_json::json!({ "also_changes": also })
 }
 
 /// The list of the versions of `history`: pick two to compare, view one, and

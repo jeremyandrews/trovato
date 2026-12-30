@@ -22,6 +22,7 @@ use trovato_kernel::content::field_limits::FieldLimits;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::{CreateItem, UpdateItem};
 use trovato_kernel::tap::UserContext;
+use trovato_kernel::tools::{Channel, Mode, Principal, ToolError, invoke, proposals};
 use uuid::Uuid;
 
 fn admin() -> UserContext {
@@ -113,6 +114,25 @@ async fn say(app: &TestApp, item: Uuid, language: &str, title: &str, fields: Val
         .translate(item, language, title, &fields, &admin())
         .await
         .unwrap();
+}
+
+/// Limit who may view and who may edit `field` of the type `house`.
+async fn limit(app: &TestApp, house: &str, field: &str, view: bool, edit: bool) {
+    let limits = [(field.to_string(), FieldLimits { view, edit })];
+    let types = app.state.content_types();
+    types.set_field_limits(house, &limits).await.unwrap();
+}
+
+/// The languages of `item` whose original changed since, as an administrator is
+/// told.
+async fn behind(app: &TestApp, item: Uuid) -> Vec<String> {
+    let items = app.state.items();
+    items.invalidate(item);
+    let original = items.load(item).await.unwrap().unwrap();
+    let changes = items.original_changes(&original, &admin()).await.unwrap();
+    let mut languages: Vec<String> = changes.into_keys().collect();
+    languages.sort();
+    languages
 }
 
 /// A version of a translation.
@@ -842,12 +862,17 @@ async fn again(app: &TestApp, id: Uuid, created: &str, source: &str) -> Uuid {
 #[test]
 fn words_of_an_unknown_or_a_gone_original_can_be_said_to_fit() {
     run_test(async {
-        const NOTE: &str = "The original changed since this translation was written";
+        const NOTE: &str = "The original changed since";
+        const GONE: &str = "is no longer kept, so it is not known whether the original changed";
         let app = shared_app().await;
         let house = house(app).await;
         let browser = Browser::administrator(app).await;
         let keep = [("title", "Il casale"), ("tagline", "Quieto")];
-        for (case, told) in [("unknown", false), ("gone", true), ("later", true)] {
+        for (case, told) in [
+            ("unknown", None),
+            ("gone", Some(GONE)),
+            ("later", Some(NOTE)),
+        ] {
             let item = casale(app, &house, 1).await;
             say(app, item, "it", "Il casale", json!({"tagline": "Quieto"})).await;
             // A version is never changed, so each case adds the one it needs.
@@ -874,16 +899,20 @@ fn words_of_an_unknown_or_a_gone_original_can_be_said_to_fit() {
             let first = before.last().unwrap().clone();
             let source = first.source;
             let (_, html) = browser.get(&screens(item)).await;
-            assert_eq!(html.contains(NOTE), told, "{case}");
+            let (_, overview) = browser
+                .get(&format!("/admin/content/{item}/translate"))
+                .await;
+            for note in [NOTE, GONE] {
+                assert_eq!(html.contains(note), told == Some(note), "{case}: {note}");
+            }
+            assert_eq!(overview.contains(NOTE), told == Some(NOTE), "{case}");
 
             browser.save(item, &keep).await;
             let of = versions(app, item, "it").await;
             assert_eq!(of.len(), before.len() + 1, "{case}");
             assert_eq!(of.last().unwrap().source, Some(current), "{case}");
-            assert!(
-                !browser.get(&screens(item)).await.1.contains(NOTE),
-                "{case}"
-            );
+            let (_, html) = browser.get(&screens(item)).await;
+            assert!(!html.contains(NOTE) && !html.contains(GONE), "{case}");
 
             say(app, item, "it", "Il mulino", json!({})).await;
             browser.go_back(item, first.id).await;
@@ -973,7 +1002,9 @@ fn delete_for_good_asks_and_takes_one_language() {
         assert!(page.contains(&label), "the stage that holds one: {page}");
         assert_eq!(versions(app, item, "it").await.len(), 3, "asked, not done");
 
-        let body = browser.form(&path, FOR_GOOD, &["_newest"]).await;
+        let body = browser
+            .form(&path, FOR_GOOD, &["_newest", "_versions"])
+            .await;
         let (status, body) = browser.post(&path, body).await;
         assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
         assert!(versions(app, item, "it").await.is_empty());
@@ -1001,7 +1032,9 @@ fn delete_for_good_does_not_take_words_nobody_read() {
         say(app, item, "it", "Il casale", json!({})).await;
         let path = format!("{}/delete-for-good", screens(item));
         let browser = Browser::administrator(app).await;
-        let body = browser.form(&path, FOR_GOOD, &["_newest"]).await;
+        let body = browser
+            .form(&path, FOR_GOOD, &["_newest", "_versions"])
+            .await;
         say(app, item, "it", "Il vecchio casale", json!({})).await;
         let (status, page) = browser.post(&path, body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{page}");
@@ -1009,7 +1042,9 @@ fn delete_for_good_does_not_take_words_nobody_read() {
         assert_eq!(versions(app, item, "it").await.len(), 2);
 
         // A save that holds the original, as each does, and is not done.
-        let body = browser.form(&path, FOR_GOOD, &["_newest"]).await;
+        let body = browser
+            .form(&path, FOR_GOOD, &["_newest", "_versions"])
+            .await;
         let id = translation(app, item, "it").await;
         let mut saving = app.db.begin().await.unwrap();
         let holder: i32 = sqlx::query_scalar(
@@ -1054,5 +1089,561 @@ fn delete_for_good_does_not_take_words_nobody_read() {
             titles(&versions(app, item, "it").await),
             ["Il casale", "Il vecchio casale", "Casale antico"]
         );
+    });
+}
+
+/// Call tool `name` as an agent does whose writes a person applies.
+async fn ask(
+    app: &TestApp,
+    person: Uuid,
+    name: &str,
+    input: Value,
+    mode: Mode,
+) -> Result<Value, ToolError> {
+    let caller = Principal::session(person);
+    let done = invoke(&app.state, &caller, Channel::Mcp, name, input, mode).await;
+    done.map(|d| d.into_value())
+}
+
+/// A deletion an agent proposes names the newest version and how many there are.
+/// Applied days later, or asked for again, it takes nothing it did not count.
+#[test]
+fn a_proposed_deletion_takes_only_what_it_counted() {
+    run_test(async {
+        const TOOL: &str = "item_translation_delete";
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        for title in ["Il casale", "Il vecchio casale"] {
+            say(app, item, "it", title, json!({})).await;
+        }
+        let person = Browser::administrator(app).await.id;
+        let newest = versions(app, item, "it").await[1].id;
+
+        let known = json!({"id": item, "language": "it", "newest": newest, "versions": 2});
+        for missing in ["newest", "versions"] {
+            let mut input = known.clone();
+            input.as_object_mut().unwrap().remove(missing);
+            let refused = ask(app, person, TOOL, input, Mode::Execute).await;
+            let Err(ToolError::Conflict { message, detail }) = refused else {
+                panic!("without {missing}: {refused:?}");
+            };
+            let detail = detail.expect("both values, to ask again");
+            assert_eq!(detail["newest"], json!(newest), "{message}");
+            assert_eq!(detail["versions"], 2, "{message}");
+        }
+
+        let proposed = ask(app, person, TOOL, known.clone(), Mode::Execute).await;
+        let proposed = proposed.unwrap();
+        let summary = proposed["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("Italian") && summary.contains("2"),
+            "{summary}"
+        );
+        let id: Uuid = proposed["proposal_id"].as_str().unwrap().parse().unwrap();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM tool_proposal WHERE id = $1")
+                .bind(id)
+                .execute(&app.db)
+                .await;
+        });
+        let details = proposals::find(&app.db, id).await.unwrap().unwrap().details;
+        assert_eq!(
+            (&details["newest"], &details["versions"]),
+            (&json!(newest), &json!(2)),
+            "{details}"
+        );
+
+        say(app, item, "it", "Casale antico", json!({})).await;
+        let applied = proposals::apply(&app.state, person, id, true).await;
+        assert!(
+            matches!(applied, Err(proposals::DecideError::Refused(_))),
+            "{applied:?}"
+        );
+        assert_eq!(versions(app, item, "it").await.len(), 3, "nothing went");
+
+        // Deleted with what there is now; then the language starts afresh, and
+        // the same call comes again.
+        let newest = versions(app, item, "it").await[2].id;
+        let input = json!({"id": item, "language": "it", "newest": newest, "versions": 3});
+        let browser = Browser::administrator(app).await;
+        let (status, body) = browser.tool(TOOL, input.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        say(app, item, "it", "La cascina", json!({})).await;
+        let (status, body) = browser.tool(TOOL, input).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(titles(&versions(app, item, "it").await), ["La cascina"]);
+    });
+}
+
+/// A version dated before the newest, as one that comes from elsewhere, is one
+/// more than the page counted.
+#[test]
+fn delete_for_good_counts_an_older_version_too() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        say(app, item, "it", "Il casale", json!({})).await;
+        let path = format!("{}/delete-for-good", screens(item));
+        let browser = Browser::administrator(app).await;
+        let body = browser
+            .form(&path, FOR_GOOD, &["_newest", "_versions"])
+            .await;
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) \
+             SELECT $1, id, author_id, 'Di prima', 1, '{}', created - 1000 FROM item WHERE id = $2",
+        )
+        .bind(Uuid::now_v7())
+        .bind(translation(app, item, "it").await)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let (status, page) = browser.post(&path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{page}");
+        assert!(page.contains("2 versions"), "the page asks again: {page}");
+        assert_eq!(versions(app, item, "it").await.len(), 2);
+    });
+}
+
+/// What a translator may not see is not settled by their save: whoever may see it
+/// is still told, and they are not.
+#[test]
+fn a_change_a_translator_may_not_see_is_still_told() {
+    run_test(async {
+        const NOTE: &str = "The original changed since this translation was written";
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        say(app, item, "it", "Il casale", json!({"tagline": "Quieto"})).await;
+        let source = versions(app, item, "it").await[0].source;
+        limit(app, &house, "history", true, true).await;
+        let link = json!({"uri": "/book", "title": "Book"});
+        let changed = edit(
+            app,
+            item,
+            json!({"fields": {
+                "tagline": "Quiet", "history": "Built in 1790", "price": 100, "booking": link
+            }}),
+        )
+        .await;
+        let translator = Browser::holding(app, &["access content", "translate content"]).await;
+        let browser = Browser::administrator(app).await;
+        assert!(!translator.get(&screens(item)).await.1.contains(NOTE));
+
+        let keep = [("title", "Il casale"), ("tagline", "Quieto")];
+        let (status, _) = translator.save(item, &keep).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(versions(app, item, "it").await.len(), 1, "nothing to say");
+        let (status, _) = translator
+            .save(item, &[("title", "Il casale"), ("tagline", "Muto")])
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let of = versions(app, item, "it").await;
+        assert_eq!((of.len(), of[1].source), (2, source), "as before");
+        assert!(!translator.get(&screens(item)).await.1.contains(NOTE));
+        let (_, html) = browser.get(&screens(item)).await;
+        assert!(html.contains(NOTE) && html.contains("The past"), "{html}");
+
+        // One more, that they see: the note is theirs too, and no save of theirs
+        // takes it away, so they are not told that one does.
+        edit(app, item, json!({"title": "The mill"})).await;
+        let (_, html) = translator.get(&screens(item)).await;
+        assert!(html.contains(NOTE) && !html.contains("The past"), "{html}");
+        assert!(!html.contains("save it as it is"), "{html}");
+        // As does a save that names no version of the original.
+        let as_translator = UserContext::authenticated(
+            translator.id,
+            vec!["access content".into(), "translate content".into()],
+        );
+        let words = json!({"tagline": "Zitto"});
+        let items = app.state.items();
+        items
+            .translate(item, "it", "Il mulino", &words, &as_translator)
+            .await
+            .unwrap();
+        assert_eq!(versions(app, item, "it").await[2].source, source);
+
+        let last = [("title", "Il mulino"), ("tagline", "Zitto")];
+        browser.save(item, &last).await;
+        let of = versions(app, item, "it").await;
+        assert_eq!(of.len(), 4);
+        assert_ne!(of[3].source, Some(changed));
+        assert!(!browser.get(&screens(item)).await.1.contains(NOTE));
+        limit(app, &house, "history", false, false).await;
+    });
+}
+
+/// A new domain in the original's text is nothing to translate: who was up to
+/// date is, whether or not their own text had the address, and who was behind is.
+#[test]
+fn moving_the_domain_asks_nothing_of_translators() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let host = format!("https://old-{}.example", Uuid::now_v7().simple());
+        let with = |tagline: String, price: i64, uri: String| {
+            json!({"fields": {"tagline": tagline, "history": "Built in 1820", "price": price,
+                              "booking": {"uri": uri, "title": "Book"}}})
+        };
+        let item = casale(app, &house, 1).await;
+        let book = || "/book".to_string();
+        edit(app, item, with(format!("See {host}/a"), 100, book())).await;
+        say(app, item, "de", "Das Bauernhaus", json!({})).await;
+        edit(app, item, json!({"title": "The mill"})).await;
+        say(app, item, "it", "Il casale", json!({"tagline": "Vedi"})).await;
+        let own = json!({"tagline": format!("Voir {host}/a")});
+        say(app, item, "fr", "La ferme", own).await;
+        // A new price is nothing to translate either.
+        edit(app, item, with(format!("See {host}/a"), 120, book())).await;
+        assert_eq!(behind(app, item).await, ["de"]);
+        sqlx::query("UPDATE item SET changed = 5 WHERE id = $1")
+            .bind(translation(app, item, "it").await)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        // Its address alone is on the old domain, which no translator translates.
+        let linked = casale(app, &house, 1).await;
+        edit(
+            app,
+            linked,
+            with("Quiet".into(), 100, format!("{host}/book")),
+        )
+        .await;
+        say(app, linked, "it", "Il casale", json!({"tagline": "Quieto"})).await;
+
+        let before = versions(app, item, "it").await;
+        trovato_kernel::services::domain_rewrite::run(&app.db, &host, "https://new.example", true)
+            .await
+            .unwrap();
+        assert_eq!(behind(app, item).await, ["de"]);
+        let now = app.state.items().load(item).await.unwrap().unwrap();
+        assert_eq!(now.fields["tagline"], "See https://new.example/a");
+        let after = versions(app, item, "it").await;
+        assert_eq!(after[..1], before[..], "no version is changed in place");
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1].fields, before[0].fields);
+        assert_eq!(after[1].source, now.current_revision_id);
+        let dated: i64 = sqlx::query_scalar("SELECT changed FROM item WHERE id = $1")
+            .bind(translation(app, item, "it").await)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(dated, 5, "no word changed");
+        let french = shown(app, item, "fr").await.unwrap().1;
+        assert_eq!(french["tagline"], "Voir https://new.example/a");
+        assert!(behind(app, linked).await.is_empty());
+        assert_eq!(versions(app, linked, "it").await.len(), 1, "nothing to say");
+    });
+}
+
+/// While the original has no such link, an old version's title of it comes back
+/// all the same, and so does its having none.
+#[test]
+fn going_back_brings_the_title_of_a_link_the_original_lacks() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        let link = |title: &str| json!({"uri": "/book", "title": title});
+        for words in [
+            json!({"booking": link("Prenota")}),
+            json!({}),
+            json!({"booking": link("Riserva")}),
+        ] {
+            say(app, item, "it", "Il casale", words).await;
+        }
+        let bare = json!({"tagline": "Quiet", "history": "Built in 1820", "price": 100});
+        edit(app, item, json!({"fields": bare})).await;
+        let browser = Browser::administrator(app).await;
+        let of = versions(app, item, "it").await;
+        assert_eq!(of.len(), 3);
+
+        // Whoever may not change the link may not take it back either.
+        limit(app, &house, "booking", false, true).await;
+        let translator = Browser::holding(app, &["access content", "translate content"]).await;
+        let (status, _) = translator.go_back(item, of[0].id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Nor is what a version did not have taken away, and that is not called
+        // having these words already.
+        let (status, _) = translator.go_back(item, of[1].id).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let revisions = format!("{}/revisions", screens(item));
+        let (_, html) = translator.get(&revisions).await;
+        assert!(!html.contains("has these words already"), "{html}");
+        assert!(html.contains("stays as it is"), "{html}");
+        assert_eq!(versions(app, item, "it").await, of);
+        limit(app, &house, "booking", false, false).await;
+
+        for (back, title) in [
+            (0, json!({"title": "Prenota"})),
+            (1, json!({})),
+            (0, json!({"title": "Prenota"})),
+        ] {
+            let (status, body) = browser.go_back(item, of[back].id).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+            let (_, html) = browser.get(&revisions).await;
+            assert!(!html.contains("has these words already"), "{back}: {html}");
+            let now = versions(app, item, "it").await;
+            assert_eq!(now.last().unwrap().fields["_words"]["booking"], title);
+            browser.go_back(item, of[back].id).await;
+            assert_eq!(
+                versions(app, item, "it").await.len(),
+                now.len(),
+                "{back}: once"
+            );
+            let (_, html) = browser.get(&revisions).await;
+            assert!(html.contains("has these words already"), "{back}: {html}");
+        }
+        // With the link, readers have the title.
+        edit(app, item, json!({"fields": {"booking": link("Book")}})).await;
+        let item = app.state.items().load(item).await.unwrap().unwrap();
+        let words = app.state.items().load_translation(item.id, "it").await;
+        let mut page = item.clone();
+        let definitions: Vec<trovato_sdk::types::FieldDefinition> =
+            serde_json::from_value(fields()).unwrap();
+        trovato_kernel::content::translation::overlay(
+            &mut page,
+            &words.unwrap().unwrap(),
+            &definitions,
+        );
+        assert_eq!(page.fields["booking"], link("Prenota"));
+    });
+}
+
+/// The original's history says nothing of a version that going back to would only
+/// draft, and names a language that shows the original's title when that changes.
+#[test]
+fn the_originals_history_says_only_what_going_back_does() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        say(app, item, "it", "Il casale", json!({"tagline": "Quieto"})).await;
+        say(app, item, "fr", "La ferme", json!({})).await;
+        // A copied translation can be without a title.
+        sqlx::query("UPDATE item SET title = '' WHERE id = $1")
+            .bind(translation(app, item, "fr").await)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        edit(app, item, json!({"title": "The mill"})).await;
+        let browser = Browser::administrator(app).await;
+        let list = format!("/item/{item}/revisions");
+        let (_, html) = browser.get(&list).await;
+        assert!(html.contains("Also changes French: Title."), "{html}");
+        assert_eq!(
+            html.matches("Also changes").count(),
+            1,
+            "Italian has its own"
+        );
+
+        // On a moderated type going back to a draft makes a draft.
+        let settings = json!({"fields": fields(), "moderation": true});
+        let types = app.state.content_types();
+        types
+            .replace(&house, "House", None, settings)
+            .await
+            .unwrap();
+        let draft = UpdateItem {
+            title: Some("A draft".into()),
+            ..serde_json::from_value(json!({})).unwrap()
+        };
+        let items = app.state.items();
+        items
+            .update_moderated(item, draft, Some("draft"), &admin())
+            .await
+            .unwrap();
+        items.invalidate(item);
+        let (_, html) = browser.get(&list).await;
+        assert!(html.contains("A draft"), "{html}");
+        // With a draft ahead, each of them continues the draft.
+        assert!(!html.contains("Also changes"), "{html}");
+    });
+}
+
+/// What is proposed of going back names the languages it changes, as the list
+/// does.
+#[test]
+fn a_proposed_revert_names_the_languages_it_changes() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        say(app, item, "it", "Il casale", json!({"tagline": "Quieto"})).await;
+        say(app, item, "fr", "La ferme", json!({})).await;
+        let first = app.state.items().load(item).await.unwrap().unwrap();
+        let first = first.current_revision_id.unwrap();
+        edit(
+            app,
+            item,
+            json!({"fields": {
+                "tagline": "Silent", "history": "Built in 1820", "price": 120,
+                "booking": {"uri": "/book", "title": "Book"}
+            }}),
+        )
+        .await;
+        let person = Browser::administrator(app).await.id;
+        let input = json!({"id": item, "revision_id": first});
+        let said = ask(app, person, "item_revert", input, Mode::Describe).await;
+        let said = said.unwrap();
+        let summary = said["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("French: Tagline, Price") && summary.contains("Italian: Price"),
+            "{summary}"
+        );
+        let also = said["details"]["also_changes"].to_string();
+        assert!(
+            also.contains("French") && also.contains("Italian"),
+            "{also}"
+        );
+
+        // And of a language, what would stay behind.
+        let of = versions(app, item, "it").await;
+        let mut now = fields();
+        now[0]["settings"] = json!({"translatable": false});
+        set_fields(app, &house, now).await;
+        say(app, item, "it", "Il vecchio casale", json!({})).await;
+        sqlx::query("UPDATE item SET fields = '{}' WHERE id = $1")
+            .bind(translation(app, item, "it").await)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let input = json!({"id": item, "language": "it", "revision_id": of[0].id});
+        let said = ask(
+            app,
+            person,
+            "item_translation_revert",
+            input,
+            Mode::Describe,
+        )
+        .await;
+        let said = said.unwrap();
+        let summary = said["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("Italian") && summary.contains("Tagline"),
+            "{summary}"
+        );
+        assert_eq!(said["details"]["left_behind"], json!(["tagline"]));
+    });
+}
+
+/// Who may read the history of a language but not open its form is not told to
+/// save the form.
+#[test]
+fn nobody_is_told_to_save_a_form_they_cannot_open() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        say(app, item, "it", "Il casale", json!({"tagline": "Quieto"})).await;
+        edit(app, item, json!({"title": "The mill"})).await;
+        let revisions = format!("{}/revisions", screens(item));
+        let edit_any = format!("edit any {house}");
+        let editor = Browser::holding(app, &["access content", &edit_any]).await;
+        assert_eq!(editor.get(&screens(item)).await.0, StatusCode::FORBIDDEN);
+        let (status, html) = editor.get(&revisions).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("The original changed since"), "{html}");
+        assert!(!html.contains("save it as it is"), "{html}");
+        let translator = Browser::holding(app, &["access content", "translate content"]).await;
+        let (_, html) = translator.get(&revisions).await;
+        assert!(html.contains("save it as it is"), "{html}");
+    });
+}
+
+/// The form never shows the words of a field its translator may not view, not
+/// after an error nor of a removed translation, and a save keeps them.
+#[test]
+fn the_form_shows_no_words_of_a_limited_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let translator = Browser::holding(app, &["access content", "translate content"]).await;
+        for edit_too in [true, false] {
+            let item = casale(app, &house, 1).await;
+            let words = json!({
+                "tagline": "Quieto", "history": "Segreto",
+                "booking": {"uri": "/book", "title": "Riservato"}
+            });
+            say(app, item, "it", "Il casale", words).await;
+            for field in ["history", "booking"] {
+                limit(app, &house, field, true, edit_too).await;
+            }
+            let hides = |page: &str, case: &str| {
+                for hidden in [
+                    "Segreto",
+                    "Riservato",
+                    "The past",
+                    "Booking",
+                    "Built in 1820",
+                ] {
+                    assert!(
+                        !page.contains(hidden),
+                        "{case}, {edit_too}: {hidden}: {page}"
+                    );
+                }
+            };
+            let kept = versions(app, item, "it").await[0].clone();
+            hides(&translator.get(&screens(item)).await.1, "the form");
+            let (status, page) = translator
+                .save(item, &[("title", ""), ("tagline", "Muto")])
+                .await;
+            assert_ne!(status, StatusCode::SEE_OTHER);
+            hides(&page, "after an error");
+
+            let of = [("title", "Il casale"), ("tagline", "Muto")];
+            let (status, page) = translator.save(item, &of).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+            let now = versions(app, item, "it").await.pop().unwrap();
+            assert_eq!(now.fields["tagline"], "Muto");
+            for name in ["history", "_words"] {
+                assert_eq!(
+                    now.fields[name], kept.fields[name],
+                    "{edit_too}: {name} is kept"
+                );
+            }
+
+            let items = app.state.items();
+            items
+                .withdraw_translation(item, "it", &admin())
+                .await
+                .unwrap();
+            hides(&translator.get(&screens(item)).await.1, "a removed one");
+            let (status, page) = translator.save(item, &of).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+            let now = versions(app, item, "it").await.pop().unwrap();
+            assert_eq!(
+                (now.status, &now.fields["history"]),
+                (1, &kept.fields["history"])
+            );
+            for field in ["history", "booking"] {
+                limit(app, &house, field, false, false).await;
+            }
+        }
+    });
+}
+
+/// A link that has no title in the original has no box in the form, and the title
+/// a language has of it is kept by a save.
+#[test]
+fn a_save_keeps_a_link_title_the_form_does_not_ask_for() {
+    run_test(async {
+        let app = shared_app().await;
+        let house = house(app).await;
+        let item = casale(app, &house, 1).await;
+        let booking = json!({"booking": {"uri": "/book", "title": "Prenota"}});
+        say(app, item, "it", "Il casale", booking).await;
+        let untitled = json!({"tagline": "Quiet", "booking": {"uri": "/book"}});
+        edit(app, item, json!({"fields": untitled})).await;
+        let browser = Browser::administrator(app).await;
+        let (_, form) = browser.get(&screens(item)).await;
+        assert!(!form.contains("booking_title"), "{form}");
+        browser
+            .save(item, &[("title", "Il casale"), ("tagline", "Quieto")])
+            .await;
+        let now = versions(app, item, "it").await.pop().unwrap();
+        assert_eq!(now.fields["tagline"], "Quieto");
+        assert_eq!(now.fields["_words"]["booking"]["title"], "Prenota");
     });
 }
