@@ -7,9 +7,9 @@
 //! the log message `Domain move: <old> to <new>`; every other row is updated in
 //! place. That gives a translator nothing to do, so a translation that was up to
 //! date with its original gets a version that says it is of the new one, even
-//! when its own text did not hold the address. Plugin owned tables are left alone, except `redirect` (the redirects
-//! plugin's table, whose destinations are links by nature), which is touched
-//! only where it exists.
+//! when its own text did not hold the address. Plugin owned tables are left
+//! alone, except `redirect` (the redirects plugin's table, whose destinations are
+//! links by nature), which is touched only where it exists.
 //!
 //! A link matches when it starts with `http://` or `https://`, then the old
 //! host (any letter case) and the host ends there: `https://old.example` does

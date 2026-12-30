@@ -231,7 +231,8 @@ fn item_translation_delete() -> Tool {
         "Delete a translation for good",
         "Delete an item's words in one language with every version of them. Send the newest \
          version and the number of them you were told of: a call without them says what they \
-         are, and one that names others deletes nothing. This is permanent: to take a language off the site and keep its words, remove the translation instead. \
+         are, and one that names others deletes nothing. This is permanent: to take a \
+         language off the site and keep its words, remove the translation instead. \
          Needs delete access to the item.",
         Effect::Destructive,
         ACCESS_CONTENT,
