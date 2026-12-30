@@ -333,16 +333,6 @@ structure DecisionInput where
   language_publicly_cacheable : Bool
   handler_set_cache_control : Bool
 
-/-- `decide`. -/
-def decide (d : DecisionInput) : Decision :=
-  if d.handler_set_cache_control then .LeaveAlone
-  else if d.s_maxage > 0 && d.method_is_get_or_head && !d.has_session_cookie &&
-      !d.has_authorization && d.status_is_200 && d.is_html && !d.sets_cookie &&
-      d.language_publicly_cacheable then .Public
-  else if d.has_session_cookie || d.has_authorization || !d.method_is_get_or_head ||
-      d.sets_cookie then .PrivateNoStore
-  else .Nothing
-
 /-- `request_may_be_shared`: the request half of the one shareability rule, a
 `GET` or `HEAD` carrying neither the session cookie nor `Authorization`. The
 page cache's lookup asks this (`Trovato.PageCache`, B400s). -/
@@ -362,6 +352,15 @@ def DecisionInput.responsePart (d : DecisionInput) : Bool :=
 `decide` asks it (`decide_public_iff`), and so does the page cache's store. -/
 def DecisionInput.couldBeShared (d : DecisionInput) : Bool := d.requestPart && d.responsePart
 
+/-- `decide`: its public answer asks the one shareability rule,
+`couldBeShared`, as the Rust does. -/
+def decide (d : DecisionInput) : Decision :=
+  if d.handler_set_cache_control then .LeaveAlone
+  else if d.s_maxage > 0 && d.couldBeShared then .Public
+  else if d.has_session_cookie || d.has_authorization || !d.method_is_get_or_head ||
+      d.sets_cookie then .PrivateNoStore
+  else .Nothing
+
 /-- `DecisionInput::page_cacheable`: shareable, and no handler took the caching
 decision itself. -/
 def DecisionInput.pageCacheable (d : DecisionInput) : Bool :=
@@ -372,12 +371,9 @@ public half is on, and the one shareability rule passes. -/
 theorem decide_public_iff (d : DecisionInput) :
     decide d = .Public ↔
       (d.handler_set_cache_control = false ∧ 0 < d.s_maxage ∧ d.couldBeShared = true) := by
-  unfold decide DecisionInput.couldBeShared DecisionInput.requestPart DecisionInput.responsePart
-    requestMayBeShared
-  cases d.handler_set_cache_control <;>
-  cases d.method_is_get_or_head <;> cases d.has_session_cookie <;> cases d.has_authorization <;>
-  cases d.status_is_200 <;> cases d.is_html <;> cases d.sets_cookie <;>
-  cases d.language_publicly_cacheable <;> by_cases h : 0 < d.s_maxage <;> simp [h]
+  unfold decide
+  cases d.handler_set_cache_control <;> cases d.couldBeShared <;>
+    by_cases h : 0 < d.s_maxage <;> simp [h] <;> split <;> simp
 
 /-- Whether the request or response is one the kernel keeps private. -/
 def privateRequired (i : Input) : Bool :=

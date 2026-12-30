@@ -15,10 +15,18 @@ Redis is modeled as its keys: the entries, the version hash `page:v1:tags`
 (a tag missing from it is version 0) with its epoch field, and the purge
 counter `page:v1:purges`. Each Redis call the Rust makes is one atomic step
 here, as Redis runs it (a `MULTI` pipeline or one command). A request is
-split into the steps other requests may interleave with: its lookup (which
-begins the render on a miss), its store (the version and purge counter read,
-`PageCache::store`'s pipeline) and its commit (the `SET` of the entry). A
-run is any list of these steps, of any number of requests, in any order.
+split into the steps other requests may interleave with: its lookup (the
+entry and the purge counter, `PageCache::read`, which begins the render
+when there is no entry), its check (the versions of a found entry,
+`LookupRead::check`: a hit, or the render begun), its evict (the delete of
+a stale entry, only if it is still the one the lookup read,
+`DELETE_IF_SAME`), its store (the version and purge counter read,
+`PageCache::prepare_store`) and its commit (the `SET` of the entry,
+`PreparedStore::commit`). A run is any list of these steps, of any number
+of requests, in any order. The Rust sends a request's check and evict from
+one call (`LookupRead::check`), and its store and commit from one
+(`PageCache::store`); the model lets any step of another request run
+between them.
 
 Strings the Rust measures in bytes (the host, path and query of the key) are
 modeled as their UTF 8 bytes, each a `Nat` below 256. The entry key is the
@@ -218,7 +226,16 @@ structure Pending where
   /-- Ghost: the request. -/
   req : Request
 
-/-- The page cache's part of Redis, the renders in flight, and the ghosts. -/
+/-- `LookupRead`: an entry a lookup found, whose versions are read next. -/
+structure Reading where
+  key : Bytes
+  entry : Entry
+  /-- The purge counter read with the entry. -/
+  purges : Nat
+  /-- Ghost: the request. -/
+  req : Request
+
+/-- The page cache's part of Redis, the requests in flight, and the ghosts. -/
 structure State where
   /-- The entries, by key. -/
   entries : Bytes → Option Entry
@@ -228,6 +245,10 @@ structure State where
   epoch : Option String
   /-- `page:v1:purges`. -/
   purges : Nat
+  /-- The entry each request's lookup found and has not yet checked. -/
+  reading : Nat → Option Reading
+  /-- The stale entry each request's check found and has not yet deleted. -/
+  stale : Nat → Option (Bytes × Entry)
   /-- The render each request has in flight. -/
   pending : Nat → Option Pending
   /-- An entry a request has decided to store and not yet `SET`. -/
@@ -240,7 +261,8 @@ structure State where
 /-- An empty Redis. -/
 def init : State :=
   { entries := fun _ => none, versions := fun _ => 0, epoch := none, purges := 0,
-    pending := fun _ => none, writing := fun _ => none, clock := 1, lastBump := fun _ => 0 }
+    reading := fun _ => none, stale := fun _ => none, pending := fun _ => none,
+    writing := fun _ => none, clock := 1, lastBump := fun _ => 0 }
 
 /-- Replace one value of a function. -/
 def upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : β) : α → β :=
@@ -250,8 +272,15 @@ def upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : β) : α �
 
 /-- One step of a run. -/
 inductive Event where
-  /-- A request reaches `page_cache_lookup`; on a miss its render begins. -/
+  /-- A request reaches `page_cache_lookup`, which reads the entry and the
+  purge counter (`PageCache::read`); with no entry its render begins. -/
   | lookup (rid : Nat) (r : Request)
+  /-- The request's found entry has its versions read (`LookupRead::check`):
+  a hit, or its render begins. -/
+  | check (rid : Nat)
+  /-- The stale entry the check found is deleted if it is still there
+  (`DELETE_IF_SAME`). -/
+  | evict (rid : Nat)
   /-- The request's finished response reaches `store_after_render`; `epoch`
   is the value `HSETNX` writes if the hash has none. -/
   | store (rid : Nat) (resp : Response) (epoch : String)
@@ -267,6 +296,8 @@ inductive Event where
 inductive Output where
   /-- The page cache took no part. -/
   | bypass
+  /-- An entry was found; its versions are read next. -/
+  | found
   /-- A current entry, served. -/
   | hit (e : Entry)
   /-- No usable entry: the request renders. -/
@@ -283,9 +314,13 @@ def fresh (s : State) (e : Entry) : Bool :=
   e.tags ≠ [] && e.tags.length == e.versions.length && e.epoch ≠ "" &&
     s.epoch == some e.epoch && (e.tags.zip e.versions).all (fun tv => s.versions tv.1 == tv.2)
 
-/-- Begin a render: the pending key and the purge counter. -/
-def beginRender (s : State) (rid : Nat) (k : Bytes) (r : Request) : State :=
-  { s with pending := upd s.pending rid (some { key := k, purges := s.purges, head := r.head, req := r }) }
+/-- The entry as Redis holds it: everything but the ghost. -/
+def Entry.stored (e : Entry) : Entry := { e with stamp := 0 }
+
+/-- Begin a render: the pending key and the purge counter read with the
+lookup. -/
+def beginRender (s : State) (rid : Nat) (k : Bytes) (r : Request) (purges : Nat) : State :=
+  { s with pending := upd s.pending rid (some { key := k, purges := purges, head := r.head, req := r }) }
 
 /-- The tags a stored page carries: those the render recorded, and `site`. -/
 def pageTags (tags : List String) : List String :=
@@ -325,10 +360,33 @@ def step (cfg : Config) (s : State) : Event → State × Output
     | none => (tick s, .bypass)
     | some k =>
       match s.entries k with
-      | none => (tick (beginRender s rid k r), .miss)
+      | none => (tick (beginRender s rid k r s.purges), .miss)
       | some e =>
-        if fresh s e then (tick s, .hit e)
-        else (tick (beginRender { s with entries := upd s.entries k none } rid k r), .miss)
+        -- An entry that cannot be checked is a miss before the version read.
+        if e.tags = [] ∨ e.tags.length ≠ e.versions.length then
+          (tick (beginRender s rid k r s.purges), .miss)
+        else
+          let rd : Reading := { key := k, entry := e, purges := s.purges, req := r }
+          (tick { s with reading := upd s.reading rid (some rd) }, .found)
+  | .check rid =>
+    match s.reading rid with
+    | none => (tick s, .done)
+    | some rd =>
+      let s := { s with reading := upd s.reading rid none }
+      if fresh s rd.entry then (tick s, .hit rd.entry)
+      else
+        (tick (beginRender { s with stale := upd s.stale rid (some (rd.key, rd.entry)) }
+          rid rd.key rd.req rd.purges), .miss)
+  | .evict rid =>
+    match s.stale rid with
+    | none => (tick s, .done)
+    | some (k, e) =>
+      let s := { s with stale := upd s.stale rid none }
+      match s.entries k with
+      | some e' =>
+        if e'.stored = e.stored then (tick { s with entries := upd s.entries k none }, .done)
+        else (tick s, .done)
+      | none => (tick s, .done)
   | .store rid resp ep =>
     match s.pending rid with
     | none => (tick s, .stored false)
@@ -395,6 +453,30 @@ def hitInput (cfg : Config) (r : Request) (e : Entry) : Input :=
 /-- The tags the edge cache's tag header names: those recorded, and `site`
 (`tags_header_value`). -/
 def headerTags (recorded : List String) (t : String) : Prop := t = SITE ∨ t ∈ recorded
+
+/-- What a response serves: its status, content type and language, its body
+(none for a `HEAD`), and the tags it records for the edge cache's tag
+header. -/
+structure Served where
+  status : Nat
+  content_type : Option String
+  content_language : Option String
+  body : String
+  recorded : List String
+  deriving DecidableEq, Repr
+
+/-- What a hit serves (`hit_response`): the stored status, content type,
+language and body, none for a `HEAD`, and the stored tags it records. -/
+def hitServed (head : Bool) (e : Entry) : Served :=
+  { status := e.status, content_type := some e.content_type,
+    content_language := e.content_language, body := if head then "" else e.body,
+    recorded := e.tags }
+
+/-- What a miss serves of the response it rendered. -/
+def missServed (head : Bool) (resp : Response) : Served :=
+  { status := resp.status, content_type := resp.content_type,
+    content_language := resp.content_language, body := if head then "" else resp.body,
+    recorded := resp.tags }
 
 /-! ## For the oracle -/
 

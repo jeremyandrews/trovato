@@ -15,7 +15,8 @@ Strings the key measures in bytes travel as JSON strings and are read as
 their UTF 8 bytes. A body is `body` followed by `pad` copies of `pad_char`,
 so a body around the size cap does not cross the pipe a megabyte at a time;
 an answer carries a stored body's length in bytes and its first 64
-characters.
+characters (the test compares the whole body a hit serves with the one it
+stored itself).
 -/
 
 namespace Trovato.PageCacheJson
@@ -95,6 +96,8 @@ def eventFromJson (j : Json) : Except String Event := do
   | "store" =>
     let ep : String ← fromJson? (← j.getObjVal? "epoch")
     return .store (← rid) (← responseFromJson (← j.getObjVal? "response")) ep
+  | "check" => return .check (← rid)
+  | "evict" => return .evict (← rid)
   | "commit" => return .commit (← rid)
   | "invalidate" =>
     let tags : Array String ← fromJson? (← j.getObjVal? "tags")
@@ -112,7 +115,7 @@ def entryToJson (e : Entry) : Json :=
     ("content_type", toJson e.content_type),
     ("content_language", toJson e.content_language),
     ("body_len", toJson e.body.utf8ByteSize),
-    ("body_head", toJson (String.ofList (e.body.toList.take 64))),
+    ("body_head", toJson (e.body.take 64).copy),
     ("tags", toJson e.tags),
     ("versions", toJson e.versions),
     ("map", toJson e.map)]
@@ -126,8 +129,9 @@ def outputToJson (ev : Event) (o : Output) : Json :=
     | _ => Json.null
   match o with
   | .bypass => Json.mkObj [("kind", "bypass"), ("key", key)]
+  | .found => Json.mkObj [("kind", "found"), ("key", key)]
   | .miss => Json.mkObj [("kind", "miss"), ("key", key)]
-  | .hit e => Json.mkObj [("kind", "hit"), ("key", key), ("entry", entryToJson e)]
+  | .hit e => Json.mkObj [("kind", "hit"), ("entry", entryToJson e)]
   | .stored b => Json.mkObj [("kind", "stored"), ("stored", toJson b)]
   | .done => Json.mkObj [("kind", "done")]
 
