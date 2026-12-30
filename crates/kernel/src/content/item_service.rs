@@ -1219,7 +1219,7 @@ impl ItemService {
     }
 
     /// The field kinds this service checks plugin kind fields against.
-    fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
+    pub(crate) fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
         self.inner.field_kinds.get().cloned().unwrap_or_default()
     }
 
@@ -2236,13 +2236,6 @@ impl ItemService {
         let Some(sent) = words.as_object_mut() else {
             anyhow::bail!("fields must be a JSON object");
         };
-        if sent.contains_key(translation::WORDS) {
-            anyhow::bail!(
-                "fields has '{}', which is how the title of a link is stored: give the link \
-                 itself, with its title",
-                translation::WORDS
-            );
-        }
         let stored = over.and_then(|(_, stored)| stored);
         if over.is_some()
             && let Some(name) = sent.keys().find(|name| {
@@ -3085,8 +3078,10 @@ impl ItemService {
             changed: false,
             draft: false,
             links: Vec::new(),
+            left_out: Vec::new(),
         };
         let mut past = None;
+        let mut left_out = Vec::new();
         let (title, sent, machine_draft) = match write.change {
             TranslationChange::Save {
                 title,
@@ -3144,30 +3139,6 @@ impl ItemService {
             let from = before.filter(|_| past.is_none()).map(|b| &b.fields);
             translation::compose(&definitions, &held.fields, from, sent)
         });
-        if let (Some(record), Some(stored), Some(composed)) = (write.record, &stored, &composed) {
-            let there = match past {
-                Some(status) => {
-                    let wanted = (title, &composed.fields, status);
-                    Self::has_past_version(conn, write, &record, stored.id, wanted, |fields| {
-                        translation::compose(&definitions, &held.fields, None, fields).fields
-                    })
-                    .await?
-                }
-                None => {
-                    let published = matches!(write.asked, Asked::Record(true, _));
-                    let row = &stored.row;
-                    row.title == title
-                        && row.fields == composed.fields
-                        && row.status == i16::from(published)
-                        && (stored.created, stored.owner) == (record.created, record.owner)
-                        && Some(stored.changed) == write.at
-                }
-            };
-            // Whatever else is there: a draft that waits is not asked about.
-            if there {
-                return Ok(nothing);
-            }
-        }
         // As a config import of an item: on a moderated type the draft's own
         // state may have no way to what the record says.
         if of_the_row
@@ -3196,8 +3167,10 @@ impl ItemService {
             }
         };
         let mut fields = if let Some(composed) = composed {
-            if !composed.left_out.is_empty() {
-                if write.record.is_some() && past.is_none() {
+            if past.is_some() {
+                left_out = composed.left_out;
+            } else if !composed.left_out.is_empty() {
+                if write.record.is_some() {
                     return Err(translation::not_translated(
                         &definitions,
                         &composed.left_out,
@@ -3258,7 +3231,6 @@ impl ItemService {
                 return Err(super::InvalidFieldValues(refused).into());
             }
         }
-        let ai_generated = machine_draft.unwrap_or_else(|| before.is_some_and(|b| b.ai_generated));
         let now = write.at.unwrap_or_else(|| chrono::Utc::now().timestamp());
         let row = |created, changed| ItemTranslation {
             item_id: write.item_id,
@@ -3269,6 +3241,10 @@ impl ItemService {
             changed,
         };
         let same_words = before.is_some_and(|b| b.title == title && b.fields == fields);
+        // Other words from a record are not the ones a machine drafted.
+        let ai_generated = machine_draft.unwrap_or_else(|| {
+            before.is_some_and(|b| b.ai_generated) && (write.record.is_none() || same_words)
+        });
         // A record that got here says something else than what is there, if only a
         // date, and says it in a version.
         let words_stay = same_words
@@ -3325,6 +3301,7 @@ impl ItemService {
                 changed: false,
                 draft: decided.status != 1,
                 links,
+                left_out,
             });
         }
         // Words that still fit are as old as they were.
@@ -3374,8 +3351,8 @@ impl ItemService {
         let given = write.record.and_then(|r| r.version);
         let version = given.unwrap_or_else(Uuid::now_v7);
         let at = match (write.record, &stored) {
-            (Some(_), Some(stored)) if past.is_some() => {
-                Self::refuse_past_the_current(stored, version, now)?;
+            _ if past.is_some() => {
+                translation_drafts::refuse_past(stored.as_ref(), version, now)?;
                 now
             }
             (Some(_), Some(stored)) => stored.date_after(version, now),
@@ -3385,7 +3362,7 @@ impl ItemService {
                 stored.as_ref().map_or(at, |s| s.date_after(version, at))
             }
         };
-        if given.is_some() && past.is_none() && Self::has_version(conn, version).await? {
+        if given.is_some() && Self::has_version(conn, version).await? {
             anyhow::bail!(
                 "revision {version} is already stored; a changed translation needs a new \
                  revision_id, or none"
@@ -3413,7 +3390,8 @@ impl ItemService {
              INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
                                         tenant_id, retention_days, ai_generated, source_revision_id, \
                                         moderation_state) \
-             SELECT $2, $1, o.writer, $5, $7, $6, $12, $13, o.tenant_id, o.retention_days, $14, \
+             SELECT $2, $1, o.writer, $5, $7, $6, $12, $13, o.tenant_id, \
+                    CASE WHEN $21 THEN NULL ELSE o.retention_days END, $14, \
                     CASE WHEN $16 THEN $15 \
                          ELSE COALESCE((SELECT v.id FROM item_revision v \
                                         WHERE v.id = $15 AND v.item_id = o.id), \
@@ -3440,6 +3418,7 @@ impl ItemService {
         .bind(decided.forward)
         .bind(write.record.map(|r| r.owner))
         .bind(created)
+        .bind(past.is_some())
         .execute(&mut *conn)
         .await
         .context("failed to save item translation")?;
@@ -3452,6 +3431,7 @@ impl ItemService {
             // past version's are not the item's.
             return Ok(TranslationWritten {
                 made: true,
+                left_out,
                 ..nothing
             });
         }
@@ -3483,6 +3463,7 @@ impl ItemService {
                 changed: false,
                 draft: true,
                 links,
+                left_out,
             });
         }
 
@@ -3508,6 +3489,7 @@ impl ItemService {
             draft: !changed && decided.status != 1,
             translation: (!removes).then(|| row(created, now)),
             links,
+            left_out,
         })
     }
 
@@ -3518,91 +3500,6 @@ impl ItemService {
             .fetch_one(conn)
             .await
             .context("failed to look up a version")
-    }
-
-    /// Whether the old version that `write` and `record` describe is stored of the
-    /// translation `id`, with `wanted`: its title, its words and its status. `read`
-    /// is what words come to today, so that a field that is the same in every
-    /// language since does not make them others.
-    ///
-    /// # Errors
-    ///
-    /// A version of this id that is another one: no version is ever rewritten.
-    async fn has_past_version(
-        conn: &mut sqlx::PgConnection,
-        write: &TranslationWrite<'_>,
-        record: &translation::Recorded<'_>,
-        id: Uuid,
-        wanted: (&str, &serde_json::Value, i16),
-        read: impl Fn(&serde_json::Value) -> serde_json::Value,
-    ) -> Result<bool> {
-        #[derive(sqlx::FromRow)]
-        struct Kept {
-            item_id: Uuid,
-            author_id: Uuid,
-            title: String,
-            status: i16,
-            fields: serde_json::Value,
-            created: i64,
-            log: Option<String>,
-            source_revision_id: Option<Uuid>,
-        }
-        let kept: Option<Kept> = sqlx::query_as(
-            "SELECT item_id, author_id, title, status, fields, created, log, source_revision_id \
-             FROM item_revision WHERE id = $1",
-        )
-        .bind(record.version)
-        .fetch_optional(conn)
-        .await
-        .context("failed to look up a past version")?;
-        let Some(kept) = kept else {
-            return Ok(false);
-        };
-        let source = match write.source {
-            Source::Shown(source) => Some(source),
-            Source::Current | Source::Version { .. } => None,
-        };
-        let same = kept.item_id == id
-            && Some(kept.author_id) == write.author
-            && (kept.title.as_str(), kept.status) == (wanted.0, wanted.2)
-            && read(&kept.fields) == *wanted.1
-            && Some(kept.created) == write.at
-            && kept.log.as_deref() == record.log
-            && kept.source_revision_id == source;
-        if !same {
-            anyhow::bail!(
-                "revision {} is stored with other content, and revisions are never rewritten; \
-                 give the changed revision a new id",
-                record.version.unwrap_or_default()
-            );
-        }
-        Ok(true)
-    }
-
-    /// Refuse an old version `id` of `stored`, made at `at`, that would come after
-    /// the current one: the newest version of a language is the one an editor goes
-    /// on from, so it would be taken for a draft that waits.
-    fn refuse_past_the_current(
-        stored: &translation_drafts::InWork,
-        id: Uuid,
-        at: i64,
-    ) -> Result<()> {
-        let (Some(dated), Some(current)) = (stored.row.dated, stored.row.version) else {
-            return Ok(());
-        };
-        if at > dated {
-            anyhow::bail!(
-                "a past revision cannot be newer ({at}) than the translation's current version \
-                 ({dated})"
-            );
-        }
-        if (at, id) > (dated, current) {
-            anyhow::bail!(
-                "revision {id} is of the same time ({at}) as the translation's current version, \
-                 {current}, and its id would sort after it: give it an earlier date"
-            );
-        }
-        Ok(())
     }
 
     /// Queue the page of item `id` for the static search index: it holds the words

@@ -87,7 +87,8 @@ pub struct ImportReport {
     /// is still imported.
     pub refused: Vec<ImportRefusal>,
     /// What the operator should know of a record that was imported: a file
-    /// over its limit that `skip_upload_limits` let through.
+    /// over its limit that `skip_upload_limits` let through, or a value of a
+    /// translation that was not stored.
     pub warnings: Vec<String>,
 }
 
@@ -236,6 +237,9 @@ pub(crate) struct Run<'a> {
     pub(crate) link_targets: Vec<(usize, crate::content::field_values::LinkTarget)>,
     /// Warnings the records raised, for the report.
     pub(crate) warnings: Vec<String>,
+    /// What records of translations say and an import did not store, for the
+    /// report.
+    not_stored: translation::Notes,
     /// Group types a group record wrote or whose groups it touched: their
     /// cached grants are dropped once the transaction has committed.
     pub(crate) group_types: HashSet<(String, Option<Uuid>)>,
@@ -410,6 +414,7 @@ pub(crate) async fn import_from<R: BufRead>(
         users_to_revoke_sessions: Vec::new(),
         skip_upload_limits: options.skip_upload_limits,
         warnings: Vec::new(),
+        not_stored: translation::Notes::default(),
         group_types: HashSet::new(),
         group_users: HashSet::new(),
         book_pages: Vec::new(),
@@ -520,6 +525,9 @@ pub(crate) async fn import_from<R: BufRead>(
             .context("failed to write the imported items' references")?;
     }
     report.warnings = std::mem::take(&mut run.warnings);
+    report
+        .warnings
+        .extend(std::mem::take(&mut run.not_stored).into_warnings());
     if dry_run || report.changes() == 0 {
         run.tx
             .rollback()

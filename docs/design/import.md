@@ -165,20 +165,40 @@ the record is refused, by field:
 - A field the type does not have is refused, and so is `_words`, the key under
   which titles of links are stored.
 
-A **past** version may hold what the item no longer has: a value that is the
-same in every language is left out of it, since the item's own history has it, and
-a field the type has dropped is kept, as in the versions that were made here.
+A **past** version is not refused for it: the item may have had another price then.
+The value is left out. When it is not what the item holds now, the import warns,
+with the line and the field, because it is kept nowhere unless the file brings the
+item's own history too. Many lines of the same fields make one warning, which names
+the first ten. A field that the type has dropped is kept, as in the versions that
+were made here.
 
-**Unchanged** compares `title`, the fields as they are stored, `status`,
-`author_id`, `created` and `changed`. So a rerun writes nothing, also when a value
-of the record is stored another way, or not at all.
+**Unchanged** compares `title`, the fields, `status`, `author_id`, `created` and
+`changed`; of a `revision`, everything it says. What the item holds today, and which
+fields are translated today, do not count, so a rerun writes nothing, also when a
+value of the record was stored another way or not at all:
+
+- A link without a title and one with an empty title are the same.
+- What is stored and is not what the record says is another version: a
+  `translation` record writes it, and a `revision` record is refused.
+- What the record has and is not stored was left out when it was imported, and the
+  record is unchanged. When it would be stored today, because the field is translated
+  since, the import warns, with the line and the field. So a field added to a record
+  that is imported already needs a later `changed` to be written.
+- A version of the item named by `source_revision_id` may be gone. It is looked for
+  only when something is written.
 
 **A change** writes one version, dated `changed`, and the words it replaces stay in
 the history of the language, whoever wrote them. When a later version is there
 already, as a draft that waits is, it is dated after that one. A record earlier than
 what the site has is refused, as for an item. The version says what its words were
 made from; a record that changes a date and not the words, and does not say, keeps
-what the version before it said.
+what the version before it said. Other words clear the mark of a machine's draft; a
+record that only changes a date leaves it.
+
+**Kept time** (`retention_days`): a past version has none, as an item's has none, or
+the next cron would delete an old history and the next import bring it back. The
+current version keeps to the item's, so once it is replaced it expires as one that
+was made here.
 
 **A draft that waits** beside the published words is never lost. On a type
 without moderation the import publishes its words and the draft goes on waiting. On
@@ -192,7 +212,8 @@ the site's default stage is not Live and the item is not on that stage: words in
 stage are not imported.
 
 Measured on files of 200 records, a new translation takes about 14 statements (an
-item 18), one that is there already 10, and a past version of one 26 (an item's 19).
+item 16), one that is there already 4, a past version of one 17, and a past version
+that is there already 6.
 A file without translations runs none of them.
 
 ### `comment`

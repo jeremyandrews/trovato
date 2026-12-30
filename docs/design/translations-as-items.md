@@ -642,7 +642,8 @@ switcher and every link work as they do now.
   export.
 - **Content retention**: a translation goes when its original goes, never by
   its own age. Its old versions expire after the same number of days as its
-  original's, never the current one nor one a stage holds.
+  original's, never the current one nor one a stage holds. A past version that
+  `trovato import` brings has no such number, as an item's has none.
 - **A language**: deleting a language that has translations is refused, with
   their number. Removed ones count: their words would go.
 
@@ -665,7 +666,12 @@ cannot hold, a record with another value than the original's is refused, since n
 reads a log after an import of 50,000 lines. A past version never sorts after the
 current one, or it would be read as a draft that waits. What the words were made from
 is what the file says; when it says nothing, the original's current version for the
-words as they are now, and not known for a past version. The rules of the record are in
+words as they are now, and not known for a past version. What a translation stores
+of a record depends on the original and the settings of the time, so whether a record
+is stored already is not asked of `compose` alone but of `translation::recorded`. A
+past version's own value of a shared field is left out, with a warning of the import.
+The door refuses a past version of a language that is not there: it would become the
+published words. The rules of the record are in
 [`import.md`](import.md#translation).
 
 ## Who may do what

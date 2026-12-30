@@ -4,12 +4,15 @@
 //! a `revision` record that names it is a version from before. Each is checked
 //! here as an item's record is, by the fields of the item it is of, and written
 //! by the one function that writes a translation
-//! ([`ItemService::write_translation`]). It says whether anything is written:
-//! what a translation stores of a record is not always what the record says
-//! (`content::translation`).
+//! ([`ItemService::write_translation`]), unless it is stored already. What a
+//! translation stores of a record is not always what the record says, and depends
+//! on the original of the time (`content::translation`), so that is compared by
+//! [`translation::recorded`].
 //!
 //! The original is held before the translation is, on every path here, as every
 //! writer of a translation does (`stage::hosted`).
+
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -20,10 +23,13 @@ use super::{
     Outcome, Run, SiteTable, author_of, refuse_other_site, require_flag, require_id,
     require_language, require_order, require_user,
 };
-use crate::content::translation::{self, Recorded, Source, TranslationChange, TranslationWrite};
+use crate::content::translation::{
+    self, Recorded, Source, TranslationChange, TranslationWrite, TranslationWritten,
+};
 use crate::content::translation_drafts::{Asked, Seen};
 use crate::content::{ItemService, TranslationRefused, WriteDenied};
 use crate::models::stage::LIVE_STAGE_ID;
+use trovato_sdk::types::FieldDefinition;
 
 /// The item a record's words are of, held until the import ends.
 #[derive(sqlx::FromRow)]
@@ -43,12 +49,90 @@ struct Original {
 struct Stored {
     host_id: Uuid,
     language: String,
+    title: String,
     fields: Value,
+    status: i16,
+    author_id: Uuid,
+    created: i64,
+    changed: i64,
+}
+
+/// A stored version of a translation, as far as a record says what it is.
+#[derive(sqlx::FromRow)]
+struct Version {
+    item_id: Uuid,
+    author_id: Uuid,
+    title: String,
+    status: i16,
+    fields: Value,
+    created: i64,
+    log: Option<String>,
+    source_revision_id: Option<Uuid>,
+}
+
+/// What an import did not store of the fields of a record, for its report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NotStored {
+    /// A past version's own value of what is the same in every language.
+    Shared,
+    /// A value of a record that is stored already, without it.
+    Before,
+}
+
+/// The lines of which something was not stored, by why and which fields: one
+/// message for all lines of a kind, so that a long file makes a short report.
+#[derive(Debug, Default)]
+pub(crate) struct Notes(BTreeMap<(NotStored, String), (usize, Vec<usize>)>);
+
+impl Notes {
+    /// The lines a message names.
+    const LINES: usize = 10;
+    /// The messages, of which the last is for all other fields.
+    const MESSAGES: usize = 100;
+
+    fn add(&mut self, why: NotStored, line: usize, fields: &[String]) {
+        if fields.is_empty() {
+            return;
+        }
+        let fields: Vec<String> = fields.iter().map(|f| format!("'{f}'")).collect();
+        let mut key = (why, fields.join(", "));
+        if self.0.len() >= Self::MESSAGES && !self.0.contains_key(&key) {
+            key.1 = "other fields".to_string();
+        }
+        let (count, lines) = self.0.entry(key).or_default();
+        *count += 1;
+        if lines.len() < Self::LINES {
+            lines.push(line);
+        }
+    }
+
+    /// The messages.
+    pub(crate) fn into_warnings(self) -> impl Iterator<Item = String> {
+        self.0.into_iter().map(|((why, fields), (count, lines))| {
+            let named: Vec<String> = lines.iter().map(usize::to_string).collect();
+            let more = match count - lines.len() {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let line = if count == 1 { "line" } else { "lines" };
+            let why = match why {
+                NotStored::Shared => {
+                    "a past version has another value than the item, which was not kept: it is the \
+                     same in every language"
+                }
+                NotStored::Before => {
+                    "the record and what is stored of it are not the same, because the item or \
+                     the settings of its type were others when it was imported; nothing was \
+                     written. To write it, give a translation a later 'changed', and a revision \
+                     another id"
+                }
+            };
+            format!("{line} {}{more}: {fields}: {why}", named.join(", "))
+        })
+    }
 }
 
 /// Hold the item `id` that a translation is of, in the way a write of one does.
-/// Words on a stage are not imported: with a default stage that is not Live, an
-/// import's changes go there, and a language has none there yet.
 async fn hold_original(run: &mut Run<'_>, id: Uuid) -> Result<Original> {
     let original: Option<Original> = sqlx::query_as(
         "SELECT language::text AS language, kind, type, fields, stage_id, \
@@ -64,6 +148,13 @@ async fn hold_original(run: &mut Run<'_>, id: Uuid) -> Result<Original> {
         refuse_other_site(run, SiteTable::Item, id).await?;
         anyhow::bail!("item {id} does not exist (stored, or on an earlier line)");
     };
+    Ok(original)
+}
+
+/// Refuse to write words of `original`, the item `id`, that would be on a stage:
+/// with a default stage that is not Live, an import's changes go there, and a
+/// language has none there yet.
+fn refuse_stage(id: Uuid, original: &Original) -> Result<()> {
     let stage = original.default_stage.unwrap_or(LIVE_STAGE_ID);
     if stage != LIVE_STAGE_ID && original.stage_id != stage {
         anyhow::bail!(
@@ -71,14 +162,15 @@ async fn hold_original(run: &mut Run<'_>, id: Uuid) -> Result<Original> {
              site's default, and item {id} is not on it"
         );
     }
-    Ok(original)
+    Ok(())
 }
 
 /// The translation `id`, `None` when no item has the id. Holds nothing: whoever
 /// needs it to stay holds its original.
 async fn stored_translation(run: &mut Run<'_>, id: Uuid) -> Result<Option<Stored>> {
     let stored: Option<Stored> = sqlx::query_as(
-        "SELECT host_id, language::text AS language, fields FROM item \
+        "SELECT host_id, language::text AS language, title, fields, status, author_id, created, \
+                changed FROM item \
          WHERE id = $1 AND tenant_id = $2 AND kind = 8",
     )
     .bind(id)
@@ -114,12 +206,24 @@ fn refusal(item: Uuid, language: &str, refused: &TranslationRefused) -> anyhow::
     anyhow::anyhow!("the translation of item {item} into '{language}': {refused}")
 }
 
+/// The fields of the type of `original`, as `item::check_fields` reads them: from
+/// the database when the registry has no copy.
+async fn definitions(run: &Run<'_>, original: &Original) -> Result<Vec<FieldDefinition>> {
+    let known = run
+        .state
+        .content_types()
+        .get_or_load(&original.item_type)
+        .await?;
+    Ok(known.map(|t| t.fields).unwrap_or_default())
+}
+
 /// Refuse words that nobody may store of `original`, the item `id`, and check
 /// `fields` by its type and put them in their canonical shape; `over` is what they
 /// are written over, `None` for a past version.
 async fn check_words(
     run: &Run<'_>,
     (id, original): (Uuid, &Original),
+    definitions: &[FieldDefinition],
     (language, title): (&str, &str),
     fields: &mut Value,
     over: Option<Option<&Value>>,
@@ -128,21 +232,40 @@ async fn check_words(
     if let Some(refused) = translation::refusal(Some(&original.of), true, language, title, fields) {
         return Err(refusal(id, language, &refused));
     }
-    let item_type = &original.item_type;
-    // As `item::check_fields` reads it: from the database when the registry has
-    // no copy.
-    let known = run.state.content_types().get_or_load(item_type).await?;
-    let definitions = known.map(|t| t.fields).unwrap_or_default();
     run.state
         .items()
         .check_imported_words(
-            item_type,
-            &definitions,
+            &original.item_type,
+            definitions,
             fields,
             over.map(|stored| (&original.fields, stored)),
             &run.formats,
         )
         .await
+}
+
+/// The fields a record gives, `{}` when it gives none, in the shape they are
+/// stored in.
+///
+/// # Errors
+///
+/// Fields that are how a title is stored, and not a link.
+fn sent_fields(
+    run: &Run<'_>,
+    definitions: &[FieldDefinition],
+    fields: Option<Value>,
+) -> Result<Value> {
+    let mut fields = fields.unwrap_or_else(|| Value::Object(Default::default()));
+    if fields.get(translation::WORDS).is_some() {
+        anyhow::bail!(
+            "fields has '{}', which is how the title of a link is stored: give the link itself, \
+             with its title",
+            translation::WORDS
+        );
+    }
+    let kinds = run.state.items().field_kinds();
+    crate::content::field_value::canonicalize_field_values(&mut fields, definitions, None, &kinds);
+    Ok(fields)
 }
 
 /// Refuse a `source_revision_id` that is no version of `item`: the words would
@@ -174,7 +297,7 @@ async fn write(
     run: &mut Run<'_>,
     write: &TranslationWrite<'_>,
     item_type: &str,
-) -> Result<Option<Vec<crate::content::field_values::LinkTarget>>> {
+) -> Result<Option<TranslationWritten>> {
     let written = ItemService::write_translation(&mut run.tx, write, &Default::default())
         .await
         .map_err(|e| match e.downcast_ref() {
@@ -189,7 +312,7 @@ async fn write(
                 None => e,
             },
         })?;
-    Ok(written.made.then_some(written.links))
+    Ok(written.made.then_some(written))
 }
 
 /// Import one `translation` record: add the language, change its words with a
@@ -218,6 +341,32 @@ pub(crate) async fn import_translation(run: &mut Run<'_>, r: TranslationRecord) 
     }
     require_language(run, &r.language).await?;
     let owner = author_of(run, r.author_id).await?;
+    let definitions = definitions(run, &original).await?;
+    let mut fields = sent_fields(run, &definitions, r.fields)?;
+    // The record as it is stored, if it is; asked before anything that only a
+    // write needs, and of its words as they are checked too.
+    let there = |fields: &Value| {
+        let stored = stored.as_ref().filter(|s| {
+            (
+                s.title.as_str(),
+                s.status,
+                s.author_id,
+                s.created,
+                s.changed,
+            ) == (r.title.as_str(), status, owner, r.created, r.changed)
+        })?;
+        translation::recorded(
+            &definitions,
+            &original.fields,
+            (&stored.fields, true),
+            fields,
+        )
+    };
+    if let Some(differ) = there(&fields) {
+        run.not_stored.add(NotStored::Before, run.line, &differ);
+        return Ok(Outcome::Unchanged);
+    }
+    refuse_stage(r.item_id, &original)?;
     require_user(run, owner, "author_id").await?;
     let author = match r.revision_author_id {
         Some(id) => author_of(run, id).await?,
@@ -227,13 +376,14 @@ pub(crate) async fn import_translation(run: &mut Run<'_>, r: TranslationRecord) 
         require_user(run, author, "revision_author_id").await?;
     }
     let source = made_from(run, r.item_id, r.source_revision_id).await?;
-    let mut fields = r
-        .fields
-        .unwrap_or_else(|| Value::Object(Default::default()));
     let over = stored.as_ref().map(|s| &s.fields);
     let of = (r.item_id, &original);
     let words = (r.language.as_str(), r.title.as_str());
-    check_words(run, of, words, &mut fields, Some(over)).await?;
+    check_words(run, of, &definitions, words, &mut fields, Some(over)).await?;
+    if let Some(differ) = there(&fields) {
+        run.not_stored.add(NotStored::Before, run.line, &differ);
+        return Ok(Outcome::Unchanged);
+    }
 
     let mover = run.mover.clone();
     let record = TranslationWrite {
@@ -257,11 +407,11 @@ pub(crate) async fn import_translation(run: &mut Run<'_>, r: TranslationRecord) 
             log: r.log.as_deref(),
         }),
     };
-    let Some(links) = write(run, &record, &original.item_type).await? else {
+    let Some(written) = write(run, &record, &original.item_type).await? else {
         return Ok(Outcome::Unchanged);
     };
     run.link_targets
-        .extend(links.into_iter().map(|link| (run.line, link)));
+        .extend(written.links.into_iter().map(|link| (run.line, link)));
     Ok(match stored {
         Some(_) => Outcome::Updated,
         None => Outcome::Created,
@@ -285,15 +435,65 @@ pub(crate) async fn import_past(run: &mut Run<'_>, r: &RevisionRecord) -> Result
     };
     let status = r.status.unwrap_or(1);
     let original = hold_original(run, item).await?;
+    // It was read before its original was held, so somebody may have deleted it
+    // meanwhile.
+    if stored_translation(run, r.item_id).await?.is_none() {
+        anyhow::bail!(
+            "item {} does not exist (stored, or on an earlier line)",
+            r.item_id
+        );
+    }
     let author = author_of(run, r.author_id).await?;
+    let definitions = definitions(run, &original).await?;
+    let mut fields = sent_fields(run, &definitions, r.fields.clone())?;
+    let version: Option<Version> = sqlx::query_as(
+        "SELECT item_id, author_id, title, status, fields, created, log, source_revision_id \
+         FROM item_revision WHERE id = $1",
+    )
+    .bind(r.id)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up a past version")?;
+    // As in `import_translation`. No version is ever rewritten.
+    let there = |fields: &Value| {
+        let version = version.as_ref().filter(|v| {
+            (
+                v.item_id,
+                v.author_id,
+                v.title.as_str(),
+                v.status,
+                v.created,
+            ) == (r.item_id, author, r.title.as_str(), status, r.created)
+                && (&v.log, v.source_revision_id) == (&r.log, r.source_revision_id)
+        })?;
+        translation::recorded(
+            &definitions,
+            &original.fields,
+            (&version.fields, false),
+            fields,
+        )
+    };
+    if let Some(differ) = there(&fields) {
+        run.not_stored.add(NotStored::Before, run.line, &differ);
+        return Ok(Some(Outcome::Unchanged));
+    }
+    refuse_stage(item, &original)?;
     require_user(run, author, "author_id").await?;
-    let source = made_from(run, item, r.source_revision_id).await?;
-    let mut fields = r
-        .fields
-        .clone()
-        .unwrap_or_else(|| Value::Object(Default::default()));
     let of = (item, &original);
-    check_words(run, of, (&language, &r.title), &mut fields, None).await?;
+    let words = (language.as_str(), r.title.as_str());
+    check_words(run, of, &definitions, words, &mut fields, None).await?;
+    if version.is_some() {
+        let Some(differ) = there(&fields) else {
+            anyhow::bail!(
+                "revision {} is stored with other content, and revisions are never rewritten; \
+                 give the changed revision a new id",
+                r.id
+            );
+        };
+        run.not_stored.add(NotStored::Before, run.line, &differ);
+        return Ok(Some(Outcome::Unchanged));
+    }
+    let source = made_from(run, item, r.source_revision_id).await?;
 
     let mover = run.mover.clone();
     let past = TranslationWrite {
@@ -317,10 +517,12 @@ pub(crate) async fn import_past(run: &mut Run<'_>, r: &RevisionRecord) -> Result
             log: r.log.as_deref(),
         }),
     };
-    Ok(Some(match write(run, &past, &original.item_type).await? {
-        Some(_) => Outcome::Created,
-        None => Outcome::Unchanged,
-    }))
+    let Some(written) = write(run, &past, &original.item_type).await? else {
+        return Ok(Some(Outcome::Unchanged));
+    };
+    run.not_stored
+        .add(NotStored::Shared, run.line, &written.left_out);
+    Ok(Some(Outcome::Created))
 }
 
 /// Import one `delete` record naming a translation: take the language off the
@@ -333,6 +535,7 @@ pub(crate) async fn delete_translation(run: &mut Run<'_>, id: Uuid) -> Result<Ou
         return Ok(Outcome::Unchanged);
     };
     let original = hold_original(run, stored.host_id).await?;
+    refuse_stage(stored.host_id, &original)?;
     let mover = run.mover.clone();
     let remove = TranslationWrite {
         item_id: stored.host_id,

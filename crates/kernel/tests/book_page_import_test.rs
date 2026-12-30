@@ -856,3 +856,44 @@ fn an_export_leaves_out_a_page_whose_parent_is_gone() {
         assert!(exported.iter().all(|r| r["id"] != json!(orphan)));
     });
 }
+
+/// An outline holds items. A translation is the words of one, and is no page, no
+/// book and no parent of its own.
+#[test]
+fn a_translation_has_no_place_in_an_outline() {
+    run_test(async {
+        let w = world().await;
+        sqlx::query(
+            "INSERT INTO language (id, label) VALUES ('it', 'Italian') ON CONFLICT DO NOTHING",
+        )
+        .execute(&w.app.db)
+        .await
+        .unwrap();
+        w.app.state.reload_languages().await.unwrap();
+        let [root, page, words] = std::array::from_fn(|_| Uuid::now_v7());
+        forget(w.app, &[words, root, page]);
+        let file = [
+            item_line(root, "Handbook"),
+            item_line(page, "Part A"),
+            json!({"type": "translation", "id": words, "item_id": page, "language": "it",
+                   "title": "Parte A", "author_id": Uuid::nil(), "created": Y2014,
+                   "changed": Y2016}),
+            book_line(root, root, None, 0),
+        ];
+        run_import(w.app, w.one, &file).await.expect("import");
+        for (what, line) in [
+            ("item", book_line(words, root, None, 0)),
+            ("book", book_line(page, words, None, 0)),
+            ("parent", book_line(page, root, Some(words), 0)),
+        ] {
+            let refused = run_import(w.app, w.one, &[line]).await.expect_err(what);
+            let refused = format!("{refused:#}");
+            let why = format!("line 1: {what} {words} is a translation");
+            assert!(refused.contains(&why), "{refused}");
+        }
+        assert_eq!(
+            stored(w.app, &[root, page, words]).await,
+            [(root, root, None, 0)]
+        );
+    });
+}

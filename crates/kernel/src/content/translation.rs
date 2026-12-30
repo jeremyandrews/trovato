@@ -561,6 +561,80 @@ pub fn compose(
     }
 }
 
+/// Whether the words `stored` are what an import made of a record's fields `sent`,
+/// whatever the original holds and the type translates since: the names of the
+/// fields of which the record has something that is not stored, or the other way
+/// round, or `None` for other words. `current` says that `stored` are the words
+/// there are now, over which a record is written, and not an old version.
+///
+/// A record is not stored as it is ([`compose`]): a value that is the same in
+/// every language is left out, and whether a link has no title is said only where
+/// the original's has one. So a field is as the record says when it is what the
+/// record would come to today, or when what is stored of it is the record's; of a
+/// field nothing is stored of, the record's value was left out.
+pub(crate) fn recorded(
+    definitions: &[FieldDefinition],
+    original: &Value,
+    (stored, current): (&Value, bool),
+    sent: &Value,
+) -> Option<Vec<String>> {
+    /// What `fields` have under a name: the value, and the title beside it. No
+    /// title and an empty one are the same, but beside a whole link that is
+    /// kept, where no entry says that readers see its own.
+    fn kept(fields: &Value, name: &str) -> (Option<Value>, Option<String>) {
+        let whole = fields.get(name).filter(|v| !v.is_null()).cloned();
+        let title = fields.get(WORDS).and_then(|parts| parts.get(name));
+        let title = title.map(|part| title_of(part).to_string());
+        match whole {
+            Some(whole) => (Some(whole), title),
+            None => (None, title.filter(|t| !t.is_empty())),
+        }
+    }
+    fn title_of(value: &Value) -> &str {
+        value.get("title").and_then(Value::as_str).unwrap_or("")
+    }
+
+    if !sent.is_object() {
+        return None;
+    }
+    let today = compose(definitions, original, current.then_some(stored), sent).fields;
+    let names: std::collections::BTreeSet<&String> = [sent, stored, &today]
+        .into_iter()
+        .flat_map(|fields| parts(Some(fields)).chain(parts(fields.get(WORDS))))
+        .map(|(name, _)| name)
+        .filter(|name| *name != WORDS)
+        .collect();
+    let mut differ = Vec::new();
+    for name in names {
+        let (whole, title) = kept(stored, name);
+        if kept(&today, name) == (whole.clone(), title.clone()) {
+            continue;
+        }
+        let same = match (sent.get(name).filter(|v| !v.is_null()), whole, title) {
+            (Some(_), None, None) => true,
+            (Some(said), None, Some(title)) => title_of(said) == title,
+            (Some(said), Some(mut whole), title) => {
+                if let (Some(title), Some(link)) = (title, whole.as_object_mut()) {
+                    link.remove("title");
+                    if !title.is_empty() {
+                        link.insert("title".to_string(), title.into());
+                    }
+                }
+                whole == *said
+            }
+            // The title that the language had for a link which the original did
+            // not have at the time.
+            (None, None, Some(_)) => current && part_of(definitions, name) == Some(Part::Title),
+            (None, ..) => false,
+        };
+        if !same {
+            return None;
+        }
+        differ.push(name.clone());
+    }
+    Some(differ)
+}
+
 /// What of `words`, an old version of a translation, going back to it does not
 /// bring back, by field name: a value of a field that is the original's in every
 /// language now or that the type no longer has, and the address of a link whose
@@ -908,6 +982,9 @@ pub struct TranslationWritten {
     /// The items the words of a [`Recorded`] write name, which are not looked up
     /// here: a later record may bring one.
     pub links: Vec<super::field_values::LinkTarget>,
+    /// The fields of which a [`TranslationChange::Past`] had a value of its own
+    /// that is not kept, because it is the same in every language.
+    pub left_out: Vec<String>,
 }
 
 /// What a translation is refused by: the item it is of.

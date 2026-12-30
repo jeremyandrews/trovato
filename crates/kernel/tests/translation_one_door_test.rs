@@ -779,7 +779,10 @@ async fn an_imported_language_tells_no_plugin_and_goes_on_no_stage() {
         let file: String = lines.iter().map(|l| format!("{l}\n")).collect();
         trovato_kernel::import::import(&state, file.as_bytes(), false).await
     };
-    let report = import(&[item(live), words(live)]).await.expect("imports");
+    let before = words(live);
+    let report = import(&[item(live), before.clone()])
+        .await
+        .expect("imports");
     assert_eq!(report.changes(), 2);
     assert_eq!(site.words(live).await.len(), 1);
     let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tiw_log")
@@ -801,6 +804,9 @@ async fn an_imported_language_tells_no_plugin_and_goes_on_no_stage() {
             .await
             .unwrap();
     }
+    // What is there already is asked nothing.
+    let again = import(&[before]).await.expect("the same words");
+    assert_eq!(again.changes(), 0);
     let mut french = words(live);
     french["language"] = json!("fr");
     let refused = import(&[french]).await.expect_err("on no stage");

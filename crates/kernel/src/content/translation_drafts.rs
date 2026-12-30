@@ -313,6 +313,36 @@ fn decide_plain(before: Option<&InWork>, asked: Asked<'_>, removes: bool) -> Dec
     }
 }
 
+/// Refuse an old version `id`, made at `at`, of `stored`: of a language that is
+/// not there, where it would become the published words, or that would come after
+/// the current version, since the newest version of a language is the one an
+/// editor goes on from: it would be taken for a draft that waits.
+///
+/// # Errors
+///
+/// The refusal.
+pub fn refuse_past(stored: Option<&InWork>, id: Uuid, at: i64) -> Result<()> {
+    let Some(stored) = stored else {
+        anyhow::bail!("revision {id} is of a translation that does not exist");
+    };
+    let (Some(dated), Some(current)) = (stored.row.dated, stored.row.version) else {
+        return Ok(());
+    };
+    if at > dated {
+        anyhow::bail!(
+            "a past revision cannot be newer ({at}) than the translation's current version \
+             ({dated})"
+        );
+    }
+    if (at, id) > (dated, current) {
+        anyhow::bail!(
+            "revision {id} is of the same time ({at}) as the translation's current version, \
+             {current}, and its id would sort after it: give it an earlier date"
+        );
+    }
+    Ok(())
+}
+
 /// How far an item's words in one language are, for the list of its languages.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Standing {
@@ -545,6 +575,19 @@ mod tests {
 
     fn came_to(decided: &Decided) -> (i16, Option<&str>, bool) {
         (decided.status, decided.state.as_deref(), decided.forward)
+    }
+
+    /// An old version is added to a language that is there, under its current one.
+    #[test]
+    fn an_old_version_is_of_a_language_that_is_there() {
+        let id = Uuid::now_v7();
+        let why = refuse_past(None, id, 50).unwrap_err().to_string();
+        assert!(why.contains("does not exist"), "{why}");
+        let there = stored(words(1, None), None);
+        assert!(refuse_past(Some(&there), id, 50).is_ok());
+        assert!(refuse_past(Some(&there), Uuid::nil(), 100).is_ok());
+        assert!(refuse_past(Some(&there), Uuid::max(), 100).is_err());
+        assert!(refuse_past(Some(&there), Uuid::nil(), 101).is_err());
     }
 
     /// Without a workflow a save publishes, unless it asks for a draft or goes

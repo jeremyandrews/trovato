@@ -115,10 +115,12 @@ impl House {
             {"field_name": "map", "label": "Map", "field_type": "Link",
              "settings": {"translatable": true}}
         ]);
-        fields
-            .as_array_mut()
-            .unwrap()
-            .extend(more.as_array().unwrap().iter().cloned());
+        // One of `more` stands for the field of its name.
+        let fields = fields.as_array_mut().unwrap();
+        for field in more.as_array().unwrap() {
+            fields.retain(|f| f["field_name"] != field["field_name"]);
+            fields.push(field.clone());
+        }
         self.app
             .state
             .content_types()
@@ -222,6 +224,49 @@ impl House {
             .translate(item, "it", title, &json!({"tagline": title}), &admin())
             .await
             .expect("save on the site");
+    }
+
+    /// Give the item `item` these values on the site.
+    async fn change(&self, item: Uuid, fields: Value) {
+        let update = trovato_kernel::models::UpdateItem {
+            fields: Some(fields),
+            ..serde_json::from_value(json!({})).unwrap()
+        };
+        let items = self.app.state.items();
+        items.update(item, update, &admin()).await.unwrap().unwrap();
+    }
+
+    /// Hold the item `id` as somebody else does: with the process that does.
+    async fn hold(&self, id: Uuid) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+        let mut other = self.app.db.begin().await.unwrap();
+        let holder =
+            sqlx::query_scalar("SELECT pg_backend_pid() FROM item WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(&mut *other)
+                .await
+                .unwrap();
+        (other, holder)
+    }
+
+    /// Go on with `importing` until it waits for `holder`.
+    async fn waits_for(
+        &self,
+        holder: i32,
+        importing: std::pin::Pin<&mut impl Future<Output = anyhow::Result<ImportReport>>>,
+    ) {
+        let mut importing = importing;
+        loop {
+            let waiting = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&self.app.db);
+            tokio::select! {
+                done = &mut importing => panic!("did not wait for the item: {done:?}"),
+                waits = waiting => if waits.unwrap() { break },
+            }
+        }
     }
 
     /// Keep a draft of the Italian of `item` beside its published words.
@@ -415,12 +460,7 @@ fn words_that_are_stored_another_way_are_the_same_the_next_time() {
         assert_eq!(house.everything(item).await, stored);
 
         // The words alone, once the price has changed on the site.
-        let price = trovato_kernel::models::UpdateItem {
-            fields: Some(json!({"price": 120})),
-            ..serde_json::from_value(json!({})).unwrap()
-        };
-        let items = house.app.state.items();
-        items.update(item, price, &admin()).await.unwrap().unwrap();
+        house.change(item, json!({"price": 120})).await;
         assert_eq!(imported(house.app, &lines[1..]).await.changes(), 0);
     });
 }
@@ -754,7 +794,11 @@ fn only_a_translations_revision_says_what_it_was_made_from() {
         let mut past = house.past(Uuid::now_v7(), item, "The barn", Y2014);
         past["source_revision_id"] = json!(Uuid::now_v7());
         let why = refused(house.app, &[house.item(item, Y2016), past]).await;
-        assert!(why.contains("source_revision_id"), "{why}");
+        // Not the error of a key that the record does not have, which names it too.
+        assert!(
+            why.contains(&format!("item {item} is no translation")),
+            "{why}"
+        );
     });
 }
 
@@ -987,29 +1031,10 @@ fn an_import_holds_an_item_before_its_translation() {
             house.past(Uuid::now_v7(), it, "La cascina", Y2015),
             json!({"type": "delete", "kind": "translation", "id": it}),
         ] {
-            let mut other = app.db.begin().await.unwrap();
-            let holder: i32 =
-                sqlx::query_scalar("SELECT pg_backend_pid() FROM item WHERE id = $1 FOR UPDATE")
-                    .bind(item)
-                    .fetch_one(&mut *other)
-                    .await
-                    .unwrap();
+            let (mut other, holder) = house.hold(item).await;
             let lines = [line];
             let mut importing = std::pin::pin!(run(app, &lines));
-            loop {
-                let waiting = sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(holder)
-                .fetch_one(&app.db);
-                tokio::select! {
-                    done = &mut importing => {
-                        panic!("{}: did not wait for the item: {done:?}", lines[0])
-                    }
-                    waits = waiting => if waits.unwrap() { break },
-                }
-            }
+            house.waits_for(holder, importing.as_mut()).await;
             let free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE NOWAIT")
                 .bind(it)
                 .execute(&mut *other)
@@ -1019,5 +1044,290 @@ fn an_import_holds_an_item_before_its_translation() {
             free.unwrap_or_else(|e| panic!("{}: the translation is held: {e}", lines[0]));
             assert_eq!(report.expect("imports").changes(), 1);
         }
+    });
+}
+
+/// A person deletes a language for good while an import that brings an old
+/// version of it waits for the item: there is no history to add to then, and the
+/// old words do not come up as the published ones.
+#[test]
+fn an_old_version_does_not_bring_a_deleted_language_back() {
+    run_test(async {
+        let house = House::new(false).await;
+        let app = house.app;
+        let [item, it] = std::array::from_fn(|_| Uuid::now_v7());
+        let words = house.words(it, item, "it", "Il casale", Y2016);
+        imported(app, &[house.item(item, Y2016), words]).await;
+        let (mut other, holder) = house.hold(item).await;
+        let lines = [house.past(Uuid::now_v7(), it, "La cascina", Y2015)];
+        let mut importing = std::pin::pin!(run(app, &lines));
+        house.waits_for(holder, importing.as_mut()).await;
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(it)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other.commit().await.unwrap();
+        let done = importing.await;
+        assert_eq!(house.shown(item, "it").await, None);
+        assert_eq!(house.versions(it).await, []);
+        let why = format!("{:#}", done.expect_err("nothing to add it to"));
+        assert!(why.contains("does not exist"), "{why}");
+    });
+}
+
+/// What the item's link is called today is not what a record is compared by: a
+/// record without a title for it is the same one after the item's got one, or
+/// lost it.
+#[test]
+fn a_title_the_item_gets_or_loses_does_not_change_a_record() {
+    run_test(async {
+        for (then, later) in [(None, Some("Book")), (Some("Book"), None)] {
+            let house = House::new(false).await;
+            let app = house.app;
+            let link = |title: Option<&str>| match title {
+                Some(title) => json!({"uri": "/book", "title": title}),
+                None => json!({"uri": "/book"}),
+            };
+            let [item, it, now, old] = std::array::from_fn(|_| Uuid::now_v7());
+            let mut original = house.item(item, Y2016);
+            original["fields"]["booking"] = link(then);
+            let mut words = house.words(it, item, "it", "Il casale", Y2016);
+            words["revision_id"] = json!(now);
+            words["fields"]["booking"] = link(None);
+            let mut past = house.past(old, it, "La cascina", Y2015);
+            past["fields"]["booking"] = link(None);
+            let lines = [original, words, past];
+            assert_eq!(imported(app, &lines).await.changes(), 3);
+
+            house.change(item, json!({"booking": link(later)})).await;
+            let stored = house.everything(item).await;
+            for line in &lines[1..] {
+                let again = imported(app, std::slice::from_ref(line)).await;
+                assert_eq!(again.changes(), 0, "{then:?} to {later:?}: {line}");
+                assert_eq!(again.warnings, Vec::<String>::new());
+            }
+            assert_eq!(house.everything(item).await, stored);
+
+            // Another title than the stored one is another version.
+            let mut titled = past_of(&lines[2], Uuid::now_v7());
+            titled["fields"]["booking"] = link(Some("Prenota"));
+            imported(app, std::slice::from_ref(&titled)).await;
+            titled["fields"]["booking"] = link(Some("Riserva"));
+            let why = refused(app, &[titled]).await;
+            assert!(why.contains("never rewritten"), "{why}");
+        }
+    });
+}
+
+/// `line` under another id.
+fn past_of(line: &Value, id: Uuid) -> Value {
+    let mut line = line.clone();
+    line["id"] = json!(id);
+    line
+}
+
+/// The title that a language had for a link which the item did not have at the
+/// time is kept, and the record that says nothing of it stays the same when the
+/// item has the link again.
+#[test]
+fn a_title_kept_for_the_item_does_not_change_a_record() {
+    run_test(async {
+        let house = House::new(false).await;
+        let app = house.app;
+        let [item, it] = std::array::from_fn(|_| Uuid::now_v7());
+        let mut words = house.words(it, item, "it", "Il casale", Y2016);
+        words["fields"]["booking"] = json!({"uri": "/book", "title": "Prenota"});
+        imported(app, &[house.item(item, Y2016), words]).await;
+        house.change(item, json!({"booking": null})).await;
+        let mut later = house.words(it, item, "it", "Il podere", Y2017);
+        later["revision_id"] = json!(Uuid::now_v7());
+        imported(app, std::slice::from_ref(&later)).await;
+        house
+            .change(item, json!({"booking": {"uri": "/book", "title": "Book"}}))
+            .await;
+        let stored = house.everything(item).await;
+        assert_eq!(imported(app, &[later]).await.changes(), 0);
+        assert_eq!(house.everything(item).await, stored);
+    });
+}
+
+/// A field that is translated since: the line that has a value of it which was
+/// left out is the same line, and the import says that the value is not there.
+#[test]
+fn a_field_that_is_translated_since_does_not_change_a_record() {
+    run_test(async {
+        let house = House::new(false).await;
+        let app = house.app;
+        let [item, it, now, old] = std::array::from_fn(|_| Uuid::now_v7());
+        let mut words = house.words(it, item, "it", "Il casale", Y2016);
+        words["revision_id"] = json!(now);
+        words["fields"]["price"] = json!(100);
+        let mut past = house.past(old, it, "La cascina", Y2015);
+        past["fields"]["price"] = json!(90);
+        let lines = [house.item(item, Y2016), words, past];
+        imported(app, &lines).await;
+        let price = json!([{"field_name": "price", "label": "Price", "field_type": "Integer",
+                            "settings": {"translatable": true}}]);
+        house.with_fields(false, price).await;
+        let stored = house.everything(item).await;
+        for line in &lines[1..] {
+            let again = imported(app, std::slice::from_ref(line)).await;
+            assert_eq!(again.changes(), 0, "{line}");
+            let [warning] = &again.warnings[..] else {
+                panic!("one warning: {:?}", again.warnings)
+            };
+            assert!(warning.contains("line 1:"), "{warning}");
+            assert!(warning.contains("'price'"), "{warning}");
+        }
+        assert_eq!(house.everything(item).await, stored);
+    });
+}
+
+/// A past version's own value of a field that is the same in every language is
+/// not kept, and the import says so, by line and field; not of the value that the
+/// item has, and in one message for many lines.
+#[test]
+fn a_value_that_a_past_version_cannot_keep_is_named() {
+    run_test(async {
+        let house = House::new(false).await;
+        let app = house.app;
+        let [item, it] = std::array::from_fn(|_| Uuid::now_v7());
+        let mut lines = vec![
+            house.item(item, Y2016),
+            house.words(it, item, "it", "Il casale", Y2016),
+        ];
+        let past = |created: i64, price: i64, uri: &str| {
+            let mut past = house.past(Uuid::now_v7(), it, "La cascina", created);
+            past["fields"]["price"] = json!(price);
+            past["fields"]["booking"] = json!({"uri": uri, "title": "Prenota"});
+            past
+        };
+        lines.push(past(Y2015, 100, "/book"));
+        assert_eq!(imported(app, &lines).await.warnings, Vec::<String>::new());
+
+        let mut lines = vec![past(Y2015 + 1, 90, "/old")];
+        lines.extend((2..=13).map(|n| past(Y2015 + n, 90, "/book")));
+        let report = imported(app, &lines).await;
+        assert_eq!(report.of("revision").created, 13);
+        let [both, price] = &report.warnings[..] else {
+            panic!("two warnings: {:?}", report.warnings)
+        };
+        assert!(both.contains("line 1:"), "{both}");
+        assert!(both.contains("'booking', 'price'"), "{both}");
+        assert!(
+            price.contains("lines 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 and 2 more:"),
+            "{price}"
+        );
+        assert!(!price.contains("booking"), "{price}");
+        // Said when it is written.
+        assert_eq!(imported(app, &lines).await.warnings, Vec::<String>::new());
+    });
+}
+
+/// Retention and `item revision-delete` take a version of the item that words
+/// say they were made from. Words that are stored already are not asked about it.
+#[test]
+fn a_source_that_is_gone_does_not_change_a_record() {
+    run_test(async {
+        let house = House::new(false).await;
+        let app = house.app;
+        let [item, was, it] = std::array::from_fn(|_| Uuid::now_v7());
+        let mut words = house.words(it, item, "it", "Il casale", Y2016);
+        let mut past = house.past(Uuid::now_v7(), it, "La cascina", Y2015);
+        for line in [&mut words, &mut past] {
+            line["source_revision_id"] = json!(was);
+        }
+        let lines = [
+            house.item(item, Y2016),
+            house.past(was, item, "The barn", Y2014),
+            words.clone(),
+            past.clone(),
+        ];
+        imported(app, &lines).await;
+        sqlx::query("DELETE FROM item_revision WHERE id = $1")
+            .bind(was)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            imported(app, &[words.clone(), past.clone()])
+                .await
+                .changes(),
+            0
+        );
+
+        // What is written says something that is there.
+        words["changed"] = json!(Y2017);
+        for line in [words, past_of(&past, Uuid::now_v7())] {
+            let why = refused(app, &[line]).await;
+            assert!(why.contains("is not a version of item"), "{why}");
+        }
+    });
+}
+
+/// An old version from another site is kept, as an item's is: the days the item
+/// keeps its versions are for those that are made here, or the next cron would
+/// take the history away and the next import bring it back.
+#[test]
+fn an_imported_history_does_not_expire() {
+    run_test(async {
+        let house = House::new(false).await;
+        let app = house.app;
+        let [item, it] = std::array::from_fn(|_| Uuid::now_v7());
+        imported(app, &[house.item(item, Y2016)]).await;
+        sqlx::query("UPDATE item SET retention_days = 30 WHERE id = $1")
+            .bind(item)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let lines = [
+            house.words(it, item, "it", "Il casale", Y2016),
+            house.past(Uuid::now_v7(), it, "La cascina", Y2015),
+        ];
+        imported(app, &lines).await;
+        let kept: Vec<Option<i32>> = sqlx::query_scalar(
+            "SELECT retention_days FROM item_revision WHERE item_id = $1 ORDER BY created",
+        )
+        .bind(it)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(kept, [None, Some(30)]);
+    });
+}
+
+/// Imported words are not a machine's draft, whatever they replace; a record that
+/// only moves a date says nothing of who wrote them.
+#[test]
+fn imported_words_are_no_machine_draft() {
+    run_test(async {
+        let house = House::new(false).await;
+        let app = house.app;
+        let item = Uuid::now_v7();
+        imported(app, &[house.item(item, Y2016)]).await;
+        let fields = json!({"tagline": "Bozza"});
+        let save = trovato_kernel::content::TranslationSave {
+            title: "Bozza",
+            fields: &fields,
+            asked: Request::Unnamed,
+            machine_draft: Some(true),
+            source: None,
+            seen: Default::default(),
+        };
+        let items = app.state.items();
+        items
+            .translate_with(item, "it", save, &admin())
+            .await
+            .unwrap();
+        let it = house.in_work(item).await.id;
+        let mut words = house.words(it, item, "it", "Bozza", Y2100);
+        words["fields"] = fields.clone();
+        assert_eq!(imported(app, &[words.clone()]).await.changes(), 1);
+        assert!(items.is_machine_draft(item, "it").await, "the same words");
+        words["fields"]["tagline"] = json!("Tranquillo");
+        words["changed"] = json!(Y2100 + 1);
+        assert_eq!(imported(app, &[words]).await.changes(), 1);
+        assert!(!items.is_machine_draft(item, "it").await, "other words");
     });
 }
