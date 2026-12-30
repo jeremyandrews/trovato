@@ -2240,47 +2240,17 @@ has "pack: the extra file is in it" "$WORK/packed" t/a.json
 has "pack: and the program" "$WORK/packed" t/exe
 expect "pack: a missing extra file fails" 1 pack t/no.json
 
-# ── ci-pack-tests.sh and ci-slow-build.sh (B575cc) ───────────────────────────
-# The stand-in for objcopy writes `stripped <file>`, so the tarball shows which
-# files came from it; the real one is Linux's.
-PT="$WORK/packtests"
-mkdir -p "$PT/target/debug/deps" "$PT/plugins/a" "$PT/plugins/ritrovo_importer"
-for f in deps/bundle_1 deps/bundle_2 deps/money trovato; do echo "built $f" > "$PT/target/debug/$f"; chmod +x "$PT/target/debug/$f"; done
-echo w > "$PT/plugins/a/a.wasm"; echo c > "$PT/plugins/ritrovo_importer/BUILT_FROM"
-cat > "$WORK/objcopy" <<'STUB'
-#!/usr/bin/env bash
-while [ "$#" -gt 2 ]; do shift; done
-case "$1" in (*money) [ -z "${OBJCOPY_FAILS:-}" ] || exit 1 ;; esac
-echo "stripped $(cat "$1")" > "$2"
-chmod +x "$2"
-STUB
-chmod +x "$WORK/objcopy"
-pack_tests() { # pack_tests [<another manifest line>]
-  (cd "$PT" && here=$PWD
-    printf 'bundle %s\nmodule t_test %s\nbundle %s\ntest p money %s %s\nbin %s\n%s\n' "$here/target/debug/deps/bundle_1" "$here/target/debug/deps/bundle_1" \
-      "$here/target/debug/deps/bundle_2" "$here/target/debug/deps/money" "$here" "$here/target/debug/trovato" "${1:-}" > target/manifest.txt
-    OBJCOPY="$WORK/objcopy" "$ROOT/scripts/ci-pack-tests.sh" target/manifest.txt "$WORK/tests.tar.zst")
-}
-expect "pack tests: the manifest's binaries and the plugins are packed" 0 pack_tests
-rm -rf "$WORK/unpacked"; mkdir "$WORK/unpacked"
-zstd -d --long=31 -q -c "$WORK/tests.tar.zst" | tar -C "$WORK/unpacked" -xf -
-for f in deps/bundle_1 deps/bundle_2 deps/money trovato; do
-  if [ -x "$WORK/unpacked/target/debug/$f" ] && [ "$(cat "$WORK/unpacked/target/debug/$f")" = "stripped built $f" ]; then
-    pass "pack tests: $f at its own path, stripped, executable"
-  else fail "pack tests: $f at its own path, stripped, executable"; fi
-done
-if [ "$(cat "$PT/target/debug/trovato")" = "built trovato" ]; then pass "pack tests: the build's own files are left alone"; else fail "pack tests: the build's own files are left alone"; fi
-if cmp -s "$PT/target/manifest.txt" "$WORK/unpacked/target/manifest.txt" && [ -f "$WORK/unpacked/plugins/a/a.wasm" ] && [ -f "$WORK/unpacked/plugins/ritrovo_importer/BUILT_FROM" ]; then
-  pass "pack tests: the manifest and the plugins unchanged"
-else fail "pack tests: the manifest and the plugins unchanged"; fi
-OBJCOPY_FAILS=1 expect "pack tests: a binary that cannot be stripped fails" 1 pack_tests
-expect "pack tests: a binary that is not there fails" 1 pack_tests "bin $(cd "$PT" && pwd)/target/debug/gone"
-expect "pack tests: a binary outside the checkout fails" 1 pack_tests "bin /bin/sh"
-# Every job that unpacks the tests needs the window they were packed with.
-unpacks=$(grep -h 'prebuilt-tests.tar.zst" | tar' "$ROOT"/.github/workflows/*.yml)
-if [ -z "$unpacks" ] || [ -n "$(printf '%s\n' "$unpacks" | grep -v 'zstd -d --long=31 ' || true)" ]; then
-  fail "pack tests: every job unpacks them with the window they were packed with"
-else pass "pack tests: every job unpacks them with the window they were packed with"; fi
+# ── the hand over and ci-slow-build.sh (B575cc) ──────────────────────────────
+# Build tests packs with a 2 GB window, and zstd refuses to unpack without the
+# same one: every step that touches the artifact must name it.
+handover=$(grep -hE 'prebuilt-tests\.tar\.zst"( \| tar|$)' "$ROOT"/.github/workflows/*.yml | grep zstd)
+if [ "$(printf '%s\n' "$handover" | grep -c 'tar -cf')" -eq 1 ] && [ "$(printf '%s\n' "$handover" | grep -c 'zstd -d')" -ge 3 ] \
+  && ! printf '%s\n' "$handover" | grep -v -e ' --long=31 ' > /dev/null; then
+  pass "hand over: the tests are packed and unpacked with one window"
+else
+  fail "hand over: the tests are packed and unpacked with one window"
+  printf '%s\n' "$handover"
+fi
 
 cat > "$WORK/timing.html" <<'HTML'
 <script>
