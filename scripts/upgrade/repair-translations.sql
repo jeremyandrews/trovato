@@ -37,7 +37,9 @@ DO $$
 DECLARE
     -- The table, and the column that names the item.
     source RECORD;
-    refused CONSTANT TEXT := 'i.kind IN (1, 3) OR i.language = t.language';
+    -- An item of 0.107 has no kind, and is neither a comment nor a form submission.
+    kind CONSTANT TEXT := '(to_jsonb(i) ->> ''kind'')::int';
+    refused CONSTANT TEXT := kind || ' IN (1, 3) OR i.language = t.language';
     removed BIGINT;
     cut BIGINT;
 BEGIN
@@ -50,15 +52,15 @@ BEGIN
             'INSERT INTO translation_set_aside
                  (why, stored_in, item_id, language, title, fields, created, changed,
                   machine_draft, copy_id, stage_id, retired_at)
-             SELECT CASE WHEN i.kind = 1 THEN ''of a comment''
-                         WHEN i.kind = 3 THEN ''of a form submission''
+             SELECT CASE WHEN %4$s = 1 THEN ''of a comment''
+                         WHEN %4$s = 3 THEN ''of a form submission''
                          WHEN i.language = t.language THEN ''in the language of the item''
                          ELSE ''its title was cut'' END,
                     %1$L, t.%2$I, t.language, t.title, t.fields, t.created, t.changed,
                     (r.whole ->> ''machine_draft'')::boolean, (r.whole ->> ''copy_id'')::uuid,
                     (r.whole ->> ''stage_id'')::uuid, (r.whole ->> ''retired_at'')::bigint
              FROM %1$I t JOIN item i ON i.id = t.%2$I CROSS JOIN LATERAL (SELECT to_jsonb(t)) r(whole)
-             WHERE %3$s OR length(t.title) > 255', source.name, source.item, refused);
+             WHERE %3$s OR length(t.title) > 255', source.name, source.item, refused, kind);
         EXECUTE format('DELETE FROM %I t USING item i WHERE i.id = t.%I AND (%s)',
                        source.name, source.item, refused);
         GET DIAGNOSTICS removed = ROW_COUNT;
