@@ -649,8 +649,10 @@ fn a_valid_token_passes_and_the_provider_hears_the_form_and_address() {
                 "{}: {html}",
                 form.form_id
             );
+            // The kernel's own refusal, not the page's other "try again"
+            // strings (an upload's, the assistant's).
             assert!(
-                !html.to_lowercase().contains(TRY_AGAIN) || form.form_id == CONTACT_FORM.form_id,
+                !html.contains("The human check could not be completed"),
                 "{}: {html}",
                 form.form_id
             );
