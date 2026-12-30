@@ -208,6 +208,10 @@ impl UrlAlias {
     /// same source's alias in `language` on the same stage, if it has one: the
     /// address to send a request to when it named the source by another
     /// language's alias.
+    ///
+    /// On a stage other than Live, the stage's rows come first and Live's
+    /// after, in the same statement, without the Live rows the stage removes
+    /// (`resolve_path_in_stage`).
     pub async fn resolve_path(
         pool: &PgPool,
         candidates: &[&str],
@@ -217,6 +221,10 @@ impl UrlAlias {
         let Some(lowered) = candidates.last() else {
             return Ok(None);
         };
+        if stage_id != LIVE_STAGE_ID {
+            return Self::resolve_path_in_stage(pool, candidates, lowered, stage_id, language)
+                .await;
+        }
         let found = sqlx::query_as::<_, AliasMatch>(AssertSqlSafe(
             r#"
             SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
@@ -247,6 +255,115 @@ impl UrlAlias {
         .fetch_optional(pool)
         .await
         .context("failed to resolve a path to an alias")?;
+        Ok(found)
+    }
+
+    /// [`Self::resolve_path`] for a request in stage `stage_id`, in one
+    /// statement: the stage's rows first, then Live's, each preferred as on
+    /// its own. A Live row the stage removes (a deletion record of it in the
+    /// stage: an address the stage changed or removed, BG15x) is no
+    /// candidate, so the old address does not answer in the stage while it
+    /// still answers on Live.
+    async fn resolve_path_in_stage(
+        pool: &PgPool,
+        candidates: &[&str],
+        lowered: &str,
+        stage_id: Uuid,
+        language: &str,
+    ) -> Result<Option<AliasMatch>> {
+        let found = sqlx::query_as::<_, AliasMatch>(AssertSqlSafe(
+            r#"
+            SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
+                   (a.alias = ANY($1)) AS exact,
+                   (SELECT o.alias FROM url_alias o
+                     WHERE o.source = a.source AND o.language = $3
+                       AND (o.stage_id = $4
+                            OR (o.stage_id = a.stage_id AND NOT EXISTS (
+                                  SELECT 1 FROM stage_deletion d
+                                  WHERE d.stage_id = $4 AND d.entity_type = 'url_alias'
+                                    AND d.entity_id = o.id::text))) /*TENANT_O*/
+                     ORDER BY (o.stage_id = $4) DESC, o.created DESC, o.id DESC LIMIT 1) AS own_alias
+            FROM url_alias a
+            WHERE (a.alias = ANY($1) OR lower(a.alias) = lower($2))
+              AND (a.stage_id = $4
+                   OR (a.stage_id = $5 AND NOT EXISTS (
+                         SELECT 1 FROM stage_deletion d
+                         WHERE d.stage_id = $4 AND d.entity_type = 'url_alias'
+                           AND d.entity_id = a.id::text))) /*TENANT_A*/
+            ORDER BY (a.stage_id = $4) DESC,
+                     (a.alias = ANY($1)) DESC,
+                     CASE WHEN a.language = $3 THEN 0 WHEN a.language = 'en' THEN 1 ELSE 2 END,
+                     a.created DESC, a.id DESC
+            LIMIT 1
+            "#
+            .replace(
+                "/*TENANT_A*/",
+                &crate::tenant_scope::sql_filter("a.tenant_id"),
+            )
+            .replace(
+                "/*TENANT_O*/",
+                &crate::tenant_scope::sql_filter("o.tenant_id"),
+            ),
+        ))
+        .bind(candidates)
+        .bind(lowered)
+        .bind(language)
+        .bind(stage_id)
+        .bind(LIVE_STAGE_ID)
+        .fetch_optional(pool)
+        .await
+        .context("failed to resolve a path to an alias in a stage")?;
+        Ok(found)
+    }
+
+    /// [`Self::resolve_exact_in`] of Live's rows as stage `stage_id` sees
+    /// them: a Live row the stage removes (its deletion record, an address
+    /// the stage changed or removed) is no candidate. What a request in a
+    /// stage reads as its Live candidate.
+    pub async fn resolve_exact_live_from(
+        pool: &PgPool,
+        candidates: &[&str],
+        stage_id: Uuid,
+        language: &str,
+        languages: &[&str],
+    ) -> Result<Option<AliasMatch>> {
+        let found = sqlx::query_as::<_, AliasMatch>(AssertSqlSafe(
+            r#"
+            SELECT a.id, a.source, a.alias, a.language, a.stage_id, a.created, a.changed,
+                   TRUE AS exact,
+                   (SELECT o.alias FROM url_alias o
+                     WHERE o.source = a.source AND o.language = $2
+                       AND (o.stage_id = $5
+                            OR (o.stage_id = a.stage_id AND NOT EXISTS (
+                                  SELECT 1 FROM stage_deletion d
+                                  WHERE d.stage_id = $5 AND d.entity_type = 'url_alias'
+                                    AND d.entity_id = o.id::text))) /*TENANT_O*/
+                     ORDER BY (o.stage_id = $5) DESC, o.created DESC, o.id DESC LIMIT 1) AS own_alias
+            FROM url_alias a
+            WHERE a.alias = ANY($1) AND a.language = ANY($3) AND a.stage_id = $4
+              AND NOT EXISTS (SELECT 1 FROM stage_deletion d
+                              WHERE d.stage_id = $5 AND d.entity_type = 'url_alias'
+                                AND d.entity_id = a.id::text) /*TENANT_A*/
+            ORDER BY (a.language = $2) DESC, a.created DESC, a.id DESC
+            LIMIT 1
+            "#
+            .replace(
+                "/*TENANT_A*/",
+                &crate::tenant_scope::sql_filter("a.tenant_id"),
+            )
+            .replace(
+                "/*TENANT_O*/",
+                &crate::tenant_scope::sql_filter("o.tenant_id"),
+            ),
+        ))
+        .bind(candidates)
+        .bind(language)
+        .bind(languages)
+        .bind(LIVE_STAGE_ID)
+        .bind(stage_id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to resolve a path to a Live alias seen from a stage")?;
         Ok(found)
     }
 
@@ -469,20 +586,42 @@ impl UrlAlias {
             return Ok(std::collections::HashMap::new());
         }
 
-        let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(scoped(
+        // On Live alone, Live's rows. With a stage, the stage's rows come
+        // before Live's, and a Live row the stage removes (an address it
+        // changed or removed, BG15x) is no candidate: the link is the
+        // address the stage answers at.
+        let live_only = stage_ids.iter().all(|s| *s == LIVE_STAGE_ID);
+        let sql = if live_only {
             r#"
             SELECT DISTINCT ON (source) source, alias
             FROM url_alias
             WHERE source = ANY($1) AND stage_id = ANY($2) /*TENANT*/
             ORDER BY source, (language = $3) DESC, created DESC, id DESC
-            "#,
-        )))
-        .bind(sources)
-        .bind(stage_ids)
-        .bind(language)
-        .fetch_all(pool)
-        .await
-        .context("failed to get canonical aliases for stages")?;
+            "#
+        } else {
+            r#"
+            SELECT DISTINCT ON (source) source, alias
+            FROM url_alias a
+            WHERE source = ANY($1) AND stage_id = ANY($2)
+              AND NOT EXISTS (SELECT 1 FROM stage_deletion d
+                              WHERE d.stage_id = ANY($2) AND d.entity_type = 'url_alias'
+                                AND d.entity_id = a.id::text) /*TENANT*/
+            ORDER BY source, (language = $3) DESC, (stage_id = $4) ASC, created DESC, id DESC
+            "#
+        };
+        let query = sqlx::query_as(AssertSqlSafe(scoped(sql)))
+            .bind(sources)
+            .bind(stage_ids)
+            .bind(language);
+        let query = if live_only {
+            query
+        } else {
+            query.bind(LIVE_STAGE_ID)
+        };
+        let rows: Vec<(String, String)> = query
+            .fetch_all(pool)
+            .await
+            .context("failed to get canonical aliases for stages")?;
 
         Ok(rows.into_iter().collect())
     }
