@@ -1,5 +1,6 @@
-//! The Flake gate's and the Cluster job's `Swatinem/rust-cache` steps compute
-//! the key Build tests saves (B575an, B575az).
+//! The Flake gate's `Swatinem/rust-cache` step computes the key Build tests
+//! saves (B575an). The Cluster job restored that cache too (B575az) until it
+//! stopped compiling (B575by).
 //!
 //! rust-cache hashes every environment variable whose name starts with one of
 //! [`PREFIXES`] into its key. The gate lacked ci.yml's `RUST_TOOLCHAIN`, so it
@@ -48,10 +49,7 @@ pub const KEY_INPUTS: [&str; 7] = [
 /// The workflow and job that save the cache.
 pub const BUILD_TESTS: (&str, &str) = (".github/workflows/ci.yml", "build-tests");
 /// The workflows and jobs that restore it.
-pub const READERS: [(&str, &str); 2] = [
-    (".github/workflows/flake-gate.yml", "flake-gate"),
-    (".github/workflows/ci.yml", "cluster"),
-];
+pub const READERS: [(&str, &str); 1] = [(".github/workflows/flake-gate.yml", "flake-gate")];
 
 /// The `if` of a step that never runs on the hosted runner the cache is for.
 const SELF_HOSTED: &str = "runner.environment == 'self-hosted'";

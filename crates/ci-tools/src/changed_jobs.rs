@@ -1,14 +1,15 @@
-//! What a CI run needs of the Coverage job, the Theme accessibility checks and
-//! the Test shards' second pass (B575bv, B575bx).
+//! What a CI run needs of the Coverage job, the Theme accessibility checks, the
+//! Test shards' second pass (B575bv, B575bx) and a release image of its own
+//! (B575by).
 //!
 //! They ran on every pull request, whatever it changed, and took most of a
 //! run's job minutes. The `changes` job of `ci.yml` asks this module once, and
-//! the first two groups of jobs read its answers; a Test shard asks it for the
-//! third itself, so that it need not wait for a runner to take that job
-//! (`scripts/ci-test-passes.sh`). Every other job runs as before, and no other
-//! event skips anything for what changed.
+//! Coverage, the theme checks and the image build read its answers; a Test
+//! shard asks it for the second pass itself, so that it need not wait for a
+//! runner to take that job (`scripts/ci-test-passes.sh`). Every other job runs
+//! as before, and no other event skips anything for what changed.
 //!
-//! The rules fail in opposite directions, on purpose:
+//! The rules fail in different directions, on purpose:
 //!
 //! * Coverage runs only when a changed path is one that can break the Coverage
 //!   job itself ([`breaks_coverage`]): the tests it runs also run in the Test
@@ -20,6 +21,11 @@
 //! * The integration tests run a second time on the same database only when a
 //!   path that both passes stand on changes ([`needs_second_pass`]). They run
 //!   once on every pull request.
+//! * The release `Dockerfile` is built only when a changed path is one the
+//!   image build, or the job that tests the image, reads specially
+//!   ([`needs_release_image`]). Otherwise the Cluster job tests the kernel and
+//!   the plugins the run built anyway, in the same runtime stage: it runs on
+//!   every pull request either way, and `main` always builds the real image.
 //!
 //! What a pull request leaves out runs on `main`. A list of changed files that
 //! cannot be read, is empty or is cut short runs everything.
@@ -69,7 +75,7 @@ pub struct ThemesAnswer {
     pub why: String,
 }
 
-/// The three answers for one run.
+/// The answers for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     /// Whether the Coverage shards run.
@@ -78,6 +84,8 @@ pub struct Decision {
     pub themes: ThemesAnswer,
     /// Whether the Test shards run the integration tests a second time.
     pub second_pass: Answer,
+    /// Whether the release image is built, for the Cluster job to test.
+    pub release_image: Answer,
 }
 
 /// A theme of the checkout: a directory under `themes/` with a `theme.toml`.
@@ -128,6 +136,58 @@ const NO_THEME_DIRS: &[&str] = &[
     "docs/",
     "verification/",
 ];
+
+/// Directories the release image's build or the Cluster job reads specially:
+/// Cargo's settings, the workflows, and what the compose files mount.
+const RELEASE_IMAGE_DIRS: &[&str] = &[".cargo/", ".github/", "docker/"];
+
+/// The scripts the two cluster jobs and the `Dockerfile` run, with the ones
+/// those run, and this rule itself. A unit test follows them from `ci.yml` and
+/// the `Dockerfile` and fails when one is not here.
+const RELEASE_IMAGE_FILES: &[&str] = &[
+    "crates/ci-tools/src/bin/ci-changed-jobs.rs",
+    "crates/ci-tools/src/changed_jobs.rs",
+    "deploy/aws/scripts/restore-drill.sh",
+    "deploy/aws/scripts/restore-files.sh",
+    "deploy/aws/scripts/restore-site.sh",
+    "deploy/aws/scripts/test-restore-drill.sh",
+    "scripts/ci-check-image-contents.sh",
+    "scripts/ci-cluster-image.sh",
+    "scripts/ci-cluster-source.sh",
+    "scripts/ci-database-role.sh",
+    "scripts/ci-image-plugins.sh",
+    "scripts/ci-slow-tests.sh",
+    "scripts/ci-start-minio.sh",
+    "scripts/ci-time-budgets.sh",
+    "scripts/docker-recipe-manifests.pl",
+    "scripts/test-compose-database.sh",
+    "tests/theme-a11y/scripts/unpack-kernel.sh",
+];
+
+/// Files the release image's build reads specially, wherever they are.
+const RELEASE_IMAGE_NAMES: &[&str] = &[
+    ".dockerignore",
+    "Cargo.lock",
+    "Cargo.toml",
+    "Dockerfile",
+    "build.rs",
+    "rust-toolchain.toml",
+];
+
+/// Whether a change to `path` is one the release image's build, or the job
+/// that tests the image, reads specially: the toolchain, the dependencies and
+/// profiles, the build itself, the compose files and the scripts. A change to
+/// anything else reaches the image only as source the run compiles anyway, or
+/// as a file both images copy.
+pub fn needs_release_image(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let compose = (name.starts_with("docker-compose") || name.starts_with("compose"))
+        && (name.ends_with(".yml") || name.ends_with(".yaml"));
+    compose
+        || RELEASE_IMAGE_DIRS.iter().any(|dir| path.starts_with(dir))
+        || RELEASE_IMAGE_FILES.contains(&path)
+        || RELEASE_IMAGE_NAMES.contains(&name)
+}
 
 /// What the theme jobs themselves run on, so that a change to it could break
 /// or blind the checks of any theme: a directory with its `/`, or a file.
@@ -360,7 +420,8 @@ pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> 
                 themes: Themes::All,
                 why,
             },
-            second_pass: answer,
+            second_pass: answer.clone(),
+            release_image: answer,
         }
     };
     if event != "pull_request" {
@@ -395,10 +456,26 @@ pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> 
                 .to_string(),
         },
     };
+    let release_image = match files.iter().find(|f| needs_release_image(f)) {
+        Some(f) => Answer {
+            run: true,
+            why: format!(
+                "the image build or the Cluster job reads `{}` specially",
+                named(f, themes)
+            ),
+        },
+        None => Answer {
+            run: false,
+            why: "nothing changed is read specially by the image build; the Cluster job tests \
+                  the kernel and plugins this run built, and `main` builds the release image"
+                .to_string(),
+        },
+    };
     Decision {
         coverage,
         themes: decide_themes(files, themes),
         second_pass,
+        release_image,
     }
 }
 
@@ -888,6 +965,240 @@ mod tests {
         }
     }
 
+    /// Whether a pull request that changes `files` builds the release image.
+    fn builds_the_image(files: &[&str]) -> bool {
+        let files: Vec<String> = files.iter().map(|f| (*f).to_string()).collect();
+        decide("pull_request", Ok(&files), &themes())
+            .release_image
+            .run
+    }
+
+    #[test]
+    fn an_ordinary_change_builds_no_release_image() {
+        for path in [
+            "crates/kernel/src/state.rs",
+            "crates/kernel/migrations/2027_a.sql",
+            "crates/kernel/tests/cluster_test.rs",
+            "plugins/trovato_blog/src/lib.rs",
+            "plugins/trovato_blog/trovato_blog.info.toml",
+            "templates/page.html",
+            "themes/foglio/theme.toml",
+            "docs/groups.md",
+            "deploy/kubernetes/deployment.yaml",
+            // A name that only holds a listed one.
+            "docs/Dockerfile.md",
+            "crates/kernel/src/build.rs.txt",
+            // Scripts and tools that neither the jobs nor the Dockerfile run.
+            "scripts/ci-lean-install-test.sh",
+            "scripts/changelog-fold.sh",
+            "scripts/ci-test-shard.sh",
+            "deploy/aws/scripts/deploy.sh",
+            "tests/theme-a11y/scripts/parts.mjs",
+            "crates/ci-tools/src/shared_files.rs",
+        ] {
+            assert!(!builds_the_image(&[path]), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_the_image_build_reads_specially_builds_the_release_image() {
+        for path in [
+            "Dockerfile",
+            ".dockerignore",
+            "rust-toolchain.toml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/kernel/Cargo.toml",
+            "plugins/trovato_blog/Cargo.toml",
+            "crates/kernel/build.rs",
+            ".cargo/config.toml",
+            "docker-compose.yml",
+            "docker-compose.cluster.yml",
+            "compose.yaml",
+            "docker/cluster/haproxy.cfg",
+            ".github/workflows/ci.yml",
+            ".github/docker-compose.cluster.ci.yml",
+            "scripts/ci-check-image-contents.sh",
+            "scripts/docker-recipe-manifests.pl",
+            "scripts/ci-time-budgets.sh",
+            "deploy/aws/scripts/test-restore-drill.sh",
+            "deploy/aws/scripts/restore-site.sh",
+            "tests/theme-a11y/scripts/unpack-kernel.sh",
+            "crates/ci-tools/src/changed_jobs.rs",
+        ] {
+            assert!(builds_the_image(&[path]), "{path}");
+            // Among ordinary paths too, and the reason names it.
+            let files = ["crates/kernel/src/state.rs".to_string(), path.to_string()];
+            let answer = decide("pull_request", Ok(&files), &themes()).release_image;
+            assert!(answer.run && answer.why.contains(path), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_is_empty_unreadable_or_cut_short_builds_the_release_image() {
+        assert!(builds_the_image(&[]));
+        assert!(
+            decide("pull_request", Err("git failed"), &themes())
+                .release_image
+                .run
+        );
+        let short = paths_of(b"docs/a.md\0", 2).unwrap_err();
+        assert!(
+            decide("pull_request", Err(&short), &themes())
+                .release_image
+                .run
+        );
+    }
+
+    #[test]
+    fn every_other_event_builds_the_release_image() {
+        let docs = ["docs/groups.md".to_string()];
+        for event in ["push", "workflow_dispatch", "schedule", ""] {
+            assert!(
+                decide(event, Ok(&docs), &themes()).release_image.run,
+                "{event}"
+            );
+        }
+    }
+
+    /// The files of the checkout at `root` that `text`, a workflow or a script
+    /// in `dir`, names in what is no comment: whatever their directory or
+    /// language, by a path from the root or, with a `/` in it, from `dir`. A
+    /// variable a path starts with is taken for either (`$ROOT/`, `$HERE/`).
+    fn files_named(root: &Path, dir: &str, text: &str) -> Vec<String> {
+        let resolve = |dir: &str, word: &str| {
+            let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+            for part in word.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop()?;
+                    }
+                    _ => parts.push(part),
+                }
+            }
+            // What a build wrote is there on one machine and not on the next.
+            if parts.first() == Some(&"target") {
+                return None;
+            }
+            let path = parts.join("/");
+            // By the name the directory holds: a Mac opens a file by its name
+            // in any case, so `$DOCKERFILE` would be `Dockerfile`.
+            let file = root.join(&path);
+            let held = std::fs::read_dir(file.parent()?)
+                .ok()?
+                .flatten()
+                .any(|entry| Some(entry.file_name().as_os_str()) == file.file_name());
+            (held && file.is_file()).then_some(path)
+        };
+        let mut files = Vec::new();
+        for word in text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(|l| l.split(|c: char| c.is_whitespace() || "\"'`;()<>|&=,:".contains(c)))
+        {
+            let path = match word.split_once('/') {
+                Some((first, rest)) if first.starts_with('$') => rest,
+                _ => word,
+            };
+            files.extend(resolve("", path));
+            if word.contains('/') {
+                files.extend(resolve(dir, path));
+            }
+        }
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// Every file `text` names, and those the scripts among them name, but the
+    /// `data`, which is only read.
+    fn files_run(root: &Path, text: &str, data: &[&str]) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut next = files_named(root, "", text);
+        while let Some(file) = next.pop() {
+            if data.contains(&file.as_str()) || found.contains(&file) {
+                continue;
+            }
+            let bytes = std::fs::read(root.join(&file)).unwrap();
+            if bytes.starts_with(b"#!") {
+                let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+                next.extend(files_named(root, dir, &String::from_utf8_lossy(&bytes)));
+            }
+            found.push(file);
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_script_is_found_whatever_its_directory_or_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("tools/check-image.sh", "#!/bin/sh\n\"$HERE/../lib/a.sh\"\n");
+        write("tools/check-image.py", "print()\n");
+        write(
+            "lib/a.sh",
+            "#!/bin/sh\n. \"$(dirname \"$0\")/b\"\n# lib/c\n",
+        );
+        write("lib/b", "echo \"run c first\"\n");
+        write("lib/c", "");
+        write("notes.txt", "");
+        write("target/ci/junit.xml", "");
+        let run = |text: &str| files_run(dir.path(), text, &["notes.txt"]);
+        assert_eq!(
+            run("        run: ./tools/check-image.sh notes.txt target/ci/junit.xml\n"),
+            ["lib/a.sh", "lib/b", "tools/check-image.sh"]
+        );
+        assert_eq!(
+            run("        run: python3 tools/check-image.py x:y\n"),
+            ["tools/check-image.py"]
+        );
+        assert!(run("  # ./tools/check-image.sh\n  run: ls tools ../a /etc/x\n").is_empty());
+    }
+
+    /// Every file the two cluster jobs or the `Dockerfile` run is one whose
+    /// change builds the release image, and no script is listed that they do
+    /// not run.
+    #[test]
+    fn every_script_of_the_cluster_jobs_and_the_dockerfile_is_on_the_list() {
+        /// What they only read: a change to it is tested on either image.
+        const DATA: &[&str] = &[
+            ".config/ci-budgets.txt",
+            ".config/ci-test-weights.txt",
+            ".config/slow-tests.txt",
+            "docs/deployment/restore-runbook.md",
+            "docs/testing-ci.md",
+        ];
+        let root = crate::paths::repo_root();
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let job = |from: &str, to: &str| {
+            let at = workflow.find(&format!("\n  {from}:\n")).expect(from);
+            let rest = &workflow[at..];
+            rest[..rest.find(&format!("\n  {to}:\n")).expect(to)].to_string()
+        };
+        let text = [
+            job("cluster", "cluster-image"),
+            job("cluster-image", "cluster-layer"),
+            std::fs::read_to_string(root.join("Dockerfile")).unwrap(),
+        ]
+        .join("\n");
+        let run = files_run(&root, &text, DATA);
+        let missing: Vec<&String> = run.iter().filter(|f| !needs_release_image(f)).collect();
+        assert!(missing.is_empty(), "not on the list: {missing:?}");
+        // The rule itself is asked by the `changes` job.
+        let rule = "crates/ci-tools/";
+        let extra: Vec<&&str> = RELEASE_IMAGE_FILES
+            .iter()
+            .filter(|f| !f.starts_with(rule) && !run.iter().any(|r| r == *f))
+            .collect();
+        assert!(extra.is_empty(), "listed, and run by neither: {extra:?}");
+    }
+
     #[test]
     fn a_list_cut_short_is_not_read() {
         assert_eq!(paths_of(b"a\0b c\n\0", 2).unwrap(), ["a", "b c\n"]);
@@ -942,7 +1253,12 @@ mod tests {
         let name = "a\n::error::x\r##[add-mask]`**b**`<i>\u{202e}";
         for path in [name.to_string(), format!("scripts/{name}")] {
             let d = decide("pull_request", Ok(&[path]), &themes());
-            for why in [&d.coverage.why, &d.themes.why, &d.second_pass.why] {
+            for why in [
+                &d.coverage.why,
+                &d.themes.why,
+                &d.second_pass.why,
+                &d.release_image.why,
+            ] {
                 assert!(
                     !why.contains(['\n', '\r', '#', '*', '<', '\u{202e}']),
                     "{why}"
