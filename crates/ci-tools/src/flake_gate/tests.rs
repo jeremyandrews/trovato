@@ -2722,8 +2722,8 @@ fn flake_budget_waits_for_the_unit_tests_a_helper_selects_but_not_for_cluster() 
         names(&[helper("unit", "thing")]),
         vec!["prebuilt-unit-tests"]
     );
-    // Cluster's job ends long after the Test shards start: waited for only
-    // for a test the change edits.
+    // cluster_test is ready after the Test shards start: waited for only for a
+    // test the change edits.
     assert!(names(&[helper("it", "cluster_test")]).is_empty());
     assert_eq!(
         names(&[changed("it", "cluster_test"), helper("unit", "thing")]),

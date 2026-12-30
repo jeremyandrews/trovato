@@ -63,6 +63,9 @@ env:
     # The Dockerfile's base images, at the digests it pins.
     library/rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
     library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    # The base of the Cluster job's test image: the release of `ubuntu-latest`,
+    # on which the kernel it holds was linked (ci.yml, `cluster`).
+    library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 jobs:
   mirror:
