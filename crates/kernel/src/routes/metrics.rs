@@ -1,10 +1,10 @@
 //! Prometheus metrics endpoint.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 
 use crate::metrics::AiBreakerLabels;
 use crate::state::AppState;

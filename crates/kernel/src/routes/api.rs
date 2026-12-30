@@ -21,7 +21,6 @@ use axum::{
     Router,
     body::Body,
     extract::State,
-    handler::Handler,
     http::{HeaderValue, Method, Request},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -29,6 +28,7 @@ use axum::{
 };
 
 use super::route_metadata::{ParamMeta, RouteMetadata};
+use crate::routes::routing::Erase;
 use crate::state::AppState;
 
 /// The prefix every kernel JSON endpoint is served under.
@@ -166,37 +166,57 @@ impl ApiRoutes {
     /// `GET` `path` (relative to [`PREFIX`]).
     pub fn get<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::GET, path, on(MethodFilter::GET, handler), doc)
+        self.route(
+            Method::GET,
+            path,
+            on(MethodFilter::GET, handler.erased()),
+            doc,
+        )
     }
 
     /// `POST` `path` (relative to [`PREFIX`]).
     pub fn post<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::POST, path, on(MethodFilter::POST, handler), doc)
+        self.route(
+            Method::POST,
+            path,
+            on(MethodFilter::POST, handler.erased()),
+            doc,
+        )
     }
 
     /// `PUT` `path` (relative to [`PREFIX`]).
     pub fn put<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::PUT, path, on(MethodFilter::PUT, handler), doc)
+        self.route(
+            Method::PUT,
+            path,
+            on(MethodFilter::PUT, handler.erased()),
+            doc,
+        )
     }
 
     /// `DELETE` `path` (relative to [`PREFIX`]).
     pub fn delete<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::DELETE, path, on(MethodFilter::DELETE, handler), doc)
+        self.route(
+            Method::DELETE,
+            path,
+            on(MethodFilter::DELETE, handler.erased()),
+            doc,
+        )
     }
 
     /// A route whose method router is built by the caller, for one that
@@ -368,4 +388,64 @@ async fn api_version(request: Request<Body>, next: Next) -> Response {
         .headers_mut()
         .insert("x-api-version", HeaderValue::from_static("1"));
     response
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::future::{Ready, ready};
+
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::routes::routing;
+
+    /// A handler with a future of its own type, not the box axum gives a
+    /// function's.
+    #[derive(Clone)]
+    struct Fixed;
+
+    impl<S> axum::handler::Handler<(), S> for Fixed {
+        type Future = Ready<Response>;
+
+        fn call(self, _request: Request<Body>, _state: S) -> Self::Future {
+            ready("fixed".into_response())
+        }
+    }
+
+    #[test]
+    fn every_method_takes_any_axum_handler() {
+        let docs = ApiRoutes::new("test")
+            .get("/fixed", Fixed, doc("get"))
+            .post("/fixed", Fixed, doc("post"))
+            .put("/fixed", Fixed, doc("put"))
+            .delete("/fixed", Fixed, doc("delete"))
+            .docs();
+        let methods: Vec<&str> = docs.iter().map(|route| route.method.as_str()).collect();
+        assert_eq!(methods, ["GET", "POST", "PUT", "DELETE"]);
+    }
+
+    #[tokio::test]
+    async fn an_erased_handler_answers_as_itself() {
+        // Called without a router: the route guards read the sources, and would
+        // take a path registered here for one the kernel serves.
+        let first: MethodRouter = routing::get(Fixed).put(Fixed.erased());
+        let second: MethodRouter = routing::post(Fixed).delete(async || "function");
+        for (routes, method, answer) in [
+            (&first, Method::GET, "fixed"),
+            (&first, Method::PUT, "fixed"),
+            (&second, Method::POST, "fixed"),
+            (&second, Method::DELETE, "function"),
+        ] {
+            let request = Request::builder()
+                .method(method.clone())
+                .body(Body::empty())
+                .unwrap();
+            let response = routes.clone().oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 100)
+                .await
+                .unwrap();
+            assert_eq!(body, answer.as_bytes(), "{method}");
+        }
+    }
 }

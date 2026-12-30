@@ -7,9 +7,9 @@
 //! (`audit::SecurityEventKind::PasswordPolicyChanged`) with the policy
 //! either side.
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use tower_sessions::Session;
 
@@ -306,5 +306,5 @@ async fn security_submit(
 
 /// Build the password policy admin router.
 pub fn router() -> Router<AppState> {
-    Router::new().route(PATH, get(security_form).post(security_submit))
+    Router::new().route(PATH, get(security_form).post(security_submit.erased()))
 }

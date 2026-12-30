@@ -15,11 +15,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::routes::routing::get;
 use axum::{
     Extension, Json, Router,
     extract::{OriginalUri, Path, Query, State},
     response::{Html, IntoResponse, Response},
-    routing::get,
 };
 use tower_sessions::Session;
 

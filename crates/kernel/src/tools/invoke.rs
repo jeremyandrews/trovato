@@ -215,6 +215,23 @@ async fn invoke_in_origin(
     mode: Mode,
     origin: Origin,
 ) -> Result<Invoked, ToolError> {
+    crate::shallow::shallow(invoke_in_origin_boxed(
+        registry, state, principal, channel, name, input, mode, origin,
+    ))
+    .await
+}
+
+/// `invoke_in_origin`'s body, boxed by it (`crate::shallow`).
+async fn invoke_in_origin_boxed(
+    registry: &Registry,
+    state: &AppState,
+    principal: &Principal,
+    channel: Channel,
+    name: &str,
+    input: Value,
+    mode: Mode,
+    origin: Origin,
+) -> Result<Invoked, ToolError> {
     let span = tracing::info_span!(
         "tool.invoke",
         tool = name,

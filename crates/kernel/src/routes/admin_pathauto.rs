@@ -7,9 +7,9 @@
 use super::flash;
 use std::collections::HashMap;
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 
@@ -415,7 +415,10 @@ async fn regenerate_aliases(
 /// Build the pathauto admin router.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route(BASE, get(pathauto_config_page).post(save_pathauto_config))
+        .route(
+            BASE,
+            get(pathauto_config_page).post(save_pathauto_config.erased()),
+        )
         .route(
             "/admin/config/pathauto/regenerate",
             post(regenerate_aliases),

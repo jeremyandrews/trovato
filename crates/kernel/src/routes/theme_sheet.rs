@@ -17,13 +17,13 @@
 //! preview page is the one response its own origin may frame
 //! (`FramePolicy`).
 
+use crate::routes::routing::get;
 use axum::{
     Extension, Router,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderValue, Response, StatusCode, header},
     response::IntoResponse,
-    routing::get,
 };
 use tower_sessions::Session;
 use uuid::Uuid;
