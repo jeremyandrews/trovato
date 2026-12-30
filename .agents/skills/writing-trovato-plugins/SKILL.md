@@ -54,8 +54,9 @@ underscores, starting with a letter.
 - `api_version` names the plugin API the plugin was built against; omitted, it
   is the current kernel API. An in tree plugin carries the project version as
   its `version` (`docs/design/Versioning.md`, "Plugin manifests").
-- Content tables do not belong in `db_tables`: read content with `query` and
-  write it with `item-api` (`docs/plugin-capabilities.md`).
+- A kernel table in `db_tables` keeps the plugin from loading, and raw SQL that
+  names one is refused: read content with `query` and write it with `item-api`
+  (`docs/plugin-capabilities.md#kernel-tables`).
 - A table of the plugin's own whose rows each belong to one site goes in
   `site_tables` as well as `db_tables`: on a site's host the structured `db`
   calls then read and store that site only, and raw SQL naming it is refused
@@ -72,6 +73,9 @@ underscores, starting with a letter.
   case name, as `tap_item_view` for `tap-item-view` (`crates/wit/kernel.wit`).
 - Some taps are declared in the contract but not yet dispatched; the WIT marks
   them "dispatch pending". Check before building on one.
+- The item taps are about content. A plugin that wants the items of another
+  kind, such as media, names it in the manifest's `item_tap_kinds`, and reads
+  the payload's `kind` (`docs/plugin-development.md`, "Items of other kinds").
 - Do not panic: a panic aborts the tap, so return an error. Keep no global
   mutable state, since each request gets a fresh instance, and do not assume
   an order between plugins; tap weights set it (`docs/plugin-development.md`,
@@ -84,7 +88,8 @@ underscores, starting with a letter.
 - A failed call returns a negative code; handle the codes the call can return
   (`docs/plugin-error-codes.md`).
 - Use the structured `db` calls; never build SQL by concatenation. `raw_sql` is
-  a declared trust grant, not a convenience (`docs/plugin-capabilities.md`).
+  a declared trust grant, not a convenience, and calls only listed functions
+  (`docs/plugin-capabilities.md#functions-raw-sql-may-call`).
 - A plugin has no filesystem (`README.md`).
 
 ## Access

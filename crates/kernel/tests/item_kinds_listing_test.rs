@@ -26,6 +26,7 @@ use trovato_kernel::gather::types::{
     QuerySort, SortDirection,
 };
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItemType, Item, ItemType};
 use trovato_kernel::routes::feed::build_feed_router;
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
@@ -42,11 +43,18 @@ struct Seed {
     stamp: String,
     /// `(kind, type name)`.
     types: Vec<(&'static str, String)>,
+    /// `(kind, the published item, the draft)`.
+    ids: Vec<(&'static str, Uuid, Uuid)>,
 }
 
 impl Seed {
     fn type_of(&self, kind: &str) -> &str {
         &self.types.iter().find(|(k, _)| *k == kind).unwrap().1
+    }
+    /// The published item of `kind` and the draft.
+    fn ids_of(&self, kind: &str) -> (Uuid, Uuid) {
+        let found = self.ids.iter().find(|(k, _, _)| *k == kind).unwrap();
+        (found.1, found.2)
     }
     fn published(&self, kind: &str) -> String {
         format!("PUB {kind} {}", self.stamp)
@@ -102,19 +110,34 @@ async fn insert_item(
     status: i16,
     promote: i16,
 ) -> Uuid {
+    let home = (DEFAULT_TENANT_ID, Uuid::nil());
+    insert_item_of(pool, home, item_type, title, status, promote).await
+}
+
+/// [`insert_item`] on a site, by an author: `(site, author)`.
+async fn insert_item_of(
+    pool: &PgPool,
+    (tenant, author): (Uuid, Uuid),
+    item_type: &str,
+    title: &str,
+    status: i16,
+    promote: i16,
+) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
-         fields, promote, sticky) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, '{}'::jsonb, $8, 1)",
+         fields, promote, sticky, tenant_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, '{}'::jsonb, $8, 1, $9)",
     )
     .bind(id)
     .bind(item_type)
     .bind(title)
     .bind(status)
-    .bind(Uuid::nil())
+    .bind(author)
     .bind(chrono::Utc::now().timestamp())
     .bind(LIVE_STAGE_ID)
     .bind(promote)
+    .bind(tenant)
     .execute(pool)
     .await
     .expect("insert an item");
@@ -148,6 +171,11 @@ fn settings_of(kind: &str) -> Value {
 }
 
 async fn seed(app: &TestApp) -> Seed {
+    seed_of(app, (DEFAULT_TENANT_ID, Uuid::nil())).await
+}
+
+/// [`seed`] with its items on a site, by an author: `(site, author)`.
+async fn seed_of(app: &TestApp, home: (Uuid, Uuid)) -> Seed {
     let stamp = Uuid::now_v7().simple().to_string()[12..].to_string();
     let mut types = Vec::new();
     // Registered before the first type exists, so a failed creation still
@@ -184,10 +212,16 @@ async fn seed(app: &TestApp) -> Seed {
             .ok();
         types.push((kind, name));
     }
-    let seed = Seed { stamp, types };
+    let mut seed = Seed {
+        stamp,
+        types,
+        ids: Vec::new(),
+    };
     for kind in KINDS {
-        insert_item(&app.db, seed.type_of(kind), &seed.published(kind), 1, 1).await;
-        insert_item(&app.db, seed.type_of(kind), &seed.draft(kind), 0, 0).await;
+        let (name, pool) = (seed.type_of(kind), &app.db);
+        let live = insert_item_of(pool, home, name, &seed.published(kind), 1, 1).await;
+        let draft = insert_item_of(pool, home, name, &seed.draft(kind), 0, 0).await;
+        seed.ids.push((kind, live, draft));
     }
     seed
 }
@@ -1300,5 +1334,1254 @@ fn search_shows_an_anonymous_visitor_content_alone() {
             vec![seed.type_of("content").to_string()],
             "the comment type is not offered"
         );
+    });
+}
+
+// =============================================================================
+// Every other listing is content only (BG11 part 5b)
+// =============================================================================
+
+/// A site nothing else uses, removed with everything on it when the test ends,
+/// so a listing's count over it is exact whatever the shared database holds.
+async fn own_site(app: &TestApp) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+        .bind(id)
+        .bind(format!("k5b-{}", id.simple()))
+        .execute(&app.db)
+        .await
+        .expect("create a site");
+    let (db, state) = (app.db.clone(), app.state.clone());
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "UPDATE item SET current_revision_id = NULL WHERE tenant_id = $1",
+            "DELETE FROM item_revision WHERE tenant_id = $1",
+            "DELETE FROM item WHERE tenant_id = $1",
+            "DELETE FROM tenant WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&db).await;
+        }
+        // The one cached list a request on the site leaves.
+        let key = trovato_kernel::cache::CacheLayer::tenant_stage_key(
+            &format!("sitemap:items:{SITEMAP_SIZE}:"),
+            Some(id),
+            Some(LIVE_STAGE_ID),
+        );
+        state.cache().invalidate(&key).await;
+    });
+    id
+}
+
+/// The chunk size the sitemap test asks for: more than the site holds.
+const SITEMAP_SIZE: usize = 100;
+
+/// `fut` inside site `tenant`'s request scope, boxed to keep the test's stack
+/// small.
+async fn on<F: std::future::Future>(tenant: Uuid, fut: F) -> F::Output {
+    trovato_kernel::tenant_scope::scope(
+        trovato_kernel::tenant_scope::Scope {
+            tenant,
+            network_host: false,
+        },
+        Box::pin(fut),
+    )
+    .await
+}
+
+/// The permissions of an author who also browses media, so an item of kind
+/// media left out of a listing was left out by its kind, not by access.
+const AUTHOR: [&str; 6] = [
+    "access content",
+    "edit own content",
+    "view any content",
+    "edit any content",
+    "access media overview",
+    "use stages",
+];
+
+/// The id of an [`author`] whose account is on `site`, whose items only an
+/// account of the site may own. Made after the site, so removed before it.
+async fn author_on(app: &TestApp, site: Uuid) -> Uuid {
+    let (id, _) = author(app).await;
+    app.put_account_on_tenant(id, site).await;
+    id
+}
+
+/// An account of the test's own, holding [`AUTHOR`]. Made before the items it
+/// writes, so their cleanup runs first.
+async fn author(app: &TestApp) -> (Uuid, String) {
+    let (id, cookies) = common::user_holding(app, "k5b_author", &AUTHOR).await;
+    let db = app.db.clone();
+    common::defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM user_roles WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&db).await;
+        }
+    });
+    (id, cookies)
+}
+
+fn author_context(id: Uuid) -> UserContext {
+    UserContext::authenticated(id, AUTHOR.map(String::from).to_vec())
+}
+
+/// Have the published content item use the published media item, so the media
+/// rule opens the media item to whoever may view the content item: what makes
+/// a listing for an anonymous visitor a test of the kind and not of access.
+async fn use_the_media_item(app: &TestApp, seed: &Seed) {
+    sqlx::query(
+        "INSERT INTO item_reference \
+         (target_id, source_id, field, stage_id, source_live_published, tenant_id) \
+         SELECT $1, id, 'k5b', stage_id, TRUE, tenant_id FROM item WHERE id = $2",
+    )
+    .bind(seed.ids_of("media").0)
+    .bind(seed.ids_of("content").0)
+    .execute(&app.db)
+    .await
+    .expect("reference the media item");
+}
+
+/// The sitemap lists content alone, whatever the visitor could open.
+#[test]
+fn the_sitemap_lists_content_only() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let site = own_site(app).await;
+        let seed = seed_of(app, (site, Uuid::nil())).await;
+        use_the_media_item(app, &seed).await;
+        let response = on(
+            site,
+            trovato_kernel::routes::sitemap::chunk_xml(&app.state, 1, SITEMAP_SIZE),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            body.contains(&seed.ids_of("content").0.to_string()),
+            "{body}"
+        );
+        for kind in seed.non_content() {
+            let (live, draft) = seed.ids_of(kind);
+            for id in [live, draft] {
+                assert!(!body.contains(&id.to_string()), "{kind} is listed: {body}");
+            }
+        }
+        assert!(body.contains("<loc>"), "{body}");
+    });
+}
+
+/// The static search index, a file any visitor downloads, holds content alone:
+/// a media item the visitor may view through the content using it is not in it.
+#[test]
+fn the_static_search_index_holds_content_only() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        use_the_media_item(app, &seed).await;
+        let ids: Vec<Uuid> = seed
+            .ids
+            .iter()
+            .flat_map(|(_, live, draft)| [*live, *draft])
+            .collect();
+        let documents =
+            trovato_kernel::cron::indexable_documents_for(&app.db, app.state.items(), Some(&ids))
+                .await
+                .expect("read the documents");
+        let found: Vec<Uuid> = documents.iter().map(|d| d.id).collect();
+        assert_eq!(found, [seed.ids_of("content").0], "content alone");
+    });
+}
+
+/// A write to an item queues it for the static index when it is content, and
+/// so does a change to its type's search settings: read inside the writing
+/// transaction, which no drain sees into.
+#[test]
+fn the_static_index_queue_takes_content_only() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        for kind in KINDS {
+            let (live, _) = seed.ids_of(kind);
+            let expect = i64::from(kind == "content");
+            let mut tx = app.db.begin().await.unwrap();
+            let queued = async |tx: &mut sqlx::PgConnection| -> i64 {
+                sqlx::query_scalar("SELECT COUNT(*) FROM search_index_queue WHERE item_id = $1")
+                    .bind(live)
+                    .fetch_one(tx)
+                    .await
+                    .unwrap()
+            };
+            let clear = async |tx: &mut sqlx::PgConnection| {
+                sqlx::query("DELETE FROM search_index_queue WHERE item_id = $1")
+                    .bind(live)
+                    .execute(tx)
+                    .await
+                    .unwrap();
+            };
+            clear(&mut tx).await;
+            sqlx::query("UPDATE item SET title = title || ' edited' WHERE id = $1")
+                .bind(live)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(queued(&mut tx).await, expect, "{kind}: an update");
+            clear(&mut tx).await;
+            trovato_kernel::search::index_queue::enqueue_type(&mut *tx, seed.type_of(kind), "k5b")
+                .await
+                .expect("queue the type");
+            assert_eq!(queued(&mut tx).await, expect, "{kind}: its type");
+            clear(&mut tx).await;
+            // A new row, then the row's delete.
+            let new = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO item (id, type, title, status, author_id, created, changed, \
+                 stage_id, fields) VALUES ($1, $2, 'k5b new', 1, $3, 1, 1, $4, '{}'::jsonb)",
+            )
+            .bind(new)
+            .bind(seed.type_of(kind))
+            .bind(Uuid::nil())
+            .bind(LIVE_STAGE_ID)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            for (what, sql) in [
+                ("an insert", ""),
+                ("a delete", "DELETE FROM item WHERE id = $1"),
+            ] {
+                if !sql.is_empty() {
+                    sqlx::query("DELETE FROM search_index_queue WHERE item_id = $1")
+                        .bind(new)
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    sqlx::query(sql).bind(new).execute(&mut *tx).await.unwrap();
+                }
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM search_index_queue WHERE item_id = $1",
+                )
+                .bind(new)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                assert_eq!(n, expect, "{kind}: {what}");
+            }
+            tx.rollback().await.unwrap();
+        }
+    });
+}
+
+/// Search finds content alone for an anonymous visitor, an author and an
+/// administrator, in the results, the total and the types offered.
+#[test]
+fn search_finds_content_only_whoever_asks() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let site = own_site(app).await;
+        let writer = author_on(app, site).await;
+        let seed = seed_of(app, (site, writer)).await;
+        let ids: Vec<Uuid> = seed
+            .ids
+            .iter()
+            .flat_map(|(_, live, draft)| [*live, *draft])
+            .collect();
+        // Every kind has a vector here, so only the statement leaves one out.
+        sqlx::query(
+            "UPDATE item SET search_vector = to_tsvector('english', title) WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let (live, draft) = seed.ids_of("content");
+        let mut anonymous = UserContext::anonymous();
+        anonymous.permissions = vec!["access content".to_string()];
+        let administrator = UserContext::administrator(writer, vec!["administer site".to_string()]);
+        for (who, viewer, expect) in [
+            ("an anonymous visitor", anonymous, vec![live]),
+            ("an author", author_context(writer), vec![live, draft]),
+            ("an administrator", administrator, vec![live, draft]),
+        ] {
+            let (found, types) = on(site, async {
+                let visibility = app
+                    .state
+                    .items()
+                    .search_visibility(&viewer, &[LIVE_STAGE_ID])
+                    .await;
+                let search = app.state.search();
+                (
+                    search
+                        .search_unrecorded(&seed.stamp, &visibility, 50, 0)
+                        .await
+                        .expect("search"),
+                    search
+                        .filterable_types(&seed.stamp, &visibility)
+                        .await
+                        .expect("types"),
+                )
+            })
+            .await;
+            let mut got: Vec<Uuid> = found.results.iter().map(|r| r.id).collect();
+            got.sort();
+            assert_eq!(got, expect, "{who}: content alone");
+            assert_eq!(found.total, expect.len() as i64, "{who}: the total");
+            assert_eq!(types, [seed.type_of("content")], "{who}: the types");
+        }
+    });
+}
+
+/// The dashboard's own content panel, the count of unpublished items and the
+/// model's by author listing hold content alone, for an author and for an
+/// administrator; an anonymous visitor has no panel.
+#[test]
+fn the_dashboard_and_the_counts_hold_content_only() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let site = own_site(app).await;
+        let writer = author_on(app, site).await;
+        let seed = seed_of(app, (site, writer)).await;
+        on(site, async {
+            let state = &app.state;
+            for viewer in [
+                author_context(writer),
+                UserContext::administrator(writer, vec!["administer site".to_string()]),
+            ] {
+                let who = if viewer.is_admin() {
+                    "an administrator"
+                } else {
+                    "an author"
+                };
+                let panels = trovato_kernel::routes::admin_dashboard::panels(state, &viewer).await;
+                let own = panels
+                    .iter()
+                    .find(|p| p.key == "content")
+                    .unwrap_or_else(|| panic!("{who} has a content panel"));
+                let text = serde_json::to_string(own).unwrap();
+                only_content(&seed, &text, who, true);
+                assert_eq!(own.rows.len(), 2, "{who}: {text}");
+                assert_eq!(own.summary.count, Some(2), "{who}: the count: {text}");
+                assert_eq!(own.summary.args["unpublished"], "1", "{who}: {text}");
+
+                let line = trovato_kernel::routes::admin_nav::status_line(
+                    trovato_kernel::routes::admin_nav::Status::Unpublished,
+                    &viewer,
+                    state,
+                )
+                .await
+                .unwrap_or_else(|| panic!("{who} sees the unpublished count"));
+                assert_eq!(line.message.count, Some(1), "{who}: unpublished content");
+            }
+            let nobody =
+                trovato_kernel::routes::admin_dashboard::panels(state, &UserContext::anonymous())
+                    .await;
+            assert!(nobody.iter().all(|p| p.key != "content"));
+
+            let by_author = Item::list_by_author(state.db(), writer).await.unwrap();
+            let titles: Vec<&str> = by_author.iter().map(|i| i.title.as_str()).collect();
+            only_content(&seed, &titles.join("\n"), "list_by_author", true);
+            assert_eq!(by_author.len(), 2);
+            assert_eq!(Item::count_by_author(state.db(), writer).await.unwrap(), 2);
+        })
+        .await;
+    });
+}
+
+/// The report of images with no text alternative in rich text is about
+/// content; a media item's own text alternative has its section there.
+#[test]
+fn the_accessibility_report_lists_content_only() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        // The report shows the newest findings alone, so these are made newer
+        // than any another test leaves.
+        sqlx::query("UPDATE item SET changed = 32503680000 WHERE title LIKE '%' || $1")
+            .bind(&seed.stamp)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        for (_, live, draft) in &seed.ids {
+            for id in [live, draft] {
+                sqlx::query(
+                    "INSERT INTO item_accessibility (item_id, images_missing_alt) VALUES ($1, 3) \
+                     ON CONFLICT (item_id) DO UPDATE SET images_missing_alt = 3",
+                )
+                .bind(id)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            }
+        }
+        let cookies = admin_cookies(app).await;
+        let (status, html) = get_as(app, &cookies, "/admin/reports/accessibility").await;
+        assert_eq!(status, StatusCode::OK);
+        only_content(&seed, &html, "the accessibility report", true);
+    });
+}
+
+// -- autocomplete -------------------------------------------------------------
+
+/// The titles the autocomplete suggests for `query` (the address after `?`).
+async fn suggested(app: &TestApp, cookies: &str, query: &str) -> Vec<String> {
+    let uri = format!("/api/v1/items/autocomplete?{query}");
+    let (status, body) = get_as(app, cookies, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    page["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{uri}: {body}"))
+        .iter()
+        .map(|i| i["title"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The autocomplete suggests content alone, whoever asks and whatever type
+/// they name. A reference field whose declared target is a media or a tag
+/// type is still answered, for a viewer who may browse that kind.
+#[test]
+fn the_autocomplete_suggests_content_unless_a_field_targets_another_kind() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let (writer, author_cookies) = author(app).await;
+        let seed = seed_of(app, (DEFAULT_TENANT_ID, writer)).await;
+        use_the_media_item(app, &seed).await;
+        let admin_cookies = admin_cookies(app).await;
+        let (plain, plain_cookies) =
+            common::user_holding(app, "k5b_plain", &["access content"]).await;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM user_roles WHERE user_id = $1",
+                "DELETE FROM users WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(plain).execute(&db).await;
+            }
+        });
+        let viewers = [
+            ("an anonymous visitor", ""),
+            ("a member", plain_cookies.as_str()),
+            ("an author", author_cookies.as_str()),
+            ("an administrator", admin_cookies.as_str()),
+        ];
+        let live = |kind: &str| vec![seed.published(kind)];
+        for (who, cookies) in viewers {
+            for kind in KINDS {
+                let got =
+                    suggested(app, cookies, &format!("type={}&q=PUB", seed.type_of(kind))).await;
+                let expect = if kind == "content" {
+                    live("content")
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(got, expect, "{who}: type of kind {kind}, no field");
+            }
+        }
+
+        // A content type with one reference field per kind.
+        let holder = format!("k5b_ref_{}", &seed.stamp[seed.stamp.len() - 12..]);
+        forget_types(app, vec![holder.clone()]);
+        let fields: Vec<Value> = KINDS
+            .iter()
+            .map(|kind| {
+                json!({
+                    "field_name": format!("field_{kind}"),
+                    "field_type": { "RecordReference": seed.type_of(kind) },
+                    "label": kind,
+                })
+            })
+            .collect();
+        app.state
+            .content_types()
+            .replace(&holder, &holder, None, json!({ "fields": fields }))
+            .await
+            .expect("make the type");
+        let ask = |kind: &str, field: &str| {
+            format!(
+                "type={}&q=PUB&item_type={holder}&field={field}",
+                seed.type_of(kind)
+            )
+        };
+        for (who, cookies) in viewers {
+            for kind in KINDS {
+                let got = suggested(app, cookies, &ask(kind, &format!("field_{kind}"))).await;
+                let expect = match (kind, who) {
+                    ("content", _) => live(kind),
+                    // `access media overview` browses media, as the
+                    // administrator does; seeing one used is not browsing.
+                    ("media", "an author" | "an administrator") => live(kind),
+                    // The Kind step opens the rest to the administrator alone.
+                    (_, "an administrator") => live(kind),
+                    _ => Vec::new(),
+                };
+                assert_eq!(got, expect, "{who}: a field targeting kind {kind}");
+            }
+            // The field must target the type asked for.
+            for field in ["field_content", "field_tag", "no_such_field"] {
+                let got = suggested(app, cookies, &ask("media", field)).await;
+                assert!(got.is_empty(), "{who}: media through {field}: {got:?}");
+            }
+        }
+    });
+}
+
+// =============================================================================
+// `/item/{id}` of another kind (BG11 part 5b, decision 2)
+// =============================================================================
+
+/// [`get_as`] with the address the answer redirects to.
+async fn answer(app: &TestApp, cookies: &str, uri: &str) -> (StatusCode, String, String) {
+    let response = app
+        .request_with_cookies(Request::get(uri).body(Body::empty()).unwrap(), cookies)
+        .await;
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        location,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// An item that is not content has no page of its own: 404 to a visitor, an
+/// author and the administrator, published or not, and the answer says
+/// nothing a missing item's would not. (The seeded comment, tag and profile
+/// have no page to redirect to: no host, no term, the system account.)
+#[test]
+fn an_item_of_another_kind_has_no_page() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let (_, author_cookies) = author(app).await;
+        let seed = seed(app).await;
+        use_the_media_item(app, &seed).await;
+        let admin_cookies = admin_cookies(app).await;
+        for (who, cookies) in [
+            ("an anonymous visitor", ""),
+            ("an author", author_cookies.as_str()),
+            ("an administrator", admin_cookies.as_str()),
+        ] {
+            let missing = Uuid::now_v7();
+            let (status, _, nothing) = answer(app, cookies, &format!("/item/{missing}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            for kind in seed.non_content() {
+                let (live, draft) = seed.ids_of(kind);
+                for id in [live, draft] {
+                    let (status, location, body) =
+                        answer(app, cookies, &format!("/item/{id}")).await;
+                    assert_eq!(
+                        (status, location.as_str()),
+                        (StatusCode::NOT_FOUND, ""),
+                        "{who}: a {kind} item"
+                    );
+                    assert!(!body.contains(&seed.stamp), "{who}: {kind} is named");
+                    assert_eq!(
+                        body.contains("Item not found"),
+                        nothing.contains("Item not found"),
+                        "{who}: {kind} answers as a missing item does"
+                    );
+                }
+            }
+            let (status, _, body) =
+                answer(app, cookies, &format!("/item/{}", seed.ids_of("content").0)).await;
+            assert_eq!(status, StatusCode::OK, "{who}: content keeps its page");
+            assert!(body.contains(&seed.published("content")));
+        }
+    });
+}
+
+/// The JSON address returns a media item to whoever may see it, as before,
+/// and nobody a form item, nor a tag or profile with no page to go to.
+#[test]
+fn the_json_address_returns_media_and_no_other_kind() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let (_, author_cookies) = author(app).await;
+        let seed = seed(app).await;
+        let admin_cookies = admin_cookies(app).await;
+        for (who, cookies) in [
+            ("an anonymous visitor", ""),
+            ("an author", author_cookies.as_str()),
+            ("an administrator", admin_cookies.as_str()),
+        ] {
+            for kind in seed.non_content() {
+                let (live, draft) = seed.ids_of(kind);
+                for id in [live, draft] {
+                    let (status, _, body) =
+                        answer(app, cookies, &format!("/api/v1/item/{id}")).await;
+                    let expect = if kind == "media" && !cookies.is_empty() {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    };
+                    assert_eq!(status, expect, "{who}: a {kind} item: {body}");
+                }
+            }
+        }
+    });
+}
+
+/// The edit, delete and revision addresses of a media item keep working, and
+/// a save lands on a page that is there.
+#[test]
+fn a_media_items_edit_delete_and_revision_pages_keep_working() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        let cookies = admin_cookies(app).await;
+        let (media, _) = seed.ids_of("media");
+        // The seeded revision is the item's current one, as a save makes it.
+        sqlx::query(
+            "UPDATE item SET current_revision_id = \
+             (SELECT id FROM item_revision WHERE item_id = $1) WHERE id = $1",
+        )
+        .bind(media)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.items().invalidate(media);
+        for page in ["edit", "delete", "revisions"] {
+            let (status, _, body) = answer(app, &cookies, &format!("/item/{media}/{page}")).await;
+            assert_eq!(status, StatusCode::OK, "{page}: {body}");
+            assert!(
+                !body.contains(&format!(r#"href="/item/{media}""#)),
+                "{page} links to the page a media item no longer has"
+            );
+        }
+        // With no draft ahead, the latest version is the item's own, shown
+        // there: also to someone who may read the latest and not the history.
+        let (_, latest_only) = common::user_holding(
+            app,
+            "k5b_latest",
+            &[
+                "access content",
+                "access media overview",
+                "view latest version",
+            ],
+        )
+        .await;
+        let (status, _, _) = answer(app, &latest_only, &format!("/item/{media}/revisions")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "not the history");
+        for cookies in [&cookies, &latest_only] {
+            let (status, _, body) = answer(app, cookies, &format!("/item/{media}/latest")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains(&seed.published("media")), "{body}");
+            assert!(body.contains("This is the current version of"), "{body}");
+        }
+
+        let (_, _, html) = answer(app, &cookies, &format!("/item/{media}/edit")).await;
+        let form_id = format!("item_edit_{}", seed.type_of("media"));
+        let mut fields = common::form_fields(&html, &form_id);
+        for (name, value) in [("title", "k5b saved"), ("status", "1")] {
+            if !fields.contains(&format!("{name}=")) {
+                fields.push_str(&format!("&{name}={}", value.replace(' ', "+")));
+            }
+        }
+        let response = app
+            .request_with_cookies(
+                Request::post(format!("/item/{media}/edit"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(fields))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(status.is_redirection(), "the save: {status}");
+        let (status, _, _) = answer(app, &cookies, &location).await;
+        assert_eq!(status, StatusCode::OK, "the save lands on {location}");
+    });
+}
+
+/// A comment's address redirects to the comment's own while the viewer may
+/// read it, and is 404 to anyone who may not.
+#[test]
+fn a_comments_item_address_redirects_to_the_comment() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        app.ensure_plugin_enabled("trovato_comments").await;
+        let seed = seed(app).await;
+        let host = seed.ids_of("content").0;
+        sqlx::query("UPDATE item SET comment_mode = 'open' WHERE id = $1")
+            .bind(host)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(host);
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE host_id = $1")
+                .bind(host)
+                .execute(&pool)
+                .await;
+        });
+        let mut ids = Vec::new();
+        for status in [1, 0] {
+            let id = app
+                .state
+                .items()
+                .create_comment(
+                    trovato_kernel::content::comment_kind::NewComment {
+                        host_id: host,
+                        parent_id: None,
+                        subject: None,
+                        body: Some(format!("k5b {}", seed.stamp)),
+                        body_format: None,
+                    },
+                    &admin(),
+                )
+                .await
+                .expect("comment on the item")
+                .comment
+                .id;
+            app.state
+                .items()
+                .update_comment(
+                    id,
+                    trovato_kernel::content::comment_kind::CommentChange {
+                        status: Some(status),
+                        ..Default::default()
+                    },
+                    &admin(),
+                )
+                .await
+                .expect("set its status");
+            ids.push(id);
+        }
+        let cookies = admin_cookies(app).await;
+        let (public, held) = (ids[0], ids[1]);
+        for (who, cookies, id, seen) in [
+            ("an anonymous visitor", "", public, true),
+            ("an administrator", cookies.as_str(), public, true),
+            ("an anonymous visitor", "", held, false),
+            ("an administrator", cookies.as_str(), held, true),
+        ] {
+            for (from, to) in [
+                (format!("/item/{id}"), format!("/comment/{id}")),
+                (
+                    format!("/api/v1/item/{id}"),
+                    format!("/api/v1/comment/{id}"),
+                ),
+            ] {
+                let (status, location, body) = answer(app, cookies, &from).await;
+                let expect = if seen {
+                    (StatusCode::MOVED_PERMANENTLY, to.as_str())
+                } else {
+                    (StatusCode::NOT_FOUND, "")
+                };
+                assert_eq!((status, location.as_str()), expect, "{who}: {from}: {body}");
+            }
+        }
+    });
+}
+
+/// A profile's address redirects to its account's page and a tag's to the
+/// term's own page, for a viewer who may see the item (the administrator,
+/// until the kinds have rules of their own); 404 to anyone else.
+#[test]
+fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let (writer, author_cookies) = author(app).await;
+        let seed = seed_of(app, (DEFAULT_TENANT_ID, writer)).await;
+        let cookies = admin_cookies(app).await;
+
+        // A term of the tag item's id, in a category a route lists.
+        let (tag, _) = seed.ids_of("tag");
+        let category = format!("k5bc{}", &seed.stamp[seed.stamp.len() - 12..]);
+        sqlx::query("INSERT INTO category (id, label, hierarchy, weight) VALUES ($1, $1, 0, 0)")
+            .bind(&category)
+            .execute(&app.db)
+            .await
+            .expect("make a category");
+        let pool = app.db.clone();
+        let owned = category.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM category_tag WHERE category_id = $1",
+                "DELETE FROM category WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&owned).execute(&pool).await;
+            }
+        });
+        let slug = format!("slug-{category}");
+        sqlx::query(
+            "INSERT INTO category_tag (id, category_id, label, slug, weight, created, changed) \
+             VALUES ($1, $2, 'k5b term', $3, 0, 1, 1)",
+        )
+        .bind(tag)
+        .bind(&category)
+        .bind(&slug)
+        .execute(&app.db)
+        .await
+        .expect("make the term");
+
+        // Without a route, the term has no page.
+        let (status, _, _) = answer(app, &cookies, &format!("/item/{tag}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "a term with no page");
+
+        let query_id = format!("k5b_tag_{}", seed.stamp);
+        let mut query = gather_over_stamp(&seed, &query_id, None);
+        query.display.routes = serde_json::from_value(json!([{
+            "path": format!("/{category}/{{slug}}"),
+            "params": [{ "segment": "slug", "param": "topic", "tag_category": category }]
+        }]))
+        .expect("a route");
+        register(app, &query).await;
+
+        let (profile, _) = seed.ids_of("profile");
+        let term_page = format!("/{category}/{slug}");
+        let profile_page = format!("/user/{writer}");
+        for (from, to) in [
+            (format!("/item/{tag}"), &term_page),
+            (format!("/api/v1/item/{tag}"), &term_page),
+            (format!("/item/{profile}"), &profile_page),
+            (format!("/api/v1/item/{profile}"), &profile_page),
+        ] {
+            let (status, location, _) = answer(app, &cookies, &from).await;
+            assert_eq!(
+                (status, location.as_str()),
+                (StatusCode::MOVED_PERMANENTLY, to.as_str()),
+                "the administrator"
+            );
+            for (who, cookies) in [("a visitor", ""), ("its author", author_cookies.as_str())] {
+                let (status, location, _) = answer(app, cookies, &from).await;
+                assert_eq!(
+                    (status, location.as_str()),
+                    (StatusCode::NOT_FOUND, ""),
+                    "{who} learns nothing of {to}"
+                );
+            }
+        }
+
+        // An alias written straight to the table that names another host is
+        // not followed off the site.
+        sqlx::query(
+            "INSERT INTO url_alias (id, source, alias, language, stage_id, created) \
+             VALUES ($1, $2, '//evil.example' || $2, 'en', $3, 1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(&term_page)
+        .bind(LIVE_STAGE_ID)
+        .execute(&app.db)
+        .await
+        .expect("store the alias");
+        let (pool, owned) = (app.db.clone(), term_page.clone());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM url_alias WHERE source = $1")
+                .bind(&owned)
+                .execute(&pool)
+                .await;
+        });
+        for from in [format!("/item/{tag}"), format!("/api/v1/item/{tag}")] {
+            let (status, location, _) = answer(app, &cookies, &from).await;
+            assert_eq!(
+                (status, location.as_str()),
+                (StatusCode::NOT_FOUND, ""),
+                "{from}"
+            );
+        }
+    });
+}
+
+/// A logged miss on another kind's address stays logged: the page is still
+/// not there. Content's is cleared once the item is.
+#[test]
+fn a_logged_miss_on_another_kinds_address_is_not_resolved() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let seed = seed(app).await;
+        let paths: Vec<String> = seed
+            .ids
+            .iter()
+            .map(|(_, live, _)| format!("/item/{live}"))
+            .collect();
+        for path in &paths {
+            sqlx::query(
+                "INSERT INTO not_found_log (path, language, first_seen, last_seen) \
+                 VALUES ($1, 'en', 1, 1)",
+            )
+            .bind(path)
+            .execute(&app.db)
+            .await
+            .expect("log a miss");
+        }
+        let (pool, owned) = (app.db.clone(), paths.clone());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM not_found_log WHERE path = ANY($1)")
+                .bind(&owned)
+                .execute(&pool)
+                .await;
+        });
+        trovato_kernel::middleware::not_found_log::clear_resolved_among(&app.db, false, &paths)
+            .await
+            .expect("clear what resolves");
+        let mut left: Vec<String> =
+            sqlx::query_scalar("SELECT path FROM not_found_log WHERE path = ANY($1)")
+                .bind(&paths)
+                .fetch_all(&app.db)
+                .await
+                .unwrap();
+        left.sort();
+        let mut expect: Vec<String> = seed
+            .non_content()
+            .map(|kind| format!("/item/{}", seed.ids_of(kind).0))
+            .collect();
+        expect.sort();
+        assert_eq!(left, expect);
+    });
+}
+
+// =============================================================================
+// Stages (BG11 part 5b, decision 7)
+// =============================================================================
+
+fn update(title: Option<&str>, stage_id: Option<Uuid>) -> trovato_kernel::models::UpdateItem {
+    trovato_kernel::models::UpdateItem {
+        title: title.map(String::from),
+        status: None,
+        promote: None,
+        sticky: None,
+        fields: None,
+        log: None,
+        stage_id,
+        author_id: None,
+        created: None,
+    }
+}
+
+/// The one refusal, whatever the way of saving.
+fn live_only(kind: &str) -> String {
+    format!("{kind} items are Live only: a {kind} item cannot be saved in a stage or moved to one")
+}
+
+/// Only content is saved in a stage or moved to one. Every other kind is
+/// refused with a message that names it, and nothing is written; a media
+/// item's keeps the words it had.
+#[test]
+fn a_stage_takes_content_only() {
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let stage = common::create_test_stage(app, "k5b").await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM stage_item_revision WHERE stage_id = $1",
+                "DELETE FROM item WHERE stage_id = $1",
+                "DELETE FROM stage_config WHERE tag_id = $1",
+                "DELETE FROM category_tag WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+            }
+        });
+        let seed = seed(app).await;
+        let items = app.state.items();
+        // A comment item is one on a host, which stays on Live here.
+        let host = insert_item_of(
+            &app.db,
+            (DEFAULT_TENANT_ID, Uuid::nil()),
+            seed.type_of("content"),
+            "k5b host",
+            1,
+            0,
+        )
+        .await;
+        sqlx::query("UPDATE item SET comment_mode = 'open' WHERE id = $1")
+            .bind(host)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        let comment = items
+            .create_comment(
+                trovato_kernel::content::comment_kind::NewComment {
+                    host_id: host,
+                    parent_id: None,
+                    subject: None,
+                    body: Some("k5b in a stage".to_string()),
+                    body_format: None,
+                },
+                &admin(),
+            )
+            .await
+            .expect("comment on the host")
+            .comment
+            .id;
+        for kind in KINDS {
+            let live = match kind {
+                "comment" => comment,
+                _ => seed.ids_of(kind).0,
+            };
+            let edit = items
+                .update_in_stage(live, update(Some("staged"), None), stage, &admin())
+                .await;
+            let moved = items
+                .update(live, update(None, Some(stage)), &admin())
+                .await;
+            let created = items
+                .create(
+                    trovato_kernel::models::CreateItem {
+                        item_type: seed.type_of(kind).to_string(),
+                        title: format!("STAGED {kind} {}", seed.stamp),
+                        author_id: Uuid::nil(),
+                        status: Some(1),
+                        promote: Some(0),
+                        sticky: Some(0),
+                        fields: Some(json!({})),
+                        stage_id: Some(stage),
+                        language: Some("en".to_string()),
+                        log: None,
+                    },
+                    &admin(),
+                )
+                .await;
+            if kind == "content" {
+                edit.expect("content is edited in a stage");
+                moved.expect("content is moved to a stage");
+                created.expect("content is made in a stage");
+                continue;
+            }
+            let mut refusals = vec![
+                ("an edit", edit.map(|_| ()).expect_err(kind)),
+                ("a move", moved.map(|_| ()).expect_err(kind)),
+            ];
+            let created = created.map(|_| ()).expect_err(kind);
+            // A comment is refused before its stage: it names no host.
+            if kind != "comment" {
+                refusals.push(("a create", created));
+            }
+            for (what, error) in refusals {
+                let text = format!("{error:#}");
+                assert_eq!(text, live_only(kind), "{what}");
+            }
+            let (row, pending, made): (Uuid, i64, i64) = sqlx::query_as(
+                "SELECT stage_id, \
+                 (SELECT COUNT(*) FROM stage_item_revision WHERE item_id = $1), \
+                 (SELECT COUNT(*) FROM item WHERE type = $2 AND stage_id = $3) \
+                 FROM item WHERE id = $1",
+            )
+            .bind(live)
+            .bind(seed.type_of(kind))
+            .bind(stage)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                (row, pending, made),
+                (LIVE_STAGE_ID, 0, 0),
+                "{kind}: nothing was written"
+            );
+        }
+    });
+}
+
+/// `save-item` called by an administrator's plugin: the host's answer code.
+async fn plugin_saves(app: &TestApp, payload: &Value) -> i32 {
+    let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
+    let mut linker: wasmtime::Linker<trovato_kernel::plugin::PluginState> =
+        wasmtime::Linker::new(&engine);
+    trovato_kernel::host::register_all(&mut linker).unwrap();
+    let probe = QUERY_ITEMS_PROBE.replace("query-items", "save-item");
+    let module = wasmtime::Module::new(&engine, probe).unwrap();
+    let services =
+        RequestServices::for_background(app.db.clone(), None, None, reqwest::Client::new());
+    services.set_item_service(app.state.items());
+    let state = trovato_kernel::plugin::PluginState::with_db_policy(
+        RequestState::new(admin(), services),
+        "item_probe".to_string(),
+        Arc::new(trovato_kernel::plugin::DbPolicy::default()),
+        trovato_kernel::plugin::limits::ResourceLimits::default(),
+    );
+    let mut store = wasmtime::Store::new(&engine, state);
+    let instance = linker.instantiate_async(&mut store, &module).await.unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let payload = payload.to_string();
+    memory.write(&mut store, 0, payload.as_bytes()).unwrap();
+    let run = instance
+        .get_typed_func::<i32, i32>(&mut store, "run")
+        .unwrap();
+    run.call_async(&mut store, payload.len() as i32)
+        .await
+        .unwrap()
+}
+
+/// The refusal reaches whoever saved, by the tool behind the forms, the API
+/// and MCP, on both edit forms, over JSON and from a plugin; and a refused
+/// save changes nothing, the retention window that comes with it included.
+#[test]
+fn every_way_to_save_says_an_item_is_live_only() {
+    use trovato_kernel::tools::{Channel, Mode, Principal, ToolError};
+    run_test(async {
+        KIND_REGISTRY.hold_shared().await;
+        let app = shared_app().await;
+        let stage = common::create_test_stage(app, "k5b").await;
+        let machine_name: String =
+            sqlx::query_scalar("SELECT machine_name FROM stage_config WHERE tag_id = $1")
+                .bind(stage)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM stage_config WHERE tag_id = $1",
+                "DELETE FROM category_tag WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(stage).execute(&pool).await;
+            }
+        });
+        let seed = seed(app).await;
+        let cookies = admin_cookies(app).await;
+        let user: Uuid = sqlx::query_scalar(
+            "SELECT id FROM users WHERE name LIKE 'k5a_adm%' ORDER BY created DESC, id DESC LIMIT 1",
+        )
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+
+        for kind in ["media", "tag"] {
+            let (id, _) = seed.ids_of(kind);
+            // The tool: an edit in the stage, and a move that asks for a new
+            // retention window with it.
+            for input in [
+                json!({ "id": id, "title": "staged", "write_stage": stage }),
+                json!({ "id": id, "stage_id": stage, "retention_days": 30 }),
+            ] {
+                let refused = trovato_kernel::tools::invoke(
+                    &app.state,
+                    &Principal::session(user),
+                    Channel::Api,
+                    "item_update",
+                    input.clone(),
+                    Mode::Execute,
+                )
+                .await
+                .map(|out| out.into_value());
+                match refused {
+                    Err(ToolError::Conflict { message, .. }) => {
+                        assert_eq!(message, live_only(kind), "{input}");
+                    }
+                    other => panic!("{kind}: {input}: {other:?}"),
+                }
+            }
+            let code = plugin_saves(app, &json!({ "id": id, "stage": machine_name })).await;
+            assert_eq!(
+                code,
+                trovato_sdk::host_errors::ERR_ITEM_INVALID_FIELDS,
+                "{kind}: a plugin"
+            );
+        }
+
+        // The forms and the JSON body save in the stage the session is in.
+        let (media, _) = seed.ids_of("media");
+        let form_id = format!("item_edit_{}", seed.type_of("media"));
+        let mut posts = Vec::new();
+        for page in [
+            format!("/item/{media}/edit"),
+            format!("/admin/content/{media}/edit"),
+        ] {
+            let (status, _, html) = answer(app, &cookies, &page).await;
+            assert_eq!(status, StatusCode::OK, "{page}: {html}");
+            let mut fields = common::form_fields(&html, &form_id);
+            if !fields.contains("title=") {
+                fields.push_str("&title=staged");
+            }
+            posts.push((page, "application/x-www-form-urlencoded", fields));
+        }
+        let (_, _, html) = answer(app, &cookies, "/user/profile").await;
+        let at = html.find("csrf-token").expect("the page's token");
+        let token = html[at..]
+            .split("content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        let switch = Request::post("/admin/stage/switch")
+            .header("content-type", "application/json")
+            .header("x-csrf-token", &token)
+            .body(Body::from(json!({ "stage_id": stage }).to_string()))
+            .unwrap();
+        let switched = app.request_with_cookies(switch, &cookies).await.status();
+        assert_eq!(switched, StatusCode::OK, "the session is in the stage");
+        let (_, _, html) = answer(app, &cookies, "/user/profile").await;
+        let at = html.find("csrf-token").expect("the page's token");
+        let token = html[at..]
+            .split("content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        posts.push((
+            format!("/item/{media}/edit"),
+            "application/json",
+            json!({ "title": "staged" }).to_string(),
+        ));
+        for (page, content_type, body) in posts {
+            let request = Request::post(&page)
+                .header("content-type", content_type)
+                .header("x-csrf-token", &token)
+                .body(Body::from(body))
+                .unwrap();
+            let response = app.request_with_cookies(request, &cookies).await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(
+                status.is_client_error() || status == StatusCode::OK,
+                "{page} as {content_type}: {status}: {text}"
+            );
+            assert!(
+                text.contains(&live_only("media")),
+                "{page} as {content_type}: {status}: {text}"
+            );
+        }
+
+        for kind in ["media", "tag"] {
+            let (title, on, window, pending): (String, Uuid, Option<i32>, i64) = sqlx::query_as(
+                "SELECT title, stage_id, retention_days, \
+                 (SELECT COUNT(*) FROM stage_item_revision WHERE item_id = $1) \
+                 FROM item WHERE id = $1",
+            )
+            .bind(seed.ids_of(kind).0)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            assert_eq!(
+                (title, on, window, pending),
+                (seed.published(kind), LIVE_STAGE_ID, None, 0),
+                "{kind}: nothing was written"
+            );
+        }
     });
 }

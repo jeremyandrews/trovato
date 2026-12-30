@@ -1174,6 +1174,9 @@ fn comment() {
                 .unwrap();
         assert_eq!(queued, 1, "the measured request queued the notification");
         // The generated site is counted by another test: leave it as it was.
+        // The delete drops the site's cached items, so it holds the site: the
+        // turn `submit` took is over, and another test may be mid visit.
+        let alone = site.alone().await;
         site.app
             .state
             .comments()
@@ -1183,6 +1186,7 @@ fn comment() {
             )
             .await
             .unwrap();
+        drop(alone);
         check(&visit);
     });
 }
@@ -2660,7 +2664,7 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
             let id = query.query_id.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = gather.delete_query(&id).await;
             });
             app.state
@@ -2890,7 +2894,7 @@ fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
             let id = query.query_id.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = gather.delete_query(&id).await;
             });
             app.state
@@ -3103,7 +3107,7 @@ fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], route
         for query in &queries {
             let gather = std::sync::Arc::clone(app.state.gather());
             let id = query.query_id.clone();
-            common::defer_cleanup(move || async move {
+            common::perf::defer_cleanup_alone(move || async move {
                 let _ = gather.delete_query(&id).await;
             });
             app.state
@@ -3223,6 +3227,7 @@ fn generate_seeds_media_items_that_own_their_files() {
             tags: 2,
             users: 2,
             media: 50,
+            menu_links: 0,
             seed: 5,
             batch: 7,
             parallel: 2,

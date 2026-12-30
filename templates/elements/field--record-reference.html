@@ -4,7 +4,8 @@
   the image style the field's `settings.image_style` names, else the
   original, and any other file as a link named by its filename. An image with
   a caption or a credit is a figure whose `<figcaption>` holds them. An item
-  with no file the viewer may be served links to its page.
+  with no file the viewer may be served links to its page, and one that is not
+  content has no page (`url` is null), so its title stands alone.
 
   Context: `field_name`, `label`, `image_style`, and `refs`, each
   `{id, title, type, url, files, image, caption, credit}`; see
@@ -18,7 +19,8 @@
 {%- else %}<a href="{{ file.url }}" type="{{ file.mime }}">{{ file.filename }}</a>
 {%- endif %}{% endfor %}
 {%- if captioned %}<figcaption>{% if ref.caption %}{{ ref.caption | safe }}{# SAFE: the caption went through its text format's filter pipeline when the entry was built #} {% endif %}{% if ref.credit %}<span class="media__credit">{{ ref.credit }}</span>{% endif %}</figcaption></figure>{% endif %}
-{%- else %}<a href="{{ ref.url }}">{{ ref.title }}</a>
+{%- elif ref.url %}<a href="{{ ref.url }}">{{ ref.title }}</a>
+{%- else %}{{ ref.title }}
 {%- endif -%}
 </div>
 {%- endfor %}

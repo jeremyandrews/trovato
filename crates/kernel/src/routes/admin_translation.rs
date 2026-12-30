@@ -466,7 +466,7 @@ async fn translatable_item(
     user_ctx: &crate::tap::UserContext,
     id: Uuid,
 ) -> Result<Item, Response> {
-    let Some(item) = state.items().load(id).await.ok().flatten() else {
+    let Some(item) = state.items().load_shown(id).await.ok().flatten() else {
         return Err(render_not_found());
     };
     if !state
@@ -583,7 +583,7 @@ async fn translation_save(
     let permitted = crate::content::submission::permitted_text_formats(&user_ctx);
     let mut fields = serde_json::Map::new();
     let mut format_errors = Vec::new();
-    // A translated link keeps the original's address and tab setting; only its
+    // A translated link keeps the original's address (or item) and tab setting; only its
     // title is the translator's, from the box named for it.
     let link_boxes: Vec<(String, String)> = content_type
         .iter()
@@ -593,7 +593,9 @@ async fn translation_save(
         .collect();
     for (name, title_box) in &link_boxes {
         let title = posted.get(title_box).unwrap_or_default().trim();
-        let Some(original) = item.fields.get(name).filter(|v| v.get("uri").is_some()) else {
+        let Some(original) = item.fields.get(name).filter(|v| {
+            v.get("uri").is_some() || crate::content::field_value::link_target(v).is_some()
+        }) else {
             continue;
         };
         if title.is_empty() {
@@ -859,7 +861,7 @@ async fn refuse_in_stage(
     // land on Live because a lookup failed.
     let message = match super::helpers::write_stage(state, user_ctx, session).await {
         Ok(None) => return None,
-        Ok(Some(stage)) => match state.items().load(id).await {
+        Ok(Some(stage)) => match state.items().load_shown(id).await {
             Ok(Some(item)) if item.stage_id == stage => return None,
             Ok(None) => return None,
             Ok(Some(_)) => {

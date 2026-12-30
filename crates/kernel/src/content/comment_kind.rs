@@ -59,7 +59,7 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
-use super::item_checks::Titles;
+use super::item_checks::{LinkTargets, Titles};
 use super::item_service::ItemService;
 use super::kind::{COMMENT_CODE, COMMENT_KIND};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
@@ -495,11 +495,14 @@ struct Held {
 }
 
 /// Hold the host's row, so that it is not deleted before the caller commits.
-/// `None` when the site has no such item. It may be on any stage: one moved
+/// `None` when the site has no such item, or it is one nobody comments on (a
+/// comment, a menu link). It may be on any stage: one moved
 /// off Live keeps its comments.
 async fn hold_host(conn: &mut PgConnection, host: Uuid) -> Result<Option<Held>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT stage_id, tenant_id FROM item WHERE id = $1 AND kind <> 1{} FOR KEY SHARE",
+        "SELECT stage_id, tenant_id FROM item WHERE id = $1 AND kind NOT IN (1, {}){} \
+         FOR KEY SHARE",
+        super::kind::MENU_LINK_CODE,
         crate::tenant_scope::sql_filter("tenant_id")
     )))
     .bind(host)
@@ -1552,7 +1555,7 @@ impl ItemService {
     ) -> Result<CommentItem> {
         Self::refuse_if_too_deep()?;
         let pool = &self.inner.pool;
-        let host = match self.load(new.host_id).await? {
+        let host = match self.load_shown(new.host_id).await? {
             Some(host)
                 if host.kind != COMMENT_CODE && self.check_access(&host, "view", user).await? =>
             {
@@ -1610,7 +1613,7 @@ impl ItemService {
     ) -> Result<CommentItem> {
         Self::refuse_if_too_deep()?;
         let Some(host) = self
-            .load(new.host_id)
+            .load_shown(new.host_id)
             .await?
             .filter(|h| h.kind != COMMENT_CODE)
         else {
@@ -1658,6 +1661,7 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
+                LinkTargets::Now,
             )
             .await;
         match checked {
@@ -1697,6 +1701,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
+                LinkTargets::Now,
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -1728,6 +1733,7 @@ impl ItemService {
                     status: None,
                     stored_status: None,
                 },
+                LinkTargets::Now,
             )
             .await?;
         if kind.as_deref() != Some(COMMENT_KIND) {
@@ -1806,7 +1812,7 @@ impl ItemService {
             None,
             None,
             None,
-            Some((host, &key)),
+            Some(crate::models::item::Place::Host(host, &key)),
         )
         .await?;
         if seen && status.is_visible() {
@@ -1966,10 +1972,7 @@ impl ItemService {
         let Some(item) = self.comment_to_write(id, Some("edit"), user).await? else {
             return Ok(None);
         };
-        let elsewhere = |to: Option<Uuid>| to.is_some_and(|to| to != LIVE_STAGE_ID);
-        if elsewhere(stage) || elsewhere(input.stage_id) {
-            return Err(CommentRefused::LiveOnly.into());
-        }
+        self.refuse_stage(&item, stage, input.stage_id).await?;
         if input.author_id.is_some_and(|a| a != item.author_id)
             || input.created.is_some_and(|c| c != item.created)
         {
@@ -2085,6 +2088,7 @@ impl ItemService {
                     status: input.status,
                     stored_status: Some(item.status),
                 },
+                LinkTargets::Now,
             )
             .await?;
         let refs = input.fields.is_some().then_some(&refs);
@@ -2369,7 +2373,9 @@ impl ItemService {
     }
 
     /// Send a comment to one of the comment taps, as a comment of the
-    /// `comment` table is sent.
+    /// `comment` table is sent, and to the item tap of the same moment for
+    /// the plugins that hear of comment items ([`super::item_taps`]), as the
+    /// item it is.
     async fn dispatch_comment_tap(
         &self,
         tap: &str,
@@ -2378,6 +2384,20 @@ impl ItemService {
     ) -> Result<()> {
         let json = serde_json::to_string(comment).context("serialize comment")?;
         self.dispatch_write_tap(tap, &json, user).await;
+        let item_tap = match tap {
+            "tap_comment_insert" => "tap_item_insert",
+            "tap_comment_update" => "tap_item_update",
+            "tap_comment_delete" => "tap_item_delete",
+            _ => return Ok(()),
+        };
+        // The item is read only when a plugin hears of comments.
+        if self.kind_heard(item_tap, COMMENT_CODE).await.is_some()
+            && let Some(item) = self.load(comment.id).await?
+        {
+            let json = serde_json::to_string(&item).context("serialize a comment's item")?;
+            self.dispatch_item_tap(item_tap, COMMENT_CODE, &json, user)
+                .await;
+        }
         Ok(())
     }
 

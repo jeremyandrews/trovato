@@ -729,14 +729,15 @@ impl FormBuilder {
                 let mut element = FormElement::widget("record_reference")
                     .attribute("data-target-type", target_type.clone())
                     .attribute("data-display", display)
-                    .attribute("data-placeholder", placeholder);
+                    .attribute("data-placeholder", placeholder)
+                    // The field being filled in: what lets a search answer
+                    // with items of the target type when it is not content.
+                    .attribute("data-item-type", self.content_type.machine_name.clone())
+                    .attribute("data-field", field.field_name.clone());
                 // A term search is decided per field: which field of which
                 // type, on which item, and — for a field limited to the item's
                 // owner — the form's owner field. The widget sends these.
                 if target_type == "category_term" {
-                    element = element
-                        .attribute("data-item-type", self.content_type.machine_name.clone())
-                        .attribute("data-field", field.field_name.clone());
                     if let Some(item_id) = self.item_id {
                         element = element.attribute("data-item", item_id.to_string());
                     }

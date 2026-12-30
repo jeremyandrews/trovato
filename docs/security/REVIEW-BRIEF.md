@@ -102,20 +102,30 @@ plugin importing an interface it did not declare fails to load
 (`runtime.rs:867-882`), which is a stronger position than a per call check
 because an undeclared import cannot be reached at all.
 
-*Note for the reviewer:* manifest parsing validates only interface name
-spelling against a known list. `db_tables` entries are not validated, not even
-as SQL identifiers.
-
 **The `db_tables` allowlist.** The effective set is the union of tables the
 plugin's own migrations create and the manifest's explicit `db_tables`, derived
-once at load (`db_policy.rs:147-171`).
+once at load (`DbPolicy::derive`).
 
-*There is no prefix rule.* `check_table` (`db_policy.rs:177-186`) is exact
-string membership. Nothing restricts a plugin to tables named after itself and
-nothing refuses a kernel table. The project records the consequence at BL-105:
-declaring the kernel's `users` table in `db_tables` is refused by no policy and
-hands the plugin every column. That row is explicitly placed in the scope of
-this review.
+*The kernel's tables are closed (B365).* Every table and view the kernel's
+migrations make (`plugin/kernel_tables.rs`, compared with a freshly migrated
+database by `plugin_kernel_tables_test`) and every `pg_`, `_sqlx` and
+`information_schema` name is refused, in structured calls and in raw SQL. A
+manifest that declares one does not load. The single exceptions are the entries
+of `EXCEPTIONS` in `db_policy.rs`, each one plugin, one table, read or write. A
+table of another plugin is not closed by this rule: raw SQL reaches it, and a
+structured call does once the manifest declares it.
+
+*Raw SQL calls only listed functions (B365).* `host/sql_functions.rs` holds the
+list and finds the calls: in the statement's own text, where a call is always a
+name before `(` or after a dot, as well as in the parser's tree. No listed
+function runs SQL text, reads a file, changes the session or reads a table,
+sequence or setting by name; `plugin_raw_functions_test` compares each with
+`pg_proc`. The functions a migration, an administrator or an extension added are
+read at start (`OtherFunctions`), and a name PostgreSQL would call one of them for
+is refused. One made by hand while the server runs is known from the next start.
+On a site's own host the scoped statement is printed from the parser's tree, so
+`sql_scope` reads what it printed again and refuses a statement that does not come
+back the same, and the guard judges the printed text too.
 
 **`raw_sql` and the `query-raw` read only guard.** `host/db.rs:42-75`. The
 guard is `is_read_only`, which takes the first whitespace delimited token after
@@ -983,7 +993,7 @@ v0.102.0. A reviewer who needs it should ask for that repository.
 | G-USER-API-NO-ADMIN-BYPASS (BL-33) | Medium | `current-user-has-permission` ignored `administer site`, so a plugin's own check disagreed with every kernel route | **fixed** (#96) `7ef8c15` |
 | G-TWO-WRITER-NO-CONTRACT (BL-28) | Medium | The db allowlist is per table, so no manifest can say a column belongs to another writer, and `raw_sql` reaches any table the role can | **open**, class post |
 | G-ITEM-API-BYPASSES-ITEM-SERVICE (BL-25) | High, residual | `save-item` and `delete-item` call the model directly, so a plugin's item write fires no taps and **runs no access check** | **partly fixed**, otherwise open |
-| BL-105 | | A plugin reaches the kernel's `users` table by declaring it in `db_tables`, which no policy refuses | **open**, class post, explicitly placed in this review's scope |
+| BL-105 | | A plugin reaches the kernel's `users` table by declaring it in `db_tables`, which no policy refuses | **fixed** (B365): the manifest is refused at load |
 | BL-117 | | The admin sidebar lists screens a delegated role gets 403 on | **fixed** (B71 Part 6) |
 | Site report #8 | | The login page's inline script is blocked by the kernel's own CSP, so passkey sign in does not work on a default install | fixed at `73a9160` after the report |
 | Site report #1 | | Static assets rate limited as API calls at 100/min per IP; behind a proxy every visitor shares one bucket | addressed in part by `bfaee27` |

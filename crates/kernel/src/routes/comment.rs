@@ -404,7 +404,7 @@ async fn list_item_comments(
     // Verify item exists and is viewable by this user (FR-8 Story 3.3): comments
     // on an item the viewer cannot see must not leak. Denied access returns 404
     // (same as missing) so item existence is not disclosed.
-    let item = state.items().load(item_id).await.map_err(|e| {
+    let item = state.items().load_shown(item_id).await.map_err(|e| {
         tracing::error!(error = %e, "failed to load item");
         AppError::with_status(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
     })?;
@@ -712,7 +712,7 @@ async fn create_comment_inner(
     // Verify item exists (used for notification below)
     let item = state
         .items()
-        .load(item_id)
+        .load_shown(item_id)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "failed to load item");
@@ -1545,7 +1545,7 @@ async fn viewable_item(
     item_id: Uuid,
 ) -> Result<PageTarget, axum::response::Response> {
     use crate::routes::helpers::{render_not_found, render_server_error};
-    let item = match state.items().load(item_id).await {
+    let item = match state.items().load_shown(item_id).await {
         Ok(Some(item)) => item,
         Ok(None) => return Err(render_not_found()),
         Err(e) => {
@@ -1563,6 +1563,18 @@ async fn viewable_item(
     }
     let item_path = item_path_for(state, item.id).await;
     Ok(PageTarget { item, item_path })
+}
+
+/// Whether the comment pages, and the comment JSON API, show `viewer` the
+/// comment `id`: `trovato_comments` is enabled, and the comment is one they
+/// may see on an item they may see. What another address asks before it sends
+/// the viewer there.
+pub(crate) async fn opens_for(
+    state: &AppState,
+    viewer: &crate::tap::UserContext,
+    id: Uuid,
+) -> bool {
+    state.is_plugin_enabled("trovato_comments") && viewable_comment(state, viewer, id).await.is_ok()
 }
 
 /// Load a comment the viewer may see on an item they may see.

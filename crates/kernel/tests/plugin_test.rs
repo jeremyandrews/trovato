@@ -1141,6 +1141,7 @@ fn dependency_resolution_no_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1160,6 +1161,7 @@ fn dependency_resolution_no_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1190,6 +1192,7 @@ fn dependency_resolution_with_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1209,6 +1212,7 @@ fn dependency_resolution_with_deps() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1243,6 +1247,7 @@ fn dependency_resolution_circular() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1262,6 +1267,7 @@ fn dependency_resolution_circular() {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         },
     );
@@ -1369,6 +1375,7 @@ fn db_probe_state(plugin: &str) -> PluginState {
         slots: Default::default(),
         config: Default::default(),
         vocabulary_owners: Vec::new(),
+        item_tap_kinds: Vec::new(),
         access: Default::default(),
     };
     let policy = DbPolicy::derive(&info, &dir);
@@ -1524,6 +1531,7 @@ async fn raw_probe_state(plugin: &str) -> PluginState {
         slots: Default::default(),
         config: Default::default(),
         vocabulary_owners: Vec::new(),
+        item_tap_kinds: Vec::new(),
         access: Default::default(),
     };
     let policy = DbPolicy::derive(&info, Path::new("/nonexistent"));
@@ -1554,12 +1562,17 @@ async fn raw_probe_state(plugin: &str) -> PluginState {
 /// Run one raw-SQL probe through the real `host::register_all` linker against a
 /// live pool, returning the host function's code.
 async fn run_raw_probe(wat: &str) -> i32 {
+    run_raw_probe_as("rawsql_probe", wat).await
+}
+
+/// [`run_raw_probe`] as the plugin `name`, with the tables open to it.
+async fn run_raw_probe_as(name: &str, wat: &str) -> i32 {
     let engine = Engine::new(&wasmtime::Config::new()).unwrap();
     let mut linker: Linker<PluginState> = Linker::new(&engine);
     host::register_all(&mut linker).expect("register host functions");
 
     let module = Module::new(&engine, wat).expect("compile raw-SQL probe WAT");
-    let mut store = Store::new(&engine, raw_probe_state("rawsql_probe").await);
+    let mut store = Store::new(&engine, raw_probe_state(name).await);
     let instance = linker
         .instantiate_async(&mut store, &module)
         .await
@@ -1712,8 +1725,8 @@ async fn execute_raw_cannot_change_the_session() {
 
 /// The database control, on its own.
 ///
-/// `SELECT nextval(...)` is a read to the parser and a write to the server. The
-/// guard allows it; the `BEGIN READ ONLY` transaction is what refuses it. This
+/// A `SELECT` from a view that calls `nextval` is a read to the parser and a
+/// write to the server. The guard allows it; the `BEGIN READ ONLY` transaction is what refuses it. This
 /// is the test that would still fail the attack if the parser were wrong, which
 /// is the whole reason the transaction is there.
 #[tokio::test]
@@ -1726,21 +1739,31 @@ async fn a_read_that_writes_is_stopped_by_the_read_only_transaction() {
     .execute(&pool)
     .await
     .expect("create sequence");
+    let view = format!("{seq}_view");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE VIEW {view} AS SELECT nextval('{seq}') AS n"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create view");
     let before: i64 =
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT last_value FROM {seq}")))
             .fetch_one(&pool)
             .await
             .expect("read sequence");
 
-    // The parser is happy with this one: it is a SELECT of a function call, and
-    // the function is not on the denylist.
+    // The parser is happy with this one: it is a SELECT from a view, and what
+    // the view calls is not in the statement.
     assert!(
-        trovato_kernel::host::sql_guard::check_query_raw(&format!("SELECT nextval('{seq}')"))
-            .is_ok(),
+        trovato_kernel::host::sql_guard::check_query_raw(
+            &format!("SELECT n FROM {view}"),
+            &raw_probe_state("rawsql_probe").await.db_policy
+        )
+        .is_ok(),
         "the parser must accept this, or the test is not testing the transaction"
     );
 
-    let code = run_raw_probe(&query_raw_wat(&format!("SELECT nextval('{seq}')"))).await;
+    let code = run_raw_probe(&query_raw_wat(&format!("SELECT n FROM {view}"))).await;
     assert_eq!(
         code,
         trovato_sdk::host_errors::ERR_SQL_FAILED,
@@ -1754,7 +1777,7 @@ async fn a_read_that_writes_is_stopped_by_the_read_only_transaction() {
             .expect("read sequence");
     assert_eq!(before, after, "the sequence must not have advanced");
 
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SEQUENCE {seq}")))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SEQUENCE {seq} CASCADE")))
         .execute(&pool)
         .await
         .ok();
@@ -1795,7 +1818,7 @@ async fn the_scheduled_publishing_update_still_publishes_an_item() {
          AND (fields->>'field_publish_on') ~ '^[0-9]+$' \
          AND (fields->>'field_publish_on')::bigint <= {now}"
     );
-    let affected = run_raw_probe(&execute_raw_wat(&sql)).await;
+    let affected = run_raw_probe_as("trovato_scheduled_publishing", &execute_raw_wat(&sql)).await;
     assert_eq!(affected, 1, "the publish UPDATE must still affect its row");
 
     let status: i16 = sqlx::query_scalar("SELECT status FROM item WHERE id = $1")

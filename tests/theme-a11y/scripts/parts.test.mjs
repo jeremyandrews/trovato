@@ -43,6 +43,14 @@ test('a test is known by its titles from the spec file down', () => {
   assert.ok(tests.some((path) => path.join('/') === 'lead.spec.mjs/the lead/images off/390'));
 });
 
+test('a test is named with its project where the configuration has projects', () => {
+  const both = { title: 'a', tests: [{ projectName: 'light' }, { projectName: 'dark' }] };
+  assert.deepEqual(testsOf({ suites: [{ title: 'axe.spec.mjs', specs: [both] }] }), [
+    ['[light] › axe.spec.mjs', 'a'],
+    ['[dark] › axe.spec.mjs', 'a'],
+  ]);
+});
+
 test('tests that share their settings stay in one group, with one settings cost', () => {
   const groups = groupsOf(tests, costs);
   assert.deepEqual(groups.map(({ file, describe, tests, cost }) => [file, describe, tests.length, cost]), [

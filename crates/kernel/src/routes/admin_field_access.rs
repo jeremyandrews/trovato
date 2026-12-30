@@ -12,6 +12,11 @@
 //! backed by a plugin variable would put a security rule behind a plugin that
 //! is off by default.
 //!
+//! Whoever may administer the type on this host opens it
+//! (`services::type_admin`). On a site's own host that is that site's own types
+//! only, and the columns are that site's own roles, without `owner` and
+//! `system` ([`roles_with_grants`], B660).
+//!
 //! The save is the tool `field_access_set` (`tools::content_type_ops`, B624a),
 //! called through [`web_tool::run`](super::web_tool::run): this file parses the
 //! form, shows the rules' problems at their boxes ([`access_problems`], the
@@ -35,13 +40,13 @@ use serde::Serialize;
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use super::admin_content_type::require_type_admin;
 use super::admin_form::{self, FieldError};
 use super::flash;
-use super::helpers::{
-    render_admin_template, render_not_found, render_server_error, require_permission,
-};
+use super::helpers::{render_admin_template, render_not_found, render_server_error};
 use crate::content::submission::PostedForm;
 use crate::form::Form as PipelineForm;
+use crate::services::people;
 use crate::state::AppState;
 use crate::tools::content_type_ops::{
     AccessProblem, AccessRule, AccessRules, FIELD_ACCESS_SET, FieldAccessRule, FieldAccessSetInput,
@@ -61,6 +66,16 @@ fn anyone_name(field: &str, op: &str) -> String {
 
 fn role_name(role: Uuid, field: &str, op: &str) -> String {
     format!("role__{role}__{field}__{op}")
+}
+
+/// Whether the form ticks a box of a role that is none of `roles`: one of the
+/// network or of another site, or one deleted since the page was opened.
+fn names_another_role(posted: &PostedForm, roles: &[RoleGrants]) -> bool {
+    posted.0.iter().any(|(name, _)| {
+        name.strip_prefix("role__")
+            .and_then(|rest| rest.split("__").next())
+            .is_some_and(|id| !roles.iter().any(|r| r.id.to_string() == id))
+    })
 }
 
 /// The element id of the box named `name`: one rule for the box and for the
@@ -319,6 +334,7 @@ async fn render(
     context.insert("summary", &summary);
     context.insert("errors", errors);
     context.insert("form", &form_html);
+    context.insert("on_site", &people::site().is_some());
     context.insert("form_id", FORM_ID);
     context.insert(
         "path",
@@ -338,7 +354,7 @@ async fn show(
     session: Session,
     Path(type_name): Path<String>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -376,7 +392,7 @@ async fn save(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "administer site").await {
+    let user = match require_type_admin(&state, &session, Some(&type_name)).await {
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
@@ -403,7 +419,12 @@ async fn save(
     // at its box rather than in one message.
     let editor = super::helpers::user_context_for(&state, &user).await;
     let found = access_problems(&type_name, fields, &roles, &choices, &before, &editor);
-    let errors = problems(fields, &roles, &found);
+    let mut errors = problems(fields, &roles, &found);
+    // Dropped in silence, such a box would leave its row to fewer people than
+    // the form says. The network's screen has always ignored one.
+    if people::site().is_some() && names_another_role(&posted, &roles) {
+        errors.push(FieldError::form("There is no such role on this site."));
+    }
     let refuse = |errors: Vec<FieldError>| {
         let (state, session, user, type_name, choices, roles) =
             (&state, &session, &user, &type_name, &choices, &roles);

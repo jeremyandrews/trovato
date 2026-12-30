@@ -2290,7 +2290,8 @@ fn a_refused_parent_leaves_the_hierarchy_as_it_was() {
 
 /// A gather over a shared table (redirects) joining tags reaches only the
 /// request's site's tags; and a network wide definition run directly on a
-/// site host is refused.
+/// site host is refused. The redirect is on the network and on site A, as a
+/// gather over redirects on A's host lists A's alone; both name B's tag.
 #[test]
 fn a_gather_from_a_shared_table_joins_only_this_sites_tags() {
     run_test(async {
@@ -2308,19 +2309,24 @@ fn a_gather_from_a_shared_table_joins_only_this_sites_tags() {
             .await
             .expect("B's tag slug");
         let source = format!("/{}", b.marker);
-        sqlx::query("INSERT INTO redirect (source, destination) VALUES ($1, $2)")
-            .bind(&source)
-            .bind(&slug)
-            .execute(&app.db)
-            .await
-            .expect("seed a redirect");
-        let db = app.db.clone();
+        let (db, seeded) = (app.db.clone(), source.clone());
         defer_cleanup(move || async move {
             let _ = sqlx::query("DELETE FROM redirect WHERE source = $1")
-                .bind(&source)
+                .bind(&seeded)
                 .execute(&db)
                 .await;
         });
+        for tenant in [trovato_kernel::models::tenant::DEFAULT_TENANT_ID, tenant_a] {
+            sqlx::query(
+                "INSERT INTO redirect (source, destination, tenant_id) VALUES ($1, $2, $3)",
+            )
+            .bind(&source)
+            .bind(&slug)
+            .bind(tenant)
+            .execute(&app.db)
+            .await
+            .expect("seed a redirect");
+        }
         let definition: trovato_kernel::gather::QueryDefinition = serde_json::from_value(json!({
             "base_table": "redirect",
             "stage_aware": false,
@@ -2328,6 +2334,13 @@ fn a_gather_from_a_shared_table_joins_only_this_sites_tags() {
                 { "field_name": "source", "table_alias": null, "label": null },
                 { "field_name": "label", "table_alias": "t", "label": "tag_label" }
             ],
+            // This test's rows alone, however many redirects there are.
+            "filters": [{
+                "exposed": false,
+                "field": "source",
+                "operator": "equals",
+                "value": source
+            }],
             "relationships": [{
                 "name": "t",
                 "target_table": "category_tag",
@@ -2375,7 +2388,7 @@ fn a_gather_from_a_shared_table_joins_only_this_sites_tags() {
             network_host: false,
         };
         match tenant_scope::scope(on_a, run(definition.clone())).await {
-            Ok(rows) if !rows.contains(&format!("{} tag", b.marker)) => {}
+            Ok(rows) if rows.contains(&source) && !rows.contains(&format!("{} tag", b.marker)) => {}
             other => failures.push(format!("the join on site A: {other:?}")),
         }
 

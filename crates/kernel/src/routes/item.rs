@@ -349,9 +349,18 @@ pub(crate) fn write_error(e: anyhow::Error, context: &'static str) -> AppError {
     if let Some(invalid) = e.downcast_ref::<crate::content::PageBuilderInvalid>() {
         return page_builder_invalid(invalid);
     }
-    // A media item saved in a stage, or moved to one: the client's to fix.
-    if let Some(refused) = e.downcast_ref::<crate::content::media::MediaLiveOnly>() {
+    // An item that is not content saved in a stage, or moved to one: the
+    // client's to fix.
+    if let Some(refused) = e.downcast_ref::<crate::content::kind::LiveOnly>() {
         return AppError::conflict(refused.to_string());
+    }
+    if let Some(refused) = e.downcast_ref::<crate::content::menu_link_kind::MenuLinkRefused>() {
+        return match refused {
+            crate::content::menu_link_kind::MenuLinkRefused::Denied => {
+                AppError::forbidden(refused.to_string())
+            }
+            _ => AppError::conflict(refused.to_string()),
+        };
     }
     // A value the one field check refused (a constraint, cardinality, a tag
     // outside the field's category) is the client's to fix: 422, naming each
@@ -556,7 +565,87 @@ pub(crate) async fn field_modes_for(
         .collect()
 }
 
+/// Which address of `/item/{id}` was asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemAddress {
+    /// The page.
+    Page,
+    /// The JSON resource under `/api/v1`.
+    Json,
+}
+
+/// Where an item that is not content is shown, when it has an address of its
+/// own there and `viewer` may see both the item and that address: a comment's
+/// permalink, a tag's page, a profile's account. A comment alone has a JSON
+/// resource of its own, which its JSON address answers with. `None` is a 404
+/// for every other case, so the answer never tells a kept item from none.
+async fn own_address(
+    state: &AppState,
+    viewer: &UserContext,
+    item: &Item,
+    asked: ItemAddress,
+) -> Option<String> {
+    use crate::content::kind;
+    let kind = kind::name_of(state.db(), item.kind).await.ok().flatten()?;
+    if !matches!(
+        &*kind,
+        kind::COMMENT_KIND | kind::TAG_KIND | kind::PROFILE_KIND
+    ) || !state
+        .items()
+        .check_access(item, "view", viewer)
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let prefix = crate::i18n::request_language_prefix();
+    match (&*kind, asked) {
+        (kind::COMMENT_KIND, _) => {
+            if !super::comment::opens_for(state, viewer, item.id).await {
+                return None;
+            }
+            Some(match asked {
+                ItemAddress::Page => format!("{prefix}/comment/{}", item.id),
+                ItemAddress::Json => format!("/api/v1/comment/{}", item.id),
+            })
+        }
+        (kind::TAG_KIND, _) => {
+            let language =
+                crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+            match state.gather().term_page(item.id, &language).await {
+                // An alias written straight to the table may name another
+                // host; the site is not left for it.
+                Ok(page) => page
+                    .filter(|page| super::helpers::is_local_path(page))
+                    .map(|page| format!("{prefix}{page}")),
+                Err(e) => {
+                    tracing::warn!(item_id = %item.id, error = %e, "a tag's page could not be read");
+                    None
+                }
+            }
+        }
+        // A profile item is its account's: they share the author.
+        (kind::PROFILE_KIND, _) => super::user_profile::opens_for(state, viewer, item.author_id)
+            .await
+            .then(|| format!("{prefix}/user/{}", item.author_id)),
+        _ => None,
+    }
+}
+
+/// A permanent redirect to `address`.
+fn moved_to(address: String) -> Response {
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(axum::http::header::LOCATION, address)],
+    )
+        .into_response()
+}
+
 /// View an item.
+///
+/// `/item/{id}` is content's address. An item of another kind answers 404, or
+/// redirects to its own address when it has one the viewer may open
+/// ([`own_address`]).
 async fn view_item(
     State(state): State<AppState>,
     Extension(lang): Extension<ResolvedLanguage>,
@@ -578,8 +667,23 @@ async fn view_item(
         None => super::helpers::viewer_stage(&state, &user, &session).await,
     };
 
-    // Load item with view tap invocation
-    let (mut item, render_outputs) = match state.items().load_for_view_in(id, &user, stage).await {
+    // Load the item, then its view tap. One of another kind goes no further
+    // than its own address, so no plugin hears of a view that is not there.
+    let viewed = match state.items().load_in_stage(id, stage).await {
+        Ok(Some(item)) if item.kind != crate::content::kind::CONTENT_CODE => {
+            return match own_address(&state, &user, &item, ItemAddress::Page).await {
+                Some(address) => Ok(moved_to(address)),
+                None => Err(AppError::with_status(
+                    StatusCode::NOT_FOUND,
+                    "Item not found",
+                )),
+            };
+        }
+        Ok(Some(item)) => state.items().view_loaded(item, &user).await,
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let (mut item, render_outputs) = match viewed {
         Ok(Some(data)) => data,
         Ok(None) => {
             return Err(AppError::with_status(
@@ -626,11 +730,7 @@ async fn view_item(
         if let Some(address) =
             super::comment::numbered_page(&state, &item, asked, thread_place, query).await
         {
-            return Ok((
-                StatusCode::MOVED_PERMANENTLY,
-                [(axum::http::header::LOCATION, address)],
-            )
-                .into_response());
+            return Ok(moved_to(address));
         }
     }
 
@@ -666,6 +766,20 @@ async fn view_item(
         .get(&item.item_type)
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
+
+    // A link to an item becomes one to the address it has now, or goes when the
+    // viewer may not see it: the templates read `item.fields` too.
+    if let Some(settled) = crate::display::link_targets::settled(
+        &state,
+        &user,
+        &item.fields,
+        &content_type_fields,
+        &active_language,
+    )
+    .await
+    {
+        item.fields = settled;
+    }
 
     // Resolve the File and RecordReference fields once: the referenced items
     // this viewer may view, and every file of the page and of those items the
@@ -1337,7 +1451,9 @@ fn referenced_item_entry(
         "id": item.id,
         "title": item.title,
         "type": item.item_type,
-        "url": format!("/item/{}", item.id),
+        // Null for an item with no page of its own: a media item, a tag.
+        "url": (item.kind == crate::content::kind::CONTENT_CODE)
+            .then(|| format!("/item/{}", item.id)),
         "files": entries,
         "image": image,
         "caption": caption,
@@ -1689,11 +1805,13 @@ fn check_json_fields(
 }
 
 /// Where a browser lands after saving an item through a form: the item's own
-/// page, at its alias when it has one, with `message` (`{type}` and `{title}`
-/// filled in) shown there. Drupal lands on the saved post the same way.
+/// page, at its alias when it has one ([`super::helpers::item_landing`]), with
+/// `message` (`{type}` and `{title}` filled in) shown there. Drupal lands on
+/// the saved post the same way.
 pub(crate) async fn saved_landing(
     state: &AppState,
     session: &Session,
+    viewer: &UserContext,
     content_type: &trovato_sdk::types::ContentTypeDefinition,
     item: &crate::models::Item,
     message: &'static str,
@@ -1702,7 +1820,8 @@ pub(crate) async fn saved_landing(
         .arg("type", content_type.label.clone())
         .arg("title", item.title.clone());
     super::flash::set(session, super::flash::Level::Status, msg).await;
-    axum::response::Redirect::to(&super::helpers::item_path(state, item.id).await).into_response()
+    axum::response::Redirect::to(&super::helpers::item_landing(state, viewer, item.id).await)
+        .into_response()
 }
 
 /// Create a new item.
@@ -1831,6 +1950,7 @@ async fn create_item(
         return Ok(saved_landing(
             &state,
             &session,
+            &user,
             &content_type,
             &item,
             "{type} {title} has been created.",
@@ -1951,7 +2071,7 @@ async fn locked_by_other_inner(state: &AppState, user: &UserContext, item_id: Uu
     if lock.user_id == user.id {
         return None;
     }
-    let item = state.items().load(item_id).await.ok().flatten()?;
+    let item = state.items().load_shown(item_id).await.ok().flatten()?;
     if !state
         .items()
         .check_access(&item, "edit", user)
@@ -2235,6 +2355,7 @@ async fn update_item(
                 return Ok(saved_landing(
                     &state,
                     &session,
+                    &user,
                     &content_type,
                     &item,
                     "{type} {title} has been updated.",
@@ -2285,7 +2406,7 @@ async fn item_for_delete(
 ) -> Result<(UserContext, crate::models::Item), Response> {
     let user = super::helpers::require_login(state, session).await?;
     let viewer = super::helpers::user_context_for(state, &user).await;
-    let Some(item) = state.items().load(id).await.ok().flatten() else {
+    let Some(item) = state.items().load_shown(id).await.ok().flatten() else {
         return Err(super::helpers::render_not_found());
     };
     let items = state.items();
@@ -2336,7 +2457,7 @@ async fn render_item_delete_page(
     item: &crate::models::Item,
     errors: &[crate::form::ValidationError],
 ) -> Response {
-    let item_path = super::helpers::item_path(state, item.id).await;
+    let item_path = super::helpers::item_landing(state, viewer, item.id).await;
     let form = item_delete_form(item, &item_path);
     let form_html = match super::admin_form::render_as(state, session, viewer, form, errors).await {
         Ok(html) => html,
@@ -2440,7 +2561,7 @@ async fn delete_item(
         Err(crate::tools::ToolError::NotFound { .. }) => {
             // The tool hides an item the caller may not delete as not found;
             // this route has always told that (403, or 401 signed out) apart.
-            if state.items().load(id).await.ok().flatten().is_some() {
+            if state.items().load_shown(id).await.ok().flatten().is_some() {
                 Err(super::helpers::refusal_for(&user, "Access denied"))
             } else {
                 Err(AppError::not_found_id("item", id))
@@ -2695,6 +2816,10 @@ async fn list_revisions(
     context.insert("path", &format!("/item/{id}/revisions"));
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
+    context.insert(
+        "item_has_page",
+        &(item.kind == crate::content::kind::CONTENT_CODE),
+    );
     context.insert("revisions", &rev_data);
     context.insert("revert_form", &revert_form);
     context.insert("revert_form_id", REVERT_FORM_ID);
@@ -2769,6 +2894,10 @@ async fn preview_revision(
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
     context.insert(
+        "item_has_page",
+        &(item.kind == crate::content::kind::CONTENT_CODE),
+    );
+    context.insert(
         "revision",
         &revision_summary(
             revision,
@@ -2801,6 +2930,8 @@ async fn preview_revision(
 /// access, `view revisions` or `view latest version` reads it; anyone else who
 /// may view the item is refused, and one who may not gets 404. With no draft
 /// ahead, the item itself is the latest version, and the page redirects there.
+/// An item that is not content has no page, so its current version is shown
+/// here, to everyone who may read the latest.
 async fn latest_version(
     State(state): State<AppState>,
     session: Session,
@@ -2809,7 +2940,7 @@ async fn latest_version(
     let viewer = get_user_context(&session, &state).await;
     let items = state.items();
     let item = items
-        .load(id)
+        .load_shown(id)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found("Item"))?;
@@ -2831,12 +2962,21 @@ async fn latest_version(
             "You may not read the latest version of this item.",
         ));
     }
-    let Some(mut revision) = items
+    let draft = items
         .latest_version(&item, &viewer)
         .await
-        .map_err(|e| AppError::internal_ctx(e, "load the latest version"))?
-    else {
-        return Ok(Redirect::to(&format!("/item/{id}")).into_response());
+        .map_err(|e| AppError::internal_ctx(e, "load the latest version"))?;
+    let ahead = draft.is_some();
+    let mut revision = match (draft, item.current_revision_id) {
+        (Some(draft), _) => draft,
+        (None, _) if item.kind == crate::content::kind::CONTENT_CODE => {
+            return Ok(Redirect::to(&format!("/item/{id}")).into_response());
+        }
+        (None, Some(current)) => Item::get_revision(state.db(), current)
+            .await
+            .map_err(|e| AppError::internal_ctx(e, "load the current version"))?
+            .ok_or_else(|| AppError::not_found("Item"))?,
+        (None, None) => return Err(AppError::not_found("Item")),
     };
 
     let content_type_fields = state
@@ -2892,6 +3032,10 @@ async fn latest_version(
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
     context.insert(
+        "item_has_page",
+        &(item.kind == crate::content::kind::CONTENT_CODE),
+    );
+    context.insert(
         "revision",
         &revision_summary(
             &revision,
@@ -2901,7 +3045,11 @@ async fn latest_version(
         ),
     );
     context.insert("current_revision_id", &item.current_revision_id);
-    context.insert("latest_state", &latest_state);
+    // Set only for a draft: what the page says of it is not true of the
+    // current version.
+    if ahead {
+        context.insert("latest_state", &latest_state);
+    }
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),
@@ -2980,6 +3128,10 @@ async fn compare_revisions(
     context.insert("path", &format!("/item/{id}/revisions/compare"));
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
+    context.insert(
+        "item_has_page",
+        &(item.kind == crate::content::kind::CONTENT_CODE),
+    );
     context.insert(
         "from",
         &revision_summary(from, &authors, item.current_revision_id, workflow.as_ref()),
@@ -3151,6 +3303,10 @@ async fn confirm_delete_revision(
     context.insert("path", &path);
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
+    context.insert(
+        "item_has_page",
+        &(item.kind == crate::content::kind::CONTENT_CODE),
+    );
     context.insert("revision", &summary);
     context.insert("form", &form_html);
 
@@ -3273,12 +3429,16 @@ async fn list_items_by_type(
 /// Get a single item by ID (JSON API).
 ///
 /// GET /api/v1/item/{id}?include=author
+///
+/// A content item, or a media item to whoever may see it. A comment redirects
+/// to its own resource, a tag and a profile to their pages ([`own_address`]);
+/// any other kind is a 404.
 async fn get_item_api(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<Uuid>,
     Query(query): Query<GetItemQuery>,
-) -> Result<Json<ItemApiResponse>, AppError> {
+) -> Result<Response, AppError> {
     // Load item through the shared access-aware seam (FR-8 Story 3.3): enforces
     // item-level access (absent ⇒ 404) and drops fields this viewer may not see.
     let user = get_user_context(&session, &state).await;
@@ -3286,10 +3446,31 @@ async fn get_item_api(
     let stage = super::helpers::viewer_stage(&state, &user, &session).await;
     let item = state
         .items()
-        .load_for_view_filtered_in(id, &user, "view", stage)
+        .load_in_stage(id, stage)
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
+    if item.kind != crate::content::kind::CONTENT_CODE
+        && item.kind != crate::content::kind::MEDIA_CODE
+    {
+        return match own_address(&state, &user, &item, ItemAddress::Json).await {
+            Some(address) => Ok(moved_to(address)),
+            None => Err(AppError::not_found_id("item", id)),
+        };
+    }
+    let mut item = state
+        .items()
+        .filter_loaded(item, &user, "view")
+        .await
+        .map_err(|e| AppError::internal_ctx(e, "load item"))?
+        .ok_or_else(|| AppError::not_found_id("item", id))?;
+    crate::display::link_targets::settle_items(
+        &state,
+        &user,
+        std::slice::from_mut(&mut item),
+        &state.default_language(),
+    )
+    .await;
 
     // Check if we should include author
     let include_author = query
@@ -3318,7 +3499,8 @@ async fn get_item_api(
         fields: item.fields,
         stage_id: item.stage_id,
         item_group_id: item.item_group_id,
-    }))
+    })
+    .into_response())
 }
 
 /// List items with filtering and pagination (JSON API).
@@ -3377,10 +3559,17 @@ async fn list_items_api(
     // (accurate access-aware totals for those are the gather over-fetch
     // layer's concern, Story 3.4).
     let page_len = items.len();
-    let items = state
+    let mut items = state
         .items()
         .filter_page_for_view(items, &user, "view", page_len)
         .await;
+    crate::display::link_targets::settle_items(
+        &state,
+        &user,
+        &mut items,
+        &state.default_language(),
+    )
+    .await;
 
     // Optionally load authors
     let mut author_cache: std::collections::HashMap<Uuid, AuthorResponse> =
@@ -3542,6 +3731,15 @@ mod tests {
         let value = json!({"field_file": id.to_string()});
         let entry = referenced_item_entry(&media("Title", value), &media_fields(), &files);
         assert_eq!(entry["image"]["alt"], "Title");
+    }
+
+    #[test]
+    fn a_referenced_item_that_is_not_content_has_no_url() {
+        let mut item = media("Title", json!({}));
+        item.kind = crate::content::kind::MEDIA_CODE;
+        let entry = referenced_item_entry(&item, &media_fields(), &PageFiles::default());
+        assert!(entry["url"].is_null(), "{entry}");
+        assert_eq!(entry["title"], "Title");
     }
 
     #[test]

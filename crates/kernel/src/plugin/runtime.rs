@@ -659,6 +659,26 @@ impl PluginRuntime {
     /// `(PluginInfo, plugin_dir_path)`. Useful for CLI commands and startup
     /// status sync.
     pub async fn discover_plugins_in(plugins_dir: &Path) -> HashMap<String, (PluginInfo, PathBuf)> {
+        Self::discover_parsed_by(plugins_dir, PluginInfo::parse).await
+    }
+
+    /// The plugins in `plugins_dirs` as an uninstall sees them: also the ones
+    /// that do not load because their manifest names a table closed to plugins.
+    pub(crate) async fn discover_to_uninstall(
+        plugins_dirs: &[PathBuf],
+    ) -> HashMap<String, (PluginInfo, PathBuf)> {
+        let mut discovered = HashMap::new();
+        for dir in plugins_dirs {
+            discovered.extend(Self::discover_parsed_by(dir, PluginInfo::parse_to_uninstall).await);
+        }
+        discovered
+    }
+
+    /// The plugins in one directory whose manifest `parse` accepts.
+    async fn discover_parsed_by(
+        plugins_dir: &Path,
+        parse: fn(&Path) -> Result<PluginInfo>,
+    ) -> HashMap<String, (PluginInfo, PathBuf)> {
         let mut discovered = HashMap::new();
 
         if !plugins_dir.exists() {
@@ -723,7 +743,7 @@ impl PluginRuntime {
                 }
             };
 
-            match PluginInfo::parse(&info_path) {
+            match parse(&info_path) {
                 Ok(info) => {
                     let name = info.name.clone();
                     discovered.insert(name, (info, plugin_dir));
@@ -748,6 +768,45 @@ impl PluginRuntime {
                 .await
                 .context("plugin compilation task panicked")??;
         Ok(compiled)
+    }
+
+    /// Drop every loaded plugin whose `item_tap_kinds` names a kind this site
+    /// does not have, recording why ([`Self::load_errors`]): called by every
+    /// process that loads plugins, before the taps are registered. Reads the
+    /// `item_kind` registry only when a loaded plugin names a kind.
+    ///
+    /// # Errors
+    ///
+    /// When the registry cannot be read.
+    pub async fn refuse_unknown_item_kinds(&mut self, pool: &sqlx::PgPool) -> Result<()> {
+        if self
+            .plugins
+            .values()
+            .all(|p| p.info.item_tap_kinds.is_empty())
+        {
+            return Ok(());
+        }
+        let registered = crate::content::kind::all_names(pool)
+            .await
+            .context("failed to read the item kinds")?;
+        let mut refused: Vec<PluginLoadError> = self
+            .plugins
+            .iter()
+            .filter_map(|(name, plugin)| {
+                let error = plugin.info.check_item_tap_kinds(&registered).err()?;
+                Some(PluginLoadError {
+                    plugin: name.clone(),
+                    error: format!("{error:#}"),
+                })
+            })
+            .collect();
+        refused.sort_by(|a, b| a.plugin.cmp(&b.plugin));
+        for refusal in refused {
+            warn!(plugin = %refusal.plugin, error = %refusal.error, "failed to load plugin, skipping");
+            self.plugins.remove(&refusal.plugin);
+            self.load_errors.push(refusal);
+        }
+        Ok(())
     }
 
     /// Load only plugins whose names are in the enabled set.

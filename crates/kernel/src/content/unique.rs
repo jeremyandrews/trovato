@@ -168,6 +168,12 @@ fn lower_form(text: &str) -> String {
 /// The normalized form of one value of a field of `field_type`, or `None`
 /// when it holds nothing.
 fn normalized(field_type: &FieldType, case_insensitive: bool, value: &Value) -> Option<String> {
+    // No address starts so (`field_value::is_valid_link_uri`).
+    if matches!(field_type, FieldType::Link)
+        && let Some(id) = crate::content::field_value::link_target(value)
+    {
+        return Some(format!("item:{id}"));
+    }
     let inner = match field_type {
         FieldType::Link => value.get("uri")?,
         _ => value.get("value").unwrap_or(value),

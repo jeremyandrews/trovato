@@ -6,12 +6,14 @@ Two kinds of model of Trovato live here:
   drain, model checked by `scripts/tla-check.sh` (B405).
 - The rest of this directory: Lean 4 models of the item access rule (B400a),
   of the edge cache headers (B400h), of Gather paging and the field filter
-  (B400b) and of the permission model and token scopes (B400c), with proofs of
-  what they guarantee. This README is about those; the edge cache model, the
-  Gather model and the permission model each have their own section,
+  (B400b), of the permission model and token scopes (B400c) and of stage
+  publishing (B400f), with proofs of what they guarantee. This README is about
+  those; the edge cache model, the Gather model, the permission model and the
+  publish model each have their own section,
   [The edge cache headers](#the-edge-cache-headers-b400h),
-  [Gather paging and the field filter](#gather-paging-and-the-field-filter-b400b) and
-  [The permission model and token scopes](#the-permission-model-and-token-scopes-b400c).
+  [Gather paging and the field filter](#gather-paging-and-the-field-filter-b400b),
+  [The permission model and token scopes](#the-permission-model-and-token-scopes-b400c) and
+  [Publishing a stage](#publishing-a-stage-b400f).
 
 ## What is modeled
 
@@ -20,7 +22,8 @@ viewer may view, update or delete an item. It is a pure function of
 `AccessFacts`, a sequence of steps where the first that decides is the
 answer: the administrator bypass, the item's kind (BG11 part 6: an item of any
 kind but content is decided by its kind's rule alone: a media item by the
-media rule of BG15 part 4, a comment by the comment rule of BG11 part 8, every
+media rule of BG15 part 4, a comment by the comment rule of BG11 part 8, a menu
+link by the menu link rule of BG15 part 18, every
 other kind denied until its rule lands), the stage, group rules, the published fast path, the plugins'
 `tap_item_access` answers, and the site role permissions. An item's kind is its
 code (`item.kind`), an `Int` in the model; content is 0.
@@ -45,8 +48,9 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    reaches only a published item; `GrantUnpublished` reaches any (B411).
 2. **Internal stages** (`anonymous_never_on_internal_stage`). The anonymous
    visitor is denied every operation on an item on an Internal stage: by the
-   stage step on content, by the media rule's or the comment rule's own stage
-   step on a media item or a comment, by the Kind step on any other kind.
+   stage step on content, by the media rule's, the comment rule's or the menu
+   link rule's own stage step on an item of theirs, by the Kind step on any
+   other kind.
 3. **Unpublished items** (`unpublished_view`). Viewing an unpublished item is
    never decided by the published fast path, and is allowed exactly when one
    of six steps decides it with its condition holding: the bypass (the
@@ -120,21 +124,23 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
    corollaries hold unchanged.
 
 8. **The Kind step** (`non_content_denied`, BG11 part 6). Every item of a kind
-   but content, media and comment is denied, at the Kind step, to every viewer but the
+   but content, media, comment and menu link is denied, at the Kind step, to every viewer but the
    administrator: whatever they hold, no role grant for content (`view any
    content`, `edit any content`, `{op} any {type}`), no plugin, no group and no
    stage reaches it, and the background principal is no exception. So a form
    submission is never visible to a viewer without a grant on its form, the
-   administrator aside (no kind but media and comment has a grant yet). Its corollary
+   administrator aside (no kind but media, comment and menu link has a grant yet). Its corollary
    (`allowed_only_admin_or_content`): whatever is allowed is the
-   administrator's, a content item's, a media item's or a comment's; and on a content item
+   administrator's, a content item's, a media item's, a comment's or a menu
+   link's; and on a content item
    the Kind step decides nothing (`content_passes_the_kind_step`), so theorems
    1 to 7 are about content as they were. Where one of them speaks of every
-   kind, it states the media rule's and the comment rule's cases too: default
-   deny lists the media and the comment grants, the Internal stage theorem holds
-   for a media item and a comment by their rules' own stage steps,
-   `unpublished_view` adds the media rule and the comment rule as a seventh and
-   an eighth way in, and `private_groups` is about items neither rule decides
+   kind, it states the media rule's, the comment rule's and the menu link rule's
+   cases too: default
+   deny lists their grants, the Internal stage theorem holds
+   for an item of theirs by their rules' own stage steps,
+   `unpublished_view` adds the three rules as a seventh, an eighth and a ninth
+   way in, and `private_groups` is about items none of them decides
    (a comment in a private group is hidden with the item it is on, theorem 10).
 9. **The media rule** (BG15 part 4). A media item is decided by the media rule
    alone (`media_decided_by_its_rule`); it is visible only to the
@@ -161,6 +167,19 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
     plugin (`comment_view_ignores_plugins`). More grants never take a comment
     away either (`more_grants_never_deny`). Whether the viewer may view the item
     is a fact the kernel gathers, not a thing the model proves.
+11. **The menu link rule** (BG15 part 18). A menu link is decided by the menu
+    link rule alone (`link_decided_by_its_rule`). It is visible only to the
+    administrator, a holder of the permission the link names
+    (`menu_permission`, the one that changes the menus of its site), or a viewer
+    who may follow it (`target_viewable`) when it is enabled
+    (`link_visible_only_if`), and on a stage the viewer may read those facts are
+    enough (`link_visible_when`). Only the holder of that permission and the
+    administrator change it (`link_changed_only_by_menu_editors`), and a link of
+    another site, which names no permission, is closed to everybody but the
+    administrator (`link_of_another_site_is_closed`). No content grant, plugin
+    answer, group standing or authorship reaches it
+    (`no_content_grant_reaches_a_link`). Which permission that is, and whether
+    the viewer may follow the link, are facts the kernel gathers.
 
 Determinism and totality need no theorem: the model is a total Lean function
 with nothing partial in it.
@@ -508,6 +527,9 @@ modeled: only the step from scope to permissions.
   may view, a view of a published comment (`CommentPublished`) or of their own
   to its signed in author (`CommentOwn` on a view), or a plugin granted another
   operation on a comment that no plugin denies (`CommentPluginGrant`), or the
+  menu link rule granted the holder of the permission the link names, which one
+  of the principal's roles grants within its token's scope (`LinkAdminister`),
+  or a view of an enabled link to who may follow it (`LinkFollow`), or the
   step that allowed read a site permission
   (`stepReads`: `access content` for the published fast path, a `ROLE_GRANTS`
   permission for the role steps, `view own unpublished content` for its step,
@@ -524,7 +546,8 @@ modeled: only the step from scope to permissions.
   site configured for the anonymous role, and it is nobody's author
   (`anonymous_access_only_by_configured`).
   Group role grants, plugin grants, the media rule's use by a viewable
-  item and the comment rule's published comment on a viewable item are configured outside the site role table and are not narrowed by a token's scope inside the access rule; the
+  item, the comment rule's published comment on a viewable item and the menu
+  link rule's view of a link the viewer may follow are configured outside the site role table and are not narrowed by a token's scope inside the access rule; the
   tool invoker refuses writes to a token without `content:write`
   (`tools::invoke`), which is not modeled here.
 
@@ -575,6 +598,142 @@ grant, the background principal by an any grant, a token holder by a role
 grant, and the rest) and compares each with the oracle, so every run covers
 them whatever its case count.
 
+## Publishing a stage (B400f)
+
+### What is modeled
+
+`plan_publish` in `crates/kernel/src/stage/plan.rs` decides a stage publish: from
+a snapshot of the stage, of Live and of the other stages, and a resolution
+(Cancel, skip all, overwrite all, or a choice per entity), it makes the
+conflicts and either a cancel or the ordered writes.
+[`docs/design/stage-workflow.md`](../docs/design/stage-workflow.md) section 9
+says why it decides as it does.
+
+`Trovato/StagePublish.lean` mirrors it function for function under the Rust
+names: the conflicts, what each resolution skips, the item whose deletion is
+held for a skipped alias or menu link, the rows that go with a deleted item and
+the ones that stay with a kept one, and the menu links that move once what they
+hang under has. A `Uuid` is its 128 bit number, with the text the kernel writes
+for it, as paths and conflict keys are text; `item_of_path` is modeled with
+every form it reads. A `BTreeSet` is an ordered list without repeats. A
+conflict's label, which only a person reads, is left out.
+
+`apply` then runs the steps, one after another, over a small database: items
+(stage and revision), aliases (stage, site, path and source) and menu links
+(stage, site, path and parent). Each step does what `execute_steps` does to
+those rows, a deleted menu link handing its children to its own parent
+included (`MenuLink::delete_in`). The rows a step writes that refer to none of
+these (claims, the search queue, deletion records) are not modeled, nor are
+config and categories, which a publish never plans.
+
+### What is assumed of the starting state
+
+Three theorems speak of the database a publish starts from, so each names what
+it takes for granted, and `the_assumptions_are_met` shows a state that meets
+all of it.
+
+- **The snapshot is what the database holds** (`Reads`): every row of the stage
+  and only those, the Live aliases and menu links of the items it deletes, the
+  links above its own. That is what `load_snapshot` and `load_live`
+  (`crates/kernel/src/stage/execute.rs`) read, under the locks that keep it so
+  until the commit.
+- **The menu is a tree, and a link's parent is on Live or on the link's own
+  stage** (`MenuRules`). The constraint trigger `menu_link_parent` (migration
+  `20270101000854_menu_link_parent_rule`) enforces it for every writer. Data
+  from before that migration may break it; the plan then holds the links back,
+  which the differential test covers, and the theorems say nothing of it.
+- **A row is one row** (`Storable`): on one stage, read once, with an alias path
+  that starts with a slash (`normalize_path` in
+  `crates/kernel/src/models/url_alias.rs`), and a stage records the deletion of
+  a Live alias or menu link only, never of one of its own rows
+  (`crates/kernel/src/stage/undo.rs`, the one writer of those records).
+
+### What is proven
+
+`Trovato/StagePublishReferences.lean`:
+
+1. **Reference order** (`every_reference_is_written_first`). Whenever a step
+   runs, what it refers to is already there. The item a moved alias leads to is
+   on Live; so is the item a moved menu link leads to, no alias the link leads
+   through still waits on the stage, and the link hangs at the top level or under a
+   link on Live, after the deletes have handed it on. The item of a published
+   revision is on Live. `steps_run_in_phase_order` says it of the phases: all
+   items before all aliases and menu links.
+2. **No dangling reference** (`a_publish_leaves_nothing_dangling`). After any
+   publish, with any resolution, a Live alias or menu link leads to an item on
+   Live, unless it already led nowhere before; and the menu is still a tree
+   whose Live links hang under Live ones. So a site whose references all lead
+   somewhere stays one (`a_publish_keeps_references_closed`). A menu link may
+   lead through an alias: when its page is deleted the link goes too, unless
+   another Live alias of that path still serves it
+   (`no_menu_link_outlives_its_alias`). Not covered: a stage that deletes only
+   the alias, not the page, leaves a menu link through it, as deleting an alias
+   by hand does. The link then leads to an address nothing serves.
+
+`Trovato/StagePublishTheorems.lean`:
+
+3. **Cancel** (`cancel_writes_nothing`). With any conflict, Cancel has no steps,
+   and nothing else ever cancels.
+4. **Skip** (`skip_writes_nothing`). No step writes a skipped item, alias or menu
+   link, nor what leads to one (`LeftAlone`): a staged alias of a skipped item, a
+   staged menu link to a skipped item or through a staged alias that stays, and
+   every Live alias and menu link of an item whose deletion is skipped, whether
+   or not the stage recorded their deletion too. An item is skipped too when the
+   plan holds its deletion back for a skipped alias or menu link (`Skipped`,
+   which reads it from the plan's own conflicts). Nor does anything move under a
+   menu link that stays (`nothing_moves_under_a_link_that_stays`), and a menu
+   link through an alias whose own deletion is skipped goes only by its own
+   record (`a_skipped_alias_deletion_keeps_its_links`). Two things are changes
+   of their own and may still be written: the recorded deletion of a Live alias
+   or menu link whose item the stage only edits, and the deletion of a link
+   under a skipped one, when that link's own page is deleted. What is left alone
+   keeps every column (`what_is_left_alone_stays_as_it_was`, in
+   `StagePublishReferences.lean`), with one exception: when the publish deletes
+   the parent of a menu link that stays, the link hangs under the nearest link
+   above it that stays, or at the top level, as after any menu link delete.
+5. **Conflicts are complete** (`every_change_elsewhere_is_reported`). An item, an
+   alias path or a config entity the stage changes and another stage changes
+   too is reported, and so is one that changed on Live after it was staged: an
+   item with a pending revision or a recorded deletion, a recorded deletion of
+   an alias or menu link, and config. **And sound**
+   (`every_reported_change_has_a_cause`): a report of either kind always names
+   something changed elsewhere. The Rust means both; a change on Live in the
+   same second as the staged one counts as after it, on purpose.
+6. **Containment** (`the_plan_names_only_the_stage`). Each step names a row the
+   stage holds, a revision or a deletion it recorded, or an alias or menu link
+   of an item the same plan deletes. Config and categories are never written.
+
+`Trovato/Main.lean` joins the publish with the access model, which it takes as
+it is (`Access.decide`):
+
+7. **Publishing shows nothing that access does not grant**
+   (`after_a_publish_access_still_decides`). Afterwards a viewer sees an item
+   only if the item is there and `decide` allows the view on the stage it is now
+   on, at the revision it now has. A viewer who did not see an item before sees
+   it after only because the publish moved to Live, or published the revision
+   of, that item or one it is seen through (the item a comment is on, or one
+   that uses a media item), and that item was the stage's and was not skipped
+   (`a_publish_shows_only_what_it_publishes`). An item left on an Internal
+   stage stays hidden from the anonymous visitor
+   (`a_publish_never_shows_staged_work_to_anonymous`). What access reads besides
+   the row (an item's facts at a revision, the stages, the groups and roles) a
+   publish does not write, and the model holds it fixed (`Site`).
+
+### How it is held to the Rust
+
+`trovato_spec --publish` reads a snapshot and a resolution as the Rust writes
+them and answers with the plan.
+`crates/kernel/tests/stage_publish_lean_differential_test.rs` generates
+snapshots a loader could have read, from few enough items, paths and stages that
+they meet, and compares the conflicts, in order, and the steps, in order. A
+conflict, a conflict the resolution skips, an item the plan deletes that a Live
+alias leads to and one a menu link leads to are each in at least a quarter of
+the cases, and every kind of conflict and step, a held menu link and a menu loop
+from old data in at least one in a hundred; the test prints the shares and fails
+when one is short. `apply` is held to the Rust by reading: it is checked by no
+generated case, though the integration tests of `stage_workflow_test` and
+`zz_stage_undo_test` run the real steps against PostgreSQL.
+
 ## Building and running locally
 
 Install elan (`curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh`);
@@ -590,7 +749,8 @@ cd ..
 TROVATO_SPEC_BIN=$PWD/verification/.lake/build/bin/trovato_spec PROPTEST_CASES=20000 \
   cargo test -p trovato-kernel --test access_lean_differential_test \
   --test edge_cache_lean_differential_test --test gather_lean_differential_test \
-  --test permission_lean_differential_test -- --nocapture
+  --test permission_lean_differential_test \
+  --test stage_publish_lean_differential_test -- --nocapture
 ```
 
 Without `TROVATO_SPEC_BIN` the differential test skips itself, so `cargo test`

@@ -480,6 +480,24 @@ pub async fn render(
         }
     }
 
+    // The links to items, for every row at once: what follows reads plain
+    // addresses.
+    let mut named = BTreeSet::new();
+    for row in &rows {
+        if let Some((definitions, _, _)) = by_type.get(&row.item_type) {
+            super::link_targets::named(&row.fields, definitions, &mut named);
+        }
+    }
+    if !named.is_empty() {
+        let links =
+            super::link_targets::LinkTargets::load(state, viewer, &named, options.language).await;
+        for row in &mut rows {
+            if let Some((definitions, _, _)) = by_type.get(&row.item_type) {
+                links.settle(&mut row.fields, definitions);
+            }
+        }
+    }
+
     // What the lenses in use draw, across every row.
     let mut support = Support {
         image_styles: state.image_styles().is_some(),
@@ -547,7 +565,7 @@ pub async fn render(
 
     // Referenced items: a batch per depth, each access checked.
     if !wanted.is_empty() {
-        load::load_targets(state, viewer, wanted, &mut support).await;
+        load::load_targets(state, viewer, wanted, &mut support, options.language).await;
     }
 
     // Category terms, their pages, and the hierarchy for a trail.

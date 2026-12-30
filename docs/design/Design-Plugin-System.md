@@ -53,6 +53,7 @@ The manifest is `<name>.info.toml`. The parser is `PluginInfo` in `crates/kernel
 | `[taps]` | `implements` lists the taps the plugin exports. `weight` orders it among other implementers. `options` is reserved and has no fields. |
 | `[migrations]` | `files` lists SQL files, and `depends_on` orders them against other plugins. |
 | `[capabilities]` | What the plugin may reach. See below. |
+| `item_tap_kinds` | Item kinds besides content the plugin's item taps hear of, such as `["media"]`. A name that is not a registered kind refuses the plugin when it loads. |
 | `record_types`, `config`, `vocabulary_owners` | Declarations the kernel reads for lightweight record types, configuration export and import, and owned vocabularies. |
 
 The parser rejects an unknown tap name, an unknown host interface name and a malformed `api_version`. At install and enable time the kernel requires the plugin's API major version to equal the kernel's and the minor version to be no greater than the kernel's.
@@ -62,7 +63,7 @@ The parser rejects an unknown tap name, an unknown host interface name and a mal
 A plugin has no host access unless its manifest asks for it. The `[capabilities]` table has these keys: `host_interfaces`, `db_tables`, `raw_sql`, `ai_background`, `item_background`, `mail_users`, `user_directory`, `http_max_transfer` and `public_functions`. [plugin-capabilities.md](../plugin-capabilities.md) describes each one.
 
 - **`host_interfaces`** is the deny list inverted. The plugin's `Linker` offers only the named interfaces. A manifest with no `[capabilities]` table gets none of them. At load time the kernel reads the module's import section and refuses a plugin that imports an interface it did not declare. The failure names the plugin and the interface instead of surfacing as a trap in the middle of a request.
-- **`db_tables` and `raw_sql`** scope the `db` interface. Structured calls reach only the tables the plugin's own migrations create plus the tables listed in `db_tables`, and never a protected table such as users, roles or tokens. Raw SQL needs `raw_sql = true`, and the kernel parses each statement before running it.
+- **`db_tables` and `raw_sql`** scope the `db` interface. Structured calls reach only the tables the plugin's own migrations create plus the tables listed in `db_tables`, and never one of the kernel's own tables, apart from the single exceptions listed in `plugin/db_policy.rs`. Raw SQL needs `raw_sql = true`, and the kernel parses each statement before running it.
 - **The remaining keys** gate single host functions: a background call to the AI or item interfaces, mail to a named user, the user directory, the streaming HTTP transfer ceiling, and the functions another plugin may `invoke`.
 
 The host interfaces a manifest may name are `ai-api`, `cache-api`, `crypto-api`, `db`, `http`, `item-api`, `logging`, `mail`, `plugin-api`, `query`, `queue`, `request-context`, `text-format`, `timer`, `user-api`, `variables` and `vocabulary`.

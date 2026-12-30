@@ -405,7 +405,7 @@ administrator property to open these screens.
 | `/system/ajax`, the `add_field` trigger only | POST | what its form asks: `administer site`; on a site's own host `administer site item types`, over that site's own types only (every other trigger: see below) |
 | `/admin/structure/types` and its field routes, and the search switches | GET, POST | `administer site`; on a site's own host `administer site item types`, over that site's own types only |
 | `/admin/structure/types/{type}/search/add`, `/search/{field}/delete` and `/search/reindex` | GET, POST | `administer site`, and a 404 on a site's own host |
-| `/admin/structure/types/{type}/access` | GET, POST | `administer site` |
+| `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over that site's own types and roles only |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
 | `/admin/structure/menus` and all the menu and link routes under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
@@ -439,7 +439,7 @@ nothing of its own.
 
 ## Who can see each field
 
-Each content type has a Field access tab (`/admin/structure/types/{type}/access`, `administer site`). It lists every field of the type twice, once for who may see it and once for who may change it.
+Each content type has a Field access tab (`/admin/structure/types/{type}/access`, `administer site`; on a site's own host `administer site item types`, for that site's own types only). It lists every field of the type twice, once for who may see it and once for who may change it. On a site's own host the columns are that site's own roles, without `owner`, which always sees and changes every field, and `system`, which is read only; a row with no role ticked is for owners alone there. A type of the network or of another site is not found.
 
 A field operation is either open or limited:
 
@@ -448,9 +448,9 @@ A field operation is either open or limited:
 
 A role that may change a field must also be able to see it, so a save that ticks "change" for a role without "see" is refused with an error on that row. Changing a field cannot be left open to anyone while seeing it is limited, for the same reason. An editor who is not an administrator can choose roles only for the access they hold themselves; other rows are refused.
 
-A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role.
+A limit is stored with the field, so it travels with the content type when the site's configuration is exported. Who passes it is a permission on each role, `view field <type> <field>` or `edit field <type> <field>`. Those permissions appear on the permission grid under "Field access", only for fields that are limited, and a role's grants export with the role. Deleting a field, or a content type, takes its permissions from every role it concerned: for a site's own type that site's roles, for a network type every role but those of a site with a type of its own by that name.
 
-A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
+A limited field is withheld from everyone without the grant on every path that reads it (the item page, the edit form, the JSON API, the MCP tools, Gather listings, feeds, site search and the search index), and a save that changes it is refused. A field limited to see is left out of the search index, so no word in it finds the item. On a site's own host a long text field named `body` or `field_body` that is limited to see on one of the site's own types is left out of the search itself: such an item is found by its title alone. Any plugin that answers `tap_field_access` still votes on every field and deny wins.
 
 Rules by role inside a group are not on this screen yet.
 

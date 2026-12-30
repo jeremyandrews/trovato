@@ -274,7 +274,7 @@ PostgreSQL runs the `DELETE` in `WITH gone AS (DELETE ...) SELECT ...`, so a
 first-keyword check cannot hold; in `BEGIN READ ONLY` the server refuses it with
 SQLSTATE `25006` and the row survives. So `query-raw` *is* read-only today, by
 the server's decision and not by a keyword. A read-only `raw_sql` would still not
-be a narrow grant, though: it reads every table outside the protected floor with
+be a narrow grant, though: it reads every table not closed to the plugin with
 no viewer, stage or language, which is the risk an administrator audits. Splitting
 it would add a manifest key and a second thing to audit while removing nothing an
 auditor fears. The seam is what narrows it, by making it unnecessary.
@@ -283,10 +283,11 @@ auditor fears. The seam is what narrows it, by making it unnecessary.
 `raw_sql`; boot logs one line naming them all; `docs/plugin-capabilities.md`
 (new) is the capability reference. The sentence the documentation uses:
 
-> `raw_sql` lets a plugin run SQL the kernel does not compile: it can read any
-> table outside the protected floor with no viewer, stage or language applied,
-> so grant it only to a plugin you trust with all of the site's content, and only
-> when the query seam and the structured `db` writes cannot express what it does.
+> `raw_sql` lets a plugin run SQL the kernel does not compile: it can read and
+> write other plugins' tables, and any kernel table opened to that plugin, with
+> no viewer, stage or language applied, so grant it only to a plugin you trust
+> with that data, and only when the query seam and the structured `db` writes
+> cannot express what it does.
 
 ## 10. The six statements, and the next five plugins
 

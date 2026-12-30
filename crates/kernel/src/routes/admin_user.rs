@@ -1846,7 +1846,7 @@ pub async fn cancel_account(
                 )
                 .await?;
             if method == CancelMethod::BlockUnpublish {
-                for item in crate::models::Item::list_by_author(state.db(), target.id).await? {
+                for item in crate::models::Item::list_owned_by(state.db(), target.id).await? {
                     if item.status != 0 {
                         let unpublish = crate::models::UpdateItem {
                             author_id: None,

@@ -481,9 +481,11 @@ impl GatherQueryBuilder {
             // by the site rule, as `check_access` splits them.
             // Groups govern content alone: a content row is decided with
             // them by the content part of the rule, a media row by the media
-            // part alone (the group predicate admits no media row).
+            // part alone (the group predicate admits no media row), and a menu
+            // link by its own part, in a gather that lists them.
+            let lists = super::access::ListedKinds::of(&self.definition);
             if let Some(rule) = &self.site_rule {
-                query.and_where(Expr::cust(match &self.group_predicate {
+                let admitted = match &self.group_predicate {
                     None => rule.as_sql().to_string(),
                     Some(groups) => {
                         let content = if rule.is_published_only() {
@@ -496,24 +498,34 @@ impl GatherQueryBuilder {
                             None => content,
                         }
                     }
+                };
+                let links = rule.link_sql().filter(|_| lists.links);
+                query.and_where(Expr::cust(match links {
+                    Some((links, _)) => format!("({admitted} OR {links})"),
+                    None => admitted,
                 }));
                 return;
             }
             // A media row is decided by the media rule alone, which no group
             // and no status reaches (an unpublished media item a published
             // post uses is visible): the narrowing below is for content rows,
-            // and a media row is left to the post fetch `check_access` pass.
-            let lists_media = self
-                .definition
-                .kinds
-                .iter()
-                .any(|k| k == crate::content::kind::MEDIA_KIND);
+            // and a media row is left to the post fetch `check_access` pass, as
+            // a menu link is.
             let content_only = |expr: SimpleExpr| {
-                if lists_media {
-                    Expr::cust(crate::content::kind::media_predicate_qualified()).or(expr)
-                } else {
-                    expr
-                }
+                let others = [
+                    (
+                        lists.media,
+                        crate::content::kind::media_predicate_qualified(),
+                    ),
+                    (
+                        lists.links,
+                        crate::content::kind::menu_link_predicate_qualified(),
+                    ),
+                ];
+                others
+                    .into_iter()
+                    .filter(|(listed, _)| *listed)
+                    .fold(expr, |expr, (_, kind)| Expr::cust(kind).or(expr))
             };
             // Group rules (B298a): exact, not a superset. The post fetch
             // `check_access` pass applies the same rule source again.
@@ -1555,13 +1567,16 @@ impl GatherQueryBuilder {
                 }
                 let tsquery = terms.join(" & ");
                 // Use parameterized query to prevent SQL injection
-                Some(Expr::cust_with_values(
-                    format!(
-                        "{}.search_vector @@ to_tsquery('english', $1)",
-                        self.definition.base_table
-                    ),
-                    [tsquery],
-                ))
+                let table = &self.definition.base_table;
+                let query = "to_tsquery('english', $1)";
+                let mut sql = format!("{table}.search_vector @@ {query}");
+                // On a site's own host, not by a field its owner limited.
+                if table == "item"
+                    && let Some(limit) = crate::search::site_limits::listing_condition(table, query)
+                {
+                    sql = format!("({sql} AND {limit})");
+                }
+                Some(Expr::cust_with_values(sql, [tsquery]))
             }
             // Category operators - these need special handling with subqueries
             FilterOperator::HasTag => {

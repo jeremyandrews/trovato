@@ -13,8 +13,25 @@
 //! ```text
 //! allowlist = ({ tables the plugin's own migrations CREATE }
 //!           ∪ { explicit db_tables in the manifest })
-//!           ∖ { protected tables }
+//!           ∖ { closed tables }
 //! ```
+//!
+//! # The tables closed to every plugin
+//!
+//! A plugin has its own tables. It has none of the kernel's: every table and
+//! view the kernel's migrations make ([`super::kernel_tables`]), and every name
+//! the server keeps for itself (`pg_...`, `_sqlx...`, `information_schema`), is
+//! closed in structured calls and in raw SQL ([`DbPolicy::is_closed`]). Data the
+//! kernel holds is reached through the host interface made for it. The only way
+//! past that is one entry of `EXCEPTIONS`: one plugin, one table, to read or
+//! to write, with the reason beside it. Another plugin's table is not closed by
+//! this rule: a structured call needs it declared, raw SQL does not.
+//!
+//! A manifest that declares a closed table without an exception is refused at
+//! load (`refuse_closed_declarations`). A migration that says `CREATE TABLE
+//! IF NOT EXISTS` with a kernel table's name still runs, because a table can
+//! move from a plugin to the kernel and the plugin's old migration must not
+//! break; it opens nothing.
 //!
 //! # The protected-table floor
 //!
@@ -24,7 +41,8 @@
 //! reading `CREATE TABLE IF NOT EXISTS users` was taken as owning the table the
 //! kernel had already created. [`is_protected_table`] is the floor underneath
 //! them — the credential, authorization and plugin-control tables, refused
-//! whatever the plugin declares, and refused to raw SQL as well.
+//! whatever the plugin declares, and refused to raw SQL as well. No exception
+//! opens one of these to raw SQL.
 //!
 //! Migration-owned tables are parsed from the `CREATE TABLE` statements in the
 //! plugin's declared `migrations/*.sql` files ([`extract_created_tables`],
@@ -39,12 +57,12 @@
 //! statement with the PostgreSQL dialect and judges the whole tree, not its
 //! first keyword: `query-raw` takes a read and nothing else, `execute-raw`
 //! takes one INSERT, UPDATE or DELETE and nothing else, neither may name a
-//! protected table, and `query-raw` runs in a transaction the server opens
-//! `READ ONLY`.
+//! table closed to the plugin, and `query-raw` runs in a transaction the server
+//! opens `READ ONLY`.
 //!
 //! Raw SQL is still a declared trust grant, and a narrower one than it was
-//! rather than a closed one. A plugin holding `raw_sql` can read any table
-//! this floor does not protect, which is most of them, so the capability
+//! rather than a closed one. A plugin holding `raw_sql` can read and write any
+//! other plugin's table this floor does not protect, so the capability
 //! remains the thing an administrator audits before installing a plugin. The
 //! parser and the read-only transaction close the paths that were reachable
 //! *past* that grant — writing through `query-raw`, running DDL through
@@ -61,7 +79,7 @@
 //! not declare it. The allowlist check is the **second gate** for plugins that DO
 //! declare `db`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -69,6 +87,7 @@ use regex::Regex;
 use tracing::{debug, warn};
 
 use super::info_parser::PluginInfo;
+use super::kernel_tables::{bare_name, is_kernel_table, is_reserved_name};
 
 /// Declarative error prefix for a structured call to a table outside the
 /// plugin's effective allowlist (WASM-2 / D-19 §5). Frozen surface — worded once.
@@ -130,16 +149,21 @@ pub fn extract_created_tables(sql: &str) -> Vec<String> {
     tables
 }
 
-/// Declarative error prefix for a call to a table on the protected floor,
-/// whatever the plugin's manifest or migrations claim. Frozen surface.
+/// Declarative error prefix for a call to a table closed to the plugin,
+/// whatever its manifest or migrations claim. Frozen surface.
 ///
 /// The full message is `table-protected: <table> (plugin <name>)`. It crosses
 /// the ABI as the same [`trovato_sdk::host_errors::ERR_TABLE_NOT_DECLARED`] an
 /// undeclared table returns — the plugin learns it may not have the table
 /// either way, and the host log says which rule refused it.
 pub const TABLE_PROTECTED: &str = "table-protected";
+
 /// Tables no plugin may reach through any `db` host function, whatever its
-/// manifest or its migrations say.
+/// manifest or its migrations say, and that no entry of `EXCEPTIONS` opens to
+/// raw SQL.
+///
+/// Every kernel table is closed to plugins ([`super::kernel_tables`]); these are
+/// the ones that hold secrets or grants, and the plugins' own tables that do.
 ///
 /// The effective allowlist above is built from what a plugin declares, and a
 /// plugin declares its own manifest, so before this list there was no floor:
@@ -227,20 +251,159 @@ const PROTECTED_TABLES: &[&str] = &[
     "webhook",
 ];
 
-/// Protected tables that one named plugin owns and may reach through the
-/// structured `db` calls (never raw SQL): `(plugin, table)`.
-///
-/// The floor keeps every other plugin away from a table that holds secrets.
-/// The webhooks plugin must read its own endpoint rows to sign a delivery, so
-/// it alone is let through to `webhook`.
-const OWNER_EXEMPT: &[(&str, &str)] = &[("trovato_webhooks", "webhook")];
+/// What a plugin may do with a table that is otherwise closed to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TableAccess {
+    /// Name it in a read: a `SELECT`, or the reading part of a write.
+    Read,
+    /// Change its rows, and read them.
+    Write,
+}
 
-/// Is `table` one that `plugin` owns despite the floor?
-fn owner_exempt(plugin: &str, table: &str) -> bool {
-    let bare = bare_table_name(table);
-    OWNER_EXEMPT
+impl std::fmt::Display for TableAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Read => "reads",
+            Self::Write => "writes",
+        })
+    }
+}
+
+/// The single tables opened to a single plugin: `(plugin, table, access)`.
+///
+/// This is the only way a plugin reaches a table that is closed to plugins, so
+/// each entry says why the host interfaces do not serve. An entry goes when its
+/// plugin stops needing it. A table of `PROTECTED_TABLES` listed here is opened
+/// to structured calls only, never to raw SQL.
+///
+/// A plugin's own table that moves to the kernel becomes closed the day the
+/// kernel's migration makes it: the change that moves it either gives the
+/// plugin an entry here or takes the table out of its manifest.
+pub(crate) const EXCEPTIONS: &[(&str, &str, TableAccess)] = &[
+    // An outline is `book_page` joined to `item` for the titles, whole and in
+    // order, before the viewer's access is applied; `item-api` reads one item a
+    // call and drops the pages the viewer may not see, which the cycle check
+    // needs.
+    ("trovato_book", "item", TableAccess::Read),
+    // "Convert existing" selects the items whose File field holds a document
+    // not converted yet: an anti join with `doc_ingest_status` on a JSON value
+    // that `item-api` and `query` cannot express.
+    ("trovato_doc_ingest", "item", TableAccess::Read),
+    // The admin page offers every content type's File and long text fields. No
+    // host interface lists content types with their fields.
+    ("trovato_doc_ingest", "item_type", TableAccess::Read),
+    // A group's content page counts and pages its content in the order it was
+    // added. `group-api` has no call that lists a group's content.
+    ("trovato_groups", "group_relationship", TableAccess::Read),
+    // A due date is claimed by one statement that tests it and removes it, so
+    // that two cron runs never publish twice and an editor's later change wins.
+    // `item-api` has no conditional write.
+    ("trovato_scheduled_publishing", "item", TableAccess::Write),
+    // `tap_cron` reports how many items wait to be indexed. No host interface
+    // answers that.
+    ("trovato_search", "search_index_queue", TableAccess::Read),
+    // The other parts of a series are found by the value of a field, whatever
+    // the viewer may see, and then put to `visible-items`.
+    ("trovato_series", "item", TableAccess::Read),
+    // The embeddings and the record of each item's last try are written by this
+    // plugin alone; the kernel only ranks by them.
+    ("trovato_semantic", "item_embeddings", TableAccess::Write),
+    ("trovato_semantic", "item_embed_status", TableAccess::Write),
+    // The plugin's own table, on the floor above for its signing secrets: it
+    // reads its endpoint rows to sign a delivery. Structured calls only.
+    ("trovato_webhooks", "webhook", TableAccess::Write),
+    // The Ritrovo conference importer, built by `scripts/ci-build-plugins.sh`
+    // from its own repository at a pinned commit. It finds conferences by a
+    // field that names their source and merges topics into them in SQL, and
+    // reads the topics' tags and the length of its own queue.
+    ("ritrovo_importer", "item", TableAccess::Write),
+    ("ritrovo_importer", "category_tag", TableAccess::Read),
+    ("ritrovo_importer", "plugin_queue", TableAccess::Read),
+    // Test plugins. `test_db_batch` is the name `plugin_db_batch_test` gives
+    // its probe: a batch that writes a kernel table whose cache must clear.
+    ("test_db_batch", "lens_config", TableAccess::Write),
+    // Whether a tag's row is there when its tap runs.
+    ("test_lifecycle_taps", "category_tag", TableAccess::Read),
+    // A raw write to `item`, which the search index then hears of.
+    ("test_search_enqueue", "item", TableAccess::Write),
+    // The isolation tests: structured calls and raw SQL over kernel tables that
+    // hold each site's rows, on a site's own host.
+    ("test_site_tables", "comment", TableAccess::Write),
+    ("test_site_tables", "group_relationship", TableAccess::Read),
+    ("test_site_tables", "group_stats", TableAccess::Read),
+    ("test_site_tables", "group_type", TableAccess::Write),
+    ("test_site_tables", "item", TableAccess::Write),
+    ("test_site_tables", "search_index_queue", TableAccess::Read),
+    ("test_site_tables", "url_alias", TableAccess::Write),
+];
+
+/// What a plugin does instead of using a closed table.
+pub(crate) const INSTEAD: &str = "use the host interface for that data instead (`item-api` or \
+     `query` for content, `user-api` for accounts, `variables` for settings, `queue`, `mail`, \
+     `timer`, `group-api`, `vocabulary`), as docs/plugin-capabilities.md describes";
+
+/// Whether `table` is closed to a plugin with no exception for it: the
+/// kernel's, a name the server keeps for itself, or on the protected floor.
+fn closed_by_default(table: &str) -> bool {
+    is_protected_table(table) || is_reserved_name(table) || is_kernel_table(table)
+}
+
+/// What `plugin` may do with a closed `table`, when `EXCEPTIONS` lists it.
+fn exception(plugin: &str, table: &str) -> Option<TableAccess> {
+    let bare = bare_name(table);
+    EXCEPTIONS
         .iter()
-        .any(|(p, t)| *p == plugin && bare.eq_ignore_ascii_case(t))
+        .find(|(p, t, _)| *p == plugin && bare.eq_ignore_ascii_case(t))
+        .map(|(_, _, access)| *access)
+}
+
+/// Refuse a manifest that asks for a table closed to its plugin, under
+/// `db_tables` or `[config] tables`.
+///
+/// A config table is read and written by the config export and import on the
+/// plugin's word, so it must be the plugin's own; a protected table of a
+/// plugin's (`oauth_client`) is one its owner declares there.
+///
+/// # Errors
+///
+/// Names the plugin, the table and what to do.
+pub(crate) fn refuse_closed_declarations(info: &PluginInfo) -> anyhow::Result<()> {
+    let kernels = |table: &str| is_kernel_table(table) || is_reserved_name(table);
+    let refuse = |table: &str, key: &str| {
+        let whose = if kernels(table) {
+            "a table of the kernel or the database server"
+        } else {
+            "a table that holds another plugin's secrets"
+        };
+        anyhow::bail!(
+            "plugin '{}' declares '{table}' in {key}, which is {whose} and closed to plugins. \
+             Remove it from the manifest and {INSTEAD}.",
+            info.name
+        )
+    };
+    if let Some(caps) = &info.capabilities {
+        if let Some(table) = caps
+            .db_tables
+            .iter()
+            .find(|t| closed_by_default(t) && exception(&info.name, t).is_none())
+        {
+            return refuse(table, "db_tables");
+        }
+        // A table is made per site by the kernel's own DDL, so it must be the
+        // plugin's own: an exception does not cover it.
+        if let Some(table) = caps.site_tables.iter().find(|t| closed_by_default(t)) {
+            return refuse(table, "site_tables");
+        }
+    }
+    if let Some(table) = info
+        .config
+        .tables
+        .iter()
+        .find(|t| kernels(t) && exception(&info.name, t) != Some(TableAccess::Write))
+    {
+        return refuse(table, "[config] tables");
+    }
+    Ok(())
 }
 
 /// Is this table off limits to every plugin?
@@ -249,16 +412,10 @@ fn owner_exempt(plugin: &str, table: &str) -> bool {
 /// schema qualifier stripped: `"Users"`, `public.users` and `users` are one
 /// table, and a check that only matched the last spelling would be no check.
 pub fn is_protected_table(table: &str) -> bool {
-    let bare = bare_table_name(table);
+    let bare = bare_name(table);
     PROTECTED_TABLES
         .iter()
         .any(|p| bare.eq_ignore_ascii_case(p))
-}
-
-/// Strip a schema qualifier and any quoting from a table reference.
-fn bare_table_name(table: &str) -> &str {
-    let last = table.rsplit('.').next().unwrap_or(table);
-    last.trim().trim_matches('"').trim_matches('`').trim()
 }
 
 /// The database-scoping policy enforced against one plugin's `db` host calls.
@@ -277,6 +434,8 @@ pub struct DbPolicy {
     raw_sql: bool,
     /// The tables the plugin declares per site (`site_tables`, BG54a).
     site_tables: HashSet<String>,
+    /// The closed tables opened to this plugin (`EXCEPTIONS`), lower case.
+    exceptions: HashMap<String, TableAccess>,
 }
 
 impl DbPolicy {
@@ -291,12 +450,27 @@ impl DbPolicy {
         tables: impl IntoIterator<Item = String>,
         raw_sql: bool,
     ) -> Self {
+        let plugin = plugin.into();
+        let exceptions = EXCEPTIONS
+            .iter()
+            .filter(|(p, _, _)| *p == plugin)
+            .map(|(_, table, access)| ((*table).to_string(), *access))
+            .collect();
         Self {
-            plugin: plugin.into(),
+            plugin,
             tables: tables.into_iter().collect(),
             raw_sql,
             site_tables: HashSet::new(),
+            exceptions,
         }
+    }
+
+    /// This policy with `table` opened as an entry of `EXCEPTIONS` would, for
+    /// a unit test of something else over a kernel table.
+    #[cfg(test)]
+    pub(crate) fn opening(mut self, table: &str, access: TableAccess) -> Self {
+        self.exceptions.insert(table.to_ascii_lowercase(), access);
+        self
     }
 
     /// Whether the plugin declares `table` per site (`site_tables`).
@@ -335,16 +509,17 @@ impl DbPolicy {
             tables.extend(caps.db_tables.iter().cloned());
         }
 
-        // Drop anything protected before it is ever an allowlist entry, and say
-        // so: a plugin asking for one of these is either confused about which
-        // table it owns or testing the fence, and both are worth a line in the
-        // log at load time rather than a denial per call.
+        // Drop anything closed before it is ever an allowlist entry. A manifest
+        // that declares one does not parse, so what is left is a migration that
+        // says `CREATE TABLE IF NOT EXISTS` for a table the kernel has: one
+        // that moved there, or a mistake, and either is worth a line at load.
         tables.retain(|table| {
-            if is_protected_table(table) && !owner_exempt(&info.name, table) {
+            if closed_by_default(table) && exception(&info.name, table).is_none() {
                 warn!(
                     plugin = %info.name,
                     table = %table,
-                    "plugin declared or created a protected table; dropping it from the allowlist",
+                    "a plugin's migration or manifest names a table that is closed to plugins; \
+                     the plugin gets no access to it",
                 );
                 false
             } else {
@@ -367,15 +542,34 @@ impl DbPolicy {
         policy
     }
 
-    /// Enforce the structured-call table allowlist.
+    /// Whether using `table` as `access` is closed to this plugin: a kernel
+    /// table, a name the server keeps for itself or a protected table, with no
+    /// entry of `EXCEPTIONS` that covers it. Raw SQL asks only this, and of a
+    /// protected table it does not ask at all.
+    pub fn is_closed(&self, table: &str, access: TableAccess) -> bool {
+        closed_by_default(table)
+            && self
+                .exceptions
+                .get(&bare_name(table).to_ascii_lowercase())
+                .is_none_or(|open| *open < access)
+    }
+
+    /// Enforce the structured-call table allowlist for a call that writes
+    /// `table`, or may.
     ///
-    /// `Ok(())` if `table` is in the effective allowlist; otherwise `Err` with the
-    /// frozen [`TABLE_NOT_DECLARED`] message.
+    /// `Ok(())` if `table` is in the effective allowlist and not closed;
+    /// otherwise `Err` with the frozen [`TABLE_PROTECTED`] or
+    /// [`TABLE_NOT_DECLARED`] message.
     pub fn check_table(&self, table: &str) -> Result<(), String> {
-        // The floor comes first and does not consult the allowlist: the
+        self.check_access(table, TableAccess::Write)
+    }
+
+    /// [`Self::check_table`] for a call that uses `table` as `access`.
+    pub fn check_access(&self, table: &str, access: TableAccess) -> Result<(), String> {
+        // What is closed comes first and does not consult the allowlist: the
         // allowlist is built from what the plugin declared, so asking it about
-        // a protected table would be asking the plugin.
-        if is_protected_table(table) && !owner_exempt(&self.plugin, table) {
+        // a closed table would be asking the plugin.
+        if self.is_closed(table, access) {
             return Err(format!(
                 "{TABLE_PROTECTED}: {table} (plugin {})",
                 self.plugin
@@ -389,6 +583,19 @@ impl DbPolicy {
                 self.plugin
             ))
         }
+    }
+
+    /// Check a table a record type is stored in. A gather reads a record type's
+    /// table for any viewer, so an exception made for the plugin's own calls
+    /// does not cover it.
+    pub fn check_record_table(&self, table: &str) -> Result<(), String> {
+        if closed_by_default(table) {
+            return Err(format!(
+                "{TABLE_PROTECTED}: {table} (plugin {})",
+                self.plugin
+            ));
+        }
+        self.check_table(table)
     }
 
     /// Enforce the raw-SQL gate.
@@ -519,6 +726,7 @@ mod tests {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         };
 
@@ -589,8 +797,8 @@ mod tests {
         assert!(!is_protected_table("item"));
     }
 
-    /// The tables shipped plugins legitimately declare stay reachable: the
-    /// floor is a floor, not a new allowlist.
+    /// The floor holds secrets and grants, not every kernel table: these two
+    /// can be opened to one plugin by an exception, raw SQL included.
     #[test]
     fn the_tables_shipped_plugins_declare_are_not_protected() {
         for table in [
@@ -612,8 +820,13 @@ mod tests {
         // this plugin's. `users` used to stand here and now answers with the
         // floor's message instead, which the protected-table tests above pin.
         assert_eq!(
+            policy.check_table("exporter_jobs").unwrap_err(),
+            "table-not-declared: exporter_jobs (plugin importer)"
+        );
+        // A kernel table answers as the protected ones do.
+        assert_eq!(
             policy.check_table("item").unwrap_err(),
-            "table-not-declared: item (plugin importer)"
+            "table-protected: item (plugin importer)"
         );
     }
 
@@ -673,6 +886,7 @@ mod tests {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         };
 
@@ -708,10 +922,41 @@ mod tests {
             slots: Default::default(),
             config: Default::default(),
             vocabulary_owners: Vec::new(),
+            item_tap_kinds: Vec::new(),
             access: Default::default(),
         };
         let policy = DbPolicy::derive(&info, Path::new("/nonexistent"));
         assert!(policy.check_table("anything").is_err());
         assert!(policy.check_raw_sql().is_err());
+    }
+
+    /// Each exception opens a table that is otherwise closed, once, so the list
+    /// holds nothing that does nothing.
+    #[test]
+    fn every_exception_opens_one_closed_table_to_one_plugin() {
+        let mut seen = HashSet::new();
+        for (plugin, table, _) in EXCEPTIONS {
+            assert!(closed_by_default(table), "{table} needs no exception");
+            assert!(seen.insert((plugin, table)), "{plugin} lists {table} twice");
+        }
+    }
+
+    #[test]
+    fn a_read_exception_opens_no_write_and_no_undeclared_table() {
+        let book = DbPolicy::from_parts("trovato_book", ["item".to_string()], false);
+        assert!(book.check_access("item", TableAccess::Read).is_ok());
+        assert_eq!(
+            book.check_table("item").unwrap_err(),
+            "table-protected: item (plugin trovato_book)"
+        );
+        // Not declared: the exception alone gives a structured call nothing.
+        let undeclared = DbPolicy::from_parts("trovato_book", Vec::<String>::new(), false);
+        assert_eq!(
+            undeclared
+                .check_access("item", TableAccess::Read)
+                .unwrap_err(),
+            "table-not-declared: item (plugin trovato_book)"
+        );
+        assert!(book.check_record_table("item").is_err());
     }
 }

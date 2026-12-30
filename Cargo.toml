@@ -155,6 +155,9 @@ members = [
     # BG11p8 fixture: records the comment write taps and votes on
     # tap_comment_access as told; built with --target wasm32-wasip1.
     "plugins/test_comment_taps",
+    # BG11p5b fixture: records every item tap with its payload; built with
+    # --target wasm32-wasip1.
+    "plugins/test_item_taps",
     "plugins/test_mail_slot_faulty",
     # BG54a fixture: a plugin table declared per site (`site_tables`); built
     # with --target wasm32-wasip1.

@@ -7,6 +7,202 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A plugin's raw SQL calls only listed functions
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that holds `raw_sql` and calls a PostgreSQL function that is not on
+the list, or one that a migration or an extension created. The plugins shipped
+with Trovato and the Ritrovo importer are not affected. There is no downtime and
+no data changes.
+
+**What changed:** raw SQL could call any function outside a short forbidden
+list, and some of those run SQL text or change the session. Now it calls the
+functions in
+[docs/plugin-capabilities.md](docs/plugin-capabilities.md#functions-raw-sql-may-call)
+and no others. A statement that calls another is refused with -11
+(`ERR_DDL_REJECTED`), and the log line `plugin raw SQL rejected` names the plugin,
+the function and the statement. Refused as well:
+
+- `pg_sleep`, which was allowed.
+- A function in a schema other than `pg_catalog`, `public.lower(x)` included, and
+  so every function your own migrations or an extension created. Triggers, column
+  defaults and an extension's operators work as before.
+- A listed name, when your database has a function of that name in `public` that
+  takes other types: write `pg_catalog.lower(x)`.
+- `OPERATOR(schema.+)`, casts to `regclass`, `regproc`, `aclitem` and the other
+  types that look a name up in the server's catalog, any other name that begins
+  `pg_`, `x ISNULL` (write `IS NULL`), and `current_user` and its like as a table
+  in `FROM`.
+- `(value).name`, except for the columns `key`, `value` and a few more, and
+  `alias.name` after a function in `FROM` whose columns are not named. Write
+  `FROM unnest($1::text[]) AS t(slug)` and then `t.slug`, and use the alias `t`
+  for nothing else in the statement; read a field of a composite column in the
+  plugin instead of in SQL.
+
+**Find out before you upgrade.** List the plugins that hold raw SQL, where
+`plugins` is each directory in your `PLUGINS_DIR`:
+
+```sh
+grep -nE '^[[:space:]]*(capabilities\.)?raw_sql[[:space:]]*=[[:space:]]*true' plugins/*/*.info.toml
+```
+
+Leave out the plugins that came with Trovato. For each one that is left, this
+lists every name before a parenthesis in its source, most of them Rust. Compare
+those in its SQL with the list:
+
+```sh
+grep -rhoE '[A-Za-z_][A-Za-z0-9_."]*[[:space:]]*\(' path/to/the/plugin/src | sort -u
+```
+
+And this shows the lines that may hold one of the other shapes, Rust again among
+them:
+
+```sh
+grep -rniE '::[[:space:]]*"?_?reg[a-z]+|\)[[:space:]]*\.[[:space:]]*[a-z_"]+[^a-z_"(]|from[[:space:]]+(current|session|system)_|operator[[:space:]]*\(' path/to/the/plugin/src
+```
+
+This lists the functions in your database that are not PostgreSQL's own. Raw SQL
+can no longer call one whose name is not on the list:
+
+```sql
+SELECT oid::regprocedure FROM pg_proc
+ WHERE pronamespace = 'public'::regnamespace AND prorettype <> 'trigger'::regtype
+ ORDER BY 1;
+```
+
+Last, look at each function in a `FROM`: does the statement name its columns?
+
+**What to do instead:** compute the value in the plugin, or let a trigger or a
+column default of your own table call the function. Instead of
+`to_regclass('my_table')`, query the table: the call fails when it is not there.
+Change and rebuild the plugin
+before you upgrade: the listed functions work in the release you run now too.
+
+## Item taps and listings are about content
+
+**Who this affects:** authors and operators of plugins that implement an item
+tap, and sites that link to `/item/{id}` of a media item, a comment or a tag.
+
+**For plugin authors:** `tap_item_presave`, `tap_item_insert`,
+`tap_item_update`, `tap_item_update_index`, `tap_item_delete` and `tap_item_view`
+used to fire for media items too, which are uploads rather than pages. They now
+fire for content alone. If your plugin works on media, add one line above the
+first table of its `.info.toml`:
+
+```toml
+item_tap_kinds = ["media"]
+```
+
+It then hears of both, and each payload says `"kind": "media"` or
+`"kind": "content"`. Without the line nothing in the payload changes. A name
+that is not a registered kind stops the plugin from loading. The plugins
+`trovato_ai`, `trovato_doc_ingest` and `trovato_scheduled_publishing` have the
+line. `trovato_webhooks` does not: a webhook on "item created" is no longer
+called for an upload. `trovato_semantic` no longer sends the text of media items
+to the embedding provider. Its upgrade removes what it kept of them, and a job
+still waiting for one is dropped without asking the provider. A server of the
+old version that runs beside the new one may still send some until it stops.
+
+**What else changed:**
+
+- Search, the sitemap, the static search index, autocomplete, the dashboard and
+  the accessibility report show content only.
+- `/item/{id}` of a media item is a 404. The address of a comment, a tag or a
+  profile redirects to its own page for those who may see it.
+- An item that is not content cannot be saved in a stage or moved to one, as
+  media already could not.
+
+**Before you upgrade:** list your own plugins that implement an item tap, and
+decide for each whether it is about media.
+
+```sh
+grep -ln 'tap_item_' plugins/*/*.info.toml
+```
+
+## The kernel's tables are closed to plugins
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that reads or writes a kernel table such as `item`, `url_alias` or
+`plugin_queue`. The plugins shipped with Trovato and the Ritrovo importer are
+not affected. There is no downtime and no data changes.
+
+**What changed:** a plugin could name most kernel tables in `db_tables`, and raw
+SQL could reach every table outside a short protected list. Now every kernel
+table is refused, to read as well as to write:
+
+- A plugin whose manifest names a kernel table in `db_tables`, or under
+  `[config] tables`, **does not load**. Its pages and taps are gone until it is
+  changed. The log names the plugin and the table.
+- Raw SQL that names a kernel table, a `pg_` table or `information_schema` is
+  refused with -16 (`ERR_TABLE_NOT_DECLARED`), and the log line
+  `plugin raw SQL rejected` names the plugin and the statement.
+- A few SQL shapes the kernel's parser cannot follow are refused with -11
+  (`ERR_DDL_REJECTED`), for the plugin's own tables too: `ONLY` before a table's
+  name, the `TABLE name` command, a reserved word as a name or label without
+  quotes or `AS`, a comment directly after an operator, a string continued on
+  the next line, and a name with Unicode escapes.
+- A refused plugin can still be disabled and uninstalled. Until its manifest is
+  corrected, `trovato config export` leaves out its `[config] tables`.
+
+**Find out before you upgrade.** List the plugins that declare tables or hold
+raw SQL, where `plugins` is each directory in your `PLUGINS_DIR`:
+
+```sh
+grep -nE '^(db_tables|raw_sql|tables) *=' plugins/*/*.info.toml
+```
+
+Leave out the plugins that came with Trovato. For each one that is left, compare
+its `db_tables`, its `[config] tables` and the SQL in its source with the
+kernel's tables. This lists every table and view that no plugin's migration
+made, once you remove your plugins' own tables from it:
+
+```sql
+SELECT relname FROM pg_class
+ WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p', 'v', 'm')
+ ORDER BY relname;
+```
+
+**What to use instead:** `query` to list content, `item-api` to load and save
+it, `user-api` for accounts, `variables` for settings, `queue` and `timer` for
+background work, `group-api` for groups and `vocabulary` for vocabularies. The
+table is in [docs/plugin-capabilities.md](docs/plugin-capabilities.md#kernel-tables).
+Change and rebuild the plugin before you upgrade: these interfaces are in the
+release you run now, so the changed plugin works on both.
+
+## A menu link's parent is checked wherever a link is written
+
+**Who this affects:** sites with a config set, a script or a plugin that writes
+`menu_link.parent_id` itself. The menu screens and the item form already refused
+most of this.
+
+**What changed:** the database refuses a menu link that would be its own
+ancestor, and one whose parent is on a stage that is neither Live nor the
+link's own. A config import that would store either fails, names the file and
+writes none of its links. A link given a parent, or moved off Live, in a
+repeatable read or serializable transaction is refused too, since the check could
+not see what others committed: use read committed, PostgreSQL's default.
+
+**How to find out before you upgrade:** this lists the links already stored that
+way. Nothing changes them for you, and they can still be edited:
+
+```sql
+WITH RECURSIVE above AS (
+    SELECT id, parent_id AS at FROM menu_link WHERE parent_id IS NOT NULL
+    UNION
+    SELECT a.id, m.parent_id FROM above a JOIN menu_link m ON m.id = a.at
+    WHERE m.parent_id IS NOT NULL
+)
+SELECT id, 'is its own ancestor' AS why FROM above WHERE at = id
+UNION ALL
+SELECT c.id, 'its parent is on another stage' FROM menu_link c
+JOIN menu_link p ON p.id = c.parent_id
+WHERE p.stage_id NOT IN (c.stage_id, '0193a5a0-0000-7000-8000-000000000001');
+```
+
+**What to do:** when it lists nothing, nothing. Otherwise open the link in
+`/admin/structure/menus` and choose another parent, or none. Until then a
+publish holds back a staged link of such a tree and says why.
+
 ## Each hosted site has its own AI settings and key
 
 **Who this affects:** every network with hosted sites. A standalone site and the
@@ -53,7 +249,6 @@ the three did nothing before, and the migration deletes it.
 SELECT format FROM text_format WHERE format IN ('ai', 'stages')
 UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
 ```
-
 ## Every item's words have a version
 
 **Who this affects:** a site that imported items with `trovato config import`

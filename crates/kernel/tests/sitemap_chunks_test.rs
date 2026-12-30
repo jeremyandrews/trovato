@@ -51,17 +51,8 @@ async fn site(app: &TestApp) -> Uuid {
             let _ = sqlx::query(sql).bind(id).execute(&db).await;
         }
         // The boundary lists the site's sitemap requests cached.
-        let redis = redis::Client::open(trovato_test_utils::env::redis_url()).expect("redis");
-        if let Ok(mut conn) = redis.get_multiplexed_async_connection().await {
-            let keys: Vec<String> = redis::cmd("KEYS")
-                .arg(format!("t:{id}:*"))
-                .query_async(&mut conn)
-                .await
-                .unwrap_or_default();
-            for key in keys {
-                let _: Result<(), _> = redis::cmd("DEL").arg(key).query_async(&mut conn).await;
-            }
-        }
+        common::forget_cached_keys(&trovato_test_utils::env::redis_url(), &format!("t:{id}:*"))
+            .await;
     });
     id
 }

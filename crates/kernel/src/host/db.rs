@@ -42,6 +42,7 @@ use crate::plugin::WasmtimeExt;
 const PLUGIN_QUERY_TIMEOUT_MS: u32 = 5000;
 
 use super::{read_string_from_memory, write_string_to_memory};
+use crate::plugin::db_policy::TableAccess;
 use crate::plugin::{DbPolicy, PluginState};
 
 /// Regex for valid SQL identifiers (table/column names).
@@ -287,6 +288,7 @@ fn row_to_json(row: &sqlx::postgres::PgRow) -> serde_json::Value {
 
 /// Execute a SELECT query and return JSON results, writing to the WASM output buffer.
 async fn do_query_raw(
+    policy: &DbPolicy,
     pool: &PgPool,
     sql: &str,
     params: &[serde_json::Value],
@@ -294,8 +296,12 @@ async fn do_query_raw(
     if has_semicolons(sql) {
         return Err(host_errors::ERR_DDL_REJECTED);
     }
-    guard_raw(sql, sql_guard::check_query_raw(sql))?;
+    guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     let scoped = scope_raw(sql)?;
+    if let std::borrow::Cow::Owned(sql) = &scoped.sql {
+        // The text that runs is not the one judged above.
+        guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
+    }
     run_query(pool, &scoped.sql, params).await
 }
 
@@ -330,20 +336,32 @@ async fn run_query(
 
 /// Map a raw-SQL rejection onto the ABI, logging which rule refused it.
 ///
-/// A protected table reports as `table-not-declared`, the code a structured
-/// call to the same table already returns; everything else keeps the
+/// A table closed to the plugin reports as `table-not-declared`, the code a
+/// structured call to the same table already returns; everything else keeps the
 /// `ddl-rejected` code raw SQL has always used on refusal. Neither is new, so
 /// the SDK is unchanged.
 fn guard_raw(
+    policy: &DbPolicy,
     sql: &str,
     outcome: std::result::Result<(), sql_guard::RawSqlReject>,
 ) -> std::result::Result<(), i32> {
     match outcome {
         Ok(()) => Ok(()),
         Err(reject) => {
-            warn!(denied = %reject, sql = sql, "plugin raw SQL rejected");
+            let closed = matches!(
+                reject,
+                sql_guard::RawSqlReject::ProtectedTable(_)
+                    | sql_guard::RawSqlReject::ClosedTable(..)
+            );
+            warn!(
+                plugin = policy.plugin_name(),
+                denied = %reject,
+                sql = sql,
+                instead = closed.then_some(crate::plugin::db_policy::INSTEAD),
+                "plugin raw SQL rejected"
+            );
             Err(match reject {
-                sql_guard::RawSqlReject::ProtectedTable(_) => host_errors::ERR_TABLE_NOT_DECLARED,
+                _ if closed => host_errors::ERR_TABLE_NOT_DECLARED,
                 _ => host_errors::ERR_DDL_REJECTED,
             })
         }
@@ -417,6 +435,7 @@ async fn fetch_rows_within(
 /// is scoped correctly. Accepts exactly one INSERT, UPDATE or DELETE and
 /// nothing else — see [`super::sql_guard`] for what that excludes and why.
 async fn do_execute_raw(
+    policy: &DbPolicy,
     pool: &PgPool,
     sql: &str,
     params: &[serde_json::Value],
@@ -424,8 +443,11 @@ async fn do_execute_raw(
     if has_semicolons(sql) {
         return Err(host_errors::ERR_DDL_REJECTED);
     }
-    guard_raw(sql, sql_guard::check_execute_raw(sql))?;
+    guard_raw(policy, sql, sql_guard::check_execute_raw(sql, policy))?;
     let scoped = scope_raw(sql)?;
+    if let std::borrow::Cow::Owned(sql) = &scoped.sql {
+        guard_raw(policy, sql, sql_guard::check_execute_raw(sql, policy))?;
+    }
     let stamped = scoped
         .site
         .filter(|_| !scoped.stamped.is_empty())
@@ -540,9 +562,16 @@ async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
 /// allowlist (WASM-2 / D-19). Logs the declarative `table-not-declared` detail
 /// and maps to the numeric ABI code. What a call may reach on a site's host is
 /// decided after this, by [`scoping_for`].
-fn enforce_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
-    policy.check_table(table).map_err(|msg| {
-        warn!(denied = %msg, "plugin db call rejected: table outside allowlist");
+fn enforce_table(
+    policy: &DbPolicy,
+    table: &str,
+    access: TableAccess,
+) -> std::result::Result<(), i32> {
+    policy.check_access(table, access).map_err(|msg| {
+        let instead = policy
+            .is_closed(table, access)
+            .then_some(crate::plugin::db_policy::INSTEAD);
+        warn!(denied = %msg, instead, "plugin db call rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
     })
 }
@@ -628,7 +657,7 @@ async fn do_select(
     let query: SelectQuery =
         serde_json::from_str(query_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
     // WASM-2 allowlist gate (before any pool work).
-    checked_table(policy, &query.table)?;
+    checked_table(policy, &query.table, TableAccess::Read)?;
     let texts = query
         .where_clause
         .as_ref()
@@ -643,7 +672,7 @@ async fn do_select(
 fn select_stmt(policy: &DbPolicy, query_json: &str, ctx: &Ctx) -> std::result::Result<Stmt, i32> {
     let query: SelectQuery =
         serde_json::from_str(query_json).map_err(|_| host_errors::ERR_PARAM_DESERIALIZE)?;
-    checked_table(policy, &query.table)?;
+    checked_table(policy, &query.table, TableAccess::Read)?;
 
     // Build column list
     let columns = if query.columns.is_empty() || query.columns.iter().any(|c| c == "*") {
@@ -764,7 +793,7 @@ async fn do_similarity_search(
     if !VALID_IDENTIFIER.is_match(&request.table) {
         return Err(host_errors::ERR_INVALID_IDENTIFIER);
     }
-    authorize_semantic_table(policy, &request.table)?;
+    authorize_semantic_table(policy, &request.table, TableAccess::Read)?;
     if request.vector.is_empty()
         || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
         || request.vector.iter().any(|f| !f.is_finite())
@@ -802,8 +831,12 @@ async fn do_similarity_search(
 /// protected floor, and only the semantic provider may use it. Another plugin
 /// that declares a table of the same name would get ids back that item access
 /// never judged, or write rows the semantic search would rank.
-fn authorize_semantic_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
-    policy.check_table(table).map_err(|msg| {
+fn authorize_semantic_table(
+    policy: &DbPolicy,
+    table: &str,
+    access: TableAccess,
+) -> std::result::Result<(), i32> {
+    policy.check_access(table, access).map_err(|msg| {
         warn!(denied = %msg, "plugin vector call rejected: table outside allowlist");
         host_errors::ERR_TABLE_NOT_DECLARED
     })?;
@@ -864,7 +897,7 @@ async fn do_store_embedding(
     if !VALID_IDENTIFIER.is_match(&request.table) {
         return Err(host_errors::ERR_INVALID_IDENTIFIER);
     }
-    authorize_semantic_table(policy, &request.table)?;
+    authorize_semantic_table(policy, &request.table, TableAccess::Write)?;
     if request.vector.is_empty()
         || request.vector.len() > SIMILARITY_MAX_DIMENSIONS
         || request.vector.iter().any(|f| !f.is_finite())
@@ -1159,11 +1192,15 @@ async fn check_item_site(
 }
 
 /// Check `table` as every structured call does, before any pool work.
-fn checked_table(policy: &DbPolicy, table: &str) -> std::result::Result<(), i32> {
+fn checked_table(
+    policy: &DbPolicy,
+    table: &str,
+    access: TableAccess,
+) -> std::result::Result<(), i32> {
     if !VALID_IDENTIFIER.is_match(table) {
         return Err(host_errors::ERR_INVALID_IDENTIFIER);
     }
-    enforce_table(policy, table)
+    enforce_table(policy, table, access)
 }
 
 /// Parse a JSON object of columns to values, every column a valid identifier.
@@ -1223,7 +1260,7 @@ fn insert_stmt(
     data_json: &str,
     ctx: &Ctx,
 ) -> std::result::Result<Stmt, i32> {
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let data = column_map(data_json)?;
     if data.is_empty() {
         return Err(host_errors::ERR_PARAM_DESERIALIZE);
@@ -1251,7 +1288,7 @@ async fn do_insert(
     table: &str,
     data_json: &str,
 ) -> std::result::Result<String, i32> {
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let ctx = context(policy, pool, table, any_text(data_json), false).await?;
     check_item_site(pool, &ctx, table, data_json, true).await?;
     let stmt = insert_stmt(policy, table, data_json, &ctx)?;
@@ -1273,7 +1310,7 @@ fn update_stmt(
     ctx: &Ctx,
 ) -> std::result::Result<Stmt, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let set = column_map(set_json)?;
     let add = column_map(add_json)?;
     if (set.is_empty() && add.is_empty())
@@ -1317,7 +1354,7 @@ async fn do_update(
     data_json: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let texts = any_text(data_json) || any_text(where_json);
     let ctx = context(policy, pool, table, texts, false).await?;
     check_item_site(pool, &ctx, table, data_json, false).await?;
@@ -1441,7 +1478,7 @@ fn delete_stmt(
     where_json: &str,
     ctx: &Ctx,
 ) -> std::result::Result<Stmt, i32> {
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let mut params = Vec::new();
     let where_sql = where_sql(where_json, &mut params, ctx)?;
     Ok(Stmt {
@@ -1458,7 +1495,7 @@ async fn do_delete(
     table: &str,
     where_json: &str,
 ) -> std::result::Result<u64, i32> {
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let ctx = context(policy, pool, table, any_text(where_json), false).await?;
     let stmt = delete_stmt(policy, table, where_json, &ctx)?;
     do_execute_structured(pool, &stmt.sql, &stmt.params).await
@@ -1492,7 +1529,7 @@ fn upsert_stmt(
     ctx: &Ctx,
 ) -> std::result::Result<Stmt, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
 
     let data: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(data_json).map_err(|_| bad)?;
@@ -1583,7 +1620,7 @@ async fn do_upsert(
     data_json: &str,
     conflict_json: &str,
 ) -> std::result::Result<String, i32> {
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let ctx = context(policy, pool, table, any_text(data_json), true).await?;
     check_item_site(pool, &ctx, table, data_json, true).await?;
     let stmt = upsert_stmt(policy, table, data_json, conflict_json, &ctx)?;
@@ -1652,7 +1689,7 @@ async fn plan_op(
     Ok(match op {
         BatchOp::Insert { table, data } => {
             let data = data.to_string();
-            checked_table(policy, &table)?;
+            checked_table(policy, &table, TableAccess::Write)?;
             let ctx = context(policy, pool, &table, any_text(&data), false).await?;
             check_item_site(pool, &ctx, &table, &data, true).await?;
             Planned {
@@ -1668,7 +1705,7 @@ async fn plan_op(
             guard,
         } => {
             let (set, add, where_) = (json_or(set), json_or(add), where_.to_string());
-            checked_table(policy, &table)?;
+            checked_table(policy, &table, TableAccess::Write)?;
             let texts = any_text(&set) || any_text(&where_);
             let ctx = context(policy, pool, &table, texts, false).await?;
             check_item_site(pool, &ctx, &table, &set, false).await?;
@@ -1683,7 +1720,7 @@ async fn plan_op(
             guard,
         } => {
             let where_ = where_.to_string();
-            checked_table(policy, &table)?;
+            checked_table(policy, &table, TableAccess::Write)?;
             let ctx = context(policy, pool, &table, any_text(&where_), false).await?;
             Planned {
                 stmt: delete_stmt(policy, &table, &where_, &ctx)?,
@@ -1696,7 +1733,7 @@ async fn plan_op(
             conflict,
         } => {
             let (data, conflict) = (data.to_string(), conflict.to_string());
-            checked_table(policy, &table)?;
+            checked_table(policy, &table, TableAccess::Write)?;
             let ctx = context(policy, pool, &table, any_text(&data), true).await?;
             check_item_site(pool, &ctx, &table, &data, true).await?;
             Planned {
@@ -1840,7 +1877,7 @@ async fn do_insert_many(
     table: &str,
     rows_json: &str,
 ) -> std::result::Result<u64, i32> {
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
     let ctx = context(policy, pool, table, any_text(rows_json), false).await?;
     check_item_site(pool, &ctx, table, rows_json, true).await?;
     let stmt = insert_many_stmt(policy, table, rows_json, &ctx)?;
@@ -1856,7 +1893,7 @@ fn insert_many_stmt(
     ctx: &Ctx,
 ) -> std::result::Result<Stmt, i32> {
     let bad = host_errors::ERR_PARAM_DESERIALIZE;
-    checked_table(policy, table)?;
+    checked_table(policy, table, TableAccess::Write)?;
 
     let rows: Vec<serde_json::Map<String, serde_json::Value>> =
         serde_json::from_str(rows_json).map_err(|_| bad)?;
@@ -2367,7 +2404,8 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         Err(_) => return host_errors::ERR_PARAM_DESERIALIZE,
                     };
 
-                    match do_query_raw(&pool, &sql, &params).await {
+                    let policy = caller.data().db_policy.clone();
+                    match do_query_raw(&policy, &pool, &sql, &params).await {
                         Ok(result) => write_string_to_memory(
                             &memory,
                             &mut caller,
@@ -2423,7 +2461,8 @@ pub fn register_db_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         Err(_) => return i64::from(host_errors::ERR_PARAM_DESERIALIZE),
                     };
 
-                    match do_execute_raw(&pool, &sql, &params).await {
+                    let policy = caller.data().db_policy.clone();
+                    match do_execute_raw(&policy, &pool, &sql, &params).await {
                         Ok(rows) => rows as i64,
                         Err(code) => i64::from(code),
                     }
@@ -2540,6 +2579,18 @@ mod tests {
     // `ddl_guard_allows_dml`, `read_only_guard`), whose subject no longer
     // exists: the scanner they tested was the defect.
 
+    /// A raw SQL plugin with `item` open to it, so that what these tests refuse
+    /// is refused for its shape.
+    fn item_policy() -> DbPolicy {
+        DbPolicy::from_parts("probe", Vec::<String>::new(), true)
+            .opening("item", TableAccess::Write)
+    }
+
+    /// The raw SQL policy of the shipped plugin `name`.
+    fn raw_policy(name: &str) -> DbPolicy {
+        DbPolicy::from_parts(name, Vec::<String>::new(), true)
+    }
+
     /// The first defect the keyword scanner could not see: a statement that
     /// begins with `WITH` and writes in the middle of itself. PostgreSQL runs
     /// the `DELETE`; the old `is_read_only` saw the `WITH` and called it a read.
@@ -2547,6 +2598,7 @@ mod tests {
     fn query_raw_refuses_a_data_modifying_cte() {
         let err = sql_guard::check_query_raw(
             "WITH gone AS (DELETE FROM item RETURNING *) SELECT * FROM gone",
+            &item_policy(),
         )
         .expect_err("a writable CTE is not a read");
         assert_eq!(err, sql_guard::RawSqlReject::WriteInsideQuery);
@@ -2560,11 +2612,12 @@ mod tests {
     fn both_paths_refuse_the_nested_comment_statement() {
         let sql = "/* /* */ SELECT 1 */ DROP TABLE item";
         assert_eq!(
-            sql_guard::check_query_raw(sql).expect_err("DROP is not a read"),
+            sql_guard::check_query_raw(sql, &item_policy()).expect_err("DROP is not a read"),
             sql_guard::RawSqlReject::NotAQuery
         );
         assert_eq!(
-            sql_guard::check_execute_raw(sql).expect_err("DROP is not a row change"),
+            sql_guard::check_execute_raw(sql, &item_policy())
+                .expect_err("DROP is not a row change"),
             sql_guard::RawSqlReject::NotARowChange
         );
     }
@@ -2590,7 +2643,7 @@ mod tests {
             "SELECT 1",
         ] {
             assert!(
-                sql_guard::check_execute_raw(refused).is_err(),
+                sql_guard::check_execute_raw(refused, &item_policy()).is_err(),
                 "execute-raw must refuse: {refused}"
             );
         }
@@ -2610,19 +2663,23 @@ mod tests {
             "SELECT pg_terminate_backend(1)",
         ] {
             assert!(
-                sql_guard::check_query_raw(refused).is_err(),
+                sql_guard::check_query_raw(refused, &item_policy()).is_err(),
                 "query-raw must refuse: {refused}"
             );
         }
     }
 
-    /// The allowed neighbours of those, so the denylist is a list and not a
-    /// prefix sweep: the transaction-scoped advisory lock ends with the
-    /// transaction, and a plugin is allowed to be slow.
+    /// The allowed neighbour of those: the transaction-scoped advisory lock
+    /// ends with the transaction. `pg_sleep` was one once and is not.
     #[test]
-    fn query_raw_allows_the_harmless_neighbours() {
-        assert!(sql_guard::check_query_raw("SELECT pg_advisory_xact_lock(1)").is_ok());
-        assert!(sql_guard::check_query_raw("SELECT pg_sleep(4)").is_ok());
+    fn query_raw_allows_the_harmless_neighbour() {
+        assert!(
+            sql_guard::check_query_raw("SELECT pg_advisory_xact_lock(1)", &item_policy()).is_ok()
+        );
+        assert_eq!(
+            sql_guard::check_query_raw("SELECT pg_sleep(4)", &item_policy()),
+            Err(sql_guard::RawSqlReject::DeniedFunction("pg_sleep".into()))
+        );
     }
 
     /// A read that is not quite a read: `FOR UPDATE` takes a row lock, and
@@ -2630,11 +2687,13 @@ mod tests {
     #[test]
     fn query_raw_refuses_locks_and_select_into() {
         assert_eq!(
-            sql_guard::check_query_raw("SELECT * FROM item FOR UPDATE").expect_err("lock"),
+            sql_guard::check_query_raw("SELECT * FROM item FOR UPDATE", &item_policy())
+                .expect_err("lock"),
             sql_guard::RawSqlReject::RowLock
         );
         assert_eq!(
-            sql_guard::check_query_raw("SELECT * INTO copied FROM item").expect_err("into"),
+            sql_guard::check_query_raw("SELECT * INTO copied FROM item", &item_policy())
+                .expect_err("into"),
             sql_guard::RawSqlReject::SelectInto
         );
     }
@@ -2654,14 +2713,14 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    sql_guard::check_query_raw(refused),
+                    sql_guard::check_query_raw(refused, &item_policy()),
                     Err(sql_guard::RawSqlReject::ProtectedTable(_))
                 ),
                 "query-raw must refuse: {refused}"
             );
         }
         assert!(matches!(
-            sql_guard::check_execute_raw("UPDATE users SET name = 'x'"),
+            sql_guard::check_execute_raw("UPDATE users SET name = 'x'", &item_policy()),
             Err(sql_guard::RawSqlReject::ProtectedTable(_))
         ));
     }
@@ -2675,6 +2734,12 @@ mod tests {
     /// plugin whose SQL nobody checked.
     #[test]
     fn every_shipped_plugin_statement_is_still_accepted() {
+        // The statement as a site's own host sends it, when that is another.
+        let on_a_site_host = |sql: &str| match sql_scope::scope(sql, Uuid::from_u128(1)) {
+            Ok(sql_scope::Scoped::Rewritten { sql, .. }) => Some(sql),
+            Ok(_) => None,
+            Err(refusal) => panic!("a site's host refuses {sql}: {refusal}"),
+        };
         // query-raw
         for (plugin, sql) in [
             (
@@ -2730,17 +2795,86 @@ mod tests {
                 "test_plugin_api",
                 "SELECT slug, text, method FROM tpa_notes WHERE user_id = $1::uuid ORDER BY slug",
             ),
-            ("test_queue_worker", "SELECT pg_sleep(4)"),
+            (
+                "test_queue_worker",
+                "SELECT 1 AS n FROM (SELECT generate_series(1, 1000000000000)) s \
+                 WHERE clock_timestamp() >= statement_timestamp() + \
+                 make_interval(secs => $1::float8) LIMIT 1",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "SELECT now() AT TIME ZONE $1",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "SELECT to_char(t, 'YYYY-MM-DD\"T\"HH24:MI' || CASE WHEN date_part('second', t) = 0 \
+                 THEN '' ELSE ':SS' END) AS local \
+                 FROM (SELECT to_timestamp($1) AT TIME ZONE $2 AS t) AS x",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "WITH probe AS (SELECT $1::timestamp AS wall, $2::text AS zone), \
+                 cand AS ( \
+                   SELECT wall, zone, \
+                     ((wall - interval '2 hours') AT TIME ZONE zone) + interval '2 hours' AS before_cand, \
+                     ((wall + interval '2 hours') AT TIME ZONE zone) - interval '2 hours' AS after_cand \
+                   FROM probe \
+                 ) \
+                 SELECT EXTRACT(EPOCH FROM before_cand)::bigint AS before_epoch, \
+                        EXTRACT(EPOCH FROM after_cand)::bigint AS after_epoch, \
+                        (before_cand AT TIME ZONE zone) = wall AS before_rt, \
+                        (after_cand AT TIME ZONE zone) = wall AS after_rt \
+                 FROM cand",
+            ),
+            (
+                "trovato_groups",
+                "SELECT COUNT(*) AS n FROM group_relationship \
+                 WHERE group_id = $1::uuid AND kind = 'content'",
+            ),
+            (
+                "trovato_doc_ingest",
+                "SELECT type, label, settings -> 'fields' AS fields FROM item_type ORDER BY label",
+            ),
+            (
+                "trovato_doc_ingest",
+                "SELECT held.id FROM (SELECT i.id FROM item i WHERE i.type = $1) held \
+                 LEFT JOIN doc_ingest_status s ON s.item_id = held.id AND s.source_field = $2",
+            ),
             ("test_e2e_callee", "SELECT 1 FROM undeclared_table"),
+            (
+                "test_lifecycle_taps",
+                "SELECT count(*) AS n FROM tlt_marker",
+            ),
         ] {
             assert!(
-                sql_guard::check_query_raw(sql).is_ok(),
+                sql_guard::check_query_raw(sql, &raw_policy(plugin)).is_ok(),
                 "{plugin} sends this through query-raw and it must still run: {sql}"
             );
+            if let Some(written) = on_a_site_host(sql) {
+                assert!(
+                    sql_guard::check_query_raw(&written, &raw_policy(plugin)).is_ok(),
+                    "{plugin} on a site's host: {written}"
+                );
+            }
         }
 
         // execute-raw
         for (plugin, sql) in [
+            (
+                "trovato_scheduled_publishing",
+                "UPDATE item SET fields = fields - 'field_publish_on' WHERE id = $1::uuid",
+            ),
+            (
+                "trovato_scheduled_publishing",
+                "UPDATE item SET fields = fields || jsonb_build_object('field_publish_on', $2::bigint) \
+                 WHERE id = $1::uuid AND NOT (fields ? 'field_publish_on')",
+            ),
+            (
+                "trovato_doc_ingest",
+                "UPDATE doc_ingest_status SET status = 'failed', reason = $4, words = NULL, \
+                 changed = EXTRACT(EPOCH FROM NOW())::bigint \
+                 WHERE item_id = $1::uuid AND source_field = $2 AND file_id = $3::uuid",
+            ),
             (
                 "trovato_book",
                 "INSERT INTO book_page (item_id, book_id, parent_item_id, weight) \
@@ -2773,9 +2907,15 @@ mod tests {
             ),
         ] {
             assert!(
-                sql_guard::check_execute_raw(sql).is_ok(),
+                sql_guard::check_execute_raw(sql, &raw_policy(plugin)).is_ok(),
                 "{plugin} sends this through execute-raw and it must still run: {sql}"
             );
+            if let Some(written) = on_a_site_host(sql) {
+                assert!(
+                    sql_guard::check_execute_raw(&written, &raw_policy(plugin)).is_ok(),
+                    "{plugin} on a site's host: {written}"
+                );
+            }
         }
     }
 
@@ -2788,7 +2928,10 @@ mod tests {
     #[test]
     fn a_raw_read_of_site_config_is_refused() {
         assert!(matches!(
-            sql_guard::check_query_raw("SELECT value FROM site_config WHERE name = $1"),
+            sql_guard::check_query_raw(
+                "SELECT value FROM site_config WHERE name = $1",
+                &item_policy()
+            ),
             Err(sql_guard::RawSqlReject::ProtectedTable(_))
         ));
     }
@@ -2799,12 +2942,12 @@ mod tests {
     #[test]
     fn unparseable_and_multiple_statements_are_refused() {
         assert!(matches!(
-            sql_guard::check_query_raw("SELEKT 1"),
+            sql_guard::check_query_raw("SELEKT 1", &item_policy()),
             Err(sql_guard::RawSqlReject::Unparseable(_))
         ));
         // The semicolon check in `do_query_raw` catches this first in
         // production; the guard refuses it on its own too.
-        assert!(sql_guard::check_query_raw("SELECT 1; SELECT 2").is_err());
+        assert!(sql_guard::check_query_raw("SELECT 1; SELECT 2", &item_policy()).is_err());
     }
 
     /// A lazy, never-connected pool: the WASM-2 table gate rejects before any
@@ -2866,7 +3009,7 @@ mod tests {
         );
         // A shape that cannot be scoped is refused with the old code.
         let refused = crate::tenant_scope::scope(site, async {
-            do_query_raw(&lazy_pool(), "TABLE item", &[])
+            do_query_raw(&item_policy(), &lazy_pool(), "TABLE item", &[])
                 .await
                 .unwrap_err()
         })
@@ -2878,8 +3021,26 @@ mod tests {
         );
         let refused = crate::tenant_scope::scope(site, async {
             do_query_raw(
+                &item_policy(),
                 &lazy_pool(),
                 "SELECT * FROM ts_stat('SELECT 1 FROM item')",
+                &[],
+            )
+            .await
+            .unwrap_err()
+        })
+        .await;
+        assert_eq!(
+            refused,
+            host_errors::ERR_DDL_REJECTED,
+            "the guard refuses this one first too"
+        );
+        // One that only the scoping refuses.
+        let refused = crate::tenant_scope::scope(site, async {
+            do_query_raw(
+                &item_policy(),
+                &lazy_pool(),
+                "SELECT 1 FROM item a FULL JOIN other o ON o.item_id = a.id",
                 &[],
             )
             .await
@@ -2894,7 +3055,8 @@ mod tests {
     /// `item`, and so does the scoping.
     #[tokio::test]
     async fn a_batch_op_names_a_per_site_table_in_any_case_on_a_site_host() {
-        let policy = DbPolicy::from_parts("probe", ["Item".to_string()], false);
+        let policy = DbPolicy::from_parts("probe", ["Item".to_string()], false)
+            .opening("item", TableAccess::Write);
         let shape = Arc::new(TableShape::new(
             [
                 ("title", "text", true, false),
@@ -2934,7 +3096,8 @@ mod tests {
     /// database it gets as far as the database.
     #[tokio::test]
     async fn a_structured_call_on_a_per_site_table_is_scoped_on_a_site_host() {
-        let policy = DbPolicy::from_parts("probe", ["item".to_string()], false);
+        let policy = DbPolicy::from_parts("probe", ["item".to_string()], false)
+            .opening("item", TableAccess::Write);
         let q = r#"{"table":"item","columns":["id"]}"#;
         let failed = crate::tenant_scope::scope(on_site(), async {
             do_select(&policy, &lazy_pool(), q).await.unwrap_err()
@@ -2949,7 +3112,8 @@ mod tests {
     #[tokio::test]
     async fn only_the_semantic_provider_searches_embeddings() {
         let request = r#"{"table":"item_embeddings","vector":[0.1],"model":"m","limit":5}"#;
-        let other = DbPolicy::from_parts("probe", ["item_embeddings".to_string()], false);
+        let other = DbPolicy::from_parts("probe", ["item_embeddings".to_string()], false)
+            .opening("item_embeddings", TableAccess::Write);
         let single_site = do_similarity_search(&other, &lazy_pool(), request)
             .await
             .unwrap_err();
@@ -2982,7 +3146,8 @@ mod tests {
     #[tokio::test]
     async fn a_plugins_raw_sql_over_a_site_tagged_kernel_table_is_scoped_on_a_site_host() {
         for table in ["plugin_queue", "config_revision"] {
-            let policy = DbPolicy::from_parts("probe", [table.to_string()], false);
+            let policy = DbPolicy::from_parts("probe", [table.to_string()], false)
+                .opening(table, TableAccess::Read);
             let q = format!(r#"{{"table":"{table}","columns":["id"]}}"#);
             let site = on_site();
             let (structured, raw) = crate::tenant_scope::scope(site, async {
@@ -3170,10 +3335,10 @@ mod tests {
     fn enforce_table_maps_allow_and_deny_to_codes() {
         let policy = policy_allowing("owned_items");
         // Migration-owned/declared table passes the gate.
-        assert!(enforce_table(&policy, "owned_items").is_ok());
+        assert!(enforce_table(&policy, "owned_items", TableAccess::Read).is_ok());
         // Anything else maps to the ABI code.
         assert_eq!(
-            enforce_table(&policy, "secrets").unwrap_err(),
+            enforce_table(&policy, "secrets", TableAccess::Read).unwrap_err(),
             host_errors::ERR_TABLE_NOT_DECLARED
         );
     }
@@ -3221,6 +3386,8 @@ mod tests {
             ["bg54_note", "group_type", "comment"].map(String::from),
             false,
         )
+        .opening("group_type", TableAccess::Write)
+        .opening("comment", TableAccess::Write)
     }
 
     #[test]
@@ -3570,7 +3737,10 @@ mod tests {
             ]
             .map(String::from),
             false,
-        );
+        )
+        .opening("item", TableAccess::Write)
+        .opening("group_type", TableAccess::Write)
+        .opening("group_membership_role", TableAccess::Write);
         let site = on_site();
         let answers = crate::tenant_scope::scope(site, async {
             (
