@@ -17,8 +17,8 @@ model's `decide` asks the one shareability rule, as the Rust does.
 The edge cache model now names the two halves of the shareability rule, which
 the page cache imports rather than restating. `trovato_spec --page-cache` runs
 the model, and `page_cache_lean_differential_test` holds the Rust to it on a
-real Redis; the Lean job starts Redis and runs it at 20,000 cases, a million
-nightly. `verification/README.md` and `docs/deployment/cdn.md` list the
+real Redis; the Lean job starts Redis and runs it at 20,000 cases, and two
+nightly jobs run half a million each. `verification/README.md` and `docs/deployment/cdn.md` list the
 theorems, their assumptions, and the writes that record no purge, whose pages
 stay stale until `PAGE_CACHE_TTL` ends.
 

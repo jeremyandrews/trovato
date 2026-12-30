@@ -68,9 +68,9 @@ jobs:
     # 20,000 cases and about 35 minutes at a million, and the stage publish
     # test (B400f) takes about 40 seconds and about 55 minutes, so the
     # scheduled run expects about 215 minutes and gets 320.
-    # The page cache test (B400s) runs here at 20,000 cases, about five minutes
-    # (300 seconds locally, one test against a local Redis), so a pull request
-    # expects about 35 minutes and gets 55; its
+    # The page cache test (B400s) runs here at 20,000 cases, about seven
+    # minutes (396 seconds locally, one test against a local Redis), so a pull
+    # request expects about 37 minutes and gets 55; its
     # nightly million runs in the page-cache job below, which has a budget of
     # its own.
     timeout-minutes: ${{ github.event_name == 'schedule' && 320 || 55 }}
@@ -186,21 +186,27 @@ jobs:
         run: lake env python3 scripts/checkers/run.py "$RUNNER_TEMP/checker-bin" nanoda
 
   # The page cache differential test (B400s) at a million cases, nightly only:
-  # a job of its own, since with the rest of the nightly it would pass the six
-  # hours a hosted job may run. Pull requests and pushes to main run it at
-  # 20,000 cases in the job above.
+  # jobs of their own, since with the rest of the nightly it would pass the six
+  # hours a hosted job may run. Two run half a million each, each with its own
+  # random seed, so the night runs a million cases. Pull requests and pushes
+  # to main run it at 20,000 cases in the job above.
   page-cache:
-    name: Page cache differential test, a million cases
+    name: Page cache differential test, half ${{ matrix.half }} of a million cases
     if: github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [1, 2]
     runs-on: ubuntu-latest
     # Read access to the CI mirror the Redis service image comes from.
     permissions:
       contents: read
       packages: read
-    # BUDGET: 200,000 cases took 50 minutes locally, so a million expect about
-    # 250. Expected time plus half would pass the 360 minutes a hosted job may
-    # run, so it gets 355, just under that cap, to catch a hang.
-    timeout-minutes: 355
+    # BUDGET: 200,000 cases took 68 minutes locally (a run interleaves a
+    # lookup's check and a store's write with other requests, up to 63 steps),
+    # so half a million expect about 170 minutes, and the build about 35 more:
+    # expected time plus half, 310.
+    timeout-minutes: 310
     services:
       redis:
         image: ghcr.io/jeremyandrews/ci-mirror/redis:7
@@ -219,7 +225,7 @@ jobs:
 
       - name: Validate differential test case count
         env:
-          REQUESTED_CASES: '1000000'
+          REQUESTED_CASES: '500000'
         run: python3 scripts/lean-case-count.py >> "$GITHUB_ENV"
 
       - name: Install elan
