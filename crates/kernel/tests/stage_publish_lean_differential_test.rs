@@ -440,6 +440,7 @@ fn build(rows: &Rows, records: &Records) -> PublishSnapshot {
         label: label.to_string(),
         changed: 7,
         tenant,
+        item: None,
     };
     let base = |b: Option<u8>| b.map(|b| format!("v{b}"));
     for (n, (a, _, source, tenant)) in unique_aliases(&rows.live_aliases) {
@@ -974,6 +975,7 @@ fn a_skipped_alias_keeps_its_page_in_both() {
                 label: "/page".to_string(),
                 changed: 12,
                 tenant: None,
+                item: None,
             }],
             ..LiveState::default()
         },
