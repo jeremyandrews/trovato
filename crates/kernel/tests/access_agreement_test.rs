@@ -1532,7 +1532,9 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         // No service puts a profile in a group, so the rows that say one is are
         // written by hand: the rule must not go by them.
         let whole = serde_json::to_value(&group_type.content_types).unwrap();
-        group_type.content_types.retain(|c| c.item_type != "profile");
+        group_type
+            .content_types
+            .retain(|c| c.item_type != "profile");
         let groups = app.state.groups();
         groups
             .save_type(&group_type)
