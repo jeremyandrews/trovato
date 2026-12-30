@@ -496,6 +496,73 @@ async fn a_user_without_delete_rights_cannot_delete_another_users_item() {
     );
 }
 
+/// A translation is an item in the store and none to a plugin: its id is a
+/// miss at every door for items, for an administrator too, whose words stay.
+#[tokio::test]
+async fn a_translation_is_no_item_to_a_plugin() {
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    let author = some_user(&pool).await;
+    let id = seed_item(&pool, "page", author, 1, json!({})).await;
+    let cleanup = pool.clone();
+    common::defer_cleanup(move || async move {
+        common::remove_translations(&cleanup, id).await;
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&cleanup)
+            .await
+            .ok();
+    });
+    let words = common::translate(&pool, id, "it", "Pagina tradotta", json!({})).await;
+    let items = items_for(&pool);
+
+    let read = run(
+        &pool,
+        admin(),
+        &items,
+        "get-item",
+        &words.to_string(),
+        true,
+        false,
+    )
+    .await;
+    assert!(read.denied_or_missing(), "{} / {}", read.code, read.body);
+    let save = json!({"id": words, "type": "page", "title": "Rubato", "fields": {}}).to_string();
+    let saved = run(&pool, admin(), &items, "save-item", &save, true, false).await;
+    assert!(saved.denied_or_missing(), "{} / {}", saved.code, saved.body);
+    let id_text = words.to_string();
+    let deleted = run(
+        &pool,
+        admin(),
+        &items,
+        "delete-item",
+        &id_text,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(deleted.code, host_errors::ERR_ITEM_NOT_FOUND);
+    let title: String = sqlx::query_scalar("SELECT title FROM item WHERE id = $1 AND kind = 8")
+        .bind(words)
+        .fetch_one(&pool)
+        .await
+        .expect("the translation is still there");
+    assert_eq!(title, "Pagina tradotta");
+
+    // The original answers, so the misses are about the translation.
+    let seen = run(
+        &pool,
+        admin(),
+        &items,
+        "get-item",
+        &id.to_string(),
+        true,
+        false,
+    )
+    .await;
+    assert!(seen.body.contains(&id.to_string()), "{}", seen.code);
+}
+
 /// A create needs the permission the item routes check for the same act.
 #[tokio::test]
 async fn a_user_without_the_create_permission_cannot_create() {
@@ -1802,6 +1869,112 @@ async fn save_item_with_an_expected_revision_writes_only_over_that_revision() {
     .await;
     assert_eq!(missing.body, "null", "no such item, as without the guard");
     forget(&pool, id, &made_as).await;
+}
+
+/// `address` gives an item its web address, on a create and on an update, and
+/// replaces the one it had. A kernel path, another page's address and what is no
+/// path are refused with nothing written.
+#[tokio::test]
+async fn save_item_gives_an_item_its_address_or_writes_nothing() {
+    let pool = probe_pool().await;
+    ensure_type(&pool, "page").await;
+    let items = items_for(&pool);
+    let title = unique("address");
+    let path = title.replace(' ', "-");
+    let save = |body: serde_json::Value| {
+        let (pool, items) = (pool.clone(), Arc::clone(&items));
+        async move {
+            run(
+                &pool,
+                admin(),
+                &items,
+                "save-item",
+                &body.to_string(),
+                true,
+                false,
+            )
+            .await
+        }
+    };
+    let addresses = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            trovato_kernel::models::UrlAlias::find_by_source(&pool, &format!("/item/{id}"))
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|a| a.alias)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let made = save(json!({"type": "page", "title": title, "status": 1, "address": path})).await;
+    assert!(made.code > 0, "{}", made.code);
+    let made: serde_json::Value = serde_json::from_str(&made.body).unwrap();
+    let id: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(addresses(id).await, [format!("/{path}")]);
+
+    let count = |title: String| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM item WHERE title = $1")
+                .bind(title)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let second = unique("address");
+    for (address, code) in [
+        (json!(path), host_errors::ERR_ITEM_ADDRESS_TAKEN),
+        (json!("/admin/x"), host_errors::ERR_ITEM_ADDRESS_TAKEN),
+        (json!("/user/7"), host_errors::ERR_ITEM_ADDRESS_TAKEN),
+        (json!(""), host_errors::ERR_ITEM_INVALID_FIELDS),
+        (json!("two words"), host_errors::ERR_ITEM_INVALID_FIELDS),
+        (json!("a?b"), host_errors::ERR_ITEM_INVALID_FIELDS),
+        (json!(7), host_errors::ERR_PARAM_DESERIALIZE),
+    ] {
+        let body = json!({"type": "page", "title": second, "address": address});
+        assert_eq!(save(body).await.code, code, "{address}");
+    }
+    assert_eq!(count(second.clone()).await, 0, "nothing was written");
+
+    // An update keeps its own address, and may change it.
+    assert!(save(json!({"id": id, "address": path})).await.code > 0);
+    let moved = format!("{path}-moved");
+    assert!(save(json!({"id": id, "address": moved})).await.code > 0);
+    assert_eq!(addresses(id).await, [format!("/{moved}")]);
+
+    // The one it gave up is free, and an update that asks for a taken one
+    // changes nothing.
+    let other = save(json!({"type": "page", "title": second, "address": path})).await;
+    let other: serde_json::Value = serde_json::from_str(&other.body).unwrap();
+    let other: Uuid = other["id"].as_str().unwrap().parse().unwrap();
+    let refused = save(json!({"id": other, "title": "changed", "address": moved})).await;
+    assert_eq!(refused.code, host_errors::ERR_ITEM_ADDRESS_TAKEN);
+    assert_eq!(count(second.clone()).await, 1, "the title is as it was");
+
+    // Without a right to edit the item there is no right to its address.
+    let denied = json!({"id": other, "address": format!("{path}-stranger")}).to_string();
+    let denied = run(
+        &pool,
+        UserContext::anonymous(),
+        &items,
+        "save-item",
+        &denied,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(denied.code, host_errors::ERR_ITEM_ACCESS_DENIED);
+    assert_eq!(addresses(other).await, [format!("/{path}")]);
+
+    for (item, title) in [(id, &title), (other, &second)] {
+        trovato_kernel::models::UrlAlias::delete_by_source(&pool, &format!("/item/{item}"))
+            .await
+            .unwrap();
+        forget(&pool, item, title).await;
+    }
 }
 
 /// Of ten saves decided on one revision at once, one is written: the

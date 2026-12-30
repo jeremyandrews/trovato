@@ -474,6 +474,12 @@ impl GatherService {
         })
     }
 
+    /// The categories and tags these queries read, as the term screens write
+    /// them.
+    pub fn categories(&self) -> &CategoryService {
+        &self.categories
+    }
+
     /// Call `hook` whenever this server's registry changes: after every
     /// write and every reload (`routes::live` rebuilds its routers there).
     /// The first call wins.
@@ -2036,7 +2042,10 @@ impl GatherService {
                 resolved_definition.item_type.clone(),
             )
         {
-            let named = |field: &str| field.strip_prefix("fields.").map(str::to_string);
+            let named = |field: &str| {
+                let path = field.strip_prefix("fields.")?;
+                Some(access::governing_field(path).to_string())
+            };
             let asked: Vec<String> = resolved_definition
                 .filters
                 .iter()
@@ -2359,7 +2368,8 @@ impl GatherService {
                         .await;
                     self.resolve_row_authors(&mut rows, &row_items, &viewer)
                         .await;
-                    self.resolve_row_files(&mut rows, &row_items, &viewer).await;
+                    self.resolve_row_files(&mut rows, &row_items, &viewer, stage_ids)
+                        .await;
                     self.drop_hidden_links(&mut rows, &row_items, &viewer).await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
@@ -2526,6 +2536,7 @@ impl GatherService {
         rows: &mut [serde_json::Value],
         row_items: &[access::RowItem],
         viewer: &UserContext,
+        stage_ids: &[Uuid],
     ) {
         let (Some(items), Some(files), Some(types)) = (
             self.item_access.get(),
@@ -2535,8 +2546,9 @@ impl GatherService {
             return;
         };
 
-        // Each row's item, and the file ids each of its File fields names.
-        let mut file_fields: HashMap<String, Vec<String>> = HashMap::new();
+        // Each row's item, and what each of its File and Media fields names:
+        // files, or media items.
+        let mut file_fields: HashMap<String, Vec<(String, bool)>> = HashMap::new();
         let mut wanted: Vec<(usize, Uuid, NamedFiles)> = Vec::new();
         for (index, (row, item)) in rows.iter().zip(row_items).enumerate() {
             if row_id(row).is_none() {
@@ -2552,22 +2564,25 @@ impl GatherService {
                     .map(|def| {
                         def.fields
                             .iter()
-                            .filter(|f| matches!(f.field_type, trovato_sdk::types::FieldType::File))
-                            .map(|f| f.field_name.clone())
+                            .filter_map(|f| {
+                                let media = crate::content::media_field::is_media_field(f);
+                                (media || crate::content::file_refs::is_file_field(f))
+                                    .then(|| (f.field_name.clone(), media))
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
                 file_fields.insert(row_type.to_string(), names);
             }
-            let named: Vec<(String, Vec<Uuid>)> = file_fields[row_type]
+            let named: NamedFiles = file_fields[row_type]
                 .iter()
-                .filter_map(|name| {
+                .filter_map(|(name, media)| {
                     let value = row
                         .get("fields")
                         .and_then(|fields| fields.get(name))
                         .or_else(|| row.get(name));
                     let ids = crate::content::file_refs::file_field_ids(value);
-                    (!ids.is_empty()).then(|| (name.clone(), ids))
+                    (!ids.is_empty()).then(|| (name.clone(), *media, ids))
                 })
                 .collect();
             if !named.is_empty() {
@@ -2578,14 +2593,31 @@ impl GatherService {
             return;
         }
 
-        let mut ids: Vec<Uuid> = wanted
-            .iter()
-            .flat_map(|(_, _, named)| named.iter().flat_map(|(_, ids)| ids.iter().copied()))
-            .collect();
-        ids.sort();
-        ids.dedup();
+        let ids_of = |of_media: bool| {
+            let mut ids: Vec<Uuid> = wanted
+                .iter()
+                .flat_map(|(_, _, named)| named)
+                .filter(|(_, media, _)| *media == of_media)
+                .flat_map(|(_, _, ids)| ids.iter().copied())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
+        let ids = ids_of(false);
         let shown: Vec<Uuid> = wanted.iter().map(|(_, id, _)| *id).collect();
         let storage = files.storage();
+        // Every row's media in one statement, under the rule their files are
+        // served by (`content::media_load`), none when no row names one.
+        let media = items
+            .media_for_rows(&ids_of(true), &shown, stage_ids, viewer, |uri| {
+                storage.public_url(uri)
+            })
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "reading gather rows' media failed");
+                HashMap::new()
+            });
         let found = match items
             .files_for_rows(&ids, &shown, |uri| storage.public_url(uri))
             .await
@@ -2593,13 +2625,21 @@ impl GatherService {
             Ok(found) => found,
             Err(e) => {
                 tracing::warn!(error = %e, "resolving gather row files failed");
-                return;
+                HashMap::new()
             }
         };
 
         for (index, item_id, named) in wanted {
             let mut by_field = serde_json::Map::new();
-            for (name, ids) in named {
+            for (name, is_media, ids) in named {
+                if is_media {
+                    let entries: Vec<serde_json::Value> =
+                        ids.iter().filter_map(|id| media.get(id).cloned()).collect();
+                    if !entries.is_empty() {
+                        by_field.insert(name, serde_json::Value::Array(entries));
+                    }
+                    continue;
+                }
                 let entries: Vec<serde_json::Value> = ids
                     .iter()
                     .filter_map(|id| found.get(id))
@@ -2937,6 +2977,17 @@ impl GatherService {
         } else {
             (HashMap::new(), HashSet::new())
         };
+        // What a translation leaves to its original, when one is laid over.
+        let parts = match self.content_types.get() {
+            Some(types)
+                if context.language.is_some()
+                    && record_ctx.is_none()
+                    && builder_def.base_table == "item" =>
+            {
+                types.translated_parts(builder_def.item_type.as_deref())
+            }
+            _ => std::collections::BTreeMap::new(),
+        };
         let (served, type_gin) = match (record_ctx, builder_def.item_type.as_deref()) {
             (None, Some(t)) if builder_def.base_table == "item" => self.served(t),
             _ => (HashSet::new(), false),
@@ -3002,6 +3053,7 @@ impl GatherService {
             .with_group_predicate(group_predicate)
             .with_extensions(self.extensions.clone())
             .with_language(context.language.clone())
+            .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
@@ -3272,7 +3324,7 @@ impl GatherService {
                 // A row we cannot reconstruct cannot be access-checked: deny.
                 let allowed = match (items, item, &groups) {
                     (Some(items), Some(item), Some(groups)) => items
-                        .check_access_prefetched(item, "view", viewer, groups)
+                        .check_access_prefetched(item, "view", viewer, groups, None)
                         .await
                         .unwrap_or(false),
                     (Some(items), Some(item), None) => items
@@ -3421,23 +3473,18 @@ impl GatherService {
         // not one per row. Otherwise each candidate is checked as it is
         // read, holding one reconstructed row at a time, as before groups.
         let group_aware = items.groups_may_apply(viewer).await;
+        // Comments are a batch too: the items they are on are read once.
+        let comments = access::ListedKinds::of(builder.definition()).comments;
         let mut scanned_candidates: Vec<paging::Candidate> = Vec::with_capacity(candidates.len());
-        if group_aware {
+        if group_aware || comments {
             let candidate_items: Vec<Option<crate::models::Item>> = candidates
                 .iter()
                 .map(access::access_item_from_row)
                 .collect();
-            let groups = items
-                .group_prefetch(tx, &candidate_items, "view", viewer)
-                .await;
+            let access =
+                access::ViewAccess::prepare(items, viewer, tx, &candidate_items, group_aware).await;
             for item in &candidate_items {
-                let visible = match item {
-                    Some(item) => items
-                        .check_access_prefetched(item, "view", viewer, &groups)
-                        .await
-                        .unwrap_or(false),
-                    None => false,
-                };
+                let visible = access.allows(item.as_ref()).await;
                 scanned_candidates.push(paging::Candidate {
                     id: item.as_ref().map(|i| i.id).unwrap_or_default(),
                     visible,
@@ -4469,7 +4516,7 @@ impl GatherService {
             description: source.description.clone(),
             definition: source.definition.clone(),
             display: source.display.clone(),
-            plugin: "admin".to_string(),
+            plugin: crate::plugin::names::ADMIN.to_string(),
             created: 0, // will be set by register_query
             changed: 0,
         };
@@ -4569,7 +4616,7 @@ impl GatherService {
                     empty_text: Some("No published content.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4619,7 +4666,7 @@ impl GatherService {
                     empty_text: Some("No items of this type.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4663,7 +4710,7 @@ impl GatherService {
                     empty_text: Some("No items by this author.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4693,7 +4740,7 @@ impl GatherService {
                     empty_text: Some("No content items.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             // ── 23.8: Admin Entity Gather Views ──
@@ -4719,7 +4766,7 @@ impl GatherService {
                     empty_text: Some("No comments.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4753,7 +4800,7 @@ impl GatherService {
                     empty_text: Some("No URL aliases.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4778,7 +4825,7 @@ impl GatherService {
                     empty_text: Some("No roles defined.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
             GatherQuery {
@@ -4803,7 +4850,7 @@ impl GatherService {
                     empty_text: Some("No content types defined.".to_string()),
                     ..Default::default()
                 },
-                plugin: "core".to_string(),
+                plugin: crate::plugin::names::CORE.to_string(),
                 ..Default::default()
             },
         ]
@@ -4926,6 +4973,19 @@ impl GatherService {
             {
                 errors.push(format!(
                     "Select field table alias '{alias}' contains invalid characters"
+                ));
+            }
+        }
+
+        // The words of a translation are parts of fields, each with its own
+        // access decision: a gather names one of them, never all at once.
+        let named = definition.fields.iter().map(|f| &f.field_name);
+        let named = named.chain(definition.all_filters().into_iter().map(|f| &f.field));
+        for name in named.chain(definition.sorts.iter().map(|s| &s.field)) {
+            if access::names_all_words(name) {
+                errors.push(format!(
+                    "Field '{name}' is the translated words of every field: name the field \
+                     too, as in '{name}.<field>.title'"
                 ));
             }
         }
@@ -6020,8 +6080,9 @@ fn shows_author(row: &serde_json::Value) -> bool {
     row.get("author_id").is_some_and(|v| !v.is_null())
 }
 
-/// Each File field of a row that names files, with the file ids it names.
-type NamedFiles = Vec<(String, Vec<Uuid>)>;
+/// Each File or Media field of a row that names something: its name, whether it
+/// is a Media field, and the files or the media items it names.
+type NamedFiles = Vec<(String, bool, Vec<Uuid>)>;
 
 /// Whether `query` is served on the current request's host: everywhere,
 /// except a network wide gather on a site's own host in `host` mode (see

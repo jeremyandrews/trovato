@@ -132,7 +132,7 @@ pub struct RecoveryFlow {
 ///
 /// **Not a session.** It authorizes exactly one thing — setting a new
 /// credential on the named account — and then the normal session is established
-/// through `setup_session`, so `cycle_id` fires. A recovery success never hands
+/// through `routes::sign_in`, so `cycle_id` fires. A recovery success never hands
 /// out a standing authenticated session, which is what bounds the blast radius
 /// of the weakest link in the whole system.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -136,7 +136,8 @@ FieldType::Float                            // Decimal numbers
 FieldType::Boolean                          // True/false
 FieldType::Date                             // Date
 FieldType::Email                            // Email address
-FieldType::File                             // File upload
+FieldType::Media                            // media item ids; media_types, image_style in settings
+FieldType::File                             // File upload (deprecated: use Media)
 FieldType::RecordReference("speaker".into())       // Reference to an item type
 FieldType::CategoryReference("topics".into())      // Tags of one category
 FieldType::Link                             // {"uri" or "target_item", "title"?, "new_tab"?}
@@ -318,6 +319,8 @@ falls back to role permissions: `{op} any content`, `{op} any {type}`,
 host::log("info", "plugin", "message");   // trace, debug, info, warn, error
 host::log("error", "plugin", "error");
 ```
+The line carries the plugin's real name, whatever the second argument says. A
+message is one line, cut at 8 KB.
 
 ### Variables (Persistent)
 ```rust
@@ -468,6 +471,10 @@ let row = db::upsert("my_votes", &json!({"k": k, "score": 3}), &json!({"target":
 let n = db::insert_many("my_votes", &rows)?;                      // ≤ 500, all or none; Err(-82)
 let out = db::batch(&ops)?;                                       // ≤ 50 ops, one transaction; "guard": true, Err(-87) / Err(-88)
 ```
+A statement returns at most 10,000 rows and 16 MB, a write's returned rows
+included, or the call is `Err(-89)` and nothing is written; it waits at most 2
+seconds for a lock (`Err(-12)`). Read a page at a time.
+
 A table whose rows each belong to one site goes in `site_tables` (and
 `db_tables`): on a site's host the structured calls read and store that site
 only, and raw SQL naming it is refused (-16), except over the four tables

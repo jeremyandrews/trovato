@@ -7,6 +7,7 @@ mod ai;
 mod cache;
 mod crypto;
 mod db;
+mod db_session;
 pub mod doc_convert;
 pub mod geo;
 pub mod group;
@@ -30,6 +31,7 @@ pub(crate) mod trace;
 pub mod user;
 mod variables;
 pub mod vocabulary;
+pub mod vote;
 
 use std::ops::Range;
 
@@ -65,6 +67,7 @@ pub use timer::register_timer_functions;
 pub use user::register_user_functions;
 pub use variables::register_variables_functions;
 pub use vocabulary::register_vocabulary_functions;
+pub use vote::register_vote_functions;
 
 /// Registers one host interface's functions on a plugin `Linker`.
 ///
@@ -103,6 +106,7 @@ pub const HOST_INTERFACE_REGISTRARS: &[(&str, HostInterfaceRegistrar)] = &[
     ("message", register_message_functions),
     ("geo", register_geo_functions),
     ("doc-convert", register_doc_convert_functions),
+    ("vote", register_vote_functions),
 ];
 
 /// Register every known host interface with the linker.

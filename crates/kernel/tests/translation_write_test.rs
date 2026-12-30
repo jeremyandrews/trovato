@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Something can write a content translation.
 //!
-//! `item_translation` has been read since it was added: the request overlay in
+//! A translation is an item beside its original (BG167), and `item_translation`
+//! the view that shows them. It was a table, read since it was added: the request overlay in
 //! `routes/helpers.rs`, the join in the gather query builder, the sitemap's
 //! alternate links and the translated menu labels all consult it. Nothing in the
-//! kernel ever put a row in. Outside tests the only writer was SQL, so every one
+//! kernel then put a row in. Outside tests the only writer was SQL, so every one
 //! of those readers was reading something no part of the product could produce,
 //! and the admin translation screens could show a translation they had no way to
 //! create.
@@ -562,15 +563,7 @@ fn a_translation_cannot_be_deleted_from_an_item_the_translator_cannot_view() {
         let visible = create_item(app, &format!("Delete Public {tag}")).await;
 
         for item in [draft, visible] {
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title, fields) \
-                 VALUES ($1, 'it', 'Da rimuovere', '{}'::jsonb) \
-                 ON CONFLICT (item_id, language) DO NOTHING",
-            )
-            .bind(item)
-            .execute(&app.db)
-            .await
-            .expect("seed a translation to remove");
+            common::translate(&app.db, item, "it", "Da rimuovere", serde_json::json!({})).await;
         }
 
         let (_, cookies) = common::user_holding(app, "transdaccess", &["translate content"]).await;
@@ -752,7 +745,7 @@ fn the_remove_translation_form_asks_first_and_then_removes() {
         let question = common::input_value_in(form, "_confirm").expect("the question");
         assert_eq!(
             question,
-            "Remove the it translation? This cannot be undone."
+            "Remove the Italian translation from the site? Readers get the original instead. Its words are kept, and saving them here again brings it back."
         );
         let label = common::input_value_in(form, "_confirm_label").expect("the label");
         let body = format!(
@@ -780,7 +773,7 @@ fn the_remove_translation_form_asks_first_and_then_removes() {
 
         let (status, confirm) = get(app, &cookies, "/admin/confirm").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(confirm.contains("Remove the it translation? This cannot be undone."));
+        assert!(confirm.contains("Remove the Italian translation from the site?"));
         let status = post(
             app,
             &cookies,

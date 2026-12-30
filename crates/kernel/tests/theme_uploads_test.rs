@@ -60,15 +60,18 @@ fn app() -> &'static TestApp {
         std::thread::spawn(move || {
             handle.block_on(async {
                 let root = common::project_root();
-                common::boot_with_plugins_enabled(&["trovato_image_styles"], |config| {
-                    config.files_url = STORE_URL.to_string();
-                    config.templates_dirs = vec![root.join("templates")];
-                    config.themes_dirs = vec![root.join("themes")];
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                    config.runtime.domain_check_secret = Some(DOMAIN_CHECK_SECRET.to_string());
-                })
+                common::plugin_turns::in_plugin_status_turns(
+                    &["trovato_image_styles"],
+                    common::boot_with_plugins_enabled(&["trovato_image_styles"], |config| {
+                        config.files_url = STORE_URL.to_string();
+                        config.templates_dirs = vec![root.join("templates")];
+                        config.themes_dirs = vec![root.join("themes")];
+                        config.runtime.tenant_resolution = TenantResolution::Host;
+                        config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                        config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        config.runtime.domain_check_secret = Some(DOMAIN_CHECK_SECRET.to_string());
+                    }),
+                )
                 .await
             })
         })
@@ -163,7 +166,7 @@ async fn remove_site(app: &'static TestApp, tenant: Uuid) {
         "DELETE FROM file_managed WHERE tenant_id = $1",
         "DELETE FROM site_config WHERE tenant_id = $1",
         // A theme such as Manuale gives the site tiles of its own.
-        "DELETE FROM tile WHERE tenant_id = $1",
+        common::tiles::REMOVE_OF_SITE,
         "DELETE FROM tenant WHERE id = $1",
         "DELETE FROM users WHERE tenant_id = $1",
     ] {

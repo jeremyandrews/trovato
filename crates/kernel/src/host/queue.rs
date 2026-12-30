@@ -189,7 +189,7 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                         warn!(
                             error = %e,
                             plugin = %plugin_name,
-                            queue = %queue_name,
+                            queue = ?queue_name,
                             "queue_push: DB insert failed"
                         );
                         -5i32
@@ -288,7 +288,7 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                             warn!(
                                 error = %e,
                                 plugin = %plugin_name,
-                                queue = %queue_name,
+                                queue = ?queue_name,
                                 "enqueue: DB insert failed"
                             );
                             host_errors::ERR_QUEUE_INSERT_FAILED
@@ -373,8 +373,8 @@ pub fn register_queue_functions(linker: &mut Linker<PluginState>) -> Result<()> 
                             warn!(
                                 error = %e,
                                 plugin = %sender,
-                                owner = %owner,
-                                queue = %queue_name,
+                                owner = ?owner,
+                                queue = ?queue_name,
                                 "push-to: DB insert failed"
                             );
                             host_errors::ERR_QUEUE_INSERT_FAILED

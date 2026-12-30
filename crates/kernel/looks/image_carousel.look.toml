@@ -1,6 +1,6 @@
 # The `image_carousel` look (docs/design/display.md, section 2).
 label = "Carousel"
-accepts = ["file"]
+accepts = ["file", "media"]
 values = "all"
 behaviour = "carousel"
 

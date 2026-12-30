@@ -33,9 +33,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("app init thread panicked")
     })
 }
 
@@ -594,7 +599,7 @@ fn the_tile_form_saves_and_reloads_a_section_menu() {
         let db = app.db.clone();
         let owned = machine_name.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+            let _ = sqlx::query(common::tiles::REMOVE_NAMED)
                 .bind(&owned)
                 .execute(&db)
                 .await;
@@ -604,13 +609,8 @@ fn the_tile_form_saves_and_reloads_a_section_menu() {
         let submit =
             |path: String, fields: String| admin_submit(app, &cookies, &machine_name, path, fields);
         let stored = || async {
-            sqlx::query_as::<_, (Uuid, serde_json::Value)>(
-                "SELECT id, config FROM tile WHERE machine_name = $1",
-            )
-            .bind(&machine_name)
-            .fetch_one(&app.db)
-            .await
-            .unwrap()
+            let tile = common::tiles::named(&app.db, &machine_name).await.unwrap();
+            (tile.id, tile.config)
         };
 
         let add = page("/admin/structure/tiles/add".to_string()).await;

@@ -17,8 +17,10 @@
 //! name the media items [`crate::content::media::adopt_files`] gave their
 //! files just before, in the same transaction, and the tag index with
 //! its aggregate deltas (`item_tag_index` and `item_aggregate`,
-//! [`crate::aggregate`]). Later parts add theirs here, beside them, not in
-//! each writer: tag parent edges.
+//! [`crate::aggregate`]), and the parent edges of a tag row
+//! (`item_tag_parent`, `crate::content::tag_kind::row_effects`, BG11
+//! part 12), judged by the category's rules in the same transaction. Later
+//! parts add theirs here, beside them, not in each writer.
 //!
 //! ## Aggregates
 //!
@@ -247,9 +249,17 @@ pub async fn apply_row_effects_listed(
     .execute(&mut *conn)
     .await
     .context("failed to take the type's locks")?;
-    let definitions =
-        crate::content::file_refs::load_item_field_definitions(conn, new.id, new.item_type).await?;
+    let (definitions, kind) = crate::content::file_refs::load_item_field_definitions_and_kind(
+        conn,
+        new.id,
+        new.item_type,
+    )
+    .await?;
     let retyped = old.is_some_and(|o| o.item_type != new.item_type);
+    // A tag row's parents, judged and indexed before anything else of it.
+    if kind == crate::content::kind::TAG_CODE && stage == WriteStage::Row {
+        crate::content::tag_kind::row_effects(conn, old, new).await?;
+    }
     let fields = unique::unique_fields(&definitions);
     if !fields.is_empty() || retyped {
         claim_effects(conn, old, new, stage, &fields, retyped).await?;
@@ -568,6 +578,10 @@ async fn release_unheld(conn: &mut PgConnection, id: Uuid) -> Result<()> {
 }
 
 /// [`release_unheld`] with the item's type and its unique fields known.
+///
+/// The item's address claims (item type `*`) are never released here: they
+/// go when no `url_alias` row of the item holds the address (the
+/// `url_alias_claim` trigger), whatever the item's fields hold.
 async fn release_unheld_with(
     conn: &mut PgConnection,
     id: Uuid,
@@ -587,7 +601,8 @@ async fn release_unheld_with(
     let held: Vec<(String, String)> = held.into_iter().collect();
     let (names, keys) = split(&held);
     sqlx::query(
-        "DELETE FROM item_unique u WHERE u.item_id = $1 AND NOT (u.item_type = $2 \
+        "DELETE FROM item_unique u WHERE u.item_id = $1 AND u.item_type <> '*' \
+         AND NOT (u.item_type = $2 \
          AND (u.field, u.value_key) IN \
              (SELECT field, value_key FROM unnest($3::text[], $4::text[]) AS h(field, value_key)))",
     )

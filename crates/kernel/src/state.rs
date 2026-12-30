@@ -65,7 +65,7 @@ struct AppStateInner {
     probes: Arc<crate::routes::health::Probes>,
 
     /// Plugin search path on disk.
-    plugins_dirs: Vec<PathBuf>,
+    plugin_path: crate::plugin::PluginPath,
 
     /// The page builder components pages may use: the standard set and the
     /// components of the plugins enabled at startup.
@@ -254,6 +254,9 @@ struct AppStateInner {
 
     /// Tile rendering service.
     tiles: Arc<services::tile::TileService>,
+
+    /// Where tile items are placed (BG15 part 14).
+    tile_placements: services::tile_placement::TilePlacementService,
 
     /// URL alias writes.
     aliases: Arc<services::url_alias::UrlAliasService>,
@@ -573,7 +576,14 @@ impl AppState {
         // tell a known plugin's entry from one naming a plugin nobody
         // installed, rather than announcing every configured entry as active
         // before that is known.
-        let discovered = PluginRuntime::discover_plugins(&config.plugins_dirs).await;
+        // A plugin refused for its name is logged here and stops nothing.
+        let plugin_path = config.plugin_path();
+        let discovery = crate::plugin::discovery::discover(&plugin_path).await;
+        discovery.log();
+        for why in crate::plugin::discovery::idle_overrides(&plugin_path, &discovery) {
+            warn!(reason = %why, "PLUGIN_OVERRIDES has an entry that does nothing");
+        }
+        let discovered = &discovery.found;
 
         // The operator allowlist (`PLUGIN_HTTP_PRIVATE_ALLOW`): one client per
         // entry, built once here and shared (behind an `Arc`) by every
@@ -672,7 +682,7 @@ impl AppState {
             PluginRuntime::new(&plugin_config).context("failed to create plugin runtime")?;
 
         plugin_runtime
-            .load_enabled(&config.plugins_dirs, &enabled_set)
+            .load_discovered(&discovery, &enabled_set)
             .await
             .context("failed to load plugins")?;
         // A manifest is checked against the kinds this site knows, which only
@@ -737,11 +747,25 @@ impl AppState {
         // refuses to start, as a bad `COOKIE_SECURE` does. A plugin that offers
         // a slot but was not chosen loads as usual and its slot tap is never
         // called; say so once, so an operator sees an unchosen provider.
-        crate::slots::check_providers(&config.slots, |name| {
-            discovered
-                .get(name)
+        // One that was refused for its name stops no start: its slot fails
+        // as it does for a provider that is down, and the log says why. One
+        // whose manifest cannot be used still does.
+        let refused_provider = |name: &str| {
+            enabled_set.contains(name) && discovery.refusal(name).is_some_and(|r| r.for_name)
+        };
+        for (def, name) in config.slots.plugin_choices() {
+            if refused_provider(&name) {
+                tracing::error!(
+                    plugin = %name,
+                    slot = def.id,
+                    "the plugin chosen for a slot was refused (see above): the slot does not work"
+                );
+                continue;
+            }
+            let facts = discovered
+                .get(&name)
                 .map(|(info, _)| crate::slots::ProviderFacts {
-                    enabled: enabled_set.contains(name),
+                    enabled: enabled_set.contains(&name),
                     provides: info.slots.provides.clone(),
                     implements: info.taps.implements.clone(),
                     host_interfaces: info
@@ -749,10 +773,10 @@ impl AppState {
                         .as_ref()
                         .map(|c| c.host_interfaces.clone())
                         .unwrap_or_default(),
-                })
-        })
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        for (name, (info, _)) in &discovered {
+                });
+            crate::slots::check_provider(def, &name, facts).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        for (name, (info, _)) in discovered {
             if !enabled_set.contains(name) {
                 continue;
             }
@@ -775,13 +799,15 @@ impl AppState {
             String,
             (crate::plugin::PluginInfo, std::path::PathBuf),
         > = discovered
-            .into_iter()
-            .filter(|(name, _)| enabled_set.contains(name))
+            .iter()
+            .filter(|(name, _)| enabled_set.contains(*name))
+            .map(|(name, found)| (name.clone(), found.clone()))
             .collect();
         if writes && config.migrate_on_start {
             let mut lock = crate::migrate::MigrationLock::acquire(&db).await?;
             lock.set_policy(crate::migrate::Policy::default()).await?;
             let applied = crate::migrate::run_plugins(&mut lock, &enabled_discovered).await?;
+            crate::release::record_at_start(lock.conn()).await?;
             lock.release().await?;
             if !applied.is_empty() {
                 // The servers already running read the functions again too.
@@ -808,7 +834,7 @@ impl AppState {
         // loader; the manifest check above cannot see that, so check the
         // loaded set too.
         for (def, plugin) in config.slots.plugin_choices() {
-            if plugin_runtime.get_plugin(&plugin).is_none() {
+            if plugin_runtime.get_plugin(&plugin).is_none() && !refused_provider(&plugin) {
                 anyhow::bail!(
                     "{}: plugin {plugin} is chosen for slot {} but its module did not load (see the plugin errors above)",
                     def.setting(),
@@ -1091,7 +1117,7 @@ impl AppState {
         menu_registry.register(crate::menu::MenuDefinition {
             path: "/".to_string(),
             title: "Home".to_string(),
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             permission: String::new(),
             callback: String::new(),
             parent: None,
@@ -1112,6 +1138,20 @@ impl AppState {
         .into();
         let openapi = parking_lot::RwLock::new(openapi);
 
+        // Create content type registry. Before the permissions: whose a content
+        // type is decides whose its permissions are.
+        let content_types = Arc::new(ContentTypeRegistry::new(
+            db.clone(),
+            cache_config.ttl_content_types,
+            metrics.clone(),
+        ));
+        content_types.set_field_kinds(field_kinds.clone());
+        direct_storage.set_field_kinds(field_kinds.clone());
+        content_types
+            .sync_from_plugins(&tap_dispatcher)
+            .await
+            .context("failed to sync content types")?;
+
         // Plugin permissions, collected the same way and for the same reason: a
         // permission declaration is a constant, so it is gathered once here
         // rather than asked for during a request. Dispatched without services,
@@ -1126,6 +1166,12 @@ impl AppState {
         // grid's save revoked them.
         let plugin_permissions = {
             let perm_state = RequestState::without_services(UserContext::anonymous());
+            let silent: Vec<String> = plugin_runtime
+                .plugins()
+                .values()
+                .filter(|p| !p.info.taps.implements.iter().any(|tap| tap == "tap_perm"))
+                .map(|p| p.info.name.clone())
+                .collect();
             let results = tap_dispatcher.dispatch("tap_perm", "{}", perm_state).await;
             let registry =
                 crate::plugin::permission_registry::PluginPermissionRegistry::from_tap_results(
@@ -1133,17 +1179,25 @@ impl AppState {
                         .into_iter()
                         .map(|r| (r.plugin_name, r.output))
                         .collect(),
-                );
+                )
+                .with_silent(silent);
+            // Whose each one is depends on what the site has stored (B366). A
+            // failure is logged and not fatal: the site boots with the
+            // declarations as they came, and the stored ones as they were.
+            let registry =
+                match crate::plugin::permission_registry::settle(&db, &registry, writes).await {
+                    Ok(settled) => settled,
+                    Err(e) => {
+                        error!(
+                            error = format!("{e:#}"),
+                            "failed to settle the declared plugin permissions"
+                        );
+                        registry
+                    }
+                };
+            registry.log_rejections();
             if !registry.is_empty() {
                 info!(count = registry.len(), "registered plugin permissions");
-            }
-            // A failure to store is logged and not fatal: the site boots with
-            // the grid showing the kernel's permissions only, which is what it
-            // did before this existed.
-            if writes
-                && let Err(e) = crate::plugin::permission_registry::persist(&db, &registry).await
-            {
-                error!(error = %e, "failed to store declared plugin permissions");
             }
             Arc::new(registry)
         };
@@ -1180,20 +1234,12 @@ impl AppState {
             let results = tap_dispatcher
                 .dispatch("tap_tools", "{}", tools_state)
                 .await;
-            let declared: std::collections::HashSet<(String, String)> = plugin_permissions
-                .permissions()
-                .iter()
-                .map(|p| (p.plugin.clone(), p.name.clone()))
-                .collect();
             let tools = crate::tools::PluginTools::from_tap_results_checked(
                 results
                     .into_iter()
                     .map(|r| (r.plugin_name, r.output))
                     .collect(),
-                &|plugin, permission| {
-                    crate::models::role::KERNEL_PERMISSIONS.contains(&permission)
-                        || declared.contains(&(plugin.to_string(), permission.to_string()))
-                },
+                &|plugin, permission| plugin_permissions.may_ask_for(plugin, permission),
             );
             // Only the enabled plugins are loaded, so every one that answered is
             // enabled; keep the live set equal to the enabled set from here on.
@@ -1227,19 +1273,6 @@ impl AppState {
             }
             Arc::new(registry)
         };
-
-        // Create content type registry
-        let content_types = Arc::new(ContentTypeRegistry::new(
-            db.clone(),
-            cache_config.ttl_content_types,
-            metrics.clone(),
-        ));
-        content_types.set_field_kinds(field_kinds.clone());
-        direct_storage.set_field_kinds(field_kinds.clone());
-        content_types
-            .sync_from_plugins(&tap_dispatcher)
-            .await
-            .context("failed to sync content types")?;
 
         // What the enabled plugins add to the display layer, as data
         // (`docs/design/display.md`, section 8): read before the theme engine
@@ -1399,6 +1432,12 @@ impl AppState {
             .await
             .context("failed to register default gather queries")?;
 
+        // What the kernel and the enabled plugins ship, as the code shipped it
+        // (hosted tenancy part S4): one statement, and none on a request.
+        crate::catalogue::record_shipped(&db, |name| enabled_set.contains(name))
+            .await
+            .context("failed to record the catalogue")?;
+
         // Feed autodiscovery, per audience, from the same query sets the live
         // feed routes are built from (replaced on every rebuild).
         let feeds =
@@ -1428,7 +1467,7 @@ impl AppState {
         );
 
         // Initialize locale service (before theme engine so trans filter is available)
-        let locale = if enabled_set.contains("trovato_locale") {
+        let locale = if enabled_set.contains(crate::plugin::names::LOCALE) {
             let locale_service = services::locale::LocaleService::new(db.clone(), metrics.clone());
             locale_service.set_default_language(&default_language);
             if let Err(e) = locale_service.load_language(&default_language).await {
@@ -1766,6 +1805,8 @@ impl AppState {
             db.clone(),
             audit_trail.clone(),
         ));
+        let tile_placements =
+            services::tile_placement::TilePlacementService::new(db.clone(), audit_trail.clone());
         let aliases = Arc::new(services::url_alias::UrlAliasService::new(
             db.clone(),
             audit_trail.clone(),
@@ -1879,7 +1920,7 @@ impl AppState {
         ];
 
         // Initialize optional services based on enabled plugins
-        let audit = if enabled_set.contains("trovato_audit_log") {
+        let audit = if enabled_set.contains(crate::plugin::names::AUDIT_LOG) {
             Some(Arc::new(services::audit::AuditService::with_ip_storage(
                 db.clone(),
                 config.runtime.client_ip_storage,
@@ -1892,15 +1933,15 @@ impl AppState {
         // whether `trovato_content_locking` is enabled when they use it, so a
         // plugin enabled after boot locks without a restart. The cron cleanup
         // below runs only for a plugin enabled at boot, whose table exists.
-        let content_lock_enabled = enabled_set.contains("trovato_content_locking");
+        let content_lock_enabled = enabled_set.contains(crate::plugin::names::CONTENT_LOCKING);
         let content_lock = Some(Arc::new(services::content_lock::ContentLockService::new(
             db.clone(),
         )));
 
-        if enabled_set.contains("trovato_image_styles") {
+        if enabled_set.contains(crate::plugin::names::IMAGE_STYLES) {
             services::image_style::set_serving(true);
         }
-        let image_styles = if enabled_set.contains("trovato_image_styles") {
+        let image_styles = if enabled_set.contains(crate::plugin::names::IMAGE_STYLES) {
             Some(Arc::new(services::image_style::ImageStyleService::new(
                 db.clone(),
             )))
@@ -1908,7 +1949,7 @@ impl AppState {
             None
         };
 
-        let oauth = if enabled_set.contains("trovato_oauth2") {
+        let oauth = if enabled_set.contains(crate::plugin::names::OAUTH2) {
             match config.jwt_secret.as_deref() {
                 Some(secret) if secret.len() >= 32 => {
                     // Warn about low-entropy secrets
@@ -1948,7 +1989,7 @@ impl AppState {
         }
 
         let comments = OnceLock::new();
-        if enabled_set.contains("trovato_comments") {
+        if enabled_set.contains(crate::plugin::names::COMMENTS) {
             let _ = comments.set(Arc::new(services::comment::CommentService::new(
                 db.clone(),
                 tap_services.clone(),
@@ -1982,7 +2023,7 @@ impl AppState {
         cron.set_ai_providers(ai_providers.clone());
         cron.set_ai_budgets(ai_budgets.clone());
         cron.set_search_service(search.clone());
-        cron.set_pagefind_enabled(enabled_set.contains("trovato_search"));
+        cron.set_pagefind_enabled(enabled_set.contains(crate::plugin::names::SEARCH));
         // The security-audit retention window and the Pagefind index destination
         // used to be read from the environment inside the tasks themselves.
         cron.apply_runtime_config(&config.runtime);
@@ -2057,7 +2098,7 @@ impl AppState {
                 probes: Arc::new(crate::routes::health::Probes::new(
                     config.health_token.clone(),
                 )),
-                plugins_dirs: config.plugins_dirs.clone(),
+                plugin_path: config.plugin_path(),
                 page_builder_components,
                 plugin_static_dirs,
                 enabled_plugins,
@@ -2110,6 +2151,7 @@ impl AppState {
                 users,
                 roles,
                 tiles,
+                tile_placements,
                 aliases,
                 redirects,
                 menu_links,
@@ -2153,6 +2195,15 @@ impl AppState {
                 weak.upgrade().is_some_and(|inner| {
                     crate::menu::navigation::viewer_may_follow(&AppState { inner }, user, path)
                 })
+            }));
+        }
+
+        // A plugin's vote (`host::vote`) is decided by what decides the REST
+        // routes' votes. Weak, as below: the state holds these services.
+        {
+            let weak = Arc::downgrade(&state.inner);
+            state.tap_services().set_vote_state(Arc::new(move || {
+                weak.upgrade().map(|inner| AppState { inner })
             }));
         }
 
@@ -2487,8 +2538,8 @@ impl AppState {
     }
 
     /// Get the plugin search path.
-    pub fn plugins_dirs(&self) -> &[PathBuf] {
-        &self.inner.plugins_dirs
+    pub fn plugin_path(&self) -> &crate::plugin::PluginPath {
+        &self.inner.plugin_path
     }
 
     /// The page builder component registry: the standard components and
@@ -2532,6 +2583,13 @@ impl AppState {
         self.inner.enabled_plugins.read().clone()
     }
 
+    /// Whether `plugin` is enabled and yet does not run on this server: it was
+    /// refused or could not be loaded when the server started.
+    pub fn plugin_did_not_load(&self, plugin: &str) -> bool {
+        let errors = self.inner.plugin_runtime.load_errors();
+        errors.iter().any(|failed| failed.plugin == plugin)
+    }
+
     /// Whether `plugin` is enabled network wide, whatever the current scope:
     /// [`Self::network_enabled_plugins`] for one name, copying nothing.
     pub fn is_network_enabled(&self, plugin: &str) -> bool {
@@ -2552,7 +2610,7 @@ impl AppState {
         if enabled {
             set.insert(plugin.to_string());
             // Late-init plugin services that weren't created at startup.
-            if plugin == "trovato_comments" {
+            if plugin == crate::plugin::names::COMMENTS {
                 self.init_comments_service();
             }
         } else {
@@ -2888,6 +2946,11 @@ impl AppState {
         &self.inner.tiles
     }
 
+    /// Get the service that places tile items.
+    pub fn tile_placements(&self) -> &services::tile_placement::TilePlacementService {
+        &self.inner.tile_placements
+    }
+
     /// Get the URL alias write service.
     pub fn aliases(&self) -> &Arc<services::url_alias::UrlAliasService> {
         &self.inner.aliases
@@ -3000,6 +3063,38 @@ impl AppState {
         &self.inner.webauthn_settings
     }
 
+    /// What counts as a second factor on the current request's site (B353):
+    /// the relying party id its passkeys work under, if they work at any of
+    /// its addresses, and what opens an authenticator app's secret. Never the
+    /// request's `Host`, which the visitor picks: somebody with a stolen
+    /// password would pick the one where the owner's passkey does not count.
+    pub fn factors_here(&self) -> services::second_factor::Here<'_> {
+        services::second_factor::Here {
+            tenant: crate::tenant_scope::write_tenant(),
+            rp_id: self
+                .passkey_address()
+                .map(|_| self.webauthn_settings().rp_id.as_str()),
+            secret_box: self.secret_box().map(AsRef::as_ref),
+        }
+    }
+
+    /// The address of the current request's site at which a browser can use a
+    /// passkey ([`services::webauthn::passkey_address`]). `None` when there is
+    /// none, as on a hosted site none of whose hosts is a related origin. A
+    /// single site and the network are at `SITE_URL`'s host and the domains
+    /// they were given: an allowed origin may also be one they left, or
+    /// another application's.
+    pub fn passkey_address(&self) -> Option<String> {
+        let here =
+            crate::tenant_scope::tenant().unwrap_or(crate::models::tenant::DEFAULT_TENANT_ID);
+        let site_url = url::Url::parse(&self.inner.runtime.site_url).ok();
+        let site_host = site_url.as_ref().and_then(url::Url::host_str);
+        services::webauthn::passkey_address(self.webauthn()?, &self.base_url(), |host| {
+            let routed = self.inner.tenant_domains.lookup(host).map(|site| site.id);
+            services::webauthn::is_host_of(here, routed, Some(host) == site_host)
+        })
+    }
+
     /// Encryption at rest for small secrets (B350), or `None` when
     /// `ENCRYPTION_KEY` is unset and every feature that needs it is disabled.
     pub fn secret_box(&self) -> Option<&Arc<crate::secret_box::SecretBox>> {
@@ -3043,10 +3138,9 @@ impl AppState {
     /// `None` on a site that does not run `trovato_image_styles` (hosted
     /// tenancy part 10).
     pub fn image_styles(&self) -> Option<&Arc<services::image_style::ImageStyleService>> {
-        self.inner
-            .image_styles
-            .as_ref()
-            .filter(|_| crate::plugin::site_plugins::active_here("trovato_image_styles"))
+        self.inner.image_styles.as_ref().filter(|_| {
+            crate::plugin::site_plugins::active_here(crate::plugin::names::IMAGE_STYLES)
+        })
     }
 
     /// Get the OAuth2 service (if oauth2 plugin is enabled). `None` on a site
@@ -3056,7 +3150,7 @@ impl AppState {
         self.inner
             .oauth
             .as_ref()
-            .filter(|_| crate::plugin::site_plugins::active_here("trovato_oauth2"))
+            .filter(|_| crate::plugin::site_plugins::active_here(crate::plugin::names::OAUTH2))
     }
 
     /// Get the locale service (if locale plugin is enabled). `None` on a site
@@ -3065,12 +3159,12 @@ impl AppState {
         self.inner
             .locale
             .as_ref()
-            .filter(|_| crate::plugin::site_plugins::active_here("trovato_locale"))
+            .filter(|_| crate::plugin::site_plugins::active_here(crate::plugin::names::LOCALE))
     }
 
     /// The redirect cache, while the redirects plugin is enabled.
     pub fn redirect_cache(&self) -> Option<&Arc<services::redirect::RedirectCache>> {
-        self.is_plugin_enabled("trovato_redirects")
+        self.is_plugin_enabled(crate::plugin::names::REDIRECTS)
             .then_some(&self.inner.redirect_cache)
     }
 
@@ -3158,7 +3252,7 @@ impl AppState {
     /// enabled *and* the service initialized — since the service is
     /// late-initialized when the plugin is enabled after startup.
     pub fn comments_if_enabled(&self) -> Option<&Arc<services::comment::CommentService>> {
-        if !self.is_plugin_enabled("trovato_comments") {
+        if !self.is_plugin_enabled(crate::plugin::names::COMMENTS) {
             return None;
         }
         self.inner.comments.get()

@@ -180,15 +180,15 @@ pub const PER_SITE_TABLES: &[&str] = &[
     "url_alias",
     "menu",
     "menu_link",
-    "tile",
+    "tile_placement",
     "file_managed",
     "redirect",
 ];
 
 /// The views over a per site table that keep the name and the columns of a
-/// table that went: `comment` shows the comment items. Read by site as its
-/// table is, and not in the table inventory, which lists what stores rows.
-pub const PER_SITE_VIEWS: &[&str] = &["comment"];
+/// table that went: `comment` shows the comment items, `item_translation` the
+/// published translations. Read by site as their table is, and not in the table inventory, which lists what stores rows.
+pub const PER_SITE_VIEWS: &[&str] = &["comment", "item_translation"];
 
 /// Kernel tables whose rows name their site in `tenant_id` but which no
 /// plugin reads by site: the job queue (`NULL` for a network wide job) and
@@ -206,7 +206,8 @@ pub const PER_SITE_VIEWS: &[&str] = &["comment"];
 /// the `group-api` host interface, which answers per site. The unique field
 /// claims (`item_unique`, BG11p4) and the item reference index
 /// (`item_reference`, BG15b) are keyed by their site and written only by the
-/// kernel's item writes, as are the tag index (`item_tag_index`) and the
+/// kernel's item writes, as are the tag index (`item_tag_index`), the tag
+/// parents (`item_tag_parent`, BG11 part 12) and the
 /// counts (`item_aggregate`, whose keys name their site's subjects and which
 /// has no `tenant_id`, so a plugin's SQL over it is refused on a site host).
 /// The site theme tables (`site_theme_revision`, `site_theme_live`, themes
@@ -231,6 +232,7 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
     "item_unique",
     "item_reference",
     "item_tag_index",
+    "item_tag_parent",
     "item_aggregate",
 ];
 
@@ -246,18 +248,12 @@ pub const SITE_TAGGED_TABLES: &[&str] = &[
 /// since BG54a ([`is_scoped_on_site_host`]).
 /// (`redirect`, the other plugin table that holds site content, is in
 /// [`PER_SITE_TABLES`] since part 3.)
-pub const PLUGIN_SITE_TABLES: &[&str] = &[
-    "book_page",
-    "item_translation",
-    "editing_lock",
-    "doc_ingest_status",
-];
+pub const PLUGIN_SITE_TABLES: &[&str] = &["book_page", "editing_lock", "doc_ingest_status"];
 
 /// The column of each [`PLUGIN_SITE_TABLES`] table that names the item
 /// whose site its trigger stores in `tenant_id`.
 pub const PLUGIN_SITE_ITEM_COLUMNS: &[(&str, &str)] = &[
     ("book_page", "item_id"),
-    ("item_translation", "item_id"),
     ("editing_lock", "entity_id"),
     ("doc_ingest_status", "item_id"),
 ];
@@ -282,17 +278,22 @@ pub fn is_refused_on_site_host(table: &str) -> bool {
 /// Kernel tables keyed by site that only the kernel changes:
 /// the unique field claims (`item_unique`, BG11p4) and the item reference
 /// index (`item_reference`, BG15b), the tag index and the counts (BG11p7),
+/// the tag parents (`item_tag_parent`, BG11p12),
 /// and the site theme (`site_theme_revision`, `site_theme_live`, themes
-/// part (o1)), which only its store writes.
+/// part (o1)), which only its store writes, and the tile placements
+/// (`tile_placement`, BG15 part 14), whose conditions and number only their
+/// service checks.
 /// A plugin's structured call over them
 /// stays refused on a site host (BG54a scopes the others instead).
 pub const KERNEL_WRITTEN_TABLES: &[&str] = &[
     "item_unique",
     "item_reference",
     "item_tag_index",
+    "item_tag_parent",
     "item_aggregate",
     "site_theme_revision",
     "site_theme_live",
+    "tile_placement",
 ];
 
 /// The tables loaded plugins declare per site (`[capabilities]

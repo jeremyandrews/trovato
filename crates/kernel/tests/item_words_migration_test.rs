@@ -122,11 +122,12 @@ async fn version(
     id
 }
 
-/// How many versions each item has.
+/// How many versions each item has,
+/// the tiles aside, which a later migration of the same run makes items of.
 async fn counts(pool: &PgPool) -> BTreeMap<Uuid, i64> {
     sqlx::query_as::<_, (Uuid, i64)>(
         "SELECT i.id, count(r.id) FROM item i LEFT JOIN item_revision r ON r.item_id = i.id \
-         GROUP BY i.id",
+         WHERE i.kind <> 6 GROUP BY i.id",
     )
     .fetch_all(pool)
     .await
@@ -137,11 +138,11 @@ async fn counts(pool: &PgPool) -> BTreeMap<Uuid, i64> {
 
 /// Every item's row but its pointer, and what is queued for the search index.
 ///
-/// Without the column a later migration of the same run adds.
+/// Without the columns and the tiles later migrations of the same run add.
 async fn rows(pool: &PgPool) -> (Value, Value) {
     sqlx::query_as(
-        "SELECT (SELECT jsonb_agg(to_jsonb(i) - 'current_revision_id' - 'menu_name' \
-                                  ORDER BY i.id) FROM item i), \
+        "SELECT (SELECT jsonb_agg(to_jsonb(i) - 'current_revision_id' - 'menu_name' - 'category_id' \
+                                  ORDER BY i.id) FROM item i WHERE i.kind <> 6), \
                 (SELECT COALESCE(jsonb_agg(to_jsonb(q) ORDER BY to_jsonb(q)::text), '[]') \
                  FROM search_index_queue q)",
     )

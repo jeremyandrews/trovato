@@ -36,6 +36,7 @@
 
 mod direct;
 pub mod plugin_config;
+pub mod preview;
 pub mod site;
 pub mod yaml;
 
@@ -189,6 +190,48 @@ pub struct ConfigItem {
     pub comment_mode: Option<String>,
 }
 
+/// Whether `stored` holds the words of the file `translation`, so that writing
+/// it would change nothing. Such a file is never refused: older code stored
+/// translations that are refused today, and a site's own export holds them.
+pub(crate) fn same_words(
+    stored: Option<&ConfigEntity>,
+    translation: &ConfigItemTranslation,
+) -> bool {
+    matches!(stored, Some(ConfigEntity::ItemTranslation(s))
+        if s.title == translation.title && s.fields == translation.fields
+            && s.status == translation.status)
+}
+
+/// Why a file's translation is refused, naming what it names: the text for
+/// [`crate::content::TranslationRefused`] of a config file.
+pub(crate) fn translation_refusal(
+    translation: &ConfigItemTranslation,
+    refused: crate::content::TranslationRefused,
+) -> String {
+    use crate::content::TranslationRefused as Refused;
+    let ConfigItemTranslation {
+        item_id, language, ..
+    } = translation;
+    match refused {
+        Refused::NoItem => format!("item_translation names item {item_id}, which does not exist"),
+        Refused::Language => {
+            format!("item_translation names language '{language}', which the site does not have")
+        }
+        Refused::OwnLanguage => format!(
+            "item_translation translates item {item_id} into '{language}', the item's own language"
+        ),
+        Refused::Comment
+        | Refused::Kind
+        | Refused::OfNoItem
+        | Refused::Denied
+        | Refused::Title
+        | Refused::LongTitle
+        | Refused::Fields => {
+            format!("item_translation of item {item_id} into '{language}': {refused}")
+        }
+    }
+}
+
 /// One language's translation of a content item, as a config file.
 ///
 /// Stored at `item_translation.<item uuid>.<language>.yml`.
@@ -211,9 +254,19 @@ pub struct ConfigItemTranslation {
     /// The translated title.
     pub title: String,
 
-    /// The translated field values, by field name.
+    /// The translated field values, by field name. A link is whole here, as in an
+    /// item's file, though only its title is the translation's.
     #[serde(default)]
     pub fields: serde_json::Value,
+
+    /// 1 when readers get the words, 0 for a translation that was removed from
+    /// the site. A file without it is of a published one.
+    #[serde(default = "published")]
+    pub status: i16,
+}
+
+fn published() -> i16 {
+    1
 }
 
 /// A managed file shipped by a config set: `file.<uuid>.yml`.
@@ -722,11 +775,12 @@ pub trait ConfigStorage: Send + Sync {
         None
     }
 
-    /// Load what the category tag taps need, before an import writes a tag
-    /// or a stage: a storage that loads the plugins only when an import
-    /// needs them loads them here, and fails when it cannot, so no tag is
+    /// Load what the taps of `entity_type` need, before an import writes one: a
+    /// tag or a stage (the category tag taps), or a translation
+    /// (`tap_item_update`). A storage that loads the plugins only when an import
+    /// needs them loads them here, and fails when it cannot, so nothing is
     /// written without the taps it should call. A no-op otherwise.
-    async fn prepare_taps(&self) -> Result<()> {
+    async fn prepare_taps(&self, _entity_type: &str) -> Result<()> {
         Ok(())
     }
 
@@ -748,6 +802,12 @@ pub trait ConfigStorage: Send + Sync {
         _items: &[Uuid],
     ) -> Result<Vec<(Uuid, crate::content::field_values::LinkTarget)>> {
         Ok(Vec::new())
+    }
+
+    /// What the saves since the last call did not store as its file said, for
+    /// the import's report. None by default.
+    fn take_warnings(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// The import of the items `items` has ended: forget them. A no-op by

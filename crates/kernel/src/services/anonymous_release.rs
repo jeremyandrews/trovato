@@ -315,10 +315,9 @@ pub(crate) async fn release(
         // A preview only reads; only a deletion locks the rows it rewrites.
         let items: Vec<Item> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM item i WHERE ($2::uuid IS NULL OR i.id > $2)
-               AND i.kind NOT IN (1, {links}) AND (i.author_id = $1 OR {commented})
+               AND {alone} AND (i.author_id = $1 OR {commented})
              ORDER BY i.id LIMIT 128{lock}",
-            // A menu link stays whatever its author chooses (`user_erasure`).
-            links = crate::content::kind::MENU_LINK_CODE,
+            alone = crate::content::kind::standalone_predicate_on("i"),
             commented = crate::models::comment::WROTE_ON_ITEM_SQL,
             lock = if apply { " FOR UPDATE" } else { "" },
         )))

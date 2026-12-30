@@ -463,7 +463,11 @@ pub async fn inject_site_context_with_sections(
     let page_tiles = match tiles {
         Some(tiles) => tiles,
         None => crate::services::tile::PageTiles {
-            active: state.tiles().active().await.unwrap_or_default(),
+            active: state
+                .tiles()
+                .active_under(&state.theme().current_theme_name())
+                .await
+                .unwrap_or_default(),
             ..Default::default()
         },
     };
@@ -494,6 +498,14 @@ pub async fn inject_site_context_with_sections(
         .collect();
     let mut site_menus =
         crate::menu::navigation::site_menus(state, viewer, &active_language, &requested_path).await;
+    let page_facts = crate::models::tile_conditions::PageFacts::new(
+        path,
+        &active_language,
+        viewer.authenticated,
+        &user_roles,
+        current_item.as_ref().map(|item| item.item_type.as_str()),
+    )
+    .counted_in(page_tiles.assets.judging());
     let drawn_menus = crate::services::standard_menus::settle(
         state,
         &all_config,
@@ -503,12 +515,7 @@ pub async fn inject_site_context_with_sections(
             drawn_regions
                 .iter()
                 .any(|region| region.name == tile.region)
-                && tile.is_visible(
-                    path,
-                    &user_roles,
-                    viewer.authenticated,
-                    current_item.as_ref().map(|item| item.item_type.as_str()),
-                )
+                && tile.is_shown_on(&page_facts)
         },
     );
     context.insert("account_in_tiles", &drawn_menus.account);
@@ -702,6 +709,7 @@ pub async fn inject_site_context_with_sections(
         .tiles()
         .render_regions(&drawn_regions, &active, &drawn, path, &tile_render)
         .await;
+    tile_assets.judging().report(tenant);
     // The four variables themes read before regions were declared. They go
     // in the release after this one (UPGRADING.md); `regions` replaces them.
     for legacy in ["header", "navigation", "sidebar", "footer"] {
@@ -1724,7 +1732,7 @@ pub async fn breadcrumb_trail(
         // A translated title lives in the content translation plugin's table,
         // which exists only where that plugin is on.
         let translate_to = (language != state.default_language()
-            && state.is_plugin_enabled("trovato_content_translation"))
+            && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION))
         .then_some(language);
         let pages = crate::models::UrlAlias::pages_at_aliases(
             state.db(),
@@ -2009,7 +2017,7 @@ pub fn build_hreflang_links(
 /// The default language's address is the canonical alias verbatim; every other
 /// language is that same address behind a `/{lang}` prefix, which is how the
 /// language prefix negotiator reads it back. Existence comes from
-/// `item_translation` in one query, and a translation in a language the site no
+/// the published translations in one query, and a translation in a language the site no
 /// longer configures is dropped rather than offered.
 pub async fn available_translations(
     state: &crate::state::AppState,
@@ -2047,10 +2055,9 @@ pub async fn available_translations(
 
 /// Apply a translation overlay to an item's title and fields.
 ///
-/// If a translation exists for `language`, the item's title is replaced
-/// (when the translated title is non-empty) and translated JSONB fields
-/// are merged into the item's existing fields. Errors are logged and
-/// silently ignored so the caller falls back to the default language.
+/// If a translation exists for `language`, its words are put over the item's
+/// ([`crate::content::translation::overlay`]). Errors are logged and ignored,
+/// so the caller falls back to the default language.
 pub async fn apply_translation_overlay(
     items: &crate::content::ItemService,
     item: &mut crate::models::Item,
@@ -2058,16 +2065,8 @@ pub async fn apply_translation_overlay(
 ) {
     match items.load_translation(item.id, language).await {
         Ok(Some(translation)) => {
-            if !translation.title.is_empty() {
-                item.title = translation.title;
-            }
-            if let Some(translated_fields) = translation.fields.as_object()
-                && let Some(item_fields) = item.fields.as_object_mut()
-            {
-                for (key, value) in translated_fields {
-                    item_fields.insert(key.clone(), value.clone());
-                }
-            }
+            let definitions = items.field_definitions(&item.item_type);
+            crate::content::translation::overlay(item, &translation, &definitions);
         }
         Ok(None) => {}
         Err(e) => {
@@ -2369,6 +2368,7 @@ async fn resolve_item_references(
             title: item.title.clone(),
             fields: item.fields.clone(),
             files: HashMap::new(),
+            media_read: false,
             comments: None,
             comment_mode: item.comment_mode.clone(),
         })
@@ -2765,18 +2765,44 @@ pub async fn resolve_gather_reference_with(
 /// lands after saving the item, and where the comment pages link back to it.
 pub async fn item_path(state: &AppState, item_id: Uuid) -> String {
     let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let alias = item_alias(state, item_id, &language).await;
+    alias.unwrap_or_else(|| format!("/item/{item_id}"))
+}
+
+/// The address of an item on the live site in `language`: [`item_path`], for a
+/// reader who is sent there from an address in no language.
+pub async fn item_path_in(state: &AppState, item_id: Uuid, language: &str) -> String {
+    let source = format!("/item/{item_id}");
+    let sources = std::slice::from_ref(&source);
+    let aliases = crate::models::UrlAlias::canonical_aliases_for_stages(
+        state.db(),
+        sources,
+        &[LIVE_STAGE_ID],
+        language,
+    )
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "failed to resolve an item's address, falling back to its id");
+        Default::default()
+    });
+    let path = aliases.get(&source).filter(|path| is_local_path(path));
+    // Not `canonical_urls_for_ids`, whose prefix is the request's.
+    let prefix = state.languages().prefix(language).to_string();
+    format!("{prefix}{}", path.unwrap_or(&source))
+}
+
+/// An item's canonical alias in `language` with the prefix of the request's, if it
+/// has one.
+async fn item_alias(state: &AppState, item_id: Uuid, language: &str) -> Option<String> {
     let id = item_id.to_string();
     let urls = crate::models::UrlAlias::canonical_urls_for_ids(
         state.db(),
         std::slice::from_ref(&id),
         &[LIVE_STAGE_ID],
-        &language,
+        language,
     )
     .await;
-    urls.get(&id)
-        .filter(|url| is_local_path(url))
-        .cloned()
-        .unwrap_or_else(|| format!("/item/{item_id}"))
+    urls.get(&id).filter(|url| is_local_path(url)).cloned()
 }
 
 /// Where `viewer` goes from a form about `item`, once it is saved or left:

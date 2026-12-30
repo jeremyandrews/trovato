@@ -1109,6 +1109,24 @@
             white-space: nowrap;
         }
 
+        /* Actions named by a date to the second (a list of revisions) are too
+           long for one line: they wrap, so that none is past the edge. */
+        td.operations--wrap {
+            inline-size: auto;
+            min-inline-size: 21rem;
+            white-space: normal;
+        }
+
+        .operations--wrap > .button {
+            margin-block: var(--space-1);
+            margin-inline: 0 var(--space-2);
+        }
+
+        .operations--wrap > .revision-current {
+            margin-inline-start: 0;
+            white-space: nowrap;
+        }
+
         .operations__note {
             display: inline-block;
             min-inline-size: min(14rem, 40vw);
@@ -3029,6 +3047,11 @@
         margin: 0;
         overflow-wrap: anywhere;
     }
+
+    /* A directory in the reason would not break, and hide it on a phone. */
+    .plugin-refusal__reason {
+        overflow-wrap: anywhere;
+    }
 }
 
 @layer components {
@@ -3312,6 +3335,16 @@
     margin-block-start: var(--space-5);
 }
 
-.notice--status + .admin-card {
+.notice--status + .admin-card,
+.notice--warning + .admin-card {
     margin-block-start: var(--space-5);
+}
+
+/* What a translator is told of the original, above the form or the versions. */
+.translation-note {
+    margin-block-end: var(--space-5);
+}
+
+.translation-note > :last-child {
+    margin-block-end: 0;
 }

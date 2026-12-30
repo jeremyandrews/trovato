@@ -117,7 +117,8 @@ pub enum SecurityEventKind {
     /// A passkey was removed from an account.
     PasskeyRevoked,
     /// A credential or password removal was refused because it would have left
-    /// the account with no way in (the ≥1-active-recovery-path invariant, D-33).
+    /// the account with no way in (the ≥1-active-recovery-path invariant, D-33),
+    /// or a second factor's because the code given for it was wrong.
     CredentialRemovalBlocked,
 
     // ── Authentication (Story 4.2) ──────────────────────────────────────────
@@ -280,8 +281,13 @@ pub enum SecurityEventKind {
     /// many recovery codes came with it. Never the secret, a code, or a
     /// recovery code.
     TotpEnrolled,
-    /// A TOTP factor (and its recovery codes) was removed.
+    /// A TOTP factor (and its recovery codes) was removed. `details.proof` is
+    /// what its owner proved it with, `details.via` (`admin`, `cli`) who else
+    /// took it off.
     TotpRemoved,
+    /// A recovery code signed somebody in, in place of a code from the app:
+    /// `details.codes_left` is how many are unused now. Never the code.
+    TotpRecoveryCodeUsed,
 
     // ── Files (B321a) ───────────────────────────────────────────────────────
     /// A file was refused before it was stored. `details` holds the file's
@@ -341,6 +347,7 @@ impl SecurityEventKind {
             Self::SiteSettingsChanged => "site.settings_changed",
             Self::TotpEnrolled => "totp.enrolled",
             Self::TotpRemoved => "totp.removed",
+            Self::TotpRecoveryCodeUsed => "totp.recovery_code_used",
 
             Self::FileUploadRefused => "file.upload_refused",
         }
@@ -957,6 +964,9 @@ mod tests {
             SecurityEventKind::TimerSettingsChanged,
             SecurityEventKind::PasswordPolicyChanged,
             SecurityEventKind::SiteSettingsChanged,
+            SecurityEventKind::TotpEnrolled,
+            SecurityEventKind::TotpRemoved,
+            SecurityEventKind::TotpRecoveryCodeUsed,
             SecurityEventKind::FileUploadRefused,
         ];
         let mut seen = std::collections::HashSet::new();

@@ -3,13 +3,13 @@
 //! These commands operate with a minimal context (database pool only),
 //! without starting the full server or loading WASM modules.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use sqlx::PgPool;
 
-use super::runtime::PluginRuntime;
-use super::{lifecycle, migration, status};
+use super::discovery::{self, Discovery, PluginPath};
+use super::{lifecycle, migration, names, status};
 use crate::state::AppState;
 
 /// Scaffold a new plugin directory under `{workspace_root}/plugins/{name}/`.
@@ -28,25 +28,9 @@ use crate::state::AppState;
 /// Returns an error if the name is invalid, the directory already exists,
 /// `workspace_root` is not a Trovato workspace root, or any file write fails.
 pub fn cmd_plugin_new(workspace_root: &Path, name: &str) -> Result<()> {
-    // Validate: must not be empty.
-    if name.is_empty() {
-        bail!("plugin name cannot be empty; must match [a-z][a-z0-9_]*");
-    }
-
-    // Validate: lowercase alphanumeric + underscores, must start with a letter.
-    if !name
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_lowercase())
-        .unwrap_or(false)
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-    {
-        bail!(
-            "invalid plugin name '{name}': must match [a-z][a-z0-9_]* \
-             (lowercase letters, digits, underscores only)"
-        );
+    // Validate: a name that will load.
+    if let Some(why) = names::refusal(name) {
+        bail!("invalid plugin name: {why}");
     }
 
     // Validate: workspace_root looks like a Trovato repository root.
@@ -90,6 +74,13 @@ pub fn cmd_plugin_new(workspace_root: &Path, name: &str) -> Result<()> {
     }
 
     println!("Plugin '{name}' scaffolded at plugins/{name}/");
+    if names::is_bundled_only(name) {
+        println!();
+        println!(
+            "Note: a plugin with this name loads only from the first directory of PLUGINS_DIR. \
+             To ship it from another one, choose a name that does not start with trovato_ or test_."
+        );
+    }
     println!();
     println!("Next steps:");
     println!("  1. Edit plugins/{name}/src/lib.rs to implement your taps");
@@ -296,13 +287,14 @@ fn append_workspace_member(workspace_root: &Path, name: &str) -> Result<()> {
 }
 
 /// List all discovered plugins and their status.
-pub async fn cmd_plugin_list(pool: &PgPool, plugins_dirs: &[PathBuf]) -> Result<()> {
-    let discovered = PluginRuntime::discover_plugins(plugins_dirs).await;
+pub async fn cmd_plugin_list(pool: &PgPool, path: &PluginPath) -> Result<()> {
+    let discovery = discovery::discover(path).await;
+    let discovered = &discovery.found;
     let statuses = status::get_all_statuses(pool).await?;
     let status_map: std::collections::HashMap<String, &status::PluginStatus> =
         statuses.iter().map(|s| (s.name.clone(), s)).collect();
 
-    if discovered.is_empty() && statuses.is_empty() {
+    if discovered.is_empty() && statuses.is_empty() && discovery.refused.is_empty() {
         println!("No plugins found.");
         return Ok(());
     }
@@ -314,7 +306,7 @@ pub async fn cmd_plugin_list(pool: &PgPool, plugins_dirs: &[PathBuf]) -> Result<
     println!("{}", "-".repeat(71));
 
     // Show all discovered plugins
-    for (name, (info, _dir)) in &discovered {
+    for (name, (info, _dir)) in discovered {
         let status_str = match status_map.get(name) {
             Some(s) if s.status == status::STATUS_ENABLED => "enabled",
             Some(_) => "disabled",
@@ -338,13 +330,53 @@ pub async fn cmd_plugin_list(pool: &PgPool, plugins_dirs: &[PathBuf]) -> Result<
             } else {
                 "disabled"
             };
+            let why = if discovery.refusal(&ps.name).is_some() {
+                "not loaded, see below"
+            } else {
+                "not on disk"
+            };
             println!(
-                "{:<20} {:<12} {:<14} {:<13} ? (not on disk)",
+                "{:<20} {:<12} {:<14} {:<13} ? ({why})",
                 ps.name, ps.version, status_str, "?"
             );
         }
     }
+    print_refused(&discovery);
 
+    Ok(())
+}
+
+/// Print why each refused plugin does not load.
+fn print_refused(discovery: &Discovery) {
+    if discovery.refused.is_empty() {
+        return;
+    }
+    println!();
+    println!("Plugins that do not load:");
+    for refusal in &discovery.refused {
+        println!("  {}", refusal.error);
+    }
+}
+
+/// Say which plugins on `path` load and which do not, reading manifests alone.
+///
+/// # Errors
+///
+/// When one does not load.
+pub async fn cmd_plugin_check(path: &PluginPath) -> Result<()> {
+    let discovery = discovery::discover(path).await;
+    println!("Plugin search path: {}", path.describe());
+    if !path.overrides.is_empty() {
+        println!("PLUGIN_OVERRIDES: {}", path.overrides.join(", "));
+    }
+    for why in discovery::idle_overrides(path, &discovery) {
+        println!("PLUGIN_OVERRIDES has an entry that does nothing: {why}");
+    }
+    println!("{} plugin(s) can load.", discovery.found.len());
+    print_refused(&discovery);
+    if !discovery.refused.is_empty() {
+        bail!("{} plugin(s) would not load", discovery.refused.len());
+    }
     Ok(())
 }
 
@@ -352,16 +384,9 @@ pub async fn cmd_plugin_list(pool: &PgPool, plugins_dirs: &[PathBuf]) -> Result<
 /// through [`lifecycle::enable`], which runs `tap_install` and `tap_enable`.
 pub async fn cmd_plugin_install(state: &AppState, name: &str) -> Result<()> {
     let pool = state.db();
-    let plugins_dirs = state.plugins_dirs();
-    let discovered = PluginRuntime::discover_plugins(plugins_dirs).await;
-
-    let (info, dir) = discovered.get(name).with_context(|| {
-        format!(
-            "plugin '{}' not found in {}",
-            name,
-            describe_search_path(plugins_dirs)
-        )
-    })?;
+    let path = state.plugin_path();
+    let discovery = discovery::discover(path).await;
+    let (info, dir) = discovery.get(name, path)?;
 
     // Check API version compatibility before any filesystem or DB changes.
     info.check_api_compatibility()?;
@@ -464,20 +489,14 @@ pub async fn cmd_plugin_install(state: &AppState, name: &str) -> Result<()> {
 /// Run pending migrations for one or all plugins.
 pub async fn cmd_plugin_migrate(
     pool: &PgPool,
-    plugins_dirs: &[PathBuf],
+    path: &PluginPath,
     name: Option<&str>,
 ) -> Result<()> {
-    let discovered = PluginRuntime::discover_plugins(plugins_dirs).await;
+    let discovery = discovery::discover(path).await;
 
     if let Some(name) = name {
         // Single plugin
-        let (info, dir) = discovered.get(name).with_context(|| {
-            format!(
-                "plugin '{}' not found in {}",
-                name,
-                describe_search_path(plugins_dirs)
-            )
-        })?;
+        let (info, dir) = discovery.get(name, path)?;
 
         let applied = migration::run_plugin_migrations(pool, name, info, dir).await?;
         if applied.is_empty() {
@@ -490,9 +509,10 @@ pub async fn cmd_plugin_migrate(
         }
     } else {
         // All plugins
+        print_refused(&discovery);
         let mut lock = crate::migrate::MigrationLock::acquire(pool).await?;
         lock.set_policy(crate::migrate::Policy::default()).await?;
-        let results = crate::migrate::run_plugins(&mut lock, &discovered).await?;
+        let results = crate::migrate::run_plugins(&mut lock, &discovery.found).await?;
         lock.release().await?;
         if results.is_empty() {
             println!("No pending migrations.");
@@ -611,8 +631,8 @@ pub async fn cmd_plugin_uninstall(state: &AppState, name: &str) -> Result<()> {
         return Ok(());
     }
     println!(
-        "Plugin '{name}' uninstalled: its tables are dropped and it stays installed, disabled. \
-         Enabling it sets it up afresh."
+        "Plugin '{name}' uninstalled: its tables are dropped, no role holds its permissions, and \
+         it stays installed, disabled. Enabling it sets it up afresh."
     );
     crate::system_log::record_info(
         state.db(),
@@ -629,14 +649,6 @@ fn print_warnings(name: &str, tap: &str, warnings: &[String]) {
     for warning in warnings {
         eprintln!("Warning: {name}'s {tap} failed: {warning}");
     }
-}
-
-/// Render a plugin search path for an error message.
-fn describe_search_path(dirs: &[PathBuf]) -> String {
-    dirs.iter()
-        .map(|d| d.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// What `plugin install` says about the plugin's WASM file.

@@ -13,6 +13,7 @@ pub mod admin_nav_registry;
 pub mod cli;
 pub mod db_policy;
 mod dependency;
+pub mod discovery;
 mod error;
 pub mod gate;
 mod info_parser;
@@ -20,14 +21,17 @@ pub mod kernel_tables;
 pub mod lifecycle;
 pub mod limits;
 pub mod migration;
+pub mod names;
 pub mod permission_registry;
 pub mod runtime;
+pub mod shipped_permissions;
 pub mod site_plugins;
 pub mod site_tables;
 pub mod status;
 
 pub use db_policy::DbPolicy;
 pub use dependency::{check_dependencies, resolve_load_order};
+pub use discovery::PluginPath;
 pub use error::PluginError;
 pub use info_parser::{
     AccessDecl, KNOWN_HOST_INTERFACES, KNOWN_TAPS, MigrationConfig, PluginCapabilities,

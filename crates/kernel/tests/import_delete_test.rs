@@ -145,12 +145,14 @@ fn forget_rows(app: &TestApp, table: &'static str, ids: Vec<Uuid>) {
     let pool = app.db.clone();
     common::defer_cleanup(move || async move {
         for id in ids {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE id = $1"
-            )))
-            .bind(id)
-            .execute(&pool)
-            .await;
+            let sql = match table {
+                "tile" => common::tiles::REMOVE.to_string(),
+                _ => format!("DELETE FROM {table} WHERE id = $1"),
+            };
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .execute(&pool)
+                .await;
         }
     });
 }
@@ -175,6 +177,12 @@ async fn item_exists(app: &TestApp, id: Uuid) -> bool {
 }
 
 async fn row_exists(app: &TestApp, table: &str, id: Uuid) -> bool {
+    if table == "tile" {
+        // The placement and the item it draws, both or neither.
+        let placed = common::tiles::by_id(&app.db, id).await.is_some();
+        assert_eq!(placed, item_exists(app, id).await);
+        return placed;
+    }
     sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1)"
     )))

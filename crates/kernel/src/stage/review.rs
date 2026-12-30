@@ -19,13 +19,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::plan::{
-    Deletion, ITEM, LiveAlias, LiveItem, LiveMenuLink, MENU_LINK, PendingRevision, PublishPlan,
-    PublishSnapshot, PublishStep, StagedItem, URL_ALIAS, item_of_path, item_paths,
+    Deletion, HostedTranslation, ITEM, LiveAlias, LiveItem, LiveMenuLink, MENU_LINK,
+    PendingRevision, PublishPlan, PublishSnapshot, PublishStep, StagedItem, URL_ALIAS,
+    item_of_path, item_paths,
 };
 
 /// The key of a stage's pending revision of an item (B441): what `discard`
@@ -142,8 +142,32 @@ pub struct ReviewItem {
     /// a staged item's current one; `None` for a deletion.
     #[serde(default)]
     pub revision_id: Option<Uuid>,
+    /// The translations a new item takes to Live with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub translations: Vec<ReviewTranslation>,
     /// What the publish does with it.
     pub outcome: EntryOutcome,
+}
+
+/// A translation of an item of the review, which goes where the item goes: it
+/// has no entry of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewTranslation {
+    /// The translation.
+    pub id: Uuid,
+    /// Its language code.
+    pub language: String,
+    /// Its title.
+    pub title: String,
+    /// Its current revision.
+    pub revision_id: Option<Uuid>,
+}
+
+impl ReviewTranslation {
+    /// It in words: its title and language.
+    pub fn named(&self) -> String {
+        format!("\u{201c}{}\u{201d} ({})", self.title, self.language)
+    }
 }
 
 /// One staged URL alias.
@@ -213,6 +237,9 @@ pub struct ReviewDeletion {
     pub takes_with_aliases: Vec<LiveDependent>,
     /// The Live menu links deleting the item removes.
     pub takes_with_menu_links: Vec<LiveDependent>,
+    /// The translations deleting the item removes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes_with_translations: Vec<ReviewTranslation>,
     /// What the publish does with it.
     pub outcome: EntryOutcome,
 }
@@ -512,6 +539,15 @@ pub struct DiscardPreview {
     /// discard expecting this preview refuses it.
     #[serde(default)]
     pub revision_ids: Vec<Uuid>,
+    /// The translations that go with the staged item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub translations: Vec<Uuid>,
+    /// The current version of the staged item and of each translation that goes
+    /// with it, as one text: words saved since are another version, so a
+    /// discard expecting this preview refuses them. A preview without it, from
+    /// before it was kept, is compared by the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<String>,
 }
 
 /// A discard refused because the stage no longer holds what was previewed:
@@ -914,25 +950,8 @@ pub fn canonical_snapshot(snapshot: &PublishSnapshot) -> PublishSnapshot {
     by_json(&mut s.other_stages);
     s.revisions.sort_by_key(|r| r.item);
     s.live.current.sort_by_key(|c| c.item);
+    s.translations.sort_by_key(|t| t.id);
     s
-}
-
-/// JSON with every object's keys sorted, recursively.
-fn canonical_json(value: &serde_json::Value) -> String {
-    fn sorted(value: &serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(map) => {
-                let ordered: BTreeMap<&String, serde_json::Value> =
-                    map.iter().map(|(k, v)| (k, sorted(v))).collect();
-                serde_json::to_value(ordered).unwrap_or(serde_json::Value::Null)
-            }
-            serde_json::Value::Array(items) => {
-                serde_json::Value::Array(items.iter().map(sorted).collect())
-            }
-            other => other.clone(),
-        }
-    }
-    sorted(value).to_string()
 }
 
 /// The fingerprint of a canonical snapshot, its plan, the current revision
@@ -945,8 +964,7 @@ pub fn fingerprint(snapshot: &PublishSnapshot, plan: &PublishPlan, covered: &Cov
         "revisions": covered.revisions,
         "menu_links": covered.menu_links,
     });
-    let digest = Sha256::digest(canonical_json(&value).as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    crate::canonical::sha256_hex(&value)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -982,6 +1000,10 @@ struct Lookup<'a> {
     live_links_by_path: HashMap<&'a str, Vec<&'a LiveMenuLink>>,
     /// The titles of the Live links above the staged ones.
     live_parents: HashMap<Uuid, &'a str>,
+    /// Translations by the item they are of, in the order of their language.
+    translations: HashMap<Uuid, Vec<&'a HostedTranslation>>,
+    /// Deleted items in conflict for their translations alone.
+    only_translated: BTreeSet<Uuid>,
 }
 
 impl<'a> Lookup<'a> {
@@ -1006,7 +1028,15 @@ impl<'a> Lookup<'a> {
                 .filter(|l| l.live)
                 .map(|l| (l.id, l.title.as_str()))
                 .collect(),
+            translations: HashMap::new(),
+            only_translated: super::plan::only_translated_since(snapshot),
         };
+        for t in &snapshot.translations {
+            lookup.translations.entry(t.original).or_default().push(t);
+        }
+        for of_one in lookup.translations.values_mut() {
+            of_one.sort_by(|a, b| a.language.cmp(&b.language));
+        }
         for a in &snapshot.live.aliases {
             if let Some(item) = item_of_path(&a.source) {
                 lookup.live_aliases_by_item.entry(item).or_default().push(a);
@@ -1020,6 +1050,21 @@ impl<'a> Lookup<'a> {
                 .push(l);
         }
         lookup
+    }
+
+    /// The translations of item `id`.
+    fn translations_of(&self, id: Uuid) -> Vec<ReviewTranslation> {
+        self.translations
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|t| ReviewTranslation {
+                id: t.id,
+                language: t.language.clone(),
+                title: t.title.clone(),
+                revision_id: t.revision,
+            })
+            .collect()
     }
 }
 
@@ -1080,6 +1125,7 @@ pub fn build_review(
             live_item_id: None,
             live_revision_id: None,
             revision_id: own.revision,
+            translations: lookup.translations_of(s.id),
             outcome: outcome(steps.has(&PublishStep::MoveItem { id: s.id }), false),
         });
     }
@@ -1108,6 +1154,7 @@ pub fn build_review(
             live_item_id: live.map(|l| l.id),
             live_revision_id: item_detail(r.item).revision,
             revision_id: Some(r.revision),
+            translations: Vec::new(),
             outcome: outcome(
                 steps.has(&PublishStep::PublishRevision {
                     item: r.item,
@@ -1183,6 +1230,7 @@ pub fn build_review(
                 live_item_id: lookup.live.contains_key(id).then_some(*id),
                 live_revision_id: item_detail(*id).revision,
                 revision_id: None,
+                translations: Vec::new(),
                 outcome: outcome(applied, false),
             });
         }
@@ -1195,6 +1243,10 @@ pub fn build_review(
             deleted_by: detail.deleted_by,
             takes_with_aliases,
             takes_with_menu_links,
+            takes_with_translations: match d {
+                Deletion::Item { id, .. } if applied => lookup.translations_of(*id),
+                _ => Vec::new(),
+            },
             outcome: outcome(applied, false),
         });
     }
@@ -1497,10 +1549,46 @@ fn describe_conflict(
                 .and_then(|id| details.items.get(&id))
                 .and_then(|d| d.author.clone());
             let when = spoken_date(*live_changed, now);
-            let edit = match &conflict.live_changed_by {
+            let mut edit = match &conflict.live_changed_by {
                 Some(who) => format!("the Live edit {who} made on {when}"),
                 None => format!("the Live edit made on {when}"),
             };
+            // A deletion in conflict for the item's translations loses them,
+            // beside the item's own edit when there is one. When and by whom
+            // the item was edited says nothing of a translation.
+            let translated: Vec<&HostedTranslation> = item_id
+                .and_then(|id| lookup.translations.get(&id))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|t| t.since_deletion)
+                .collect();
+            if let Some(last) = translated.iter().map(|t| t.changed).max() {
+                let alone = item_id.is_some_and(|id| lookup.only_translated.contains(&id));
+                if alone {
+                    conflict.live_changed_at = Some(last);
+                    conflict.live_changed_by = None;
+                }
+                let named: Vec<String> = translated
+                    .iter()
+                    .map(|t| format!("\u{201c}{}\u{201d} ({})", t.title, t.language))
+                    .collect();
+                let words = format!(
+                    "{} {}, last changed on {}",
+                    if named.len() == 1 {
+                        "the translation"
+                    } else {
+                        "the translations"
+                    },
+                    named.join(", "),
+                    spoken_date(last, now)
+                );
+                edit = if alone {
+                    words
+                } else {
+                    format!("{edit} and {words}")
+                };
+            }
             (conflict.skip_keeps, conflict.overwrite_loses) = match c.entity_type.as_str() {
                 ITEM if revised.is_some() => (
                     format!(
@@ -1905,6 +1993,9 @@ pub fn render_text(review: &StageReview) -> String {
                 when(i.staged_at),
                 outcome(i.outcome)
             );
+            for t in &i.translations {
+                let _ = writeln!(out, "    with its translation {}", t.named());
+            }
         }
     }
     if !review.aliases.is_empty() {
@@ -1948,6 +2039,9 @@ pub fn render_text(review: &StageReview) -> String {
                 when(d.deleted_at),
                 outcome(d.outcome)
             );
+            for t in &d.takes_with_translations {
+                let _ = writeln!(out, "    also removes the translation {}", t.named());
+            }
             for a in &d.takes_with_aliases {
                 let _ = writeln!(
                     out,
@@ -2089,6 +2183,7 @@ mod tests {
                     label: "/moved".into(),
                     changed: 6,
                     tenant: None,
+                    item: None,
                 }],
                 ..LiveState::default()
             },

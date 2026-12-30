@@ -181,6 +181,7 @@ pub(crate) fn account_deleted_event(user_id: Uuid) -> SecurityEvent {
         .detail("comments_tombstoned", 0)
         .detail("files_deleted", 0)
         .detail("revisions_anonymized", 0)
+        .detail("translations_anonymized", 0)
 }
 
 /// An account [`UserService::update_in`] changed: the account as it is now,
@@ -755,14 +756,14 @@ impl UserService {
             .await;
     }
 
-    /// Clear the account's sign in locks. The password is stored by now, so a
+    /// Clear the sign in locks wrong passwords left. The password is stored by now, so a
     /// Redis that cannot be reached is logged: the lock then ends by itself.
     async fn clear_sign_in_lock(&self, id: Uuid) {
         let Some(lockout) = self.inner.lockout.get() else {
             return;
         };
         let cleared = match User::find_by_id(&self.inner.pool, id).await {
-            Ok(Some(user)) => lockout.clear_account(&user).await.map(|_| ()),
+            Ok(Some(user)) => lockout.clear_passwords(&user).await.map(|_| ()),
             Ok(None) => Ok(()),
             Err(e) => Err(e),
         };
@@ -996,6 +997,7 @@ impl UserService {
                 .detail("comments_tombstoned", counts.tombstones)
                 .detail("files_deleted", counts.files)
                 .detail("revisions_anonymized", counts.revisions)
+                .detail("translations_anonymized", counts.translations)
                 .detail("audit_rows_pseudonymized", audit_kept)
                 .detail("audit_rows_erased", audit_erased)
                 .detail("sessions_revoked", sessions_revoked)

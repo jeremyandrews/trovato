@@ -182,6 +182,51 @@ pub struct ModeratedItem {
     pub ahead: bool,
 }
 
+/// One row of the moderated content list that is an item's words in one
+/// language ([`Item::list_moderated_translations`]).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ModeratedTranslation {
+    /// The item that is translated.
+    pub item_id: Uuid,
+    /// The language.
+    pub language: String,
+    /// The latest version of the translation.
+    pub version: Uuid,
+    /// The original's content type.
+    pub item_type: String,
+    /// The latest version's title.
+    pub title: String,
+    /// Who saved it.
+    pub author_id: Uuid,
+    /// When it was saved, a Unix timestamp.
+    pub changed: i64,
+    /// Its state, as [`ModeratedItem::state`].
+    pub state: String,
+    /// Whether it is a draft beside words that are published.
+    pub ahead: bool,
+}
+
+/// Each of `types` with its workflow, as the moderated lists give them to the
+/// database: a stored state its workflow no longer names (or none, from before
+/// the type was moderated) is read as the write path reads it, from the
+/// revision's status.
+fn resolved_states(
+    types: &[(String, crate::content::moderation::ModerationWorkflow)],
+) -> serde_json::Value {
+    types
+        .iter()
+        .map(|(item_type, w)| {
+            serde_json::json!({
+                "type": item_type,
+                "wf": w.id,
+                "known": w.states.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                "pub": w.state_of(None, 1),
+                "def": w.state_of(None, 0),
+            })
+        })
+        .collect()
+}
+
 /// Input for creating a new item.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateItem {
@@ -323,6 +368,9 @@ pub(crate) enum Place<'a> {
     /// A menu link, in this menu of the site
     /// ([`crate::content::menu_link_kind`]).
     Menu(&'a str),
+    /// A tag, in this category of the site
+    /// ([`crate::content::tag_kind`]).
+    Category(&'a str),
 }
 
 /// The revisions of an item's Live history, as a predicate over
@@ -345,6 +393,47 @@ const NEWEST_LIVE_HISTORY: &str = "(SELECT lr.id AS rid, lr.created AS at, lr.id
      UNION ALL (SELECT sp.revision_id, sp.published_at, sp.publish_order \
      FROM stage_published_revision sp WHERE sp.item_id = {item} \
      ORDER BY sp.published_at DESC, sp.publish_order DESC LIMIT 1)";
+
+/// SQL for the id of the latest version of the item `item` (a parameter or a
+/// column, never a value) in its Live history, as [`Item::latest_revision`]
+/// reads it: the draft that waits, when that is not the current one.
+pub(crate) fn latest_version_sql(item: &str) -> String {
+    format!(
+        "(SELECT w.rid FROM ({newest}) w ORDER BY w.at DESC, w.ord DESC LIMIT 1)",
+        newest = NEWEST_LIVE_HISTORY.replace("{item}", item)
+    )
+}
+
+/// [`latest_version_sql`] over the rows of an item as a publish's record keeps
+/// them, JSON: its `revisions`, and the `published` stage revisions among them. In
+/// the same order, a stage's own revisions left out.
+pub(crate) fn latest_kept_version(
+    revisions: &[serde_json::Value],
+    published: &[serde_json::Value],
+) -> Option<Uuid> {
+    use serde_json::Value;
+    let id = |row: &Value, field: &str| {
+        let id = row.get(field).and_then(Value::as_str)?;
+        Uuid::parse_str(id).ok()
+    };
+    let at = |row: &Value, field: &str| row.get(field).and_then(Value::as_i64).unwrap_or(0);
+    let made = revisions
+        .iter()
+        .filter(|r| r.get("stage_id").is_none_or(Value::is_null))
+        .filter_map(|r| Some((at(r, "created"), id(r, "id")?, id(r, "id")?)))
+        .max();
+    let reached = published
+        .iter()
+        .filter_map(|p| {
+            Some((
+                at(p, "published_at"),
+                id(p, "publish_order")?,
+                id(p, "revision_id")?,
+            ))
+        })
+        .max();
+    made.max(reached).map(|(_, _, version)| version)
+}
 
 impl Item {
     /// Check if this item is published.
@@ -467,8 +556,8 @@ impl Item {
     /// account unpublishes, media included. Not a listing.
     pub async fn list_owned_by(pool: &PgPool, author_id: Uuid) -> Result<Vec<Self>> {
         sqlx::query_as::<_, Item>(AssertSqlSafe(format!(
-            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1 AND kind NOT IN (1, {links}){tenant} ORDER BY created DESC",
-            links = crate::content::kind::MENU_LINK_CODE,
+            "SELECT id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind FROM item WHERE author_id = $1 AND {alone}{tenant} ORDER BY created DESC",
+            alone = crate::content::kind::standalone_predicate(),
             tenant = crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(author_id)
@@ -567,7 +656,19 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None, None, None, None).await
+        Self::create_with_file_refs(
+            pool,
+            input,
+            &crate::content::item_alias::AliasWrite::Keep,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
@@ -588,6 +689,7 @@ impl Item {
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
@@ -605,6 +707,7 @@ impl Item {
             &mut tx,
             item_id,
             input,
+            alias,
             refs,
             created,
             moderation_state,
@@ -633,6 +736,7 @@ impl Item {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         item_id: Uuid,
         input: CreateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
@@ -643,22 +747,24 @@ impl Item {
     ) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
-        let (host, thread, menu) = match place {
-            Some(Place::Host(host, thread)) => (Some(host), Some(thread), None),
-            Some(Place::Menu(menu)) => (None, None, Some(menu)),
-            None => (None, None, None),
+        let (host, thread, menu, category) = match place {
+            Some(Place::Host(host, thread)) => (Some(host), Some(thread), None, None),
+            Some(Place::Menu(menu)) => (None, None, Some(menu), None),
+            Some(Place::Category(category)) => (None, None, None, Some(category)),
+            None => (None, None, None, None),
         };
 
         // Insert item (without current_revision_id first)
-        sqlx::query(
+        let row_stage: Uuid = sqlx::query_scalar(
             r#"
-            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name)
+            INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name, category_id)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                     COALESCE($11, (SELECT tag_id FROM stage_config WHERE is_default), $14),
                     $12, $13, $15,
-                    CASE WHEN $17::uuid IS NULL AND $19::text IS NULL THEN
+                    CASE WHEN $17::uuid IS NULL AND $19::text IS NULL AND $20::text IS NULL THEN
                         COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))
-                    END, $17, $18, $19)
+                    END, $17, $18, $19, $20)
+            RETURNING stage_id
             "#,
         )
         .bind(item_id)
@@ -691,16 +797,35 @@ impl Item {
         // A menu link's menu. It is kept until somebody deletes it, whatever its
         // author's default is: it is the site's.
         .bind(menu)
-        .execute(&mut **tx)
+        // A tag's category (BG11 part 12). A tag is the site's too, so it has no
+        // retention either.
+        .bind(category)
+        .fetch_one(&mut **tx)
         .await
         .context("failed to insert item")?;
+
+        // The new item's address, which its first revision records.
+        let recorded = crate::content::item_alias::write(
+            tx,
+            crate::content::item_alias::Holder {
+                id: item_id,
+                language: input.language.as_deref().unwrap_or("en"),
+                row_stage,
+                pending: None,
+                revision: revision_id,
+                by: Some(input.author_id),
+            },
+            alias,
+        )
+        .await?;
 
         // Insert initial revision
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
-                    (SELECT retention_days FROM item WHERE id = $2))
+                    (SELECT retention_days FROM item WHERE id = $2),
+                    COALESCE($10, item_alias_value($2, NULL)))
             "#,
         )
         .bind(revision_id)
@@ -712,6 +837,7 @@ impl Item {
         .bind(now)
         .bind(input.log.as_deref().unwrap_or("Initial revision"))
         .bind(moderation_state)
+        .bind(recorded)
         .execute(&mut **tx)
         .await
         .context("failed to insert initial revision")?;
@@ -755,7 +881,17 @@ impl Item {
         input: UpdateItem,
     ) -> Result<Option<Self>> {
         Self::update_with_file_refs(
-            pool, id, author_id, input, None, None, None, None, None, None,
+            pool,
+            id,
+            author_id,
+            input,
+            &crate::content::item_alias::AliasWrite::Keep,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -797,6 +933,7 @@ impl Item {
         id: Uuid,
         author_id: Uuid,
         input: UpdateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
         decided_on: Option<&DecidedOn>,
@@ -810,6 +947,7 @@ impl Item {
             id,
             author_id,
             input,
+            alias,
             refs,
             moderation_state,
             decided_on,
@@ -845,6 +983,7 @@ impl Item {
         id: Uuid,
         author_id: Uuid,
         input: UpdateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
         decided_on: Option<&DecidedOn>,
@@ -894,12 +1033,28 @@ impl Item {
         let item_author = input.author_id.unwrap_or(current.author_id);
         let created = input.created.unwrap_or(current.created);
 
+        // The item's address on its own stage, which the revision records.
+        let recorded = crate::content::item_alias::write(
+            tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &current.language,
+                row_stage: current.stage_id,
+                pending: None,
+                revision: revision_id,
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
+
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
-                    (SELECT retention_days FROM item WHERE id = $2))
+                    (SELECT retention_days FROM item WHERE id = $2),
+                    COALESCE($10, item_alias_value($2, NULL)))
             "#,
         )
         .bind(revision_id)
@@ -911,6 +1066,7 @@ impl Item {
         .bind(now)
         .bind(log)
         .bind(moderation_state)
+        .bind(recorded)
         .execute(&mut **tx)
         .await
         .context("failed to insert revision")?;
@@ -1074,14 +1230,15 @@ impl Item {
     /// `(item id, revision id, the item's site)` of past revisions whose own
     /// retention window has passed at `now`, at most `limit`, leaving out `skip`.
     /// A revision that is its item's current one, or a stage's pending one, is
-    /// never listed.
+    /// never listed, nor is the latest: a draft that waits beside the current
+    /// one is what somebody works on, not a past revision.
     pub async fn expired_revisions(
         pool: &PgPool,
         now: i64,
         limit: i64,
         skip: &[Uuid],
     ) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
-        sqlx::query_as(
+        sqlx::query_as(AssertSqlSafe(format!(
             "SELECT r.item_id, r.id, i.tenant_id FROM item_revision r \
              JOIN item i ON i.id = r.item_id \
              WHERE r.retention_days IS NOT NULL \
@@ -1089,9 +1246,11 @@ impl Item {
                AND r.id IS DISTINCT FROM i.current_revision_id \
                AND NOT EXISTS (SELECT 1 FROM stage_item_revision s WHERE s.revision_id = r.id) \
                AND r.id <> ALL($3) \
+               AND (i.current_revision_id IS NULL OR r.id IS DISTINCT FROM {latest}) \
              ORDER BY r.created + r.retention_days::bigint * 86400, r.id \
              LIMIT $2",
-        )
+            latest = latest_version_sql("i.id")
+        )))
         .bind(now)
         .bind(limit)
         .bind(skip)
@@ -1100,16 +1259,25 @@ impl Item {
         .context("failed to find expired revisions")
     }
 
-    /// Delete an item and all its revisions.
+    /// Delete an item, all its revisions and its translations.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
+        Ok(Self::delete_with_translations(pool, id).await?.is_some())
+    }
+
+    /// [`Self::delete`], saying which translations went with the item: `None`
+    /// when there was no item.
+    pub(crate) async fn delete_with_translations(
+        pool: &PgPool,
+        id: Uuid,
+    ) -> Result<Option<Vec<Uuid>>> {
         let mut tx = pool.begin().await.context("failed to start item delete")?;
-        let deleted = Self::delete_in(&mut tx, id).await?;
-        if !deleted {
+        let deleted = Self::delete_taking_in(&mut tx, id).await?;
+        if deleted.is_none() {
             // No item: leave whatever else had its path alone.
             tx.rollback()
                 .await
                 .context("failed to roll back item delete")?;
-            return Ok(false);
+            return Ok(None);
         }
         tx.commit().await.context("failed to commit item delete")?;
         crate::menu::invalidate_config_menus();
@@ -1119,13 +1287,23 @@ impl Item {
 
     /// Delete an item inside the caller's transaction, with what points at it:
     /// its URL aliases, the menu links to its `/item/{id}` path or to any of
-    /// those aliases. Revisions and file
-    /// references go by `ON DELETE CASCADE`. The caller invalidates the
+    /// those aliases. Revisions, file
+    /// references and the item's translations, with their revisions, go by
+    /// `ON DELETE CASCADE`. The caller invalidates the
     /// navigation cache once the transaction commits.
     pub async fn delete_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
     ) -> Result<bool> {
+        Ok(Self::delete_taking_in(tx, id).await?.is_some())
+    }
+
+    /// [`Self::delete_in`], saying which translations went with the item:
+    /// `None` when the request's site has no such item.
+    pub(crate) async fn delete_taking_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+    ) -> Result<Option<Vec<Uuid>>> {
         let source = format!("/item/{id}");
         // This site's aliases only: another site's alias naming this item's
         // path must not take this site's menu links at its own path with it.
@@ -1142,23 +1320,56 @@ impl Item {
         crate::models::MenuLink::delete_by_paths_in(tx, &paths).await?;
         crate::models::UrlAlias::delete_by_source_in(tx, &source).await?;
 
-        // It leaves the counts first, in this transaction.
-        let freed = crate::aggregate::release(tx, &[id]).await?;
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM item WHERE id = $1{}",
+        // Its translations go by the cascade. Read once the item is locked:
+        // none is added after that.
+        sqlx::query(AssertSqlSafe(format!(
+            "SELECT 1 FROM item WHERE id = $1{} FOR UPDATE",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
         .execute(&mut **tx)
         .await
+        .context("failed to lock the item to delete")?;
+        let translations = Self::ids(crate::stage::hosted::of(tx, id, true).await?);
+
+        // It leaves the counts first, in this transaction.
+        let freed = crate::aggregate::release(tx, &[id]).await?;
+        // The tags it was a parent of (BG11 part 12), read in the statement's
+        // own snapshot, before the cascade takes their edges.
+        let (deleted, children): (bool, Vec<Uuid>) = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH gone AS (DELETE FROM item WHERE id = $1{} RETURNING id) \
+             SELECT EXISTS (SELECT 1 FROM gone), \
+                    ARRAY(SELECT tag_id FROM item_tag_parent WHERE parent_id = $1)",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
         .context("failed to delete item")?;
-        if result.rows_affected() > 0 {
+        if deleted {
             // Its comments went with it, and their counts go too.
             crate::content::comment_kind::release_hosts(tx, &[id]).await?;
+            // Its children lose it as a parent, in their field too.
+            if !children.is_empty() {
+                crate::content::tag_kind::forget_parent(tx, &children).await?;
+            }
         }
         freed.recount(tx).await?;
 
-        Ok(result.rows_affected() > 0)
+        Ok(deleted.then_some(translations))
+    }
+
+    /// The ids of the translations of item `id`.
+    pub(crate) async fn translation_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
+        let mut conn = pool.acquire().await?;
+        Ok(Self::ids(
+            crate::stage::hosted::of(&mut conn, id, false).await?,
+        ))
+    }
+
+    /// The ids of items with their versions.
+    fn ids(of: Vec<(Uuid, Option<Uuid>)>) -> Vec<Uuid> {
+        of.into_iter().map(|(id, _)| id).collect()
     }
 
     /// The item's Live history, newest first: every revision made on Live
@@ -1264,6 +1475,7 @@ impl Item {
             None,
             None,
             None,
+            &crate::content::item_alias::AliasWrite::Keep,
         )
         .await
     }
@@ -1394,6 +1606,33 @@ impl Item {
         Ok(latest)
     }
 
+    /// Write `draft`, a version that waits beside its item's current one, again
+    /// as the newest: the last step of a write that put a new version in the
+    /// row and is not about the draft. The draft goes on waiting, by whoever
+    /// wrote it and in its state. `at` is the date of that new version. The
+    /// caller holds the row locked.
+    pub(crate) async fn keep_waiting(
+        conn: &mut sqlx::PgConnection,
+        draft: Uuid,
+        at: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+                                        log, ai_generated, moderation_state, source_revision_id, \
+                                        tenant_id, retention_days) \
+             SELECT $1, item_id, author_id, title, status, fields, $2, log, ai_generated, \
+                    moderation_state, source_revision_id, tenant_id, retention_days \
+             FROM item_revision WHERE id = $3",
+        )
+        .bind(Uuid::now_v7())
+        .bind(at)
+        .bind(draft)
+        .execute(conn)
+        .await
+        .context("failed to keep a draft waiting")?;
+        Ok(())
+    }
+
     /// Whether item `id`, whose row the caller holds locked, is still the
     /// version a save was decided on. With `None` there is nothing to check.
     ///
@@ -1461,6 +1700,9 @@ impl Item {
     /// history (the item row when it has none). `title` and `fields` the write
     /// leaves `None` are that revision's; with `check`, the write is judged
     /// again over its title and fields, and nothing is written on a refusal.
+    /// `alias` is written on the item's row in the same transaction, after
+    /// those checks: the draft's address is the item's at once, as before
+    /// addresses were revision values, and a refusal writes neither.
     /// Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
@@ -1474,6 +1716,7 @@ impl Item {
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         expected: Option<Uuid>,
+        alias: &crate::content::item_alias::AliasWrite,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut tx = pool
@@ -1481,9 +1724,9 @@ impl Item {
             .await
             .context("failed to start a forward revision")?;
         // Only an item the request's site can see takes a revision.
-        if !Self::lock_item_row(&mut tx, id).await? {
+        let Some(row) = Self::lock_row(&mut tx, id).await? else {
             anyhow::bail!("item not found: {id}");
-        }
+        };
         Self::unmoved(&mut tx, id, decided_on).await?;
         Self::still_at(expected, decided_on.and_then(|d| d.current), decided_on)?;
         let continued = if check.is_some() || title.is_none() || fields.is_none() {
@@ -1529,9 +1772,22 @@ impl Item {
                 fields.unwrap_or_default(),
             ),
         };
+        crate::content::item_alias::write(
+            &mut tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &row.language,
+                row_stage: row.stage_id,
+                pending: None,
+                revision: row.current_revision_id.unwrap_or(id),
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
         let inserted = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
-             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days FROM item WHERE id = $2{}",
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias) \
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days, item_alias_value($2, NULL) FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1586,6 +1842,7 @@ impl Item {
             None,
             None,
             None,
+            &crate::content::item_alias::AliasWrite::Keep,
         )
         .await
         .map(|(revision_id, _, _)| revision_id)
@@ -1619,6 +1876,7 @@ impl Item {
             crate::content::media::Adoption<'_>,
             &crate::content::file_refs::FileReferences,
         )>,
+        alias: &crate::content::item_alias::AliasWrite,
     ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
@@ -1630,14 +1888,16 @@ impl Item {
         Self::unmoved(&mut tx, id, decided_on).await?;
         // Always read: the version continued is also what the stage held
         // before, whose unique claims the save may release.
-        let (item_type, pending_title, previous, pending_status): (
+        let (item_type, pending_title, previous, pending_status, language, row_stage): (
             String,
             String,
             serde_json::Value,
             i16,
+            String,
+            Uuid,
         ) = sqlx::query_as(
             "SELECT i.type, COALESCE(r.title, i.title), COALESCE(r.fields, i.fields), \
-                 COALESCE(r.status, i.status) \
+                 COALESCE(r.status, i.status), i.language, i.stage_id \
                  FROM item i \
                  LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
                  LEFT JOIN item_revision r ON r.id = p.revision_id \
@@ -1667,10 +1927,25 @@ impl Item {
             Some(fields) => (fields, Some(previous)),
             None => (previous, None),
         };
+        // The stage's address of the item, which its revision records.
+        let recorded = crate::content::item_alias::write(
+            &mut tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &language,
+                row_stage,
+                pending: Some(stage),
+                revision: revision_id,
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             log, moderation_state, tenant_id, stage_id, retention_days) \
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days FROM item WHERE id = $2{}",
+             log, moderation_state, tenant_id, stage_id, retention_days, alias) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days, \
+                    COALESCE($11, item_alias_value($2, $10)) FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1683,6 +1958,7 @@ impl Item {
         .bind(log)
         .bind(moderation_state)
         .bind(stage)
+        .bind(recorded)
         .execute(&mut *tx)
         .await
         .context("failed to insert the stage's revision")?;
@@ -1816,23 +2092,7 @@ impl Item {
         workflow: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
-        // Each moderated type's workflow, so a stored state its workflow no
-        // longer names (or none, from before the type was moderated) is read
-        // as the write path reads it: from the revision's status.
-        let resolved = serde_json::Value::Array(
-            types
-                .iter()
-                .map(|(item_type, w)| {
-                    serde_json::json!({
-                        "type": item_type,
-                        "wf": w.id,
-                        "known": w.states.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-                        "pub": w.state_of(None, 1),
-                        "def": w.state_of(None, 0),
-                    })
-                })
-                .collect(),
-        );
+        let resolved = resolved_states(types);
         sqlx::query_as::<_, ModeratedItem>(AssertSqlSafe(format!(
             "SELECT id, item_type, title, author_id, changed, state, workflow, ahead FROM ( \
                  SELECT i.id, i.type AS item_type, r.title, r.author_id, r.created AS changed, \
@@ -1867,6 +2127,53 @@ impl Item {
         .fetch_all(pool)
         .await
         .context("failed to list moderated items")
+    }
+
+    /// The translations of items of moderated types whose latest version is not
+    /// published, newest change first: [`Self::list_moderated_for_workflows`] for
+    /// the words of one language. Only the moderated content list asks: every
+    /// other listing and count leaves translations out, the dashboard's too.
+    ///
+    /// Words that were taken off the site before the type was moderated wait for
+    /// nobody, and are not here.
+    pub async fn list_moderated_translations(
+        pool: &PgPool,
+        types: &[(String, crate::content::moderation::ModerationWorkflow)],
+        published_states: &[String],
+        only: Option<&[String]>,
+        workflow: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ModeratedTranslation>> {
+        sqlx::query_as::<_, ModeratedTranslation>(AssertSqlSafe(format!(
+            "SELECT item_id, language, version, item_type, title, author_id, changed, state, ahead \
+             FROM ( \
+                 SELECT o.id AS item_id, i.language::text AS language, r.id AS version, \
+                        o.type AS item_type, r.title, r.author_id, r.created AS changed, \
+                        CASE WHEN r.moderation_state = ANY(m.known) THEN r.moderation_state \
+                             WHEN r.status = 1 THEN m.pub ELSE m.def END AS state, \
+                        m.wf AS workflow, \
+                        (i.status = 1 AND r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
+                 FROM item i \
+                 JOIN item o ON o.id = i.host_id \
+                 JOIN jsonb_to_recordset($4::jsonb) \
+                     AS m(type text, wf text, known text[], pub text, def text) ON m.type = o.type \
+                 JOIN item_revision r ON r.id = {latest} \
+                 WHERE i.kind = 8{tenant} AND (r.status = 1 OR r.moderation_state IS NOT NULL) \
+             ) latest \
+             WHERE NOT (state = ANY($1)) AND ($2::text[] IS NULL OR state = ANY($2)) \
+             AND ($5::text IS NULL OR workflow = $5) \
+             ORDER BY changed DESC, version DESC LIMIT $3",
+            latest = latest_version_sql("i.id"),
+            tenant = crate::tenant_scope::sql_filter("i.tenant_id")
+        )))
+        .bind(published_states)
+        .bind(only)
+        .bind(limit)
+        .bind(resolved_states(types))
+        .bind(workflow)
+        .fetch_all(pool)
+        .await
+        .context("failed to list moderated translations")
     }
 
     /// A revision in its item's Live history; a stage's own revision is
@@ -2209,8 +2516,8 @@ impl Item {
     ///
     /// The filters are optional: the type, the status, `title_like`, an
     /// `ILIKE` pattern (see `routes::admin_list::ListQuery::like`), and a
-    /// language. With `translations` (`trovato_content_translation` keeps its
-    /// table) the title and the language match an item's translations too.
+    /// language. With `translations` (`trovato_content_translation` is on) the
+    /// title and the language match an item's translations too.
     /// `changed_in` keeps the items a stage changes (B431): those created on
     /// it, those it holds a pending revision of, and those it records a
     /// deletion of.
@@ -2243,8 +2550,9 @@ impl Item {
             n += 1;
             if translations {
                 conditions.push_str(&format!(
-                    " AND (title ILIKE ${n} OR EXISTS (SELECT 1 FROM item_translation t \
-                     WHERE t.item_id = item.id AND t.title ILIKE ${n}))"
+                    " AND (title ILIKE ${n} OR EXISTS (SELECT 1 FROM item t \
+                     WHERE t.host_id = item.id AND t.kind = 8 AND t.status = 1 \
+                       AND t.title ILIKE ${n}))"
                 ));
             } else {
                 conditions.push_str(&format!(" AND title ILIKE ${n}"));
@@ -2254,8 +2562,9 @@ impl Item {
             n += 1;
             if translations {
                 conditions.push_str(&format!(
-                    " AND (language = ${n} OR EXISTS (SELECT 1 FROM item_translation t \
-                     WHERE t.item_id = item.id AND t.language = ${n}))"
+                    " AND (language = ${n} OR EXISTS (SELECT 1 FROM item t \
+                     WHERE t.host_id = item.id AND t.kind = 8 AND t.status = 1 \
+                       AND t.language = ${n}))"
                 ));
             } else {
                 conditions.push_str(&format!(" AND language = ${n}"));

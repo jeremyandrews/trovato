@@ -156,6 +156,10 @@ fn the_kernel_registers_every_operation() {
         "item_publish",
         "item_revert",
         "item_revision_delete",
+        "item_translation_delete",
+        "item_translation_remove",
+        "item_translation_revert",
+        "item_translation_save",
         "item_unpublish",
         "item_update",
         "menu_create",
@@ -191,6 +195,7 @@ fn the_kernel_registers_every_operation() {
         "undo_stage_publish",
         "undo_stage_publish_review",
         "user_password_reset_send",
+        "user_second_factor_reset",
         "user_unlock",
     ];
     expected.sort();

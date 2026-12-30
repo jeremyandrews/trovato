@@ -43,9 +43,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("write seam app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[WITNESS],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("write seam app init thread panicked")
     })
 }
 
@@ -322,10 +327,7 @@ async fn page(app: &TestApp, status: i16) -> Item {
     let pool = app.db.clone();
     let id = item.id;
     common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await;
+        common::remove_translations(&pool, id).await;
         let _ = sqlx::query("DELETE FROM tiw_log WHERE item_id = $1")
             .bind(id.to_string())
             .execute(&pool)
@@ -352,15 +354,11 @@ async fn stored_title(app: &TestApp, id: Uuid, language: &str) -> Option<String>
         .expect("read item_translation")
 }
 
-fn editor() -> UserContext {
-    UserContext::authenticated(
-        Uuid::now_v7(),
-        vec![
-            "access content".to_string(),
-            "view any content".to_string(),
-            "edit any content".to_string(),
-        ],
-    )
+async fn editor() -> UserContext {
+    // An account there is: a translation has an author, as any item does.
+    let permissions = ["access content", "view any content", "edit any content"];
+    let (id, _) = common::user_holding(app(), "b80w", &[]).await;
+    UserContext::authenticated(id, permissions.map(str::to_string).to_vec())
 }
 
 fn visitor() -> UserContext {
@@ -606,7 +604,7 @@ fn save_translation_writes_and_fires_the_update_tap() {
             "save-translation",
             &[&translation(item.id, "Pagina")],
             true,
-            editor(),
+            editor().await,
         )
         .await;
         assert_eq!(saved.json()["title"], "Pagina", "{}", saved.body);
@@ -642,7 +640,13 @@ fn save_translation_is_refused_where_an_edit_would_be() {
         for language in ["xx", "en"] {
             let body =
                 json!({"item_id": item.id, "language": language, "title": "T", "fields": {}});
-            let refused = item_api("save-translation", &[&body.to_string()], true, editor()).await;
+            let refused = item_api(
+                "save-translation",
+                &[&body.to_string()],
+                true,
+                editor().await,
+            )
+            .await;
             assert_eq!(
                 refused.code,
                 host_errors::ERR_PARAM_DESERIALIZE,
@@ -654,7 +658,7 @@ fn save_translation_is_refused_where_an_edit_would_be() {
             "save-translation",
             &[&translation(Uuid::now_v7(), "Nessuno")],
             true,
-            editor(),
+            editor().await,
         )
         .await;
         assert_eq!(missing.code, host_errors::ERR_ITEM_NOT_FOUND);
@@ -711,7 +715,7 @@ fn list_translations_returns_what_the_user_may_view() {
         assert_eq!(rows[0]["language"], "it");
         assert_eq!(rows[0]["fields"]["body"]["value"], "Ciao");
 
-        let all = item_api("list-translations", &[&ids], true, editor()).await;
+        let all = item_api("list-translations", &[&ids], true, editor().await).await;
         assert_eq!(all.json().as_array().unwrap().len(), 2);
 
         let too_many = json!((0..101).map(|_| Uuid::now_v7()).collect::<Vec<_>>()).to_string();
@@ -732,7 +736,7 @@ fn delete_translation_is_an_item_write() {
             "save-translation",
             &[&translation(item.id, "Pagina")],
             true,
-            editor(),
+            editor().await,
         )
         .await;
         sqlx::query("DELETE FROM tiw_log WHERE item_id = $1")
@@ -745,12 +749,12 @@ fn delete_translation_is_an_item_write() {
         let denied = item_api("delete-translation", &[&id, "it"], false, visitor()).await;
         assert_eq!(denied.code, host_errors::ERR_ITEM_ACCESS_DENIED);
 
-        let removed = item_api("delete-translation", &[&id, "it"], false, editor()).await;
+        let removed = item_api("delete-translation", &[&id, "it"], false, editor().await).await;
         assert_eq!(removed.code, 1, "a row was removed");
         assert!(stored_title(app, item.id, "it").await.is_none());
         assert!(taps_for(app, item.id).await.iter().any(|t| t == "update"));
 
-        let again = item_api("delete-translation", &[&id, "it"], false, editor()).await;
+        let again = item_api("delete-translation", &[&id, "it"], false, editor().await).await;
         assert_eq!(again.code, 0, "nothing left to remove");
     });
 }

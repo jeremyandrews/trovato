@@ -23,7 +23,7 @@
 //! locked row, so two concurrent saves, one clearing `title` and one clearing
 //! `body`, cannot both pass "at least one of title, body".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -78,7 +78,8 @@ pub fn check_write(
 }
 
 /// The field checks of [`check_write`]: constraints, then shape,
-/// cardinality, categories and plugin kind structure.
+/// cardinality, categories and plugin kind structure, then a tile type's
+/// own value checks ([`crate::content::tile_kind::check_values`]).
 fn check_values(
     fields: &Value,
     definitions: &[FieldDefinition],
@@ -96,6 +97,13 @@ fn check_values(
         previous,
         tag_categories,
         kinds,
+    ));
+    // A tile type's values no constraint can judge (BG15 part 13): a text
+    // format that exists, a spread that parses, a language code.
+    errors.extend(crate::content::tile_kind::check_values(
+        definitions,
+        fields,
+        previous,
     ));
     errors
 }
@@ -142,11 +150,14 @@ fn check_rules(
     )
 }
 
-/// When the items a write's `Link` fields name are looked up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinkTargets {
-    /// With the rest of the check: the item must be there.
-    Now,
+/// When the items a write's `Link` and `Media` fields name are looked up, and
+/// for whom.
+#[derive(Clone, Copy)]
+pub(crate) enum LinkTargets<'a> {
+    /// With the rest of the check: the item must be there, and a media item
+    /// must be one this writer may view (`ItemService` decides that part). `None`
+    /// for a comment written from a subject and a body, which name no media.
+    Now(Option<&'a crate::tap::UserContext>),
     /// By the caller, once everything it writes is stored: an import, whose
     /// record may name an item a later one brings.
     Later,
@@ -164,7 +175,7 @@ async fn check_values_in(
     previous: Option<&Value>,
     titles: Titles<'_>,
     kinds: &FieldKinds,
-    links: LinkTargets,
+    unseen: Option<&HashSet<Uuid>>,
 ) -> Result<HashMap<Uuid, String>> {
     let ids = field_values::category_tag_ids(fields, definitions, previous);
     let categories = field_values::tag_categories(conn, &ids).await?;
@@ -177,9 +188,11 @@ async fn check_values_in(
         &categories,
         kinds,
     );
-    if links == LinkTargets::Now {
+    if let Some(unseen) = unseen {
         let targets = field_values::link_targets(fields, definitions, previous);
-        errors.extend(field_values::check_link_targets(conn, &targets, &Default::default()).await?);
+        errors.extend(
+            field_values::check_link_targets(conn, &targets, &Default::default(), unseen).await?,
+        );
     }
     if errors.is_empty() {
         Ok(categories)
@@ -196,6 +209,10 @@ async fn check_values_in(
 /// tag lookup when no plugin declares a kind, let go across the plugin calls
 /// otherwise (a validate tap may itself need a pooled connection, and one
 /// held while waiting for it starves the pool).
+///
+/// `unseen` are the media items the write adds that its writer may not view
+/// (`ItemService::unseen_new_media`), refused as if they were not there; `None`
+/// when the caller looks up what the write names later.
 ///
 /// Returns what [`LockedCheck`] needs to judge the write again under the row
 /// lock.
@@ -215,7 +232,7 @@ pub(crate) async fn check_item(
     fields: &mut Value,
     previous: Option<&Value>,
     titles: Titles<'_>,
-    links: LinkTargets,
+    unseen: Option<&HashSet<Uuid>>,
 ) -> Result<LockedCheck> {
     let mut conn = if kinds.is_empty() {
         conn
@@ -240,7 +257,7 @@ pub(crate) async fn check_item(
         previous,
         titles,
         kinds,
-        links,
+        unseen,
     )
     .await?;
     Ok(LockedCheck {

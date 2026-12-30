@@ -39,8 +39,6 @@ const COMPOSED: &str = "test_form_taps_b saw test_form_taps";
 const REFUSED: &str = "The probe refuses this note.";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
-/// `trovato_ai`'s status before this file enabled it, to restore.
-static AI_STATUS: std::sync::OnceLock<Option<i16>> = std::sync::OnceLock::new();
 
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -51,14 +49,17 @@ fn app() -> &'static TestApp {
     })
 }
 
-/// The fixture plugins' `plugin_status` rows: a build installs them and then
-/// loads them, and each test switches them off again after it, so a build
-/// holds this alone and the switch-offs hold it shared. Neither copy of this
-/// target switches the plugins off between the other's install and its load.
-static FIXTURE_STATUS: common::SiteLock = common::SiteLock::new("plugin:form_pipeline_fixtures");
-
+/// A build installs the plugins, loads them and puts their status back, all
+/// inside each one's status turn: neither a copy of this target nor another
+/// target that uses `test_plugin_api` switches one off in between, and none is
+/// left on for another test binary to load.
 async fn build_app() -> TestApp {
-    FIXTURE_STATUS.hold_while(build_app_in_turn()).await
+    let [first, second] = FIXTURES;
+    common::plugin_turns::in_plugin_status_turns_put_back(
+        &[first, second, AI, PLUGIN_FORMS],
+        build_app_in_turn(),
+    )
+    .await
 }
 
 async fn build_app_in_turn() -> TestApp {
@@ -71,13 +72,6 @@ async fn build_app_in_turn() -> TestApp {
         .connect(&database_url)
         .await
         .expect("failed to connect for fixture setup");
-    let ai_status: Option<i16> =
-        sqlx::query_scalar("SELECT status FROM plugin_status WHERE name = $1")
-            .bind(AI)
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
-    AI_STATUS.get_or_init(|| ai_status);
     for plugin in FIXTURES.iter().chain([AI, PLUGIN_FORMS].iter()) {
         trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
             .await
@@ -88,6 +82,7 @@ async fn build_app_in_turn() -> TestApp {
     // The enabled plugin set is resolved when the state is built, so the
     // fixtures must be installed first. See `plugin_api_test.rs`.
     let app = TestApp::with_config(|config| {
+        config.encryption_key = Some([7; 32].into());
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
@@ -97,51 +92,13 @@ async fn build_app_in_turn() -> TestApp {
     app
 }
 
-/// Put the plugins' status back so they do not load in other test binaries.
-async fn restore_plugins(app: &TestApp) {
-    FIXTURE_STATUS
-        .hold_shared_while(restore_plugins_in_turn(app))
-        .await;
-}
-
-async fn restore_plugins_in_turn(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = ANY($1)")
-        .bind(
-            FIXTURES
-                .iter()
-                .chain([PLUGIN_FORMS].iter())
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>(),
-        )
-        .execute(&app.db)
-        .await
-        .ok();
-    match AI_STATUS.get().copied().flatten() {
-        Some(status) => {
-            sqlx::query("UPDATE plugin_status SET status = $1 WHERE name = $2")
-                .bind(status)
-                .bind(AI)
-                .execute(&app.db)
-                .await
-                .ok();
-        }
-        None => {
-            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
-                .bind(AI)
-                .execute(&app.db)
-                .await
-                .ok();
-        }
-    }
-}
-
 /// The fixture plugin's refusal list (`b83b_refuse_forms`) and its submit
 /// counter are network-wide: a test that refuses a form, or counts submits,
 /// holds this alone, and every other test holds it shared, so no copy of any
 /// test sees a refusal or a count it did not make.
 static REFUSALS: common::SiteLock = common::SiteLock::new("form_pipeline_refusals");
 
-/// Run one test against the fixture app, restoring plugin status after.
+/// Run one test against the fixture app.
 fn run<F, Fut>(test: F)
 where
     F: FnOnce(&'static TestApp) -> Fut + Send,
@@ -151,7 +108,6 @@ where
         let app = app();
         REFUSALS.hold_shared().await;
         test(app).await;
-        restore_plugins(app).await;
     });
 }
 
@@ -166,7 +122,6 @@ where
         let app = app();
         REFUSALS.hold().await;
         test(app).await;
-        restore_plugins(app).await;
     });
 }
 
@@ -3592,5 +3547,141 @@ fn a_plugin_cannot_change_a_forms_method() {
         );
         assert!(form.contains(r#"method="get""#), "{form}");
         assert!(!form.contains("_token"), "{form}");
+    });
+}
+
+/// The two factor forms go through the pipeline, so plugins hear them, but the
+/// typed code is taken out first: what a plugin was handed is no code.
+#[test]
+fn plugins_never_hear_a_two_factor_code() {
+    run_refusing(|app| async move {
+        use trovato_kernel::services::totp;
+
+        const PAGE: &str = "/user/two-factor";
+        let (uid, cookies) = admin(app, "two_factor_taps").await;
+        let ip = common::test_ip_for("two_factor_taps");
+        let post = async |form_id: &str, code: Option<&str>| {
+            let (_, html) = visit(app, &cookies, PAGE, &ip).await;
+            let uri = format!("{PAGE}/{}", form_id.trim_start_matches("user_two_factor_"));
+            let secret = code.map_or(("current_password", "correct-horse-battery-staple"), |c| {
+                ("code", c)
+            });
+            let fields = [secret];
+            let (before, _) = last_submit(app, form_id).await;
+            let (status, html) = submit(app, &cookies, &uri, &ip, &html, form_id, &fields).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {html}");
+            let (after, heard) = last_submit(app, form_id).await;
+            assert_eq!(after, before + 1, "{form_id} was heard");
+            assert!(heard.get(secret.0).is_none(), "{form_id}: {heard}");
+            assert!(!heard.to_string().contains(secret.1), "{form_id}: {heard}");
+            html
+        };
+        post("user_two_factor_setup", None).await;
+        let row = trovato_kernel::models::UserTotp::find(&app.db, uid)
+            .await
+            .unwrap()
+            .unwrap();
+        let sealed_box = app.state.secret_box().unwrap();
+        let secret = totp::unseal_secret(sealed_box, uid, &row.secret).unwrap();
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let code = totp::build_totp(Some(secret), "x", "x")
+            .unwrap()
+            .generate(now)
+            .to_string();
+        let html = post("user_two_factor_confirm", Some(&code)).await;
+        let list = html.split(r#"id="two-factor-codes""#).nth(1).unwrap();
+        let recovery = list.split("<code>").nth(1).unwrap();
+        let recovery = recovery.split('<').next().unwrap().to_string();
+
+        // Nor when it is sent by AJAX, which the page never does, or to
+        // another form's address, whose refusal still asks
+        // `tap_form_validate`: both go by what the saved form lists.
+        let (_, html) = visit(app, &cookies, PAGE, &ip).await;
+        let form = form_of(&html, "user_two_factor_remove");
+        let build_id = input_value(form, "_form_build_id").unwrap();
+        let token = input_value(form, "_token").unwrap();
+        let payload = json!({
+            "form_build_id": build_id,
+            "trigger": "b350d_echo",
+            "values": {"code": recovery, "code[]": recovery},
+        });
+        let response = app
+            .request_with_cookies(
+                Request::post("/system/ajax")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-CSRF-Token", token)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let echo = body_string(response).await;
+        assert!(echo.contains("heard {}"), "{echo}");
+        let state: Value =
+            sqlx::query_scalar("SELECT state FROM form_state_cache WHERE form_build_id = $1")
+                .bind(&build_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(state["rendered_fields"], json!([]), "{state}");
+        post("user_two_factor_remove", Some(&recovery)).await;
+    });
+}
+
+/// Nor the code of a sign in: the plugin hears that the form was sent, once
+/// somebody is signed in, and no code.
+#[test]
+fn plugins_never_hear_the_code_of_a_sign_in() {
+    run_refusing(|app| async move {
+        use trovato_kernel::models::UserTotp;
+        use trovato_kernel::services::totp;
+
+        const VERIFY: &str = "/user/login/verify";
+        const FORM: &str = "user_login_verify";
+        let (id, _, name) = b83b_user(app, "b352heard", &[]).await;
+        let factor = totp::build_totp(None, "x", "x").unwrap();
+        let sealed = totp::seal_secret(app.state.secret_box().unwrap(), id, &factor);
+        assert!(UserTotp::start_setup(&app.db, id, &sealed).await.unwrap());
+        assert!(UserTotp::confirm(&app.db, id, &sealed).await.unwrap());
+
+        let ip = common::test_ip_for(&name);
+        let (cookies, html) = visit(app, "", "/user/login", &ip).await;
+        let tokens = form_tokens(form_of(&html, "user_login"));
+        let response = app
+            .request_with_cookies(
+                Request::post("/user/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(format!(
+                        "{tokens}&username={}&password=test-password-123",
+                        urlencoding::encode(&name)
+                    )))
+                    .unwrap(),
+                &cookies,
+            )
+            .await;
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), VERIFY);
+        let cookies = common::extract_cookies(&response);
+
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let code = factor.generate(now).to_string();
+        let wrong = if code == "123456" { "654321" } else { "123456" };
+        let (before, _) = last_submit(app, FORM).await;
+        let (_, html) = visit(app, &cookies, VERIFY, &ip).await;
+        assert_not_altered(&html, FORM);
+        let sent = [("code", wrong)];
+        let (status, _) = submit(app, &cookies, VERIFY, &ip, &html, FORM, &sent).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(last_submit(app, FORM).await.0, before, "heard too early");
+
+        let (_, html) = visit(app, &cookies, VERIFY, &ip).await;
+        let sent = [("code", code.as_str())];
+        let (status, html) = submit(app, &cookies, VERIFY, &ip, &html, FORM, &sent).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{html}");
+        let (after, heard) = last_submit(app, FORM).await;
+        assert_eq!(after, before + 1);
+        assert!(heard.get("code").is_none(), "{heard}");
+        assert!(!heard.to_string().contains(&code), "{heard}");
     });
 }

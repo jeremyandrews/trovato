@@ -42,12 +42,18 @@ fn check_comment_mode(value: Option<&str>) -> Result<Option<String>> {
 
 /// The stored item `id` of the run's site, locked for the rest of the
 /// import. An id another site holds fails ([`refuse_other_site`]).
-async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
-    let sql =
-        format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE");
+///
+/// A translation is not found unless `translations`: whoever goes on to write one
+/// holds its original first (`stage::hosted`), so it is not locked here.
+async fn stored_item(run: &mut Run<'_>, id: Uuid, translations: bool) -> Result<Option<Item>> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM item \
+         WHERE id = $1 AND tenant_id = $2 AND ($3 OR kind <> 8) FOR UPDATE"
+    );
     let stored = sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(run.tenant)
+        .bind(translations)
         .fetch_optional(&mut *run.tx)
         .await
         .context("failed to look up the item")?;
@@ -204,7 +210,8 @@ async fn moderated_state(
     }
 }
 
-/// Check that every item a record's `Link` field names is one the site has, with
+/// Check that every item a record's `Link` or `Media` field names is one the
+/// site has and the field takes, with
 /// every record of the import stored: a record may name an item a later one
 /// brings. One query for each batch of links.
 ///
@@ -214,17 +221,20 @@ async fn moderated_state(
 pub(crate) async fn verify_links(
     run: &mut Run<'_>,
 ) -> std::result::Result<(), super::ImportFailed> {
-    use crate::content::field_values::{InvalidFieldValues, linkable_items};
+    use crate::content::field_values::{InvalidFieldValues, named_items};
 
     let links = std::mem::take(&mut run.link_targets);
     for batch in links.chunks(1_000) {
         let ids: Vec<Uuid> = batch.iter().map(|(_, link)| link.item).collect();
         let failed = |line: usize, message: String| super::ImportFailed { line, message };
-        let found = linkable_items(&mut run.tx, &ids)
+        let found = named_items(&mut run.tx, &ids)
             .await
             .map_err(|e| failed(batch[0].0, format!("{e:#}")))?;
-        if let Some((line, link)) = batch.iter().find(|(_, link)| !found.contains(&link.item)) {
-            let refusal = InvalidFieldValues(vec![link.refusal()]);
+        let refused = batch
+            .iter()
+            .find_map(|(line, link)| Some((line, link.problem(found.get(&link.item))?)));
+        if let Some((line, problem)) = refused {
+            let refusal = InvalidFieldValues(vec![problem]);
             return Err(failed(*line, refusal.to_string()));
         }
     }
@@ -265,7 +275,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         .unwrap_or_else(|| Value::Object(Default::default()));
     let comment_mode = check_comment_mode(r.comment_mode.as_deref())?;
 
-    let stored = stored_item(run, r.id).await?;
+    let stored = stored_item(run, r.id, true).await?;
     // A record of another type than the stored item's changes its type. The
     // fields are the new type's: the stored ones belong to the old type, so
     // none is `previous`, and every value is judged afresh.
@@ -288,6 +298,15 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
     {
         anyhow::bail!(
             "item {} is a comment, which an import does not change",
+            r.id
+        );
+    }
+    if stored
+        .as_ref()
+        .is_some_and(|s| s.kind == crate::content::kind::TRANSLATION_CODE)
+    {
+        anyhow::bail!(
+            "item {} is a translation, which a record of type 'translation' writes",
             r.id
         );
     }
@@ -706,8 +725,15 @@ async fn import_pending_revision(
 /// not a stored item is unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_item(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    if stored_item(run, id).await?.is_none() {
+    let Some(stored) = stored_item(run, id, true).await? else {
         return Ok(Outcome::Unchanged);
+    };
+    // It would delete the words for good, which only a person does.
+    if stored.kind == crate::content::kind::TRANSLATION_CODE {
+        anyhow::bail!(
+            "item {id} is a translation: a delete of kind 'translation' takes it off the site and \
+             keeps its words"
+        );
     }
     // The outline plugin keeps no tap for a deleted item: a page in an outline
     // is taken out of it first, its children going to its parent.
@@ -726,10 +752,12 @@ struct StoredRevision {
     fields: Value,
     created: i64,
     log: Option<String>,
+    source_revision_id: Option<Uuid>,
 }
 
-/// Import one `revision` record: a past revision of an item, written once
-/// and never rewritten.
+/// Import one `revision` record: a past revision of an item, or of a
+/// translation ([`super::translation::import_past`]), written once and never
+/// rewritten.
 pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
     let status = r.status.unwrap_or(1);
@@ -747,9 +775,10 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) ->
         fields: fields.clone(),
         created: r.created,
         log: r.log.clone(),
+        source_revision_id: r.source_revision_id,
     };
     let stored: Option<StoredRevision> = sqlx::query_as(
-        "SELECT item_id, author_id, title, status, fields, created, log \
+        "SELECT item_id, author_id, title, status, fields, created, log, source_revision_id \
          FROM item_revision WHERE id = $1 AND tenant_id = $2",
     )
     .bind(r.id)
@@ -764,6 +793,10 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) ->
         if stored == wanted {
             return Ok(Outcome::Unchanged);
         }
+        // A translation stores less than a record may say.
+        if let Some(outcome) = super::translation::import_past(run, &r).await? {
+            return Ok(outcome);
+        }
         anyhow::bail!(
             "revision {} is stored with other content, and revisions are never \
              rewritten; give the changed revision a new id",
@@ -771,12 +804,22 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) ->
         );
     }
 
-    let Some(item) = stored_item(run, r.item_id).await? else {
+    let Some(item) = stored_item(run, r.item_id, false).await? else {
+        if let Some(outcome) = super::translation::import_past(run, &r).await? {
+            return Ok(outcome);
+        }
         anyhow::bail!(
             "item {} does not exist (stored, or on an earlier line)",
             r.item_id
         );
     };
+    if r.source_revision_id.is_some() {
+        anyhow::bail!(
+            "source_revision_id says what a translation's words were made from, and item {} is \
+             no translation",
+            r.item_id
+        );
+    }
     check_title(run, &item.item_type, &r.title).await?;
     let current: Option<i64> =
         sqlx::query_scalar("SELECT created FROM item_revision WHERE id = $1")

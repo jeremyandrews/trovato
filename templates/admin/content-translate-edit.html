@@ -1,32 +1,46 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/tabs.html" as tabs %}
+{% import "admin/macros/translation.html" as translation_notes %}
 
 {#- One language's translation of an item, beside the original, with a form to
     write it. The original is shown per field rather than on a separate screen
     because a translator needs the source in front of them.
 
-    Context: item, language, default_language, translation (absent when the item
-    has none in this language), item_id, form (the translation form, built by
+    Context: item, language (its name), original_language (the name of the
+    original's), original_change (what changed on the original since, when
+    something did), delete_for_good (the address of the page that asks, for who
+    may delete the item), default_language, translated (whether
+    readers have the item in this language), item_id, form (the translation form, built by
     routes::admin_translation::translation_form), delete_form (the form that
-    removes the translation, when there is one), flash (rendered by the
-    shell). -#}
+    removes the translation, when there is one to remove by this user),
+    compare_draft (the comparison of the draft that waits with the words on the
+    site, when one waits), draft (whether the words are a draft and nothing is on
+    the site), removed (whether they were taken off the site), moderated (whether
+    the type has a workflow), flash (rendered by the shell). -#}
 
 {% block page_title %}{{ t(s="Translation ({language}): {title}", language=language, title=item.title) }}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="Write this item's title and text fields in {language}, with the original beside each one.", language=language) }}</p>{% endblock page_intro %}
 {% block local_tasks %}{% if local_tasks is defined %}{{ tabs::tab_bar(local_tasks=local_tasks) }}{% endif %}{% endblock local_tasks %}
 
 {% block content %}
+{% if original_change %}{{ translation_notes::original_changed(change=original_change) }}{% endif %}
 <div class="admin-card">
     <p><a href="/admin/content/{{ item_id }}/translate">{{ t(s="All translations") }}</a></p>
 
     {#- One column: each field is labelled with its name, and its original
         text is the field's hint, so a translator hears or reads the source
         on the field itself. -#}
-    <p>{{ t(s="Each field shows its original, in {original}, under its name. Write it in {language}.", original=item.language, language=language) }}</p>
+    <p>{{ t(s="Each field shows its original, in {original}, under its name. Write it in {language}.", original=original_language, language=language) }}</p>
     {% if machine_note %}
     <p class="machine-note" role="status">{{ t(s="This is a machine draft from {provider}. Nothing is saved until you review it and press Save translation.", provider=machine_note) }}</p>
     {% elif machine_draft %}
     <p class="machine-note">{{ t(s="This translation started from a machine draft.") }}</p>
+    {% endif %}
+    {% if compare_draft %}
+    <p class="translation-draft" role="status">{{ t(s="A draft of the {language} translation waits, and the form shows it. It is not public: readers keep the published words until the draft is published.", language=language) }}
+        <a href="{{ compare_draft }}">{{ t(s="Compare the draft with the published words") }}</a></p>
+    {% elif draft %}
+    <p class="translation-draft" role="status">{{ t(s="This {language} translation is a draft. Readers get the original until it is published.", language=language) }}</p>
     {% endif %}
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
@@ -35,9 +49,23 @@
 <div class="admin-card">
     {{ delete_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 </div>
-{% else %}
+{% elif removed %}
+<div class="admin-card">
+    {% if moderated %}
+    <p>{{ t(s="The {language} translation is not on the site. The form above shows its last words, and publishing them brings the translation back.", language=language) }}</p>
+    {% else %}
+    <p>{{ t(s="The {language} translation was removed from the site. The form above shows its last words, and saving it brings the translation back.", language=language) }}</p>
+    {% endif %}
+</div>
+{% elif not translated and not draft %}
 <div class="admin-card">
     <p>{{ t(s="This item has no {language} translation yet. Saving the form above creates one.", language=language) }}</p>
+</div>
+{% endif %}
+{% if delete_for_good %}
+<div class="admin-card">
+    <p>{{ t(s="Deleting for good deletes the words too, with every version of them.") }}</p>
+    <p><a href="{{ delete_for_good }}" class="button button--danger">{{ t(s="Delete the {language} translation for good", language=language) }}</a></p>
 </div>
 {% endif %}
 {% endblock content %}

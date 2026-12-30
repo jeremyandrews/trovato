@@ -37,11 +37,13 @@ use trovato_kernel::access::decide::{
 };
 use trovato_kernel::access::{
     AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupRoleFacts, GroupStanding,
-    GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts, StageVisibilityFact,
-    Standing, ViewerFacts, decide_item_access,
+    GroupTypeFacts, ItemFacts, Membership, OriginalFacts, PluginVerdict, StageFacts,
+    StageVisibilityFact, Standing, ViewerFacts, decide_item_access,
 };
 use trovato_kernel::auth_scope::{Scope, TokenGrant, effective_rights};
-use trovato_kernel::content::kind::{COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE};
+use trovato_kernel::content::kind::{
+    COMMENT_CODE, CONTENT_CODE, MEDIA_CODE, MENU_LINK_CODE, TAG_CODE, TILE_CODE, TRANSLATION_CODE,
+};
 use trovato_kernel::group::{RoleScope, normalize_operation};
 use trovato_kernel::models::role::well_known;
 use trovato_kernel::permission_model::{
@@ -168,6 +170,13 @@ const MEDIA_PERMISSIONS: [&str; 8] = [
     "administer media types",
 ];
 
+/// The tile rule's permissions (BG15 part 13), and one it does not read.
+const TILE_PERMISSIONS: [&str; 3] = [
+    "administer site tiles",
+    "administer site",
+    "administer site menus",
+];
+
 /// The comment rule's permissions (BG11 part 8).
 const COMMENT_PERMISSIONS: [&str; 6] = [
     "administer comments",
@@ -176,6 +185,15 @@ const COMMENT_PERMISSIONS: [&str; 6] = [
     "delete own comments",
     "edit any comment",
     "delete any comment",
+];
+
+/// The tag rule's permissions (BG11 part 12). The owner's declared permission
+/// is not among them: the rule reads it as an item fact.
+const TAG_PERMISSIONS: [&str; 4] = [
+    "administer categories",
+    "create category terms",
+    "edit category terms",
+    "delete category terms",
 ];
 
 /// Every site permission step 4, 5 and 6 can read, plus one that grants
@@ -189,6 +207,8 @@ fn site_permissions() -> Vec<String> {
     ];
     all.extend(MEDIA_PERMISSIONS.iter().map(|p| p.to_string()));
     all.extend(COMMENT_PERMISSIONS.iter().map(|p| p.to_string()));
+    all.extend(TAG_PERMISSIONS.iter().map(|p| p.to_string()));
+    all.push("administer site tiles".to_string());
     for op in ["view", "update", "edit", "delete", "create"] {
         all.push(format!("{op} any content"));
         all.push(format!("{op} own content"));
@@ -229,6 +249,7 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
         // enough to be compared.
         some_of(&MEDIA_PERMISSIONS, 3),
         some_of(&COMMENT_PERMISSIONS, 3),
+        (some_of(&TAG_PERMISSIONS, 2), some_of(&TILE_PERMISSIONS, 1)),
     )
         .prop_map(
             |(
@@ -243,9 +264,12 @@ fn viewer() -> impl Strategy<Value = ViewerFacts> {
                 roles,
                 media,
                 comment,
+                (tag, tile),
             )| {
                 permissions.extend(media);
                 permissions.extend(comment);
+                permissions.extend(tag);
+                permissions.extend(tile);
                 // Common enough to matter, rare enough not to decide everything.
                 if access {
                     permissions.push("access content".to_string());
@@ -274,23 +298,48 @@ const MENU_PERMISSIONS: [&str; 2] = ["administer menus", "administer site menus"
 /// The operations the menu link rule knows, the view most of all.
 const LINK_OPERATIONS: [&str; 6] = ["view", "view", "create", "edit", "update", "delete"];
 
+/// What the viewer may do with a translation's original, none for one that
+/// could not be read: read by the translation rule alone.
+fn original() -> impl Strategy<Value = Option<OriginalFacts>> {
+    prop::option::weighted(
+        0.95,
+        (
+            prop::bool::weighted(0.7),
+            prop::bool::weighted(0.7),
+            prop::bool::weighted(0.3),
+            prop::bool::weighted(0.5),
+        )
+            .prop_map(|(content, viewable, editable, deletable)| OriginalFacts {
+                content,
+                viewable,
+                editable,
+                deletable,
+            }),
+    )
+}
+
 fn item() -> impl Strategy<Value = ItemFacts> {
     (
         uuid(),
         prop::sample::select(ITEM_TYPES.to_vec()),
         uuid(),
         prop::bool::weighted(0.5),
-        // Content most draws; media (decided by the media rule) and a comment
-        // (by the comment rule) one in ten each and a menu link (by the menu
-        // link rule) one in twelve, which `facts()` gives an
-        // operation and a permission of their rule in four draws of ten;
+        // Content most draws; media (decided by the media rule), a comment (by
+        // the comment rule) and a tag (by the tag rule) one in eleven each, a
+        // menu link (by the menu link rule) and a translation (by the
+        // translation rule) one in thirteen each and a tile (by the tile rule)
+        // one in twenty seven, which `facts()` gives an operation and a
+        // permission of their rule in four draws of ten;
         // otherwise a registered kind or any other code, which the Kind step
         // denies alike.
         prop_oneof![
             32 => Just(0_i16),
             5 => Just(5_i16),
             5 => Just(1_i16),
+            5 => Just(2_i16),
             4 => Just(7_i16),
+            2 => Just(6_i16),
+            4 => Just(8_i16),
             1 => 2_i16..=4,
             1 => any::<i16>(),
         ],
@@ -299,6 +348,9 @@ fn item() -> impl Strategy<Value = ItemFacts> {
         // The item it is on is one the viewer may view: read by the comment
         // rule alone.
         prop::bool::weighted(0.7),
+        // Its category is owned, and the viewer holds the owner's declared
+        // permission: read by the tag rule alone.
+        (prop::bool::weighted(0.5), prop::bool::weighted(0.3)),
         // The permission a menu link names, none for one of another site, and
         // whether the viewer may follow it: read by the menu link rule alone.
         (
@@ -307,6 +359,13 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 prop::sample::select(MENU_PERMISSIONS.to_vec()).prop_map(str::to_string),
             ),
             prop::bool::weighted(0.7),
+            original(),
+        ),
+        // The permission that opens the tile screens here, none for a tile of
+        // another site: read by the tile rule alone.
+        prop::option::weighted(
+            0.9,
+            prop::sample::select(TILE_PERMISSIONS[..2].to_vec()).prop_map(str::to_string),
         ),
     )
         .prop_map(
@@ -318,7 +377,9 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 kind,
                 used_by_viewable,
                 host_viewable,
-                (menu_permission, target_viewable),
+                (tag_owned, owner_permission),
+                (menu_permission, target_viewable, original),
+                tile_permission,
             )| ItemFacts {
                 id,
                 item_type: t.to_string(),
@@ -327,8 +388,12 @@ fn item() -> impl Strategy<Value = ItemFacts> {
                 kind,
                 used_by_viewable,
                 host_viewable,
+                tag_owned,
+                owner_permission,
                 menu_permission,
                 target_viewable,
+                original,
+                tile_permission,
             },
         )
 }
@@ -521,6 +586,28 @@ const COMMENT_FITS: [(&str, &str); 10] = [
     ("delete", "administer comments"),
 ];
 
+/// An operation and a tag permission that decides it on a tag item, as
+/// [`MEDIA_FITS`]: the term permissions decide on a site wide category alone,
+/// `administer categories` on any.
+const TAG_FITS: [(&str, &str); 6] = [
+    ("create", "create category terms"),
+    ("update", "edit category terms"),
+    ("edit", "edit category terms"),
+    ("delete", "delete category terms"),
+    ("view", "administer categories"),
+    ("delete", "administer categories"),
+];
+
+/// An operation and a tile permission that decides it on a tile item (BG15
+/// part 13), as [`MEDIA_FITS`].
+const TILE_FITS: [(&str, &str); 5] = [
+    ("view", "administer site tiles"),
+    ("create", "administer site tiles"),
+    ("update", "administer site"),
+    ("edit", "administer site tiles"),
+    ("delete", "administer site"),
+];
+
 fn facts() -> impl Strategy<Value = AccessFacts> {
     (
         prop_oneof![
@@ -550,7 +637,7 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                 if own {
                     item.author_id = viewer.id;
                 }
-                // In four draws of ten, a media item, a comment or a menu link comes with
+                // In four draws of ten, a media item, a comment, a menu link, a tile or a translation comes with
                 // an operation and a permission of its rule that decides it,
                 // and the viewer's own content item with a permission that
                 // grants the operation on their own items: `view own
@@ -567,11 +654,23 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
                     let (fit_op, permission) = *pick.get(&COMMENT_FITS);
                     op = fit_op;
                     viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == TAG_CODE {
+                    let (fit_op, permission) = *pick.get(&TAG_FITS);
+                    op = fit_op;
+                    viewer.permissions.push(permission.to_string());
                 } else if fitting && item.kind == MENU_LINK_CODE {
                     op = LINK_OPERATIONS[pick.index(LINK_OPERATIONS.len())];
                     viewer
                         .permissions
                         .push(MENU_PERMISSIONS[pick.index(2)].to_string());
+                } else if fitting && item.kind == TILE_CODE {
+                    let (fit_op, permission) = *pick.get(&TILE_FITS);
+                    op = fit_op;
+                    item.tile_permission = Some(permission.to_string());
+                    viewer.permissions.push(permission.to_string());
+                } else if fitting && item.kind == TRANSLATION_CODE {
+                    op = LINK_OPERATIONS[pick.index(LINK_OPERATIONS.len())];
+                    viewer.permissions.push("translate content".to_string());
                 } else if fitting && item.kind == CONTENT_CODE && own {
                     let permission = if op == "view" && !item.published {
                         "view own unpublished content".to_string()
@@ -621,11 +720,20 @@ fn facts() -> impl Strategy<Value = AccessFacts> {
 // What the generated cases covered
 // ---------------------------------------------------------------------------
 
+/// How often each step decided, by its position in `EVERY_STEP`. The standard
+/// library has a default for arrays of at most 32.
+struct StepCounts([u64; EVERY_STEP.len()]);
+
+impl Default for StepCounts {
+    fn default() -> Self {
+        Self([0; EVERY_STEP.len()])
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     cases: u64,
-    /// By the step's position in `EVERY_STEP`.
-    steps: [u64; EVERY_STEP.len()],
+    steps: StepCounts,
     private_group: u64,
     internal_stage: u64,
     plugin_deny: u64,
@@ -698,7 +806,7 @@ fn scope_without_floor(
 impl Counts {
     fn add(&mut self, facts: &AccessFacts, decision: AccessDecision) {
         self.cases += 1;
-        self.steps[step_index(decision.step)] += 1;
+        self.steps.0[step_index(decision.step)] += 1;
         if let GroupAccessFacts::Read {
             own_type, groups, ..
         } = &facts.groups
@@ -857,9 +965,23 @@ steps!(
     CommentPluginGrant,
     CommentPluginDeny,
     CommentDeny,
+    TagSiteWide,
+    TagAdminister,
+    TagTermPermission,
+    TagOwnerPermission,
+    TagOwnerGrant,
+    TagOwnerDeny,
+    TagDeny,
     LinkAdminister,
     LinkFollow,
     LinkDeny,
+    TileAdminister,
+    TileDeny,
+    TranslationPublished,
+    TranslationEdit,
+    TranslationTranslate,
+    TranslationDelete,
+    TranslationDeny,
 );
 
 // ---------------------------------------------------------------------------
@@ -932,7 +1054,7 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     );
     println!("cases per deciding step:");
     for &step in EVERY_STEP {
-        let n = counts.steps[step_index(step)];
+        let n = counts.steps.0[step_index(step)];
         println!("  {:<24} {n:>9}  {:>5.1}%", format!("{step:?}"), pct(n));
     }
     println!("cases with:");
@@ -995,7 +1117,7 @@ fn the_rust_rule_and_the_lean_model_agree_on_generated_facts() {
     if counts.cases >= 20_000 {
         for &step in EVERY_STEP {
             assert!(
-                counts.steps[step_index(step)] > 0,
+                counts.steps.0[step_index(step)] > 0,
                 "no generated case was decided by {step:?}; {repeat}"
             );
         }
@@ -1083,8 +1205,12 @@ fn own_unpublished_line(author: &str) -> String {
             kind: 0,
             used_by_viewable: false,
             host_viewable: false,
+            tag_owned: false,
+            owner_permission: false,
             menu_permission: None,
             target_viewable: false,
+            original: None,
+            tile_permission: None,
         },
         stage: StageFacts::live(),
         groups: GroupAccessFacts::none(),
@@ -1206,8 +1332,17 @@ fn the_lean_decoder_assigns_each_serde_field() {
                 kind: i16::try_from(i).expect("a small index"),
                 used_by_viewable: i == 9,
                 host_viewable: i == 10,
-                menu_permission: (i == 13).then(|| "menu permission".to_string()),
-                target_viewable: i == 14,
+                tag_owned: i == 13,
+                owner_permission: i == 14,
+                menu_permission: (i == 15).then(|| "menu permission".to_string()),
+                target_viewable: i == 16,
+                original: (17..=20).contains(&i).then_some(OriginalFacts {
+                    content: i == 17,
+                    viewable: i == 18,
+                    editable: i == 19,
+                    deletable: i == 20,
+                }),
+                tile_permission: (i == 21).then(|| "tile permission".to_string()),
             },
             stage: if i == 12 {
                 StageFacts::Missing

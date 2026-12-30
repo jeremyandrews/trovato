@@ -933,6 +933,31 @@ fn a_validate_tap_that_runs_past_its_budget_fails_the_write_closed() {
     });
 }
 
+/// A call that burned all its fuel takes none from the next: the plugin
+/// answers a good value as ever, and a second endless call ends like the first
+/// (B365).
+#[test]
+fn a_plugin_that_ran_out_of_fuel_has_all_of_it_at_the_next_call() {
+    run_test(async {
+        let apps = apps();
+        STATUS_TURN.hold_shared().await;
+        let app = &apps.on;
+        let item_type = fresh_type(apps).await;
+        let cookies = admin(app, "b365fuel").await;
+        for (label, stored) in [("spin", false), ("Milan", true), ("spin", false)] {
+            let (status, body) = add_through_json(
+                app,
+                &cookies,
+                &item_type,
+                &format!("B365 {label}"),
+                json!({"loc": {"lat": 1, "lon": 2, "label": label}}),
+            )
+            .await;
+            assert_eq!(saved(status), stored, "{label}: {status} {body}");
+        }
+    });
+}
+
 #[test]
 fn a_render_tap_that_fails_falls_back_to_the_default_display() {
     run_test(async {

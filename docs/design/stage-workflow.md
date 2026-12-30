@@ -596,9 +596,17 @@ is), never from a draft on Live. Import
 (`import/item.rs`) under a default stage other than Live writes a pending
 revision of an existing item rather than overwriting it. Two things a stage
 save of a Live item does not do: change or delete its Live menu link (the form
-says so and leaves the link alone) or its comment settings, and an emptied
-alias field clears only the stage's alias, never Live's address or another
-stage's; and translations,
+says so and leaves the link alone) or its comment settings, and its address
+changes in the stage only (BG15x): the stage revision records it
+(`item_revision.alias`), the stage gets a row of the item at the new address
+and a deletion record of the item's Live row, which hides the old address in
+the stage while it answers on Live. An emptied field is the deletion record
+alone. Another stage's address is never touched, and no other item may take
+the stage's address on Live or in another stage meanwhile (the address
+claims in `item_unique`). The stage's row and its deletion record go with
+the pending revision: a discard of either alone is refused, and a publish that
+skips the revision keeps the Live address. A translation's address cannot be
+changed in a stage; translations,
 which have no versions yet, are refused in a stage for an item that is not the
 stage's own (the translate and withdraw pages say so). That ends when a
 translation is an item with stage revisions of its own
@@ -659,8 +667,11 @@ Then in one statement per batch it makes each revision current:
 `changed` the publish time, on the same item row. It resyncs the items' file
 references from the published fields (each type's field definitions read
 once), records the revisions in `stage_published_revision`, deletes the
-pointers, and queues the items for reindexing. The alias, menu links, comments, files and translations
-of the item stay where they are, on the same id (from part T6 of
+pointers, and queues the items for reindexing. An address the stage changed
+is made current by the same publish: its deletion record removes the item's
+Live row and the stage's row moves to Live; undoing the publish brings the old
+row back. The menu links, comments, files and translations of the item stay
+where they are, on the same id (from part T6 of
 [translations-as-items.md](translations-as-items.md) a translation the stage
 changed is an entry of its own and is published as one). The publish record lists the
 item with Live's revision before (the old current) and after (the stage's).
@@ -669,7 +680,8 @@ id}` for discard, with the Live revision it replaces and the author and time
 of the revision the stage holds (one edit's, never the first edit's time
 beside the latest edit's author); the fingerprint covers
 the pointers through the snapshot. Discard of `revision:{item id}` deletes the
-pointer and the revision.
+pointer and the revision, the stage's row of the address the revision gave
+the item, and the stage's deletion record of the item's Live address.
 
 **A stage's item rows are new items.** Every writer of an item row makes the
 item its own logical item (`item_group_id` is its id), and the importers refuse
@@ -826,10 +838,11 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   the answers in `stage_publish.undo` as `[{kind, key, before}]`
   (`stage::undo::UndoEntry`). Items keep the Live revision a pending revision
   replaced (revisions are kept, so no copy) and the revision a new item was
-  published at; URL aliases and menu links moved to Live keep their ids; a
+  published at, with the current version of each translation that went with it;
+  URL aliases and menu links moved to Live keep their ids; a
   deletion keeps the whole row (`to_jsonb`), and for an item its revisions,
-  its `stage_published_revision` rows, its translations (rows today, items
-  with their versions after part T3 of
+  its `stage_published_revision` rows, its translations (the rows of
+  `item_translation`, and those that are items with every version, part T3 of
   [translations-as-items.md](translations-as-items.md)), the Live alias
   and menu link rows its delete took (not those the stage deleted itself,
   which are entries of their own), and the items whose references name it.
@@ -862,7 +875,10 @@ undoable. Nothing in it writes Live except `plan_publish` and its executor.
   pending revision, instead of by time, so a Live edit in the same second as
   the publish is still a conflict. A based item deletion is also a conflict
   when its cascade would take a Live alias or menu link the stage does not
-  delete itself, as it was. `Deletion::UrlAlias` and `Deletion::MenuLink`
+  delete itself, as it was. So is any item deletion that would take a
+  translation added or changed since it was recorded
+  (`HostedTranslation::since_deletion`): a based one lists the translations and
+  their versions in `stage_deletion.base_version`. `Deletion::UrlAlias` and `Deletion::MenuLink`
   may carry `base` too (`stage_deletion.base_version`), with the current
   versions in `LiveState::rows`: a row whose version differs is a
   `live_modified` conflict of its own, and Skip keeps it, with the item it

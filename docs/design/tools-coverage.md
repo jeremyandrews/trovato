@@ -280,6 +280,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/delete` | `admin_user::delete_user` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/edit` | `admin_user::edit_user_submit` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/password-reset` | `admin_user::send_password_reset` | `user_password_reset_send` |
+| users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/second-factor/reset` | `admin_user::reset_second_factor` | `user_second_factor_reset` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/people/{id}/unlock` | `admin_user::unlock_user` | `user_unlock` |
 | users, roles, permissions, tokens, OAuth clients | POST | `/admin/users/{user_id}/sessions/{device_id}/revoke` | `sessions::admin_revoke_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/connected-apps` | `oauth_pages::disconnect` | `oauth_consent_revoke` |
@@ -301,6 +302,9 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/sessions/{device_id}/rename` | `sessions::rename_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/sessions/{device_id}/revoke` | `sessions::revoke_session` | pending |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/tokens` | `api_token::create_token_form` | pending |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/two-factor/confirm` | `two_factor::confirm` | allowlisted: a person's own second factor: proved by a code from their app and answered with recovery codes, which no tool may take, return or record |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/two-factor/remove` | `two_factor::remove` | allowlisted: a person's own second factor: only a current code or a recovery code removes it, which no tool may take or record |
+| users, roles, permissions, tokens, OAuth clients | POST | `/user/two-factor/setup` | `two_factor::setup` | allowlisted: a person's own second factor: a tool is what a token or an assistant can call, and neither may handle the secret this answers with |
 | users, roles, permissions, tokens, OAuth clients | POST | `/user/{id}/cancel` | `admin_user::cancel_submit` | pending |
 | files and media | POST | `/admin/config/media` | `admin_config::media_config_submit` | pending |
 | files and media | POST | `/admin/content/files/{id}/delete` | `admin::delete_file` | pending |
@@ -312,8 +316,10 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | gather, text formats, languages and translations | POST | `/admin/config/languages/add` | `admin_language::add_submit` | pending |
 | gather, text formats, languages and translations | POST | `/admin/config/languages/{code}/delete` | `admin_language::delete_submit` | pending |
 | gather, text formats, languages and translations | POST | `/admin/config/languages/{code}/edit` | `admin_language::edit_submit` | pending |
-| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}` | `admin_translation::translation_save` | pending |
-| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/delete` | `admin_translation::translation_delete` | pending |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}` | `admin_translation::translation_save` | `item_translation_save` |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/delete` | `admin_translation::translation_delete` | `item_translation_remove` |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/delete-for-good` | `admin_translation::delete_for_good` | `item_translation_delete` |
+| gather, text formats, languages and translations | POST | `/admin/content/{id}/translate/{lang}/revert/{rev_id}` | `admin_translation::translation_revert` | `item_translation_revert` |
 | gather, text formats, languages and translations | POST | `/admin/gather/create` | `gather_admin::create_submit` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/clone` | `gather_admin::clone_query` | pending |
 | gather, text formats, languages and translations | POST | `/admin/gather/{id}/delete` | `gather_admin::delete_query` | pending |
@@ -406,6 +412,7 @@ The last group, `sign in, installer and plumbing`, is the allowlist.
 | sign in, installer and plumbing | POST | `/system/ajax` | `admin::ajax_callback` | allowlisted: form plumbing: re-renders a form for a plugin's ajax callback and saves nothing |
 | sign in, installer and plumbing | POST | `/user/login` | `auth::login_form_submit` | allowlisted: sign in: nobody is signed in yet, so there is no principal to invoke as |
 | sign in, installer and plumbing | POST | `/user/login/json` | `auth::login` | allowlisted: sign in: nobody is signed in yet, so there is no principal to invoke as |
+| sign in, installer and plumbing | POST | `/user/login/verify` | `sign_in::verify` | allowlisted: sign in: takes the second factor's code before a session exists, which no tool may take or record |
 | sign in, installer and plumbing | POST | `/user/logout` | `auth::logout` | allowlisted: sign out: ends the session, changes no site data |
 | sign in, installer and plumbing | POST | `/user/password-reset` | `password_reset::request_reset` | allowlisted: password reset request by a visitor who is not signed in |
 | sign in, installer and plumbing | POST | `/user/password-reset/{token}` | `password_reset::set_password` | allowlisted: password reset by a mailed token, not by a session |

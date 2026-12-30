@@ -348,9 +348,8 @@ fn an_anonymous_item_page_is_public_with_site_and_item_tags() {
 fn a_gather_listing_carries_the_items_tag() {
     run_test(async {
         TEST_SERIAL.hold().await;
-        // `it`/`he` (non-default languages) apply a translation overlay this
-        // fixture has no `item_translation` table for (that table is owned by
-        // the `trovato_content_translation` plugin, not installed here), so
+        // `it`/`he` (non-default languages) apply a translation overlay, which
+        // needs the `trovato_content_translation` plugin, not installed here, so
         // this test reaches a `UrlPrefix` source without one: the *default*
         // language's own prefix, which needs `language_prefix_default` set
         // before the app is built (`AppState` snapshots it at construction,
@@ -779,7 +778,10 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
         trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
         let dispatcher = load_purge_http_dispatcher();
 
-        let app = build_app(small_pool).await;
+        // Comments are on for this boot, whichever test ran first here.
+        let app = common::boot_with_plugins_enabled(&["trovato_comments"], small_pool).await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move { pool.close().await });
         trovato_kernel::models::SiteConfig::set(
             &app.db,
             "plugin.trovato_cdn_purge_http.url",
@@ -851,7 +853,7 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
         let pool = app.db.clone();
         let tile_id = tile.id;
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tile WHERE id = $1")
+            let _ = sqlx::query(common::tiles::REMOVE)
                 .bind(tile_id)
                 .execute(&pool)
                 .await;
@@ -997,6 +999,103 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
         );
         let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
         assert_eq!(sent["all"], true);
+    });
+}
+
+#[test]
+fn a_tile_placement_write_purges_the_site() {
+    run_test(async {
+        TEST_SERIAL.hold().await;
+        let (dispatcher, app, cron, bodies) = recording_purge_plugin().await;
+
+        // Placing a tile item, changing the placement and taking it away
+        // (BG15 part 14): each purge names `site`, as a tile's write does.
+        let administrator = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let placed_tile = app
+            .state
+            .items()
+            .create(
+                trovato_kernel::models::CreateItem {
+                    item_type: "basic".to_string(),
+                    title: "BG15o placed".to_string(),
+                    author_id: uuid::Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({})),
+                    stage_id: None,
+                    language: None,
+                    log: None,
+                },
+                &administrator,
+            )
+            .await
+            .expect("create a tile item");
+        let (pool, placed_id) = (app.db.clone(), placed_tile.id);
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(placed_id)
+                .execute(&pool)
+                .await;
+        });
+        let placements = app.state.tile_placements();
+        let mut placement_id = uuid::Uuid::nil();
+        for write in ["create", "update", "delete"] {
+            // What came before, the tile's own creation too, is not counted.
+            trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+            cron.drain_plugin_queues()
+                .await
+                .expect("drain the plugin queue");
+            bodies.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            match write {
+                "create" => {
+                    placement_id = placements
+                        .create(
+                            &administrator,
+                            &trovato_kernel::models::tile_placement::CreatePlacement {
+                                machine_name: format!("bg15o_{}", placed_id.simple()),
+                                tile_id: placed_id,
+                                theme: String::new(),
+                                region: "sidebar".to_string(),
+                                weight: 0,
+                                active: true,
+                                conditions: serde_json::json!({}),
+                            },
+                        )
+                        .await
+                        .expect("place the tile")
+                        .id;
+                }
+                "update" => {
+                    placements
+                        .update(
+                            &administrator,
+                            placement_id,
+                            &trovato_kernel::models::tile_placement::UpdatePlacement {
+                                weight: Some(1),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("change the placement");
+                }
+                _ => placements
+                    .delete(&administrator, placement_id)
+                    .await
+                    .expect("take the placement away"),
+            }
+            trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+            cron.drain_plugin_queues()
+                .await
+                .expect("drain the plugin queue");
+            let bodies = bodies.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(bodies.len(), 1, "exactly one purge POST for the {write}");
+            let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+            assert_eq!(sent["tags"], serde_json::json!(["site"]), "{write}");
+        }
     });
 }
 
@@ -1189,28 +1288,33 @@ fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
 
         // `AppState` resolves its enabled plugin set at construction, so the
         // database has to say "enabled" before the app exists (the pattern
-        // `field_access_write_test.rs`'s `build_app` uses).
-        trovato_test_utils::env::load_dotenv();
-        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let setup_pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&database_url)
-            .await
-            .expect("connect for fixture setup");
-        trovato_kernel::plugin::status::install_plugin(
-            &setup_pool,
-            "trovato_cdn_purge_http",
-            "1.0.0",
-        )
-        .await
-        .expect("install trovato_cdn_purge_http");
-        setup_pool.close().await;
+        // `field_access_write_test.rs`'s `build_app` uses), and still say it
+        // when the app reads it: `config_admin_coverage_test` uses this plugin too.
+        let app =
+            common::plugin_turns::in_plugin_status_turns(&["trovato_cdn_purge_http"], async {
+                trovato_test_utils::env::load_dotenv();
+                let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                let setup_pool = sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(2)
+                    .connect(&database_url)
+                    .await
+                    .expect("connect for fixture setup");
+                trovato_kernel::plugin::status::install_plugin(
+                    &setup_pool,
+                    "trovato_cdn_purge_http",
+                    "1.0.0",
+                )
+                .await
+                .expect("install trovato_cdn_purge_http");
+                setup_pool.close().await;
 
-        let app = build_app(|c| {
-            small_pool(c);
-            c.plugins_dirs = vec![plugins_dir()];
-        })
-        .await;
+                build_app(|c| {
+                    small_pool(c);
+                    c.plugins_dirs = vec![plugins_dir()];
+                })
+                .await
+            })
+            .await;
         trovato_kernel::models::SiteConfig::set(
             &app.db,
             "plugin.trovato_cdn_purge_http.url",
@@ -1278,11 +1382,8 @@ fn the_admin_everything_purge_dispatches_all_true_through_a_real_plugin() {
             );
         }
 
-        sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-            .bind("trovato_cdn_purge_http")
-            .execute(&app.db)
-            .await
-            .expect("disable the fixture plugin so no other test binary loads it");
+        // So no other test binary loads it.
+        common::plugin_turns::switch_plugins_off(&app.db, &["trovato_cdn_purge_http"]).await;
     });
 }
 

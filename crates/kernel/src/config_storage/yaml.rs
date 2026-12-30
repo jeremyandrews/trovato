@@ -54,6 +54,7 @@ use super::{
 use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
+use crate::models::tile_store;
 use crate::models::{Category, ItemType, Language, Menu, MenuLink, Role, Stage, Tag, UrlAlias};
 use trovato_sdk::types::FieldDefinition;
 
@@ -96,13 +97,13 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // the reference index records only files that exist when the item is saved.
     entity_types::FILE,
     entity_types::ITEM,
-    // After ITEM: a translation names the item it translates, so a config set
-    // that ships both imports in one pass.
-    entity_types::ITEM_TRANSLATION,
     // Before TILE and MENU_LINK: a link with no menu here is given one, whose
     // label would then be a guess at the file's.
     entity_types::MENU,
     entity_types::TILE,
+    // After ITEM and TILE: a translation names the item it translates, which a
+    // tile's is too, so a config set that ships both imports in one pass.
+    entity_types::ITEM_TRANSLATION,
     entity_types::MENU_LINK,
 ];
 
@@ -193,6 +194,9 @@ pub struct ConfigOpResult {
     /// Per entity type, the ids an import into one site replaced because
     /// another site holds them.
     pub remapped: BTreeMap<String, usize>,
+    /// On a dry run, every change the import would make to the item types
+    /// it names ([`super::preview::item_type_changes`]).
+    pub changes: Vec<super::preview::TypeChange>,
 }
 
 impl ConfigOpResult {
@@ -928,6 +932,8 @@ async fn import_set(
     validate_record_gather_fields(storage, &parsed, &mut failures);
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
+    validate_removed_fields(pool, &parsed, &mut failures).await;
+    validate_tiles(pool, &parsed, &mut failures).await;
     // An `env:` value is the operator's, never resolved into a site's row.
     let no_env = |_: &str| None;
     let env: &SecretLookup = if site.is_some() { &no_env } else { env };
@@ -957,6 +963,13 @@ async fn import_set(
     }
 
     if dry_run {
+        for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+            if let Some(item_type) = pe.entity.as_item_type() {
+                result
+                    .changes
+                    .extend(super::preview::item_type_changes(pool, item_type).await?);
+            }
+        }
         for (entity_type, entities) in &parsed {
             if !entities.is_empty() {
                 result.counts.insert(entity_type.clone(), entities.len());
@@ -1033,10 +1046,11 @@ async fn import_set(
         let Some(entities) = parsed.get(entity_type) else {
             continue;
         };
-        // The category tag taps are loaded before the first tag or stage is
-        // written; when they cannot be, those files are not written.
-        if (entity_type == entity_types::TAG || entity_type == entity_types::STAGE)
-            && let Err(e) = storage.prepare_taps().await
+        // The taps a tag, a stage or a translation calls are loaded before the
+        // first one is written; when they cannot be, those files are not
+        // written.
+        if !entities.is_empty()
+            && let Err(e) = storage.prepare_taps(entity_type).await
         {
             for pe in entities {
                 failures.push(ConfigImportFailure {
@@ -1176,6 +1190,8 @@ async fn import_set(
             }
         }
 
+        result.warnings.extend(storage.take_warnings());
+
         // One that was not stored after all leaves no link to it behind.
         let missing = storage.missing_links(&coming).await;
         storage.forget_items(&coming);
@@ -1282,7 +1298,7 @@ async fn drop_missing_links(
         let mut item = item.clone();
         if let Some(fields) = item.fields.as_object_mut() {
             for link in links {
-                fields.remove(&link.field);
+                link.take_out(fields);
             }
         }
         let why: Vec<String> = links.iter().map(|link| link.refusal().message).collect();
@@ -1829,6 +1845,20 @@ async fn same_as_stored(
     let Some(stored) = stored else {
         return Ok(false);
     };
+    if let (ConfigEntity::Role(stored), ConfigEntity::Role(incoming)) = (stored, &pe.entity)
+        && incoming.requires_second_factor.is_none()
+    {
+        // What a file leaves out is kept, so it is no difference.
+        let mut filled = incoming.clone();
+        filled.requires_second_factor = stored.requires_second_factor;
+        return Ok(entity_yaml(&ConfigEntity::Role(stored.clone()))
+            == entity_yaml(&ConfigEntity::Role(filled)));
+    }
+    if let (ConfigEntity::Tile(stored), ConfigEntity::Tile(incoming)) = (stored, &pe.entity) {
+        // A file from before tiles were items may say it in other words.
+        let mut conn = pool.acquire().await?;
+        return tile_store::stored_as_said(&mut conn, incoming, stored).await;
+    }
     let written = entity_yaml(stored);
     Ok(written.is_some()
         && written == entity_yaml(&pe.entity)
@@ -2262,9 +2292,100 @@ async fn validate_references(
             .retain_plugins(|plugin| enabled.get(plugin).copied().unwrap_or(true)),
         Err(_) => storage.field_kinds().unwrap_or(&none).clone(),
     };
+    validate_item_translations(storage, pool, parsed, failures).await;
+    validate_kernels_own_types(pool, parsed, failures).await;
+    validate_translated_fields(pool, parsed, failures).await;
     validate_item_type_fields(parsed, &kinds, failures);
     validate_item_comment_modes(parsed, failures);
     validate_item_field_values(pool, parsed, &kinds, failures).await;
+}
+
+/// Refuse a translation file that holds what the translate screen refuses
+/// ([`crate::content::translation::refusal`]): of a comment, into the item's own
+/// language, without a title. Before anything is written, so `--dry-run` says
+/// so too. The write asks again.
+///
+/// An item is judged as the set leaves it: in the language its file gives it,
+/// or else the stored one.
+///
+/// An item that is not there and a language the site does not have are left to
+/// the write, which refuses that one file. Deleting an item leaves its
+/// translations behind, so the export of an ordinary site holds such files, and
+/// they must not keep the rest of the set out. Nor is a file refused that is
+/// what is stored: the write leaves it alone ([`super::same_words`]).
+async fn validate_item_translations(
+    storage: &dyn ConfigStorage,
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    use crate::content::TranslationRefused;
+    use crate::content::translation::{Original, refusal};
+
+    let translations: Vec<(&str, &super::ConfigItemTranslation)> = parsed
+        .get(entity_types::ITEM_TRANSLATION)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::ItemTranslation(t) => Some((pe.filename.as_str(), t)),
+            _ => None,
+        })
+        .collect();
+    let Some((first, _)) = translations.first() else {
+        return;
+    };
+    let ids: Vec<Uuid> = translations.iter().map(|(_, t)| t.item_id).collect();
+    let mut originals: HashMap<Uuid, Original> = match sqlx::query_as::<_, (Uuid, String, i16)>(
+        "SELECT id, language, kind FROM item WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(id, language, kind)| (id, Original { language, kind }))
+            .collect(),
+        Err(e) => {
+            failures.push(ConfigImportFailure {
+                filename: (*first).to_string(),
+                error: format!("failed to read the translated items: {e:#}"),
+            });
+            return;
+        }
+    };
+    for pe in parsed.get(entity_types::ITEM).into_iter().flatten() {
+        let ConfigEntity::Item(item) = &pe.entity else {
+            continue;
+        };
+        // The kind of an item is never changed by an import, and one of a kind
+        // that has a host is not imported.
+        originals
+            .entry(item.id)
+            .and_modify(|original| original.language.clone_from(&item.language))
+            .or_insert_with(|| Original {
+                language: item.language.clone(),
+                kind: crate::content::kind::CONTENT_CODE,
+            });
+    }
+    for (filename, t) in translations {
+        let original = originals.get(&t.item_id);
+        match refusal(original, true, &t.language, &t.title, &t.fields) {
+            None | Some(TranslationRefused::NoItem) => {}
+            Some(refused) => {
+                let id = format!("{}.{}", t.item_id, t.language);
+                let error = match storage.load(entity_types::ITEM_TRANSLATION, &id).await {
+                    Ok(stored) if super::same_words(stored.as_ref(), t) => continue,
+                    Ok(_) => super::translation_refusal(t, refused),
+                    Err(e) => format!("failed to read the stored translation: {e:#}"),
+                };
+                failures.push(ConfigImportFailure {
+                    filename: filename.to_string(),
+                    error,
+                });
+            }
+        }
+    }
 }
 
 /// Refuse an imported item whose `comment_mode` is not one the item form
@@ -2287,6 +2408,225 @@ fn validate_item_comment_modes(
             });
         }
     }
+}
+
+/// Fail every tile file that could not be stored ([`tile_store::refusals`]):
+/// found only at its save, the menu tile it replaces would be gone already.
+async fn validate_tiles(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let files: Vec<(&str, &Tile)> = parsed
+        .get(entity_types::TILE)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Tile(tile) => Some((pe.filename.as_str(), tile)),
+            _ => None,
+        })
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let tiles: Vec<&Tile> = files.iter().map(|(_, tile)| *tile).collect();
+    match tile_store::refusals(pool, &tiles).await {
+        Ok(refused) => {
+            for (id, error) in refused {
+                for (filename, _) in files.iter().filter(|(_, tile)| tile.id == id) {
+                    failures.push(ConfigImportFailure {
+                        filename: (*filename).to_string(),
+                        error: error.clone(),
+                    });
+                }
+            }
+        }
+        Err(e) => failures.push(ConfigImportFailure {
+            filename: "(tiles)".to_string(),
+            error: format!("{e:#}"),
+        }),
+    }
+}
+
+/// Fail every item type file that would drop a field holding values: an
+/// import never deletes content ([`crate::content::type_import`]). Read
+/// before the first write, so the whole set stops; the write itself checks
+/// again under the type's lock.
+async fn validate_removed_fields(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let site = crate::tenant_scope::site_host_tenant();
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(item_type) = pe.entity.as_item_type() else {
+            continue;
+        };
+        let stored = match site {
+            Some(site) => ItemType::find_own(pool, site, &item_type.type_name).await,
+            None => ItemType::find_network(pool, &item_type.type_name).await,
+        };
+        let stored = match stored {
+            Ok(Some(stored)) => stored,
+            Ok(None) => continue,
+            Err(e) => {
+                failures.push(ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error: format!("failed to read the stored type: {e:#}"),
+                });
+                continue;
+            }
+        };
+        let removed =
+            crate::content::type_import::removed_fields(&stored.settings, &item_type.settings);
+        if removed.is_empty() {
+            continue;
+        }
+        match crate::content::type_import::count_holding_in(
+            pool,
+            site,
+            &item_type.type_name,
+            &removed,
+        )
+        .await
+        {
+            Ok(counts) => {
+                for field in &removed {
+                    let count = counts.get(field).copied().unwrap_or(0);
+                    if count > 0 {
+                        failures.push(ConfigImportFailure {
+                            filename: pe.filename.clone(),
+                            error: crate::content::type_import::held_message(
+                                &item_type.type_name,
+                                field,
+                                count,
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!("failed to count the values of the removed fields: {e:#}"),
+            }),
+        }
+    }
+}
+
+/// Refuse an imported item type that would turn one of the kernel's own (a
+/// comment's, a menu link's, a translation's) into a type of another kind
+/// ([`crate::models::ItemType::kernels_own_problem`]).
+async fn validate_kernels_own_types(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(t) = pe.entity.as_item_type() else {
+            continue;
+        };
+        let error =
+            match crate::models::ItemType::kernels_own_problem(pool, &t.type_name, &t.kind).await {
+                Ok(None) => continue,
+                Ok(Some(problem)) => problem,
+                Err(e) => format!("failed to verify item type '{}': {e:#}", t.type_name),
+            };
+        failures.push(ConfigImportFailure {
+            filename: pe.filename.clone(),
+            error,
+        });
+    }
+}
+
+/// The most translations a refusal of an import names.
+const HELD_NAMED: i64 = 5;
+
+/// Refuse an imported item type that would make less of a field translated
+/// while translations hold a value of their own there: readers of those
+/// languages would get the original's. The upgrade that made translations items
+/// turned the setting on for such a field, so a file from before it does this.
+/// Whoever means it says so on the field's form, and imports again.
+async fn validate_translated_fields(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    for pe in parsed.get(entity_types::ITEM_TYPE).into_iter().flatten() {
+        let Some(item_type) = pe.entity.as_item_type() else {
+            continue;
+        };
+        match translated_fields_problems(pool, item_type).await {
+            Ok(problems) => {
+                failures.extend(problems.into_iter().map(|error| ConfigImportFailure {
+                    filename: pe.filename.clone(),
+                    error,
+                }));
+            }
+            Err(e) => failures.push(ConfigImportFailure {
+                filename: pe.filename.clone(),
+                error: format!(
+                    "failed to look for translated values of '{}': {e:#}",
+                    item_type.type_name
+                ),
+            }),
+        }
+    }
+}
+
+/// What [`validate_translated_fields`] refuses of one type, a message for each
+/// field.
+async fn translated_fields_problems(
+    pool: &PgPool,
+    item_type: &crate::models::ItemType,
+) -> Result<Vec<String>> {
+    use crate::content::translation::{Part, values_held};
+
+    let Some(stored) = crate::models::ItemType::find_by_type(pool, &item_type.type_name).await?
+    else {
+        return Ok(Vec::new());
+    };
+    let fields = |settings: &serde_json::Value| -> Vec<FieldDefinition> {
+        settings
+            .get("fields")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| serde_json::from_value(d.clone()).ok())
+            .collect()
+    };
+    let after = fields(&item_type.settings);
+    let mut problems = Vec::new();
+    let mut conn = pool.acquire().await?;
+    for before in fields(&stored.settings) {
+        let Some(field) = after.iter().find(|f| f.field_name == before.field_name) else {
+            continue;
+        };
+        let (count, first) = values_held(
+            &mut conn,
+            &item_type.type_name,
+            None,
+            &field.field_name,
+            (Part::of(&before), Part::of(field)),
+            HELD_NAMED,
+        )
+        .await?;
+        if count == 0 {
+            continue;
+        }
+        let named: Vec<String> = first
+            .iter()
+            .map(|t| format!("item {} in '{}'", t.item_id, t.language))
+            .collect();
+        problems.push(format!(
+            "field '{}': {count} translation(s) hold a value of their own, which would not be \
+             shown any more ({}{}). Export the type to keep its `translatable` setting, or \
+             choose what is translated on the field's form first",
+            field.field_name,
+            named.join(", "),
+            if count > HELD_NAMED { ", ..." } else { "" },
+        ));
+    }
+    Ok(problems)
 }
 
 /// Refuse an imported item type whose field definitions the kernel cannot
@@ -2553,9 +2893,12 @@ async fn validate_item_field_values(
         }
     }
 
-    // The items the links name: one the set brings counts, and one query says
-    // which of the others the site has.
-    let brought: HashSet<Uuid> = items.iter().map(|(_, item)| item.id).collect();
+    // The items the links and media fields name: one the set brings counts, and
+    // one query says which of the others the site has.
+    let brought: HashMap<Uuid, String> = items
+        .iter()
+        .map(|(_, item)| (item.id, type_of(item)))
+        .collect();
     let targets_of = |item: &ConfigItem| -> Vec<field_values::LinkTarget> {
         let Some((defs, _)) = definitions.get(&type_of(item)) else {
             return Vec::new();
@@ -2567,15 +2910,15 @@ async fn validate_item_field_values(
         .iter()
         .flat_map(|(_, item)| targets_of(item))
         .map(|target| target.item)
-        .filter(|id| !brought.contains(id))
+        .filter(|id| !brought.contains_key(id))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let linkable = if elsewhere.is_empty() {
-        HashSet::new()
+    let named = if elsewhere.is_empty() {
+        HashMap::new()
     } else {
         let found = match pool.acquire().await {
-            Ok(mut conn) => field_values::linkable_items(&mut conn, &elsewhere).await,
+            Ok(mut conn) => field_values::named_items(&mut conn, &elsewhere).await,
             Err(e) => Err(e.into()),
         };
         match found {
@@ -2613,12 +2956,10 @@ async fn validate_item_field_values(
             &categories,
             kinds,
         );
-        errors.extend(
-            links
-                .iter()
-                .filter(|l| !brought.contains(&l.item) && !linkable.contains(&l.item))
-                .map(field_values::LinkTarget::refusal),
-        );
+        errors.extend(links.iter().filter_map(|l| match brought.get(&l.item) {
+            Some(item_type) => l.known_problem(item_type),
+            None => l.problem(named.get(&l.item)),
+        }));
         if !errors.is_empty() {
             failures.push(ConfigImportFailure {
                 filename: pe.filename.clone(),
@@ -2858,14 +3199,16 @@ async fn validate_plugins(
                     failures.push(ConfigImportFailure {
                         filename: pe.filename.clone(),
                         error: format!(
-                            "plugin '{}' is enabled in the set but is not on disk here",
-                            status.name
+                            "plugin '{}' is enabled in the set, and {}",
+                            status.name,
+                            plugins.why_absent(&status.name)
                         ),
                     });
                 } else {
                     warnings.push(format!(
-                        "{}: plugin '{}' is not on disk here; it is recorded as disabled",
-                        pe.filename, status.name
+                        "{}: {}; it is recorded as disabled",
+                        pe.filename,
+                        plugins.why_absent(&status.name)
                     ));
                 }
                 continue;
@@ -3285,11 +3628,15 @@ async fn validate_moderation_workflows(
         }
         for state in removed {
             let count: i64 = match sqlx::query_scalar(
+                // The versions of a translation are in the workflow of the
+                // original's type.
                 "SELECT COUNT(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
-                 WHERE r.moderation_state = $1 AND i.type = ANY($2)",
+                 LEFT JOIN item o ON o.id = i.host_id AND i.kind = $3 \
+                 WHERE r.moderation_state = $1 AND COALESCE(o.type, i.type) = ANY($2)",
             )
             .bind(state)
             .bind(&types_using)
+            .bind(crate::content::kind::TRANSLATION_KIND)
             .fetch_one(pool)
             .await
             {
@@ -4155,6 +4502,8 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 crate::models::tile::section_menu_settings(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
+            crate::models::tile_store::rules_of(&tile.visibility, None)
+                .map_err(|why| anyhow::anyhow!("invalid tile visibility: {why}"))?;
             Ok(ParsedFile::plain(ConfigEntity::Tile(tile)))
         }
         entity_types::LENS => {

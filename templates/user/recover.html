@@ -46,6 +46,7 @@
         <p class="text-muted">
             {{ t(s="Recovery lets you set a new password and nothing else.") }}
             {{ t(s="You will be signed in once it is set.") }}
+            {{ t(s="If your account has two-factor authentication, you will be asked for a code then.") }}
         </p>
         <input type="password" id="new-password" class="form-text account-input" autocomplete="new-password"
                minlength="{{ password_min_length }}" aria-labelledby="step-reset-title">

@@ -7,6 +7,7 @@
 //! that a change this server missed (a config import, a second server, a direct
 //! database write) becomes visible within one reload interval.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,9 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::content::comment_settings::{CommentMode, CommentSettings};
+use crate::content::declared;
 use crate::content::rules::{self, TypeRules};
+use crate::content::translation::Parts;
 use crate::metrics::{CacheName, Metrics};
 use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
@@ -254,11 +257,11 @@ impl WriteTarget {
 ///
 /// It is a SQL expression rather than Rust so that the read and the write are
 /// one statement: a writer that read the column, merged in memory and wrote it
-/// back could lose a key another writer stored in between. Three writers use
-/// it: [`ContentTypeRegistry::update`], which owns every key but `fields`;
-/// `persist_fields`, which owns `fields` alone; and plugin registration
-/// (`register_type`), which writes only `fields`, merged by
-/// [`merge_declared_fields_sql`].
+/// back could lose a key another writer stored in between. Two writers use
+/// it: [`ContentTypeRegistry::update`], which owns every key but `fields`,
+/// and `persist_fields`, which owns `fields` alone (through
+/// [`keep_records_sql`]). Plugin registration (`register_type`) merges in
+/// Rust instead, holding the row's lock from its read to its write.
 fn merge_settings_sql(table: &str, patch_param: &str) -> String {
     format!(
         "(CASE WHEN jsonb_typeof({table}.settings) = 'object' \
@@ -266,58 +269,33 @@ fn merge_settings_sql(table: &str, patch_param: &str) -> String {
     )
 }
 
-/// The one rule for merging a plugin's declared fields into the field list a
-/// row already holds: the plugin wins on the names it declares and is silent
-/// about every other field.
+/// The field list a field writer stores: the bound patch's `fields` (from
+/// `patch_param`, a `{"fields": [...]}` object), each field carrying the
+/// record of its plugin's last declaration (`settings.declared`,
+/// [`crate::content::declared`]) that the row's field of the same name holds.
 ///
-/// `declared_param` is a bound `{"fields": [...]}` object. The result is a
-/// JSON array that keeps the row's field order; each existing field whose
-/// `field_name` the plugin declares is replaced whole by the declared one,
-/// each existing field it does not declare (one an admin added, or one a newer
-/// plugin version stopped declaring) stays unchanged, and declared fields the
-/// row lacks are appended in declared order. Three keys of an existing field
-/// survive their replacement, being the site's to choose and not the
-/// plugin's: `settings.access` (B531), its field limits; `settings.filterable`
-/// (B207), its "Filterable and sortable" choice; and `settings.editor`
-/// (B529a), how people edit it. A declared `editor` is for a field the row
-/// does not have yet: an existing field that has none keeps none. A
-/// column that is not an object, or a `fields` that is not an array, is read as
-/// no fields, so a fresh or unreadable row gets the declared list as it is.
-///
-/// SQL for the same reason as [`merge_settings_sql`]: it reads the row as it
-/// stands when the statement writes it.
-fn merge_declared_fields_sql(declared_param: &str) -> String {
-    let existing = "(CASE WHEN jsonb_typeof(item_type.settings) = 'object' \
-         AND jsonb_typeof(item_type.settings -> 'fields') = 'array' \
-         THEN item_type.settings -> 'fields' ELSE '[]'::jsonb END)";
-    let declared = format!(
-        "(CASE WHEN jsonb_typeof({declared_param}::jsonb -> 'fields') = 'array' \
-         THEN {declared_param}::jsonb -> 'fields' ELSE '[]'::jsonb END)"
-    );
+/// The registry reads definitions without the record, so a field edit
+/// writes its fields without it; this puts each back from the row as the
+/// statement finds it, so an admin edit never loses what the next boot
+/// compares the plugin's declaration with. A field the row lacks, or one
+/// with no record, is written as given. SQL for the same reason as
+/// [`merge_settings_sql`].
+fn keep_records_sql(table: &str, patch_param: &str) -> String {
     format!(
-        "COALESCE((SELECT jsonb_agg(m.field ORDER BY m.grp, m.ord) FROM ( \
-           SELECT COALESCE( \
-                    (SELECT d.field || jsonb_build_object('settings', \
-                              (CASE WHEN jsonb_typeof(d.field -> 'settings') = 'object' \
-                               THEN (d.field -> 'settings') - 'editor' ELSE '{{}}'::jsonb END) \
-                              || jsonb_strip_nulls(jsonb_build_object('filterable', \
-                                   e.field -> 'settings' -> 'filterable', \
-                                   'access', e.field -> 'settings' -> 'access', \
-                                   'editor', e.field -> 'settings' -> 'editor'))) \
-                     FROM jsonb_array_elements({declared}) \
-                       WITH ORDINALITY AS d(field, ord) \
-                     WHERE d.field ->> 'field_name' = e.field ->> 'field_name' \
-                     ORDER BY d.ord LIMIT 1), \
-                    e.field) AS field, \
-                  0 AS grp, e.ord \
-           FROM jsonb_array_elements({existing}) WITH ORDINALITY AS e(field, ord) \
-           UNION ALL \
-           SELECT d.field, 1 AS grp, d.ord \
-           FROM jsonb_array_elements({declared}) WITH ORDINALITY AS d(field, ord) \
-           WHERE NOT EXISTS ( \
-             SELECT 1 FROM jsonb_array_elements({existing}) AS x(field) \
-             WHERE x.field ->> 'field_name' = d.field ->> 'field_name') \
-         ) AS m), '[]'::jsonb)"
+        "COALESCE((SELECT jsonb_agg(CASE WHEN o.record IS NULL THEN n.field \
+              ELSE n.field || jsonb_build_object('settings', \
+                (CASE WHEN jsonb_typeof(n.field -> 'settings') = 'object' \
+                 THEN n.field -> 'settings' ELSE '{{}}'::jsonb END) \
+                || jsonb_build_object('{key}', o.record)) END ORDER BY n.ord) \
+           FROM jsonb_array_elements(CASE WHEN jsonb_typeof({patch_param}::jsonb -> 'fields') = 'array' \
+                THEN {patch_param}::jsonb -> 'fields' ELSE '[]'::jsonb END) \
+                WITH ORDINALITY AS n(field, ord) \
+           LEFT JOIN LATERAL (SELECT e.field -> 'settings' -> '{key}' AS record \
+                FROM jsonb_array_elements(CASE WHEN jsonb_typeof({table}.settings -> 'fields') = 'array' \
+                     THEN {table}.settings -> 'fields' ELSE '[]'::jsonb END) AS e(field) \
+                WHERE e.field ->> 'field_name' = n.field ->> 'field_name' LIMIT 1) o ON true), \
+         '[]'::jsonb)",
+        key = declared::KEY,
     )
 }
 
@@ -356,6 +334,7 @@ fn parse_field_type(
         "blocks" => FieldType::Blocks,
         "page_builder" => FieldType::PageBuilder,
         "link" => FieldType::Link,
+        "media" => FieldType::Media,
         "list" => FieldType::List,
         "telephone" => FieldType::Telephone,
         "datetime" => FieldType::DateTime,
@@ -521,16 +500,16 @@ impl ContentTypeRegistry {
     /// Register a content type definition from a plugin.
     ///
     /// Runs on every boot, so it must leave what an admin saved alone. The
-    /// declaration is authoritative for what it declares and silent about the
-    /// rest: label and description are written from it, `title_label` only
-    /// when it declares one, and of `settings` only `fields`, merged by
-    /// [`merge_declared_fields_sql`] into the row's list through
-    /// [`merge_settings_sql`]. Every other settings key, and every field the
-    /// plugin does not declare, stays. This used to write
-    /// `{"fields": <declared>}` over the whole column through a whole-row
-    /// upsert, so each boot dropped `published_default`, `revision_default`,
-    /// every other saved key and every admin-added field, and reset the title
-    /// label to "Title".
+    /// declaration is merged into the stored type setting by setting
+    /// ([`crate::content::declared`]): a setting still equal to what the
+    /// plugin declared last takes the new declaration, and one an
+    /// administrator changed stays; so do the type's label, description and
+    /// title label. Every other settings key, and every field the plugin does
+    /// not declare, stays. The row is read and written in one transaction
+    /// holding its lock, so a concurrent admin write waits and is applied
+    /// after, never lost. The first boot after this rule arrived has no record
+    /// of the last declaration: each setting that differs from the plugin's
+    /// is kept and logged here once.
     async fn register_type(&self, def: &ContentTypeDefinition, plugin_name: &str) -> Result<()> {
         // A declaration the kernel cannot hold is refused whole, as the admin
         // field form and a config import refuse it, rather than registered
@@ -548,42 +527,113 @@ impl ContentTypeRegistry {
         }
         // A stock Landing page is an install default. Existing sites may
         // already use this machine name for an unrelated content model.
-        if plugin_name == "trovato_page_builder"
+        if plugin_name == crate::plugin::names::PAGE_BUILDER
             && let Some(row) = ItemType::find_by_type(&self.inner.pool, &def.machine_name).await?
             && row.plugin != plugin_name
         {
             return Ok(());
         }
-        let input = CreateItemType {
-            kind: "content".to_string(),
-            type_name: def.machine_name.clone(),
-            label: def.label.clone(),
-            description: Some(def.description.clone()),
-            has_title: Some(true),
-            // `None` keeps the row's label; a new row gets "Title".
-            title_label: def.title_label.as_deref().and_then(normalize_label),
-            plugin: plugin_name.to_string(),
-            // The object shape `{"fields": [...]}` is the one canonical layout
-            // for this column, and the one `parse_fields_from_settings` reads.
-            // A new row is written with it as is; an existing row merges it.
-            settings: Some(serde_json::json!({
-                "fields": serde_json::to_value(&def.fields).context("serialize fields")?,
-            })),
-        };
 
-        let patch = format!(
-            "(jsonb_build_object('fields', {}))",
-            merge_declared_fields_sql("$7")
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start the plugin type write")?;
+        let mut stored = ItemType::lock_network(&mut tx, &def.machine_name).await?;
+        if stored.is_none() {
+            let input = CreateItemType {
+                kind: "content".to_string(),
+                type_name: def.machine_name.clone(),
+                label: def.label.clone(),
+                description: Some(def.description.clone()),
+                has_title: Some(true),
+                title_label: def.title_label.as_deref().and_then(normalize_label),
+                plugin: plugin_name.to_string(),
+                // The canonical `{"fields": [...]}` object, each field with
+                // the record of its declaration.
+                settings: Some(declared::new_type_settings(def)),
+            };
+            if let Some(row) = ItemType::insert_plugin_declared(&mut tx, input).await? {
+                tx.commit()
+                    .await
+                    .context("failed to commit the plugin type write")?;
+                self.cache_row(&row, None);
+                info!(type_name = %def.machine_name, "registered content type");
+                return Ok(());
+            }
+            // Another server's boot wrote it first: merge into its row.
+            stored = ItemType::lock_network(&mut tx, &def.machine_name).await?;
+        }
+        let stored = stored.with_context(|| {
+            format!(
+                "item type '{}' was neither stored nor written",
+                def.machine_name
+            )
+        })?;
+        if stored.kind != crate::content::kind::CONTENT_KIND {
+            anyhow::bail!(
+                "item type '{}' exists with a kind other than content, so a plugin cannot declare it",
+                def.machine_name
+            );
+        }
+
+        let merge = declared::merge_type(
+            declared::Stored {
+                label: &stored.label,
+                description: stored.description.as_deref(),
+                title_label: stored.title_label.as_deref(),
+                settings: &stored.settings,
+            },
+            def,
+            crate::content::field_values::field_definition_problem,
         );
-        let row = ItemType::upsert_plugin_declared(
-            &self.inner.pool,
-            input,
-            &merge_settings_sql("item_type", &patch),
+        for (field, why) in &merge.refused {
+            warn!(
+                type_name = %def.machine_name,
+                field = %field,
+                problem = %why,
+                "the plugin's declaration and an administrator's settings of a field cannot be \
+                 held together; the field keeps its stored definition"
+            );
+        }
+        for (field, setting) in &merge.assumed {
+            warn!(
+                type_name = %def.machine_name,
+                field = field.as_deref().unwrap_or("(the type)"),
+                setting = %setting,
+                "no record of the plugin's last declaration: a stored setting that differs from \
+                 the plugin's is taken as an administrator's and kept"
+            );
+        }
+        let mut settings = match &stored.settings {
+            serde_json::Value::Object(object) => object.clone(),
+            _ => serde_json::Map::new(),
+        };
+        settings.insert("fields".to_string(), serde_json::Value::Array(merge.fields));
+        settings.insert(declared::KEY.to_string(), merge.record);
+        let settings = serde_json::Value::Object(settings);
+        // The merged type still holds its rules: a field an administrator
+        // made hidden cannot meet a rule the plugin now requires it by.
+        if let Some(problem) = rules::type_problem(&fields_of(&settings), &settings) {
+            anyhow::bail!("{problem}");
+        }
+        let title_label = merge.title_label.as_deref().and_then(normalize_label);
+        let row = ItemType::write_plugin_merge(
+            &mut tx,
+            &def.machine_name,
+            &merge.label,
+            merge.description.as_deref(),
+            title_label.as_deref(),
+            &settings,
         )
         .await?;
+        tx.commit()
+            .await
+            .context("failed to commit the plugin type write")?;
 
         // Cache the row as the database now holds it, not the declaration: the
-        // row also carries the fields and title label an admin set.
+        // row also carries the fields and settings an admin set.
         self.cache_row(&row, None);
 
         info!(type_name = %def.machine_name, "registered content type");
@@ -618,7 +668,18 @@ impl ContentTypeRegistry {
         };
 
         match serde_json::from_value::<Vec<FieldDefinition>>(raw.clone()) {
-            Ok(fields) => fields,
+            // The record of a plugin's last declaration is the registry's
+            // bookkeeping: no definition read from here carries it, so it never
+            // reaches a form, a template or the JSON API
+            // ([`crate::content::declared`]).
+            Ok(mut fields) => {
+                for field in &mut fields {
+                    if let Some(settings) = field.settings.as_object_mut() {
+                        settings.remove(declared::KEY);
+                    }
+                }
+                fields
+            }
             Err(e) => {
                 warn!(
                     type_name = %type_name,
@@ -760,6 +821,27 @@ impl ContentTypeRegistry {
             .or_else(|| self.inner.types.get(type_name))
     }
 
+    /// The fields of `type_name`, as [`Self::get`] gives them, for the overlay
+    /// of a translation, which belongs to a read that has counted its own look
+    /// at the type. None for a type that is not cached.
+    pub(crate) fn cached_fields(&self, type_name: &str) -> Vec<FieldDefinition> {
+        self.cached(type_name).map(|t| t.fields).unwrap_or_default()
+    }
+
+    /// What a translation does not hold whole of the items of `type_name`, or
+    /// of each type, by type name; a type that has no such field left out.
+    pub(crate) fn translated_parts(&self, type_name: Option<&str>) -> BTreeMap<String, Parts> {
+        let types = match type_name {
+            Some(name) => self.cached(name).into_iter().collect(),
+            None => self.list(),
+        };
+        types
+            .into_iter()
+            .map(|t| (t.machine_name, Parts::of(&t.fields)))
+            .filter(|(_, parts)| *parts != Parts::default())
+            .collect()
+    }
+
     /// The rules across fields and title constraints of `type_name`, as the
     /// request's site sees it: the type's `settings.rules` with the rules its
     /// fields anchor (a plugin's `FieldDefinition::rule`) lifted in, and its
@@ -852,8 +934,9 @@ impl ContentTypeRegistry {
     }
 
     /// List all content types: every type an editor makes items of. The
-    /// comment type is none, nor is the menu link type; each is found by its name
-    /// ([`Self::get`]).
+    /// comment type is none, nor are the tag, menu link and translation types,
+    /// nor a tile type (BG15 part 13), drawn in regions; each is found by its
+    /// name ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
         let mut all: Vec<ContentTypeDefinition> = self
             .inner
@@ -861,8 +944,8 @@ impl ContentTypeRegistry {
             .iter()
             .filter(|(name, _v)| {
                 let kind = self.kind_of(name);
-                kind != crate::content::kind::COMMENT_KIND
-                    && kind != crate::content::kind::MENU_LINK_KIND
+                !crate::content::kind::is_kernels_own(&kind)
+                    && kind != crate::content::kind::TILE_KIND
             })
             .map(|(_k, v)| v.def)
             .collect();
@@ -963,7 +1046,7 @@ impl ContentTypeRegistry {
                 settings.get("title_label").and_then(|v| v.as_str()),
                 None,
             ),
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(settings),
             kind,
         }
@@ -1248,10 +1331,14 @@ impl ContentTypeRegistry {
         });
 
         let target = WriteTarget::current();
+        let patch_sql = format!(
+            "jsonb_build_object('fields', {})",
+            keep_records_sql(target.table, "$2")
+        );
         let sql = format!(
             "UPDATE {table} SET settings = {merge} WHERE {filter} {returning}",
             table = target.table,
-            merge = merge_settings_sql(target.table, "$2"),
+            merge = merge_settings_sql(target.table, &patch_sql),
             filter = target.filter(2),
             returning = target.returning,
         );

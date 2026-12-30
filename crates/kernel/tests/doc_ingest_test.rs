@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! B297d: `trovato_doc_ingest` converts an attached document into a Markdown
 //! field, driven through the real wasm, the real queue worker and the real
 //! routes.

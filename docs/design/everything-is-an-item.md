@@ -890,16 +890,19 @@ parent lookup that a JSON array cannot give.
 - One new column, `item.category_id VARCHAR(32) REFERENCES category(id)`,
   NULL for every other kind: every tag query starts from the category, and
   the slug is unique per category.
-- Parents: a `parent` reference field to tags of the same category
-  (cardinality 1 when `hierarchy` is 1, unlimited when 2, absent when 0), and
-  the existing `category_tag_hierarchy` table, re-pointed at item ids and
-  renamed `item_tag_parent(tag_id, parent_id)` with its indexes, written by
-  `ItemService` in the same transaction from the field, as the field index is
+- Parents: a `parent` reference field to tags of the same category (the
+  type's field takes any number; the category's `hierarchy` refuses a second
+  parent when it is 1, and any parent when it is 0), and a new table,
+  `item_tag_parent(tag_id, parent_id, tenant_id)` with an index on
+  `parent_id`, written in the same transaction from the field by
+  `apply_row_effects` for every writer of a tag row, as the field index is
   written from `filter_values`. It is an index of the field, not a second
-  source of truth: a rebuild recomputes it from the fields.
+  source of truth: it can be recomputed from the fields, though no command
+  rebuilds it yet. Part 13 moves
+  the rows of `category_tag_hierarchy` into it and drops that table.
 - The slug stays unique per category: a unique partial index on
-  `(tenant_id, category_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
-  `WHERE kind = 2`, reading both stored shapes (a bare value and the older
+  `(category_id, tenant_id, (COALESCE(fields->'slug'->>'value', fields->>'slug')))`
+  `WHERE category_id IS NOT NULL` (only a tag has a category), reading both stored shapes (a bare value and the older
   `{"value": ...}` wrapper) as `gather/field_sql.rs` does, so a slug lookup is
   one index read with no new column.
 - Item ids are the tag ids, so every `CategoryReference` value, every gather
@@ -1104,8 +1107,9 @@ admin afterwards; nothing is locked. Each source treats later admin edits so:
 - **Plugin** (`tap_item_info`, every boot, as today): the plugin's
   declaration is merged, not imposed. A field the plugin declares and the type
   lacks is added; a field the type has keeps every setting an administrator
-  changed (label, required, constraints, visibility, filterable; today only
-  `filterable` is kept); a field the plugin stops declaring is left in place
+  changed (label, required, constraints, visibility, filterable; before
+  part 3 a boot kept only `filterable`, `access` and `editor` and put the
+  plugin's back for the rest); a field the plugin stops declaring is left in place
   and reported on the plugin's admin page. The registry keeps, per field, the
   plugin's whole last declaration in `settings.declared` and compares setting
   by setting: a setting whose current value still equals the last declared
@@ -1115,11 +1119,18 @@ admin afterwards; nothing is locked. Each source treats later admin edits so:
 - **Config import**: the file is the truth for what it names. Importing an
   item type replaces its label, description, title settings, form settings,
   rules and fields with the file's, so admin edits made since the export are
-  replaced, as today. `trovato config import --dry-run` and the admin import
-  screen list, per type, each field or setting the import will replace or
-  remove, before anything is written. A field present in the database and not
-  in the file is removed only if it holds no values; otherwise the import
-  stops with that field named, so an import never deletes content.
+  replaced, as today. `trovato config import --dry-run` lists, per type, each
+  field or setting the import will replace or remove, before anything is
+  written; `main` has no admin import screen, and one that previews an import
+  calls the same function (`config_storage::preview::item_type_changes`). A
+  field present in the database and not in the file is removed only if no item
+  holds a value in it, an open stage revision's included; otherwise the import
+  stops before writing anything, naming the type, the field and how many items
+  hold it, so an import never deletes content. This binds every writer of a
+  type through config storage, a plugin's default config included. The stored
+  record of a plugin's last declaration is kept through an import, and the
+  file's values are compared with it at the next boot like an
+  administrator's.
 - **Importer** (`trovato import`, the migrator): creates types through config
   import, then the admin owns them.
 
@@ -1138,7 +1149,7 @@ test covers it.
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
 | comment | today's rule exactly: the host is viewable, and the comment is published, or the viewer is its signed in author, or holds `administer comments`; no tap is asked for view, as today | host viewable and comments open, `post comments` | today's: `tap_comment_access` (Deny wins, then Grant), else own with `edit own comments` / `delete own comments`, or `administer comments` |
-| tag | today's category rule: `access content`; an owned category asks `tap_vocabulary_owner_access` | `administer categories` or the owner's answer | same |
+| tag | today's category rule: a published tag of a site wide category is seen by anyone, with no permission read; an owned category's by `administer categories`, the owner's declared permission or its `tap_vocabulary_owner_access` grant | `administer categories`; on a site wide category the term permission (`create category terms`); on an owned one the owner's answer or declared permission, never to the anonymous visitor | same, with `edit category terms` and `delete category terms` |
 | form submission | holders of `view <type> submissions` (on that site), and a signed in submitter for their own when the form grants `view own <type> submissions` (never the anonymous visitor, whose nil id authors every anonymous submission); nobody else, not `access content`, not `view any content`, not an editor | `submit <type> form`, within dates and limits | `delete <type> submissions`; submissions are not editable after submit except by `edit <type> submissions` |
 | profile | the profile item: `access user profiles` or own; each field: its `visibility` | the kernel only, with the account | own, or `administer users` |
 
@@ -1207,16 +1218,16 @@ observe them on the scale fixture.
 | Moderation queue (by status, newest first) | `(tenant_id, status, created DESC, id) WHERE kind = 1` | Index Scan with keyset `(created, id) < ($c, $i)`, Limit |
 | Trust ladder: has the author 3 published comments | `(author_id, created) WHERE kind = 1 AND status = 1` | Index Only Scan, Limit 3 |
 | Tag by slug | the unique slug index above, queried with the same `COALESCE` expression | Index Scan, one row |
-| Tags of a category in order, 1,000,000 tags | `(category_id, trovato_field_numeric(COALESCE(fields->'weight'->'value', fields->'weight')), title, id) WHERE kind = 2` | Index Scan with keyset, Limit; `trovato_field_numeric` (the field index's IMMUTABLE reader) returns NULL for a value that is not a number instead of raising, so no stored value can make a write fail |
-| Tag autocomplete | `(category_id, lower(title) text_pattern_ops) WHERE kind = 2` | Index Scan on the prefix range, Limit 10 |
-| Children and descendants of a tag | `item_tag_parent (parent_id)` | Recursive CTE, one Index Scan per level; the work is proportional to the subtree, as today |
+| Tags of a category in order, 1,000,000 tags | `(category_id, tenant_id, COALESCE(trovato_field_numeric(COALESCE(fields->'weight'->'value', fields->'weight')), 0), title, id) WHERE category_id IS NOT NULL` | Index Scan with keyset, Limit; `trovato_field_numeric` (the field index's IMMUTABLE reader) returns NULL for a value that is not a number instead of raising, so no stored value can make a write fail |
+| Tag autocomplete | `(category_id, tenant_id, lower(title) text_pattern_ops) WHERE category_id IS NOT NULL` | Index Scan on the prefix range, Limit 10 |
+| Children and descendants of a tag | `item_tag_parent (parent_id)` | Recursive CTE, one index range per tag reached (asked as a subquery of each, so no plan joins the whole table); the work is proportional to the subtree, as today. Measured by `tag_items_plan_test` on 10,000 tags: 0.2 ms by slug, 0.6 to 0.8 ms for a page of 50 in order at any depth, 0.1 ms by prefix, 4 ms for a subtree of 1,111 |
 | Items holding a tag (tag page), newest first | `item_tag_index (tag_id, created DESC, item_id)` | Index Scan with keyset `(created, item_id) < ($c, $i)`, Limit 50, then the access check; the entries visited are bounded by the page for a common and a rare tag alike, and no total is counted |
 | Submissions of a form, newest first, 10,000,000 rows | `(tenant_id, type, created DESC, id) WHERE kind = 3` | Index Scan with keyset, Limit 50 |
 | Submission count, total quota | `item_aggregate` | one row |
 | Per user limit within a window | `(tenant_id, author_id, type, created) WHERE kind = 3` | Index Only Scan on `created >= now - window`, Limit the limit: expired history and other sites are outside the range and never visited |
 | Profile of a user | unique `(author_id) WHERE kind = 4` | Index Scan, one row |
 | Unique claim | `item_unique` primary key | Index Scan, one row per value |
-| Every content listing | its existing indexes, rebuilt with `WHERE kind = 0` where they serve listings (`idx_item_author_published_created`, the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
+| Every content listing | its existing indexes, rebuilt without translations where they serve listings (`idx_item_content_created` with `kind = 0`, the `idx_item_listed_*` with `kind <> 8`; done in BG167), the front page and feed's `(promote, sticky, created)` and `(type, created)` family, the field index `created` indexes) | as today; the predicate is implied by the index, so no filter step |
 | Comment search | GIN `(search_vector) WHERE kind = 1 AND status = 1` beside the existing one, made `WHERE kind = 0` | two Bitmap Index Scans, then the join on `host_id` |
 
 No statement uses `OFFSET`. Every pager that showed a total over a non-content
@@ -1470,8 +1481,8 @@ every kind is an item.
    type form gains a rules editor (rows of rule kind and fields, no
    JavaScript required); config export and import round trip both; plugin
    declared fields keep admin edits of every setting through
-   `settings.declared`, compared setting by setting; `config import --dry-run` and the admin import
-   screen list what an import replaces; an import that would remove a field
+   `settings.declared`, compared setting by setting; `config import --dry-run` lists what an import
+   replaces; an import that would remove a field
    holding values stops.
    Files: `crates/kernel/src/routes/admin_content_type.rs`,
    `crates/kernel/src/content/type_registry.rs`,
@@ -1485,6 +1496,24 @@ every kind is an item.
    survive the next boot; a dry run lists a
    changed label; an import dropping a field with values stops.
    Depends on: 2.
+   Done (BG11p3). The field form offers the constraints of
+   `content::constraints::applies` and refuses through
+   `constraints::definition_problems`, each beside its control; the type form
+   has the title's constraints and a rules editor of rows
+   (`routes/admin_type_rules.rs`) whose rows are added and removed by
+   submitting, each row checked alone by `rules::type_problems`. The merge of a
+   plugin's declaration is `content::declared`, run under the row's lock, the
+   record kept in the field's and the type's `settings.declared` and stripped
+   from every definition the registry reads and from config export; a config
+   import keeps the stored record. The first boot with no record keeps every
+   setting that differs from the plugin's and logs it once. A field the
+   plugin stops declaring is listed on the plugins page. There is no admin
+   import screen on `main`, so the preview is `trovato config import
+   --dry-run`, built on `config_storage::preview::item_type_changes`, which a
+   screen can call later. An import removing a field that items hold
+   (live or in an open stage revision) is refused in validation and again
+   under the type's lock (`content::type_import`). A constraint stored items
+   break is allowed, with their count on the field form.
 
 4. **Unique fields (BG11e).** Split in two:
    **4a (BG11p4, done):** `item_unique` and the `unique` setting, claims
@@ -1667,8 +1696,9 @@ every kind is an item.
      subject, the body and the status that were judged.
    - The view `comment` is the gather base of that name, under the old columns,
      so a stored gather and the one `trovato_comments` seeds needed no rewrite.
-     An item gather of `kinds: ["comment"]` still lists nothing: the site rule in
-     SQL admits no comment.
+     An item gather of `kinds: ["comment"]` listed nothing then: the site rule in
+     SQL admits no comment. It lists them since BG172, each decided by the comment
+     rule after it is read, with the items they are on read once a batch.
    - A thread is paged by number up to 200 pages, and by first and next links
      past them. The moderation screen shows up to 200 pages.
    - 100,000 comments, half of them replies, moved in 28 seconds.
@@ -1736,6 +1766,33 @@ every kind is an item.
     Depends on: 9.
 
 12. **Tag items: the kind in `ItemService` (BG11m).**
+    **Built (BG11p12):** `crates/kernel/src/content/tag_kind.rs`,
+    `crates/kernel/src/access/tag.rs`. Differs from the scope below in five
+    ways. `item_tag_parent(tag_id, parent_id, tenant_id)` is a new table,
+    written from the `parent` field by `apply_row_effects` for every writer of
+    a tag row; `category_tag_hierarchy` is untouched, and part 13 moves its
+    rows. A change of parents locks the category's row before it reads the
+    tree, so no cycle is stored, not by two changes at once either; a parent
+    must be a tag of the same category on the same site, and the category's
+    `hierarchy` gives how many. The three partial indexes are on
+    `category_id IS NOT NULL` (kept to tags by the check
+    `item_category_of_kind`), not `kind = 2`, and lead with
+    `(category_id, tenant_id)`: the foreign key's cascade asks for
+    `category_id = $1` alone, and every read keeps its site. The tag rule is
+    today's category rule, which reads no `access content`: a published tag
+    of a site wide category is seen by anyone, and the term permissions
+    (`create category terms` and the others) write a site wide category's
+    tags, as the categories admin admits. And the term taps already fired on
+    `main` (B611a); tag item writes send them with the same payload. A tag has
+    no author: the anonymous account stands in. A write to an owned category
+    names its owner as the owner route does, by the route's key
+    (`NewTag::owner_key`), which the owner plugin resolves; a write that names
+    none asks with the stored owner id. A tag write is otherwise judged as
+    every item write: the fields its writer may not edit are kept, no file the
+    writer may not view is attached, and the fields are checked again against
+    the locked row. Every tag write locks the category before the tag's row,
+    config import too. A tag is translatable, as the translation kind (BG167)
+    holds. The text below is the part as first planned.
     Scope: `item.category_id`, the `tag` type seeded, `category.tag_type`,
     the `parent` field and `item_tag_parent` written in the transaction,
     the slug and ordering indexes, the tag Kind rule (today's category rule,
@@ -1745,8 +1802,10 @@ every kind is an item.
     Tests first: `crates/kernel/tests/tag_items_test.rs`: tag items with
     several parents in a hierarchy 2 category; a parent from another category
     refused; a duplicate slug refused; descendants through `item_tag_parent`;
-    a recording plugin receives `tap_categories_term_insert` (never fired on
-    `main`); an owned category's access answer applies.
+    a recording plugin receives `tap_categories_term_insert` (it fired on
+    `main` already, from the tag writers of B611a; the test holds the tag
+    item writes to the same payload); an owned category's access answer
+    applies.
     Depends on: 1, 5, 6, 7.
 
 13. **Tags move (BG11n).**

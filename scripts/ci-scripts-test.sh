@@ -3,7 +3,10 @@
 # Tests for the CI scripts: scripts/ci-test-timings.awk (what each test
 # and target took), scripts/ci-slow-tests.sh (the 30 s budget), the target
 # checks in scripts/ci-test-shard.sh, scripts/ci-time-budgets.sh (the target,
-# shard, drift and suite budgets), and the plugin build parity guard
+# shard, drift and suite budgets, on a shard of one pass too) with what runs a
+# target again (scripts/ci-rerun-over-budget.sh) and what decides the passes
+# (scripts/ci-test-passes.sh), which themes a run checks and how they are
+# reported (scripts/ci-theme-a11y-themes.sh and -result.sh), and the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
 # scripts/ci-check-pinned-images.sh), the image build's dependency recipe check
@@ -13,7 +16,10 @@
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
 # run as its binary), the image contents check
-# (scripts/ci-check-image-contents.sh), the Docker Hub image guard
+# (scripts/ci-check-image-contents.sh), the Cluster job's choice of image and
+# the image it assembles (scripts/ci-cluster-source.sh, ci-cluster-image.sh,
+# ci-image-plugins.sh), the Rollback job's scripts (scripts/ci-build-previous.sh,
+# ci-rollback-test.sh), the Docker Hub image guard
 # (crates/ci-tools, run as its binary), the site manifests trigger
 # check and the Flake gate's cache key check (likewise), the shared files
 # warning (likewise, through scripts/changelog-check.sh), the Coverage shard script
@@ -28,7 +34,7 @@
 # workflows and Dockerfiles, so it needs no database and builds only the
 # image guard's small binary (crates/ci-tools).
 #
-#   ./scripts/ci-scripts-test.sh
+#   ./scripts/ci-scripts-test.sh [<file to add each group's seconds to>]
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,6 +42,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/case-groups.sh"
 WORK=$(mktemp -d)
 FAILS=0
+# shellcheck disable=SC2034 # case-groups.sh reads it
+TIMES="${1:-}"
 trap finish EXIT
 # bash 3.2 runs no EXIT trap when a signal ends it.
 trap 'exit 130' INT
@@ -416,8 +424,11 @@ offsets_are "offsets: the Test job's split ignores it" "$WORK/offset.txt" "" "t1
 offsets_are "offsets: the Coverage job's gives that shard less, each target once" "$WORK/offset.txt" 1 "t2_test |t1_test t3_test "
 expect "offsets: the committed weights give one to Coverage's shard 1, which runs the library tests" 0 grep -E '^@coverage_shard1 [1-9]' "$ROOT/.config/ci-test-weights.txt"
 
-# ── ci-time-budgets.sh ───────────────────────────────────────────────────────
+}
 
+# What the three groups after it read: made up budgets and weights, and the
+# functions that write a shard's timings.
+time_budget_fixtures() {
 cat > "$WORK/budgets.txt" <<'EOF'
 # made up
 target 60
@@ -446,6 +457,62 @@ tb() { BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweig
 tb_has() { # tb_has <name> <text>: the last run's output contains the text
   if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
 }
+
+# A shard: pass-N.txt, pass-N.time and cache-hit.txt, as the artifact holds them.
+mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test s> <small_test s>
+  mkdir -p "$1"
+  echo "$2" > "$1/pass-1.time"; echo "$3" > "$1/pass-2.time"; echo "$4" > "$1/cache-hit.txt"
+  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test %s\ntrovato-kernel::small_test %s\n' "$5" "$6" "$7" > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+
+# The suite: every shard's test time over both passes, divided by its runner
+# index (the median of measured over weighted time across its targets weighed
+# at index_min or more), against the last baseline line. Six targets weighed
+# at 10 s each, 5 s a pass on the reference runner: 60 s a shard, 240 s in all.
+cat > "$WORK/sbudgets.txt" <<'EOF'
+target 60
+shard 1200
+shard4 1400
+shard_wall 2000
+drift 2
+suite_tolerance 5
+index_min 5
+suite 300 | an older baseline
+suite 240 | the baseline: the last line wins
+EOF
+{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::t${i}_test 10"; done; echo "trovato-kernel::tiny_test 1"; } > "$WORK/sweights.txt"
+sb() { BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+mksuite() { # mksuite <dir> <seconds a pass for t1> <for t2 to t6> [<extra target> <seconds a pass>]
+  mkdir -p "$1"
+  echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
+  { echo "trovato-kernel::t1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::t${i}_test $3"; done
+    if [ -n "${4:-}" ]; then echo "trovato-kernel::$4 $5"; fi; } > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+
+# A shard of one pass (B575bx).
+mkone() { # mkone <dir> <pass s> <a_test s> [<again a_test s>]: b_test 10 s, small_test 1 s
+  rm -rf "$1"; mkdir -p "$1"
+  echo 1 > "$1/passes.txt"; echo "$2" > "$1/pass-1.time"; echo true > "$1/cache-hit.txt"
+  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test 10\ntrovato-kernel::small_test 1\n' "$3" > "$1/pass-1.txt"
+  printf 'trovato-kernel::a_test the test %s\ntrovato-kernel::b_test one 10\ntrovato-kernel::small_test one 1\n' "$3" > "$1/pass-1.tests"
+  : > "$1/again.list"
+  if [ -n "${4:-}" ]; then
+    echo "trovato-kernel::a_test" > "$1/again.list"
+    echo "trovato-kernel::a_test $4" > "$1/again.txt"
+    echo "trovato-kernel::a_test the test $4" > "$1/again.tests"
+  fi
+}
+O="$WORK/one"
+tslow() { ALLOW="$WORK/tallow.txt" BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-slow-tests.sh" "$1/pass-1.tests" "$1/pass-2.tests"; }
+ttarget() { tb target "$1/pass-1.tests" "$1/pass-2.tests"; }
+}
+
+time_budgets_cases() {
+# ── ci-time-budgets.sh ───────────────────────────────────────────────────────
+
+time_budget_fixtures
 
 # Per target: its tests' own times, twice those of its faster pass.
 printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::big_test one 90.0\n' > "$WORK/p1.tests"
@@ -488,13 +555,6 @@ expect "target: a missing report fails" 1 tb target "$WORK/p1.tests" "$WORK/no-s
 : > "$WORK/empty.tests"
 expect "target: an empty report fails" 1 tb target "$WORK/p1.tests" "$WORK/empty.tests"
 
-# A shard: pass-N.txt, pass-N.time and cache-hit.txt, as the artifact holds them.
-mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test s> <small_test s>
-  mkdir -p "$1"
-  echo "$2" > "$1/pass-1.time"; echo "$3" > "$1/pass-2.time"; echo "$4" > "$1/cache-hit.txt"
-  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test %s\ntrovato-kernel::small_test %s\n' "$5" "$6" "$7" > "$1/pass-1.txt"
-  cp "$1/pass-1.txt" "$1/pass-2.txt"
-}
 mkshard "$WORK/s/under" 700 300 true 20 10 1
 expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
 tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
@@ -534,6 +594,15 @@ expect "refresh: complete one shard matrix" 0 scripts/ci-complete-timings.sh "$W
 expect "refresh: missing second shard" 1 scripts/ci-complete-timings.sh "$WORK/run" 2
 rm "$WORK/run/test-timings-shard-1/pass-2.txt"
 expect "refresh: missing pass" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+cp "$WORK/d/1/pass-1.txt" "$WORK/run/test-timings-shard-1/pass-2.txt"
+echo 2 > "$WORK/run/test-timings-shard-1/passes.txt"
+expect "refresh: a shard that says both passes" 0 scripts/ci-complete-timings.sh "$WORK/run" 1
+echo 1 > "$WORK/run/test-timings-shard-1/passes.txt"
+expect "refresh: a shard of one pass is refused, even beside a second report" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+rm "$WORK/run/test-timings-shard-1/pass-2.txt"
+expect "refresh: a shard of one pass is refused" 1 scripts/ci-complete-timings.sh "$WORK/run" 1
+expect "refresh: and gives the weights no sample" 1 env BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-refresh-weights.sh" "$WORK/run/test-timings-shard-1"
+tb_has "refresh: and says why" "the weights come from runs of both"
 expect "refresh dispatches CI" 0 grep -F 'gh workflow run ci.yml --ref "$BRANCH" -f runs=0' .github/workflows/refresh-weights.yml
 expect "refresh dispatches flake gate" 0 grep -F 'gh workflow run flake-gate.yml --ref "$BRANCH"' .github/workflows/refresh-weights.yml
 expect "gate step preserves failure outcome" 0 grep -F "steps.gate.outcome == 'failure'" .github/workflows/flake-gate.yml
@@ -581,30 +650,6 @@ tb_has "drift: and is read" "Main refresh candidate: trovato-kernel::a_test 90.0
 mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
 expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
 
-# The suite: every shard's test time over both passes, divided by its runner
-# index (the median of measured over weighted time across its targets weighed
-# at index_min or more), against the last baseline line. Six targets weighed
-# at 10 s each, 5 s a pass on the reference runner: 60 s a shard, 240 s in all.
-cat > "$WORK/sbudgets.txt" <<'EOF'
-target 60
-shard 1200
-shard4 1400
-shard_wall 2000
-drift 2
-suite_tolerance 5
-index_min 5
-suite 300 | an older baseline
-suite 240 | the baseline: the last line wins
-EOF
-{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::t${i}_test 10"; done; echo "trovato-kernel::tiny_test 1"; } > "$WORK/sweights.txt"
-sb() { BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
-mksuite() { # mksuite <dir> <seconds a pass for t1> <for t2 to t6> [<extra target> <seconds a pass>]
-  mkdir -p "$1"
-  echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
-  { echo "trovato-kernel::t1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::t${i}_test $3"; done
-    if [ -n "${4:-}" ]; then echo "trovato-kernel::$4 $5"; fi; } > "$1/pass-1.txt"
-  cp "$1/pass-1.txt" "$1/pass-2.txt"
-}
 mksuite "$WORK/u/1" 5 5
 expect "suite: 240 s of tests at index 1 against a 240 s baseline passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
 tb_has "suite: it prints each shard's index" "shard 1: 60 s of tests, runner index 1.000 (from 6 targets), 60 s normalized"
@@ -638,6 +683,7 @@ tb_has "suite: and says the baseline may be lowered" "may lower it with a new li
 expect "suite: a missing shard fails" 1 sb suite "$WORK"/u/1 "$WORK/u/no-such-shard"
 mksuite "$WORK/u/9" 5 5; : > "$WORK/u/9/pass-2.time"
 expect "suite: an empty pass time fails" 1 sb suite "$WORK"/u/1 "$WORK/u/9"
+
 mksuite "$WORK/u/10" 5 5; : > "$WORK/u/10/pass-2.txt"
 expect "suite: an empty timings report fails" 1 sb suite "$WORK"/u/1 "$WORK/u/10"
 grep -v '^index_min' "$WORK/sbudgets.txt" > "$WORK/noindex.txt"
@@ -680,7 +726,187 @@ expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$
 expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
 expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
 expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+}
 
+one_pass_cases() {
+# ── a shard of one pass (B575bx) ─────────────────────────────────────────────
+# `passes.txt` of 1 and no second pass. Limits as above: a test 30 s, a target
+# 60, a shard 1200, drift 2 (and @default 10 s), the suite 240 and 5%.
+
+time_budget_fixtures
+# Two shards that ran both passes, as the groups beside this one have them.
+mkshard "$WORK/d/1" 700 300 true 20 10 1
+mksuite "$WORK/u/1" 5 5
+mksuite "$WORK/u/new" 5 5 new_test 7.5
+# Every gate, in the three states a budget can be in, and with the report
+# missing where nothing says one pass.
+mkone "$O" 500 20
+expect "one pass, slow test: 20 s passes" 0 tslow "$O"
+expect "one pass, target: 20 s, 40 s twice, passes" 0 ttarget "$O"
+tb_has "one pass, target: and says it counted the pass twice" "one pass, counted twice"
+tb_has "one pass, target: which it did" "40.0 s  trovato-kernel::a_test"
+expect "one pass, drift: 40 s against a weight of 40 passes" 0 tb drift "$O"
+expect "one pass, shard: 500 s, 1000 s twice, passes" 0 tb shard "$O" 1
+tb_has "one pass, shard: counted twice" "1000 s normalized against shard 1's 1200 s budget"
+expect "one pass: nothing is over" 0 tb over "$O" 1
+if [ -s "$WORK/out" ]; then fail "one pass: and nothing is named to run again"; else pass "one pass: and nothing is named to run again"; fi
+mkone "$O" 500 45 25
+expect "one pass, slow test: 45 s once and 25 s again passes" 0 tslow "$O"
+expect "one pass, target: 45 s once and 25 s again passes" 0 ttarget "$O"
+tb_has "one pass, target: judged by the faster" "50.0 s  trovato-kernel::a_test"
+tb_has "one pass, target: and says which ran again" "run again and judged by the faster run: trovato-kernel::a_test"
+expect "one pass, drift: 45 s once and 25 s again passes" 0 tb drift "$O"
+mkone "$O" 500 45 46
+expect "one pass, slow test: 45 and 46 s fail" 1 tslow "$O"
+expect "one pass, target: 45 and 46 s fail" 1 ttarget "$O"
+expect "one pass, drift: 45 and 46 s against a weight of 40 fail" 1 tb drift "$O"
+# The slower run keeps its own limit, as between two passes.
+mkone "$O" 500 95 4
+expect "one pass, slow test: 95 s once fails over three times the budget, 4 s again or not" 1 tslow "$O"
+expect "one pass, target: 95 s once fails over the budget for both" 1 ttarget "$O"
+mkone "$O" 700 20
+expect "one pass, shard: 700 s, 1400 s twice, fails" 1 tb shard "$O" 1
+expect "one pass, shard: and every target is named to run again" 0 tb over "$O" 1
+if [ "$(grep -c '^trovato-kernel::' "$WORK/out")" = 3 ]; then pass "one pass, shard: all three"; else fail "one pass, shard: all three"; fi
+expect "one pass, shard: shard 4 is held to its own line" 0 tb shard "$O" 4
+for gate in "tslow $O" "ttarget $O" "tb shard $O 1" "tb drift $O" "tb suite $O" "tb summary $O"; do
+  for broken in "no mode, no second pass:rm $O/passes.txt" "a mode of two and no second pass:echo 2 > $O/passes.txt" \
+    "a mode that is neither:echo one > $O/passes.txt" "a second pass there after all:cp $O/pass-1.txt $O/pass-2.txt" \
+    "never settled what to run again:rm $O/again.list" "a target to run again that did not:echo trovato-kernel::b_test > $O/again.list" \
+    "an empty first pass:: > $O/pass-1.txt; : > $O/pass-1.tests"; do
+    mkone "$O" 500 20 19
+    eval "${broken#*:}"
+    # shellcheck disable=SC2086 # the gate and its arguments
+    expect "one pass, ${gate%% "$O"*}: ${broken%%:*}, fails" 1 $gate
+  done
+done
+mkone "$O" 500 20; rm "$O/passes.txt"
+expect "one pass: over needs the mode said" 1 tb over "$O" 1
+expect "one pass: fit takes no shard of one pass" 1 tb fit "$WORK/d/1" "$(mkone "$O" 500 20; echo "$O")"
+
+# The suite: 60 s a shard over two passes, 240 in all, the ceiling 252.
+mkonesuite() { mksuite "$@"; rm "$1/pass-2.txt" "$1/pass-2.time"; echo 1 > "$1/passes.txt"; : > "$1/again.list"; }
+mkonesuite "$WORK/u/one1" 5 5
+expect "one pass, suite: four shards at the baseline pass" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1
+tb_has "one pass, suite: each pass counted twice" "the suite: 240 s of normalized test time"
+tb_has "one pass, suite: and it says so" "shard 4 ran one pass, counted twice"
+mkonesuite "$WORK/u/one2" 5 5 new_test 7.5
+expect "one pass, suite: 255 s is over the 252 s ceiling and fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one2
+tb_has "one pass, suite: in as many words" "::error::the suite's tests took 255 s of normalized test time"
+expect "one pass, suite: as the same 255 s over two passes does" 1 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/new
+mkonesuite "$WORK/u/one3" 5 5 new_test 10
+expect "one pass, suite: 260 s fails" 1 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
+echo trovato-kernel::new_test > "$WORK/u/one3/again.list"; echo "trovato-kernel::new_test 1" > "$WORK/u/one3/again.txt"; cp "$WORK/u/one3/again.txt" "$WORK/u/one3/again.tests"
+expect "one pass, suite: a target that ran again counts both its runs" 0 sb suite "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one1 "$WORK"/u/one3
+tb_has "one pass, suite: 10 and 1 s" "the suite: 251 s of normalized test time"
+expect "one pass, summary: the table says which shards ran one" 0 sb summary "$WORK"/u/1 "$WORK"/u/one3
+tb_has "one pass, summary: and what ran again" "- Shard 2 ran one pass, counted twice; run again and judged by the faster run: trovato-kernel::new_test"
+}
+
+run_again_cases() {
+# What runs again: the shard script gets the targets over a budget, by name.
+time_budget_fixtures
+cat > "$WORK/shard-stub" <<'STUB'
+#!/usr/bin/env bash
+echo "ONLY=$ONLY"
+for t in $ONLY; do
+  echo "trovato-kernel::$t $AGAIN" >> "$TIMINGS_FILE"
+  [ "$t" = "${EMPTY:-}" ] || echo "trovato-kernel::$t the test $AGAIN" >> "$TEST_TIMINGS_FILE"
+done
+[ -z "${PASS_TIME_FILE:-}" ] || echo "${AGAIN_TIME:-300}" > "$PASS_TIME_FILE"
+exit "${STUB_EXIT:-0}"
+STUB
+chmod +x "$WORK/shard-stub"
+rerun() { SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"; }
+fresh() { mkone "$O" "$@"; rm "$O/again.list"; }
+fresh 500 20; AGAIN=0 expect "run again: nothing over, nothing runs" 0 rerun
+if grep -q ONLY= "$WORK/out" || [ -s "$O/again.list" ] || [ ! -f "$O/again.list" ]; then fail "run again: and that is written down"; else pass "run again: and that is written down"; fi
+export AGAIN=25
+fresh 500 45; expect "run again: a target over its budget runs" 0 rerun
+has "run again: alone" "$WORK/out" "ONLY=a_test "
+expect "run again: and its faster run passes the slow test budget" 0 tslow "$O"
+expect "run again: and the target budget" 0 ttarget "$O"
+export AGAIN=46
+fresh 500 45; expect "run again: over a second time" 0 rerun
+expect "run again: fails the slow test budget" 1 tslow "$O"
+expect "run again: and the target budget" 1 ttarget "$O"
+fresh 500 45; STUB_EXIT=1 expect "run again: a target that fails when it runs again fails" 1 rerun
+expect "run again: and settles nothing, so the budgets fail too" 1 ttarget "$O"
+export AGAIN=10
+fresh 700 20; expect "run again: a shard over its own budget" 0 rerun
+has "run again: runs every target" "$WORK/out" "ONLY=a_test b_test small_test "
+# The second run of a whole shard is judged by the time it took: 400 s of it,
+# with the same tests as the 700 s one, is 1100 s; 650 s is 1350 s.
+fresh 700 20; AGAIN_TIME=400 expect "run again: a shard over its budget once" 0 rerun
+expect "run again: then under it with the faster run passes" 0 tb shard "$O" 1
+tb_has "run again: by its own time" "pass 2: 400 s"
+rm -f "$O/again.time"; expect "run again: a whole second run without its time fails" 1 tb shard "$O" 1
+tb_has "run again: and names it" "again.time is missing or empty"
+fresh 700 20; AGAIN_TIME=650 expect "run again: a shard over its budget twice" 0 rerun
+expect "run again: fails the shard budget" 1 tb shard "$O" 1
+tb_has "run again: by its own time too" "this shard spent 1350 s normalized"
+fresh 700 20; AGAIN_TIME=1400 expect "run again: a shard whose second run is the slow one" 0 rerun
+expect "run again: fails the wall ceiling" 1 tb shard "$O" 1
+tb_has "run again: with both runs' own times" "took 2100 s of wall time, over the 2000 s wall ceiling"
+# Each gate alone asks for its target, by its own words.
+alone() { # alone <gate> <target> <seconds>...: a target over that gate's budget only, one test per <seconds>
+  local gate=$1 t=$2 s sum=0; shift 2
+  fresh 500 20
+  for f in txt tests; do grep -v "::$t " "$O/pass-1.$f" > "$O/next"; mv "$O/next" "$O/pass-1.$f"; done
+  for s in "$@"; do sum=$((sum + s)); echo "trovato-kernel::$t test_$s $s" >> "$O/pass-1.tests"; done
+  echo "trovato-kernel::$t $sum" >> "$O/pass-1.txt"
+  : > "$O/again.list"
+  for g in "slow:tslow $O" "target:ttarget $O" "drift:tb drift $O"; do
+    want=0; [ "${g%%:*}" != "$gate" ] || want=1
+    # shellcheck disable=SC2086 # the gate and its arguments
+    expect "run again, $gate alone: the ${g%%:*} budget ends $want" "$want" ${g#*:}
+  done
+  rm "$O/again.list"
+  expect "run again, $gate alone: runs" 0 rerun
+  has "run again, $gate alone: its target" "$WORK/out" "ONLY=$t "
+}
+alone slow big_test 35
+alone target a_test 16 15
+alone drift small_test 7
+# An error that names no target of the shard is not dropped.
+echo "nonsense" > "$WORK/bad-allow.txt"
+fresh 500 20; expect "run again: a budget error about no target fails" 1 env SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/bad-allow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
+tb_has "run again: and is shown" "malformed line in .config/slow-tests.txt"
+fresh 700 20; echo "trovato-kernel::empty_test 0.00" >> "$O/pass-1.txt"
+expect "run again: a shard with a target of no tests" 0 env EMPTY=empty_test SHARD=1 SHARD_SCRIPT="$WORK/shard-stub" BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-rerun-over-budget.sh" "$O"
+expect "run again: which no budget misses" 0 ttarget "$O"
+unset AGAIN
+fresh 500 20; rm "$O/pass-1.tests"; expect "run again: a missing first report fails" 1 rerun
+fresh 500 20; rm "$O/passes.txt"; expect "run again: without the mode fails" 1 rerun
+
+# How many passes: one only on the rule's own `false`.
+cat > "$WORK/changed-stub" <<'STUB'
+#!/usr/bin/env bash
+[ -z "${GITHUB_OUTPUT:-}" ] || echo "second_pass=stub" >> "$GITHUB_OUTPUT"
+printf '%b' "$ANSWER"
+exit "${STUB_EXIT:-0}"
+STUB
+chmod +x "$WORK/changed-stub"
+passes() { # passes <name> <wanted> <event> <answer> [<exit>]
+  : > "$WORK/passes.out"
+  if ANSWER="$4" STUB_EXIT="${5:-0}" CI_CHANGED_JOBS="$WORK/changed-stub" GITHUB_OUTPUT="$WORK/passes.out" \
+    "$ROOT/scripts/ci-test-passes.sh" "$3" 7 > "$WORK/out" 2>&1 && [ "$(cat "$WORK/passes.out")" = "passes=$2" ]; then
+    pass "passes: $1"
+  else
+    fail "passes: $1"; sed 's/^/     /' "$WORK/out" "$WORK/passes.out"
+  fi
+}
+passes "a change that needs one runs one" 1 pull_request 'coverage=true  (x)\nsecond_pass=false  (why)\n'
+passes "a change that needs two runs two" 2 pull_request 'second_pass=true  (why)\n'
+passes "a push runs two, whatever the rule would say" 2 push 'second_pass=false  (why)\n'
+passes "a dispatched run runs two" 2 workflow_dispatch 'second_pass=false  (why)\n'
+passes "no answer is two" 2 pull_request ''
+passes "a failed answer is two" 2 pull_request 'second_pass=false  (why)\n' 2
+passes "an answer that is neither is two" 2 pull_request 'second_pass=falsey  (why)\n'
+passes "two answers are two" 2 pull_request 'second_pass=false  (why)\nsecond_pass=true  (why)\n'
+}
+
+workflow_cases() {
 # A Test shard's passes compile nothing (B219), so no cache result may
 # excuse its overrun: the shard records `true` itself and takes no other
 # job's cache-hit.txt.
@@ -760,15 +986,18 @@ expect "shards: two count lines in Test and none in Coverage fail" 1 shard_parit
 
 
 # ── ci.yml's concurrency (B575ar) ────────────────────────────────────────────
-# A pull request's new push cancels its older CI run; every other event's run
-# has a group of its own, so it is never cancelled and never waits. No other
+# A pull request's new push cancels its older CI run. Pushes to `main` share
+# one group and cancel nothing (B575bv): one run goes, the newest waits, and
+# GitHub drops the waiting one in between. Every other event's run, a dispatch
+# or the nightly one, has a group of its own, so it is never cancelled and
+# never waits. No other
 # workflow may name the prefix, in any case (GitHub compares groups without
 # it), and a workflow ci.yml calls may have no `concurrency` at all: a group
-# shared between runs would make runs on `main` wait for, or drop, each other.
+# shared between them would make runs wait for, or drop, each other.
 ci_concurrency() { # <workflows directory>
   local ok=0 want got f
   want="concurrency:
-  group: ci-run-\${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ci-run-\${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'push' && 'main' || github.run_id }}
   cancel-in-progress: \${{ github.event_name == 'pull_request' }}"
   got=$(awk '/^concurrency:/ { on = 1; print; next } /^[^ ]/ { on = 0 } on && NF && !/^ *#/' "$1/ci.yml")
   if [ "$got" != "$want" ]; then echo "ci.yml's concurrency block is not the expected one: $got"; ok=1; fi
@@ -792,6 +1021,10 @@ ci_concurrency_edit() {
 }
 expect "concurrency: the workflows as committed pass" 0 ci_concurrency "$ROOT/.github/workflows"
 ci_concurrency_edit "a group shared by ref fails" ci.yml 's/|| github.run_id }}/|| github.ref }}/'
+ci_concurrency_edit "a push to main with a group of its own fails" ci.yml "s/ || github.event_name == 'push' && 'main'//"
+ci_concurrency_edit "dispatched and nightly runs in main's group fail" ci.yml "s/ && 'main' || github.run_id }}/ \&\& 'main' || 'main' }}/"
+ci_concurrency_edit "a pull request in main's group fails" ci.yml "s/group: ci-run-.*/group: ci-run-main/"
+ci_concurrency_edit "cancelling main's running run fails" ci.yml "s/^  cancel-in-progress: .*/  cancel-in-progress: \${{ github.event_name != 'schedule' }}/"
 ci_concurrency_edit "cancelling every event fails" ci.yml 's/^  cancel-in-progress: .*/  cancel-in-progress: true/'
 ci_concurrency_edit "no block fails" ci.yml '/^concurrency:/d'
 ci_concurrency_edit "another workflow with the prefix fails" flake-gate.yml 's/^  group: flake-gate-/  group: ci-run-/'
@@ -799,6 +1032,148 @@ ci_concurrency_edit "the prefix in capitals fails" flake-gate.yml 's/^  group: f
 ci_concurrency_edit "the prefix in an inline mapping fails" refresh-weights.yml 's/^concurrency: .*/concurrency: { group: ci-run-752 }/'
 ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/concurrency: lean\
 &/'
+
+# ── the jobs a pull request may skip (B575bv) ────────────────────────────────
+# Coverage, the theme checks and the two cluster jobs, and no other job, read
+# the `changes` job's answers; each skips only on the `false` of a `changes` job
+# that succeeded, and the job that tests the cluster never does;
+# that job runs on a pull request alone; and the theme checks' last job reports
+# through scripts/ci-theme-a11y-result.sh.
+#
+# split_jobs <ci.yml>: each job's lines, without its comments, in a file of its
+# own under $WORK/jobs, and their names, in order, in $WORK/jobs.list. One read
+# of the workflow for each edit of it, not one for each question about a job
+# (B575ca).
+split_jobs() {
+  rm -rf "$WORK/jobs"; mkdir "$WORK/jobs"
+  awk -v dir="$WORK/jobs/" '
+    /^  [A-Za-z0-9_-]+:$/ {
+      if (out != "") close(out)
+      name = substr($0, 3, length($0) - 3); out = ""
+      if (!(name in seen)) { seen[name] = 1; print name; out = dir name; printf "" > out }
+      next
+    }
+    out != "" && !/^ *#/ { print > out }' "$1" > "$WORK/jobs.list"
+}
+# job_has <job> <grep options>: whether the job is there and its lines match.
+job_has() { local file="$WORK/jobs/$1"; shift; [ -f "$file" ] && grep -q "$@" "$file"; }
+skip_wiring() { # skip_wiring <ci.yml>
+  local ok=0 readers
+  split_jobs "$1"
+  # The file names in the workflow's order, which is the order grep lists them in.
+  readers=$(cd "$WORK/jobs" && xargs grep -lE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$' < "$WORK/jobs.list" | tr '\n' ' ')
+  if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
+  if ! job_has changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
+  if ! job_has coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
+  if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
+  if ! job_has theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
+  if ! job_has theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
+  # The Test shards' passes: the condition of each step in the chain. What
+  # lets one run without the second pass is the rule's 1 and the step in the
+  # second pass's place, never a second pass that was merely skipped.
+  local step want one="(steps.passes.outputs.passes == '1' && steps.again.outcome == 'success')"
+  while IFS='|' read -r step want; do
+    if [ "$(awk -v s="$step" '
+      $0 == "        id: " s || index($0, "      - name: " s) == 1 { on = 1 }
+      on && /^        if: / { sub(/^        if: /, ""); print; exit }' "$WORK/jobs/test")" != "\${{ !cancelled() && $want }}" ]; then
+      echo "the Test job's step $step has not the expected condition"; ok=1
+    fi
+  done <<EOF
+snapshot|steps.pass1.outcome == 'success' && steps.passes.outputs.passes != '1'
+pass2|steps.snapshot.outcome == 'success'
+again|steps.pass1.outcome == 'success' && steps.passes.outputs.passes == '1'
+grow|steps.pass2.outcome == 'success'
+guard|(steps.grow.outcome == 'success' || $one)
+Slow test budget|steps.guard.outcome == 'success'
+Target time budget|(steps.pass2.outcome == 'success' || $one)
+Shard time budget|(steps.pass2.outcome == 'success' || $one)
+EOF
+  if ! job_has test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
+  if ! job_has cluster-image -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}"; then echo "cluster-image's if: is not the expected one"; ok=1; fi
+  if ! job_has cluster -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' }}"; then echo "cluster's if: is not the expected one"; ok=1; fi
+  if ! job_has cluster -F 'ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"'; then echo "cluster does not run ci-cluster-source.sh"; ok=1; fi
+  return "$ok"
+}
+skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy fails
+  sed "$2" "$ROOT/.github/workflows/ci.yml" > "$WORK/skip.yml"
+  if cmp -s "$ROOT/.github/workflows/ci.yml" "$WORK/skip.yml"; then fail "skip: $1: the edit changed nothing"; return; fi
+  expect "skip: $1" 1 skip_wiring "$WORK/skip.yml"
+}
+expect "skip: the workflow as committed passes" 0 skip_wiring "$ROOT/.github/workflows/ci.yml"
+skip_wiring_edit "coverage skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false')/needs.changes.outputs.coverage != 'false'/"
+skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'none')/needs.changes.outputs.themes != 'none'/"
+skip_wiring_edit "the release image skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false')/needs.changes.outputs.release_image != 'false'/"
+skip_wiring_edit "a Cluster job that is skipped with its image fails" "/^  cluster:\$/,/^  cluster-image:\$/s/if: .*schedule.*/if: needs.cluster-image.result == 'success'/"
+skip_wiring_edit "a Cluster job that does not check the results fails" 's/ci-cluster-source.sh/true/'
+skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
+skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
+    needs: changes/'
+skip_wiring_edit "the Test shards waiting for the changes job fails" 's/^  test:$/&\
+    needs: [changes]/'
+skip_wiring_edit "budgets that run after a second pass skipped for any reason fail" "s/steps.pass2.outcome == 'success' || (steps.passes.outputs.passes == '1' \&\& steps.again.outcome == 'success')/steps.pass2.outcome != 'failure'/"
+skip_wiring_edit "a guard that runs without either fails" "s/(steps.grow.outcome == 'success' || (steps.passes.outputs.passes == '1' \&\& steps.again.outcome == 'success'))/steps.pass1.outcome == 'success'/"
+skip_wiring_edit "a second pass skipped when the shard has no answer fails" "s/steps.passes.outputs.passes != '1'/steps.passes.outputs.passes == '2'/"
+skip_wiring_edit "a shard that is one pass unless told two fails" 's/PASSES:-2/PASSES:-1/'
+skip_wiring_edit "a last job that does not check the results fails" 's/ci-theme-a11y-result.sh/true/'
+
+# A checkout of four themes, one with a name that would write to a log.
+for t in cronaca foglio pietra trovato_rs; do mkdir -p "$WORK/repo/themes/$t"; : > "$WORK/repo/themes/$t/theme.toml"; done
+mkdir -p "$WORK/repo/themes/not-a-theme"
+ALL4='["cronaca","foglio","pietra","trovato_rs"]' TWO='["pietra","trovato_rs"]'
+theme_list() { # theme_list <name> <wanted themes> <wanted left> <rule> <changes>
+  if [ "$("$ROOT/scripts/ci-theme-a11y-themes.sh" "$4" "$5" "$WORK/repo" 2> /dev/null)" = "themes=$2
+left=$3" ]; then pass "themes: $1"; else fail "themes: $1"; fi
+}
+theme_list "a list is those themes, and the rest are left" "$TWO" '["cronaca","foglio"]' "$TWO" success
+theme_list "in the order of their names, each once" "$TWO" '["cronaca","foglio"]' '["trovato_rs","pietra","pietra"]' success
+theme_list "all is every theme" "$ALL4" '[]' all success
+theme_list "a list from a changes job that failed is every theme" "$ALL4" '[]' "$TWO" failure
+theme_list "no changes job, as on main, is every theme" "$ALL4" '[]' "" skipped
+for odd in "" none true pietra '[]' '{}' '"pietra"' '["pietra"' '["pietra",1]' '["pietra","gone"]' '["not-a-theme"]' '["pietra"] ["foglio"]' 'null ["pietra"]' '["pietra"] 1' '["pietra"] junk' '["../themes/pietra"]'; do
+  theme_list "an answer of '$odd' is every theme" "$ALL4" '[]' "$odd" success
+done
+mkdir -p "$WORK/none"
+expect "themes: a checkout with none fails" 1 "$ROOT/scripts/ci-theme-a11y-themes.sh" all success "$WORK/none"
+
+# theme_result <RULE> <CHANGES> <THEMES> <KERNEL> <PARTS> <CHECKED>
+theme_result() { : > "$WORK/theme.md"; THEMES_ROOT="$WORK/repo" GITHUB_STEP_SUMMARY="$WORK/theme.md" "$ROOT/scripts/ci-theme-a11y-result.sh" "$@"; }
+expect "theme result: skipped by the rule passes" 0 theme_result none success skipped success skipped ""
+if grep -q "The theme checks did not run" "$WORK/theme.md"; then pass "theme result: and the job summary says so"; else fail "theme result: and the job summary says so"; fi
+expect "theme result: a kernel the administration's checks answer for does not fail the skip" 0 theme_result none success skipped failure skipped ""
+expect "theme result: every part of the chosen themes passing passes" 0 theme_result "$TWO" success success success success "$TWO"
+has "theme result: and the job summary names them and the rest" "$WORK/theme.md" 'Themes checked: pietra, trovato_rs. Left to `main`, which checks every theme: cronaca, foglio.'
+expect "theme result: every theme passing passes" 0 theme_result all success success success success "$ALL4"
+has "theme result: and the job summary says every theme" "$WORK/theme.md" "Every theme was checked: cronaca, foglio, pietra, trovato_rs."
+expect "theme result: fewer themes than were chosen fail" 1 theme_result "$TWO" success success success success '["pietra"]'
+expect "theme result: the chosen themes where every theme was wanted fail" 1 theme_result all success success success success "$TWO"
+expect "theme result: the chosen themes on an answer nobody can read fail" 1 theme_result '["gone"]' success success success success "$TWO"
+expect "theme result: no themes named fail" 1 theme_result "$TWO" success success success success ""
+expect "theme result: the changes job failing with every theme passing passes" 0 theme_result "" failure success success success "$ALL4"
+expect "theme result: a changes job that wrote a list and then failed leaves out no theme" 1 theme_result "$TWO" failure success success success "$TWO"
+expect "theme result: a changes job that said skip and then failed, with every theme passing, passes" 0 theme_result none failure success success success "$ALL4"
+expect "theme result: every theme passing with the changes job skipped, as on main, passes" 0 theme_result "" skipped success success success "$ALL4"
+expect "theme result: a part failing fails" 1 theme_result "$TWO" success success success failure "$TWO"
+expect "theme result: a part cancelled fails" 1 theme_result "$TWO" success success success cancelled "$TWO"
+expect "theme result: the parts skipped because the kernel failed fail" 1 theme_result "$TWO" success success failure skipped "$TWO"
+expect "theme result: the parts skipped because the themes job failed fail" 1 theme_result "$TWO" success failure success skipped ""
+expect "theme result: everything skipped with no answer fails" 1 theme_result "" failure skipped success skipped ""
+expect "theme result: everything skipped against the answer fails" 1 theme_result "$TWO" success skipped success skipped ""
+expect "theme result: a skip the changes job did not finish saying fails" 1 theme_result none failure skipped success skipped ""
+expect "theme result: a part that ran and failed under a skip fails" 1 theme_result none success success success failure "$TWO"
+expect "theme result: a missing result fails" 1 theme_result none success skipped
+mkdir -p "$WORK/repo/themes/x::error::[y]"; : > "$WORK/repo/themes/x::error::[y]/theme.toml"
+expect "theme result: a theme whose name is not a plain one" 0 theme_result all success success success success '["cronaca","foglio","pietra","trovato_rs","x::error::[y]"]'
+has "theme result: is not printed as it came" "$WORK/theme.md" "Every theme was checked: cronaca, foglio, pietra, trovato_rs, x??error???y?."
+
+# RELEASING.md's look for a green run of the commit to tag: its own filter, run
+# on a list, counts a push's or a dispatched run and never the nightly one,
+# which runs no Test shard.
+release_filter=$(sed -n "s/^  --jq '\(.*\)'\$/\1/p" "$ROOT/docs/RELEASING.md")
+echo '[{"databaseId":1,"event":"schedule","status":"completed","conclusion":"success"},{"databaseId":2,"event":"push","status":"completed","conclusion":"cancelled"},{"databaseId":3,"event":"workflow_dispatch","status":"completed","conclusion":"success"}]' |
+  jq -r "$release_filter" > "$WORK/release-runs"
+has "release: a dispatched run of the commit is listed" "$WORK/release-runs" "3 workflow_dispatch completed success"
+has "release: a dropped run is listed as cancelled" "$WORK/release-runs" "2 push completed cancelled"
+if grep -q schedule "$WORK/release-runs"; then fail "release: the nightly run is not listed"; else pass "release: the nightly run is not listed"; fi
 
 # ── ci-check-plugin-build-parity.sh ──────────────────────────────────────────
 
@@ -827,7 +1202,7 @@ awk '/^  build-tests:/ { inc = 1 } /^  unit-tests:/ { inc = 0 }
   { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/no-call.yml"
 expect "parity: a Build tests job that skips the script fails" 1 parity "$WORK/no-call.yml"
 # Coverage's call made conditional: the step would be skipped on the pushes to
-# main that are the only place Coverage runs.
+# main, where Coverage mostly runs.
 awk '/^  coverage:/ { inc = 1 }
   inc && /run: \.\/scripts\/ci-build-plugins\.sh/ { print "        if: github.event_name == '"'"'pull_request'"'"'"; inc = 0 }
   { print }' "$ROOT/.github/workflows/ci.yml" > "$WORK/conditional.yml"
@@ -945,7 +1320,9 @@ recipe_with() { printf 'FROM chef AS planner\nCOPY . .\nRUN %s\n\nFROM chef AS c
 expect "recipe: a new test file leaves the Dockerfile's dependency layer cached" 0 "$ROOT/scripts/ci-check-docker-recipe.sh"
 expect "recipe: a planner that keeps the test targets fails" 1 recipe_with 'cargo chef prepare --recipe-path recipe.json'
 if grep -q 'adding crates/kernel/tests/zz_recipe_check_test.rs changes the recipe' "$WORK/out"; then pass "recipe: and the test file is named"; else fail "recipe: and the test file is named"; sed 's/^/     /' "$WORK/out"; fi
-expect "recipe: a planner that splits the paths it finds fails" 1 recipe_with 'for m in $(find . -mindepth 2 -name Cargo.toml); do c=$(dirname "$m"); rm -rf "$c/tests" "$c/benches" "$c/examples" "$c/src/bin"; done && cargo chef prepare --recipe-path recipe.json'
+# One rm for all it finds: a dirname and an rm for each of sixty manifests, in
+# each of 26 recipes, was half of what these cases took (B575ca).
+expect "recipe: a planner that splits the paths it finds fails" 1 recipe_with 'set --; for m in $(find . -mindepth 2 -name Cargo.toml); do c=${m%/*}; set -- "$@" "$c/tests" "$c/benches" "$c/examples" "$c/src/bin"; done; rm -rf "$@" && cargo chef prepare --recipe-path recipe.json'
 if grep -q 'deletes a/tests/kept.rs' "$WORK/out"; then pass "recipe: and what it deleted is named"; else fail "recipe: and what it deleted is named"; sed 's/^/     /' "$WORK/out"; fi
 if grep -q 'adding crates/ci-tools/src/main.rs changes the recipe' "$WORK/out"; then pass "recipe: a new main binary the image does not build is named"; else fail "recipe: a new main binary the image does not build is named"; sed 's/^/     /' "$WORK/out"; fi
 # Planners of its own, not edits of the Dockerfile's: the first keeps every
@@ -1111,17 +1488,26 @@ case "$1 $2" in
     esac ;;
   "delete job") rm -f "$s/job-$3"; log "deleted job $3" ;;
   "get secret") printf token | openssl base64 -A ;;
+  "logs job/check-"*) cat "$s/check-says" 2>/dev/null || printf 'Release: 2.0.0\nPrevious release: 1.10.0\nRollback floor: none\n' ;;
+  "logs job/version-"*) cat "$s/${2#job/}" 2>/dev/null || cat "$s/version-says" 2>/dev/null || echo "trovato 1.10.0" ;;
   "logs job/"*) echo "migration error" ;;
   "apply -f")
     if [ "$3" = - ]; then
-      name=$(sed -nE 's/^  name: //p' | head -n 1)
-      case "$name" in mail-*) broken="$s/fail-mail" ;; *) broken="$s/fail" ;; esac
+      manifest=$(cat)
+      name=$(sed -nE 's/^  name: //p' <<< "$manifest" | head -n 1)
+      log "$name runs $(sed -nE 's/^ *command: //p' <<< "$manifest")"
+      case "$name" in mail-*) broken="$s/fail-mail" ;; check-*) broken="$s/fail-check" ;; version-*) broken="$s/fail-version" ;; *) broken="$s/fail" ;; esac
       if [ -e "$broken" ]; then echo Failed; else echo Complete; fi > "$s/job-$name"
       log "applied job $name"
     else
       sed -nE 's/^ +image: //p' "$3" > "$s/image"; revision; log "applied deployment"
     fi ;;
-  "get pods") echo '{"items":[{"metadata":{"name":"p-b2"},"spec":{"nodeName":"n-b"}},{"metadata":{"name":"p-a"},"spec":{"nodeName":"n-a"}},{"metadata":{"name":"p-new"},"spec":{}},{"metadata":{"name":"p-b1"},"spec":{"nodeName":"n-b"}}]}' ;;
+  "get pods") # each runs the Deployment's image, or the next one of $DEP_STATE/pod-images
+    if [ -e "$s/no-pods" ] || [ ! -e "$s/image" ]; then echo '{"items":[]}'; exit 0; fi
+    echo '[["p-b2","n-b"],["p-a","n-a"],["p-new",null],["p-b1","n-b"]]' |
+      jq -R --rawfile i <(cat "$s/pod-images" 2>/dev/null || cat "$s/image" 2>/dev/null) '
+        ($i | split("\n") | map(select(. != ""))) as $i | {items: [fromjson | to_entries[] | {metadata: {name: .value[0]},
+          spec: {nodeName: .value[1], containers: [{image: $i[.key % ($i | length)]}]}, status: {phase: "Running"}}]}' ;;
   "get nodes") [ ! -e "$s/no-nodes" ] || { echo "Error from server (Forbidden)" >&2; exit 1; }
     echo '{"items":[{"metadata":{"name":"n-a","labels":{"topology.kubernetes.io/zone":"za"}}},{"metadata":{"name":"n-b","labels":{"topology.kubernetes.io/zone":"zb"}}}]}' ;;
   "annotate pod") log "cost $3 ${4#*=}" ;;
@@ -1130,6 +1516,8 @@ case "$1 $2" in
     [ -e "$s/image" ] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
     case "$*" in
       *previous-image*) cat "$s/previous" 2>/dev/null || true ;;
+      *previous-release*) cat "$s/oldest" 2>/dev/null || true ;;
+      *rollback-floor*) cat "$s/floor" 2>/dev/null || true ;;
       *rolling-back-from*) cat "$s/from" 2>/dev/null || true ;;
       *jsonpath*) cat "$s/image" ;;
     esac ;;
@@ -1138,6 +1526,8 @@ case "$1 $2" in
     for a in "${@:3}"; do
       case "$a" in
         trovato.io/previous-image=*) echo "${a#*=}" > "$s/previous" ;;
+        trovato.io/previous-release=*) echo "${a#*=}" > "$s/oldest" ;;
+        trovato.io/rollback-floor=*) echo "${a#*=}" > "$s/floor" ;;
         trovato.io/rolling-back-from=*) echo "${a#*=}" > "$s/from"; log "rolling back from ${a#*=}" ;;
         trovato.io/rolling-back-from-) rm -f "$s/from" ;;
       esac
@@ -1152,7 +1542,7 @@ chmod +x "$WORK/dep/bin/kubectl"
 # No real waits: a Job that never finishes fails in a moment, not 15 minutes.
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/dep/bin/sleep"; chmod +x "$WORK/dep/bin/sleep"
 mkdir -p "$WORK/dep/sites/site" "$WORK/dep/state"
-printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  image: ${IMAGE}\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
+printf 'kind: Job\nmetadata:\n  name: migrate-${RELEASE}\nspec:\n  backoffLimit: 3\n  image: ${IMAGE}\n  command: ["./trovato", "migrate"]\n' > "$WORK/dep/sites/site/migrate-job.yaml.template"
 printf 'kind: Deployment\n        image: old\n' > "$WORK/dep/sites/site/50-deployment.yaml"
 V1="registry.example/trovato@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 V2="registry.example/trovato@sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -1170,6 +1560,7 @@ expect "deploy: a rollback before any deploy fails" 1 dep rollback.sh site
 expect "deploy: the first release of a site" 0 dep deploy.sh site "$V1"
 dep_state first
 expect "deploy: the first release migrates, then applies the Deployment" 0 before "$WORK/dep/first" "log: applied job migrate-111111111111" "log: applied deployment"
+expect "deploy: the image is asked before it migrates" 0 before "$WORK/dep/first" 'log: check-111111111111 runs ["./trovato", "migrate", "--check"]' 'log: migrate-111111111111 runs ["./trovato", "migrate"]'
 has "deploy: the first release runs its image" "$WORK/dep/first" "image: $V1"
 has "deploy: the manifest names the image" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
 expect "deploy: with no earlier release, rollback fails" 1 dep rollback.sh site
@@ -1256,6 +1647,71 @@ expect "deploy: and sets no image" 1 grep -q "set image" "$WORK/dep/finished"
 has "deploy: the release it left is now the way back" "$WORK/dep/finished" "previous: $V3"
 has "deploy: and the manifest follows" "$WORK/dep/sites/site/50-deployment.yaml" "        image: $V1"
 expect "deploy: a third run is refused" 1 dep rollback.sh site "$V1"
+
+# A release the schema may not take (one was skipped) stops the deploy before
+# anything changes; a rollback past a security release does too.
+touch "$WORK/dep/state/fail-check"
+expect "deploy: a skipped release is refused" 1 dep deploy.sh site "$V2"
+dep_state refused
+has "deploy: and leaves the running image" "$WORK/dep/refused" "image: $V1"
+expect "deploy: and migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/refused"
+rm "$WORK/dep/state/fail-check"
+# The schema supports only the release before the newest one: after an upgrade
+# that skipped releases, the image it replaced is no way back.
+echo "trovato 1.9.0" > "$WORK/dep/state/version-says"
+expect "deploy: a rollback to two releases before is refused" 1 dep rollback.sh site
+cp "$WORK/out" "$WORK/dep/says"
+expect "deploy: and says which release is the oldest" 0 grep -q "none older than 1.10.0" "$WORK/dep/says"
+dep_state skipped
+expect "deploy: and changes nothing" 1 grep -qE "log: (set image|cost|rolling back)" "$WORK/dep/skipped"
+rm "$WORK/dep/state/version-says"
+printf 'Release: 1.10.0\nPrevious release: 1.9.0\nRollback floor: 1.9.0\n' > "$WORK/dep/state/check-says"
+expect "floor: a security release deploys" 0 dep deploy.sh site "$V3"
+expect "floor: and is recorded on the Deployment" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"
+dep_state floor
+echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
+expect "floor: a rollback to the release before it is refused" 1 dep rollback.sh site
+cp "$WORK/out" "$WORK/dep/says"
+expect "floor: and says what to do instead" 0 grep -q "Go forward instead" "$WORK/dep/says"
+dep_state below
+has "floor: and leaves the running image" "$WORK/dep/below" "image: $V3"
+expect "floor: and changes nothing" 1 grep -qE "log: (set image|cost|rolling back)" "$WORK/dep/below"
+expect "floor: so is one to a named image" 1 dep rollback.sh site "$V2"
+echo "no such file" > "$WORK/dep/state/version-says"
+expect "floor: an image that does not say its release is refused" 1 dep rollback.sh site
+touch "$WORK/dep/state/fail-version"
+expect "floor: so is one that does not run" 1 dep rollback.sh site
+rm "$WORK/dep/state/fail-version"
+echo "trovato 1.10.0" > "$WORK/dep/state/version-says"
+expect "floor: a rollback to a release above it" 0 dep rollback.sh site
+dep_state above
+has "floor: runs that release" "$WORK/dep/above" "image: $V1"
+# After that rollback the servers are behind the schema: a release after it
+# would pass its own check and still migrate two releases past them.
+echo "trovato 1.8.3" > "$WORK/dep/state/version-says"
+expect "deploy: a release two past the running servers is refused" 1 dep deploy.sh site "$V2"
+dep_state behind
+expect "deploy: and it migrates nothing" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/behind"
+touch "$WORK/dep/state/no-pods"
+expect "deploy: with the servers stopped it deploys" 0 dep deploy.sh site "$V2"
+rm "$WORK/dep/state/no-pods" "$WORK/dep/state/version-says"
+dep_state stopped
+# The rollout of $V2 has not finished: one server still runs the release before.
+echo "trovato 1.8.3" > "$WORK/dep/state/version-333333333333"
+printf '%s\n' "$V2" "$V3" > "$WORK/dep/state/pod-images"
+expect "deploy: a release two past one server of an unfinished rollout is refused" 1 dep deploy.sh site "$V1"
+dep_state rollout
+expect "deploy: and it migrates nothing then either" 1 grep -qE "log: (applied job migrate|set image|cost)" "$WORK/dep/rollout"
+rm "$WORK/dep/state/version-333333333333" "$WORK/dep/state/pod-images"
+# Cut off once the migration may have run, the deploy has left its marks.
+rm "$WORK/dep/state/floor" "$WORK/dep/state/oldest" "$WORK/dep/state/job-migrate-111111111111"
+touch "$WORK/dep/state/fail"
+expect "floor: a deploy that stops at the migration" 1 dep deploy.sh site "$V1"
+rm "$WORK/dep/state/fail"
+expect "floor: has recorded the security release" 0 grep -qx 1.9.0 "$WORK/dep/state/floor"
+expect "floor: and the oldest release that may serve" 0 grep -qx 1.9.0 "$WORK/dep/state/oldest"
+rm "$WORK/dep/state/check-says"
+dep rollback.sh site >/dev/null 2>&1 # to V1, for the cases below
 touch "$WORK/dep/state/stuck"
 dep rollback.sh site >/dev/null 2>&1 || true
 rm "$WORK/dep/state/stuck"
@@ -1674,6 +2130,223 @@ has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins
 img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml"
 expect "image: no Postmark manifest fails" 1 img x:local
 
+# ── the Cluster job's image (B575by) ─────────────────────────────────────────
+# ci-cluster-source.sh: `prebuilt` only when everything says so, and an error
+# that names the job when what it takes from was not built.
+
+# source_is <name> <release|prebuilt> <event> <changes> <wanted> <image> <kernel> <tests>
+source_is() {
+  local name=$1 want=$2; shift 2
+  : > "$WORK/source"
+  if GITHUB_OUTPUT="$WORK/source" "$ROOT/scripts/ci-cluster-source.sh" "$@" > "$WORK/out" 2>&1 && [ "$(cat "$WORK/source")" = "source=$want" ]; then
+    pass "cluster source: $name"
+  else
+    fail "cluster source: $name"; sed 's/^/     /' "$WORK/out"
+  fi
+}
+# source_fails <name> <text of the error> <the six arguments>
+source_fails() {
+  local name=$1 text=$2 got=0; shift 2
+  : > "$WORK/source"
+  GITHUB_OUTPUT="$WORK/source" "$ROOT/scripts/ci-cluster-source.sh" "$@" > "$WORK/out" 2>&1 || got=$?
+  if [ "$got" = 1 ] && grep -q "^::error::.*$text" "$WORK/out" && [ ! -s "$WORK/source" ]; then
+    pass "cluster source: $name"
+  else
+    fail "cluster source: $name (exit $got)"; sed 's/^/     /' "$WORK/out"
+  fi
+}
+source_is "an ordinary pull request tests what the run built" prebuilt pull_request success false skipped success success
+source_is "a pull request the image build reads tests the release image" release pull_request success true success success success
+source_is "a changes job that failed tests the release image" release pull_request failure "" success success success
+source_is "main tests the release image" release push skipped "" success success success
+source_is "a dispatched run tests the release image" release workflow_dispatch skipped "" success success success
+source_is "the release image needs no other kernel" release push skipped "" success failure success
+source_fails "a kernel that failed to build fails, naming its job" "Accessibility kernel.* ended failure" pull_request success false skipped failure success
+source_fails "a kernel job that was cancelled fails" "Accessibility kernel.* ended cancelled" pull_request success false skipped cancelled success
+source_fails "a failed Build tests fails, naming it" "Build tests.* ended failure" pull_request success false skipped success failure
+source_fails "a failed Build tests fails the release image too" "Build tests.* ended failure" push skipped "" success success failure
+source_fails "a release image that failed to build fails, naming its job" "Cluster image.* ended failure" pull_request success true failure success success
+source_fails "main never tests another image" "the release image was not built" push skipped "" skipped success success
+source_fails "main never does, whatever the answer" "the release image was not built" push success false skipped success success
+source_fails "a skip nothing asked for fails" "the release image was not built" pull_request success true skipped success success
+source_fails "a skip after a failed changes job fails" "the release image was not built" pull_request failure false skipped success success
+source_fails "a missing result fails" "Cluster image.* ended with no result" pull_request success false "" success success
+expect "cluster source: a missing argument fails" 1 "$ROOT/scripts/ci-cluster-source.sh" pull_request success false skipped success
+
+# ci-image-plugins.sh reads the Dockerfile's own list.
+"$ROOT/scripts/ci-image-plugins.sh" --list > "$WORK/image-plugins"
+has "image plugins: the Dockerfile's list is read" "$WORK/image-plugins" trovato_mail_postmark
+has "image plugins: to its last line" "$WORK/image-plugins" trovato_field_access_ref
+missing=$(while read -r p; do [ -f "$ROOT/plugins/$p/Cargo.toml" ] || echo "$p"; done < "$WORK/image-plugins")
+if [ -z "$missing" ]; then pass "image plugins: each is a crate under plugins/"; else fail "image plugins: each is a crate under plugins/: $missing"; fi
+printf 'FROM x AS builder\nRUN cargo build --release --bin trovato\n' > "$WORK/no-plugins"
+# Any other spelling of the build fails: a plugin passed over would be missing
+# from the test image alone.
+sed 's/-p goose /--package goose /' "$ROOT/Dockerfile" > "$WORK/plugins-long"
+sed 's/-p goose /-pgoose /' "$ROOT/Dockerfile" > "$WORK/plugins-joined"
+sed 's/-p goose /--package=goose /' "$ROOT/Dockerfile" > "$WORK/plugins-equals"
+sed 's/^RUN cargo build --target wasm32-wasip1/RUN cd . \&\& cargo build --target wasm32-wasip1/' "$ROOT/Dockerfile" > "$WORK/plugins-shell"
+{ cat "$ROOT/Dockerfile"; echo 'RUN cargo build --target=wasm32-wasip1 --release --workspace'; } > "$WORK/plugins-second"
+for f in long joined equals shell second; do
+  if cmp -s "$ROOT/Dockerfile" "$WORK/plugins-$f"; then fail "image plugins: the $f case changes the Dockerfile"; fi
+  expect "image plugins: a build spelled another way fails ($f)" 1 env DOCKERFILE="$WORK/plugins-$f" "$ROOT/scripts/ci-image-plugins.sh" --list
+done
+expect "image plugins: a Dockerfile with no such build fails" 1 env DOCKERFILE="$WORK/no-plugins" "$ROOT/scripts/ci-image-plugins.sh" --list
+
+# ci-cluster-image.sh, in a small repository of its own, with a stub docker
+# that keeps the directory given as the `builder` stage.
+CI="$WORK/cluster image"
+mkdir -p "$CI/repo/scripts" "$CI/repo/tests/theme-a11y/scripts" "$CI/repo/plugins/one/migrations" "$CI/repo/plugins/two" "$CI/bin" "$CI/made/debug"
+cp "$ROOT/scripts/ci-cluster-image.sh" "$ROOT/scripts/ci-image-plugins.sh" "$CI/repo/scripts/"
+cp "$ROOT/tests/theme-a11y/scripts/unpack-kernel.sh" "$CI/repo/tests/theme-a11y/scripts/"
+cat > "$CI/repo/Dockerfile" <<'DOCKER'
+FROM rust@sha256:1 AS builder
+RUN cargo build --target wasm32-wasip1 --release \
+    -p one \
+    -p two
+FROM debian@sha256:2 AS runtime-base
+FROM runtime-base
+DOCKER
+echo m > "$CI/repo/plugins/one/one.info.toml"; echo s > "$CI/repo/plugins/one/migrations/1.sql"; echo m > "$CI/repo/plugins/two/two.info.toml"
+printf 'target/\n*.wasm\n' > "$CI/repo/.gitignore"
+ci_git() { git -C "$CI/repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+ci_git init -q; ci_git add .; ci_git commit -q -m one
+cat > "$CI/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$STUB_LOG"
+[ "$1" = run ] && exit "${KERNEL_EXIT:-0}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in builder=*) cp -R "${1#builder=}/." "$STUB_KEPT" ;; esac
+  shift
+done
+STUB
+chmod +x "$CI/bin/docker"
+# handed_over <commit the kernel says> <plugin>...: the two archives.
+handed_over() {
+  local commit=$1 p; shift
+  rm -rf "$CI/kept" "$CI/log" "$CI/made/w" "$CI/repo/target"; mkdir -p "$CI/kept" "$CI/made/w"
+  : > "$CI/log"
+  printf '#!/bin/sh\n' > "$CI/made/debug/trovato"; chmod +x "$CI/made/debug/trovato"
+  echo "$commit" > "$CI/made/debug/trovato.commit"
+  tar -C "$CI/made/debug" -cf - trovato trovato.commit | zstd -q -f -o "$CI/kernel.tar.zst"
+  for p in "$@"; do echo "$p" > "$CI/made/w/$p.wasm"; done
+  (cd "$CI/made/w" && tar -cf "$CI/plugins.tar" -- *)
+}
+cluster_image() {
+  STUB_LOG="$CI/log" STUB_KEPT="$CI/kept" DOCKER="$CI/bin/docker" BASE_REGISTRY=mirror RUNTIME_BASE="${BASE:-ubuntu@sha256:3}" \
+    "$CI/repo/scripts/ci-cluster-image.sh" "$CI/kernel.tar.zst" "$CI/plugins.tar" x:local
+}
+# not_built: the case before stopped, saying `$1`, before it built an image.
+not_built() {
+  if grep -q "^::error::.*$1" "$WORK/out" && [ ! -s "$CI/log" ]; then pass "cluster image: and says so, building nothing"; else fail "cluster image: and says so, building nothing"; sed 's/^/     /' "$WORK/out" "$CI/log"; fi
+}
+here=$(ci_git rev-parse HEAD)
+handed_over "$here" one two
+expect "cluster image: this commit's kernel and plugins are assembled" 0 cluster_image
+kept="$CI/kept/usr/src/trovato"
+if [ -x "$kept/target/release/trovato" ] && [ -f "$kept/target/wasm32-wasip1/release/one.wasm" ] && [ -f "$kept/target/wasm32-wasip1/release/two.wasm" ] \
+  && [ -f "$kept/plugins/one/migrations/1.sql" ] && [ -f "$kept/plugins/two/two.info.toml" ]; then
+  pass "cluster image: laid out as the builder stage leaves them"
+else
+  fail "cluster image: laid out as the builder stage leaves them"; find "$CI/kept" | sed 's/^/     /'
+fi
+if grep -q -- "--build-context runtime-base=docker-image://ubuntu@sha256:3 " "$CI/log"; then pass "cluster image: on the base it is given"; else fail "cluster image: on the base it is given"; cat "$CI/log"; fi
+handed_over "$here" one two
+KERNEL_EXIT=1 expect "cluster image: a kernel that does not start fails" 1 cluster_image
+if grep -q '^::error::.*does not start' "$WORK/out"; then pass "cluster image: and says what to move"; else fail "cluster image: and says what to move"; fi
+handed_over 0123456789012345678901234567890123456789 one two
+expect "cluster image: a kernel from another commit fails" 1 cluster_image
+not_built "was built from 0123456789012345678901234567890123456789, not $here"
+handed_over "$here" one two; rm "$CI/kernel.tar.zst"
+expect "cluster image: a missing kernel fails" 1 cluster_image
+not_built "kernel.tar.zst is missing"
+handed_over "$here" one two; rm "$CI/plugins.tar"
+expect "cluster image: missing plugins fail" 1 cluster_image
+not_built "plugins.tar is missing"
+handed_over "$here" one
+expect "cluster image: a plugin the Dockerfile builds and the run did not fails" 1 cluster_image
+not_built "not the ones the Dockerfile builds"
+handed_over "$here" one two three
+expect "cluster image: a plugin the Dockerfile does not build fails" 1 cluster_image
+not_built "not the ones the Dockerfile builds"
+handed_over "$here" one two
+BASE=ubuntu:26.04 expect "cluster image: a base with no digest fails" 1 cluster_image
+not_built "not pinned by digest"
+sed 's/ AS builder$/ AS build/' "$CI/repo/Dockerfile" > "$CI/renamed"; cp "$CI/renamed" "$CI/repo/Dockerfile"
+expect "cluster image: a Dockerfile whose builder stage was renamed fails" 1 cluster_image
+not_built "no stage named builder"
+
+# ── ci-pack-prebuilt.sh's extra files (B575by) ───────────────────────────────
+mkdir -p "$WORK/pack/t"; echo x > "$WORK/pack/t/exe"; echo j > "$WORK/pack/t/a.json"
+pack() { (cd "$WORK/pack" && echo "test p t $PWD/t/exe $PWD" > t/m.txt && "$ROOT/scripts/ci-pack-prebuilt.sh" t/m.txt "$WORK/pack/out.tar.zst" "$@" && zstd -d -q -c out.tar.zst | tar -tf - > "$WORK/packed"); }
+expect "pack: a manifest's programs and an extra file are packed" 0 pack t/a.json
+has "pack: the extra file is in it" "$WORK/packed" t/a.json
+has "pack: and the program" "$WORK/packed" t/exe
+expect "pack: a missing extra file fails" 1 pack t/no.json
+
+# ── the Rollback job (B575by) ────────────────────────────────────────────────
+# ci-rollback-test.sh against a stand-in for the bundle: it must be run on the
+# one test by its exact name, and pass only with the evidence in its output.
+RB="$WORK/rollback"
+mkdir -p "$RB/kernel"
+cat > "$RB/bundle" <<'STUB'
+#!/usr/bin/env bash
+echo "$* in $PWD" > "$RB_ARGS"
+cat "$RB_SAYS"
+exit "${RB_EXIT:-0}"
+STUB
+chmod +x "$RB/bundle"
+printf 'bundle %s\nmodule other_test /no/such\nmodule zero_downtime_test %s\n' "$RB/bundle" "$RB/bundle" > "$RB/manifest"
+rollback() { # rollback <what the test prints>
+  printf '%s\n' "$1" > "$RB/says"
+  RB_ARGS="$RB/args" RB_SAYS="$RB/says" KERNEL_DIR="$RB/kernel" TROVATO_PREVIOUS_BIN="${PREVIOUS:-$RB/bundle}" \
+    "$ROOT/scripts/ci-rollback-test.sh" "${MANIFEST:-$RB/manifest}" "$RB/log"
+}
+expect "rollback: the previous kernel serving and logging in passes" 0 rollback "previous binary: POST /user/login/json -> 200"
+has "rollback: the one test ran, by its exact name, in the kernel's directory" "$RB/args" "--exact zero_downtime_test::previous_release_serves_on_this_schema --nocapture in $(cd "$RB/kernel" && pwd)"
+expect "rollback: its refusal of a newer incompatible schema passes" 0 rollback "previous binary: refused the newer incompatible schema"
+expect "rollback: a log with no evidence line fails" 1 rollback "TROVATO_PREVIOUS_BIN not set; skipping the rollback smoke test
+test result: ok. 1 passed; 0 failed"
+if grep -q '^::error::.*without its evidence' "$WORK/out"; then pass "rollback: and says the evidence is missing"; else fail "rollback: and says the evidence is missing"; fi
+expect "rollback: a renamed test, which matches nothing, fails" 1 rollback "running 0 tests"
+expect "rollback: another answer to the login fails" 1 rollback "previous binary: POST /user/login/json -> 500"
+RB_EXIT=101 expect "rollback: a failed test fails, evidence or not" 1 rollback "previous binary: POST /user/login/json -> 200"
+PREVIOUS="$RB/none" expect "rollback: no previous kernel fails" 1 rollback "previous binary: POST /user/login/json -> 200"
+MANIFEST="$RB/none" expect "rollback: no manifest fails" 1 rollback "previous binary: POST /user/login/json -> 200"
+echo "module other_test $RB/bundle" > "$RB/manifest-without"
+MANIFEST="$RB/manifest-without" expect "rollback: a manifest without the target fails" 1 rollback "previous binary: POST /user/login/json -> 200"
+
+# ci-build-previous.sh: a cached kernel of the tree's commit is used as it is,
+# and anything else is built again.
+mkdir -p "$RB/bin" "$RB/tree"
+git -C "$RB/tree" init -q
+printf '[workspace.package]\nversion = "0.1.0"\n' > "$RB/tree/Cargo.toml"
+git -C "$RB/tree" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m one
+cat > "$RB/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$RB_LOG"
+[ -z "${CARGO_FAILS:-}" ] || exit 101
+mkdir -p "$CARGO_TARGET_DIR/debug"; printf '#!/bin/sh\necho trovato 0.1.0\n' > "$CARGO_TARGET_DIR/debug/trovato"; chmod +x "$CARGO_TARGET_DIR/debug/trovato"
+STUB
+printf '#!/bin/sh\necho "strip $*" >> "$RB_LOG"\n' > "$RB/bin/strip"
+chmod +x "$RB/bin/cargo" "$RB/bin/strip"
+previous() { : > "$RB/calls"; RB_LOG="$RB/calls" PATH="$RB/bin:$PATH" "$ROOT/scripts/ci-build-previous.sh" "$RB/tree" "$RB/out"; }
+expect "previous kernel: with nothing cached it is built" 0 previous
+has "previous kernel: by the job's own command" "$RB/calls" "cargo build -p trovato-kernel --bin trovato"
+has "previous kernel: and names its commit" "$RB/out/commit" "$(git -C "$RB/tree" rev-parse HEAD)"
+expect "previous kernel: a cached one is used" 0 previous
+if [ -s "$RB/calls" ]; then fail "previous kernel: and nothing is built"; else pass "previous kernel: and nothing is built"; fi
+printf '#!/bin/sh\necho trovato 0.2.0\n' > "$RB/out/trovato"
+expect "previous kernel: a cached program of another release, under the right commit, is not used" 0 previous
+has "previous kernel: it is built again" "$RB/calls" "cargo build -p trovato-kernel --bin trovato"
+expect "previous kernel: and what was built is" 0 "$RB/out/trovato"
+has "previous kernel: the release" "$WORK/out" "trovato 0.1.0"
+echo 0123 > "$RB/out/commit"
+expect "previous kernel: a cached one of another commit is built again" 0 previous
+has "previous kernel: from the tree" "$RB/calls" "cargo build -p trovato-kernel --bin trovato"
+rm "$RB/out/commit"
+CARGO_FAILS=1 expect "previous kernel: a failed build fails" 1 previous
+
 # ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
 # A failing unit part must not keep the shard's integration targets from
 # running, and either part failing fails the shard.
@@ -1750,14 +2423,18 @@ expect "coverage: a report that fails again fails, whatever lcov.info it leaves"
 # watchdog_stopped <dir>: the watchdog cases leave processes behind on purpose
 # and end them after each case. A run cut short between the two ends them here:
 # each is a `sleep` whose pid is in a file.
-watchdog_stopped() {
+watchdog_stopped() { wd_stopped "$1"; }
+watchdog_stuck_stopped() { wd_stopped "$1"; }
+wd_stopped() {
   local p
   for p in $(cat "$1"/wd/*.pid 2> /dev/null); do
     case "$(ps -o args= -p "$p" 2> /dev/null)" in ("sleep 6"*) kill -KILL "$p" 2> /dev/null || true ;; esac
   done
 }
 
-watchdog_cases() {
+# What the two watchdog groups share: the command they watch, and what checks it.
+# Two, because the cases nearly only wait and can do that at the same time.
+watchdog_fixtures() {
 # ── ci-watchdog.sh (B575f) ──────────────────────────────────────────────────
 # The Coverage step's wrapper: passes the command's output and exit status
 # through, notes each target's start and end, stops a command still running
@@ -1828,20 +2505,30 @@ guarded() {
   wait "$g"
 }
 wd() { "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" > "$WORK/wd/log" 2>&1; }
+}
+
+watchdog_cases() {
+watchdog_fixtures
 expect "watchdog: a passing command passes" 0 wd
 has "watchdog: its output passes through" "$WORK/wd/log" "test result: ok. 2 passed; 0 failed; finished in 0.01s"
 if grep -q '^\[watchdog .*\] start quick_test$' "$WORK/wd/log" && grep -q '^\[watchdog .*\] end quick_test (ok, [0-9]*s)$' "$WORK/wd/log"; then
   pass "watchdog: a target's start and end are logged"
 else fail "watchdog: a target's start and end are logged"; sed 's/^/     /' "$WORK/wd/log"; fi
 expect "watchdog: a failing command fails with its own status" 0 env RC=3 bash -c '"$0" "$1"; [ "$?" = 3 ]' "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd"
+# Ten seconds before the stop, not four: the command has to have got to its hang
+# by then, and on a runner busy with the other groups four were not enough (B575ca).
 expect "watchdog: a hung command is stopped before the limit" 0 env HANG=600 LEAVE=613 WATCHDOG_JOB_STARTED="$(date +%s)" \
-  WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
+  WATCHDOG_JOB_LIMIT=14 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
   "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
 if grep -q '^::error::the watchdog stopped this step 4 s before .*still running: target stuck_test' "$WORK/wd/log" \
   && grep -q '^\[watchdog\]   test stuck::waits has been running for over 60 seconds$' "$WORK/wd/log"; then
   pass "watchdog: and names the target and the slow test"
 else fail "watchdog: and names the target and the slow test"; sed 's/^/     /' "$WORK/wd/log"; fi
 expect "watchdog: and stops what the command left behind" 0 gone "$WORK/wd/leave.pid"
+}
+
+watchdog_stuck_cases() {
+watchdog_fixtures
 rm -f "$WORK/wd/same.pid" "$WORK/wd/own.pid"
 expect "watchdog: a command that exits on TERM is stopped" 0 guarded 120 env HANG=600 IGNORE=1 WATCHDOG_JOB_STARTED="$(date +%s)" \
   WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
@@ -2484,126 +3171,7 @@ temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::t
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
 }
 
-ci_tools_cases() {
-# ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
-# The cases are also the crate's unit tests (crates/ci-tools); here they run
-# through the binary, end to end. Built once, here, through
-# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
-# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
-
-# shellcheck source=scripts/ci-tools-bin.sh
-. "$ROOT/scripts/ci-tools-bin.sh"
-ci_tools_build
-reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
-reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
-expect "registries: the repository passes" 0 reg_bin
-expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
-expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
-expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
-expect "registries: a tagless one fails" 1 reg '        image: redis'
-expect "registries: library/ fails" 1 reg '        image: library/postgres:16'
-expect "registries: docker.io/ fails" 1 reg '        image: docker.io/library/postgres:16'
-expect "registries: index.docker.io fails" 1 reg '        image: index.docker.io/library/redis:7'
-expect "registries: a Docker Hub user image fails" 1 reg '        image: aquasec/trivy:0.76.2'
-expect "registries: a matrix entry fails" 1 reg '          - image: postgres:16'
-expect "registries: a job container fails" 1 reg '    container: node:20'
-expect "registries: a docker:// action fails" 1 reg '      - uses: docker://alpine:3.20'
-expect "registries: docker run fails" 1 reg '        run: docker run --rm -e A=b -v "$X":/x -p 1:2 postgres:16 psql'
-expect "registries: a continued docker run fails" 1 reg 'docker run --rm \
-  --name x \
-  redis:7 redis-server'
-expect "registries: docker pull fails" 1 reg 'if docker pull --quiet redis:7; then :; fi'
-expect "registries: docker container run fails" 1 reg 'docker container run -d redis:7'
-expect "registries: an IMAGE assignment fails" 1 reg 'TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"'
-expect "registries: docker.io text anywhere fails" 1 reg '        run: echo pulling docker.io/library/postgres:16'
-expect "registries: a build without BASE_REGISTRY fails" 1 reg '      - uses: docker/build-push-action@v6
-        with:
-          context: .'
-expect "registries: a build from Docker Hub fails" 1 reg '      - uses: docker/build-push-action@v6
-        with:
-          build-args: BASE_REGISTRY=docker.io/library'
-expect "registries: a build from the mirror passes" 0 reg '      - uses: docker/build-push-action@v6
-        with:
-          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
-      - run: true'
-expect "registries: a flow style image fails" 1 reg 'services: { redis: { image: redis:7 } }'
-expect "registries: a quoted key fails" 1 reg '  "image": "postgres:16"'
-expect "registries: a lower case *_image key fails" 1 reg '        pg_image: [postgres:16]'
-expect "registries: registry.hub.docker.com fails" 1 reg 'y: registry.hub.docker.com/library/redis:7'
-expect "registries: docker run after an assignment fails" 1 reg 'X=1 docker run redis:7'
-expect "registries: docker run under timeout fails" 1 reg 'timeout 60 docker run --rm redis:7'
-expect "registries: docker pull under nohup fails" 1 reg 'nohup docker pull redis:7'
-expect "registries: setup-buildx without a builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-      - run: true'
-expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: image=moby/buildkit:latest'
-expect "registries: a Docker Hub builder image outside the mirror fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: image=moby/buildkit:buildx-stable-1'
-expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver: docker'
-expect "registries: a value flag is not the image" 0 reg 'docker run --pids-limit 100 --rm public.ecr.aws/docker/library/redis:7'
-expect "registries: a Docker action Dockerfile passes" 0 reg '  image: Dockerfile'
-expect "registries: a second docker command on a line fails" 1 reg 'run: docker pull ghcr.io/example/app:1 && docker pull postgres:16'
-expect "registries: a block scalar image fails" 1 reg '    image: >-
-      postgres:16'
-expect "registries: a builder image in a driver-opts block fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: |
-            image=moby/buildkit:latest'
-expect "registries: an image named http... fails" 1 reg 'IMAGE=httpd:2.4'
-expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=https://example.com/a/b'
-expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
-expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
-expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
-expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg17'
-expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
-expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
-expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
-expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
-
-# ── ci-check-cache-env (B575an, B575az) ─────────────────────────────────────
-# The Flake gate's and Cluster's rust-cache steps see the CARGO and RUST
-# variables Build tests' does, or their key is one nothing saves. Each case
-# edits a copy of the real workflows with sed; one that changed nothing fails,
-# and so does one that fails for any reason but the finding it is for.
-
-# cache_env <name> <file> <sed expression> <finding>
-cache_env() {
-  local got=0
-  rm -rf "$WORK/cache-env"
-  mkdir -p "$WORK/cache-env/.github"
-  cp -R "$ROOT/.github/workflows" "$WORK/cache-env/.github/workflows"
-  cp "$ROOT/rust-toolchain.toml" "$WORK/cache-env/"
-  sed "$3" "$ROOT/$2" > "$WORK/cache-env/$2"
-  if cmp -s "$ROOT/$2" "$WORK/cache-env/$2"; then fail "cache env: $1: the edit changed nothing"; return; fi
-  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env" > "$WORK/out" 2>&1 || got=$?
-  if [ "$got" = 1 ] && grep -qF -- "$4" "$WORK/out"; then
-    pass "cache env: $1"
-  else
-    fail "cache env: $1 (exit $got, wanted 1 and: $4)"; sed 's/^/     /' "$WORK/out"
-  fi
-}
-gate_yml=.github/workflows/flake-gate.yml
-expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
-cache_env "the gate without RUST_TOOLCHAIN fails" "$gate_yml" '/^  RUST_TOOLCHAIN:/d' \
-  "variable RUST_TOOLCHAIN is not set for job flake-gate"
-cache_env "the gate with another toolchain fails" "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/' \
-  "variable RUST_TOOLCHAIN is \`1.0.0\` for job flake-gate"
-cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *toolchain:\) .*/\1 1.0.0/' \
-  "job flake-gate installs the toolchain \`1.0.0\`"
-cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
-  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for job flake-gate"
-cache_env "Cluster with another variable fails" .github/workflows/ci.yml "/^  cluster:/,/^  rollback:/s/^      RUST_LOG: warn$/      RUST_LOG: info/" \
-  "variable RUST_LOG is \`info\` for job cluster"
-cache_env "Cluster asking for a cache of its own fails" .github/workflows/ci.yml "/^  cluster:/,/^  rollback:/s/^          shared-key:/          key:/" \
-  "input shared-key is not set for job cluster"
-cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
-  "rust-toolchain.toml's channel is \`1.0.0\`"
-expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
-
+drills_cases() {
 # ── rotate-postmark-token.sh and run-drill.sh (BG16e) ────────────────────────
 # Against stand-ins that keep the shared mail secret in a file, and give each
 # site's Secret the stored token once it was told to sync.
@@ -2729,6 +3297,131 @@ awk '{ for (i = 1; i <= n; i++) if (index($0, want[i]) && !at[i]) at[i] = NR }
 expect "runbook: a site is restored, cleaned, and only then opened" 0 test ! -s "$WORK/replay/order"
 grep -oE '^\*\*[0-9]+\.' "$ROOT/docs/deployment/restore-runbook.md" | head -n 8 | tr -dc '0-9' > "$WORK/replay/steps"
 expect "runbook: no step of it is missing" 0 test "$(cat "$WORK/replay/steps")" = 12345678
+}
+
+ci_tools_cases() {
+# ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
+# The cases are also the crate's unit tests (crates/ci-tools); here they run
+# through the binary, end to end. Built once, here, through
+# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
+# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
+
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$ROOT/scripts/ci-tools-bin.sh"
+ci_tools_build
+reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
+reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
+expect "registries: the repository passes" 0 reg_bin
+expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
+expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
+expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
+expect "registries: a tagless one fails" 1 reg '        image: redis'
+expect "registries: library/ fails" 1 reg '        image: library/postgres:16'
+expect "registries: docker.io/ fails" 1 reg '        image: docker.io/library/postgres:16'
+expect "registries: index.docker.io fails" 1 reg '        image: index.docker.io/library/redis:7'
+expect "registries: a Docker Hub user image fails" 1 reg '        image: aquasec/trivy:0.76.2'
+expect "registries: a matrix entry fails" 1 reg '          - image: postgres:16'
+expect "registries: a job container fails" 1 reg '    container: node:20'
+expect "registries: a docker:// action fails" 1 reg '      - uses: docker://alpine:3.20'
+expect "registries: docker run fails" 1 reg '        run: docker run --rm -e A=b -v "$X":/x -p 1:2 postgres:16 psql'
+expect "registries: a continued docker run fails" 1 reg 'docker run --rm \
+  --name x \
+  redis:7 redis-server'
+expect "registries: docker pull fails" 1 reg 'if docker pull --quiet redis:7; then :; fi'
+expect "registries: docker container run fails" 1 reg 'docker container run -d redis:7'
+expect "registries: an IMAGE assignment fails" 1 reg 'TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"'
+expect "registries: docker.io text anywhere fails" 1 reg '        run: echo pulling docker.io/library/postgres:16'
+expect "registries: a build without BASE_REGISTRY fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          context: .'
+expect "registries: a build from Docker Hub fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=docker.io/library'
+expect "registries: a build from the mirror passes" 0 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+      - run: true'
+expect "registries: a flow style image fails" 1 reg 'services: { redis: { image: redis:7 } }'
+expect "registries: a quoted key fails" 1 reg '  "image": "postgres:16"'
+expect "registries: a lower case *_image key fails" 1 reg '        pg_image: [postgres:16]'
+expect "registries: registry.hub.docker.com fails" 1 reg 'y: registry.hub.docker.com/library/redis:7'
+expect "registries: docker run after an assignment fails" 1 reg 'X=1 docker run redis:7'
+expect "registries: docker run under timeout fails" 1 reg 'timeout 60 docker run --rm redis:7'
+expect "registries: docker pull under nohup fails" 1 reg 'nohup docker pull redis:7'
+expect "registries: setup-buildx without a builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+      - run: true'
+expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:latest'
+expect "registries: a Docker Hub builder image outside the mirror fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1'
+expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker'
+expect "registries: a value flag is not the image" 0 reg 'docker run --pids-limit 100 --rm public.ecr.aws/docker/library/redis:7'
+expect "registries: a Docker action Dockerfile passes" 0 reg '  image: Dockerfile'
+expect "registries: a second docker command on a line fails" 1 reg 'run: docker pull ghcr.io/example/app:1 && docker pull postgres:16'
+expect "registries: a block scalar image fails" 1 reg '    image: >-
+      postgres:16'
+expect "registries: a builder image in a driver-opts block fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=moby/buildkit:latest'
+expect "registries: an image named http... fails" 1 reg 'IMAGE=httpd:2.4'
+expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=https://example.com/a/b'
+expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
+expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
+expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
+expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg17'
+expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
+expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
+expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
+expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
+
+# ── flake-gate --manifest-from with no git repository (B575by) ───────────────
+# As in the self hosted Build tests job, whose tree is a copy without .git.
+echo '{"reason":"compiler-artifact","manifest_path":"'"$ROOT"'/crates/kernel/Cargo.toml","package_id":"path+file://'"$ROOT"'/crates/kernel#trovato-kernel@0.1.0","target":{"kind":["test"],"name":"cluster_test"},"profile":{"test":true},"executable":"/t/cluster_test-1"}' > "$WORK/cargo.json"
+no_git_manifest() { (cd "${1:-$ROOT}" && GIT_DIR="$WORK/no-such-repository" "$FLAKE_GATE" --manifest-from "$WORK/cargo.json"); }
+expect "manifest: written from the checkout's root with no git repository" 0 no_git_manifest
+has "manifest: and names the test and its package's directory" "$WORK/out" "test trovato-kernel cluster_test /t/cluster_test-1 $ROOT/crates/kernel"
+expect "manifest: from a directory that is no checkout it fails" 1 no_git_manifest "$WORK"
+
+# ── ci-check-cache-env (B575an, B575az) ─────────────────────────────────────
+# The Flake gate's rust-cache step sees the CARGO and RUST
+# variables Build tests' does, or its key is one nothing saves. Each case
+# edits a copy of the real workflows with sed; one that changed nothing fails,
+# and so does one that fails for any reason but the finding it is for.
+
+# cache_env <name> <file> <sed expression> <finding>
+cache_env() {
+  local got=0
+  rm -rf "$WORK/cache-env"
+  mkdir -p "$WORK/cache-env/.github"
+  cp -R "$ROOT/.github/workflows" "$WORK/cache-env/.github/workflows"
+  cp "$ROOT/rust-toolchain.toml" "$WORK/cache-env/"
+  sed "$3" "$ROOT/$2" > "$WORK/cache-env/$2"
+  if cmp -s "$ROOT/$2" "$WORK/cache-env/$2"; then fail "cache env: $1: the edit changed nothing"; return; fi
+  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env" > "$WORK/out" 2>&1 || got=$?
+  if [ "$got" = 1 ] && grep -qF -- "$4" "$WORK/out"; then
+    pass "cache env: $1"
+  else
+    fail "cache env: $1 (exit $got, wanted 1 and: $4)"; sed 's/^/     /' "$WORK/out"
+  fi
+}
+gate_yml=.github/workflows/flake-gate.yml
+expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
+cache_env "the gate without RUST_TOOLCHAIN fails" "$gate_yml" '/^  RUST_TOOLCHAIN:/d' \
+  "variable RUST_TOOLCHAIN is not set for job flake-gate"
+cache_env "the gate with another toolchain fails" "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/' \
+  "variable RUST_TOOLCHAIN is \`1.0.0\` for job flake-gate"
+cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *toolchain:\) .*/\1 1.0.0/' \
+  "job flake-gate installs the toolchain \`1.0.0\`"
+cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
+  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for job flake-gate"
+cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
+  "rust-toolchain.toml's channel is \`1.0.0\`"
+expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
 
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
 # ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and
@@ -2922,6 +3615,14 @@ expect "shared files: no shared file changed, nothing built or run" 0 grep -q 'n
 expect "shared files: no shared file changed, no skip line" 1 grep -q 'shared files check .* skipped' "$WORK/sf.out"
 }
 
+# The hanging group of the small runner below leaves a process outside its tree.
+last_stopped() {
+  local p
+  for p in $(cat "$1"/groups/state/*.pid 2> /dev/null); do
+    case "$(ps -o args= -p "$p" 2> /dev/null)" in ("sleep 62"*) kill -KILL "$p" 2> /dev/null || true ;; esac
+  done
+}
+
 last_cases() {
 # ── case-groups.sh (B575bc) ─────────────────────────────────────────────────
 # The runner of this script's own groups, driven by a small one: a failed case
@@ -2933,7 +3634,7 @@ cat > "$WORK/groups/run" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 . "$ROOT/scripts/case-groups.sh"
-WORK="$G/work" FAILS=0
+WORK="$G/work" FAILS=0 TIMES="$G/times"
 mkdir "$WORK"
 trap finish EXIT
 trap 'exit 143' TERM
@@ -2953,7 +3654,17 @@ hang_cases() {
   wait
 }
 hang_stopped() { kill -KILL "$(cat "$G/left.pid")"; }
-for group in $1; do in_background "$group"; done
+# Alike but for the order they end in, which the files they wait for settle.
+first_cases() { while [ ! -e "$G/go" ]; do command sleep 0.1; done; echo "ok   first: a case"; }
+second_cases() { : > "$G/second"; echo "ok   second: a case"; }
+# What room does while it waits: each time, the groups it waits for.
+if [ -n "${ROOM:-}" ]; then
+  sleep() { printf '%s\n' "$BACKGROUND" | sed 's/:[0-9]*//g' >> "$G/waits"; command sleep "$@"; }
+fi
+for group in $1; do
+  [ -z "${ROOM:-}" ] || room "$ROOM"
+  in_background "$group"
+done
 if [ -n "${REST_FAILS:-}" ]; then while [ ! -e "$G/hangs" ]; do sleep 1; done; false; fi
 collect
 echo "$FAILS failed"
@@ -3007,6 +3718,83 @@ if [ "$rc" = 143 ]; then pass "groups: a run told to stop ends with that status"
 expect "groups: and all that its groups started has ended" 0 groups_wait groups_ended
 groups_clean
 expect "groups: and its directory is gone" 1 test -e "$WORK/groups/state/work"
+expect "groups: a group cut short is in the times by its start alone" 0 \
+  awk '$1 == "hang" { n++; if ($2 != "start" || $3 !~ /^[0-9]+$/) bad = 1 } END { exit !(n == 1 && !bad) }' "$WORK/groups/state/times"
+
+# room: a group waits for its place, and the times name each that ended.
+rm -rf "$WORK/groups/state" && mkdir "$WORK/groups/state"
+ROOM=1 G="$WORK/groups/state" ROOT="$ROOT" "$WORK/groups/run" "first second" > "$WORK/groups/log" 2>&1 & groups_pid=$!
+# The first cannot end before the file go is there, so once the runner has
+# waited, what it held back shows in the groups it waited for.
+expect "groups: with room for one the runner waits" 0 groups_wait test -s "$WORK/groups/state/waits"
+expect "groups: for the first, the second not started" 0 awk 'NR == 1 { exit $0 != " first" }' "$WORK/groups/state/waits"
+expect "groups: and no case of the second has run" 1 test -e "$WORK/groups/state/second"
+: > "$WORK/groups/state/go"
+expect "groups: and it runs once the first has ended" 0 wait "$groups_pid"
+expect "groups: with its cases printed after the first's" 0 before "$WORK/groups/log" "ok   first: a case" "ok   second: a case"
+if [ "$(sed 's/ [0-9]*$//' "$WORK/groups/state/times" | tr '\n' ' ')" = "first start first second start second " ]; then pass "groups: each group's seconds are written down"
+else fail "groups: each group's seconds are written down"; sed 's/^/     /' "$WORK/groups/state/times"; fi
+
+# slow_warning (B575ca), on times made up here: no real time is read.
+printf 'budget 12\nci_tools start 1000\nattribution-check-test.sh start 1100\nrecipe start 1140\nci_tools 71\nwatchdog 57\n' > "$WORK/times"
+expect "slow warning: it fails nothing" 0 slow_warning 200 "$WORK/times" 1200
+has "slow warning: it names the slowest groups, those still running by their time so far" "$WORK/out" "::warning title=The script tests are slow::They have run for 200 s and are not done. The slowest: attribution-check-test.sh 100 s (still running), ci_tools 71 s, recipe 60 s (still running). Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
+expect "slow warning: with no times written it still fails nothing" 0 slow_warning 200 "$WORK/no-such-times"
+if grep -q '^::warning .*They have run for 200 s' "$WORK/out"; then pass "slow warning: and still warns"; else fail "slow warning: and still warns"; sed 's/^/     /' "$WORK/out"; fi
+
+# ci-bash32-tests.sh (B575ca), with stand-ins for the scripts it runs. On Linux
+# /bin/bash is a newer one, so the copy goes without the line that refuses it.
+# A stand-in for sleep holds the wait for the warning, which is the only one that
+# long, until the test lets it go, so none of this reads real time.
+MAC="$WORK/mac"
+mkdir -p "$MAC/scripts" "$MAC/bin"
+cp "$ROOT/scripts/case-groups.sh" "$MAC/scripts/"
+grep -v "^bash -c 'case \"\$BASH_VERSION\"" "$ROOT/scripts/ci-bash32-tests.sh" > "$MAC/scripts/ci-bash32-tests.sh"
+printf '#!/bin/bash\n' > "$MAC/bin/cargo"
+cat > "$MAC/bin/sleep" <<'STUB'
+#!/bin/bash
+case "$1" in
+  (1[0-9][0-9] | 200) while [ ! -e "$MAC/passed" ]; do /bin/sleep 0.1; done ;;
+  (*) exec /bin/sleep "$@" ;;
+esac
+STUB
+chmod +x "$MAC/bin/cargo" "$MAC/bin/sleep"
+# What the Linux job runs, by the lines of its one step.
+unit_scripts=$(awk '
+  /^  [A-Za-z0-9_-]+:$/ { job = $1; step = 0 }
+  /^      - / { step = (job == "unit-tests:" && $0 == "      - name: Test the timing scripts") }
+  step && /^          \.\/scripts\/[a-z0-9-]+\.sh$/ { sub(/.*\//, ""); print }' "$ROOT/.github/workflows/ci.yml" | sort)
+for script in $unit_scripts; do
+  printf '#!/bin/bash\necho "%s" >> "$MAC/ran"\n' "$script" > "$MAC/scripts/$script"
+done
+# shellcheck disable=SC2016 # the stand-in's own
+echo 'while [ ! -e "$MAC/go" ]; do /bin/sleep 0.1; done; [ ! -e "$MAC/fails" ]' >> "$MAC/scripts/attribution-check-test.sh"
+mac_start() { # mac_start: a run of it, in mac/log
+  rm -f "$MAC/ran" "$MAC/go" "$MAC/passed"
+  MAC="$MAC" PATH="$MAC/bin:$PATH" /bin/bash "$MAC/scripts/ci-bash32-tests.sh" > "$MAC/log" 2>&1 & mac_pid=$!
+}
+mac_start
+expect "macOS bash: the last script runs" 0 groups_wait grep -qs attribution-check-test.sh "$MAC/ran"
+expect "macOS bash: no warning before the 200 s have passed" 1 grep '^::warning' "$MAC/log"
+: > "$MAC/passed"
+expect "macOS bash: then it comes while a script still runs, and names it" 0 groups_wait \
+  grep -qE '^::warning .*They have run for 200 s and are not done\. The slowest: .*attribution-check-test\.sh [0-9]+ s \(still running\)' "$MAC/log"
+expect "macOS bash: with the run going on" 0 kill -0 "$mac_pid"
+: > "$MAC/go"
+expect "macOS bash: and the warning fails nothing" 0 wait "$mac_pid"
+if [ -n "$unit_scripts" ] && [ "$unit_scripts" = "$(sort "$MAC/ran")" ]; then pass "macOS bash: it ran every test script Linux runs, once"
+else fail "macOS bash: it ran every test script Linux runs, once"; printf '     Linux: %s\n     macOS: %s\n' "$(tr "\n" " " <<< "$unit_scripts")" "$(sort "$MAC/ran" | tr "\n" " ")"; fi
+touch "$MAC/fails"
+mac_start
+: > "$MAC/go"
+expect "macOS bash: a failed script fails the run" 1 wait "$mac_pid"
+has "macOS bash: and is named" "$MAC/log" "FAIL attribution-check-test.sh failed"
+expect "macOS bash: a run done in time gives no warning" 1 grep '^::warning' "$MAC/log"
+mac_job() {
+  awk '/^  [A-Za-z0-9_-]+:$/ { job = $1 }
+    job == "macos-bash:" && $0 == "        run: exec /bin/bash ./scripts/ci-bash32-tests.sh" { n++ } END { exit n != 1 }' "$ROOT/.github/workflows/ci.yml"
+}
+expect "macOS bash: the job runs it" 0 mac_job
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
@@ -3095,6 +3883,7 @@ done
 case "$path" in
   (*/artifacts\?name=*) kind=artifacts ;;
   (*/attempts/*/jobs*) kind=jobs ;;
+  (*/runs/*/jobs*) kind=runjobs ;;
   (*/workflows/ci.yml/runs*) kind=runs ;;
   (*) kind=run ;;
 esac
@@ -3248,6 +4037,39 @@ echo "$READY" > "$WAIT_DIR/artifacts"
 expect "wait: --sha with two events finds the second's run" 0 wait_prebuilt --sha abc123 push,workflow_dispatch
 if [ "$(calls runs)" = 2 ] && [ "$(calls sleep)" = 0 ]; then pass "wait: asking both on the first poll"; else fail "wait: asking both on the first poll ($(calls runs) runs calls, $(calls sleep) sleeps)"; fi
 has "wait: and writes that run's id" "$WAIT_DIR/output" "run_id=77"
+
+# On main a push's run is dropped when a newer commit arrives while it waits
+# (B575bv): a run dispatched on the commit is taken instead, and with none the
+# wait ends at once and says it was no test that failed.
+DROPPED='{"workflow_runs":[{"id":77,"conclusion":"cancelled"}]}'
+wait_scenario sha-dropped-dispatched
+echo "$DROPPED" > "$WAIT_DIR/runs.1"
+echo '{"workflow_runs":[{"id":88,"conclusion":null}]}' > "$WAIT_DIR/runs"
+echo "$READY" > "$WAIT_DIR/artifacts"
+expect "wait: --sha passes over a dropped push run for one dispatched on the commit" 0 wait_prebuilt --sha abc123 push,workflow_dispatch
+has "wait: and writes the dispatched run's id" "$WAIT_DIR/output" "run_id=88"
+
+wait_scenario sha-dropped
+echo "$DROPPED" > "$WAIT_DIR/runs.1"
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
+echo '{"total_count":0,"jobs":[]}' > "$WAIT_DIR/runjobs"
+echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
+dropped_rc=0
+wait_prebuilt --sha abc123 push,workflow_dispatch > "$WORK/out" 2>&1 || dropped_rc=$?
+if [ "$dropped_rc" = 3 ]; then pass "wait: --sha with the push run dropped and none dispatched exits 3"; else fail "wait: --sha with the push run dropped and none dispatched exits 3 ($dropped_rc)"; fi
+says "wait: and says no test failed" "::error::CI run 77 was cancelled, so nothing is run from its prebuilt-tests artifact. No test ran, so none failed: on main, a run that is waiting when a newer commit is pushed is dropped."
+says "wait: and how to give the commit a run" "dispatch CI on it (gh workflow run ci.yml --ref"
+if [ "$(calls sleep) $(calls artifacts)" = "0 0" ]; then pass "wait: at once, with no poll"; else fail "wait: at once, with no poll ($(calls sleep) sleeps, $(calls artifacts) artifact polls)"; fi
+
+# A push's run cancelled once it had jobs may have a failed test in it.
+wait_scenario sha-push-cancelled
+echo "$DROPPED" > "$WAIT_DIR/runs.1"
+echo '{"workflow_runs":[]}' > "$WAIT_DIR/runs"
+echo '{"total_count":46,"jobs":[{"name":"Test (shard 1/6)","conclusion":"failure"}]}' > "$WAIT_DIR/runjobs"
+echo '{"run_attempt":1,"conclusion":"cancelled"}' > "$WAIT_DIR/run"
+expect "wait: --sha with a push run cancelled after its jobs started fails" 1 wait_prebuilt --sha abc123 push,workflow_dispatch
+says "wait: and says it was cancelled" "::error::CI run 77 was cancelled"
+if grep -qiE "no test (ran|failed)" "$WORK/out"; then fail "wait: and does not say that no test failed"; else pass "wait: and does not say that no test failed"; fi
 
 # --or-build: the Flake gate's wait for the binaries other jobs built. An
 # artifact it cannot have is the gate's cue to build them, never an error.
@@ -3598,19 +4420,13 @@ not_logged "pin pr: does not touch merging" "pr merge"
 # On a machine without the pinned toolchain the first cargo command installs
 # it, and rustup cannot do that twice at a time.
 (cd "$ROOT" && cargo --version) > /dev/null
-# Three groups run beside the rest, which is most of what this script takes: the
-# watchdog (nearly all of it waiting), the recipe check and what needs the CI
-# tools built.
-in_background watchdog
-in_background recipe
-in_background ci_tools
-budget_cases
-report_ended
-deploy_cases
-report_ended
-local_script_cases
-report_ended
-last_cases
+# Every group runs beside others, the longest started first, five at a time: a
+# macOS runner has three cores, the two watchdog groups nearly only wait, and more
+# at once would stretch the seconds some cases allow a process.
+for group in watchdog watchdog_stuck ci_tools recipe deploy last one_pass run_again drills time_budgets workflow budget local_script; do
+  room 5
+  in_background "$group"
+done
 collect
 
 echo

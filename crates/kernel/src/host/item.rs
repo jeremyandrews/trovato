@@ -62,7 +62,9 @@ use super::{read_string_from_memory, write_string_to_memory};
 use std::sync::Arc;
 
 use crate::content::reentry::{self, WriteTooDeep};
-use crate::content::{InvalidFieldValues, ItemService, TranslationRefused, WriteDenied};
+use crate::content::{
+    AddressRefused, InvalidFieldValues, ItemService, TranslationRefused, WriteDenied,
+};
 use crate::models::{CreateItem, Item, Language, UpdateItem};
 use crate::plugin::{PluginState, WasmtimeExt};
 use crate::tap::UserContext;
@@ -174,6 +176,11 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
     {
         return host_errors::ERR_ITEM_CHANGED;
     }
+    match e.downcast_ref::<AddressRefused>() {
+        Some(AddressRefused::NotAPath) => return host_errors::ERR_ITEM_INVALID_FIELDS,
+        Some(AddressRefused::Taken) => return host_errors::ERR_ITEM_ADDRESS_TAKEN,
+        None => {}
+    }
     warn!(error = %e, "item-api write failed");
     host_errors::ERR_SQL_FAILED
 }
@@ -220,8 +227,12 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         return host_errors::ERR_ITEM_BACKGROUND_DENIED;
                     }
 
+                    // A translation is no item of its own to a plugin: its words
+                    // are `list-translations`'s.
                     let loaded = match Item::find_by_id(&pool, id).await {
-                        Ok(found) => found,
+                        Ok(found) => {
+                            found.filter(|i| i.kind != crate::content::kind::TRANSLATION_CODE)
+                        }
                         Err(e) => {
                             warn!(item_id = %id, error = %e, "get-item host function failed");
                             return host_errors::ERR_SQL_FAILED;
@@ -361,6 +372,30 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                         },
                     };
 
+                    // The address the item is to have, checked before anything is
+                    // written: a refused one leaves no item behind.
+                    let address = match parsed.get("address") {
+                        None => None,
+                        Some(value) => {
+                            let Some(requested) = value.as_str() else {
+                                return host_errors::ERR_PARAM_DESERIALIZE;
+                            };
+                            let stage = match (stage_id, existing_id) {
+                                (Some(stage), _) => stage,
+                                (None, None) => crate::models::stage::LIVE_STAGE_ID,
+                                (None, Some(id)) => match items.load(id).await {
+                                    Ok(Some(item)) => item.stage_id,
+                                    Ok(None) => crate::models::stage::LIVE_STAGE_ID,
+                                    Err(e) => return write_error_code(&e),
+                                },
+                            };
+                            match items.check_address(existing_id, stage, requested).await {
+                                Ok(address) => Some(address),
+                                Err(e) => return write_error_code(&e),
+                            }
+                        }
+                    };
+
                     let result = if let Some(id) = existing_id {
                         let update = UpdateItem {
                             author_id: None,
@@ -450,6 +485,15 @@ pub fn register_item_functions(linker: &mut Linker<PluginState>) -> Result<()> {
                             None => Ok(Some(item)),
                         },
                         other => other,
+                    };
+
+                    // Not part of the revision either: an address belongs to
+                    // the item's stage and language.
+                    let result = match (result, &address) {
+                        (Ok(Some(item)), Some(address)) => {
+                            items.set_address(&item, address).await.map(|()| Some(item))
+                        }
+                        (other, _) => other,
                     };
 
                     let json = match result {
@@ -872,8 +916,19 @@ fn empty_object() -> serde_json::Value {
 fn translation_error_code(e: &anyhow::Error) -> i32 {
     match e.downcast_ref::<TranslationRefused>() {
         Some(TranslationRefused::NoItem) => host_errors::ERR_ITEM_NOT_FOUND,
-        Some(TranslationRefused::Denied) => host_errors::ERR_ITEM_ACCESS_DENIED,
-        Some(TranslationRefused::Language) => host_errors::ERR_PARAM_DESERIALIZE,
+        Some(
+            TranslationRefused::Denied
+            | TranslationRefused::Comment
+            | TranslationRefused::Kind
+            | TranslationRefused::OfNoItem,
+        ) => host_errors::ERR_ITEM_ACCESS_DENIED,
+        Some(
+            TranslationRefused::Language
+            | TranslationRefused::OwnLanguage
+            | TranslationRefused::Title
+            | TranslationRefused::LongTitle
+            | TranslationRefused::Fields,
+        ) => host_errors::ERR_PARAM_DESERIALIZE,
         None => write_error_code(e),
     }
 }

@@ -41,6 +41,11 @@ AWS_ACCESS_KEY_ID="drill$(openssl rand -hex 8)"
 AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 24)"
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
 unset AWS_PROFILE AWS_SESSION_TOKEN
+# trovato is this throwaway server's superuser, and only what restores uses it:
+# pg_restore of a dump that has pgvector comments on the extension, which only the
+# extension's owner may, and restore-site.sh drops the extension with the schema
+# and has to create it again, which only a superuser may. The site itself connects
+# as the plain role drill_site.
 run --name "$ID-pg" --network-alias pg -e POSTGRES_USER=trovato -e POSTGRES_PASSWORD=trovato -e POSTGRES_DB=site -p 127.0.0.1::5432 "$POSTGRES_IMAGE"
 run --name "$ID-redis" --network-alias redis "$REDIS_IMAGE"
 port() { docker port "$ID-$1" "$2/tcp" | head -n 1 | sed 's/.*://'; }
@@ -70,6 +75,8 @@ wait_for() { # wait_for <what> <command...>
     echo "$what did not start" >&2; exit 1
 }
 wait_for postgres psql "$SITE_DB" -c 'SELECT 1'
+APP_ROLE=drill_site APP_PASSWORD=drill_site psql -Xq "$SITE_DB" -f "$HERE/../../../docker/postgres/init/10-roles.sql"
+DATABASE_URL="${SITE_DB/trovato:trovato@/drill_site:drill_site@}" "$HERE/../../../scripts/ci-database-role.sh" --check
 s3() { aws s3api --endpoint-url "$S3_ENDPOINT_URL" "$@"; }
 s3 create-bucket --bucket site-files >/dev/null
 s3 put-bucket-versioning --bucket site-files --versioning-configuration Status=Enabled
@@ -77,7 +84,7 @@ put() { printf '%s' "$2" >"$WORK/body"; s3 put-object --bucket site-files --key 
 put 2026/01/public.txt "public as it was"
 put 2026/01/private.txt "private as it was"
 
-site_env=(-e DATABASE_URL="postgres://trovato:trovato@pg:5432/site" -e REDIS_URL=redis://redis:6379 -e JWT_SECRET="$(openssl rand -hex 32)"
+site_env=(-e DATABASE_URL="postgres://drill_site:drill_site@pg:5432/site" -e REDIS_URL=redis://redis:6379 -e JWT_SECRET="$(openssl rand -hex 32)"
     -e FILE_STORAGE=s3 -e S3_BUCKET=site-files -e S3_REGION=us-east-1 -e S3_PREFIX=files -e S3_ENDPOINT=http://minio:9000 -e S3_ALLOW_HTTP=true
     -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e RUST_LOG=warn)
 trovato() { docker run --rm -i --network "$ID" --label "trovato.drilltest=$ID" "${site_env[@]}" -v "$WORK:/work:ro" "$IMAGE" ./trovato "$@"; }
@@ -189,12 +196,13 @@ holds 2026/02/later.txt >/dev/null && bad "a file uploaded since is still served
 docker exec "$ID-pg" createdb -U trovato copy
 docker exec -i "$ID-pg" pg_restore -U trovato -d copy --exit-on-error <"$WORK/site.dump"
 site_sql() { psql -XAtq "$SITE_DB" -v ON_ERROR_STOP=1 "$@"; }
-site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled'" -c "INSERT INTO erased_account (user_id) VALUES (gen_random_uuid())"
+site_sql -c "CREATE TABLE went_wrong (id int)" -c "UPDATE item SET title = 'spoiled' WHERE kind <> 6" -c "INSERT INTO erased_account (user_id) VALUES (gen_random_uuid())"
 back() {
     docker exec -i -e PGUSER=trovato -e PGPASSWORD=trovato -e LIVE_HOST=127.0.0.1 -e COPY_HOST=127.0.0.1 -e DB_NAME=site -e COPY_DB=copy -e SITE=site -e WANT_SITE="${WANT_SITE:-site}" \
         "$ID-pg" bash -s -- "$@" <"$HERE/restore-site.sh" >"$WORK/out" 2>&1
 }
-# The four items are the two pages and the media items of the two files they use.
+# The four items are the two pages and the media items of the two files they use:
+# the tiles of the standard menus are items too, and are left as they are.
 state() { site_sql -c "SELECT (SELECT count(*) FROM item WHERE title = 'spoiled'), to_regclass('went_wrong') IS NOT NULL, (SELECT count(*) FROM erased_account), (SELECT count(*) FROM mail_outbox WHERE status = 'queued')"; }
 if back replace "then"; then bad "restore-site.sh replaced data with no dump"; else ok "restore-site.sh changes nothing without a dump"; fi
 back dump && ok "it dumps the copy and the site" || { bad "the dump failed"; cat "$WORK/out"; }

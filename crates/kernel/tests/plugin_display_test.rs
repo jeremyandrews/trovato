@@ -366,9 +366,10 @@ async fn build_app() -> TestApp {
         if std::env::var_os("PLUGINS_DIR").is_none() {
             config.plugins_dirs = vec![common::project_root().join("plugins")];
         }
-        // Later on the search path wins: the temporary directory's copy of
+        // Later on the search path wins a name listed as an override: the temporary directory's copy of
         // the refusal fixture, with its definitions, is the one loaded.
         config.plugins_dirs.push(refusals);
+        config.plugin_overrides.push(REFUSALS.to_string());
     })
     .await;
     for plugin in [EXAMPLE, REFUSALS] {

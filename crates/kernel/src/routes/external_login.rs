@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use super::{
     account::{AccountRoute, Param},
-    auth::{SESSION_USER_ID, is_safe_destination, setup_session},
+    auth::{LoginError, SESSION_USER_ID, is_safe_destination},
+    sign_in::{self, Asked, By, Client, Decision},
 };
 use crate::{
     audit::{SecurityEvent, SecurityEventKind},
@@ -55,6 +56,10 @@ pub(super) struct Pending {
     expected: Option<Uuid>,
     deadline: i64,
     destination: String,
+    /// The account was matched by the identity's verified address and a
+    /// trusted provider, so the link holds only while the address is its own.
+    #[serde(default)]
+    by_email: bool,
 }
 
 fn random() -> String {
@@ -89,7 +94,7 @@ pub(super) struct Button {
 }
 
 pub(super) async fn buttons(state: &AppState) -> Result<Vec<Button>> {
-    if !state.is_plugin_enabled("trovato_oidc_login") {
+    if !state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN) {
         return Ok(Vec::new());
     }
     let rows = sqlx::query_as::<_, (String, serde_json::Value)>(
@@ -140,6 +145,11 @@ pub(super) async fn failure(state: &AppState, ip: &str) -> Response {
                 .detail("method", "external"),
         )
         .await;
+    not_completed()
+}
+
+/// The answer to an external sign in that failed.
+fn not_completed() -> Response {
     crate::error::AppError::with_status(
         axum::http::StatusCode::UNAUTHORIZED,
         "External sign in could not be completed.",
@@ -157,6 +167,8 @@ async fn start(
     let Ok(Query(query)) = query else {
         return failure(&state, &ip.0).await;
     };
+    // Another sign in starts: one that waited for its code is over.
+    sign_in::forget(&session).await;
     match begin(&state, &session, key, query.destination, None, &ip.0).await {
         Ok(url) => Redirect::to(&url).into_response(),
         Err(_) => failure(&state, &ip.0).await,
@@ -236,12 +248,23 @@ async fn callback(
     Path(key): Path<String>,
     query: Result<Query<Callback>, axum::extract::rejection::QueryRejection>,
     Extension(ip): Extension<ClientIp>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let Ok(Query(query)) = query else {
         return failure(&state, &ip.0).await;
     };
-    match finish(&state, &session, &key, query, &ip.0).await {
-        Ok(path) => Redirect::to(&path).into_response(),
+    let client = Client {
+        ip: &ip.0,
+        user_agent: super::auth::user_agent(&headers),
+    };
+    match finish(&state, &session, &key, query, client).await {
+        Ok(Finished::At(path)) => Redirect::to(&path).into_response(),
+        // `sign_in::decide` recorded it. The provider vouched for the person,
+        // so this is no failed attempt.
+        Ok(Finished::Refused(why)) => {
+            crate::error::AppError::forbidden(why.message()).into_response()
+        }
+        Ok(Finished::Recorded) => not_completed(),
         Err(_) => failure(&state, &ip.0).await,
     }
 }
@@ -273,13 +296,25 @@ fn match_account(
     Ok(Match::Register)
 }
 
+/// What a callback came to.
+enum Finished {
+    /// Go here next.
+    At(String),
+    /// The account signs in another way, or not on this server now, and is
+    /// told so.
+    Refused(LoginError),
+    /// The server failed, and `sign_in` recorded that: no failed attempt.
+    Recorded,
+}
+
 async fn finish(
     state: &AppState,
     session: &Session,
     key: &str,
     query: Callback,
-    ip: &str,
-) -> Result<String> {
+    client: Client<'_>,
+) -> Result<Finished> {
+    let ip = client.ip;
     ensure!(
         !query.state.is_empty()
             && session.get::<String>(BINDING).await?.as_deref() == Some(&query.state),
@@ -326,7 +361,7 @@ async fn finish(
             "account unavailable"
         );
         link(state.db(), key, &identity, user, None).await?;
-        return Ok("/user/linked-accounts".into());
+        return Ok(Finished::At("/user/linked-accounts".into()));
     }
     let linked: Option<Uuid> = sqlx::query_scalar(
         "SELECT user_id FROM external_identity
@@ -368,38 +403,54 @@ async fn finish(
                 && !is_blocked(state.db(), RuleType::Host, ip).await,
             "account unavailable"
         );
-        if linked.is_none() || identity.refresh_ciphertext.is_some() {
-            link(
-                state.db(),
-                key,
-                &identity,
-                id,
-                linked.is_none().then_some(identity.email.as_str()),
-            )
-            .await?;
-        }
-        setup_session(session, id, false)
-            .await
-            .map_err(|_| anyhow::anyhow!("session failed"))?;
-        super::webauthn::notify_stale_passkeys(state, session, id).await;
-        if state.users().record_login(&user).await.is_err() {
-            tracing::warn!("Failed to record external sign in");
-        }
-        let _ = state.lockout().clear_attempts(&user.name, ip).await;
-        let _ = state
-            .lockout()
-            .clear_attempts(&format!("external:{ip}"), ip)
-            .await;
-        state
-            .security_audit()
-            .emit(
-                SecurityEvent::new(SecurityEventKind::LoginSucceeded)
-                    .user(id)
-                    .ip(ip)
-                    .detail("method", "external"),
-            )
-            .await;
-        return Ok(pending.destination);
+        let asked = Asked {
+            destination: Some(pending.destination.clone()),
+            ..Asked::plain(By::External, &user)
+        };
+        let decided = match sign_in::decide(state, user, asked, client).await {
+            Ok(decided) => decided,
+            Err(e @ (LoginError::Unavailable | LoginError::PasskeyOnly(_))) => {
+                return Ok(Finished::Refused(e));
+            }
+            Err(_) => return Ok(Finished::Recorded),
+        };
+        let to_link = linked.is_none() || identity.refresh_ciphertext.is_some();
+        return match decided {
+            Decision::Cleared(cleared) => {
+                // Nor is it on a session held for a second factor: the next
+                // sign in from the provider, with the factor, links it.
+                if to_link && !cleared.is_held() {
+                    let matching = linked.is_none().then_some(identity.email.as_str());
+                    link(state.db(), key, &identity, id, matching).await?;
+                }
+                match sign_in::sign_in(state, session, *cleared, client).await {
+                    Ok(signed_in) => Ok(Finished::At(signed_in.destination)),
+                    Err(_) => Ok(Finished::Recorded),
+                }
+            }
+            // Linked by `complete_local` once the code is right: an identity
+            // is not tied to an account on half a sign in.
+            Decision::CodeNeeded(waiting) => {
+                clear_pending(session).await;
+                if to_link {
+                    let link_later = Pending {
+                        config_hash: hash,
+                        identity,
+                        provider: key.to_owned(),
+                        tenant: write_tenant(),
+                        expected: Some(id),
+                        deadline: chrono::Utc::now().timestamp() + 600,
+                        destination: pending.destination,
+                        by_email: linked.is_none(),
+                    };
+                    session.insert(PENDING, link_later).await?;
+                }
+                sign_in::wait(session, &waiting)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("session failed"))?;
+                Ok(Finished::At(sign_in::verify_url()))
+            }
+        };
     }
     let path = if matches!(decision, Match::ConfirmLocal(_)) {
         session
@@ -423,10 +474,11 @@ async fn finish(
                 expected: matched,
                 deadline: chrono::Utc::now().timestamp() + 600,
                 destination: pending.destination,
+                by_email: false,
             },
         )
         .await?;
-    Ok(path.into())
+    Ok(Finished::At(path.into()))
 }
 
 async fn link<'e>(
@@ -482,7 +534,7 @@ pub(super) async fn registration(state: &AppState, session: &Session) -> Result<
         .await?
         .context("missing registration")?;
     ensure!(
-        state.is_plugin_enabled("trovato_oidc_login")
+        state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN)
             && p.expected.is_none()
             && p.deadline >= chrono::Utc::now().timestamp()
             && p.tenant == write_tenant()
@@ -535,14 +587,15 @@ async fn complete_local(state: &AppState, session: &Session, id: Uuid) -> Result
         return Ok(None);
     }
     ensure!(
-        state.is_plugin_enabled("trovato_oidc_login"),
+        state.is_plugin_enabled(crate::plugin::names::OIDC_LOGIN),
         "plugin disabled"
     );
     ensure!(
         config(state, &p.provider).await?.1 == p.config_hash,
         "provider changed"
     );
-    link(state.db(), &p.provider, &p.identity, id, None).await?;
+    let matching_email = p.by_email.then_some(p.identity.email.as_str());
+    link(state.db(), &p.provider, &p.identity, id, matching_email).await?;
     Ok(Some(p.destination))
 }
 

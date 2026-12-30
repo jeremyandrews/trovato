@@ -245,6 +245,14 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // What the kernel and the plugins ship, by owner, kind, id and hash (S4).
+    TableEntry {
+        name: "catalogue_definition",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "category",
         kind: TableKind::Both,
@@ -583,12 +591,13 @@ pub const TABLES: &[TableEntry] = &[
         },
     },
     TableEntry {
-        name: "item_translation",
+        name: "item_tag_parent",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
-        violation: Some("V25"),
+        violation: None,
         lists: Lists {
-            plugin_site: true,
+            site_tagged: true,
+            kernel_written: true,
             ..Lists::NONE
         },
     },
@@ -1020,6 +1029,14 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // Where a site's copy of a network template came from (S4).
+    TableEntry {
+        name: "template_origin",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "tenant",
         kind: TableKind::Site,
@@ -1042,12 +1059,13 @@ pub const TABLES: &[TableEntry] = &[
         lists: Lists::NONE,
     },
     TableEntry {
-        name: "tile",
+        name: "tile_placement",
         kind: TableKind::Site,
         export: ExportKey::OwnTenantId,
-        violation: Some("V10"),
+        violation: None,
         lists: Lists {
             per_site: true,
+            kernel_written: true,
             ..Lists::NONE
         },
     },
@@ -1092,6 +1110,13 @@ pub const TABLES: &[TableEntry] = &[
     TableEntry {
         name: "tpa_notes",
         kind: TableKind::Fixture,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
+    TableEntry {
+        name: "trovato_release",
+        kind: TableKind::Operator,
         export: ExportKey::None,
         violation: None,
         lists: Lists::NONE,
@@ -1274,7 +1299,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "item_reference",
     "item_revision",
     "item_tag_index",
-    "item_translation",
+    "item_tag_parent",
     "item_unique",
     "lens_config",
     "locale_string",
@@ -1299,6 +1324,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "redirect",
     "roles",
     "role_permissions",
+    "template_origin",
     "scheduled_timer",
     "search_chunk",
     "search_daily",
@@ -1318,7 +1344,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "stage_published_revision",
     "stage_retired_copy_translation",
     "tenant_domain",
-    "tile",
+    "tile_placement",
     "tool_invocation",
     "tool_proposal",
     "url_alias",
@@ -1495,7 +1521,15 @@ mod tests {
         static SCAN: OnceLock<Scan> = OnceLock::new();
         SCAN.get_or_init(|| {
             let files: Vec<&str> = sources().iter().map(String::as_str).collect();
-            scan_sql(&files)
+            let (mut live, mut refs) = scan_sql(&files);
+            // A table the kernel replaced by a view stays one: the migrations
+            // of the plugin that made it, read after the kernel's, do nothing
+            // where the view is.
+            for view in crate::tenant_scope::PER_SITE_VIEWS {
+                live.remove(*view);
+                refs.remove(*view);
+            }
+            (live, refs)
         })
     }
 
@@ -1736,12 +1770,16 @@ mod tests {
         // `image_set` (plugin `trovato_image_styles`, B478h) is a site table
         // beside `image_style`, and so are the three OAuth tables beside
         // `oauth_client` (B419g); `menu` (BG100) is one
-        // beside `menu_link`; `write_probe` is an operator
-        // table; `ai_provider_key` (B607) is a both table. `file_reference`
-        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9.
-        assert_eq!(count(TableKind::Site), 90);
+        // beside `menu_link`; `write_probe` and `trovato_release` (B552) are
+        // operator tables; `ai_provider_key` (B607) is a both table. `file_reference`
+        // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9;
+        // `tile_placement` (BG15 part 14) is a site table, `tile` went with
+        // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
+        // `item_translation` is a view since BG167. S4 added `template_origin`
+        // (site) and `catalogue_definition` (operator).
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 19);
+        assert_eq!(count(TableKind::Operator), 21);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }

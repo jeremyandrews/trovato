@@ -284,7 +284,7 @@ pub const KERNEL_SPREAD_FILES: &[(&str, &str)] = kernel_spreads![
 /// The kernel's source.
 pub fn kernel_source() -> SpreadSource {
     SpreadSource {
-        origin: "kernel".to_string(),
+        origin: crate::plugin::names::KERNEL.to_string(),
         plugin: None,
         files: KERNEL_SPREAD_FILES
             .iter()

@@ -416,6 +416,7 @@ mod tests {
                 created: Some(created),
                 ..ItemMeta::default()
             },
+            media_read: false,
             files: HashMap::new(),
             comments: None,
             comment_mode: None,

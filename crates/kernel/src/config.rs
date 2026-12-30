@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::plugin::PluginPath;
+
 /// Default cache TTL in seconds (1 minute).
 const DEFAULT_CACHE_TTL: u64 = 60;
 
@@ -139,6 +141,13 @@ pub(crate) fn parse_bool_or(lookup: Lookup<'_>, name: &str, default: bool) -> bo
 /// Zero is rejected rather than honoured for every setting that uses this: a
 /// zero over-fetch factor, scan cap, or round cap would make the loop it bounds
 /// either infinite or unable to return a single row.
+pub(crate) fn parse_positive_u64_or(lookup: Lookup<'_>, name: &str, default: u64) -> u64 {
+    Some(parse_or(lookup, name, default))
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+/// As [`parse_positive_u64_or`], for a `u32`.
 pub(crate) fn parse_positive_or(lookup: Lookup<'_>, name: &str, default: u32) -> u32 {
     lookup(name)
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -160,10 +169,21 @@ impl crate::plugin::PluginConfig {
     /// - `PLUGIN_LIMIT_MEMORIES` (default 1) — memories per `Store`.
     /// - `PLUGIN_LIMIT_TABLES` (default 1) — tables per `Store`.
     /// - `PLUGIN_LIMIT_INSTANCES` (default 1) — instances per `Store`.
-    /// - `PLUGIN_ENABLE_FUEL` (default false) — opt-in fuel metering.
+    /// - `PLUGIN_ENABLE_FUEL` (default true): fuel metering.
     /// - `PLUGIN_FUEL_LIMIT` (default 10_000_000_000) — per-`Store` fuel budget.
+    ///   Zero reads as the default.
+    /// - `PLUGIN_BACKGROUND_FUEL_LIMIT`: the budget of a background tap. The
+    ///   default is 1_000_000_000 for each second of its deadline (so
+    ///   150_000_000_000), and never less than `PLUGIN_FUEL_LIMIT`.
     /// - `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` (default 150) — epoch budget for
     ///   a background tap, and so the longest a single queue job may burn CPU.
+    ///
+    /// A plugin's SQL (B365); zero is not a limit, so it reads as the default:
+    /// - `PLUGIN_LIMIT_QUERY_ROWS` (default 10000): rows one statement returns.
+    /// - `PLUGIN_LIMIT_QUERY_BYTES` (default 16 MiB): bytes one statement returns.
+    /// - `PLUGIN_LOCK_TIMEOUT_MS` (default 2000): the wait for a lock.
+    /// - `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` (default 1800): one statement
+    ///   of a plugin's migration.
     ///
     /// Every variable falls back to its documented default when unset or
     /// unparseable. The pool slab and the limiter memory cap are kept coherent at
@@ -187,6 +207,17 @@ impl crate::plugin::PluginConfig {
         let cfg_defaults = Self::default();
         let lim_defaults = ResourceLimits::default();
         let lookup: Lookup<'_> = &lookup;
+        let fuel_limit =
+            parse_positive_u64_or(lookup, "PLUGIN_FUEL_LIMIT", lim_defaults.fuel_limit);
+        // A site that gave its background taps more time, or every call more
+        // fuel, gets the fuel that goes with it.
+        let background_fuel = parse_or(
+            lookup,
+            "PLUGIN_BACKGROUND_TAP_DEADLINE_SECS",
+            lim_defaults.background_tap_epoch_deadline_secs,
+        )
+        .saturating_mul(1_000_000_000)
+        .max(fuel_limit);
         Self {
             max_instances: parse_or(lookup, "PLUGIN_MAX_INSTANCES", cfg_defaults.max_instances),
             max_memory_pages: parse_or(
@@ -213,7 +244,32 @@ impl crate::plugin::PluginConfig {
                     lim_defaults.max_instances,
                 ),
                 enable_fuel: parse_bool_or(lookup, "PLUGIN_ENABLE_FUEL", lim_defaults.enable_fuel),
-                fuel_limit: parse_or(lookup, "PLUGIN_FUEL_LIMIT", lim_defaults.fuel_limit),
+                fuel_limit,
+                background_fuel_limit: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_BACKGROUND_FUEL_LIMIT",
+                    background_fuel,
+                ),
+                query_max_rows: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_LIMIT_QUERY_ROWS",
+                    lim_defaults.query_max_rows,
+                ),
+                query_max_bytes: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_LIMIT_QUERY_BYTES",
+                    lim_defaults.query_max_bytes,
+                ),
+                query_lock_timeout_ms: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_LOCK_TIMEOUT_MS",
+                    lim_defaults.query_lock_timeout_ms,
+                ),
+                migration_statement_timeout_secs: parse_positive_u64_or(
+                    lookup,
+                    "PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS",
+                    lim_defaults.migration_statement_timeout_secs,
+                ),
                 background_tap_epoch_deadline_secs: parse_or(
                     lookup,
                     "PLUGIN_BACKGROUND_TAP_DEADLINE_SECS",
@@ -263,6 +319,11 @@ mod tests {
             ("PLUGIN_LIMIT_INSTANCES", "3"),
             ("PLUGIN_ENABLE_FUEL", "true"),
             ("PLUGIN_FUEL_LIMIT", "555"),
+            ("PLUGIN_BACKGROUND_FUEL_LIMIT", "556"),
+            ("PLUGIN_LIMIT_QUERY_ROWS", "8"),
+            ("PLUGIN_LIMIT_QUERY_BYTES", "9"),
+            ("PLUGIN_LOCK_TIMEOUT_MS", "10"),
+            ("PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS", "11"),
         ]);
         assert_eq!(config.max_instances, 42);
         assert_eq!(config.max_memory_pages, 128);
@@ -273,6 +334,11 @@ mod tests {
         assert_eq!(config.limits.max_instances, 3);
         assert!(config.limits.enable_fuel);
         assert_eq!(config.limits.fuel_limit, 555);
+        assert_eq!(config.limits.background_fuel_limit, 556);
+        assert_eq!(config.limits.query_max_rows, 8);
+        assert_eq!(config.limits.query_max_bytes, 9);
+        assert_eq!(config.limits.query_lock_timeout_ms, 10);
+        assert_eq!(config.limits.migration_statement_timeout_secs, 11);
     }
 
     /// Nothing configured yields the documented defaults.
@@ -290,8 +356,47 @@ mod tests {
         assert_eq!(config.limits.max_memories, 1);
         assert_eq!(config.limits.max_tables, 1);
         assert_eq!(config.limits.max_instances, 1);
-        assert!(!config.limits.enable_fuel);
+        assert!(config.limits.enable_fuel);
         assert_eq!(config.limits.fuel_limit, 10_000_000_000);
+        assert_eq!(config.limits.background_fuel_limit, 150_000_000_000);
+        assert_eq!(config.limits.query_max_rows, 10_000);
+        assert_eq!(config.limits.query_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(config.limits.query_lock_timeout_ms, 2_000);
+        assert_eq!(config.limits.migration_statement_timeout_secs, 1_800);
+    }
+
+    /// Background taps that were given more time, or a site that gave every
+    /// call more fuel, need no second setting.
+    #[test]
+    fn background_fuel_follows_the_deadline_and_the_fuel_of_a_call() {
+        let fuel = |vars: &[(&str, &str)]| from_map(vars).limits.background_fuel_limit;
+        let time = ("PLUGIN_BACKGROUND_TAP_DEADLINE_SECS", "1800");
+        assert_eq!(fuel(&[time]), 1_800_000_000_000);
+        assert_eq!(
+            fuel(&[("PLUGIN_FUEL_LIMIT", "500000000000")]),
+            500_000_000_000
+        );
+        assert_eq!(fuel(&[time, ("PLUGIN_BACKGROUND_FUEL_LIMIT", "7")]), 7);
+    }
+
+    /// PostgreSQL reads a timeout of zero as none, and zero rows would refuse
+    /// every answer: neither is a limit anyone meant.
+    #[test]
+    fn a_plugin_sql_limit_of_zero_is_the_default() {
+        let zero = from_map(&[
+            ("PLUGIN_LIMIT_QUERY_ROWS", "0"),
+            ("PLUGIN_LIMIT_QUERY_BYTES", "0"),
+            ("PLUGIN_LOCK_TIMEOUT_MS", "0"),
+            ("PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS", "0"),
+            ("PLUGIN_FUEL_LIMIT", "0"),
+            ("PLUGIN_BACKGROUND_FUEL_LIMIT", "0"),
+        ]);
+        assert_eq!(zero.limits.fuel_limit, 10_000_000_000);
+        assert_eq!(zero.limits.background_fuel_limit, 150_000_000_000);
+        assert_eq!(zero.limits.query_max_rows, 10_000);
+        assert_eq!(zero.limits.query_max_bytes, 16 * 1024 * 1024);
+        assert_eq!(zero.limits.query_lock_timeout_ms, 2_000);
+        assert_eq!(zero.limits.migration_statement_timeout_secs, 1_800);
     }
 
     /// The documented "unset *or unparseable*" fallback, which the old
@@ -593,8 +698,16 @@ pub struct Config {
     /// Multiple directories let an application ship its plugins from its own
     /// repository instead of copying build artifacts into the kernel tree,
     /// which is what an external app like Ritrovo needs in order to install
-    /// without a Trovato checkout. Later directories win on a name collision.
+    /// without a Trovato checkout. The first is the bundled directory: a name
+    /// that starts with `trovato_` or `test_` loads from it alone, and a name
+    /// held by two directories loads from neither, unless
+    /// [`Self::plugin_overrides`] lists it.
     pub plugins_dirs: Vec<PathBuf>,
+
+    /// The plugin names an operator lets a directory other than the bundled
+    /// one provide, also in place of another copy (`PLUGIN_OVERRIDES`,
+    /// default: none). See [`crate::plugin::discovery`].
+    pub plugin_overrides: Vec<String>,
 
     /// Path to uploads directory (default: ./uploads).
     pub uploads_dir: PathBuf,
@@ -926,6 +1039,14 @@ impl Settings<'_> {
         split_search_path_value((self.get_os)(name).as_deref(), default)
     }
 
+    /// Where plugins are looked for: `PLUGINS_DIR` and `PLUGIN_OVERRIDES`.
+    fn plugin_path(&self) -> PluginPath {
+        PluginPath::new(
+            self.search_path("PLUGINS_DIR", "./plugins"),
+            self.csv("PLUGIN_OVERRIDES", &[]),
+        )
+    }
+
     /// Resolve a comma-separated list, dropping empty entries.
     fn csv(&self, name: &str, default: &[&str]) -> Vec<String> {
         (self.get)(name)
@@ -1011,6 +1132,16 @@ pub(crate) fn cookie_secure_from(
         }
     }
     Ok(cookie_secure)
+}
+
+/// Where this process's environment says plugins are looked for, for a command
+/// that needs nothing else of the configuration.
+pub fn plugin_path_from_env() -> PluginPath {
+    Settings {
+        get: &env_lookup,
+        get_os: &env_os_lookup,
+    }
+    .plugin_path()
 }
 
 /// The environment lookup for path-valued settings. See [`env_lookup`].
@@ -1104,6 +1235,12 @@ impl Config {
         })
     }
 
+    /// Where plugins are looked for, with the names allowed outside the bundled
+    /// directory.
+    pub fn plugin_path(&self) -> PluginPath {
+        PluginPath::new(self.plugins_dirs.clone(), self.plugin_overrides.clone())
+    }
+
     /// Resolve the configuration from an arbitrary settings source.
     ///
     /// Holds every setting name and every documented default, so a test can
@@ -1136,7 +1273,10 @@ impl Config {
         // directories. Each is split on the platform path separator (`:` on
         // unix), so the historical single-directory value keeps parsing to a
         // one-element list and existing deployments are unaffected.
-        let plugins_dirs = settings.search_path("PLUGINS_DIR", "./plugins");
+        let PluginPath {
+            dirs: plugins_dirs,
+            overrides: plugin_overrides,
+        } = settings.plugin_path();
         let templates_dirs = settings.search_path("TEMPLATES_DIR", "./templates");
         let themes_dirs = settings.search_path("THEMES_DIR", "./themes");
         let static_dirs = settings.search_path("STATIC_DIR", "./static");
@@ -1452,6 +1592,7 @@ impl Config {
             redis_url,
             database_max_connections,
             plugins_dirs,
+            plugin_overrides,
             uploads_dir,
             files_url,
             file_storage,
@@ -2169,6 +2310,7 @@ mod config_tests {
         assert!(config.cors_allowed_origins.is_empty());
         assert_eq!(config.cookie_same_site, "strict");
         assert!(config.disabled_plugins.is_empty());
+        assert!(config.plugin_overrides.is_empty());
         assert_eq!(config.smtp_port, 587);
         assert_eq!(config.smtp_encryption, "starttls");
         assert_eq!(config.smtp_from_email, "noreply@localhost");
@@ -2410,12 +2552,15 @@ mod config_tests {
     fn comma_separated_lists_drop_blanks() {
         let config = with_db(&[
             ("DISABLED_PLUGINS", "trovato_blog, ,trovato_search,"),
+            ("PLUGIN_OVERRIDES", " ritrovo_importer,, notes "),
             ("LANGUAGE_NEGOTIATION_METHODS", "cookie , url_prefix"),
         ]);
         assert_eq!(
             config.disabled_plugins,
             vec!["trovato_blog", "trovato_search"]
         );
+        assert_eq!(config.plugin_overrides, vec!["ritrovo_importer", "notes"]);
+        assert_eq!(config.plugin_path().overrides, config.plugin_overrides);
         assert_eq!(
             config.language_negotiation_methods,
             vec!["cookie", "url_prefix"]

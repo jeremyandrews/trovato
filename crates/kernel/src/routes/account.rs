@@ -104,6 +104,8 @@ const TABLES: &[&[AccountRoute]] = &[
     super::user_delete::ACCOUNT_ROUTES,
     super::password_reset::ACCOUNT_ROUTES,
     super::webauthn::ACCOUNT_ROUTES,
+    super::two_factor::ACCOUNT_ROUTES,
+    super::sign_in::ACCOUNT_ROUTES,
     super::sessions::ACCOUNT_ROUTES,
     super::recovery::ACCOUNT_ROUTES,
     super::api_token::ACCOUNT_ROUTES,

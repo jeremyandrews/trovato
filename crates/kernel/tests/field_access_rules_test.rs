@@ -430,3 +430,130 @@ fn an_exposed_filter_on_a_limited_field_steers_nothing_without_the_grant() {
         assert_eq!(found, vec![1, 0]);
     });
 }
+
+/// The words of a translation are parts of fields. A listing that names one
+/// asks the rule of the field it is part of, in a column, a filter a reader
+/// fills in and a sort, as it asks for a path into the field; and one that
+/// names them all at once is refused.
+#[test]
+fn a_limited_fields_translated_words_are_limited_with_it() {
+    run_test(async {
+        use std::collections::HashMap;
+        use trovato_kernel::gather::{FilterValue, QueryContext, QueryDefinition, QueryDisplay};
+        let app = app();
+        let sfx = Uuid::now_v7().simple().to_string()[22..].to_string();
+        let name = format!("trip_link_{sfx}");
+        let types = app.state.content_types();
+        types
+            .create(
+                &name,
+                "Trip link",
+                None,
+                serde_json::json!({ "fields": [{ "field_name": "booking", "label": "Booking",
+                                                 "field_type": "Link" }] }),
+            )
+            .await
+            .expect("create type");
+        let (db, owned) = (app.db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item WHERE type = $1")
+                .bind(&owned)
+                .execute(&db)
+                .await
+                .ok();
+            let _ = ItemType::delete(&db, &owned).await;
+        });
+        let limits = FieldLimits {
+            view: true,
+            edit: false,
+        };
+        types
+            .set_field_limits(&name, &[("booking".into(), limits)])
+            .await
+            .expect("limit the field");
+        let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+        let input: trovato_kernel::models::CreateItem = serde_json::from_value(serde_json::json!({
+            "item_type": name, "title": "Day", "author_id": Uuid::nil(), "status": 1,
+            "stage_id": LIVE_STAGE_ID, "language": "en",
+            "fields": { "booking": { "uri": "/book", "title": "Book" } }
+        }))
+        .expect("an item");
+        let item = app.state.items().create(input, &admin).await.unwrap().id;
+        let words = serde_json::json!({ "booking": { "uri": "/book", "title": "Segreto" } });
+        app.state
+            .items()
+            .translate(item, "it", "Giorno", &words, &admin)
+            .await
+            .unwrap();
+
+        let display: QueryDisplay = serde_json::from_value(serde_json::json!({})).unwrap();
+        let context = |grant: bool| {
+            let mut perms = vec!["access content".to_string()];
+            if grant {
+                perms.push(permission("view", &name, "booking"));
+            }
+            let viewer = UserContext::authenticated(Uuid::now_v7(), perms);
+            QueryContext {
+                current_user_id: Some(viewer.id),
+                viewer: Some(viewer),
+                language: Some("it".to_string()),
+                ..Default::default()
+            }
+        };
+        let run = async |more: serde_json::Value, typed: HashMap<String, FilterValue>, grant| {
+            let mut definition = serde_json::json!({
+                "base_table": "item", "item_type": name, "stage_aware": true
+            });
+            definition
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let definition: QueryDefinition = serde_json::from_value(definition).unwrap();
+            app.state
+                .gather()
+                .execute_definition(
+                    &definition,
+                    &display,
+                    1,
+                    typed,
+                    LIVE_STAGE_ID,
+                    &context(grant),
+                )
+                .await
+        };
+        for path in ["fields._words.booking.title", "fields.booking.title"] {
+            let columns = serde_json::json!({ "fields": [
+                { "field_name": "title" }, { "field_name": path, "label": "shown" }
+            ]});
+            let filter = serde_json::json!({ "filters": [
+                { "field": path, "operator": "equals", "value": "", "exposed": true }
+            ]});
+            let typed = HashMap::from([(
+                path.to_string(),
+                FilterValue::String("matches nothing".to_string()),
+            )]);
+            for grant in [false, true] {
+                let rows = run(columns.clone(), HashMap::new(), grant).await.unwrap();
+                assert_eq!(rows.items[0]["title"], "Giorno");
+                let shown = rows.items[0].get("shown").and_then(|v| v.as_str());
+                assert_eq!(shown, grant.then_some("Segreto"), "{path}, {grant}");
+                let found = run(filter.clone(), typed.clone(), grant).await.unwrap();
+                assert_eq!(found.total, u64::from(!grant), "{path}, {grant}");
+            }
+        }
+        for all in [
+            serde_json::json!({ "fields": [{ "field_name": "fields._words" }] }),
+            serde_json::json!({ "sorts": [{ "field": "fields._words", "direction": "asc" }] }),
+            serde_json::json!({ "filters": [
+                { "field": "fields._words", "operator": "is_not_null", "value": "" }
+            ]}),
+        ] {
+            let refused = run(all.clone(), HashMap::new(), true).await;
+            let refused = refused.expect_err(&all.to_string());
+            assert!(
+                format!("{refused:#}").contains("every field"),
+                "{refused:#}"
+            );
+        }
+    });
+}

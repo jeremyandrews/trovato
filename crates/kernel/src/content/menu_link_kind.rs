@@ -31,7 +31,9 @@ use uuid::Uuid;
 use super::field_value;
 use super::field_values::{FieldValueError, InvalidFieldValues};
 use super::item_service::ItemService;
-use super::kind::{COMMENT_KIND, LiveOnly, MENU_LINK_CODE, MENU_LINK_KIND};
+use super::kind::{
+    COMMENT_KIND, LiveOnly, MENU_LINK_CODE, MENU_LINK_KIND, TRANSLATION_KIND, stands_alone,
+};
 use crate::models::menu::STANDARD_MENUS;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{CreateItem, Item};
@@ -139,7 +141,8 @@ impl std::fmt::Display for MenuLinkRefused {
 impl std::error::Error for MenuLinkRefused {}
 
 /// Refuse an item of `kind` written by a path that cannot say where it is: a
-/// comment, which is on a host, and a menu link, which is in a menu.
+/// comment, which is on a host, a menu link, which is in a menu, and a
+/// translation, which is of another item.
 ///
 /// # Errors
 ///
@@ -148,6 +151,7 @@ pub(crate) fn refuse_unplaced(kind: Option<&str>) -> Result<()> {
     match kind {
         Some(COMMENT_KIND) => Err(super::comment_kind::CommentRefused::NoHost.into()),
         Some(MENU_LINK_KIND) => Err(MenuLinkRefused::NoMenu.into()),
+        Some(TRANSLATION_KIND) => Err(super::item_service::TranslationRefused::OfNoItem.into()),
         _ => Ok(()),
     }
 }
@@ -372,7 +376,7 @@ impl ItemService {
             return match self.load(id).await {
                 // Neither has a page to lead to, and a link to a link would be
                 // decided by this very check.
-                Ok(Some(target)) if can_be_linked(target.kind) => {
+                Ok(Some(target)) if stands_alone(target.kind) => {
                     Box::pin(self.check_access(&target, "view", user))
                         .await
                         .unwrap_or(false)
@@ -414,19 +418,4 @@ impl ItemService {
                 .get(path)
                 .is_none_or(|source| self.path_is_open(source, user))
     }
-}
-
-/// [`can_be_linked`] for a row of a statement that calls `item` `alias`, a name
-/// written in code: the kinds as literals.
-pub(crate) fn linkable_predicate(alias: &str) -> String {
-    format!(
-        "{alias}.kind NOT IN ({}, {MENU_LINK_CODE})",
-        super::kind::COMMENT_CODE
-    )
-}
-
-/// Whether a link may lead to an item of `kind`: one that can have a page. A
-/// comment is read on its item, and a menu link in its menu.
-pub(crate) fn can_be_linked(kind: i16) -> bool {
-    kind != super::kind::COMMENT_CODE && kind != MENU_LINK_CODE
 }

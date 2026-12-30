@@ -45,6 +45,37 @@ Content-Type: application/json
 {"success": true, "message": "Login successful"}
 ```
 
+An account with two-factor authentication also sends `code`, the code its
+authenticator app shows or an unused recovery code:
+
+```json
+{"username": "admin", "password": "secret", "code": "123456"}
+```
+
+`code` is a string, since a code can start with a zero.
+
+Without one the answer is `401` with `"code": "second_factor_required"`, with a
+wrong or used one `401` with `"code": "second_factor_invalid"`. Neither signs
+anybody in. A wrong code counts toward the account's sign in lock.
+
+When one of the account's roles requires a second factor and the account has none, the
+answer is `200` and the session opens nothing yet:
+
+```json
+{
+  "success": true,
+  "message": "Login successful",
+  "required_action": "second_factor_setup_required",
+  "location": "/user/two-factor"
+}
+```
+
+When the password has expired too, that comes first: the answer has neither field, and every
+other request answers `403` until it is changed. After that, every other request of the
+session answers `403` with `"code": "second_factor_setup_required"` until a person has set one up at `location`. An
+account whose only second factor is a passkey answers `403` with
+`"code": "passkey_required"`: it signs in through `/user/webauthn/login/start`.
+
 The `Set-Cookie` header contains the session ID. Include `credentials: "include"`
 in fetch requests to send it cross-origin (requires specific CORS origins).
 
@@ -619,7 +650,9 @@ plans to publish nothing if there is any conflict.
 **Response (200):** a `StageReview`: `items`, `aliases`, `menu_links` and
 `deletions` (each entry with a `key` and an `outcome` of `publishes`,
 `removed` or `held_back`; each deletion with `takes_with_aliases` and
-`takes_with_menu_links`), `conflicts` (`code` of `cross_stage`,
+`takes_with_menu_links`; a new item's `translations` and a deletion's
+`takes_with_translations`, each with `id`, `language`, `title` and
+`revision_id`, left out when there are none), `conflicts` (`code` of `cross_stage`,
 `live_modified`, `missing_target` or `needed_by_skipped`, `entity_key`,
 `label`, `other_stage`,
 `live_changed_at`, `live_changed_by`, `choice`, `skip_keeps`,

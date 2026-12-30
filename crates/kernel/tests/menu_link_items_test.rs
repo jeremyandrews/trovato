@@ -960,7 +960,8 @@ fn a_link_that_cannot_be_is_refused_on_every_write_path() {
 }
 
 /// A translation's link is judged as the item's own is, by the translation
-/// form and by a config import.
+/// form and by a config import, where the field says it differs by language. In
+/// any other field a translation has the item's link, and no address of its own.
 #[test]
 fn a_translated_link_that_cannot_be_is_refused() {
     run_test(async {
@@ -988,6 +989,23 @@ fn a_translated_link_that_cannot_be_is_refused() {
             json!({ "target_item": target.id, "uri": "/about" }),
             to_item(Uuid::now_v7()),
         ];
+        for value in &bad {
+            let saved = translate(value.clone()).await.expect("saved without it");
+            assert_eq!(saved.fields, json!({}), "{value}");
+        }
+        app.state
+            .content_types()
+            .replace(
+                &site.post,
+                "BG15s post",
+                None,
+                json!({ "fields": [
+                    { "field_name": "field_link", "field_type": "Link", "label": "Link",
+                      "settings": { "translatable": true } },
+                ] }),
+            )
+            .await
+            .expect("let the link differ by language");
         for value in &bad {
             let errors = refused(translate(value.clone()).await);
             assert_eq!(errors[0].0, "field_link", "{value}: {errors:?}");
@@ -2035,6 +2053,7 @@ fn a_menu_with_a_link_item_is_not_deleted_or_renamed() {
 
 /// Wait until a statement holding `text` waits for a lock.
 async fn wait_for_a_lock(pool: &PgPool, text: &str) {
+    let mut watch = trovato_test_utils::login_role::activity_watcher(pool).await;
     for _ in 0..2_000 {
         let waiting: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
@@ -2042,7 +2061,7 @@ async fn wait_for_a_lock(pool: &PgPool, text: &str) {
              AND pid <> pg_backend_pid())",
         )
         .bind(text)
-        .fetch_one(pool)
+        .fetch_one(&mut watch)
         .await
         .expect("read who waits");
         if waiting {
@@ -2573,6 +2592,7 @@ fn generated_menu_links_are_the_same_for_one_seed() {
                 users: 2,
                 media: 0,
                 menu_links: 40,
+                tiles: 0,
                 seed: 5,
                 // Smaller than a branch, so a link's parent is in another batch.
                 batch: 7,

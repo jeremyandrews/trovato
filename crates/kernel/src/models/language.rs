@@ -29,6 +29,18 @@ pub struct Language {
     pub direction: String,
 }
 
+impl Language {
+    /// The site's languages by code: Spanish, not es. None when they cannot be
+    /// read, and a page then says the code.
+    pub async fn names(pool: &PgPool) -> std::collections::BTreeMap<String, String> {
+        let languages = Self::list_all(pool).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to load the languages' names");
+            Vec::new()
+        });
+        languages.into_iter().map(|l| (l.id, l.label)).collect()
+    }
+}
+
 /// Input for creating or updating a language.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateLanguage {
@@ -249,14 +261,23 @@ impl Language {
         }
 
         // Check for referencing items
-        let item_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM item WHERE language = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .context("failed to count items referencing language")?;
+        let (item_count, translations): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE kind <> 8), COUNT(*) FILTER (WHERE kind = 8) \
+             FROM item WHERE language = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .context("failed to count items referencing language")?;
 
         if item_count > 0 {
             anyhow::bail!("cannot delete language '{id}': {item_count} item(s) still reference it");
+        }
+        // Those taken off the site too: their words are kept.
+        if translations > 0 {
+            anyhow::bail!(
+                "cannot delete language '{id}': {translations} translation(s) are written in it"
+            );
         }
 
         // Check for referencing URL aliases

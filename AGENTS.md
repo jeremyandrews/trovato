@@ -50,9 +50,13 @@ Run `./scripts/ci-build-plugins.sh` once per checkout first:
 CI's Flake gate runs on the pull request; run `./scripts/flake-gate.sh --test <target> <test>` locally only to reproduce a failure CI reported, for that test alone.
 
 The full suite needs PostgreSQL and Redis (`docker compose up` starts both):
-`createdb trovato_test`, point `DATABASE_URL` at it, then `cargo test --all`.
+`docker compose exec postgres createdb -U trovato trovato_test`, point
+`DATABASE_URL` at it, then `cargo test --all`. The tests connect as a role that is
+not a superuser and must not need one
+([docs/docker-development.md](docs/docker-development.md#the-database-roles)).
 The database need not be fresh or migrated ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
-CI runs the integration targets in six shards with a database each, twice;
+CI runs the integration targets in six shards with a database each, twice on
+`main` and once on most pull requests;
 [docs/testing-ci.md](docs/testing-ci.md) says how.
 
 Refresh the generated facts below after changing what they list:
@@ -60,6 +64,16 @@ Refresh the generated facts below after changing what they list:
 ```sh
 UPDATE_AGENT_GUIDE=1 cargo test -p trovato-kernel --test agent_guide_test
 ```
+
+## Push once
+
+Each push to a branch with an open pull request cancels its running CI and starts
+another, on runners every pull request shares
+([CONTRIBUTING.md](CONTRIBUTING.md#push-once)). So:
+
+- run the checks your change touches locally, gather the fixes, and push once;
+- when CI is red, read every failure of the run before pushing a fix;
+- do not push only to save work.
 
 ## Adding a route or an admin screen
 
@@ -191,15 +205,15 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `trovato mail`: `limits`, `suppress`, `suppressed`, `unsuppress`
   - `trovato message`: `send`
   - `trovato migrate`
-  - `trovato plugin`: `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`, `site-tables`, `uninstall`
+  - `trovato plugin`: `check`, `disable`, `enable`, `install`, `list`, `migrate`, `new`, `policy`, `site-tables`, `uninstall`
   - `trovato queue-runner`: `disable`, `enable`, `show`
   - `trovato references`: `rebuild`
   - `trovato search`: `rebuild`
   - `trovato serve`
-  - `trovato site`: `create`, `disable`, `domain`, `enable`, `item`, `limits`, `member`, `plugin`, `role`, `static`
+  - `trovato site`: `adopt-template`, `catalogue`, `create`, `disable`, `domain`, `enable`, `item`, `limits`, `member`, `plugin`, `role`, `static`
   - `trovato stage`: `discard`, `list`, `prune-publishes`, `publish`, `publishes`, `review`, `undo`
   - `trovato theme`: `offer`, `set`
-  - `trovato user`: `create`, `replay-erasures`, `reset-password`, `role-add`, `role-remove`, `roles`, `unlock`
+  - `trovato user`: `create`, `replay-erasures`, `reset-password`, `reset-second-factor`, `role-add`, `role-remove`, `roles`, `unlock`
 - Host interfaces a manifest may list in `host_interfaces`, with their functions, from `crates/wit/kernel.wit`:
   - `ai-api`: `ai-request`
   - `cache-api`: `get`, `invalidate-tag`, `set`
@@ -207,7 +221,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `db`: `batch`, `delete`, `execute-raw`, `insert`, `insert-many`, `query-raw`, `search-index-enqueue`, `select`, `similarity-search`, `store-embedding`, `update`, `upsert`
   - `doc-convert`: `convert-file`
   - `geo`: `geocode`
-  - `group-api`: `add-relationship`, `group-directory`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
+  - `group-api`: `add-relationship`, `allows`, `group-directory`, `group-info`, `group-members`, `group-types`, `has-permission`, `is-member`, `member-roles`, `my-groups`, `remove-relationship`, `save-group-type`
   - `http`: `http-close`, `http-open`, `http-read`, `request`
   - `item-api`: `delete-item`, `delete-translation`, `get-item`, `list-translations`, `query-items`, `save-item`, `save-translation`, `search-items`, `visible-items`
   - `logging`: `log`
@@ -221,7 +235,8 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `timer`: `cancel`, `get`, `set`
   - `user-api`: `current-user-has-permission`, `current-user-id`, `find-user-by-name`, `find-users-by-name-prefix`, `load-users`
   - `variables`: `get`, `set`
-  - `vocabulary`: `create-owned`, `list-owned`
+  - `vocabulary`: `add-tag`, `create-owned`, `find-tags`, `list-owned`
+  - `vote`: `cast`, `retract`
 - Taps a plugin may export, from `crates/wit/kernel.wit` (the exported symbol is the snake case name): `tap-account-recovery`, `tap-admin-nav`, `tap-ai-request`, `tap-assistant-context`, `tap-assistant-scopes`, `tap-cache-purge`, `tap-categories-term-delete`, `tap-categories-term-insert`, `tap-categories-term-update`, `tap-chat-actions`, `tap-comment-access`, `tap-comment-delete`, `tap-comment-insert`, `tap-comment-update`, `tap-cron`, `tap-disable`, `tap-enable`, `tap-field-access`, `tap-field-kinds`, `tap-field-render`, `tap-field-validate`, `tap-form-ajax`, `tap-form-alter`, `tap-form-submit`, `tap-form-validate`, `tap-gather-extend`, `tap-group-relationship`, `tap-install`, `tap-item-access`, `tap-item-delete`, `tap-item-info`, `tap-item-insert`, `tap-item-presave`, `tap-item-update`, `tap-item-update-index`, `tap-item-view`, `tap-item-view-alter`, `tap-menu`, `tap-page`, `tap-perm`, `tap-preprocess-item`, `tap-queue-info`, `tap-queue-worker`, `tap-ranked-candidates`, `tap-slot-file-scan`, `tap-slot-geo-geocode`, `tap-slot-mail-transport`, `tap-slot-message-send`, `tap-slot-text-translate`, `tap-theme`, `tap-timer`, `tap-tool`, `tap-tools`, `tap-uninstall`, `tap-user-delete`, `tap-user-export`, `tap-user-login`, `tap-user-logout`, `tap-user-register`, `tap-user-update`, `tap-vocabulary-owner-access`, `tap-vote`
 - Manifest `[capabilities]` keys, from `PluginCapabilities` in `crates/kernel/src/plugin/info_parser.rs`: `ai_background`, `db_tables`, `host_interfaces`, `http_max_transfer`, `item_background`, `mail_addresses`, `mail_users`, `public_functions`, `raw_sql`, `site_tables`, `user_directory`
 - Plugin error codes, from `crates/plugin-sdk/src/host_errors.rs` (meanings in `docs/plugin-error-codes.md`):
@@ -232,11 +247,11 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `ERR_HTTP_TOO_MANY_HANDLES = -40`, `ERR_AI_OPERATION_UNSUPPORTED = -41`, `ERR_QUEUE_PUSH_REFUSED = -42`
   - `ERR_MAIL_NOT_CONFIGURED = -50`, `ERR_MAIL_NO_RECIPIENT = -51`, `ERR_MAIL_INVALID_REQUEST = -52`, `ERR_MAIL_ATTACHMENT_TOO_LARGE = -53`, `ERR_MAIL_SEND_FAILED = -54`, `ERR_MAIL_RATE_LIMITED = -55`, `ERR_MAIL_USERS_DENIED = -56`, `ERR_MAIL_RECIPIENT_UNAVAILABLE = -57`, `ERR_MAIL_OPTED_OUT = -58`, `ERR_MAIL_ADDRESS_DENIED = -59`
   - `ERR_ITEM_ACCESS_DENIED = -60`, `ERR_ITEM_BACKGROUND_DENIED = -61`, `ERR_ITEM_NOT_FOUND = -62`, `ERR_ITEM_WRITE_DEPTH = -63`, `ERR_ITEM_SERVICE_UNAVAILABLE = -64`, `ERR_ITEM_INVALID_FIELDS = -65`, `ERR_MAIL_ADDRESS_INVALID = -66`, `ERR_ITEM_SEARCH_IDS_TOO_MANY = -67`, `ERR_ITEM_VISIBLE_IDS_TOO_MANY = -68`, `ERR_ITEM_CHANGED = -69`
-  - `ERR_TEXT_FORMAT_NOT_PERMITTED = -70`, `ERR_TEXT_FORMAT_UNKNOWN = -71`, `ERR_TEXT_FORMAT_TOO_LARGE = -72`, `ERR_USER_DIRECTORY_DENIED = -73`, `ERR_USER_IDS_INVALID = -74`, `ERR_USER_IDS_TOO_MANY = -75`, `ERR_USER_NAME_INVALID = -76`, `ERR_USER_NAME_PREFIX_INVALID = -77`
-  - `ERR_QUERY_INVALID = -80`, `ERR_QUERY_BOUND = -81`, `ERR_DB_BATCH_TOO_LARGE = -82`, `ERR_CRYPTO_KEY_UNMAPPED = -83`, `ERR_CRYPTO_KEY_INVALID = -84`, `ERR_CRYPTO_JWT_INVALID_JSON = -85`, `ERR_CRYPTO_JWT_ALG_OVERRIDE = -86`, `ERR_DB_GUARD_UNMATCHED = -87`, `ERR_DB_CONSTRAINT = -88`
-  - `ERR_VOCABULARY_OWNER_UNDECLARED = -90`, `ERR_VOCABULARY_INVALID = -91`, `ERR_VOCABULARY_EXISTS = -92`, `ERR_TIMER_INVALID = -95`, `ERR_TIMER_PAYLOAD_TOO_LARGE = -96`, `ERR_TIMER_REPEAT_TOO_SHORT = -97`, `ERR_TIMER_LIMIT = -98`
+  - `ERR_TEXT_FORMAT_NOT_PERMITTED = -70`, `ERR_TEXT_FORMAT_UNKNOWN = -71`, `ERR_TEXT_FORMAT_TOO_LARGE = -72`, `ERR_USER_DIRECTORY_DENIED = -73`, `ERR_USER_IDS_INVALID = -74`, `ERR_USER_IDS_TOO_MANY = -75`, `ERR_USER_NAME_INVALID = -76`, `ERR_USER_NAME_PREFIX_INVALID = -77`, `ERR_ITEM_ADDRESS_TAKEN = -78`
+  - `ERR_QUERY_INVALID = -80`, `ERR_QUERY_BOUND = -81`, `ERR_DB_BATCH_TOO_LARGE = -82`, `ERR_CRYPTO_KEY_UNMAPPED = -83`, `ERR_CRYPTO_KEY_INVALID = -84`, `ERR_CRYPTO_JWT_INVALID_JSON = -85`, `ERR_CRYPTO_JWT_ALG_OVERRIDE = -86`, `ERR_DB_GUARD_UNMATCHED = -87`, `ERR_DB_CONSTRAINT = -88`, `ERR_DB_RESULT_TOO_LARGE = -89`
+  - `ERR_VOCABULARY_OWNER_UNDECLARED = -90`, `ERR_VOCABULARY_INVALID = -91`, `ERR_VOCABULARY_EXISTS = -92`, `ERR_VOCABULARY_DENIED = -93`, `ERR_VOCABULARY_NOT_FOUND = -94`, `ERR_TIMER_INVALID = -95`, `ERR_TIMER_PAYLOAD_TOO_LARGE = -96`, `ERR_TIMER_REPEAT_TOO_SHORT = -97`, `ERR_TIMER_LIMIT = -98`
   - `ERR_SDK_SERIALIZE = -100`, `ERR_SDK_UTF8 = -101`, `ERR_SDK_DESERIALIZE = -102`, `ERR_SDK_OUTPUT_BUFFER_EXCEEDED = -103`
-  - `ERR_GROUP_INVALID = -110`, `ERR_GROUP_NOT_FOUND = -111`, `ERR_GROUP_DENIED = -112`, `ERR_GROUP_CONFLICT = -113`, `ERR_GROUP_LIMIT = -114`
+  - `ERR_GROUP_INVALID = -110`, `ERR_GROUP_NOT_FOUND = -111`, `ERR_GROUP_DENIED = -112`, `ERR_GROUP_CONFLICT = -113`, `ERR_GROUP_LIMIT = -114`, `ERR_VOCABULARY_TAG_EXISTS = -115`, `ERR_VOTE_NOT_FOUND = -116`, `ERR_VOTE_DENIED = -117`, `ERR_VOTE_INVALID = -118`, `ERR_VOTE_RATE_LIMITED = -119`
   - `ERR_DOC_NOT_FOUND = -120`, `ERR_DOC_TOO_LARGE = -121`, `ERR_DOC_NEEDS_OCR = -122`, `ERR_DOC_MALFORMED = -123`, `ERR_DOC_UNSUPPORTED = -124`, `ERR_DOC_TIMED_OUT = -125`, `ERR_DOC_DENIED = -126`
   - `ERR_MESSAGE_NOT_CONFIGURED = -130`, `ERR_MESSAGE_INVALID_RECIPIENT = -131`, `ERR_MESSAGE_INVALID_BODY = -132`, `ERR_MESSAGE_DAILY_LIMIT = -133`, `ERR_MESSAGE_RECIPIENT_LIMIT = -134`, `ERR_MESSAGE_QUEUE_FAILED = -135`
 <!-- END GENERATED: agent facts -->

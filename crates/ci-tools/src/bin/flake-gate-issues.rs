@@ -1,6 +1,8 @@
 //! The daily flake gate run's issues: `flake-gate-issues --log GATE_LOG
 //! --run-url URL [--sha SHA] [--dry-run]`, run by the Flake gate workflow's
-//! scheduled run when it fails. Exit 0 when every issue was opened or
+//! scheduled run when it fails, and the nightly flake hunt's: `--hunt DIR
+//! --shards N` in place of `--log`, run by the CI workflow's scheduled run
+//! after the hunt's shards. Exit 0 when every issue was opened or
 //! commented on, 1 when `gh` failed, 2 on a bad argument. See
 //! `trovato_ci_tools::flake_gate::issues`.
 

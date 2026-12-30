@@ -2,8 +2,11 @@
 
 Status: design and part plan (BG15a). Part 1, the item reference index
 (BG15b), part 2, the media kind and the published image rule (BG15ca and
-BG15cb), and part 18, the menu link kind (BG15s), are built, and so is every
-other part marked **Built** below; the rest is not yet. Each part in
+BG15cb), part 13, the tile kind and its types (BG15n), part 14, tile
+placements and their conditions (BG15o), part 18, the menu link kind (BG15s),
+and part 23, an item's address as a value of its revision (BG15x), are built,
+and so is every other part marked **Built** below; the rest is not yet. Each
+part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
 generic field validation, row effects, aggregate store and Kind access step it
@@ -148,8 +151,9 @@ changed or were wrong are marked **changed**.
   be placed in two regions.
 - Tile types are fixed in kernel code (`render_tile_html` in
   `crates/kernel/src/services/tile.rs`): `custom_html`, `menu`,
-  `gather_query`, `language_switcher`, `user_login`, `search_form`, `chat`.
-  No plugin defines a tile type.
+  `gather_query`, `language_switcher`, `user_login`, `search_form`,
+  `section_menu` (B626, after this survey) and `chat`. No plugin defines a
+  tile type.
 - Visibility: `Tile::is_visible` and `path_matches` in
   `crates/kernel/src/models/tile.rs`, reading `paths`, `paths_exclude`,
   `roles`, `audience` and `item_types` out of untyped JSON on every call
@@ -227,9 +231,11 @@ changed or were wrong are marked **changed**.
 - **Changed**: nothing creates a redirect when an alias changes. The
   `trovato_redirects` manifest describes "automatic alias-change tracking",
   but the plugin implements only `tap_menu` and `tap_perm`.
-- Inside a stage (true): `UrlAliasService::set_for_item` and
-  `pathauto` write on `item.stage_id`, which for a Live item edited in a
-  stage is Live, so the stage edit changes the Live alias at once. Menu links
+- Inside a stage: **changed by BG15x** (part 23). Before it, a form or API
+  edit of a Live item in a stage wrote a stage row, but the old address kept
+  answering in the stage, a publish left it beside the new one, and the alias
+  screens changed Live from a stage. The address is now a value of the
+  revision ([Aliases](#aliases)). Menu links
   made in a stage are rows with that stage's id, moved to Live at publish by
   `UPDATE menu_link SET stage_id` (`stage/execute.rs`); a Live link edited from
   a stage's item form is edited in place.
@@ -678,17 +684,30 @@ per region.
   | Tile type | Renderer | Fields |
   |---|---|---|
   | `basic` (today `custom_html`) | `text` | `body` (TextLong with its text format) |
-  | `menu` | `menu` | `menu` (List of the site's menus), `depth` (Integer) |
-  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean) |
-  | `language_switcher` | `language_switcher` | `languages` (List of the network's languages; none for every one) |
+  | `menu` | `menu` | `menu` (Text, a menu's machine name), `display` (List of the standard and documentation displays) |
+  | `gather_query` | `gather` | `gather` (Text, a gather id), `items` (Integer, 1 to 50), `route_args` (Boolean), `hide_title_when_empty` (Boolean), `spread` and `row` (Text, the JSON of the display override), `offset` (Integer, 0 to 4294967295, the most a gather skips) |
+  | `language_switcher` | `language_switcher` | `languages` (Text, one value per language code; none for every one) |
   | `user_login` | `user_login` | none |
-  | `search_form` | `search_form` | none |
+  | `search_form` | `search_form` | `search_label`, `search_placeholder` (Text) |
+  | `section_menu` | `section_menu` | `max_level` (Integer, 2 or 3), `min_sections` (Integer, 1 to 50) |
   | `chat` | `chat` | none |
+
+  Every tile type also has `title_heading` (List: `h2`, `h3`, `h4`, `none`),
+  the heading its title is drawn in. As built (BG15n), each field holds one
+  key of today's `config`, so no tile loses a setting when it moves:
+  `body` holds `body` and `format`, `menu` holds `menu_name`, `gather` holds
+  `query_id`, `search_label` and `search_placeholder` hold `label` and
+  `placeholder`, and every other field holds the key of its own name. The
+  menu tile has no `depth`: no tile reads one on `main`. The lists of a
+  site's menus and of the network's languages are Text fields checked on
+  every write (`settings.tile_value`, `content::tile_kind::check_values`),
+  since a List field's choices are fixed in its definition.
 
   A site adds fields to any tile type and adds tile types on the `text`
   renderer (a "promo" tile with an image `Media` field, a link and a body),
-  whose template is `elements/tile--{type}.html` with the default
-  `elements/tile.html`. Renderers stay kernel code; a plugin tile renderer is
+  whose template is `elements/tile--{type}.html`, which reads the item's
+  own fields as `tile.fields`; with no template the filtered body is drawn
+  as it is, as a `custom_html` tile's is today. Renderers stay kernel code; a plugin tile renderer is
   not part of this plan (none exists today).
 - **Placement is config**, a narrow table exported as
   `tile_placement.<machine_name>.yml`:
@@ -697,8 +716,8 @@ per region.
   -- shape only
   CREATE TABLE tile_placement (
       id           UUID PRIMARY KEY,
-      tenant_id    UUID NOT NULL,
-      machine_name VARCHAR(64) NOT NULL,
+      tenant_id    UUID NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+      machine_name VARCHAR(128) NOT NULL,
       tile_id      UUID NOT NULL REFERENCES item(id) ON DELETE CASCADE,
       theme        VARCHAR(64) NOT NULL,   -- '' for every theme
       region       VARCHAR(64) NOT NULL,   -- a region machine name the theme declares; kept, not checked, so a placement outlives a theme switch
@@ -713,6 +732,16 @@ per region.
 
   At most 500 placements per site and theme (a save beyond is refused), which
   bounds the cold load below.
+  The empty theme counts as one theme of its own. As built (BG15o): the machine
+  name is 128 long, as a tile's is today, so every one fits; a placement's
+  tile is of the placement's site, which the save checks and the trigger
+  `tile_placement_of_its_site` holds whatever writes the row, and a placed
+  tile item cannot change its site, nor any tile item in a transaction that
+  keeps an old view of the database; and whoever may open the tile screens
+  where the request is may place tiles
+  (`services::tile_edit::permission_here`: `administer site tiles` on a hosted
+  site's own host, `administer site` elsewhere). There is no
+  `administer tiles`.
 
   A tile item may be placed any number of times, in any regions; editing the
   tile changes it everywhere it is placed. Placements are not staged: they are
@@ -735,6 +764,10 @@ per region.
   All present conditions must hold. `paths` and `paths_exclude` are judged
   together: shown when the page matches `paths` (or `paths` is empty) and does
   not match `paths_exclude`, which fixes today's early return.
+  An empty list is no rule, for every list. As built (BG15o,
+  `models::tile_conditions`): an unknown key is refused, a value the placement
+  holds already is never refused (a role deleted later stands in the way of no
+  other change), a text said twice in a list is stored once, and a stored row that cannot be read is not drawn.
 - **A path condition matches three forms of the page's address**: the alias
   the visitor asked for, the system path (`/item/{id}`, `/gather/{id}`), and
   the asked path without its language prefix (`/it/chi-siamo` is also
@@ -746,7 +779,13 @@ per region.
   `{a,b}` alternatives, `[abc]` and `[a-z]` classes, `\` escapes, matched
   against the whole path, case sensitively as today (the path a page passes
   is already the stored spelling, since the alias lookup redirects other
-  cases to it), after percent decoding. Each
+  cases to it), after percent decoding. The
+  grammar was built in part 14 (`models::tile_conditions::Glob`), because
+  part 15 rewrites stored rules into it: a pattern is at most 128 KiB
+  compiled, so a small one cannot make a huge one, and `[!a]`, `[^a]` and a
+  bracket or brace without its other half are refused. Until part 17 a page is
+  judged by the one path it passes, and each pattern is compiled the first time it
+  is judged and kept (part 15). From part 17 each
   pattern compiles to an anchored regular expression; every placement's
   patterns of one region are compiled into one `regex::RegexSet` (the kernel
   already depends on `regex`), so judging a page is one pass per region over
@@ -964,6 +1003,9 @@ setting come after this plan, on the storage BG15w leaves.
   language) on its Live branch, so an item whose alias the stage changed
   answers at the new alias in the stage and no longer at the old one. Index:
   `(item_id, language, stage_id)`. Live lookups are unchanged.
+  **As built** (part 23), the Live branch skips a Live row the stage holds a
+  deletion record of, which a stage save writes for the item's row when it
+  changes or removes the address; see part 23 for why.
 - **Publish makes it current**: in the publish transaction the stage's
   `url_alias` rows replace the items' Live rows (delete the Live row, move the
   stage row's `stage_id` to Live), and the old Live alias gets an automatic
@@ -1066,7 +1108,7 @@ The three rules:
 | Kind | View | Create | Update, delete |
 |---|---|---|---|
 | media | `administer media`, `access media overview` or `edit any media`, each for every media item of the site, published or not; own media for its signed in author; or **used by an item the viewer may view**, whatever the media's status (the any referencing rule of today's files, lifted to media) | `create media`; `administer media` | `edit own media` / `edit any media`, `delete own media` / `delete any media`, deletion subject to the usage refusal; `administer media` |
-| tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): `administer tiles` only, because the role and audience conditions live on the placement, not the item | `administer tiles` | `administer tiles` |
+| tile | when rendered: published, and the placement's conditions hold for the page and the viewer; anywhere else (the JSON API, MCP, `item-api.get-item`, a gather with `kinds: ["tile"]`): whoever may open the tile screens where the request is (`administer site tiles` on a hosted site's own host, `administer site` elsewhere), because the role and audience conditions live on the placement, not the item | the same people, who also place tiles | the same |
 | menu link | enabled, and the viewer may follow its target (today's `viewer_may_follow`); disabled links to the people who may change the site's menus | the people who may change the site's menus: `administer menus`, and on a hosted site `administer site menus` (`services::site_menu::permission_here`; the item form's menu settings keep their gate) | the same |
 
 The Lean model (`verification/Trovato/Access.lean`) gains the three rules with
@@ -1074,8 +1116,12 @@ a theorem that a media item is never visible to a viewer without
 `access media overview`, `edit any media` or `administer media` unless an item
 using it is visible to that viewer or the viewer is its author
 (`media_visible_only_if`, built in BG15e), and a theorem that a tile
-is never visible outside rendering without `administer tiles`; the
-differential test covers them.
+is never visible outside rendering without `administer tiles`
+(`tile_visible_only_if`, built in BG15n, where `administer tiles` is the one
+permission that opens the site's tile screens where the request is on `main`:
+`administer site tiles` on a hosted site's own host, `administer site`
+elsewhere, `tile_visible_only_with_the_permission_here`); the differential
+test covers them.
 
 Per read path:
 
@@ -1150,7 +1196,7 @@ on `kind` and built concurrently in `-- no-transaction` migrations.
 | Media use count | `item_aggregate` | one row | BG15j |
 | Delete check | `item_reference_published`; primary key with `stage_id` | Index Only Scan, Limit 1, twice | BG15j |
 | References of one item, on write | `item_reference_source` | Index Scan, the item's rows | BG15b |
-| Media of a page's `Media` fields | primary key of `item`, `file_managed (media_id)` | one statement for the page | BG15k |
+| Media of a page's `Media` fields | primary key of `item`, primary key of `file_managed` on the file id the source field holds, then `item_reference` primary key | one statement for the page's own fields or its rows; one more when items drawn through a reference lens have others | BG15k |
 | Tiles of a page, cold | `tile_placement_region`, then `item` primary key | two Index Scans; 0 statements warm | BG15r |
 | Tile library, 100,000 tiles | `(tenant_id, type, lower(title), id) WHERE kind = 6` | Index Scan with keyset, Limit 50 | BG15q |
 | Item delete cascades | `tile_placement_tile`, `redirect (target_item_id)`, `item_reference` primary key | Index Scans | BG15o, BG15w, BG15b |
@@ -1627,7 +1673,7 @@ store), BG11u (stages for non content kinds).
    delete and "used in" second.
    Waits on: BG15h, BG11h. Unblocks: image crop centre (with BG15m).
 
-10. **The Media field and its formatter (BG15k).**
+10. **The Media field and its formatter (BG15k).** **Built.**
     Scope: `FieldType::Media` (SDK addition) and `File` marked deprecated;
     its settings and the field UI offering it (and no longer offering `File`
     for new fields); `check_item` judging allowed types, site and
@@ -1643,6 +1689,44 @@ store), BG11u (stages for non content kinds).
     20 rows with media runs one media statement. Fails on `main`: no `Media`
     type.
     Waits on: BG15g. Unblocks: BG15l.
+    As built:
+    - The rule `shown_by_use` had is kept for a `Media` field. A media item that
+      is unpublished, not on Live or in a group is shown by no `Media` field to a
+      visitor, and its file is not served for that use, so the page and the file
+      route agree and a picture an editor hid does not come back. Who sees every
+      media item, and its author, see it on the page. The form marks such a
+      choice and a save warns of it.
+    - Uses by a `Media` field are not counted in `media_public_uses`, as those by
+      a `RecordReference` are not: the exact path decides them.
+    - The formatter is one look, `media`, the default of the field in every lens,
+      and `image`, the galleries, `file_table` and `media_player` take a `Media`
+      field too. It draws by what the media item holds, not through a lens of the
+      media type.
+    - `content::media_load` is the one read. It gives each media item the shape
+      of a file entry, keyed by the media item's id, so `referenced_files`, a
+      gather row's `files` and every image look read it. A listing's rows bring
+      what their gather read, and nothing is read twice. Items drawn through a
+      reference lens are known only once they are loaded, so media that only
+      they name take one more statement, however many such items there are, as
+      their files do.
+    - Nothing keeps the media of an item between requests: who may see one turns
+      on the viewer, the use and the stage. Each is a tag of the page, so a page
+      held by a cache is purged when it changes.
+    - A media item's own field limits hold on the page that shows it. One whose
+      source field the viewer may not see is skipped.
+    - An item's version in a stage that names a Live media item does not show it
+      to a reader who could not see it otherwise: the file route judges a Live
+      file by its Live uses alone. A file that waits on the stage shows there.
+    - A media item has no page, so the transcript is on the page that plays it,
+      in a closed `<details>` under the player that a link opens.
+    - No upload takes an audio or a video file yet, so a player draws only what
+      an import brought.
+    - What an item stores already is not judged again, so a media item deleted or
+      hidden since never blocks a save, also one that adds another.
+    - Imports, configuration imports and comments have no writer to ask, or no
+      form field: they are judged by kind, type and site alone.
+    - The widget is a select of the media chosen and the newest 50. BG15l
+      replaces it.
 
 11. **The picker without JavaScript (BG15l).**
     Scope: the widget's markup: the select of the chosen and the newest of
@@ -1679,7 +1763,7 @@ store), BG11u (stages for non content kinds).
 
 ### Tiles
 
-13. **Tile kind and tile types (BG15n).**
+13. **Tile kind and tile types (BG15n).** **Built.**
     Scope: kind 6; the seven tile types with their fields and renderers;
     `ItemService` for kind 6; the tile Kind rule (rendering and elsewhere);
     rendering a tile item as a new function beside today's;
@@ -1692,12 +1776,40 @@ store), BG11u (stages for non content kinds).
     are absent from BG11f's listings. Fails on `main`: no kind 6.
     **Split if needed**: the kind, its access rule and four tile types first;
     the other three types and `trovato generate` second.
+    As built, in one pull request, without the split: eight tile types, not
+    seven (`section_menu` came after this plan), with a field for every
+    config key a tile holds on `main` ([Shape](#shape)), each type naming its
+    renderer in `settings.tile.renderer` and `has_page` off. A type of one of
+    the eight names already there with another kind stops the migration with
+    a message naming it. `content::tile_kind` turns a tile item's fields into
+    the config a row of `tile` holds, and
+    `services::tile::render_tile_item_html` draws it through today's
+    renderers, so a tile item draws byte for byte what a tile of the same
+    config draws, old classes and template names included (`basic` is drawn
+    as `custom_html`); the machine name, id and region are the placement's
+    and are passed in. There is no `administer tiles`: outside rendering a
+    tile item is seen and changed by whoever may open the site's tile screens
+    where the request is, today: a holder of `administer site tiles` on a
+    hosted site's own host, of `administer site` elsewhere, read into the
+    access facts as `tile_permission` the way a menu link reads
+    `menu_permission` (`access::tile`, the SQL site rule, and the Lean
+    theorems `tile_visible_only_if` and
+    `tile_visible_only_with_the_permission_here`). A tile item's
+    translations are held to the same field checks as its own values. Values no constraint can judge (a text format
+    that exists, a spread that parses, a language code) are a field's
+    `settings.tile_value`, judged with the other field checks on every write
+    path. Tile items are Live only for now (`LiveOnly`, as every kind but
+    content), and `/item/{id}` answers 404 for one whoever asks. The Pagefind
+    export, the dashboard's own content and the unpublished count already
+    read `kind = 0` (BG11 part 5b). Publishing a tile item still needs `publish
+    content`, as for any item.
     Waits on: BG11b, BG11f, BG11g. Unblocks: BG15o.
 
-14. **Placement and typed conditions (BG15o).**
+14. **Placement and typed conditions (BG15o).** **Built.**
     Scope: `tile_placement` with its indexes and the 500 bound;
     `TileConditions` deserialized and validated on save; `paths` and
-    `paths_exclude` judged together; the `languages` condition; rendering
+    `paths_exclude` judged together; the `languages` condition; the full glob
+    grammar; rendering
     regions from placements as new functions.
     Migration: additive.
     Tests first: `crates/kernel/tests/tile_placement_test.rs`: one tile placed
@@ -1707,9 +1819,24 @@ store), BG11u (stages for non content kinds).
     the exclusion is ignored); a language condition; deleting the tile item
     deletes its placements (`EXPLAIN` of the cascade uses the index). Fails on
     `main`: no table.
+    As built: `models::tile_conditions`, `models::tile_placement` and
+    `services::tile_placement` (create, update, delete and list, each write in
+    the audit log and purging the site's edge cache tag), and
+    `TileService::render_placed_regions` beside `render_regions`, which reads
+    the placements of the page's regions, then the tiles of those whose
+    conditions hold with their renderers and translations: two statements
+    whatever their number, by weight and then the tile's own title, whatever the
+    page's language, as a tile's label orders it on `main`. The bound of
+    500 is counted under the lock a new tile's name takes. No page draws from
+    placements yet. `item.tenant_id` has no cascade, so whoever deletes a site
+    deletes its items first, and the placements go with them.
+    Compiling a pattern takes about 0.05 ms, and up to 1.5 ms for the
+    largest allowed. The most a site may store, 1,000 placements of 200
+    patterns for one theme, would take 10 seconds or more of a worker on every
+    page, so part 15 keeps the compiled patterns between pages.
     Waits on: BG15n. Unblocks: BG15p.
 
-15. **Tiles move (BG15p).**
+15. **Tiles move (BG15p).** **Built.**
     Scope: the `_incompatible_` move of [Upgrades](#upgrades); pages render
     from placements and tile items; `TileService` switched to tile items and
     placements behind its signatures, so the old tile admin keeps working
@@ -1723,6 +1850,41 @@ store), BG11u (stages for non content kinds).
     it; the old tile admin creates, edits and deletes a tile after the move.
     **Split if needed**: the migration and its test first; rendering from
     placements and the `TileService` switch second.
+    As built, in one pull request, without the split:
+    - **One id for three things.** A tile's id is its item's and its one
+      placement's, so `md5(site || ':main_menu')` still names the seeded tile.
+    - **`Tile` and `TileService` are a front.** A `Tile` is one placement with
+      its item, in the words of the screens, the tools and the files.
+      `models::tile_store` is the Rust half of the conversion the migration does
+      in SQL, and `tile_move_test` holds the two together: a file exported before
+      the move imports into what the move made. An edit changes the item, a
+      delete takes the placement, and the item when nothing else places it.
+    - **What a stored rule meant, it means.** Beside the escapes above: a rule
+      is percent decoded, since patterns are matched against the path decoded; a
+      rule holding a character an address has encoded (`/café`) matched no page
+      and is dropped; an empty `paths` or `roles` hid the tile everywhere and is
+      a placement that is not shown; `paths_exclude` beside `paths` was never
+      read and is dropped. Each is said.
+    - **What cannot be carried over** stops the move by name (rules that cannot
+      be read, over the bounds, an id an item has) or is kept and not shown (a
+      type nothing draws, a tile of another stage, a setting its renderer refused).
+      Two live tiles of one name in a site, which nothing forbade, become `name`
+      and `name_2`.
+    - **One statement for a page's tiles**, as before the move: the placements
+      drawn under the page's theme joined to their items, in the tile's own
+      words. `render_placed_regions` (part 14) stays for part 17, which brings
+      the translations.
+    - **Compiled patterns are kept between pages**, in the process
+      (`pattern_store::PatternStore`), keyed by the pattern's own text, so no
+      write has to clear them and two sites with one pattern share it. The store
+      holds up to 64 MiB of them, remembers a pattern that does not compile, and
+      drops single entries when it is full. A save keeps what its check
+      compiled, once it has committed. A page that spends more than 50 ms
+      compiling logs one warning, at most one in ten minutes for a site. The patterns
+      of fields (`content::constraints`) are in a store of their own of the
+      same kind.
+    - A site's tile items go with the site by a trigger on `tenant`, since
+      `item.tenant_id` has no cascade.
     Waits on: BG15o. Unblocks: BG15q, BG15r, BG15za.
 
 16. **The tile library, the placement screen and tile config (BG15q).**
@@ -1740,9 +1902,9 @@ store), BG11u (stages for non content kinds).
     config export and import second.
     Waits on: BG15p. Unblocks: nothing in this plan.
 
-17. **Three paths, compiled globs and the tile cache (BG15r).**
-    Scope: pages pass the alias, system path and unprefixed path; the full
-    glob grammar; one `RegexSet` per region; the tile cache with
+17. **Three paths, compiled sets and the tile cache (BG15r).**
+    Scope: pages pass the alias, system path and unprefixed path; one
+    `RegexSet` per region; the tile cache with
     `CacheKind::Tiles`; `performance_counts/` updated (statements and
     cache counters); `tile_render_count_test.rs`.
     Migration: none.
@@ -1891,6 +2053,53 @@ store), BG11u (stages for non content kinds).
     stage saves, the shadow, publish and discard second.
     Waits on: BG11e. Unblocks: BG15y, BG15z, per language aliases on the
     stage overlay.
+    **Built.** Migrations:
+    `20270102015808_incompatible_item_revision_alias.sql` and the index
+    `20270102020946_url_alias_item_index.sql` (concurrent). Tests:
+    `crates/kernel/tests/stage_alias_test.rs` and, for the upgrade,
+    `url_alias_revision_migration_test.rs`. As built:
+    - The address is written by `content::item_alias::write` in the save's
+      transaction, beside `apply_row_effects` and before the revision insert,
+      since the revision records it and revisions are immutable. A save that
+      keeps the address records it through `item_alias_value()` inside the
+      insert, so it adds no statement. The forms, the JSON API and the item
+      tools pass `url_alias` to the save instead of writing it afterwards.
+    - The claims are kept by triggers on `url_alias` (and on an item's
+      insert, for an alias written before its item), so every writer claims:
+      the forms, import, config import, the alias screens, `generate`, the
+      plugins' seed migrations and the stage code's moves alike. The claim
+      of an address goes when no row of its item holds it;
+      `release_unheld_with` leaves claims of item type `*` alone.
+    - The stage shadow is a deletion record of the item's Live row in the
+      stage (`stage_deletion`, `url_alias`), not a `NOT EXISTS` over the
+      stage's rows: one record says both "changed" (beside the stage's row)
+      and "removed" (alone), and the publish, discard, review and undo of
+      deletion records carry it out, drop it, list it and reverse it as they
+      do any other. The stage lookup is one statement over the stage's rows
+      and Live's, without the Live rows the stage removes; Live's lookup is
+      unchanged. An item's extra addresses are not recorded for removal, so
+      they keep answering in the stage and after the publish, except the one
+      the stage makes the item's address, which is hidden in the stage so the
+      publish makes way for the stage's row (and answers there again when the
+      stage moves off it). The stage's row and the record are the pending
+      revision's: a discard takes them with the revision and refuses either
+      alone, and a publish that skips the revision or the stage's address
+      keeps the Live row.
+    - A new item's automatic address is chosen in its own transaction, the
+      next free suffix taken in a savepoint. A Live update that keeps the
+      address follows the pattern in its own transaction too, so its
+      revision records the address it ends at; a revert to a revision that
+      recorded none keeps the current address, the pattern not applied. A
+      draft ahead of the published revision writes its address in the
+      draft's transaction, after the draft's checks.
+    - The alias screens, in a stage, refuse a change or a delete of an
+      item's address: a translation's is changed on Live, the item's own on
+      its form. A session stage that cannot be told, or an item that cannot
+      be read, refuses rather than writing Live.
+    - Where the upgrade left a stage row of one item at an address Live
+      gives another, the Live holder moving off it hands the claim to the
+      stage's row. The versions `keep_item_words` writes (a config import's,
+      the words repair's) record the address too.
 
 24. **Automatic redirects and pathauto on revisions (BG15y).**
     Scope: a redirect of `origin` 1 when a Live alias changes and at publish;

@@ -78,7 +78,7 @@ Without the header, the same address answers `<html lang="en" dir="ltr">`.
 
 **Verify:** The queue lists upcoming conferences with no translation, each row with start date, stage, language, a **Translate into it** link and an AI draft column.
 
-`[UI]` Use the id you found in Part 6 (`/admin/content`'s edit link); open `http://localhost:3000/admin/content/<that id>/translate/it`. In **Translation (it): EuroRust 2027**, fill in four boxes and leave the rest empty:
+`[UI]` Use the id you found in Part 6 (`/admin/content`'s edit link); open `http://localhost:3000/admin/content/<that id>/translate/it`. In **Translation (Italian): EuroRust 2027**, fill in four boxes and leave the rest empty:
 
 | Field | Value |
 | :- | :- |
@@ -92,7 +92,7 @@ The Summary's original shows as `{"format":"filtered_html","value":"Rust in Euro
 **Verify:**
 
 ```text
-Done: The it translation has been saved.
+Done: The Italian translation has been saved.
 ```
 
 `[UI]` Open <http://localhost:3000/it/conferences/eurorust-2027>.

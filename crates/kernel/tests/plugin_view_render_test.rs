@@ -356,3 +356,55 @@ fn the_decoder_unwraps_exactly_what_the_tap_macro_wraps() {
     assert_ne!(wire, fragment, "the wire form is the envelope");
     assert_eq!(decode_view_output(&wire), fragment);
 }
+
+/// A series longer than one read of the plugin's is counted whole, and each
+/// part has its neighbours, those on both sides of a read's end included
+/// (B365). Every part has the same time, so the order is the ids'.
+#[test]
+fn a_series_longer_than_one_read_is_counted_whole() {
+    serial(async {
+        let pool = fresh_pool().await;
+        let series = unique_series();
+        // Long titles, so that the whole series passes what one read can hold.
+        let mut ids: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO item (id, type, title, fields, status, author_id, stage_id, \
+                               created, changed, language) \
+             SELECT gen_random_uuid(), 'blog', repeat('界', 240) || n, $1, 1, $2, $3, $4, $4, 'en' \
+             FROM generate_series(1, 1001) AS n RETURNING id",
+        )
+        .bind(serde_json::json!({"field_series_title": series}))
+        .bind(any_user(&pool).await)
+        .bind(Uuid::parse_str(LIVE_STAGE).unwrap())
+        .bind(chrono::Utc::now().timestamp())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        ids.iter().copied().for_each(own);
+        ids.sort();
+
+        let items = item_service(&pool);
+        let user = UserContext::authenticated(any_user(&pool).await, vec!["access content".into()]);
+        for at in [0, 499, 500, 1000] {
+            let html = items
+                .load_for_view(ids[at], &user)
+                .await
+                .expect("load_for_view")
+                .expect("viewable")
+                .1
+                .join("");
+            assert!(
+                html.contains(&format!("Part {} of 1001", at + 1)),
+                "part {}: {html}",
+                at + 1
+            );
+            if at > 0 {
+                let before = format!(r#"rel="prev" href="/item/{}""#, ids[at - 1]);
+                assert!(html.contains(&before), "part {}: {html}", at + 1);
+            }
+            if at < 1000 {
+                let after = format!(r#"rel="next" href="/item/{}""#, ids[at + 1]);
+                assert!(html.contains(&after), "part {}: {html}", at + 1);
+            }
+        }
+    });
+}

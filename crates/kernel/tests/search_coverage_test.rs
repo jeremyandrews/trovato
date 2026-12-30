@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! Site search covers every published item by its title, every text field, and
 //! every published comment, and stays current when content goes away.
 //!

@@ -73,11 +73,21 @@ macro_rules! row_version {
     };
 }
 
+/// [`row_version!`] of a URL alias row: also without the item it names and the
+/// revision it indexes (BG15x), which follow from its `source` and from the
+/// item's saves. A row's version is what it was before they were added, so a
+/// deletion record or publish record made before the upgrade still matches.
+macro_rules! alias_row_version {
+    () => {
+        "md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created' - 'item_id' - 'revision_id')::text)"
+    };
+}
+
 /// The Live URL alias rows `$2` of site stage `$1`, with their versions.
 pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
     "SELECT t.id, ",
-    row_version!(),
-    " AS version, t.alias AS label, t.changed, t.tenant_id FROM url_alias t \
+    alias_row_version!(),
+    " AS version, t.alias AS label, t.changed, t.tenant_id, t.item_id AS item FROM url_alias t \
      WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
 
@@ -85,7 +95,7 @@ pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
 pub(crate) const LIVE_LINK_VERSIONS: &str = concat!(
     "SELECT t.id, ",
     row_version!(),
-    " AS version, t.title AS label, t.changed, t.tenant_id FROM menu_link t \
+    " AS version, t.title AS label, t.changed, t.tenant_id, NULL::uuid AS item FROM menu_link t \
      WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
 
@@ -258,6 +268,11 @@ pub(crate) fn items_before(review: &StageReview, entry: &ReviewEntry) -> Option<
             "item": item.id,
             "title": item.title,
             "after_revision": item.revision_id,
+            // What it takes to Live with it: a translation added or saved on
+            // Live since makes the undo's deletion of the item a conflict.
+            "after_translations": super::hosted::versions(
+                item.translations.iter().map(|t| (t.id, t.revision_id)),
+            ),
         })),
         ItemChange::Changed => Some(json!({
             "change": "changed",
@@ -276,7 +291,7 @@ async fn version_of(conn: &mut PgConnection, entity: &str, id: Uuid) -> Result<O
     let sql = if entity == URL_ALIAS {
         concat!(
             "SELECT ",
-            row_version!(),
+            alias_row_version!(),
             " FROM url_alias t WHERE t.id = $1"
         )
     } else {
@@ -391,7 +406,9 @@ impl Table {
 
 /// A deletion entry: the whole row of what went, and for an item what went
 /// with it (its revisions, the record of which were published from a stage,
-/// its translations, and the Live aliases and menu links its delete took).
+/// its translations with all of theirs, and the Live aliases and menu links its
+/// delete took). A record from before translations were items has their rows
+/// under `translations` instead of `translation_items`.
 pub(crate) async fn deletion_before(
     conn: &mut PgConnection,
     review: &StageReview,
@@ -423,24 +440,7 @@ pub(crate) async fn deletion_before(
             .fetch_all(&mut *conn)
             .await
             .context("failed to keep the deleted item's published revisions")?;
-            // Translations are a plugin's table, kept when it is installed.
-            let has_translations: bool =
-                sqlx::query_scalar("SELECT to_regclass('item_translation') IS NOT NULL")
-                    .fetch_one(&mut *conn)
-                    .await
-                    .context("failed to look for translations")?;
-            let translations: Vec<Value> = if has_translations {
-                sqlx::query_scalar(
-                    "SELECT to_jsonb(t) FROM item_translation t WHERE t.item_id = $1 \
-                     ORDER BY t.language",
-                )
-                .bind(id)
-                .fetch_all(&mut *conn)
-                .await
-                .context("failed to keep the deleted item's translations")?
-            } else {
-                Vec::new()
-            };
+            let translation_items = super::hosted::keep(conn, id).await?;
             // An alias or menu link this publish also deletes by its own
             // record is kept by that record, not twice.
             let explicit = |entity: &str| -> Vec<Uuid> {
@@ -499,7 +499,7 @@ pub(crate) async fn deletion_before(
                 "row": row,
                 "revisions": revisions,
                 "published": published,
-                "translations": translations,
+                "translation_items": translation_items,
                 "aliases": aliases,
                 "menu_links": menu_links,
                 "referenced_by": referenced_by,
@@ -541,7 +541,8 @@ fn uuid_at(value: &Value, field: &str) -> Option<Uuid> {
 
 /// Record in `target`'s stage the deletion of `entity_type` `id`, against
 /// Live revision `base` (an item) or row version `version` (an alias or
-/// menu link) when one is known.
+/// menu link) when one is known. For an item, `version` is its translations'
+/// (`super::hosted::versions`).
 async fn record_deletion(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -581,7 +582,10 @@ pub(crate) async fn restore_item(
     let item = uuid_at(before, "item").ok_or_else(|| refused("an item entry names no item"))?;
     let after = uuid_at(before, "after_revision");
     match before.get("change").and_then(Value::as_str) {
-        Some("new") => record_deletion(conn, target, ITEM, item, after, None).await,
+        Some("new") => {
+            let translations = before.get("after_translations").and_then(Value::as_str);
+            record_deletion(conn, target, ITEM, item, after, translations).await
+        }
         Some("changed") => {
             let revision = uuid_at(before, "revision")
                 .ok_or_else(|| refused("a changed item entry names no revision"))?;
@@ -639,9 +643,9 @@ async fn restore_revision(
     let new_revision = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         moderation_state, tenant_id, stage_id, retention_days) \
+         moderation_state, tenant_id, stage_id, retention_days, alias) \
          SELECT $1, i.id, $3, r.title, r.status, r.fields, $4, $5, r.moderation_state, \
-         i.tenant_id, $6, i.retention_days \
+         i.tenant_id, $6, i.retention_days, r.alias \
          FROM item i JOIN item_revision r ON r.id = $7 AND r.item_id = i.id WHERE i.id = $2",
     )
     .bind(new_revision)
@@ -802,9 +806,8 @@ async fn insert_links(
 }
 
 /// Put back what a deletion took from Live, with original ids, on the undo
-/// stage: an item with its revisions (its translations are never deleted by
-/// a publish, so they are still there), and the aliases and menu links its
-/// delete removed; or the alias or menu link row.
+/// stage: an item with its revisions and its translations with theirs, and the
+/// aliases and menu links its delete removed; or the alias or menu link row.
 pub(crate) async fn restore_deletion(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -823,8 +826,35 @@ pub(crate) async fn restore_deletion(
     }
 }
 
+/// The versions of a deleted item, or of a translation of it, that its undo puts
+/// back: all of `record`'s but the past ones whose kept time has run out by `now`.
+/// Those stay gone, as the retention sweep would have removed them
+/// (`Item::expired_revisions`). It spares the version that was `current` and the
+/// latest one, a draft that waits, and so does this.
+pub(crate) fn kept_versions(record: &Value, current: Option<Uuid>, now: i64) -> Vec<&Value> {
+    let list = |field: &str| {
+        record
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let latest = crate::models::item::latest_kept_version(list("revisions"), list("published"));
+    list("revisions")
+        .iter()
+        .filter(|revision| {
+            let id = uuid_at(revision, "id");
+            let days = revision.get("retention_days").and_then(Value::as_i64);
+            let created = revision.get("created").and_then(Value::as_i64).unwrap_or(0);
+            id == current
+                || id == latest
+                || days.is_none_or(|d| created.saturating_add(d.saturating_mul(86_400)) > now)
+        })
+        .collect()
+}
+
 /// Bring a deleted item back onto `target`'s stage with its original id, its
-/// revisions and the aliases and menu links that went with it.
+/// revisions, its translations with theirs, and the aliases and menu links that
+/// went with it.
 async fn restore_item_row(
     conn: &mut PgConnection,
     target: &RestoreTarget,
@@ -847,27 +877,28 @@ async fn restore_item_row(
                 .unwrap_or_default()
         )));
     }
+    let translations = before
+        .get("translation_items")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let rows = super::hosted::rows_of_an_older_record(before, translations);
+    super::hosted::refuse_unless_restorable(
+        conn,
+        before
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+        translations,
+        &rows,
+    )
+    .await?;
     let current = uuid_at(row, "current_revision_id");
     let mut first = row.clone();
     if let Some(object) = first.as_object_mut() {
         object.insert("current_revision_id".to_string(), Value::Null);
     }
     insert_row(conn, target, Table::Item, &first).await?;
-    // A past revision whose own retention window has passed since stays
-    // gone, as the retention sweep would have removed it.
-    let expired = |revision: &Value| {
-        let days = revision.get("retention_days").and_then(Value::as_i64);
-        let created = revision.get("created").and_then(Value::as_i64).unwrap_or(0);
-        uuid_at(revision, "id") != current
-            && days.is_some_and(|d| created.saturating_add(d.saturating_mul(86_400)) <= target.now)
-    };
-    for revision in before
-        .get("revisions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|r| !expired(r))
-    {
+    for revision in kept_versions(before, current, target.now) {
         sqlx::query(
             "INSERT INTO item_revision SELECT * FROM jsonb_populate_record(NULL::item_revision, $1)",
         )
@@ -931,6 +962,10 @@ async fn restore_item_row(
         crate::content::item_write::WriteStage::Row,
     )
     .await?;
+    // Its translations, now that it is there: one of them may be among the
+    // items that refer to it.
+    super::hosted::restore(conn, target, &item_type, translations).await?;
+    super::hosted::restore_rows(conn, id, &item_type, &rows).await?;
     // The items that referred to it write those references again.
     let referred: Vec<Uuid> = before
         .get("referenced_by")
@@ -941,6 +976,8 @@ async fn restore_item_row(
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
     if !referred.is_empty() {
+        // An entry after this one may lock the original of one of these.
+        super::hosted::lock_originals_of(conn, &referred).await?;
         crate::content::references::rewrite(conn, &referred, false).await?;
     }
     for alias in before
@@ -972,6 +1009,8 @@ pub struct UndoCounts {
     pub items_removed: usize,
     /// Deleted items that come back.
     pub items_restored: usize,
+    /// Translations that come back with them.
+    pub item_translations_restored: usize,
     /// Aliases that come back with them.
     pub item_aliases_restored: usize,
     /// Menu links that come back with them.
@@ -1012,6 +1051,8 @@ impl UndoCounts {
                 ("menu_links", _, _) => c.links_removed += 1,
                 ("deletions", _, Some(ITEM)) if before.get("row").is_some() => {
                     c.items_restored += 1;
+                    c.item_translations_restored +=
+                        count("translation_items").max(count("translations"));
                     c.item_aliases_restored += count("aliases");
                     c.item_links_restored += count("menu_links");
                 }
@@ -1062,6 +1103,21 @@ impl UndoCounts {
         if self.items_restored > 0 {
             let one = self.items_restored == 1;
             let mut with = Vec::new();
+            if self.item_translations_restored > 0 {
+                with.push(if one && self.item_translations_restored == 1 {
+                    "its translation".to_string()
+                } else {
+                    format!(
+                        "{} {}",
+                        if one { "its" } else { "their" },
+                        n(
+                            self.item_translations_restored,
+                            "translation",
+                            "translations"
+                        )
+                    )
+                });
+            }
             if self.item_aliases_restored > 0 {
                 with.push(if one && self.item_aliases_restored == 1 {
                     "its alias".to_string()
@@ -1517,6 +1573,9 @@ fn scrub_user(undo: &mut Value, user: Uuid, replacement: Uuid) {
                 object.insert("author_id".to_string(), json!(replacement));
             }
         }
+        if let Some(kept) = before.get_mut("translation_items") {
+            super::hosted::scrub_user(kept, &user_text, replacement);
+        }
     }
 }
 
@@ -1548,6 +1607,52 @@ mod tests {
             "3 items return to their earlier version, 1 new item is removed, 1 deleted item and its alias come back."
         );
         assert_eq!(UndoCounts::of(&[]).sentence(), "Nothing on Live changes.");
+    }
+
+    #[test]
+    fn the_sentence_names_the_translations_that_come_back() {
+        let deleted = |translations: usize, aliases: usize| {
+            entry(
+                "deletions",
+                json!({ "change": "deleted", "entity": "item", "row": {},
+                    "translation_items": vec![json!({}); translations],
+                    "aliases": vec![json!({}); aliases], "menu_links": [] }),
+            )
+        };
+        let said = |entries: &[UndoEntry]| UndoCounts::of(entries).sentence();
+        assert_eq!(
+            said(&[deleted(1, 0)]),
+            "1 deleted item and its translation come back."
+        );
+        assert_eq!(
+            said(&[deleted(2, 1)]),
+            "1 deleted item and its 2 translations and its alias come back."
+        );
+        assert_eq!(
+            said(&[deleted(1, 0), deleted(0, 0)]),
+            "2 deleted items and their 1 translation come back."
+        );
+    }
+
+    /// Someone who translated another person's item leaves its record as they
+    /// leave Live: the words stay, their name does not.
+    #[test]
+    fn an_erased_translator_leaves_the_words_and_not_the_name() {
+        let (user, other) = (Uuid::from_u128(7), Uuid::from_u128(8));
+        let kept = |row: Uuid, first: Uuid| {
+            json!([{ "kind": "deletions", "key": "a", "before": {
+                "change": "deleted", "entity": "item",
+                "row": { "id": Uuid::from_u128(1), "author_id": other },
+                "revisions": [{ "author_id": other }],
+                "translation_items": [{
+                    "row": { "title": "Il casale", "author_id": row },
+                    "revisions": [{ "title": "Casale", "author_id": first },
+                                  { "title": "Il casale", "author_id": other }],
+                    "published": [] }] } }])
+        };
+        let mut undo = kept(user, user);
+        scrub_user(&mut undo, user, Uuid::nil());
+        assert_eq!(undo, kept(Uuid::nil(), Uuid::nil()));
     }
 
     #[test]
@@ -1591,6 +1696,39 @@ mod tests {
         assert_eq!(undo[1]["before"]["revisions"][1]["author_id"], json!(other));
         let entries: Vec<UndoEntry> = serde_json::from_value(undo).unwrap();
         assert_eq!(UndoCounts::of(&entries).items_restored, 1);
+    }
+
+    #[test]
+    fn past_versions_run_out_and_the_current_and_the_latest_do_not() {
+        const DAY: i64 = 86_400;
+        let id = |n: u128| Uuid::from_u128(n).to_string();
+        let version = |n: u128, created: i64, days: Option<i64>, stage: Option<u128>| {
+            json!({ "id": id(n), "created": created, "retention_days": days,
+                    "stage_id": stage.map(id) })
+        };
+        let kept = |record: &Value, now: i64| -> Vec<u128> {
+            kept_versions(record, Some(Uuid::from_u128(2)), now)
+                .into_iter()
+                .filter_map(|v| uuid_at(v, "id"))
+                .map(|id| id.as_u128())
+                .collect()
+        };
+        // 1 is past, 2 current, 3 a draft gone over by 4 within the same second,
+        // 5 a stage's own, newer than any, and 6 is kept for good.
+        let mut record = json!({ "revisions": [
+            version(1, 1, Some(1), None), version(2, 2, Some(1), None),
+            version(4, 3, Some(1), None), version(3, 3, Some(1), None),
+            version(5, 9, Some(1), Some(77)), version(6, 1, None, None),
+        ], "published": [] });
+        assert_eq!(kept(&record, 10 * DAY), [2, 4, 6]);
+        assert_eq!(kept(&record, 5), [1, 2, 4, 3, 5, 6], "none ran out");
+        // Published after the draft was made, it is the latest there is.
+        record["published"] = json!([{ "revision_id": id(5), "published_at": 20,
+                                       "publish_order": id(1) }]);
+        assert_eq!(kept(&record, 10 * DAY), [2, 5, 6]);
+        // Published before it, it is a past one.
+        record["published"][0]["published_at"] = json!(1);
+        assert_eq!(kept(&record, 10 * DAY), [2, 4, 6]);
     }
 
     #[test]

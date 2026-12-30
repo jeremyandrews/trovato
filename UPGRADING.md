@@ -7,6 +7,919 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## An item's web address belongs to its revision
+
+**Who this affects:** every site. The upgrade needs downtime: stop every
+server of the previous release before the new one migrates the database, and
+start none of them again. The previous release would edit an item's Live
+address from a stage and would remove the new address claims of every item it
+saves.
+
+**What changed:**
+
+- An address changed in a stage answers only in that stage until the stage is
+  published; Live keeps the old one meanwhile, and the old one no longer
+  answers in the stage. Publishing replaces Live's address, discarding leaves
+  it as it was, and undoing a publish brings the old one back.
+- A revision records its item's address, so a revert to a revision saved from
+  now on restores the address it had. A revert to an older revision keeps the
+  current address.
+- An address taken by another item, on Live or in any open stage, is refused:
+  the item form shows the error on the URL Alias field, the JSON API answers
+  its field error with the code `unique`, an import or a config import of it
+  fails, and nothing is saved. Before, the item was saved without it. An
+  automatic address (pathauto) still takes the next free suffix.
+- A translation's address can be changed on Live only, not inside a stage.
+- Every address that answered before the upgrade answers after it, an item's
+  extra addresses included.
+
+**How to find out whether that is you:** this lists the addresses a stage gave
+one item while Live gives them to another. The upgrade keeps both rows, gives
+Live the claim, and logs a warning for each; the stage's publish review reports
+the conflict as it does today.
+
+```sql
+SELECT s.alias, s.language, s.stage_id, s.source AS staged, l.source AS live
+FROM url_alias s
+JOIN url_alias l ON l.alias = s.alias AND l.language = s.language
+                AND l.tenant_id = s.tenant_id
+                AND l.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+WHERE s.stage_id <> l.stage_id AND s.source <> l.source;
+```
+
+**What to do:** plan the downtime. Resolve any conflict listed above in its
+stage before or after the upgrade.
+
+## Sites get their own copies of the network's roles
+
+**Who this affects:** a hosted network (`TENANT_RESOLUTION_METHOD=host` or
+`header`) with sites. A single site install is not affected. There is no
+downtime: the migration only adds two tables (`catalogue_definition` and
+`template_origin`), which the previous release never reads, so it may keep
+running beside this one while the upgrade rolls out.
+
+**What changed:** a site created from this release on gets its own copy of
+each ordinary network role: the roles plugins seed (`category_admin`,
+`comment_moderator`, `media_admin`, `redirect_admin`, ...) and the roles you
+wrote, each with the permissions a site role may hold of it. Nobody is given
+a copy; the site's owner gives it. Existing sites keep exactly the roles they
+have. To give an existing site one of the network's roles:
+
+```sh
+trovato site adopt-template <site> role <role>
+```
+
+Run again, it changes nothing. With `--replace`, a role the site already has of
+that name is given the network role's permissions, and the command prints what
+it added and what it took away.
+
+Every start now also records what the kernel and the enabled plugins ship (item
+types, gathers, text formats) with a hash of each. `trovato site catalogue`
+lists them and marks the ones edited on the network. Recording them changes no
+definition: an edited gather or text format stays as it is. A plugin's item type
+has its label, description and declared fields written again from the plugin at
+every start, as before this release, so an edit to those is not kept and the
+catalogue then lists the type as shipped.
+
+**Find out before you upgrade.** The roles page of the network,
+`/admin/people/roles` on the main site, lists the roles a new site may get a copy
+of. It gets none of `anonymous`, `authenticated`, the administrator roles, or a
+role named `owner`, `author`, `moderator` or `system`, which every site has of
+its own. Of the rest, a copy holds only the permissions a site role may hold,
+and a role holding none of those (`oauth_admin`, which holds only `administer
+oauth clients`, or a role with no permission) is not copied.
+
+A role you would not want on new sites can be deleted from the network before
+you create them; deleting it later changes no site that already has a copy.
+
+## Translations of moderated types go through review
+
+**Who this affects:** a site that has a content type with moderation and translates
+its items, by hand or with a plugin. For a type without moderation, read the last point
+of the list if a plugin saves translations on your site.
+
+**What changed:** saving a translation of such an item no longer publishes it at once.
+The words follow the workflow of the item's type: the first save of a language makes a
+draft, and it is on the site when somebody publishes it. The translations you have are
+published ones and stay so. On a type without moderation saving publishes as before.
+
+- A translator needs a transition of the workflow besides `translate content`. Without
+  one every save is refused.
+- **Remove this translation** is there for who may archive.
+- A plugin that calls `save-translation` makes a draft the first time. Later saves stay
+  in the state the words are in; over published words that the user it acts for may not
+  publish, a save makes a draft. `delete-translation` needs the right to archive.
+- On a type without moderation an editor can now leave a translation as a draft, by not
+  ticking **Published**. A plugin that saves the same language while that draft waits goes
+  on with the draft: its words are saved and nothing is published, until somebody saves
+  the language with **Published** ticked. The tool `item_translation_save` publishes when it
+  is told `published: true`. Without a draft a plugin's save publishes, as before.
+
+**Find out before you upgrade.** The types with moderation, and how many translations
+each has:
+
+```sql
+SELECT ty.type, ty.label, COALESCE(ty.settings ->> 'moderation_workflow', 'editorial') AS workflow,
+       count(t.item_id) AS translations
+FROM item_type ty
+LEFT JOIN item i ON i.type = ty.type
+LEFT JOIN item_translation t ON t.item_id = i.id
+WHERE ty.settings ->> 'moderation' = 'true'
+GROUP BY 1, 2, 3 ORDER BY 1;
+```
+
+No row, nothing to do. Otherwise, the roles that may translate items of those types, with
+the transitions of a workflow that each has. Who may edit an item may translate it too,
+with a tool or through a plugin, and is in the list:
+
+```sql
+SELECT r.name AS role,
+       string_agg(p.permission, ', ' ORDER BY p.permission)
+           FILTER (WHERE p.permission LIKE 'use % transition %') AS transitions
+FROM roles r JOIN role_permissions p ON p.role_id = r.id
+GROUP BY r.id, r.name
+HAVING bool_or(p.permission IN ('translate content', 'edit any content', 'edit own content')
+               OR EXISTS (SELECT 1 FROM item_type ty
+                          WHERE ty.settings ->> 'moderation' = 'true'
+                            AND p.permission IN ('edit any ' || ty.type, 'edit own ' || ty.type,
+                                                 'edit ' || ty.type || ' content')))
+ORDER BY 1;
+```
+
+A role of a group type that gives `edit` on the group's content lets its holders translate
+that content as well. It is not in the list, since the transitions are asked of the roles of
+the site.
+
+For each role in it, choose on **Permissions**: `use editorial transition
+create_new_draft` (or that of the type's own workflow) lets it save drafts, and
+`use editorial transition publish` besides that lets it publish. For a plugin, the
+user it acts for needs them; in the background that is the role `system`.
+
+## Tiles are items: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- Every tile is an item of a tile type, and where it shows is a **placement**: a
+  region, a weight, whether it is shown, and its visibility. Both have the id the
+  tile had. Pages look the same, and the tile screens, the tile tools,
+  `trovato import` and `tile.*.yml` files work as before.
+- The table `tile` is gone. A plugin or a script with SQL of its own on `tile`
+  fails until it is changed. The published `ritrovo_importer` is one: it writes
+  the text of its five tiles there.
+- An empty list of paths or roles hid a tile everywhere, and hides it still: the
+  tile is there and not shown. If you turn it on, it has no such rule any more
+  and shows everywhere, so set the rule first.
+- `paths_exclude` beside `paths` was never read and is dropped, so nothing
+  changes on a page.
+- A tile that was on a stage other than Live was on no page. It is a Live tile
+  now, not shown.
+- A site may have 500 tiles. One with more keeps them all, and can add none.
+
+**Before you upgrade,** look for tiles that stop it: a visibility that is not an
+object, a rule of the wrong kind, more than 100 paths, a path over 255 bytes once
+its special characters (`\ * ? { } [ ]`) are escaped, or the id of an item.
+
+```sql
+SELECT t.id, t.machine_name, b.machine_name AS site, t.visibility
+FROM tile t JOIN tenant b ON b.id = t.tenant_id
+WHERE jsonb_typeof(t.visibility) IS DISTINCT FROM 'object'
+   OR EXISTS (SELECT 1 FROM item i WHERE i.id = t.id)
+   OR (t.visibility ? 'audience' AND jsonb_typeof(t.visibility->'audience') <> 'string')
+   OR EXISTS (SELECT 1 FROM unnest(ARRAY['paths', 'paths_exclude', 'roles', 'item_types']) k
+              WHERE t.visibility ? k AND
+                    (jsonb_typeof(t.visibility->k) <> 'array'
+                     OR jsonb_path_exists(t.visibility->k, 'strict $[*] ? (@.type() != "string")')))
+   OR jsonb_path_exists(t.visibility, 'lax $.paths[100]')
+   OR jsonb_path_exists(t.visibility, 'lax $.paths_exclude[100]')
+   OR EXISTS (SELECT 1 FROM unnest(ARRAY['paths', 'paths_exclude']) k,
+                             jsonb_path_query(t.visibility, ('lax $.' || k || '[*]')::jsonpath) p
+              WHERE octet_length(regexp_replace(p #>> '{}', '([\\*?{}[\]])', '\\\1', 'g')) > 255);
+```
+
+The release you run may have the table `tile_placement` already (0.106 and
+later). If it does, ask this too: a placement may have the id or the name of a
+tile.
+
+```sql
+SELECT t.id, t.machine_name, b.machine_name AS site, p.id AS placement
+FROM tile t JOIN tenant b ON b.id = t.tenant_id
+JOIN tile_placement p ON p.id = t.id
+  OR (p.tenant_id = t.tenant_id AND p.machine_name = t.machine_name
+      AND t.stage_id = '0193a5a0-0000-7000-8000-000000000001');
+```
+
+A row here may stop the upgrade, with "tile(s) cannot become items" and each
+tile's name, id, site and reason. Nothing is changed then, and the version you
+run keeps running. Change the tile or delete it, and start the upgrade again. The
+queries count every path as it is written, so a tile with a path twice, or one
+with encoded characters, may still fit.
+
+**What to do:** stop every server of the site, back up the database, and start
+the new version, which migrates before it serves. A database with
+10,000 tiles took about 7 seconds on a busy workstation. Tiles move
+10,000 at a time, and an upgrade that is interrupted goes on where it stopped
+when you start it again.
+
+**What the upgrade may say.** Each is a warning in the log that starts with "the
+tile", its name, its id and its site. None of them changes a page, but where the
+table says so.
+
+| The tile, or its rule or setting | What to do |
+|---|---|
+| "its list of paths let it on no page" (or "of roles") | Nothing, or delete the tile. It is kept and not shown |
+| "its paths_exclude was never read beside its paths" | Nothing. To have it, take out `paths`, or wait for the placement screen, which reads both |
+| "its paths rule … matched no page, since an address has such a character encoded" | Write the path percent encoded (`/caf%C3%A9`) if the tile should show there |
+| "its paths rule … has a character encoded that an address may hold as it is, and now matches both" | Look at the rule: `/a%2Fb` is now `/a/b` too, so a tile may show on one page more |
+| "its audience … was no rule", "its visibility has an unknown rule" | Nothing. It let everybody see the tile |
+| "its setting … is unknown and is dropped" | Nothing. No template of the kernel read it. A template of your own that did reads a field of the tile's type now |
+| "its setting … could not be read and is dropped, which draws it as it was drawn" | Choose the setting again on the tile's form if you want another |
+| "its setting … could not be read, so no page showed it" | Correct the setting on the tile's form and turn the tile on, or delete it |
+| "nothing draws a tile of the type …" | Nothing, or delete it. Its text is kept and not shown |
+| "it was on the stage …" | Turn it on if you want it on the site, or delete it |
+| "another tile of its site has its name: it is … now, and so are its HTML id, its CSS class and its own template" | Change your CSS or rename your template (`elements/tile--…`) if it was about this tile |
+
+A config import says the same of a `tile.*.yml` file from before the upgrade.
+
+## Translations are items: planned downtime
+
+**Who this affects:** every site. A site with translations needs planned downtime,
+and going back to the old version afterwards needs the backup. A site without
+translations needs the stop too, and it is over at once.
+
+**What changed:**
+
+- The words of an item in another language are an item of the type `translation`,
+  with versions. Saving a translation keeps the words that were there before.
+  **Remove** takes it off the site and keeps its words: open the language on the
+  item's **Translate** screen and save it, and it is back.
+- A value that means the same in every language (a number, a date, a photo, a
+  reference, the address of a link) is the item's own in every language. Change it
+  once, and it changes everywhere. A field's form has a new choice, **In other
+  languages**, for a photo with words in it, or an address for each language.
+- **No page changes on the day you upgrade, but for three mends.** Where a translation
+  shows another photo or price than its item today, the upgrade sets that choice for
+  the field, so it still does, and names the field in its output. The mends:
+  - A picture or file that a translation uses, in a field or in its text, is served to
+    everyone who may view the item that is translated, as one that the item uses
+    itself is. Visitors were refused it when nothing else they may view used it, and
+    saw a broken picture or a link that did not work on the translated page. The
+    translated item decides, not the translation: an unpublished one, or one in a
+    private group or on a stage, opens nothing. **This opens a file that was hidden on
+    purpose too**, when a translation links to one that only an unpublished item, a
+    private group or a stage uses: nobody was asked when that link was saved. A query
+    under "Before you upgrade" lists every such file.
+  - Beside a translation whose stored fields are JSON `null`, a listing now shows the
+    item's own picture and summary, as the item's page did.
+  - A listing that has a column for the title of a link shows none where the
+    translation's link has no title, as the item's page does. It showed the title in
+    the item's language.
+- Deleting an item deletes its translations, and undoing the deletion brings them
+  back with every version. They used to stay behind in the database.
+- Erasing the account of a translator keeps the translations of other people's items.
+- `trovato domain rewrite-links` rewrites links inside translations too.
+- `item_translation` is a view, for your own gathers and for a plugin that reads it.
+  It has the columns it had and shows the published translations on Live. Nothing
+  can be written through it: a plugin uses `save-translation` and
+  `delete-translation`. In its `fields`, a link whose address is the item's is its title alone, under
+  `_words`, and a value that is the item's own is left out.
+
+### Before you upgrade
+
+Ask, on the release you run now, which translations cannot be items. The first one
+found stops the upgrade with "cannot become an item". Nothing is moved then, but
+the migrations before it have run, and the new release does not start until this is
+repaired.
+
+```sql
+SELECT 'translation' AS what, t.item_id::text AS item, t.language, left(t.title, 60) AS title, i.kind,
+       length(t.title) AS title_length, i.language AS item_language, NULL AS publish
+FROM item_translation t JOIN item i ON i.id = t.item_id
+WHERE i.kind IN (1, 3) OR length(t.title) > 255 OR t.language = i.language
+   OR t.language NOT IN (SELECT id FROM language)
+UNION ALL
+SELECT 'retired stage copy', c.original_id::text, c.language, left(c.title, 60), i.kind, length(c.title), i.language, NULL
+FROM stage_retired_copy_translation c JOIN item i ON i.id = c.original_id
+WHERE i.kind IN (1, 3) OR length(c.title) > 255 OR c.language = i.language
+   OR c.language NOT IN (SELECT id FROM language)
+UNION ALL
+SELECT 'undo record', d.kept -> 'row' ->> 'id', t.word ->> 'language', left(t.word ->> 'title', 60),
+       (d.kept -> 'row' ->> 'kind')::int, length(t.word ->> 'title'), d.kept -> 'row' ->> 'language', p.id::text
+FROM stage_publish p
+CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL (SELECT e.entry -> 'before') d(kept)
+CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(d.kept -> 'translations')
+    WHEN 'array' THEN d.kept -> 'translations' ELSE '[]' END) t(word)
+WHERE p.undone_by IS NULL AND d.kept ->> 'entity' = 'item'
+  AND ((d.kept -> 'row' ->> 'kind')::int IN (1, 3) OR length(t.word ->> 'title') > 255
+       OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
+       OR t.word ->> 'language' NOT IN (SELECT id FROM language));
+```
+
+A site that never had the translation plugin, or no stages, has not got every one of
+these tables, and 0.107 keeps no undo records (`stage_publish.undo`); leave out the
+part the database does not know. No row, nothing to do.
+Otherwise, by what the row says:
+
+| The row | Do this |
+|---|---|
+| `language` is not a language of the site | Add it under **Languages**. It has to stay: a language that has translations is not deleted, and one taken off the site counts, because its words are kept and nothing deletes them for good yet. If you want neither the words nor the language, delete these rows of `item_translation` before you upgrade |
+| `title_length` is over 255 | The script below cuts it. Or give it a shorter title on the **Translate** screen first |
+| `kind` is 1 (a comment) or 3 (a form submission) | Nobody could have written it on a screen. The script below takes it out of the way |
+| `language` is `item_language` | The item is written in that language, so its own words are the ones to keep. But where the site's default language is another one, a page in the item's language shows this row in place of the item's words: open the page, and copy what you want to keep into the item first. Then the script below takes the row out of the way |
+| `what` is `undo record` | Add the language, if that is what is missing. Otherwise save the words with the query below, and then remove the record: `trovato stage prune-publishes --older-than <days>` deletes every record that is older. Those publishes can no longer be undone |
+
+The script is
+[`scripts/upgrade/repair-translations.sql`](scripts/upgrade/repair-translations.sql)
+of the new release:
+`psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f repair-translations.sql`. It first
+copies each row it touches, with every column, to a table of its own,
+`translation_set_aside`, which nothing reads. The copies stay there, after the upgrade
+too, until you drop that table. After it, or at once when the upgrade had already stopped, start the
+upgrade again.
+
+The words in the undo records, all of them, with the publish each belongs to:
+
+```sql
+SELECT p.id AS publish, p.stage_label AS stage, e.entry -> 'before' ->> 'title' AS item,
+       t.word ->> 'language' AS language, t.word ->> 'title' AS title, t.word -> 'fields' AS fields
+FROM stage_publish p
+CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(e.entry -> 'before' -> 'translations')
+    WHEN 'array' THEN e.entry -> 'before' -> 'translations' ELSE '[]' END) t(word)
+WHERE p.undone_by IS NULL AND e.entry -> 'before' ->> 'entity' = 'item'
+ORDER BY p.started, 3, 4;
+```
+
+**Ask which files the upgrade opens to visitors.** This lists each file that a
+translation names, in a field or in its text, that its item does not use itself, and
+that no published item outside a group uses. It is written for 0.107. On a database that
+is past 0.107, put the rest of the first `-- 0.108` line in place of the line above it,
+and take the comment off the second:
+
+```sql
+WITH uses (file, item) AS (
+  SELECT file_id, item_id FROM file_reference
+  -- 0.108 has no such table: SELECT f.id, r.source_id FROM item_reference r JOIN file_managed f ON f.media_id = r.target_id
+), named (item, language, field, key) AS (
+  SELECT t.item_id, t.language, e.key, k.key
+  FROM item_translation t
+  CROSS JOIN LATERAL jsonb_each(CASE jsonb_typeof(t.fields) WHEN 'object' THEN t.fields ELSE '{}' END) e
+  CROSS JOIN LATERAL jsonb_path_query(e.value, 'strict $.** ? (@.type() == "string")') s(value)
+  CROSS JOIN LATERAL (
+    SELECT replace(regexp_replace(lower(s.value #>> '{}'), '^\s*(urn:uuid:)?\{?|\}?\s*$', '', 'g'), '-', '')
+    UNION ALL
+    SELECT 'local://' || m[1]
+    FROM regexp_matches(s.value #>> '{}', '(?:local://|/files/)([A-Za-z0-9/_.~-]*)', 'g') m
+  ) k(key)
+)
+SELECT DISTINCT i.id AS item, i.title, n.language, n.field, f.filename AS file,
+       (SELECT name FROM users WHERE id = f.owner_id) AS uploaded_by,
+       (SELECT string_agg(DISTINCT o.title, ', ') FROM uses u JOIN item o ON o.id = u.item
+        WHERE u.file = f.id) AS used_by
+FROM named n
+JOIN (SELECT id, replace(id::text, '-', '') AS key FROM file_managed
+      UNION ALL SELECT id, uri FROM file_managed
+      -- 0.108 has these too: UNION ALL SELECT id, replace(media_id::text, '-', '') FROM file_managed UNION ALL SELECT id, 'local://' || substr(public_path, 8) FROM file_managed
+     ) k ON k.key = n.key
+JOIN file_managed f ON f.id = k.id AND f.status = 1
+JOIN item i ON i.id = n.item AND i.tenant_id = f.tenant_id
+WHERE NOT EXISTS (SELECT 1 FROM uses u WHERE u.file = f.id AND u.item = i.id)
+  AND NOT EXISTS (SELECT 1 FROM uses u JOIN item o ON o.id = u.item
+                  WHERE u.file = f.id AND o.status = 1
+                    AND o.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+                    AND NOT EXISTS (SELECT 1 FROM group_relationship g
+                                    WHERE g.target_type = 'item' AND g.target_id = o.id))
+ORDER BY 2, 3, 4;
+```
+
+`used_by` names the items that use the file today, none of which a visitor may view. A
+row with nothing there is most often a picture that was meant for the translation. Where
+readers of the translated item should not have the file, take the link or the value out
+of the translation on its **Translate** screen before you upgrade.
+
+Then ask what of your own hangs on the table: a view, a foreign key, a function that
+takes its rows. The upgrade replaces the table by a view, and stops at once with "cannot
+become a view while these use it" rather than remove what is yours.
+
+```sql
+SELECT DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid) AS object
+FROM pg_depend d
+JOIN pg_class c ON c.oid = to_regclass('item_translation')
+JOIN pg_type t ON t.oid = c.reltype
+WHERE d.deptype = 'n'
+  AND ((d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid)
+       OR (d.refclassid = 'pg_type'::regclass AND d.refobjid IN (t.oid, t.typarray))
+       OR (d.refclassid = 'pg_constraint'::regclass
+           AND d.refobjid IN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = c.oid)));
+```
+
+A stock site has none. Keep the definition of each one it prints, drop it, and make it
+again after the upgrade: `item_translation` is there under its name and with its columns.
+A foreign key cannot be made again, because it would point at a view. Point it at the
+item (`item_id`) instead. Three things of your own go with the table and do not stop the
+upgrade, so note them: a `GRANT` on it and its membership of a publication have to be
+made again (a publication takes no view: publish `item`), and an index of your own on it
+is gone, because a view has none.
+
+**The words of items that were deleted** went on lying in the table. They are not
+moved, and this is the last time you can read them. Save what this prints if you
+want any of it:
+
+```sql
+SELECT t.* FROM item_translation t
+WHERE NOT EXISTS (SELECT 1 FROM item i WHERE i.id = t.item_id);
+```
+
+### The upgrade
+
+Stop every server of the site, back up the database, and start the new version,
+which migrates before it serves. Translations move 10,000 at a time, and an
+upgrade that is interrupted goes on where it stopped when you start it again.
+120,000 translations, 16 MB of words, took a little over a minute on a laptop. While
+they move they are there twice: have free disk of about twice what this prints, of
+which half is given back at the end.
+
+```sql
+SELECT pg_size_pretty(pg_total_relation_size('item_translation'));
+```
+
+### Afterwards
+
+- **Export the item types your config files hold**, when the output named a field
+  that is now translatable, or this prints one. An import of the old file is
+  refused while a translation holds a value of its own there.
+
+```sql
+SELECT t.type, NULL AS site, f ->> 'field_name' AS field
+FROM item_type t CROSS JOIN jsonb_array_elements(t.settings -> 'fields') f
+WHERE f -> 'settings' -> 'translatable' = 'true'
+UNION ALL
+SELECT t.type, t.tenant_id::text, f ->> 'field_name'
+FROM site_item_type t CROSS JOIN jsonb_array_elements(t.settings -> 'fields') f
+WHERE f -> 'settings' -> 'translatable' = 'true';
+```
+
+  `site` is empty for the types every site shares, and the site's id for a type a
+  hosted site made or changed for itself.
+
+  Where such a value is only an old copy, choose **The same in every language** on
+  the field's form. It lists the translations, and asks.
+- **Undoing a publish from before the upgrade** that changed or deleted a translated
+  item reports a conflict, because its record does not say what the translations were.
+  Look at the item, and choose **Overwrite**.
+- **For plugin authors:** drop `item_translation` from `db_tables` where you only wrote
+  to it. Reading it still needs the line. Drop it from `site_tables` in any case: a
+  manifest that has it there no longer loads, because a view is no plugin's table. A query over `item` that names no kind now
+  finds translations too: say `kind = 0`, which is content.
+
+## A role can require a second factor
+
+Nothing to do. The setting is off until an administrator ticks "Requires a second
+factor" on a role; tick it only when every server is upgraded, since the previous
+version does not know it. [docs/admin-permissions.md](docs/admin-permissions.md#requiring-a-second-factor)
+has the rules, and [docs/api-reference.md](docs/api-reference.md) what a script that
+signs in at `POST /user/login/json` as such an account gets.
+
+**Before you tick it** for administrators, check that `ENCRYPTION_KEY` is set, set up your
+own second factor, and keep a shell on the server at hand. The role form warns when the
+key is missing.
+
+## Signing in asks for the second factor
+
+**Who this affects:** every account that turned on two-factor authentication at
+`/user/two-factor`, and every script that signs such an account in. An account
+without it signs in as before, on a server with or without `ENCRYPTION_KEY`.
+
+**What changed:**
+
+- After the password, `/user/login/verify` asks such an account for the code its
+  app shows, or for one of the recovery codes it was given at setup. External sign
+  in and account recovery ask too. A passkey sign in does not.
+- `POST /user/login/json` answers `401` with the code `second_factor_required`.
+  Send the password again with the code from the app in the field `code`. API
+  tokens and OAuth clients are not affected.
+- The kernel checks a code with a key it opens with `ENCRYPTION_KEY`. **Without
+  that key, or with another one, an account with two-factor authentication cannot
+  sign in**, except with a passkey. The page says to contact the administrator, and
+  the log names the account and `ENCRYPTION_KEY`.
+- People signed in now stay signed in.
+- A theme that replaces the sign in page needs no change. The new page is
+  `templates/user/login-verify.html`.
+
+**Before you upgrade,** list the accounts this is about:
+
+```sql
+SELECT u.name, u.mail, u.tenant_id
+FROM user_totp t JOIN users u ON u.id = t.user_id
+WHERE t.confirmed_at IS NOT NULL;
+```
+
+When there are any, check that `ENCRYPTION_KEY` is set for every kernel process,
+the same on all of them, and is the one that was set when those accounts turned it
+on. Each of them can see it at `/user/two-factor`: "This site cannot check codes at
+the moment" means that the key is missing or is not the one. Put the right key back
+first. If one of them is your only administrator, keep a shell on the server at hand.
+
+**To get an account back in** when its phone and recovery codes are lost, or the key
+is: an administrator opens the account at `/admin/people` and presses **Reset second
+factor**, or, when no administrator can sign in, on the server:
+
+```sh
+trovato user reset-second-factor <username>
+```
+
+Add `--site <name>` for an account of a hosted site. It needs no `ENCRYPTION_KEY`.
+The password alone signs in afterwards, until the person sets it up again.
+
+## Tags as items: a type named `tag` stops the upgrade
+
+**Who this affects:** an install, or a hosted site, that made an item type of its
+own named `tag`. Nobody else: the upgrade needs no downtime, and the previous
+version can be put back.
+
+**What changed:** the kernel seeds an item type `tag` of the new kind `tag`, the
+type its category tags will be stored as. The migration that seeds it stops with
+a message naming the type, or the site that owns one, rather than read the items
+of a content type as tags.
+
+**Before you upgrade:** look for such a type, and rename it if there is one.
+
+```sql
+SELECT 'network' AS owner, type, kind FROM item_type WHERE type = 'tag'
+UNION ALL
+SELECT t.machine_name, s.type, 'content' FROM site_item_type s
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'tag';
+```
+
+No row, or one row of kind `tag`, needs nothing.
+
+## A permission belongs to the plugin that first declared it
+
+**Who this affects:** a site that runs plugins of its own. A site with only the
+shipped plugins loses no permission and no grant.
+
+**What changed:**
+
+- A role holds a permission by its name. That name now belongs to the plugin that
+  first declared it, as `plugin_permission` has it at the upgrade. Another plugin
+  that declares it is refused that one permission and keeps its others. It used to
+  take the permission over at the next start, with every grant.
+- The permissions of the plugins that ship with Trovato are theirs, enabled or
+  not. A plugin of your own that has one today keeps it until the shipped plugin
+  declares it. A new one is refused. The kernel's permissions, and the ones it
+  makes for another's content type, are never given to a plugin that does not have
+  them already.
+- `trovato plugin uninstall <name>`, and Uninstall at `/admin/plugins`, now take the
+  plugin's permissions from every role, hosted sites' roles included. Enabling the
+  plugin again gives back only what the plugin's own migrations grant
+  (`trovato_contact` opens the contact form to visitors again, for one): grant the
+  others again. Disabling still takes nothing. After an uninstall, `config import`
+  refuses a role file that still names one of the permissions, as it does for any
+  permission nothing on the site declares.
+- An uninstall needs the plugin's files when it ever ran migrations. If you deleted
+  or renamed the directory of a plugin of your own, put the old one back,
+  uninstall it, and then remove it: until then its permissions stay its own.
+- A log line from a plugin carries the plugin's real name, whatever name the
+  plugin sent. A message is cut at 8 KB and line breaks in it are written as `\n`.
+  Every event in the server's log is now one line, a long error included. A log
+  filter or alert that matches a name a plugin made up, or the unquoted `key`,
+  `resolved_key`, `queue`, `owner`, `timer`, `role`, `owner_type`, `denied`,
+  `permission`, `reason` (of a lifecycle tap) or `error` (of a failed tap) field of
+  a kernel message about a plugin, needs a change: those fields are now in quotes.
+
+**Before you upgrade,** list the permissions two plugins may both declare. Search
+your own plugins' `tap_perm` for a name the site already has:
+
+```sql
+SELECT name, plugin FROM plugin_permission ORDER BY name;
+```
+
+**After you upgrade,** `/admin/plugins` lists each refused permission under
+"Declarations dropped at startup", with its owner and what to do, and the log has
+`a plugin was refused a permission that is not its own`. Give the refused plugin's
+permission another name and grant that, or uninstall the owner when it is no longer
+used.
+
+## A plugin whose name is not its own does not load
+
+**Who this affects:** a site that runs plugins of its own, or a changed copy of a
+plugin that ships with Trovato. A site with only the shipped plugins changes
+nothing.
+
+**What changed:** a plugin's name is checked where it is found, and a plugin is
+refused when
+
+- its name is not 2 to 40 lowercase letters, digits and underscores starting with
+  a letter, or its directory, its manifest file and the `name` in the manifest are
+  not one name;
+- its name is one the kernel uses for itself (`kernel`, `core`, `system`, `admin`,
+  `trovato`, `translate`, `api`, `cron`, `file`, `files`, `health`, `install`,
+  `oauth`, `search`, `static`, `user`, `config`, `content`, `network`, `people`,
+  `reports`, `structure`, `v1`, or anything starting with `_` or
+  `kernel_`);
+- its name starts with `trovato_` or `test_`, or is `ritrovo_importer`, and it is
+  not in the **first** directory of `PLUGINS_DIR`;
+- another directory of `PLUGINS_DIR` has a plugin of the same name. Then **both**
+  are refused, also when one of them shipped with Trovato. The later one used to
+  win. A directory holds the name its manifest says, so a backup copy beside a
+  plugin (`notes.bak` with `name = "notes"`) counts: move it out of `PLUGINS_DIR`.
+
+Two more things follow a name. An admin page or API path named for a shipped
+plugin (`/admin/config/locale`) is not served by a plugin of its short name
+(`locale`) while the shipped one runs, and a tool belongs to the plugin with the
+longest name it starts with. The log names each one that is left out.
+
+A refused plugin does not run: its own pages and taps are gone. (What the kernel
+itself serves for an enabled plugin, such as comments, stays.) The server starts, the
+other plugins run, and the plugin stays installed and enabled with its data, so it
+works again once the cause is gone. `/admin/plugins`, `trovato plugin list` and the
+log say why each one was refused. When the refused plugin fills a provider slot
+(`SLOT_...`), that slot does not work until then.
+
+**Find out before you upgrade.** The new release can check your plugins without a
+database and without changing anything. Give it your own `PLUGINS_DIR`:
+
+```sh
+PLUGINS_DIR=/path/to/plugins:/path/to/site-plugins trovato plugin check
+```
+
+With the container image, mount your plugins where your install does:
+
+```sh
+docker run --rm -v /path/to/site-plugins:/plugins-extra:ro \
+  -e PLUGINS_DIR=/app/plugins:/plugins-extra \
+  ghcr.io/jeremyandrews/trovato:<new version> ./trovato plugin check
+```
+
+It prints each plugin that would not load with its directory and what to do, and
+fails when there is one.
+
+**What to do:**
+
+- **You replace a shipped plugin on purpose,** or run one with a `trovato_`,
+  `test_` or `ritrovo_importer` name from your own directory: list the names in
+  the new setting, comma separated. The later directory then wins, as before.
+  Give the command above the setting too, to see that it is enough. The release
+  you run now ignores it, so you can set it before the upgrade.
+
+  ```sh
+  PLUGIN_OVERRIDES=trovato_blog,ritrovo_importer
+  ```
+
+- **`PLUGINS_DIR` lists your directory first:** put the directory of the shipped
+  plugins first. The first one counts as the shipped one.
+- **Only the directory or the file has another name:** rename it to the `name` in
+  the manifest. Nothing stored changes.
+- **The name itself is refused:** the plugin needs another one, and what it stored
+  is kept under the old one. Its status, migrations, settings, permissions and
+  waiting queue jobs do not move by themselves, so rename it on a copy of the
+  site first. To remove such a plugin with its tables instead, uninstall it
+  **before** the upgrade: the new release does not uninstall a plugin by a name
+  the kernel uses.
+
+## Translations get an item type named `translation`, and a comment must have an item
+
+**Who this affects:** a site that has an item type with the machine name
+`translation`. And every site a little: the indexes of `item` that serve listings
+are built again, without translations; writes go on while they are.
+
+**Check before you upgrade, on the release you run now.** The upgrade stops at a
+type of that name, and stopping there is downtime: the migrations before it are
+already in the database, some of which the old release cannot run on, and the new
+release does not start until the rest have run. No content is lost, but the site
+is down until you have renamed the type.
+
+```sql
+SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'translation'
+UNION ALL
+SELECT t.machine_name, s.type, s.label FROM site_item_type s
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'translation';
+```
+
+When this prints nothing, you have nothing to do. Otherwise rename the type, as
+below, before you upgrade.
+
+**What changed:** the kernel adds the item kind and the item type `translation`,
+where the words of an item in another language will be kept. No translation has
+moved yet. The database now holds that a comment is on an item, and that no other
+item is. A form submission is no longer translated, for an administrator either:
+like a comment, it is what one person said. A config import refuses a file that
+would turn one of the kernel's own types (`comment`, `menu_link`, `translation`)
+into a type of another kind.
+
+### Renaming the type
+
+No screen or command of Trovato renames an item type, so it is done in the
+database, by a script that comes with the new release. It works on 0.107.0, before
+the upgrade, and on a database the upgrade has stopped at. Items, their versions,
+their translations and their addresses are kept.
+
+1. Back up the database. Where the site has many items of the type, choose a quiet
+   hour: each of them is written once, and searched anew.
+2. Take [`scripts/upgrade/rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql)
+   from the new release, put the new name and the site in its two `SET LOCAL`
+   lines, and run it, once for each line the query above printed:
+   `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql`. It is
+   one transaction, and also renames what else holds the type's name: its unique
+   values, search weights, lenses, permissions, the fields that refer to it,
+   gathers, tiles, group types, address patterns and document ingest mappings.
+3. Run `trovato cache clear`, when the site is running.
+4. Ask what still names the type, and correct it by hand: a listing that filters on
+   it, a block on a page, a change waiting in a stage. A line may also be the same
+   word used for something else.
+
+```sql
+SELECT 'gather ' || query_id AS what FROM gather_query
+    WHERE definition::text || display::text LIKE '%"translation"%'
+UNION ALL SELECT 'tile ' || machine_name FROM tile
+    WHERE config::text || visibility::text LIKE '%"translation"%'
+UNION ALL SELECT 'group type ' || machine_name FROM group_type WHERE config::text LIKE '%"translation"%'
+UNION ALL SELECT 'setting ' || key FROM site_config WHERE value::text LIKE '%"translation"%'
+UNION ALL SELECT 'item type ' || type FROM item_type WHERE settings::text LIKE '%"translation"%'
+UNION ALL SELECT 'item type ' || type FROM site_item_type WHERE settings::text LIKE '%"translation"%'
+UNION ALL SELECT 'staged change to ' || a.entity_type || ' ' || a.entity_id
+    FROM config_stage_association a JOIN config_revision r ON r.id = a.target_revision_id
+    WHERE a.entity_id = 'translation' OR r.data::text LIKE '%"translation"%'
+UNION ALL SELECT 'item ' || id || ' (' || title || ')' FROM item
+    WHERE fields::text LIKE '%"translation"%';
+```
+
+5. What is outside the database is yours to change:
+   - **Exported config.** Export again after the rename, and delete the old
+     `item_type.translation.yml`. Files that name the type (items, gathers, tiles,
+     roles, lenses, search) are written with the new name.
+   - **A plugin that declares the type** makes it again when it starts. Install a
+     version that declares the new name before you upgrade. The same goes for a
+     plugin's own tables and settings that hold a type name; of those shipped with
+     Trovato only the document ingest mapping does, and it is carried above.
+   - **Templates** named after the type, such as `elements/item--translation.html`.
+   - **Links and programs** that name it: `/item/add/translation`, and
+     `/api/v1/items?type=translation`.
+
+If the upgrade has already stopped: do steps 1 and 2, run `trovato migrate` again,
+start the new release, then do the others.
+
+### A comment without an item
+
+A site on 0.107.0 or older has nothing to check: its comments are in a table of
+their own, which holds this already. On a build where comments are items
+already, or where the upgrade stopped at an item, this lists what a statement
+written by hand left behind:
+
+```sql
+SELECT id, kind, title, host_id FROM item
+WHERE (kind = 1) <> (host_id IS NOT NULL);
+```
+
+Delete such a comment, or set `host_id` to the item it is on; set `host_id` of an
+item of another kind to NULL. Then run `trovato migrate` again.
+
+### Disk space, and plugins that query `item`
+
+The new indexes need about as much free disk space as the largest of the ones
+they replace, `idx_item_fields`, because each old one is dropped when its
+replacement is ready.
+
+**For plugin authors:** a raw query over `item` that does not say which kind it
+wants still answers the same, but no longer uses the indexes that serve listings
+(by date, title, fields, search text or author), because those leave translations
+out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
+
+## The development database role is not a superuser
+
+**Who this affects:** you develop or test Trovato on the PostgreSQL of
+`docker-compose.yml`. Nothing changes for a production site: its role is yours to
+choose, and `deploy/aws` already uses one that is not a superuser. The
+question below tells what yours is.
+
+**What changed:** a new volume has three roles. The kernel still connects as
+`trovato` (`POSTGRES_USER` and `POSTGRES_PASSWORD` in `.env`), which is no superuser
+now and acts as `trovato_owner`, the owner of every database. The server's superuser
+is `trovato_superuser`, which can log in only inside the container. So a query that
+needs a superuser fails on your machine and in CI, not first on a real site.
+
+**A volume you have keeps working as it is**, and its `trovato` stays a superuser.
+This says `t` when you have that kind:
+
+```sh
+docker compose exec postgres psql -U trovato -d trovato -c 'SELECT rolsuper FROM pg_roles WHERE rolname = session_user'
+```
+
+**The containers of `docker-compose.cluster.yml`** hold nothing to keep: remove
+them once with `docker compose -f docker-compose.cluster.yml down -v`.
+
+**To move a volume to the plain role,** stop every kernel and test that uses it,
+then:
+
+```sh
+docker compose up -d --wait postgres
+docker compose exec -T postgres bash < docker/postgres/move-to-plain-role.sh
+```
+
+It renames the superuser, makes the two roles, and gives `trovato_owner` every
+database the old role owned with all the kernel, its plugins and its tests keep there.
+No row changes, and the password and `DATABASE_URL` stay the same. A template database,
+one that takes no connections, an event trigger or a foreign data wrapper of your own
+stays with the superuser. If it stops half way, run the second command again. It also sets the
+limit on temporary files of the entry below. On a volume that has the new roles,
+name `trovato_superuser` in commands of your own that need a superuser. On a volume
+that is already moved, the script changes nothing.
+
+## A config import refuses the translations the screen refuses
+
+**Who this affects:** a site that keeps translations as config files
+(`item_translation.<item id>.<language>.yml`) and imports them with `trovato
+config import`. Nothing stored changes and there is no downtime.
+
+**What changed:** an import is refused a translation of a comment or of a form
+submission, one into the item's own language, one without a title, and one whose fields are not given by
+name. Nothing of the set is written while it holds such a file. A file that says
+exactly what the site has stored is never refused, and writes nothing, so a
+site's own export still goes back in. The import also fires `tap_item_update` for
+each translation it changes, so a plugin that reacts to a changed item now hears
+of these. When it cannot load the plugins, it writes no translation and says so.
+
+**Before you upgrade,** list the stored translations whose file another site
+would refuse, or this one once the file is changed:
+
+```sql
+SELECT t.item_id, t.language, t.title FROM item_translation t
+JOIN item i ON i.id = t.item_id
+WHERE i.kind IN (1, 3) OR i.language = t.language OR btrim(t.title) = ''
+   OR jsonb_typeof(t.fields) NOT IN ('object', 'null');
+```
+
+A translation without a title: open the item's **Translate** screen, choose the
+language, give it a title and save.
+
+A title does not cure a translation of a comment or of a form submission, or one
+into the language the item is written in now, and the screen refuses both. Where the site's default is
+another language, a page in the item's language shows such a row in place of the
+item's own words, so copy what you want to keep into the item first. Then remove
+the stored row. Deleting only the file
+does not help, because the next export writes it again. The upgrade that makes
+translations items asks for this too, and brings a script that does it and keeps a
+copy: ["Translations are items"](#translations-are-items-planned-downtime).
+
+Run `trovato cache clear`, then export again. `trovato config import <dir>
+--dry-run` names every file that is still refused, and writes nothing.
+
+## A plugin's calls have limits on rows, bytes, locks and instructions
+
+**Who this affects:** a site that runs a plugin of its own, or one from another
+repository, that reads a very long table in one call, holds or waits for locks, or
+computes for a long time. The plugins shipped with Trovato are not affected.
+There is no downtime and no data changes.
+
+**What changed:**
+
+| Setting | Default | A plugin past it |
+|---|---|---|
+| `PLUGIN_LIMIT_QUERY_ROWS` | 10,000 rows from one SQL statement | gets -89 (`ERR_DB_RESULT_TOO_LARGE`) and no rows; a write is rolled back |
+| `PLUGIN_LIMIT_QUERY_BYTES` | 16 MB from one SQL statement | the same |
+| `PLUGIN_LOCK_TIMEOUT_MS` | 2,000 ms waiting for a lock | gets -12 (`ERR_SQL_FAILED`); before, it waited as long as the statement may run, 5 or 30 seconds |
+| `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` | 1,800 s for one statement of its migration | the migration rolls back; before, it had no limit |
+| `PLUGIN_ENABLE_FUEL` | on, was off | see the next two |
+| `PLUGIN_FUEL_LIMIT` | 10,000,000,000 instructions in one call | the call ends with an error |
+| `PLUGIN_BACKGROUND_FUEL_LIMIT` | 150,000,000,000 for cron, queue jobs and timers | the same, and a queue job is not tried again |
+
+`PLUGIN_BACKGROUND_FUEL_LIMIT` follows your other settings when it is not set: it is
+1,000,000,000 for each second of `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS`, and never
+less than `PLUGIN_FUEL_LIMIT`. A zero for either fuel limit is the default now, not
+no fuel.
+
+A semantic search still returns as many candidates as
+`GATHER_SEMANTIC_SEARCH_MAX` allows, also above the row limit.
+
+A setting that a plugin's migration changes with `SET` no longer reaches the
+plugins after it.
+
+**Find out before you upgrade.** Turn fuel on in the release you run now
+(`PLUGIN_ENABLE_FUEL=true`), use the site for a while, and look for
+`all fuel consumed` in the log. For rows, look at each `query_raw` and
+`db::select` of the plugin that has no `LIMIT`, and count the rows of its table. If
+a plugin's upgrade rewrites a table that takes longer than 30 minutes, raise the
+migration setting first.
+
+**After the upgrade** the log line `plugin query refused` names the plugin, the
+limit and the statement.
+
+**What to do instead:** read a page at a time
+([docs/plugin-development.md](docs/plugin-development.md#limits-on-what-a-call-reads-and-waits)).
+Until the plugin does, raise the setting.
+
+**Your database server:** the temporary files of one session should have a limit
+as well, so that one query cannot fill the disk. Only a superuser can set it. A new
+volume of `docker-compose.yml` has it, and one that exists gets it with the commands
+of the entry above. On a server of your own, a superuser sets it on the role of your
+`DATABASE_URL`, as `docker/postgres/init/10-roles.sql` does. Building an index on
+a very large table uses temporary files too: raise the limit for that. On Amazon
+RDS nobody is a superuser, so set `temp_file_limit` (in kB, `4194304`) in the
+instance's parameter group; `deploy/aws` does.
+
 ## A plugin's raw SQL calls only listed functions
 
 **Who this affects:** a site that runs a plugin of its own, or one from another
@@ -141,7 +1054,7 @@ table is refused, to read as well as to write:
   name, the `TABLE name` command, a reserved word as a name or label without
   quotes or `AS`, a comment directly after an operator, a string continued on
   the next line, and a name with Unicode escapes.
-- A refused plugin can still be disabled and uninstalled. Until its manifest is
+- A plugin refused for its tables can still be disabled and uninstalled. Until its manifest is
   corrected, `trovato config export` leaves out its `[config] tables`.
 
 **Find out before you upgrade.** List the plugins that declare tables or hold
@@ -249,6 +1162,7 @@ the three did nothing before, and the migration deletes it.
 SELECT format FROM text_format WHERE format IN ('ai', 'stages')
 UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
 ```
+
 ## Every item's words have a version
 
 **Who this affects:** a site that imported items with `trovato config import`
@@ -1172,6 +2086,25 @@ these. Once a statement has its lock, the table waits until the migration's
 transaction commits, so a migration keeps the work under an exclusive lock
 short and leaves backfills to a batched job.
 
+### Skipping releases
+
+`trovato migrate`, and a server that migrates as it starts, go from one release
+to the next. A schema that is further behind is refused before anything is
+applied, because servers of the old release may still be running on it. The
+message names the releases to go through, in order. To take them all at once,
+within one major version:
+
+```sh
+# stop every server, take a backup, then with the new release:
+trovato migrate --servers-stopped
+```
+
+A new major version upgrades only from the last release of the one before it,
+with or without the flag. After skipping releases, the way back is the backup:
+the schema supports only the release just before the new one. `trovato migrate
+--check` says whether a release may migrate the schema, and changes nothing. A
+site upgraded from a release that did not record its version yet is not refused.
+
 ### Rolling back
 
 **Redeploy the previous image or binary. Never roll back the schema.** There
@@ -1183,8 +2116,14 @@ accepts migrations it does not know unless one is marked incompatible.
 - One server: reinstall the previous binary and restart it. With the default
   `MIGRATE_ON_START=true` it finds nothing to apply and starts.
 
-When the newer release is fixed, upgrade again. Its migrations are already
-applied, so `trovato migrate` finds nothing to do.
+When the newer release is fixed, upgrade again. If the fix is a later release,
+stop the servers before you migrate: the rule above goes by the schema's release,
+and the servers run an older one. `deploy.sh` refuses this by itself.
+
+**Not past a security release.** The entry of a release that fixes a security
+hole has the line `Rollback floor: yes`, alone. Once that release has migrated
+the schema, an older server, from 0.108.0 on, does not become ready, and
+`rollback.sh` refuses its image. Go forward to a fixed release instead.
 
 ## v0.107.0 — 2026-12-16
 

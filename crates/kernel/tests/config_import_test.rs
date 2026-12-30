@@ -299,10 +299,20 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
         }
     };
 
+    // The fixture's tile is of a type nothing draws and on a stage, so it is said to be
+    // kept and not shown. Nothing else is worth a warning.
+    let (of_the_tile, others): (Vec<_>, Vec<_>) = result
+        .warnings
+        .iter()
+        .partition(|w| w.starts_with("tile fixture_notice "));
     assert!(
-        result.warnings.is_empty(),
-        "the fixture config set should import without warnings: {:?}",
-        result.warnings
+        others.is_empty(),
+        "the fixture config set should import without warnings: {others:?}"
+    );
+    assert!(
+        matches!(of_the_tile[..], [kind, stage]
+            if kind.contains("type static") && stage.contains("on a stage")),
+        "{of_the_tile:?}"
     );
     assert_eq!(
         result.total(),
@@ -345,7 +355,7 @@ async fn the_fixture_config_set_imports_clean_on_a_fresh_database() {
     // Tiles and menu links were in the failing set too. The install's own tiles,
     // of the standard menus, are told by their ids.
     let tiles: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tile \
+        "SELECT COUNT(*) FROM tile_placement \
          WHERE id <> md5(tenant_id::text || ':' || machine_name)::uuid",
     )
     .fetch_one(db.pool())
@@ -426,7 +436,7 @@ async fn the_network_site_config_sets_the_front_page_and_reimports_unchanged() {
                (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM item i), \
                (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM url_alias a), \
                (SELECT jsonb_object_agg(c.key, c.value) FROM site_config c), \
-               (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile t), \
+               (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM tile_placement t), \
                (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM menu_link m))",
         )
         .fetch_one(db.pool())
@@ -713,9 +723,11 @@ async fn menu_link_import_binds_parent_hidden_plugin_and_stage() {
     db.cleanup().await;
 }
 
-/// A tile lands on the stage its file declares, not on Live.
+/// A tile is on Live alone. One whose file declares another stage was on no
+/// page, and lands where no page shows it, which the import says; so does one of
+/// a type nothing draws.
 #[tokio::test]
-async fn tile_import_lands_on_the_declared_stage() {
+async fn tile_import_never_shows_a_tile_of_another_stage() {
     let db = ScratchDb::new("tilestage").await;
     let storage = db.storage();
 
@@ -731,22 +743,28 @@ async fn tile_import_lands_on_the_declared_stage() {
         ),
     );
 
-    if let Err(e) = import_config(&storage, db.pool(), dir.path(), false).await {
-        db.cleanup().await;
-        panic!("the tile must import clean: {e:#}");
-    }
+    let said = match import_config(&storage, db.pool(), dir.path(), false).await {
+        Ok(result) => result.warnings,
+        Err(e) => {
+            db.cleanup().await;
+            panic!("the tile must import: {e:#}");
+        }
+    };
 
-    let stage_id: uuid::Uuid =
-        sqlx::query_scalar("SELECT stage_id FROM tile WHERE machine_name = 'roundtrip_tile'")
-            .fetch_one(db.pool())
-            .await
-            .expect("failed to read the imported tile");
-
+    let tile = common::tiles::named(db.pool(), "roundtrip_tile")
+        .await
+        .expect("the imported tile");
     assert_eq!(
-        stage_id,
-        OTHER_STAGE_ID.parse::<uuid::Uuid>().unwrap(),
-        "a tile must land on the stage its config file declares"
+        (tile.status, tile.stage_id),
+        (0, trovato_kernel::models::stage::LIVE_STAGE_ID),
+        "a tile of another stage must not be shown"
     );
+    for why in ["it is on a stage", "a tile of the type custom"] {
+        assert!(
+            said.iter().any(|w| w.contains(tile_id) && w.contains(why)),
+            "{why}: {said:?}"
+        );
+    }
 
     db.cleanup().await;
 }
@@ -1757,9 +1775,6 @@ async fn a_config_file_writes_a_content_translation() {
     let storage = db.storage();
     let item_id = "0193a5a0-0002-7000-8000-0000000000f1";
 
-    // The table belongs to `trovato_content_translation`, so a database with
-    // only the kernel's migrations does not have it.
-    create_item_translation_table(&db).await;
     seed_language(&db, "it", "Italian").await;
 
     let dir = TempConfigDir::new("itemtrans");
@@ -1799,15 +1814,13 @@ async fn a_config_file_writes_a_content_translation() {
 
 /// A translation of an item that does not exist is refused.
 ///
-/// `item_translation` has no foreign key to `item`, so without this check the
-/// file would import cleanly and produce a row nothing ever reads.
+/// The check names the file and the item, before the first write.
 #[tokio::test]
 async fn a_translation_of_a_missing_item_is_refused() {
     let db = ScratchDb::new("itemtransorphan").await;
     let storage = db.storage();
     let missing = "0193a5a0-0002-7000-8000-0000000000f2";
 
-    create_item_translation_table(&db).await;
     seed_language(&db, "it", "Italian").await;
 
     let dir = TempConfigDir::new("itemtransorphan");
@@ -1820,24 +1833,6 @@ async fn a_translation_of_a_missing_item_is_refused() {
     let refused = result.is_err();
     db.cleanup().await;
     assert!(refused, "a translation of a missing item must be refused");
-}
-
-/// Create the plugin-owned `item_translation` table on a scratch database.
-async fn create_item_translation_table(db: &ScratchDb) {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS item_translation (
-            item_id UUID NOT NULL,
-            language VARCHAR(12) NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            fields JSONB NOT NULL DEFAULT '{}',
-            created BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::bigint,
-            changed BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::bigint,
-            PRIMARY KEY (item_id, language)
-        )",
-    )
-    .execute(db.pool())
-    .await
-    .expect("create item_translation");
 }
 
 async fn seed_language(db: &ScratchDb, id: &str, label: &str) {
@@ -2215,7 +2210,8 @@ async fn config_files_without_timestamps_import_and_are_stamped_now() {
         ),
         (
             "tile",
-            "SELECT created FROM tile WHERE machine_name = 'notimestamps_tile'",
+            "SELECT i.created FROM item i JOIN tile_placement p ON p.tile_id = i.id \
+             WHERE p.machine_name = 'notimestamps_tile'",
         ),
         (
             "menu link",
@@ -2298,11 +2294,10 @@ async fn a_gather_tile_item_count_survives_import_and_export() {
         db.cleanup().await;
         panic!("the gather tile must import clean: {e:#}");
     }
-    let config: serde_json::Value =
-        sqlx::query_scalar("SELECT config FROM tile WHERE machine_name = 'gather_tile_rt'")
-            .fetch_one(db.pool())
-            .await
-            .expect("the imported tile");
+    let config = common::tiles::named(db.pool(), "gather_tile_rt")
+        .await
+        .expect("the imported tile")
+        .config;
     assert_eq!(config["items"], serde_json::json!(12), "{config}");
 
     let export = TempConfigDir::new("gathertile_export");
@@ -2395,11 +2390,10 @@ async fn a_tile_audience_rule_survives_import_and_export() {
         db.cleanup().await;
         panic!("the tile must import clean: {e:#}");
     }
-    let visibility: serde_json::Value =
-        sqlx::query_scalar("SELECT visibility FROM tile WHERE machine_name = 'login_tile_rt'")
-            .fetch_one(db.pool())
-            .await
-            .expect("the imported tile");
+    let visibility = common::tiles::named(db.pool(), "login_tile_rt")
+        .await
+        .expect("the imported tile")
+        .visibility;
     assert_eq!(visibility["audience"], serde_json::json!("anonymous"));
 
     let export = TempConfigDir::new("tileaudience_export");

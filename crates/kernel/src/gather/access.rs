@@ -22,6 +22,7 @@
 
 use crate::access::ViewerFacts;
 use crate::access::sql::{SiteRule, id_list, site_rule_sql};
+use crate::content::translation::WORDS;
 use crate::gather::types::{GatherQuery, QueryField};
 use crate::models::Item;
 use crate::models::stage::{LIVE_STAGE_ID, Stage, StageVisibility};
@@ -264,6 +265,12 @@ pub(crate) struct ListedKinds {
     pub(crate) media: bool,
     /// Menu link items (BG15 part 18).
     pub(crate) links: bool,
+    /// Translation items (BG167).
+    pub(crate) translations: bool,
+    /// Comment items and nothing else: the comment rule reads the item each is
+    /// on, which no SQL here does. A gather that lists another kind too keeps
+    /// the SQL of that kind, which admits no comment.
+    pub(crate) comments: bool,
 }
 
 impl ListedKinds {
@@ -273,18 +280,28 @@ impl ListedKinds {
         Self {
             media: lists(crate::content::kind::MEDIA_KIND),
             links: lists(crate::content::kind::MENU_LINK_KIND),
+            translations: lists(crate::content::kind::TRANSLATION_KIND),
+            comments: lists(crate::content::kind::COMMENT_KIND)
+                && definition
+                    .kinds
+                    .iter()
+                    .all(|k| k == crate::content::kind::COMMENT_KIND),
         }
     }
 
     /// Whether the SQL rule admits every row of these kinds the item check
     /// allows `viewer`: they see every media item, and they may change the
-    /// site's menus.
+    /// site's menus. It admits no translation, which follows its original.
     fn exact_for(self, viewer: &UserContext) -> bool {
         if self == Self::default() {
             return true;
         }
+        if self.comments {
+            return false;
+        }
         let facts = ViewerFacts::of(viewer);
-        (!self.media || crate::access::media::sees_all_media(&facts))
+        !self.translations
+            && (!self.media || crate::access::media::sees_all_media(&facts))
             && (!self.links
                 || crate::access::decide::has_permission(
                     &facts,
@@ -306,7 +323,10 @@ impl PagePath {
     /// a media listing is read by the scan unless the viewer sees every media
     /// item, where the media part is the kind alone. A listing of menu links is
     /// likewise read by the scan unless the viewer may change the site's menus
-    /// ([`crate::access::sql::SiteRule::link_sql`]).
+    /// ([`crate::access::sql::SiteRule::link_sql`]), and one of comments alone by
+    /// the scan for everyone but an administrator. A listing of translations is
+    /// read by the scan in the same way: what the viewer may do with each original
+    /// is the item check's to say.
     ///
     /// The gather's item type cannot narrow `plugins_vote`: a manifest's
     /// `[access]` table names the fields a plugin reads per type, not the
@@ -367,11 +387,13 @@ pub(crate) struct ViewAccess<'a> {
     items: &'a crate::content::ItemService,
     viewer: &'a UserContext,
     groups: Option<crate::content::item_service::GroupPrefetch>,
+    through: crate::content::item_service::ViewedThrough,
 }
 
 impl<'a> ViewAccess<'a> {
     /// Prepare the decisions for `candidates`. When group rules can apply to
-    /// the viewer (`group_aware`) their facts are read once, here, on `conn`.
+    /// the viewer (`group_aware`) their facts are read once, here, on `conn`,
+    /// and so are the items the comments among them are on.
     pub(crate) async fn prepare(
         items: &'a crate::content::ItemService,
         viewer: &'a UserContext,
@@ -384,10 +406,12 @@ impl<'a> ViewAccess<'a> {
         } else {
             None
         };
+        let through = items.comments_viewed_through(candidates, viewer).await;
         Self {
             items,
             viewer,
             groups,
+            through,
         }
     }
 
@@ -396,12 +420,12 @@ impl<'a> ViewAccess<'a> {
         match (item, &self.groups) {
             (Some(item), Some(groups)) => self
                 .items
-                .check_access_prefetched(item, "view", self.viewer, groups)
+                .check_access_prefetched(item, "view", self.viewer, groups, Some(&self.through))
                 .await
                 .unwrap_or(false),
             (Some(item), None) => self
                 .items
-                .check_access(item, "view", self.viewer)
+                .check_access_through(item, "view", self.viewer, &self.through)
                 .await
                 .unwrap_or(false),
             (None, _) => false,
@@ -477,7 +501,11 @@ impl ItemRows {
     }
 
     /// Add `row`, of `item`.
-    pub(crate) fn push(&mut self, row: serde_json::Value, item: RowItem) {
+    /// The words of a translation that are part of a field are put in place.
+    pub(crate) fn push(&mut self, mut row: serde_json::Value, item: RowItem) {
+        if let Some(fields) = row.get_mut("fields") {
+            crate::content::translation::put_words(fields);
+        }
         self.rows.push(row);
         self.items.push(item);
     }
@@ -539,6 +567,25 @@ pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
     })
 }
 
+/// The item field that decides who may see `path`, a path below `fields`: its
+/// top level one, or for a word of a translation (`_words.booking.title`) the
+/// field the word is a part of.
+pub(crate) fn governing_field(path: &str) -> &str {
+    let mut names = path.split('.');
+    match (names.next(), names.next()) {
+        (Some(WORDS), Some(field)) => field,
+        (Some(field), _) => field,
+        (None, _) => path,
+    }
+}
+
+/// Whether `name`, a field a gather names, is the words of every field of a
+/// translation at once. No one decision is about them, so none is asked for:
+/// a definition that names them is refused.
+pub(crate) fn names_all_words(name: &str) -> bool {
+    name.strip_prefix("fields.") == Some(WORDS)
+}
+
 /// For a gather that projects an **explicit** field list, map each output key
 /// that comes from a dynamic item field (`fields.<name>` projections) to the
 /// item field name the field-access decision is keyed on. Raw column
@@ -548,14 +595,13 @@ pub(crate) fn access_item_from_row(row: &serde_json::Value) -> Option<Item> {
 /// The output key is the projection's label when set, else the JSONB path — the
 /// same aliasing the query builder's `add_select_fields` applies. A nested path
 /// (`fields.meta.sub`) is governed by its **top-level** field (`meta`), since
-/// field access is per top-level field.
+/// field access is per top-level field ([`governing_field`]).
 pub(crate) fn field_projection_map(fields: &[QueryField]) -> Vec<(String, String)> {
     let mut map = Vec::new();
     for field in fields {
         if let Some(path) = field.field_name.strip_prefix("fields.") {
             let output_key = field.result_key().to_string();
-            let item_field = path.split('.').next().unwrap_or(path).to_string();
-            map.push((output_key, item_field));
+            map.push((output_key, governing_field(path).to_string()));
         }
     }
     map
@@ -579,13 +625,32 @@ pub(crate) fn whole_fields_projection_keys(fields: &[QueryField]) -> Vec<String>
         .collect()
 }
 
-/// Remove every key `decisions` denies from a nested `fields` object; a field
-/// with no decision is kept (fail-open).
+/// Remove every key `decisions` denies from a nested `fields` object, and its
+/// words from the words of a translation; a field with no decision is kept
+/// (fail-open).
 fn retain_allowed_fields(
     fields: &mut serde_json::Map<String, serde_json::Value>,
     decisions: &HashMap<String, bool>,
 ) {
-    fields.retain(|k, _| decisions.get(k).copied().unwrap_or(true));
+    let allowed = |field: &String| decisions.get(field).copied().unwrap_or(true);
+    fields.retain(|k, _| allowed(k));
+    if let Some(words) = fields.get_mut(WORDS).and_then(|v| v.as_object_mut()) {
+        words.retain(|k, _| allowed(k));
+    }
+}
+
+/// The item fields a whole `fields` object holds something of: its keys, and
+/// the fields the words of a translation in it are parts of.
+fn fields_within(fields: Option<&serde_json::Value>) -> impl Iterator<Item = &String> {
+    let fields = fields.and_then(|v| v.as_object());
+    let words = fields
+        .and_then(|f| f.get(WORDS))
+        .and_then(|v| v.as_object());
+    fields
+        .into_iter()
+        .chain(words)
+        .flat_map(|object| object.keys())
+        .filter(|key| *key != WORDS)
 }
 
 /// The item field names `apply_field_filtering` asks the field access
@@ -607,11 +672,7 @@ pub(crate) fn field_names_to_decide(
         }
     };
     if is_star {
-        if let Some(obj) = row.get("fields").and_then(|v| v.as_object()) {
-            for k in obj.keys() {
-                note(k);
-            }
-        }
+        fields_within(row.get("fields")).for_each(|name| note(name));
     } else {
         for (_out, item_field) in field_map {
             note(item_field);
@@ -619,11 +680,7 @@ pub(crate) fn field_names_to_decide(
         // A whole `fields` projection is decided per nested key, as the
         // star case is.
         for key in whole_fields_keys {
-            if let Some(obj) = row.get(key).and_then(|v| v.as_object()) {
-                for k in obj.keys() {
-                    note(k);
-                }
-            }
+            fields_within(row.get(key)).for_each(|name| note(name));
         }
     }
     names
@@ -786,7 +843,7 @@ mod tests {
                     stage_aware,
                     ListedKinds {
                         media,
-                        links: false
+                        ..Default::default()
                     },
                     &visitor(),
                     &[LIVE_STAGE_ID],
@@ -863,8 +920,8 @@ mod tests {
     fn a_link_listing_is_scanned_unless_the_viewer_edits_menus() {
         let links = |viewer: &UserContext| {
             let lists = ListedKinds {
-                media: false,
                 links: true,
+                ..Default::default()
             };
             PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
         };
@@ -881,6 +938,62 @@ mod tests {
         assert!(!rule.as_sql().contains("item.kind = 7"), "{rule:?}");
     }
 
+    /// The SQL rule admits no translation, so whoever reads a listing of them,
+    /// but the administrator, reads it through the item check.
+    #[test]
+    fn a_translation_listing_is_scanned_for_everyone_but_the_administrator() {
+        let translations = |viewer: &UserContext| {
+            let lists = ListedKinds {
+                translations: true,
+                ..Default::default()
+            };
+            PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
+        };
+        let translator = UserContext::authenticated(
+            Uuid::now_v7(),
+            vec![crate::access::translation::TRANSLATE_CONTENT.to_string()],
+        );
+        assert_eq!(translations(&translator), PagePath::Scan);
+        assert_eq!(translations(&UserContext::anonymous()), PagePath::Scan);
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        assert_eq!(translations(&admin), PagePath::Sql(None));
+    }
+
+    /// Only a gather of comments alone is one: beside content, comments leave
+    /// the count to the SQL of content, which admits none.
+    #[test]
+    fn a_listing_of_content_and_comments_is_no_comment_listing() {
+        let lists = |kinds: serde_json::Value| {
+            let definition: crate::gather::types::QueryDefinition =
+                serde_json::from_value(serde_json::json!({ "base_table": "item", "kinds": kinds }))
+                    .unwrap();
+            ListedKinds::of(&definition).comments
+        };
+        assert!(lists(serde_json::json!(["comment"])));
+        assert!(!lists(serde_json::json!(["content", "comment"])));
+        assert!(!lists(serde_json::json!([])));
+    }
+
+    /// A gather that lists comments is read by the scan: whether a comment may
+    /// be seen is decided by the item it is on.
+    #[test]
+    fn a_comment_listing_is_scanned_for_all_but_an_administrator() {
+        let comments = |viewer: &UserContext| {
+            let lists = ListedKinds {
+                comments: true,
+                ..ListedKinds::default()
+            };
+            PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
+        };
+        let moderator =
+            UserContext::authenticated(Uuid::now_v7(), vec!["administer comments".to_string()]);
+        for viewer in [reader(), UserContext::anonymous(), moderator] {
+            assert_eq!(comments(&viewer), PagePath::Scan);
+        }
+        let admin = UserContext::administrator(Uuid::now_v7(), vec![]);
+        assert_eq!(comments(&admin), PagePath::Sql(None));
+    }
+
     /// A gather that lists media is exact in SQL only for a viewer who sees
     /// every media item; anyone else's media rows are decided by the item
     /// check, which counts a using item a group or another stage opens.
@@ -889,7 +1002,7 @@ mod tests {
         let media = |viewer: &UserContext| {
             let lists = ListedKinds {
                 media: true,
-                links: false,
+                ..Default::default()
             };
             PagePath::choose(false, false, true, lists, viewer, &[LIVE_STAGE_ID], &[])
         };
@@ -1318,6 +1431,37 @@ mod tests {
         assert!(obj.contains_key("ssn"));
         assert!(!obj.contains_key("id"));
         assert!(!obj.contains_key("type"));
+    }
+
+    /// A word of a translation is decided as the field it is a part of, in a
+    /// column that names it and in the whole `fields` of a row.
+    #[test]
+    fn a_word_of_a_translation_is_decided_as_its_field() {
+        for (path, governs) in [
+            ("booking", "booking"),
+            ("booking.title", "booking"),
+            ("_words.booking.title", "booking"),
+            ("_words.booking", "booking"),
+        ] {
+            assert_eq!(governing_field(path), governs, "{path}");
+        }
+        assert!(names_all_words("fields._words"));
+        assert!(!names_all_words("fields._words.booking.title"));
+
+        let row = serde_json::json!({ "fields": {
+            "tagline": "Quieto", "_words": { "booking": { "title": "x" }, "map": { "title": "y" } }
+        }});
+        let asked = field_names_to_decide(&row, true, &[], &[]);
+        assert_eq!(asked, ["tagline", "booking", "map"]);
+        let mut fields = row["fields"].as_object().unwrap().clone();
+        retain_allowed_fields(
+            &mut fields,
+            &HashMap::from([("booking".to_string(), false)]),
+        );
+        assert_eq!(
+            serde_json::Value::Object(fields),
+            serde_json::json!({ "tagline": "Quieto", "_words": { "map": { "title": "y" } } })
+        );
     }
 
     #[test]

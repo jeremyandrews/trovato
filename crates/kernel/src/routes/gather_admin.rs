@@ -1018,7 +1018,7 @@ async fn create_submit(
         description: values.stored_description(),
         definition,
         display,
-        plugin: "admin".to_string(),
+        plugin: crate::plugin::names::ADMIN.to_string(),
         created: now,
         changed: now,
     };

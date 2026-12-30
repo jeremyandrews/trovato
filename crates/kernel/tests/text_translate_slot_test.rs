@@ -367,11 +367,7 @@ async fn stored(app: &TestApp, item: Uuid) -> Option<(String, serde_json::Value,
 async fn remove_translation(app: &TestApp, item: Uuid) {
     let db = app.db.clone();
     defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(item)
-            .execute(&db)
-            .await
-            .ok();
+        common::remove_translations(&db, item).await;
     });
 }
 
@@ -857,8 +853,12 @@ fn a_plugin_provider_needs_no_use_ai_and_no_ai_provider() {
     });
 }
 
-/// Make `plugin` enabled in the stored status for this test, and disabled after.
+/// Make `plugin` enabled in the stored status for this test, and disabled after,
+/// holding its status turn throughout: other targets switch the same plugin off.
 async fn enable_for_this_test(db: &sqlx::PgPool, plugin: &'static str) {
+    common::plugin_turns::plugin_status_turn(plugin)
+        .hold()
+        .await;
     status::install_plugin(db, plugin, "0.106.0").await.unwrap();
     status::set_status(db, plugin, status::STATUS_ENABLED)
         .await
@@ -1137,19 +1137,16 @@ fn a_link_title_is_translated_and_a_field_named_prefill_saves() {
             "{status}: {body}"
         );
         let (_, fields, _) = stored(app, item).await.expect("saved");
+        // The words alone are stored: the rest of the link is the item's.
         assert_eq!(
-            fields["homepage"],
-            serde_json::json!({"uri": "https://example.com/barga", "title": "[it] Visit Barga", "new_tab": true}),
+            fields["_words"]["homepage"],
+            serde_json::json!({"title": "[it] Visit Barga"}),
             "{fields}"
         );
 
         // A field named `prefill` is an ordinary box: saving it saves.
         remove_translation(app, item).await;
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(item)
-            .execute(&app.db)
-            .await
-            .unwrap();
+        common::remove_translations(&app.db, item).await;
         let typed = [("title", "Pagina"), ("prefill", "Scritto a mano")];
         let (status, body) = submit(app, &who, item, &typed, "op=Save", None).await;
         assert!(

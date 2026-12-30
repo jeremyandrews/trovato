@@ -1,7 +1,8 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
 
-{#- The plugins (routes::plugin_admin): `plugins`, one row each. Every
+{#- The plugins (routes::plugin_admin): `refused`, the ones that do not load
+    and why, then `plugins`, one row each. Every
     enable, disable and uninstall button belongs to `toggle_form`, one
     pipeline form for the table, and posts its action as its name and the
     plugin as its value. Uninstall asks first (`?confirm`, admin_confirm). -#}
@@ -17,6 +18,28 @@
     {{ t(s="Grant it only to a plugin you trust with all of the site's content.") }}
     {{ t(s="See {document}.", document="docs/plugin-capabilities.md") }}
 </p>
+{% endif %}
+
+{% if refused | length > 0 %}
+<div class="table-scroll" role="region" aria-labelledby="refused-caption" tabindex="0">
+    <table class="table" id="plugin-refused">
+        <caption id="refused-caption">{{ t(s="Plugins that did not load") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Plugin") }}</th>
+                <th scope="col">{{ t(s="Reason") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for refusal in refused %}
+            <tr>
+                <th scope="row"><code>{{ refusal.plugin }}</code></th>
+                <td class="plugin-refusal__reason">{{ refusal.reason }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
 {% endif %}
 
 {% if plugins | length > 0 %}
@@ -89,7 +112,7 @@
             <tr>
                 <th scope="row"><code>{{ drop.plugin }}</code></th>
                 <td><code>{{ drop.declaration }}</code></td>
-                <td>{{ drop.reason }}</td>
+                <td class="plugin-refusal__reason">{{ drop.reason }}</td>
             </tr>
             {% endfor %}
         </tbody>
@@ -99,5 +122,30 @@
 {{ toggle_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
 {% else %}
 <div class="empty-state"><p>{{ t(s="No plugins found.") }}</p></div>
+{% endif %}
+{% if undeclared | length > 0 %}
+<div class="table-scroll" role="region" aria-labelledby="undeclared-caption" tabindex="0">
+    <table class="table" id="plugin-undeclared-fields">
+        <caption id="undeclared-caption">{{ t(s="Fields a plugin no longer declares") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Plugin") }}</th>
+                <th scope="col">{{ t(s="Content type") }}</th>
+                <th scope="col">{{ t(s="Field") }}</th>
+                <th scope="col">{{ t(s="What happens") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in undeclared %}
+            <tr data-undeclared-field="{{ row.item_type }}.{{ row.field }}">
+                <th scope="row"><code>{{ row.plugin }}</code></th>
+                <td><a href="/admin/structure/types/{{ row.item_type }}/fields"><code>{{ row.item_type }}</code></a></td>
+                <td>{{ row.label }} <code>{{ row.field }}</code></td>
+                <td>{{ t(s="The field and its values stay on the content type. Delete it from the type's fields when it is no longer wanted.") }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
 {% endif %}
 {% endblock content %}

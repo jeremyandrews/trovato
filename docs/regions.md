@@ -54,6 +54,57 @@ theme does not have, the tiles page marks it **Not shown by this theme**, the
 tile stays as it is, and it shows again when you return to a theme that has
 that region (or move the tile).
 
+### One tile in several places
+
+A tile and its places are two things. The tile is the content. A **placement** says where
+it is shown: a region, one theme or every theme, a weight, and conditions of its
+own. The same tile can then be placed any number of times, and an edit of it
+shows in every place. A site may have up to 500 placements for each theme, and
+500 for every theme.
+
+Today a tile you add on the tile screens gets one placement, for every theme, and
+the tile's form sets both. A screen for more places, and for the conditions the
+form does not have, is coming. When a tile is in several places, a change of its
+region, weight, visibility or **Active** is about the one you opened, a change of
+the rest is about all of them, and **Delete** takes away the one, and the tile
+with the last.
+
+A placement is shown when all of its conditions hold. A condition left empty is
+no rule.
+
+| Condition | Shown |
+|---|---|
+| `audience` | to `anyone`, or only to `anonymous` visitors or `authenticated` people |
+| `roles` | to a holder of one of these roles |
+| `item_types` | on the page of an item of one of these content types |
+| `languages` | on pages in one of these languages |
+| `paths` | on pages whose path matches one of these patterns |
+| `paths_exclude` | on pages whose path matches none of these patterns |
+
+A name is checked when you save: a role, content type or language the site does
+not have is refused, and so is a pattern that does not read. What a placement
+holds already is left alone, so a role deleted later does not stop you from
+changing something else.
+
+A **path pattern** is matched against the whole path, and capital letters count.
+Each list may hold 100 patterns of up to 255 bytes.
+
+| Write | For | Example |
+|---|---|---|
+| `*` | any characters except `/` | `/blog/*` is `/blog/summer`, not `/blog/2026/summer` |
+| `**` | any characters, `/` too | `/blog/**` is both |
+| `?` | one character except `/` | `/page?` is `/page1` |
+| `{a,b}` | either one | `/{news,blog}/**` |
+| `[abc]`, `[a-z]` | one of these characters | `/archive/[0-9][0-9]` |
+| `\` | the next character as itself | `/faq\?` is the path `/faq?` |
+
+`/shop{,/**}` is `/shop` and everything under it. Write a path as you read it,
+with its accents and spaces, not percent encoded.
+
+The older spelling of `trovato import`, the tile tools and `tile.*.yml` files stays
+as it was: there a rule is the path as its address has it (`/caf%C3%A9`), only a
+`*` at the very end is special, and it matches anything, `/` too.
+
 ## For a theme author
 
 Declare regions in `theme.toml`:

@@ -41,9 +41,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("site queries app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("site queries app init thread panicked")
     })
 }
 
@@ -105,15 +110,11 @@ fn visitor() -> UserContext {
     user
 }
 
-fn editor() -> UserContext {
-    UserContext::authenticated(
-        Uuid::now_v7(),
-        vec![
-            "access content".to_string(),
-            "view any content".to_string(),
-            "edit any content".to_string(),
-        ],
-    )
+async fn editor() -> UserContext {
+    // An account there is: a translation has an author, as any item does.
+    let permissions = ["access content", "view any content", "edit any content"];
+    let (id, _) = common::user_holding(app(), "b80s", &[]).await;
+    UserContext::authenticated(id, permissions.map(str::to_string).to_vec())
 }
 
 /// A marker for this test's items; the fixture narrows every op to it.
@@ -175,11 +176,7 @@ async fn seed(app: &TestApp, s: Seed<'_>) -> Uuid {
             .execute(&pool)
             .await
             .ok();
-        sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .ok();
+        common::remove_translations(&pool, id).await;
         sqlx::query("DELETE FROM item WHERE id = $1")
             .bind(id)
             .execute(&pool)
@@ -306,7 +303,7 @@ fn the_listing_is_the_newest_posts_of_two_types_with_urls() {
         alias(app, newest, &path).await;
 
         let op = |limit: u64| json!({"op": "listing", "types": [BLOG, NEWS], "limit": limit, "run": run});
-        let out = site(editor(), op(2)).await;
+        let out = site(editor().await, op(2)).await;
         let posts = &out["posts"];
         assert_eq!(ids(posts), strs(&[newest, middle]), "{out}");
         assert_eq!(posts[0]["url"], json!(path));
@@ -491,7 +488,7 @@ fn the_translation_sync_writes_leaves_and_removes() {
         });
         let sync = |declared: &Value| json!({"op": "translations", "type": DOCS, "run": run, "declared": declared});
 
-        let out = site(editor(), sync(&declared)).await;
+        let out = site(editor().await, sync(&declared)).await;
         assert_eq!(out["items"], 2, "{out}");
         assert_eq!(
             (
@@ -512,7 +509,7 @@ fn the_translation_sync_writes_leaves_and_removes() {
         );
         let changed_before = changed_of(app, first, "it").await;
 
-        let out = site(editor(), sync(&declared)).await;
+        let out = site(editor().await, sync(&declared)).await;
         assert_eq!(
             (
                 out["written"].as_u64(),
@@ -534,7 +531,7 @@ fn the_translation_sync_writes_leaves_and_removes() {
             .unwrap()
             .remove("he");
         fewer[second.to_string()]["it"]["title"] = json!("Secondo bis");
-        let out = site(editor(), sync(&fewer)).await;
+        let out = site(editor().await, sync(&fewer)).await;
         assert_eq!(
             (
                 out["written"].as_u64(),
@@ -569,6 +566,109 @@ fn the_translation_sync_writes_leaves_and_removes() {
             "each delete a visitor tries is refused as an edit would be: {out}"
         );
         assert_eq!(stored(app, first).await.len(), 1, "and nothing went");
+    });
+}
+
+/// On a moderated type a plugin's save goes through the workflow, as the user it
+/// acts for: what they may not publish is a draft beside the published words,
+/// and a language they may not archive stays.
+#[test]
+fn a_plugins_translation_of_a_moderated_type_waits_for_review() {
+    run_test(async {
+        let app = app();
+        common::ensure_translation_table(app);
+        let run = new_run();
+        let moderated = format!("b80s_mod_{}", &run[24..]);
+        app.state
+            .content_types()
+            .replace(
+                &moderated,
+                "Moderated",
+                None,
+                json!({"moderation": true, "fields": []}),
+            )
+            .await
+            .expect("make the type");
+        let owned = moderated.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(&owned)
+                .execute(&app.db)
+                .await
+                .ok();
+            app.state.content_types().invalidate(&owned);
+        });
+        let item = seed(app, Seed::new(&moderated, &run, 1)).await;
+        let may = |transitions: &[&str]| {
+            let transitions = transitions.iter();
+            let mut may: Vec<String> = transitions
+                .map(|t| format!("use editorial transition {t}"))
+                .collect();
+            may.extend(
+                ["access content", "view any content", "edit any content"].map(String::from),
+            );
+            may
+        };
+        let (id, _) = common::user_holding(app, "b80s", &[]).await;
+        let user = |transitions| UserContext::authenticated(id, may(transitions));
+        let sync = |title: Option<&str>| {
+            let declared = match title {
+                Some(title) => json!({item.to_string(): {"it": {"title": title, "fields": {}}}}),
+                None => json!({}),
+            };
+            json!({"op": "translations", "type": moderated, "run": run, "declared": declared})
+        };
+        let refused = |out: &Value| out["errors"][0]["code"].as_i64();
+        let denied = Some(i64::from(host_errors::ERR_ITEM_ACCESS_DENIED));
+
+        // Without a transition nothing is saved; with one, the first is a draft.
+        let out = site(user(&[]), sync(Some("Primo"))).await;
+        assert_eq!(refused(&out), denied, "{out}");
+        let out = site(user(&["create_new_draft"]), sync(Some("Primo"))).await;
+        assert_eq!(
+            (&out["written"], &out["errors"]),
+            (&json!(1), &json!([])),
+            "{out}"
+        );
+        assert_eq!(stored(app, item).await, vec![], "no reader has it");
+
+        let items = app.state.items();
+        let save = trovato_kernel::content::TranslationSave {
+            title: "Primo",
+            fields: &json!({}),
+            asked: trovato_kernel::content::moderation::Request::State("published"),
+            machine_draft: None,
+            source: None,
+            seen: trovato_kernel::content::translation_drafts::Seen::Unsaid,
+        };
+        items
+            .translate_with(item, "it", save, &user(&["publish"]))
+            .await
+            .expect("publish it");
+        let published = vec![("it".to_string(), "Primo".to_string())];
+        assert_eq!(stored(app, item).await, published);
+
+        let out = site(user(&["create_new_draft"]), sync(Some("Primo bis"))).await;
+        assert_eq!(
+            (&out["written"], &out["errors"]),
+            (&json!(1), &json!([])),
+            "{out}"
+        );
+        assert_eq!(
+            stored(app, item).await,
+            published,
+            "the published words stay"
+        );
+        let out = site(user(&["create_new_draft"]), sync(None)).await;
+        assert_eq!(
+            (&out["removed"], refused(&out)),
+            (&json!(0), denied),
+            "{out}"
+        );
+        assert_eq!(stored(app, item).await, published);
+        let out = site(user(&["archive"]), sync(None)).await;
+        assert_eq!(out["removed"], 1, "{out}");
+        assert_eq!(stored(app, item).await, vec![]);
     });
 }
 

@@ -121,7 +121,7 @@ pub struct FieldIndexStatus {
 }
 
 /// The index state of every field of `item_type` that has one, with build
-/// progress: the fill's slices, then `pg_stat_progress_create_index`.
+/// progress: the fill's slices, then PostgreSQL's own.
 pub async fn statuses(pool: &PgPool, item_type: &str) -> Result<Vec<FieldIndexStatus>> {
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -133,19 +133,11 @@ pub async fn statuses(pool: &PgPool, item_type: &str) -> Result<Vec<FieldIndexSt
         build_ms: Option<i64>,
         own_phase: Option<String>,
         progress: Option<i32>,
-        pg_phase: Option<String>,
-        blocks_done: Option<i64>,
-        blocks_total: Option<i64>,
-        tuples_done: Option<i64>,
-        tuples_total: Option<i64>,
     }
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT f.field_name, f.kind, f.index_name, f.state, f.error, f.build_ms, \
-                f.phase AS own_phase, f.progress, p.phase AS pg_phase, \
-                p.blocks_done, p.blocks_total, p.tuples_done, p.tuples_total \
+                f.phase AS own_phase, f.progress \
          FROM item_field_index f \
-         LEFT JOIN pg_stat_progress_create_index p \
-           ON p.index_relid = to_regclass(f.index_name) \
          WHERE f.item_type = $1 AND f.kind <> $2 AND f.kind <> $3 ORDER BY f.field_name",
     )
     .bind(item_type)
@@ -154,24 +146,28 @@ pub async fn statuses(pool: &PgPool, item_type: &str) -> Result<Vec<FieldIndexSt
     .fetch_all(pool)
     .await
     .context("reading item field index states")?;
+    // PostgreSQL's progress says something only of an index it builds now.
+    let in_postgresql = rows
+        .iter()
+        .any(|r| r.state == "building" && r.own_phase.as_deref() != Some("filling"));
+    let mut progress = if in_postgresql {
+        build_progress(pool).await?
+    } else {
+        HashMap::new()
+    };
     Ok(rows
         .into_iter()
         .map(|r| {
             let building = r.state == "building";
-            let (phase, percent) = match (building, r.own_phase.as_deref(), r.pg_phase) {
+            // The index is made without quotes, so PostgreSQL has its name in
+            // lower case.
+            let pg = progress.remove(&r.index_name.to_ascii_lowercase());
+            let (phase, percent) = match (building, r.own_phase.as_deref(), pg) {
                 (true, Some("filling"), _) => (
                     Some("filling".to_string()),
                     r.progress.map(|p| i64::from(p) * 100 / i64::from(SLICES)),
                 ),
-                (true, _, Some(pg)) => {
-                    let percent =
-                        match (r.tuples_total, r.tuples_done, r.blocks_total, r.blocks_done) {
-                            (Some(t), Some(d), _, _) if t > 0 => Some(d * 100 / t),
-                            (_, _, Some(t), Some(d)) if t > 0 => Some(d * 100 / t),
-                            _ => None,
-                        };
-                    (Some(pg), percent)
-                }
+                (true, _, Some((phase, percent))) => (Some(phase), percent),
                 (true, own, None) => (own.map(str::to_string), None),
                 _ => (None, None),
             };
@@ -185,6 +181,51 @@ pub async fn statuses(pool: &PgPool, item_type: &str) -> Result<Vec<FieldIndexSt
                 phase,
                 percent,
             }
+        })
+        .collect())
+}
+
+/// The phase and percentage of every index PostgreSQL is building in this
+/// database, by the index's name.
+///
+/// PostgreSQL shows another session's progress only to a member of the role that
+/// logged it in. The kernel's role may act as an owner role that is no such member
+/// (`ALTER ROLE ... SET role`, as deploy/aws makes it), so this asks as the role
+/// that logged in.
+async fn build_progress(pool: &PgPool) -> Result<HashMap<String, (String, Option<i64>)>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        index_name: String,
+        phase: String,
+        blocks_done: Option<i64>,
+        blocks_total: Option<i64>,
+        tuples_done: Option<i64>,
+        tuples_total: Option<i64>,
+    }
+    let mut tx = pool.begin().await.context("reading index build progress")?;
+    sqlx::query("SET LOCAL ROLE NONE")
+        .execute(&mut *tx)
+        .await
+        .context("reading index build progress as the login role")?;
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT c.relname::text AS index_name, p.phase, \
+                p.blocks_done, p.blocks_total, p.tuples_done, p.tuples_total \
+         FROM pg_stat_progress_create_index p JOIN pg_class c ON c.oid = p.index_relid \
+         WHERE p.datname = current_database() AND p.phase IS NOT NULL",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .context("reading index build progress")?;
+    tx.commit().await.context("reading index build progress")?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let percent = match (r.tuples_total, r.tuples_done, r.blocks_total, r.blocks_done) {
+                (Some(t), Some(d), _, _) if t > 0 => Some(d * 100 / t),
+                (_, _, Some(t), Some(d)) if t > 0 => Some(d * 100 / t),
+                _ => None,
+            };
+            (r.index_name, (r.phase, percent))
         })
         .collect())
 }

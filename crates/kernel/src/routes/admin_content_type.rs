@@ -11,15 +11,19 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use tower_sessions::Session;
+use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
-use crate::content::{AddFieldError, CreateContentTypeError, rich_text};
+use crate::content::translation::{self, Part};
+use crate::content::{AddFieldError, CreateContentTypeError, media_field, rich_text};
 use crate::form::{FormElement, ValidationError};
 use crate::search::SearchSwitches;
+use crate::services::image_style;
 use crate::services::type_admin;
 use crate::state::AppState;
 
 use super::admin_form;
+use super::admin_type_rules::{Action as RulesAction, TypeRulesForm};
 use super::helpers::{
     MACHINE_NAME_ERROR, html_escape, is_valid_machine_name, render_admin_template, render_error,
     render_not_found, render_server_error, require_permission,
@@ -81,7 +85,8 @@ fn field_add_form_id(type_name: &str) -> String {
 }
 
 /// The field types the add-field form offers: value and English label,
-/// translated by the select template.
+/// translated by the select template. `File` is not among them: a new field
+/// that holds pictures or documents is a `Media` field.
 const FIELD_TYPE_OPTIONS: &[(&str, &str)] = &[
     ("text", "Text (plain)"),
     ("text_long", "Text (long)"),
@@ -96,6 +101,7 @@ const FIELD_TYPE_OPTIONS: &[(&str, &str)] = &[
     ("list", "List (fixed choices)"),
     ("telephone", "Telephone"),
     ("datetime", "Date and time"),
+    ("media", "Media"),
 ];
 
 /// The preview choices of a content type: value and English label,
@@ -727,7 +733,7 @@ fn content_type_form(
             "op",
             FormElement::submit("Save content type")
                 .suffix(cancel)
-                .weight(10),
+                .weight(12),
         )
 }
 
@@ -767,6 +773,7 @@ async fn render_content_type_form(
     user: &crate::models::User,
     editing: Option<&str>,
     values: &serde_json::Value,
+    rules: Option<&TypeRulesForm>,
     errors: &[ValidationError],
 ) -> Response {
     let action = match editing {
@@ -797,23 +804,41 @@ async fn render_content_type_form(
             menus.push((name.clone(), format!("{name} (no such menu here)")));
         }
     }
-    let form_html = match admin_form::render(
-        state,
-        session,
-        user,
-        content_type_form(
-            &action,
-            editing.is_some(),
-            values,
-            &boolean_fields,
-            cancel,
-            &workflows,
-            menus,
-        ),
-        errors,
-    )
-    .await
-    {
+    let mut form = content_type_form(
+        &action,
+        editing.is_some(),
+        values,
+        &boolean_fields,
+        cancel,
+        &workflows,
+        menus,
+    );
+    if let (Some(rules), Some(def)) = (rules, editing.and_then(|t| state.content_types().get(t))) {
+        let viewer = super::helpers::user_context_for(state, user).await;
+        let text = super::admin_nav::AdminText::for_page(state, &viewer, &action).await;
+        let title_label = value_or(values, "title_label", "Title");
+        let anchored = def
+            .fields
+            .iter()
+            .any(|f| f.settings.get("rules").is_some_and(|r| !r.is_null()));
+        for (weight, (name, element)) in
+            (10..).zip(rules.elements(&def.fields, &title_label, anchored, &text))
+        {
+            form = form.element(name, element.weight(weight));
+        }
+        // The form's first button, which Enter in a text box presses: Save,
+        // not the first rule's Remove button. Hidden from sight and from
+        // the keyboard's Tab order; the visible Save at the end is the same.
+        form = form.element(
+            "default_save",
+            FormElement::submit("Save content type")
+                .attribute("class", "visually-hidden")
+                .attribute("tabindex", "-1")
+                .attribute("aria-hidden", "true")
+                .weight(-100),
+        );
+    }
+    let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
     };
@@ -834,7 +859,16 @@ async fn add_content_type_form(State(state): State<AppState>, session: Session) 
         Ok(user) => user,
         Err(redirect) => return redirect,
     };
-    render_content_type_form(&state, &session, &user, None, &serde_json::json!({}), &[]).await
+    render_content_type_form(
+        &state,
+        &session,
+        &user,
+        None,
+        &serde_json::json!({}),
+        None,
+        &[],
+    )
+    .await
 }
 
 /// Handle add content type form submission.
@@ -900,6 +934,7 @@ async fn add_content_type_submit(
                 &user,
                 None,
                 &form.values(),
+                None,
                 &errors,
             )
             .await;
@@ -932,6 +967,7 @@ async fn add_content_type_submit(
                 &user,
                 None,
                 &form.values(),
+                None,
                 &[ValidationError::field("machine_name", e.to_string())],
             )
             .await
@@ -943,6 +979,7 @@ async fn add_content_type_submit(
                 &user,
                 None,
                 &form.values(),
+                None,
                 &[ValidationError::form(e.to_string())],
             )
             .await
@@ -972,10 +1009,11 @@ async fn edit_content_type_form(
     };
 
     // Load the database model to access settings (not available on ContentTypeDefinition)
-    let db_type = crate::models::ItemType::find_by_type(state.db(), &type_name)
-        .await
-        .ok()
-        .flatten();
+    let Some(db_type) =
+        stored_for_form(crate::models::ItemType::find_by_type(state.db(), &type_name).await)
+    else {
+        return render_server_error("Failed to load the content type.");
+    };
     let title_label = db_type
         .as_ref()
         .and_then(|it| it.title_label.as_deref())
@@ -1038,7 +1076,31 @@ async fn edit_content_type_form(
         crate::services::menu_edit::menus_of_type(db_type.as_ref().map(|it| &it.settings))
     );
 
-    render_content_type_form(&state, &session, &user, Some(&type_name), &values, &[]).await
+    let rules = TypeRulesForm::from_settings(
+        db_type
+            .as_ref()
+            .map_or(&serde_json::Value::Null, |it| &it.settings),
+    );
+    render_content_type_form(
+        &state,
+        &session,
+        &user,
+        Some(&type_name),
+        &values,
+        Some(&rules),
+        &[],
+    )
+    .await
+}
+
+/// The stored type the edit form is built from, `None` (logged) when the
+/// read failed: the form is then not shown, since one built from no settings
+/// would show every rule and switch empty, and its save would store them so.
+fn stored_for_form(
+    read: anyhow::Result<Option<crate::models::ItemType>>,
+) -> Option<Option<crate::models::ItemType>> {
+    read.inspect_err(|e| tracing::error!(error = %e, "failed to load the content type to edit"))
+        .ok()
 }
 
 /// Handle edit content type form submission.
@@ -1056,13 +1118,57 @@ async fn edit_content_type_submit(
         Err(redirect) => return redirect,
     };
 
-    let Some(_content_type) = state.content_types().get(&type_name) else {
+    let Some(content_type) = state.content_types().get(&type_name) else {
         return render_not_found();
     };
     let form = ContentTypeFormData::from_posted(&posted);
+    let (mut rules, action) = TypeRulesForm::from_posted(&posted);
+    // The machine name cannot change: a form shown again shows the type's own.
+    let shown_again = || {
+        let mut values = form.values();
+        values["machine_name"] = serde_json::Value::from(type_name.as_str());
+        values
+    };
+
+    // "Add rule" and "Remove this rule" show the form again with the row
+    // added or gone, and save nothing.
+    if action != RulesAction::Save {
+        let errors = match admin_form::check(
+            &state,
+            &session,
+            &user,
+            &posted,
+            CONTENT_TYPE_FORM_ID,
+            Vec::new(),
+        )
+        .await
+        {
+            Ok(_) => Vec::new(),
+            Err(Ok(errors)) => errors,
+            Err(Err(response)) => return response,
+        };
+        rules.apply(&action);
+        return render_content_type_form(
+            &state,
+            &session,
+            &user,
+            Some(&type_name),
+            &shown_again(),
+            Some(&rules),
+            &errors,
+        )
+        .await;
+    }
 
     // Validate
     let mut errors = Vec::new();
+    let rule_settings = match rules.settings(&content_type.fields) {
+        Ok(settings) => Some(settings),
+        Err(refused) => {
+            errors.extend(refused);
+            None
+        }
+    };
 
     if form.label.trim().is_empty() {
         errors.push(ValidationError::field("label", "Name is required."));
@@ -1086,15 +1192,13 @@ async fn edit_content_type_submit(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            // The machine name cannot change: show the type's own.
-            let mut values = form.values();
-            values["machine_name"] = serde_json::Value::from(type_name.as_str());
             return render_content_type_form(
                 &state,
                 &session,
                 &user,
                 Some(&type_name),
-                &values,
+                &shown_again(),
+                Some(&rules),
                 &errors,
             )
             .await;
@@ -1103,8 +1207,25 @@ async fn edit_content_type_submit(
     };
 
     // Update the content type
-    let settings = form.settings();
+    let mut settings = form.settings();
+    if let (Some((rule_list, title_constraints)), Some(patch)) =
+        (rule_settings, settings.as_object_mut())
+    {
+        patch.insert("rules".to_string(), rule_list);
+        patch.insert("title_constraints".to_string(), title_constraints);
+    }
     let had_page = state.content_types().has_page(&type_name);
+    // The title's constraints as they stand and as this save sets them: a
+    // tighter one is set all the same, with a count of the titles it refuses.
+    let titles_before = state.content_types().cached_rules(&type_name).title.clone();
+    let titles_after = settings.get("title_constraints").map(|tc| {
+        crate::content::rules::TypeRules::from_settings(
+            &type_name,
+            &serde_json::json!({ "title_constraints": tc }),
+            &[],
+            form.title_label.as_deref(),
+        )
+    });
 
     match state
         .content_types()
@@ -1129,20 +1250,44 @@ async fn edit_content_type_submit(
             {
                 tracing::error!(error = %e, content_type = %type_name, "failed to reindex after content type save");
             }
+            if let Some(after) = titles_after.filter(|a| title_tightened(&titles_before, &a.title))
+            {
+                match count_breaking_titles(&state, &type_name, &after).await {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        flash::set(
+                            &session,
+                            flash::Level::Warning,
+                            crate::i18n::UiMessage::new(
+                                "{count} item already has a title these title rules refuse. It keeps its title, and still saves while the title is left as it is.",
+                            )
+                            .plural(
+                                "{count} items already have a title these title rules refuse. They keep their titles, and still save while the title is left as it is.",
+                                count,
+                            ),
+                        )
+                        .await;
+                        return Redirect::to(&format!("/admin/structure/types/{type_name}/edit"))
+                            .into_response();
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to count the titles a new title rule refuses");
+                    }
+                }
+            }
             Redirect::to("/admin/structure/types").into_response()
         }
         Err(e) => {
             if let Some(refused @ CreateContentTypeError::InvalidRules { .. }) =
                 e.downcast_ref::<CreateContentTypeError>()
             {
-                let mut values = form.values();
-                values["machine_name"] = serde_json::Value::from(type_name.as_str());
                 return render_content_type_form(
                     &state,
                     &session,
                     &user,
                     Some(&type_name),
-                    &values,
+                    &shown_again(),
+                    Some(&rules),
                     &[ValidationError::form(refused.to_string())],
                 )
                 .await;
@@ -1281,7 +1426,7 @@ async fn render_field_list(
             values,
             category_options(state).await,
             state.field_kinds(),
-            state.is_plugin_enabled("trovato_page_builder"),
+            state.is_plugin_enabled(crate::plugin::names::PAGE_BUILDER),
         ),
         errors,
     )
@@ -1659,6 +1804,348 @@ struct FieldEditValues {
     default_zone: Option<String>,
     /// How people edit a long text field, `None` for any other kind.
     editor: Option<String>,
+    /// The constraints the field's type can hold, as typed.
+    constraints: ConstraintValues,
+    /// A Media field's types and image style, `None` for any other kind.
+    media: Option<MediaSettings>,
+    /// How much of the field is translated.
+    translated: Part,
+    /// The translations a refused choice would hide a value of.
+    held: Option<HeldValues>,
+}
+
+/// The translations that hold a value of the field which the choice asked for
+/// would not show: their number, and the first few as the list shows them.
+struct HeldValues {
+    count: i64,
+    /// The address of each translation's screen, its title and its language.
+    first: Vec<(String, String, String)>,
+}
+
+/// The name of the choice how much of a field is translated.
+const TRANSLATED: &str = "translated";
+
+/// The box that confirms a choice which hides what translations hold.
+const TRANSLATED_CONFIRM: &str = "translated_confirm";
+
+/// The most translations the form names.
+const HELD_SHOWN: i64 = 10;
+
+/// `part` as the form names it.
+fn part_name(part: Part) -> &'static str {
+    match part {
+        Part::Whole => "each",
+        Part::Title => "title",
+        Part::Shared => "same",
+    }
+}
+
+/// The parts a field can be translated in, as the form offers them: the title
+/// alone of a link.
+fn part_options(field: &trovato_sdk::types::FieldDefinition) -> Vec<(Part, &'static str)> {
+    let mut options = Vec::new();
+    if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
+        options.push((
+            Part::Title,
+            "Each language has its own title, and the same address",
+        ));
+        options.push((Part::Whole, "Each language has its own address and title"));
+    } else {
+        options.push((Part::Whole, "Each language has its own value"));
+    }
+    options.push((Part::Shared, "The same in every language"));
+    options
+}
+
+/// What `field`'s settings hold for `part`: nothing where it is what a field of
+/// its type is anyway.
+fn part_setting(field: &trovato_sdk::types::FieldDefinition, part: Part) -> serde_json::Value {
+    if part == Part::by_type(&field.field_type) {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Bool(part == Part::Whole)
+    }
+}
+
+/// The constraint controls of the field edit form, as the form shows them:
+/// `None` for a constraint the field's type cannot hold, which the form
+/// offers no control for ([`crate::content::constraints::applies`]).
+/// Each control is keyed by its constraint (one of [`CONSTRAINT_KEYS`]);
+/// `allowed_values`, for a Text or Integer field (a List field keeps its own
+/// list), holds one allowed value per line.
+#[derive(Debug, Clone, Default)]
+struct ConstraintValues(std::collections::BTreeMap<&'static str, String>);
+
+/// The constraint keys the form edits, by control name: each control is
+/// named for its key.
+const CONSTRAINT_KEYS: [&str; 6] = [
+    "min_length",
+    "max_length",
+    "min",
+    "max",
+    "pattern",
+    "allowed_values",
+];
+
+impl ConstraintValues {
+    /// The value of `key`, `None` when the form does not offer it.
+    fn get(&self, key: &str) -> Option<&String> {
+        self.0.get(key)
+    }
+
+    /// Whether the field's form offers the control `key`: the field's type
+    /// can hold it, and for allowed values the field is not a List, whose
+    /// own list the form edits apart.
+    fn offered(key: &str, field: &trovato_sdk::types::FieldDefinition) -> bool {
+        crate::content::constraints::applies(key, &field.field_type)
+    }
+
+    /// The field's stored constraints, for each control its type takes.
+    fn of(field: &trovato_sdk::types::FieldDefinition) -> Self {
+        let stored = field.settings.get("constraints");
+        let mut values = Self::default();
+        for key in CONSTRAINT_KEYS {
+            if !Self::offered(key, field) {
+                continue;
+            }
+            let shown = match stored.and_then(|c| c.get(key)) {
+                None | Some(serde_json::Value::Null) => String::new(),
+                Some(serde_json::Value::String(text)) => text.clone(),
+                Some(serde_json::Value::Array(list)) => list
+                    .iter()
+                    .map(|v| match v {
+                        serde_json::Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Some(other) => other.to_string(),
+            };
+            values.0.insert(key, shown);
+        }
+        values
+    }
+
+    /// The controls of a submission, for each control `field`'s type takes.
+    fn posted(posted: &PostedForm, field: &trovato_sdk::types::FieldDefinition) -> Self {
+        let mut values = Self::default();
+        for key in CONSTRAINT_KEYS {
+            if !Self::offered(key, field) {
+                continue;
+            }
+            let text = posted.get(key).unwrap_or_default();
+            let text = if key == "pattern" || key == "allowed_values" {
+                text.to_string()
+            } else {
+                text.trim().to_string()
+            };
+            values.0.insert(key, text);
+        }
+        values
+    }
+
+    /// The `settings.constraints` the submission stores: the field's own
+    /// with each offered key set from its control (removed when empty), every
+    /// key the form does not edit (`unique`) kept. Each refusal is beside its
+    /// control. The kernel's own check of a definition
+    /// ([`crate::content::constraints::definition_problems`]) decides what is
+    /// usable; this only reads what was typed.
+    fn constraints(
+        &self,
+        field: &trovato_sdk::types::FieldDefinition,
+    ) -> Result<serde_json::Value, Vec<ValidationError>> {
+        use trovato_sdk::types::FieldType;
+        let mut constraints = field
+            .settings
+            .get("constraints")
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut errors = Vec::new();
+        for key in CONSTRAINT_KEYS {
+            let Some(text) = self.get(key) else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                constraints.remove(key);
+                continue;
+            }
+            let value = match (key, &field.field_type) {
+                ("min_length" | "max_length", _) => text
+                    .parse::<u64>()
+                    .map(serde_json::Value::from)
+                    .map_err(|_| "Enter a whole number, 0 or more."),
+                ("min" | "max", FieldType::Integer) => text
+                    .parse::<i64>()
+                    .map(serde_json::Value::from)
+                    .map_err(|_| "Enter a whole number."),
+                ("min" | "max", FieldType::Date) => Ok(serde_json::Value::from(text.as_str())),
+                ("min" | "max", _) => text
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(serde_json::Value::Number)
+                    .ok_or("Enter a number."),
+                ("allowed_values", FieldType::Integer) => text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.parse::<i64>().map(serde_json::Value::from))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(serde_json::Value::Array)
+                    .map_err(|_| "Every allowed value must be a whole number, one per line."),
+                ("allowed_values", _) => Ok(serde_json::Value::Array(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(serde_json::Value::from)
+                        .collect(),
+                )),
+                _ => Ok(serde_json::Value::from(text.as_str())),
+            };
+            match value {
+                Ok(value) => {
+                    constraints.insert(key.to_string(), value);
+                }
+                Err(message) => errors.push(ValidationError::field(key, message)),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let mut candidate = field.clone();
+        if !candidate.settings.is_object() {
+            candidate.settings = serde_json::json!({});
+        }
+        candidate.settings["constraints"] = serde_json::Value::Object(constraints.clone());
+        for problem in crate::content::constraints::definition_problems(&candidate) {
+            let key = problem.key.as_deref().unwrap_or_default();
+            let message = match key {
+                "min_length" | "max_length" if problem.text.contains("is above") => {
+                    "The shortest length is above the longest."
+                }
+                "min_length" | "max_length" => "Enter a whole number, 0 or more.",
+                "min" | "max" if problem.text.contains("is above") => {
+                    "The minimum is above the maximum."
+                }
+                "min" | "max" if matches!(field.field_type, FieldType::Date) => {
+                    "Enter a date as YYYY-MM-DD."
+                }
+                "min" | "max" => "Enter a number.",
+                "pattern" if problem.text.contains("longer than") => {
+                    "A pattern may be at most 1024 bytes."
+                }
+                "pattern" => {
+                    "This pattern cannot be used: it is not a regular expression the site \
+                     understands."
+                }
+                "allowed_values" => "Enter one allowed value per line.",
+                _ => {
+                    errors.push(ValidationError::form(problem.text.clone()));
+                    continue;
+                }
+            };
+            let control = if self.get(key).is_some() {
+                key
+            } else {
+                "label"
+            };
+            errors.push(ValidationError::field(control, message));
+        }
+        if errors.is_empty() {
+            Ok(serde_json::Value::Object(constraints))
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// The settings of a Media field as its edit form shows them.
+struct MediaSettings {
+    /// The media types it takes, none for every type.
+    types: Vec<String>,
+    /// The image style its images are drawn through, or empty.
+    style: String,
+}
+
+impl MediaSettings {
+    /// Those of `field`, when it is a Media field.
+    fn of(field: &trovato_sdk::types::FieldDefinition) -> Option<Self> {
+        media_field::is_media_field(field).then(|| Self {
+            types: media_field::allowed_types(field),
+            style: media_field::image_style(field)
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+}
+
+/// What a Media field's settings may name: the site's media types and its image
+/// styles, each its name and its label.
+#[derive(Default)]
+struct MediaOptions {
+    types: Vec<(String, String)>,
+    styles: Vec<(String, String)>,
+}
+
+impl MediaOptions {
+    /// Those of the site, and what `held` names that is not there any more, by
+    /// its name: saving the form again keeps it.
+    async fn of(state: &AppState, held: &MediaSettings) -> Self {
+        let mut types: Vec<(String, String)> = Vec::new();
+        for definition in state.content_types().list_all().await {
+            if state.content_types().kind_of(&definition.machine_name)
+                == crate::content::kind::MEDIA_KIND
+            {
+                types.push((definition.machine_name.clone(), definition.label.clone()));
+            }
+        }
+        types.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut styles = Vec::new();
+        if state.image_styles().is_some() {
+            styles.extend(
+                image_style::stored_styles()
+                    .into_iter()
+                    .map(|style| (style.name, style.label)),
+            );
+        }
+        let missing = |options: &[(String, String)], name: &str| {
+            !name.is_empty() && !options.iter().any(|(value, _)| value == name)
+        };
+        for name in &held.types {
+            if missing(&types, name) {
+                types.push((name.clone(), name.clone()));
+            }
+        }
+        if missing(&styles, &held.style) {
+            styles.push((held.style.clone(), held.style.clone()));
+        }
+        Self { types, styles }
+    }
+
+    /// Why `chosen` cannot be saved: a type or a style that is not offered.
+    fn problems(&self, chosen: &MediaSettings) -> Vec<ValidationError> {
+        let offered =
+            |options: &[(String, String)], name: &str| options.iter().any(|(v, _)| v == name);
+        let mut errors = Vec::new();
+        if chosen.types.iter().any(|t| !offered(&self.types, t)) {
+            errors.push(ValidationError::field(
+                media_field::MEDIA_TYPES_SETTING,
+                "Choose media types from the list.",
+            ));
+        }
+        // A width the kernel makes itself (`w400`) is a style though none is listed.
+        if !chosen.style.is_empty()
+            && !offered(&self.styles, &chosen.style)
+            && image_style::resolve(&chosen.style).is_none()
+        {
+            errors.push(ValidationError::field(
+                media_field::IMAGE_STYLE_SETTING,
+                "Choose an image style from the list.",
+            ));
+        }
+        errors
+    }
 }
 
 /// Parse a List field's "Allowed values" textarea: one `key|label` per line,
@@ -1707,6 +2194,176 @@ fn allowed_values_text(field: &trovato_sdk::types::FieldDefinition) -> String {
         .join("\n")
 }
 
+/// The translations that hold a value of `field` which readers would not be
+/// shown if `after` of it were translated, `None` when there are none.
+async fn held_values(
+    state: &AppState,
+    type_name: &str,
+    field: &trovato_sdk::types::FieldDefinition,
+    after: Part,
+) -> anyhow::Result<Option<HeldValues>> {
+    let mut conn = state.db().acquire().await?;
+    let (count, first) = translation::values_held(
+        &mut conn,
+        type_name,
+        crate::tenant_scope::site_host_tenant(),
+        &field.field_name,
+        (Part::of(field), after),
+        HELD_SHOWN,
+    )
+    .await?;
+    if count == 0 {
+        return Ok(None);
+    }
+    let names: std::collections::HashMap<String, String> =
+        crate::models::Language::list_all(state.db())
+            .await?
+            .into_iter()
+            .map(|l| (l.id, l.label))
+            .collect();
+    let first = first
+        .into_iter()
+        .map(|held| {
+            (
+                format!(
+                    "/admin/content/{}/translate/{}",
+                    held.item_id, held.language
+                ),
+                held.title,
+                names.get(&held.language).cloned().unwrap_or(held.language),
+            )
+        })
+        .collect();
+    Ok(Some(HeldValues { count, first }))
+}
+
+/// The list of [`HeldValues`], each translation a link to its screen.
+fn held_values_markup(text: &super::admin_nav::AdminText, held: &HeldValues) -> String {
+    let mut out = String::from(r#"<ul class="held-translations">"#);
+    for (address, title, language) in &held.first {
+        out.push_str(&format!(
+            r#"<li><a href="{}">{}</a> ({})</li>"#,
+            html_escape(address),
+            crate::i18n::data_html(title),
+            crate::i18n::data_html(language),
+        ));
+    }
+    let rest = held.count - held.first.len() as i64;
+    if rest > 0 {
+        out.push_str(&format!(
+            "<li>{}</li>",
+            text.html("and {count} more", &[("count", &rest.to_string())])
+        ));
+    }
+    out.push_str("</ul>");
+    out
+}
+
+/// The constraints fieldset of the field edit form: a control for each
+/// constraint `field`'s type can hold, showing `values`; `None` for a type
+/// that holds none.
+fn constraint_fieldset(
+    field: &trovato_sdk::types::FieldDefinition,
+    values: &ConstraintValues,
+) -> Option<FormElement> {
+    use trovato_sdk::types::FieldType;
+    let date = matches!(field.field_type, FieldType::Date);
+    let mut set = FormElement::fieldset()
+        .title("Rules for the value")
+        .description(
+            "Checked whenever an item is saved with a new value in this field, through the \
+             form, the API or an import. Values saved before a rule is set are kept, and the \
+             item still saves while the value is left as it is.",
+        );
+    let mut any = false;
+    if let Some(value) = values.get("min_length") {
+        any = true;
+        set = set.child(
+            "min_length",
+            FormElement::input("number")
+                .title("Shortest value, in characters")
+                .description(
+                    "Counted after leading and trailing spaces are removed. Empty: no minimum.",
+                )
+                .default_value(value.clone())
+                .attribute("min", "0")
+                .weight(0),
+        );
+    }
+    if let Some(value) = values.get("max_length") {
+        any = true;
+        let description = match &field.field_type {
+            FieldType::TextLong => "Counted in the text, not its markup. Empty: no maximum.",
+            FieldType::Text {
+                max_length: Some(_),
+            } => "Empty: the field type's own limit.",
+            _ => "Empty: no maximum.",
+        };
+        set = set.child(
+            "max_length",
+            FormElement::input("number")
+                .title("Longest value, in characters")
+                .description(description)
+                .default_value(value.clone())
+                .attribute("min", "0")
+                .weight(1),
+        );
+    }
+    let bound = |title: &str, value: &String, weight: i32| {
+        let mut control = FormElement::input(if date { "date" } else { "number" })
+            .title(title)
+            .description("Inclusive. Empty: no limit.")
+            .default_value(value.clone())
+            .weight(weight);
+        if matches!(field.field_type, FieldType::Float) {
+            control = control.attribute("step", "any");
+        }
+        control
+    };
+    if let Some(value) = values.get("min") {
+        any = true;
+        let title = if date {
+            "Earliest date"
+        } else {
+            "Smallest value"
+        };
+        set = set.child("min", bound(title, value, 2));
+    }
+    if let Some(value) = values.get("max") {
+        any = true;
+        let title = if date { "Latest date" } else { "Largest value" };
+        set = set.child("max", bound(title, value, 3));
+    }
+    if let Some(value) = values.get("pattern") {
+        any = true;
+        set = set.child(
+            "pattern",
+            FormElement::textfield()
+                .title("Pattern the value matches")
+                .description(
+                    "A regular expression the whole value must match, such as [a-z]+ for \
+                     lowercase letters only. Empty: any value.",
+                )
+                .default_value(value.clone())
+                .attribute("spellcheck", "false")
+                .attribute("autocapitalize", "none")
+                .weight(4),
+        );
+    }
+    if let Some(value) = values.get("allowed_values") {
+        any = true;
+        set = set.child(
+            "allowed_values",
+            FormElement::textarea(4)
+                .title("Allowed values")
+                .description("One value per line; a value must be one of them. Empty: any value.")
+                .default_value(value.clone())
+                .weight(5),
+        );
+    }
+    any.then_some(set)
+}
+
 /// The field edit form of `field` of `type_name`, showing `values`.
 fn field_edit_form(
     type_name: &str,
@@ -1714,6 +2371,7 @@ fn field_edit_form(
     values: &FieldEditValues,
     filterable: &Filterable,
     category_options: Vec<(String, String)>,
+    media_options: MediaOptions,
     text: &super::admin_nav::AdminText,
     cancel: String,
 ) -> crate::form::Form {
@@ -1789,6 +2447,34 @@ fn field_edit_form(
             .weight(2),
         );
     }
+    if let Some(media) = &values.media {
+        form = form
+            .element(
+                media_field::MEDIA_TYPES_SETTING,
+                FormElement::checkboxes(media_options.types)
+                    .data_options()
+                    .title("Media types")
+                    .description(
+                        "The types of media this field takes. Leave all unchecked for every \
+                         type. Media already chosen is not changed.",
+                    )
+                    .default_value(serde_json::json!(media.types))
+                    .weight(2),
+            )
+            .element(
+                media_field::IMAGE_STYLE_SETTING,
+                FormElement::select(media_options.styles)
+                    .data_options()
+                    .title("Image style")
+                    .placeholder("- The theme's sizes -")
+                    .description(
+                        "The style this field's images are shown through, when the image \
+                         styles plugin is enabled.",
+                    )
+                    .default_value(media.style.clone())
+                    .weight(2),
+            );
+    }
     if let Some(allowed_values) = &values.allowed_values {
         form = form.element(
             "allowed_values",
@@ -1803,6 +2489,52 @@ fn field_edit_form(
                 .required()
                 .weight(2),
         );
+    }
+    form = form.element(
+        TRANSLATED,
+        FormElement::radio(
+            part_options(field)
+                .into_iter()
+                .map(|(part, label)| (part_name(part).to_string(), label.to_string()))
+                .collect(),
+        )
+        .title("In other languages")
+        .description(
+            if matches!(
+                field.field_type,
+                trovato_sdk::types::FieldType::Text { .. }
+                    | trovato_sdk::types::FieldType::TextLong
+                    | trovato_sdk::types::FieldType::Link
+            ) {
+                "What translators are asked for. A value that is the same in every language is \
+                 changed once, on the item itself."
+            } else {
+                "A value that is the same in every language is changed once, on the item itself. \
+                 The translation form does not ask for this kind of value yet: a language gets \
+                 its own through an import, the API or a plugin."
+            },
+        )
+        .default_value(part_name(values.translated))
+        .required()
+        .weight(3),
+    );
+    if let Some(held) = &values.held {
+        form = form
+            .element(
+                "translated_held",
+                FormElement::markup(held_values_markup(text, held)).weight(3),
+            )
+            .element(
+                TRANSLATED_CONFIRM,
+                FormElement::checkbox()
+                    .title("Show the item's own value in these translations")
+                    .description(
+                        "The values stay in the translations and are shown again if you change \
+                         this back.",
+                    )
+                    .default_value(false)
+                    .weight(3),
+            );
     }
     form = form
         .element(
@@ -1853,6 +2585,9 @@ fn field_edit_form(
             );
         }
     }
+    if let Some(set) = constraint_fieldset(field, &values.constraints) {
+        form = form.element("constraints", set.weight(8));
+    }
     form.element("op", FormElement::submit("Save").suffix(cancel).weight(10))
 }
 
@@ -1891,7 +2626,15 @@ async fn render_field_edit(
             .then(|| crate::content::datetime::default_zone_setting(&field.settings)),
         editor: matches!(field.field_type, trovato_sdk::types::FieldType::TextLong)
             .then(|| rich_text::editor_of(field).to_string()),
+        constraints: ConstraintValues::of(field),
+        media: MediaSettings::of(field),
+        translated: Part::of(field),
+        held: None,
     });
+    let media_options = match MediaSettings::of(field) {
+        Some(held) => MediaOptions::of(state, &held).await,
+        None => MediaOptions::default(),
+    };
     let path = format!("/admin/structure/types/{type_name}/fields/{field_name}/edit");
     let viewer = super::helpers::user_context_for(state, user).await;
     let text = super::admin_nav::AdminText::for_page(state, &viewer, &path).await;
@@ -1907,6 +2650,7 @@ async fn render_field_edit(
         &values,
         &filterable,
         category_options(state).await,
+        media_options,
         &text,
         cancel,
     );
@@ -2036,6 +2780,25 @@ async fn edit_field_submit(
             "Choose the rich text editor or the plain text box.",
         ));
     }
+    let media = match MediaSettings::of(field) {
+        Some(held) => {
+            let chosen = MediaSettings {
+                types: posted
+                    .checkbox_values(media_field::MEDIA_TYPES_SETTING)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                style: posted
+                    .get(media_field::IMAGE_STYLE_SETTING)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            };
+            errors.extend(MediaOptions::of(&state, &held).await.problems(&chosen));
+            Some(chosen)
+        }
+        None => None,
+    };
     let is_list_field = matches!(field.field_type, trovato_sdk::types::FieldType::List);
     let allowed_values_input = posted.get("allowed_values").unwrap_or_default().to_string();
     let allowed_values = if is_list_field {
@@ -2055,6 +2818,17 @@ async fn edit_field_submit(
         }
     } else {
         None
+    };
+
+    // The constraints the field's type can hold, as typed; the kernel's own
+    // check of a definition decides what can be stored.
+    let constraint_values = ConstraintValues::posted(&posted, field);
+    let constraints = match constraint_values.constraints(field) {
+        Ok(constraints) => Some(constraints),
+        Err(refused) => {
+            errors.extend(refused);
+            None
+        }
     };
 
     // A category reference keeps a category: the one chosen, which must exist.
@@ -2080,6 +2854,53 @@ async fn edit_field_submit(
         None => None,
     };
 
+    // A form that did not offer the choice changes nothing.
+    let translated = match posted.get(TRANSLATED) {
+        None => Part::of(field),
+        Some(chosen) => {
+            let offered = part_options(field);
+            match offered.iter().find(|(part, _)| part_name(*part) == chosen) {
+                Some((part, _)) => *part,
+                None => {
+                    errors.push(ValidationError::field(
+                        TRANSLATED,
+                        "Choose what the field is in other languages.",
+                    ));
+                    Part::of(field)
+                }
+            }
+        }
+    };
+    // What readers would no longer be shown is named first, and hidden only
+    // when the person says so.
+    let mut held = None;
+    if !posted.contains(TRANSLATED_CONFIRM) {
+        match held_values(&state, &type_name, field, translated).await {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                errors.push(ValidationError::field(
+                    TRANSLATED,
+                    if found.count == 1 {
+                        "1 translation has its own value here, which would no longer be shown. \
+                         Tick the box below to do it anyway."
+                            .to_string()
+                    } else {
+                        format!(
+                            "{} translations have their own values here, which would no longer \
+                             be shown. Tick the box below to do it anyway.",
+                            found.count
+                        )
+                    },
+                ));
+                held = Some(found);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "failed to look for translated values");
+                return render_server_error("Failed to update field.");
+            }
+        }
+    }
+
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, FIELD_EDIT_FORM_ID, errors).await
         {
@@ -2094,6 +2915,10 @@ async fn edit_field_submit(
                     allowed_values: is_list_field.then_some(allowed_values_input),
                     default_zone: is_datetime_field.then(|| default_zone_input.clone()),
                     editor,
+                    constraints: constraint_values,
+                    media,
+                    translated,
+                    held,
                 };
                 return render_field_edit(
                     &state,
@@ -2133,6 +2958,45 @@ async fn edit_field_submit(
     {
         settings_changes.push((rich_text::SETTING, serde_json::Value::String(editor)));
     }
+    // The constraints, written only when the form changed them, so a save
+    // that leaves them alone writes the field's own back as it was.
+    let before = field
+        .settings
+        .get("constraints")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let tightened = match constraints {
+        Some(constraints)
+            if constraints != before
+                && !(before.is_null() && constraints.as_object().is_some_and(|o| o.is_empty())) =>
+        {
+            let added = constraints_added(&before, &constraints);
+            settings_changes.push(("constraints", constraints));
+            added
+        }
+        _ => false,
+    };
+    if let Some(media) = media {
+        settings_changes.push((
+            media_field::MEDIA_TYPES_SETTING,
+            if media.types.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(media.types)
+            },
+        ));
+        settings_changes.push((
+            media_field::IMAGE_STYLE_SETTING,
+            if media.style.is_empty() {
+                serde_json::Value::Null
+            } else {
+                media.style.into()
+            },
+        ));
+    }
+    if translated != Part::of(field) {
+        settings_changes.push((translation::SETTING, part_setting(field, translated)));
+    }
     let edit = crate::content::FieldEdit {
         label: &label,
         required,
@@ -2161,6 +3025,38 @@ async fn edit_field_submit(
                 required = %required,
                 "field updated"
             );
+            // A constraint items already break is set all the same: say how
+            // many, on the field's own form. Those items keep their values
+            // and save while the value is left alone.
+            if tightened
+                && let Some(stored) = state.content_types().get(&type_name)
+                && let Some(edited) = stored.fields.iter().find(|f| f.field_name == field_name)
+            {
+                match count_breaking(&state, &type_name, edited).await {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        flash::set(
+                            &session,
+                            flash::Level::Warning,
+                            crate::i18n::UiMessage::new(
+                                "{count} item already holds a value this field now refuses. It keeps its value, and still saves while the value is left as it is.",
+                            )
+                            .plural(
+                                "{count} items already hold a value this field now refuses. They keep their values, and still save while the value is left as it is.",
+                                count,
+                            ),
+                        )
+                        .await;
+                        return Redirect::to(&format!(
+                            "/admin/structure/types/{type_name}/fields/{field_name}/edit"
+                        ))
+                        .into_response();
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to count the items a new constraint refuses");
+                    }
+                }
+            }
             Redirect::to(&format!("/admin/structure/types/{type_name}/fields")).into_response()
         }
         Err(e) => {
@@ -2168,6 +3064,130 @@ async fn edit_field_submit(
             render_server_error("Failed to update field.")
         }
     }
+}
+
+/// How many stored items of `type_name` hold a value in `field` that its
+/// constraints, as now set, refuse: each judged as a new value would be
+/// ([`crate::content::constraints::check`]), an empty one not counted. An item
+/// counts once, for a value of its own or of a published translation that is
+/// shown instead of it. On a site's host the site's items alone; elsewhere
+/// every item of the type, which a network type has on every site.
+async fn count_breaking(
+    state: &AppState,
+    type_name: &str,
+    field: &trovato_sdk::types::FieldDefinition,
+) -> anyhow::Result<i64> {
+    use tokio_stream::StreamExt;
+    const VALUES: &str = "SELECT id, fields -> $2 FROM item \
+           WHERE type = $1 AND jsonb_exists(fields, $2) \
+         UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2)";
+    const SITE_VALUES: &str = "SELECT id, fields -> $2 FROM item \
+           WHERE type = $1 AND jsonb_exists(fields, $2) AND tenant_id = $4 \
+         UNION ALL SELECT i.id, t.fields -> $2 FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND $3 AND jsonb_exists(t.fields, $2) AND i.tenant_id = $4";
+    let each =
+        crate::content::translation::Part::of(field) == crate::content::translation::Part::Whole;
+    let query = match crate::tenant_scope::site_host_tenant() {
+        Some(site) => sqlx::query_as::<_, (Uuid, serde_json::Value)>(SITE_VALUES)
+            .bind(type_name)
+            .bind(&field.field_name)
+            .bind(each)
+            .bind(site),
+        None => sqlx::query_as::<_, (Uuid, serde_json::Value)>(VALUES)
+            .bind(type_name)
+            .bind(&field.field_name)
+            .bind(each),
+    };
+    let mut rows = query.fetch(state.db());
+    let mut breaking = std::collections::HashSet::new();
+    while let Some(row) = rows.next().await {
+        let (item, value) = row?;
+        let mut input = serde_json::Map::new();
+        input.insert(field.field_name.clone(), value);
+        let input = serde_json::Value::Object(input);
+        if crate::content::constraints::check(field, None, &input)
+            .iter()
+            .any(|e| e.code != crate::content::constraints::REQUIRED)
+        {
+            breaking.insert(item);
+        }
+    }
+    Ok(i64::try_from(breaking.len())?)
+}
+
+/// Whether `after`, a field's new `settings.constraints`, sets or changes a
+/// constraint `before` did not have: only that can refuse a stored value, so
+/// a save that only removes some reads no item.
+fn constraints_added(before: &serde_json::Value, after: &serde_json::Value) -> bool {
+    after.as_object().is_some_and(|after| {
+        after
+            .iter()
+            .any(|(key, value)| before.get(key) != Some(value))
+    })
+}
+
+/// Whether `after` refuses a title `before` let through: a title newly
+/// required, a shortest length set or raised, a longest length set or
+/// lowered, or a pattern set or changed. Loosening or removing one never is,
+/// so it reads no item.
+fn title_tightened(
+    before: &crate::content::rules::TitleConstraints,
+    after: &crate::content::rules::TitleConstraints,
+) -> bool {
+    (after.required && !before.required)
+        || after
+            .min_length
+            .is_some_and(|min| before.min_length.is_none_or(|b| min > b))
+        || after
+            .max_length
+            .is_some_and(|max| before.max_length.is_none_or(|b| max < b))
+        || (after.pattern.is_some() && after.pattern != before.pattern)
+}
+
+/// How many stored items of `type_name` have a title `rules` (the title's
+/// constraints) refuse, each judged as a new title would be
+/// ([`crate::content::rules::check`]). An item counts once, for its own title
+/// or that of a published translation. On a site's host the site's items
+/// alone; elsewhere every item of the type.
+async fn count_breaking_titles(
+    state: &AppState,
+    type_name: &str,
+    rules: &crate::content::rules::TypeRules,
+) -> anyhow::Result<i64> {
+    use tokio_stream::StreamExt;
+    // A translation without a title shows the original's.
+    const TITLES: &str = "SELECT id, title FROM item WHERE type = $1 \
+         UNION ALL SELECT i.id, t.title FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND t.title <> ''";
+    const SITE_TITLES: &str = "SELECT id, title FROM item WHERE type = $1 AND tenant_id = $2 \
+         UNION ALL SELECT i.id, t.title FROM item i \
+           JOIN item t ON t.host_id = i.id AND t.kind = 8 AND t.status = 1 \
+           WHERE i.type = $1 AND i.tenant_id = $2 AND t.title <> ''";
+    let query = match crate::tenant_scope::site_host_tenant() {
+        Some(site) => sqlx::query_as::<_, (Uuid, String)>(SITE_TITLES)
+            .bind(type_name)
+            .bind(site),
+        None => sqlx::query_as::<_, (Uuid, String)>(TITLES).bind(type_name),
+    };
+    let empty = serde_json::Value::Object(serde_json::Map::new());
+    let mut rows = query.fetch(state.db());
+    let mut breaking = std::collections::HashSet::new();
+    while let Some(row) = rows.next().await {
+        let (item, title) = row?;
+        let values = crate::content::rules::Values {
+            title: &title,
+            fields: &empty,
+            status: None,
+        };
+        if !crate::content::rules::check(rules, &[], values, None).is_empty() {
+            breaking.insert(item);
+        }
+    }
+    Ok(i64::try_from(breaking.len())?)
 }
 
 /// Ask before deleting a field.
@@ -3125,6 +4145,61 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod page_layout_choice_tests {
     use super::*;
+
+    /// Only a constraint set or changed, on a field or on the title, makes a
+    /// save count the stored items it refuses; removing or loosening one
+    /// reads no item.
+    #[test]
+    fn only_a_tighter_constraint_counts_the_items_it_refuses() {
+        use serde_json::json;
+        let before = json!({ "max_length": 5, "pattern": "[a-z]+" });
+        assert!(!constraints_added(&before, &json!({ "max_length": 5 })));
+        assert!(!constraints_added(&before, &json!({})));
+        assert!(constraints_added(&before, &json!({ "max_length": 4 })));
+        assert!(constraints_added(&json!(null), &json!({ "min": 1 })));
+
+        let title = |required, min_length, max_length, pattern: Option<&str>| {
+            crate::content::rules::TitleConstraints {
+                required,
+                min_length,
+                max_length,
+                pattern: pattern.map(str::to_string),
+            }
+        };
+        let set = title(false, Some(2), Some(40), Some("[A-Z].*"));
+        assert!(!title_tightened(&set, &title(false, None, None, None)));
+        assert!(!title_tightened(
+            &set,
+            &title(false, Some(1), Some(50), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(true, Some(2), Some(40), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(false, Some(3), Some(40), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(false, Some(2), Some(30), Some("[A-Z].*"))
+        ));
+        assert!(title_tightened(
+            &set,
+            &title(false, Some(2), Some(40), Some("[a-z].*"))
+        ));
+    }
+
+    /// A failed read of the stored type shows a server error, never a form
+    /// built from no settings, whose save would empty the type's rules.
+    #[test]
+    fn a_failed_read_of_the_type_shows_an_error_and_no_form() {
+        assert!(
+            stored_for_form(Err(anyhow::anyhow!("connection lost"))).is_none(),
+            "a form from a failed read"
+        );
+        assert!(matches!(stored_for_form(Ok(None)), Some(None)));
+    }
 
     #[test]
     fn page_layout_choice_follows_the_plugin() {

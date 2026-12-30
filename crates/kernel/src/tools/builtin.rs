@@ -56,6 +56,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     super::site_settings_ops::register(registry)?;
     super::theme_ops::register(registry)?;
     super::tile_ops::register(registry)?;
+    super::translation_ops::register(registry)?;
     super::user_ops::register(registry)?;
     Ok(())
 }
@@ -486,6 +487,10 @@ struct ItemCreateInput {
     moderation_state: Option<String>,
     /// The item's own comment setting: `open`, `closed` or `hidden`.
     comment_mode: Option<String>,
+    /// The item's web address, such as `/about-us`. Omit it, or give an empty
+    /// value, for the type's automatic address, if it has one. An address
+    /// another item holds is refused.
+    url_alias: Option<String>,
 }
 
 pub(super) fn check_title(title: &str) -> Result<(), ToolError> {
@@ -551,11 +556,12 @@ fn item_create() -> Tool {
             let mut item = ctx
                 .state
                 .items()
-                .create_retained(
+                .create_addressed(
                     create,
                     input.created,
                     input.moderation_state.as_deref(),
                     input.retention_days,
+                    crate::content::item_alias::AliasWrite::requested(input.url_alias.as_deref()),
                     &ctx.user,
                 )
                 .await
@@ -585,10 +591,13 @@ fn item_create() -> Tool {
             .get("content_type")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        // A media create permission passes here too; the tool itself then
-        // decides by the type's kind (`ItemService::may_create_type`).
+        // A media create permission passes here too, and the tile rule's
+        // (BG15 part 13); the tool itself then decides by the type's kind
+        // (`ItemService::may_create_type`).
+        let viewer = crate::access::ViewerFacts::of(user);
         if user.can(&format!("create {kind} content"))
-            || crate::access::media::may_create_media(&crate::access::ViewerFacts::of(user))
+            || crate::access::media::may_create_media(&viewer)
+            || crate::access::tile::manages_tiles_here(&viewer)
         {
             Ok(())
         } else if user.authenticated {
@@ -661,6 +670,10 @@ struct ItemUpdateInput {
     moderation_state: Option<String>,
     /// The item's own comment setting: `open`, `closed` or `hidden`.
     comment_mode: Option<String>,
+    /// The item's new web address, such as `/about-us`; an empty value removes
+    /// it. Omit it to leave it. In a stage it changes the stage's address only.
+    /// An address another item holds is refused.
+    url_alias: Option<String>,
 }
 
 /// Whether a save was a revision pending in a stage rather than a change to
@@ -752,11 +765,12 @@ fn item_update() -> Tool {
             let mut item = ctx
                 .state
                 .items()
-                .update_moderated_in(
+                .update_addressed(
                     id,
                     update,
                     input.moderation_state.as_deref(),
                     input.write_stage,
+                    crate::content::item_alias::AliasWrite::requested(input.url_alias.as_deref()),
                     &ctx.user,
                 )
                 .await

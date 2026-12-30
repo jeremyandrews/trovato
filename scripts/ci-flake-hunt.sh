@@ -27,10 +27,13 @@
 #
 # It prints, and writes to FILE, a table of every test that failed at least
 # once: the runs it failed in out of N, the passes it failed in, and the
-# first line of each distinct failure message. A target whose process died
+# first line of each distinct failure message, of every panic in the test's
+# output: a test that panics on purpose first shows that and what failed it.
+# A target whose process died
 # without reporting (a stack overflow, a signal) is a row of its own,
 # `<target> (process)`. The exit code is 1 when any test failed, 0 when none
-# did, 2 on a usage error.
+# did, 2 on a usage error. The table is written after every pass and says how
+# many have run until all have, so a hunt cut short leaves what it found.
 #
 # Needs: what scripts/ci-test-shard.sh needs (cargo, jq, PostgreSQL and Redis
 # at DATABASE_URL and REDIS_URL, the WASM plugins built once with
@@ -46,7 +49,7 @@ FILTER=""
 OUT=""
 KEEP=""
 TOTAL_SHARDS="${TOTAL_SHARDS:-4}"
-usage() { sed -n 2,33p "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n 2,37p "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --runs) RUNS="${2:-}"; shift 2 || { usage >&2; exit 2; } ;;
@@ -131,14 +134,24 @@ flush_redis() {
 }
 # The hunt drops only the database it created: the first CREATE fails on a
 # name that exists, and nothing is dropped before it succeeded.
+# Only the role that logged in may end the sessions a killed test left open, and
+# DATABASE_URL's role acts as another, the databases' owner: SET ROLE NONE.
+# WITH (FORCE) is refused while autovacuum is at work in the database, because its
+# worker is no session of the role's. A drop without it ends the worker by itself.
 CREATED=""
+force_drop() {
+  pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "SET ROLE NONE" -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 ||
+    pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "SET ROLE NONE" \
+      -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$HUNT_DB' AND usename = session_user" \
+      -c "DROP DATABASE IF EXISTS \"$HUNT_DB\"" > /dev/null
+}
 drop_db() {
   [ -n "$CREATED" ] || return 0
-  pg "$DATABASE_URL" -qX -c "DROP DATABASE IF EXISTS \"$HUNT_DB\" WITH (FORCE)" > /dev/null 2>&1 && CREATED=""
+  force_drop 2> /dev/null && CREATED=""
 }
 fresh_db() {
   if [ -n "$CREATED" ]; then
-    pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "DROP DATABASE \"$HUNT_DB\" WITH (FORCE)" > /dev/null || return 1
+    force_drop || return 1
     CREATED=""
   fi
   pg "$DATABASE_URL" -qX -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$HUNT_DB\"" > /dev/null || return 1
@@ -170,10 +183,125 @@ if [ -n "$FILTER" ]; then
   done
 fi
 
+# The parser: libtest's output, as relabelled by scripts/ci-test-shard.sh.
+# `<target> <test>` failures from `test <name> ... FAILED` lines, their
+# messages from the `---- <name> stdout ----` blocks (the line after each
+# `thread ... panicked at`, every distinct one in order, with `<br>` between
+# them; else the first line of the block), and a target that began
+# (`Running tests/<target>.rs`) but printed no `test result:` as a process
+# failure, with the last line it printed. A compile failure is a row too.
+# Every panic, because no rule finds the one that matters: a test may catch a
+# panic it made itself, so the first is not the failure, and a cleanup that
+# fails changes the assertion after it, so the last names only the outcome
+# (migrated_db_test, run 52506094964: on purpose, the refusal, the assertion).
+# A tab a test printed becomes a space and its `<br>` `&lt;br>`, as both have a
+# meaning here.
+# Each pass is parsed as it ends (parse_pass <run> <shard> <pass> <exit>), so a
+# hunt that stops early has reported what the passes before it found.
+parse_pass() {
+  local i=$1 k=$2 p=$3 rc=$4 line
+  local f="$WORK/run$i-shard$k-pass$p.log"
+  awk -v run="$i" -v pass="$p" -v shard="$k" '
+    function flush_target() {
+      if (cur != "" && !done) {
+        key = cur " (process)"
+        msg[key] = (last != "" ? last : "the process ended without a test result")
+        printf "%s\t%s\t%s\t%s\t%s\n", key, run, pass, msg[key], shard
+      }
+    }
+    { gsub(/\033\[[0-9;]*m/, ""); gsub(/\t/, " "); gsub(/<br>/, "\\&lt;br>") }
+    /^ *Running / {
+      flush_target()
+      cur = $0; sub(/^ *Running /, "", cur); sub(/ .*$/, "", cur); sub(/^tests\//, "", cur); sub(/\.rs$/, "", cur)
+      done = 0; last = ""; next
+    }
+    /^test result:/ { done = 1 }
+    # After the run group (df, the script errors) the output is no target.
+    /^::endgroup::/ { flush_target(); cur = ""; next }
+    /^test .* \.\.\. FAILED/ {
+      t = $0; sub(/^test /, "", t); sub(/ \.\.\. FAILED.*$/, "", t); sub(/ - should panic$/, "", t)
+      order[++nf] = cur " " t
+    }
+    /^---- .* stdout ----$/ {
+      inblk = $0; sub(/^---- /, "", inblk); sub(/ stdout ----$/, "", inblk)
+      # The bundle relabels `test` lines only; a block keeps the module prefix.
+      if (index(inblk, cur "::") == 1) inblk = substr(inblk, length(cur) + 3)
+      inblk = cur " " inblk; want = 1; next
+    }
+    inblk != "" && /^thread .* panicked at / { want = 2; next }
+    inblk != "" && want && /[^ \t]/ {
+      if (want == 2) {
+        if (!((inblk SUBSEP $0) in said)) { said[inblk SUBSEP $0] = 1; m[inblk] = m[inblk] (m[inblk] == "" ? "" : "<br>") $0 }
+        want = 0
+      } else if (!(inblk in first) && $0 !~ /^(running|test |failures:)/) first[inblk] = $0
+    }
+    /^failures:$/ { inblk = "" }
+    /^error: (could not compile|test failed)/ && cur == "" {
+      printf "%s\t%s\t%s\t%s\t%s\n", "(build)", run, pass, $0, shard
+    }
+    /[^ \t]/ && !/^test / && !/^ *Running / { last = $0 }
+    END {
+      flush_target()
+      for (i = 1; i <= nf; i++) {
+        k = order[i]
+        printf "%s\t%s\t%s\t%s\t%s\n", k, run, pass, ((k in m) ? m[k] : (k in first) ? first[k] : "(no message printed)"), shard
+      }
+    }' "$f" >> "$WORK/failures.tsv"
+  # A pass that failed with no test or target to show for it (the timings
+  # parser refusing the output, a build error) is a row too, so a failure is
+  # never silent.
+  if [ "$rc" -ne 0 ] && ! awk -F '\t' -v r="$i" -v p="$p" -v k="$k" '$2 == r && $3 == p && $5 == k { f = 1 } END { exit !f }' "$WORK/failures.tsv"; then
+    line=$(grep -E '::error::|^error' "$f" | head -1 | tr '\t' ' ')
+    printf '%s\t%s\t%s\t%s\t%s\n' "(shard $k pass)" "$i" "$p" "${line:-exit code non-zero, no failing test named}" "$k" >> "$WORK/failures.tsv"
+  fi
+}
+
+# The table of the passes so far. It says so until the last one is done, and
+# flake-gate-issues reads that line (crates/ci-tools).
+TABLE="$WORK/table.md"
+PASSES=$((RUNS * $(echo "$PLAN_SHARDS" | wc -w) * 2))
+write_table() {
+  local ran
+  ran=$(grep -c . "$WORK/passes")
+  {
+    echo "### Flake hunt"
+    echo
+    echo "$RUNS run(s) of shard(s)$PLAN_SHARDS${FILTER:+, targets $FILTER}, two passes each on one database, as CI runs them; $(( ($(date +%s) - STARTED) / 60 )) minutes, $(git -C "$ROOT" rev-parse --short HEAD 2> /dev/null || echo unknown)."
+    echo
+    if [ "$ran" -lt "$PASSES" ]; then
+      echo "The hunt did not finish: $ran of $PASSES passes ran."
+      echo
+    fi
+    if [ ! -s "$WORK/failures.tsv" ]; then
+      echo "No test failed."
+    else
+      echo "| Test | Failed runs | Pass 1 | Pass 2 | First line of each distinct failure |"
+      echo "| --- | --- | --- | --- | --- |"
+      sort -t "$(printf '\t')" -k1,1 -k2,2n "$WORK/failures.tsv" | awk -F '\t' -v n="$RUNS" '
+        function esc(s) { gsub(/\|/, "\\|", s); if (length(s) > 200) s = substr(s, 1, 200) "..."; return s }
+        {
+          k = $1
+          if (!(k in seen)) { seen[k] = 1; keys[++nk] = k }
+          if (!((k SUBSEP $2) in runs)) { runs[k SUBSEP $2] = 1; nr[k]++ }
+          np[k SUBSEP $3]++
+          nm = split($4, part, "<br>")
+          for (j = 1; j <= nm; j++)
+            if (!((k SUBSEP part[j]) in msgs)) { msgs[k SUBSEP part[j]] = 1; ml[k] = ml[k] (ml[k] == "" ? "" : "<br>") esc(part[j]) }
+        }
+        END {
+          for (i = 1; i <= nk; i++) { k = keys[i]; printf "%d\t| %s | %d of %d | %d | %d | %s |\n", nr[k], esc(k), nr[k], n, np[k SUBSEP 1], np[k SUBSEP 2], ml[k] }
+        }' | sort -t "$(printf '\t')" -k1,1rn -k2,2 | cut -f 2-
+    fi
+  } > "$TABLE"
+}
 echo "flake hunt: $RUNS run(s) of shard(s)$PLAN_SHARDS${FILTER:+, targets $FILTER}, database $HUNT_DB"
 STARTED=$(date +%s)
 # One `<run> <shard> <pass> <exit>` line per pass, for the totals.
 : > "$WORK/passes"
+: > "$WORK/failures.tsv"
+# After every pass, for a hunt that a time limit or a server ends.
+write_out() { write_table && { [ -z "$OUT" ] || cp "$TABLE" "$OUT"; }; }
+write_out
 i=1
 while [ "$i" -le "$RUNS" ]; do
   for k in $PLAN_SHARDS; do
@@ -195,111 +323,18 @@ while [ "$i" -le "$RUNS" ]; do
       rc=$?
       echo "$i $k $p $rc" >> "$WORK/passes"
       echo "  run $i/$RUNS, shard $k, pass $p: $([ "$rc" -eq 0 ] && echo ok || echo FAILED) in $(($(date +%s) - t0)) s"
+      parse_pass "$i" "$k" "$p" "$rc"
+      write_out
     done
   done
   i=$((i + 1))
 done
 drop_db
 
-# The parser: libtest's output, as relabelled by scripts/ci-test-shard.sh.
-# `<target> <test>` failures from `test <name> ... FAILED` lines, their
-# messages from the `---- <name> stdout ----` blocks (the line after
-# `panicked at`, else the first line of the block), and a target that began
-# (`Running tests/<target>.rs`) but printed no `test result:` as a process
-# failure, with the last line it printed. A compile failure is a row too.
-# Only this hunt's own passes, never a log left in a --keep directory by an
-# earlier one.
-while read -r i k p rc; do
-  f="$WORK/run$i-shard$k-pass$p.log"
-  b=$(basename "$f" .log)
-  run=${b#run}; run=${run%%-*}
-  pass=${b##*pass}
-  shard=${b#*-shard}; shard=${shard%%-*}
-  awk -v run="$run" -v pass="$pass" -v OFS="\t" -v shard="$shard" '
-    function flush_target() {
-      if (cur != "" && !done) {
-        key = cur " (process)"
-        msg[key] = (last != "" ? last : "the process ended without a test result")
-        printf "%s\t%s\t%s\t%s\t%s\n", key, run, pass, msg[key], shard
-      }
-    }
-    { gsub(/\033\[[0-9;]*m/, "") }
-    /^ *Running / {
-      flush_target()
-      cur = $0; sub(/^ *Running /, "", cur); sub(/ .*$/, "", cur); sub(/^tests\//, "", cur); sub(/\.rs$/, "", cur)
-      done = 0; last = ""; next
-    }
-    /^test result:/ { done = 1 }
-    # After the run group (df, the script errors) the output is no target.
-    /^::endgroup::/ { flush_target(); cur = ""; next }
-    /^test .* \.\.\. FAILED/ {
-      t = $0; sub(/^test /, "", t); sub(/ \.\.\. FAILED.*$/, "", t)
-      order[++nf] = cur " " t
-    }
-    /^---- .* stdout ----$/ {
-      inblk = $0; sub(/^---- /, "", inblk); sub(/ stdout ----$/, "", inblk)
-      # The bundle relabels `test` lines only; a block keeps the module prefix.
-      if (index(inblk, cur "::") == 1) inblk = substr(inblk, length(cur) + 3)
-      inblk = cur " " inblk; want = 1; first = ""; next
-    }
-    inblk != "" && want {
-      if ($0 ~ /panicked at /) { want = 2; next }
-      if (want == 2 && $0 ~ /[^ \t]/) { m[inblk] = $0; want = 0; next }
-      if (first == "" && $0 ~ /[^ \t]/ && $0 !~ /^(running|test |failures:)/) { first = $0; if (!(inblk in m)) m[inblk] = first }
-    }
-    /^failures:$/ { inblk = "" }
-    /^error: (could not compile|test failed)/ && cur == "" {
-      printf "%s\t%s\t%s\t%s\t%s\n", "(build)", run, pass, $0, shard
-    }
-    /[^ \t]/ && !/^test / && !/^ *Running / { last = $0 }
-    END {
-      flush_target()
-      for (i = 1; i <= nf; i++) {
-        k = order[i]
-        printf "%s\t%s\t%s\t%s\t%s\n", k, run, pass, ((k in m) ? m[k] : "(no message printed)"), shard
-      }
-    }' "$f"
-done < "$WORK/passes" > "$WORK/failures.tsv"
-
-# A pass that failed with no test or target to show for it (the timings
-# parser refusing the output, a build error) is a row too, so a failure is
-# never silent.
-awk '$4 != 0 { print $1, $2, $3 }' "$WORK/passes" | while read -r i k p; do
-  if ! awk -F '\t' -v r="$i" -v p="$p" -v k="$k" '$2 == r && $3 == p && $5 == k { f = 1 } END { exit !f }' "$WORK/failures.tsv"; then
-    line=$(grep -E '::error::|^error' "$WORK/run$i-shard$k-pass$p.log" | head -1)
-    printf '%s\t%s\t%s\t%s\t%s\n' "(shard $k pass)" "$i" "$p" "${line:-exit code non-zero, no failing test named}" "$k" >> "$WORK/failures.tsv"
-  fi
-done
-
-TABLE="$WORK/table.md"
-{
-  echo "### Flake hunt"
-  echo
-  echo "$RUNS run(s) of shard(s)$PLAN_SHARDS${FILTER:+, targets $FILTER}, two passes each on one database, as CI runs them; $(( ($(date +%s) - STARTED) / 60 )) minutes, $(git -C "$ROOT" rev-parse --short HEAD 2> /dev/null || echo unknown)."
-  echo
-  if [ ! -s "$WORK/failures.tsv" ]; then
-    echo "No test failed."
-  else
-    echo "| Test | Failed runs | Pass 1 | Pass 2 | First line of each distinct failure |"
-    echo "| --- | --- | --- | --- | --- |"
-    sort -t "$(printf '\t')" -k1,1 -k2,2n "$WORK/failures.tsv" | awk -F '\t' -v n="$RUNS" '
-      function esc(s) { gsub(/\|/, "\\|", s); if (length(s) > 200) s = substr(s, 1, 200) "..."; return s }
-      {
-        k = $1
-        if (!(k in seen)) { seen[k] = 1; keys[++nk] = k }
-        if (!((k SUBSEP $2) in runs)) { runs[k SUBSEP $2] = 1; nr[k]++ }
-        np[k SUBSEP $3]++
-        if (!((k SUBSEP $4) in msgs)) { msgs[k SUBSEP $4] = 1; ml[k] = ml[k] (ml[k] == "" ? "" : "<br>") esc($4) }
-      }
-      END {
-        for (i = 1; i <= nk; i++) { k = keys[i]; printf "%d\t| %s | %d of %d | %d | %d | %s |\n", nr[k], esc(k), nr[k], n, np[k SUBSEP 1], np[k SUBSEP 2], ml[k] }
-      }' | sort -t "$(printf '\t')" -k1,1rn -k2,2 | cut -f 2-
-  fi
-} > "$TABLE"
 echo
 cat "$TABLE"
 if [ -n "$OUT" ]; then
-  if ! { mkdir -p "$(dirname "$OUT")" && cp "$TABLE" "$OUT"; }; then
+  if ! cp "$TABLE" "$OUT"; then
     echo "::error::could not write the table to $OUT" >&2
     exit 2
   fi

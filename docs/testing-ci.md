@@ -26,7 +26,9 @@ artifact and unpacks it, then:
 1. Runs its share of the integration test targets
    (`PREBUILT=<manifest> ./scripts/ci-test-shard.sh`) twice, against the same
    database, then the guards that the second pass did not grow the shared
-   fixture and that the shared conference fixture is unique.
+   fixture and that the shared conference fixture is unique. A pull request
+   that touches neither the shared fixture nor the CI runs its share once
+   ([One pass](#one-pass)).
 2. The slow test budget, then the target and shard time budgets (below, and
    "Keeping tests short").
 
@@ -40,7 +42,8 @@ budget over their times.
 **Scripts under macOS bash 3.2**, one small job on a macOS runner:
 `scripts/ci-check-bash32.sh` requires every tracked shell script to parse
 under the stock `/bin/bash` (3.2) and to use no construct newer than 3.2,
-and the timing scripts' tests run with `/bin/bash` first on `PATH`. Every
+and the timing scripts' tests run with `/bin/bash` first on `PATH`
+(`scripts/ci-bash32-tests.sh`, which also runs on a developer's Mac). Every
 other job runs bash 5 on Linux, where such a construct passes unseen and
 then breaks the local gate on every Mac (B575h). Write scripts for 3.2: no
 `mapfile`, no associative arrays, no `${var,,}`, and a case statement inside
@@ -48,30 +51,45 @@ a `$( )` gives each pattern its leading `(`, as in `("$ROOT"/*)`. The check
 lists every construct it refuses; a line that only names one, in a string,
 ends in `# bash32: ok`.
 
-Most of what `scripts/ci-scripts-test.sh` takes is three groups of cases: the
-Dockerfile recipe check, the watchdog, which is nearly all waiting, and the cases
-that need the CI tools built. It runs those beside the rest, on every system,
-each group in a directory of its own (`scripts/case-groups.sh`, B575bc). A group's
-output is printed whole once it has ended, whichever group ends first, so a
-failed case is shown even while another group hangs. A group that stops before
+`scripts/ci-scripts-test.sh` runs its cases in groups, on every system, five at a
+time and each in a directory of its own (`scripts/case-groups.sh`, B575bc and
+B575ca). A group's output is printed whole once it has ended, whichever ends first,
+so a failed case is shown even while another group hangs. A group that stops before
 its last case fails the run, and a run cut short ends every process its groups
-started. A new case goes in the function of its group.
+started. A new case goes in the function of its group and reads only what that
+group wrote; a new group is a function `<name>_cases` and its name in the loop at
+the end of the script. No group may be so long that the others wait for it alone:
+split one that is.
+
+On macOS the other four test scripts run beside that one, and the step ends with
+the seconds each group took. If the tests are not done after 200 s, the job prints
+a warning then, while they go on, that names the three slowest groups, with those
+still running by their time so far. It fails nothing. Nothing is printed if
+installing the toolchain, which comes first and alone, is what hangs. Find what was
+added to those groups before raising the limit. Most of what these cases take is
+starting processes, so a case that starts a hundred is what to look for.
 
 **Test time budgets**, one small job after the Test shards: the weights
 drift and suite gates, which need every shard's timings, and a job summary
 of each shard and the suite against their budgets.
 
-**Cluster** builds the release image and runs `cluster_test` against two
+**Cluster** runs `cluster_test` against two
 kernels behind a proxy, under nextest. Then it runs the hosting's restore
 drill with the same image (`deploy/aws/scripts/test-restore-drill.sh`): a site
 with files is dumped, changed, restored to the moment of the dump into a second
-database and bucket, and checked.
+database and bucket, and checked. It compiles nothing. The image is the release
+image, built by the **Cluster image** job, on `main`, on a dispatched run and on
+a pull request that changes what the image build reads specially; on any other
+pull request it is assembled from what the run built anyway
+([below](#the-cluster-jobs-image)).
 
-**Coverage**, six shards like the Test job, on every pull request as on every push to `main`.
-The number it reports gates nothing, but the job runs every test again under
-instrumentation and can fail like any other. It ran only after a merge until
-B371, and so failed on every push to `main` for two days while every pull
-request showed green. Shard 1 runs the library unit tests and shard 2 the
+**Coverage**, six shards like the Test job, on every push to `main` that
+gets a run, and on a pull request that changes something that can break the
+job itself ([below](#what-a-pull-request-may-skip)). The number it reports
+gates nothing, but the job runs every test again under instrumentation and can
+fail like any other. It ran only after a merge until B371, and so failed on
+every push to `main` for two days while every pull request showed green; from
+then until B575bv it ran on every pull request. Shard 1 runs the library unit tests and shard 2 the
 binary targets' (no doc tests), and every shard its share of the integration
 targets over six shards, through `scripts/ci-test-shard.sh`, once,
 building its own binaries. Shard 1's share is smaller than the others', to
@@ -104,9 +122,253 @@ default `success()`, so the budget steps still run after a failing guard.
 
 When a push to a pull request starts a CI run, that run cancels the pull
 request's older one, by the `concurrency` block of `ci.yml` (B575ar); a push
-the path filters skip starts none and cancels none. Runs on `main`, the nightly
-run and runs started by hand are never cancelled by another run and never wait
-for one: each has a group of its own.
+the path filters skip starts none and cancels none.
+
+Pushes to `main` share one group (B575bv). The run that is going always
+finishes, the newest commit's run waits for it, and a run that was already
+waiting is dropped, which GitHub shows as *cancelled* with no jobs. So `main`
+never has more than one CI run going and one waiting, and some commits on it
+never get a full run of their own: the next run tests them together with what
+came after. Before, every merge added a full run of about 550 job minutes to
+the queue. The nightly run and runs started by hand have a group each: they are
+never cancelled by another run and never wait for one.
+
+A dropped run is not a failure. To give its commit one anyway, dispatch CI on
+it; `--ref` takes a branch or a tag, so a commit that is no longer the head of
+`main` needs a branch for the moment:
+
+```sh
+git push origin <commit>:refs/heads/ci-<commit>
+gh workflow run ci.yml --ref ci-<commit> -f runs=0
+git push origin --delete ci-<commit>             # once the run has ended
+```
+
+What reads the CI run of a commit on `main`, and what each does with a dropped
+one:
+
+| Reader | A dropped run |
+|---|---|
+| The Flake gate dispatched on `main` (`scripts/ci-wait-prebuilt.sh`) | Takes a run dispatched on the same commit if there is one; otherwise ends at once, saying that the run was dropped, that no test failed and how to start one. |
+| The Flake gate's daily run | The same wait, and then it builds the tests itself, as for a commit with no run. |
+| `refresh-weights.yml` | Reads the last eight successful push runs, so it passes over a dropped one and reaches further back. |
+| `docker-publish.yml` | Reads no CI run. It cancels its own older run for a branch, as before. |
+| A release | Needs a finished, green CI run on the exact commit to be tagged; dispatch one if it was dropped ([RELEASING.md](RELEASING.md#3-the-gates)). |
+
+### What a pull request may skip
+
+Four pieces of work take more than half of a full run's job minutes: Theme
+accessibility (143 of 552 in run 52307350749), Coverage (111) and the second
+pass of the Test shards (about 45), and the release image the Cluster job
+tests ([below](#the-cluster-jobs-image)). A pull request runs each only as far as its
+change can affect it (B575bv, B575bx). The job *Which checks this change needs*
+(`changes` in `ci.yml`) decides, from the files the pull request's merge commit
+changes, by the rule in `crates/ci-tools/src/changed_jobs.rs`, and its summary
+gives the reasons. A list of files that cannot be read, is empty, or holds fewer
+files than the pull request says it changes runs all four. When that job fails,
+Coverage and every theme run and the release image is built; the Test shards do not read it, and each asks the
+same rule itself ([One pass](#one-pass)). The job runs on pull requests alone: a push to `main` and a
+dispatched run always run everything, and the nightly run always runs the theme
+checks on every theme (it has never run Coverage). Every other job runs on every
+pull request as before, the administration's accessibility checks and their
+kernel included.
+
+What a pull request leaves out can therefore fail on `main` first. That is
+accepted: it is a break in a theme the pull request did not check, a test that
+passes once and fails on a used database, what only instrumentation brings
+out, and what only the optimised release build does.
+
+**Coverage** runs when a changed path is one of these: `.github/`, `scripts/`
+(the list of plugins the job builds is there), `.config/`, `.cargo/`,
+`crates/ci-tools/`, `docker/postgres/init/` (what `scripts/ci-database-role.sh`
+applies), `rust-toolchain.toml`, or any `Cargo.toml`, `Cargo.lock` or
+`build.rs`. Its tests are the ones the Test shards and Unit tests run, so what a
+pull request can no longer show is a failure that only instrumentation brings
+out: a disk that fills, a test too slow under it, a shard over its limit. Such
+a failure shows on `main`.
+
+**Theme accessibility** answers with none, a list of themes, or all:
+
+- *None*, when every changed path is on the list below.
+- *All*, when a path the theme jobs themselves run on changes:
+  `tests/theme-a11y/`, `.github/workflows/ci.yml`, a script those jobs run
+  (`scripts/ci-database-role.sh` with `docker/postgres/init/`, which it applies,
+  and `scripts/ci-theme-a11y-*.sh`) or the rule itself. A unit test holds the
+  scripts to what `ci.yml` names.
+- *A list* for everything else: the two standing themes, every theme whose own
+  directory `themes/<name>/` changed, and every theme built on one of those
+  (`base` in its `theme.toml`).
+
+The two **standing themes** are `trovato_rs` and `pietra` (`STANDING_THEMES` in
+the rule). They were chosen on 2026-12-29 from the 600 newest CI runs, from
+2026-12-24 on, in which 12 pull request runs failed a theme:
+
+- `trovato_rs` failed in 11 of the 12 and alone in 10. In nine of those ten the
+  stylesheets went over the size budget, which this theme, on top of Manuale's
+  styles, reaches first. The twelfth run failed all six themes that finished
+  (this one and Manuale were cancelled), so any would have shown it. Without
+  `trovato_rs`, ten of the twelve would have reached `main`. Its demo site is the project's
+  (`progetto`): a front page of its own, documentation with its menu, contents
+  and pager tiles, code, and two languages. It runs the most tests of any theme
+  (1,699, against 910 to 1,503).
+- No other theme stood out by failures, so the second was chosen for what
+  `progetto` lacks: photographs and comments. `pietra`'s site (`family`) has 19
+  posts with a photograph and the deep comment thread, and the theme brings its
+  own comment template, web fonts with serifs, a photograph header and the tests
+  of a conversation. `cronaca`'s site (`kernel`) has the most comments, but no
+  photograph, and its code blocks are checked on every theme.
+
+They must exist and have different demo sites, which a unit test checks. The
+pair takes about 45 job minutes, all eight about 145.
+
+This is the list that skips the checks whole:
+
+| Path | Why it cannot change a theme's demo site or its checks |
+|---|---|
+| `crates/*/tests/` | Integration tests and their fixtures. None is among the files Cargo lists as inputs of the `trovato` binary (`target/debug/trovato.d`); the sources that include a fixture do so in unit tests. |
+| `crates/kernel-test-common/src/` | A development dependency only: not in `cargo tree -p trovato-kernel -e normal,build`, and not among the binary's inputs. |
+| `plugins/*/src/` | A plugin's Rust code is used only once compiled to WebAssembly. The theme jobs build and unpack no plugin and no compiled one is committed, and the kernel links none. The rest of a plugin's directory is not on the list: the kernel reads every manifest it finds on disk, and the templates, stylesheets and migrations of those enabled by default. A unit test fails if the job, a script it runs or a spec names a plugin or a compiled module outside a comment, or if the kernel's artifact holds more than the kernel. |
+| `verification/`, `deploy/`, `docs/`, `changelog.d/` | Not among the binary's inputs, and neither the kernel, `tests/theme-a11y/` nor the demo content (`assets/demo/`) reads them. |
+| `*.md` at the root of the repository | The same. A crate's README is not on the list: two are compiled in. |
+| `.cargo/advisory-db-pin` | Read by the security audit's scripts alone. |
+
+To add a path, bring evidence of the same kind: that it is not in
+`target/debug/trovato.d`, and that nothing a theme job runs reads it. To see
+what the rule says of a list of files, one a line:
+
+```sh
+cargo run -q -p trovato-ci-tools --bin ci-changed-jobs -- --list files.txt
+```
+
+`theme-a11y-themes` takes the answer (`scripts/ci-theme-a11y-themes.sh`); one it
+cannot read, or that names a theme that does not exist, is every theme. The job
+`Theme accessibility` names in its summary the themes checked and those left to
+`main`, or says that the checks were skipped (`scripts/ci-theme-a11y-result.sh`).
+It works the list out again itself, and fails when a part failed, was cancelled,
+was skipped for any other reason, or did not run on the themes it should have.
+
+**The second pass** runs when a changed path is under
+`crates/kernel-test-common/`, `scripts/`, `.config/`, `.github/` or
+`crates/ci-tools/`: the shared fixture and the CI, which both passes stand on.
+Every other pull request runs each integration test once.
+
+### One pass
+
+Until B575bx every pull request ran the integration tests twice on one database,
+to catch a test that leaves something behind and fails the second time. It cost
+nothing in waiting when it was added, and two to three minutes a shard; by
+2026-12-29 it was six to ten minutes on each of six runners that every open
+pull request shares. `main` still runs both passes, and so do a dispatched run and a
+pull request that touches the fixture or the CI. On the others, the Flake gate
+runs each test the pull request adds or changes on one database, two copies at
+once and 20 times when its time budget allows, at least once when it does not
+([The flake gate](#the-flake-gate)), and the nightly [flake hunt](#the-flake-hunt) runs both
+passes of every test. To have both passes on a branch, dispatch CI on it:
+`gh workflow run ci.yml --ref <branch> -f runs=0`.
+
+Each shard works the answer out itself, from its own checkout, while it would
+only wait for Build tests (`scripts/ci-test-passes.sh`): a shard that needed the
+`changes` job could not start before that job had found a runner. It writes the
+number to `passes.txt` beside its timings. Only a 1 there puts the time budgets
+in their one pass mode; without it, a missing second pass fails as it always did.
+In that mode every limit is the same, and:
+
+- the single pass counts twice wherever a budget counts two;
+- a target over its slow test, target or drift budget on the only pass runs
+  again on the same database (the step *Run again what is over a budget*,
+  `scripts/ci-rerun-over-budget.sh`), and is then judged by the faster of its
+  two runs, like every target on `main`. A shard over its own budget runs
+  every target again, and that run's own time is its second pass's. A target that fails when it runs again fails the shard;
+- the suite gate, which runs after the shards and has no database to run
+  anything again on, holds the single passes, counted twice, to the same
+  ceiling. A `suite` line for added test time changes `.config/`, so that pull
+  request runs both.
+
+This was measured on 2026-12-29 on the 75 newest green runs of both passes, by
+giving the gates each run's first pass alone. Every shard, target, slow test and
+drift verdict stayed what the two passes gave. The suite read from 0.46% under to
+1.64% over the two passes, 0.44% over on average, because the first pass meets a
+cold machine; one run in the 75, at 5503 s against a ceiling of 5532 s, would
+have failed for it. When a pull request that adds no test time fails the suite
+gate by that little, dispatch both passes on the branch to see which it is.
+
+The weights come from runs on `main` alone, and a shard of one pass is refused
+there too (`scripts/ci-complete-timings.sh`).
+
+### The Cluster job's image
+
+The Cluster job (B575by) tests one of two images, with every check it has:
+
+| Image | When | What it holds |
+|---|---|---|
+| `release` | every push to `main`, every dispatched run, and a pull request that changes something on the list below | The release `Dockerfile`, built by the Cluster image job: 11 to 16 minutes with the dependencies cached, 9 to 20 more without. |
+| `prebuilt` | any other pull request | The `Dockerfile`'s own runtime stage around the kernel Accessibility kernel built (dev profile) and the plugins Build tests built. Nothing is compiled. |
+
+A pull request builds the release image when a changed path is one of these:
+`Dockerfile`, `.dockerignore`, `rust-toolchain.toml`, any `Cargo.toml`,
+`Cargo.lock` or `build.rs`, `.cargo/`, a compose file or `docker/` (what the
+compose files mount), `.github/`, a script the two cluster jobs or the
+`Dockerfile` run (`RELEASE_IMAGE_FILES`), or the rule itself, which is
+`needs_release_image` in `crates/ci-tools/src/changed_jobs.rs`. A unit test
+looks up every path in the two jobs and the `Dockerfile`, and in the scripts
+those run, and fails when one is a file of the repository that is neither on the
+list nor named in the test as data. It follows a path from the root or from
+the script's own directory, a variable in front of it or not; one put together
+some other way it cannot see. A list of changed files that cannot be read builds
+the image too.
+
+So what a pull request may no longer show is a fault only the release build
+brings out while nothing on the list changed: one of the optimized profile, of
+Debian's libraries, or of a file `.dockerignore` keeps from the build. It shows
+on `main`.
+
+`scripts/ci-cluster-image.sh` makes the `prebuilt` image, and there is no second
+Dockerfile to drift: it builds the same file with two stages replaced
+(`docker buildx build --build-context`). `builder` becomes a directory with the
+kernel, the plugins and the committed plugin sources where the real stage leaves
+them, and `runtime-base` becomes `ubuntu:26.04`, by digest from the
+[CI mirror](#where-cis-images-come-from): the kernel is linked on the runner,
+whose C library is newer than Debian bookworm's. The script refuses a
+kernel built from another commit, a missing artifact, and any set of plugins but
+the one the `Dockerfile` builds, which `scripts/ci-image-plugins.sh` reads from
+that file. It then starts the kernel once with `--version`.
+
+**When `ubuntu-latest` moves to a newer release** that start fails, naming the C
+library version it lacks (`GLIBC_...`), on every ordinary pull request. Move the
+base with it: the new release's digest in `MIRROR_IMAGES`
+(`.github/workflows/ci-image-mirror.yml`), the mirror workflow run on the
+branch, and `RUNTIME_BASE` in the `cluster` job.
+
+The job starts when the jobs it takes something from have ended (`needs`), and
+does not poll for their artifacts as the Test shards do. A shard overlaps two
+minutes of its own setup with the wait, and the run ends on the shards. This job
+has under one minute of setup and ends well before them either way, so polling
+would hold a runner idle for 5 to 10 minutes to save one that nobody waits
+for. It runs whatever those jobs ended as, because a skipped job counts as passed:
+its first step (`scripts/ci-cluster-source.sh`) fails it at once and names the
+job that built nothing.
+
+`cluster_test` itself is built by Build tests, after the upload the shards wait
+for, so it costs their path nothing; the Flake gate takes the same artifact
+(`prebuilt-cluster-test`). The image's plugins (`prebuilt-image-plugins`) come
+last, and on pull requests alone.
+
+### The Rollback job's programs
+
+The Rollback job compiles nothing either (B575by). The test,
+`previous_release_serves_on_this_schema`, and this change's kernel are in Build
+tests' `prebuilt-tests`; `scripts/ci-rollback-test.sh` runs that one test by its
+exact name and fails unless its output shows that the previous kernel ran.
+
+The previous release's kernel is the same commit in every run until the next
+tag, so it is an entry of the Actions cache, `previous-kernel-...`. Its key holds
+the tag's commit, the toolchain, the runner's operating system and the hash of
+`scripts/ci-build-previous.sh`, which builds it and strips its debug symbols.
+Only `main` saves it, and every run restores it. A restored program is used only
+when the commit beside it is the tag's and its own `--version` is the tag's
+release; else it is built. On a miss, the first run after a
+tag or after an eviction, the job builds it, 9 to 13 minutes. While no tag
+qualifies the previous commit is used instead; that is another commit in every
+run, so it is built each time and never cached.
 
 ### Kubernetes schemas
 
@@ -376,11 +638,12 @@ exceeded`, and rerunning did not help.
 
 The mirror holds the service containers' `postgres:16`, `redis:7` and
 `pgvector:pg16`, the Cluster compose file's `pgvector:pg17`, `redis:7-alpine`
-and `haproxy:2.9-alpine`, the BuildKit builder the Cluster job's
-`docker/setup-buildx-action` starts (`buildkit:buildx-stable-1`), and the
+and `haproxy:2.9-alpine`, the BuildKit builder the Cluster image job's
+`docker/setup-buildx-action` starts (`buildkit:buildx-stable-1`), the
 Dockerfile's two base images at the digests it pins (`rust:1-bookworm` and
-`debian:bookworm-slim`). Each copy carries every architecture its source has
-and the source's manifest digest, so the Cluster build's
+`debian:bookworm-slim`), and the base of the Cluster job's own image, pinned too
+(`ubuntu:26.04`). Each copy carries every architecture its source has
+and the source's manifest digest, so the image build's
 `BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror` resolves the same `@sha256`
 pins the Dockerfile names. The images and versions are the ones CI used
 before; only where they come from changed.
@@ -762,6 +1025,10 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    `common::create_test_role` for a role, and `common::defer_cleanup` to
    remove what the test made (registered where it makes it). Count or list
    only the rows the test made, never every row in a table.
+   A plugin's `plugin_status` row is such a shared state: an app reads it as it
+   is built. Enable the plugin and build the app inside
+   `common::plugin_turns::in_plugin_status_turns(&[PLUGIN], …)`, and switch it off with
+   `common::plugin_turns::switch_plugins_off`.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two
@@ -787,6 +1054,15 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    function that names no such switch, and an extension probe outside one.
    It reads the source, so it is a backstop: a skip that prints nothing, or
    says it otherwise, it cannot see, and the rule still holds.
+
+And no test needs a superuser. The tests connect as a production site does: as a
+role that is not one and acts as the owner of the database
+([docker-development.md](docker-development.md#the-database-roles)).
+`scripts/ci-database-role.sh` makes it in each CI job and fails if it is a
+superuser, and so do `database_role_test` and a unit test over the workflows
+(`crates/ci-tools/src/database_role.rs`). To write rows past a table's triggers use
+`common::triggers`; to read what other sessions run or wait for, or to drop a
+database that is in use, `trovato_test_utils::login_role`.
 
 ### The flake gate
 
@@ -870,15 +1146,15 @@ compiling no test:
 - Build tests' integration targets (`prebuilt-tests`), as a Test shard does
   (`scripts/ci-wait-prebuilt.sh`);
 - and only when the selection needs them, each from the job that already
-  builds it, as an artifact of its own uploaded before that job runs its
-  tests: the root workspace's unit tests from Unit tests
-  (`prebuilt-unit-tests`), `cluster_test` from Cluster
-  (`prebuilt-cluster-test`), the Pagefind harness from Pagefind Harness
+  builds it, as an artifact of its own uploaded before that job runs any
+  test: the root workspace's unit tests from Unit tests
+  (`prebuilt-unit-tests`), `cluster_test` from Build tests
+  (`prebuilt-cluster-test`, made after `prebuilt-tests` is up), the Pagefind harness from Pagefind Harness
   (`prebuilt-pagefind-harness`). Each job writes its manifest lines from
   cargo's own messages (`flake-gate --manifest-from`: `unit <package>
   <executable>` for a unit test binary, `test ...` as Build tests writes for
   a target), and the gate appends them to Build tests' manifest. None of them
-  is in Build tests, which every Test shard waits on.
+  is in `prebuilt-tests`, which every Test shard waits on.
 
 One of those three the run cannot give (expired after its day, or its job
 ended without it) is not an error: the wait prints a notice, the gate prints
@@ -887,7 +1163,9 @@ those binaries itself with `cargo test --no-run`, as it built every one of
 them before (10 to 21 minutes a run, runs 50740777214 and 50700361186), so a
 re-run after the artifacts expired still works. When the CI run
 was cancelled, the gate ends with an error, whatever that run had uploaded
-(B575ar); the daily run builds instead. Such a build starts from Build
+(B575ar), and on `main`, where a waiting run is dropped when a newer commit
+arrives, the error says so ([above](#what-a-new-push-cancels)); the daily run
+builds instead. Such a build starts from Build
 tests' `Swatinem/rust-cache` entry when `main` has one (only a Build tests run
 on a hosted runner saves it), which the gate restores and never saves.
 rust-cache hashes every `CARGO` and `RUST` variable into its key, so
@@ -947,9 +1225,9 @@ overrides either.
 With a budget the gate waits for the prebuilt binaries the tests the pull
 request adds or changes need, and for the unit tests whenever any selected
 test is one (the Unit tests job ends before Build tests does). A target
-selected only through a changed helper whose binary comes from a slower job
-(`cluster_test`, from Cluster, about 19 minutes; the Pagefind harness) would
-spend the whole budget waiting, so it is left to the daily run and the gate
+selected only through a changed helper whose binary comes later
+(`cluster_test`; the Pagefind harness) would
+spend the budget waiting, so it is left to the daily run and the gate
 says so.
 
 "Adds or changes" means the test's own lines changed. A test named only
@@ -1038,7 +1316,8 @@ issues=true`. A pull request's gate ignores these inputs.
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Cluster | 40 minutes: expected up to 35 (a pull request that changes a dependency: 31 and 35 in two runs; 19 when none does) | `timeout-minutes` on the Cluster job |
+| Cluster image | 40 minutes: expected up to 30 (a change to a dependency; under 20 when none changed) | `timeout-minutes` on the Cluster image job |
+| Cluster | 40 minutes: expected under 10 | `timeout-minutes` on the Cluster job |
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
 `ci` profile, `.config/nextest.toml`). That is a warning; the 30 s line is the
@@ -1335,6 +1614,9 @@ whose two passes come to 120, 130, 150 or 180 s) or that stall
 (`zz_operator_cli_test`) are fixed in the tests themselves (B575b), since
 the harness cannot time a test's own sleeps.
 
+A shard that ran one pass is measured by the same statistics, over a second
+pass made from the first ([One pass](#one-pass)).
+
 Every report a gate reads must exist and hold numbers: a missing or empty
 one, a line that is not `<target> [<test>] <seconds>`, a cache result that
 is neither `true` nor `false`, a budget that is not a number, or an
@@ -1381,8 +1663,9 @@ the artifact and review the diff in the job summary.
 
 Each shard uploads its timings as the `test-timings-shard-N` artifact: one
 line per integration target per pass (`pass-N.txt`), one per integration test
-(`pass-N.tests`), each pass's seconds (`pass-N.time`), and `cache-hit.txt`
-(always `true` since B219, see "Shard" above). The Unit tests job uploads its two
+(`pass-N.tests`), each pass's seconds (`pass-N.time`), `passes.txt` (1 or 2, see
+[One pass](#one-pass); with 1, `again.list` and the times of what ran again), and
+`cache-hit.txt` (always `true` since B219, see "Shard" above). The Unit tests job uploads its two
 nextest JUnit reports as `unit-test-timings`, and the Doc tests job its
 `doc.txt` as `doc-test-timings`. To
 rebalance, take several recent runs' artifacts, divide each target's time
@@ -1409,8 +1692,6 @@ comments. A cold dependency cache (a new toolchain, a change to the dev
 profile) adds about six minutes to a Test shard. Caches are saved on `main`
 only: the repository has 10 GB of cache storage, and when pull requests saved
 their own copies they pushed `main`'s out, so `main`'s next run started cold.
-Cluster reads Build tests' cache for the same reason: its own copy was evicted
-so often that a third of its runs compiled every crate (B575az).
 Keep `main`'s caches together under 10 GB (the Actions caches page, or
 `gh api repos/{owner}/{repo}/actions/cache/usage`); a job that adds one should
 say what it costs.
@@ -1422,7 +1703,7 @@ numbers.
 Locally, with Postgres and Redis up (`docker compose up -d postgres redis`):
 
 ```sh
-createdb trovato_test   # once; the harness migrates it
+docker compose exec postgres createdb -U trovato trovato_test   # once; the harness migrates it
 export DATABASE_URL=postgres://trovato:trovato@localhost:5432/trovato_test
 export REDIS_URL=redis://127.0.0.1:6379
 
@@ -1475,7 +1756,11 @@ It never stops at a failure. It prints, and with `--out` writes, a table of
 every test that failed at least once: in how many of the runs, in which
 pass, and the first line of each distinct failure message; a target whose
 process died without a result (a stack overflow, a signal) is a row of its
-own. The exit code is 1 when any test failed. Locally it needs what a shard
+own. Every panic in a test's output counts as a message, in the order they
+came: a test that makes a panic on purpose shows that one first and what
+failed it after it. The table is written again after every pass, and says how
+many have run until all have, so a hunt that is cut short leaves what it
+found. The exit code is 1 when any test failed. Locally it needs what a shard
 needs (Postgres, Redis, the WASM plugins) and `psql`; a run of shard 1 took
 about ten minutes on a Mac Studio.
 
@@ -1483,11 +1768,35 @@ In CI it is the *Flake hunt* job of `ci.yml`, four shards at once (its own
 count, not the Test job's, and each builds its own share; see "Compile
 once"): on a
 dispatch of the workflow (`gh workflow run ci.yml --ref <branch> -f
-runs=5`; `runs=0` skips it) and nightly on `main`, where it is the only
-job that runs. Each shard's table is
+runs=5`; `runs=0` skips it) and nightly on `main`. Each shard's table is
 its job summary and the `flake-hunt-shard-N` artifact, with every pass's
 log. The job may go red; the workflow does not, and it never runs on a pull
-request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
+request.
+
+So after the four shards of a nightly run the *Flake hunt issues* job reports
+what they found, as the daily Flake gate's *Flake issues* job does and with
+the same tool (`flake-gate-issues --hunt`, `crates/ci-tools`). It opens an
+issue labelled `flake` for each failing test, with its target, the counts, the
+run, the first line of up to 20 distinct messages (the first ten and the last
+ten of more), and the commands that run the test and its target again; a
+process that died without naming a test gets only the target's. If an open `flake` issue is
+already about that test of that target, from the hunt or the gate, it comments
+there instead. A shard that left no table, stopped before its last pass, or had
+a pass that failed with no failing test to show for it gets an issue that says
+so, with no command: what is known is in the job's log and in the artifact, if
+the job came as far as keeping one. What a shard that stopped had found by then
+is reported too. A night with no failure
+reports nothing. It is the only job of the hunt that may write issues, it
+closes none, and a dispatched hunt opens none. Close the issue with the fix.
+To see what it would open for a run:
+
+```sh
+gh run download <run id> --pattern 'flake-hunt-shard-*' --dir /tmp/hunt
+cargo run -p trovato-ci-tools --bin flake-gate-issues -- --hunt /tmp/hunt --shards 4 \
+  --run-url <url of the run> --dry-run
+```
+
+`scripts/ci-flake-hunt-test.sh` tests the script itself with
 stand-ins for the shard script, the Postgres client and Redis.
 
 

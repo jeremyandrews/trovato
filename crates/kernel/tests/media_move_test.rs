@@ -4,7 +4,8 @@
 //!
 //! A scratch database is migrated to the version before the move (the
 //! migrator cut off there), with `trovato_media`'s own migrations and its old
-//! `media` content type as that release left them. It is seeded with SQL
+//! `media` content type as that release left them, and one later column that
+//! today's `create_site` reads. It is seeded with SQL
 //! against that schema: files of every kind, a `media` item with two
 //! revisions, items that use files through a `File` field and through an
 //! embedded `/files/` path, and roles holding the old permissions. The rest of
@@ -85,6 +86,22 @@ async fn before_the_move(label: &str, default_types: bool) -> ScratchDb {
     let db = ScratchDb::create(label).await;
     let pool = db.pool();
     previous_release().await.run(pool).await.unwrap();
+    // The fixture makes its site with today's code, which reads this column.
+    // The upgrade adds it again, which changes nothing.
+    let column = std::fs::read_dir(migrations_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.to_string_lossy()
+                .ends_with("_role_requires_second_factor.sql")
+        })
+        .expect("the migration that adds the column");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        std::fs::read_to_string(column).unwrap(),
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
     // The type as `tap_item_info` declared it and the registry stored it.
     item_type(
         pool,
@@ -150,6 +167,26 @@ async fn account(pool: &PgPool, name: &str, tenant: Uuid) -> Uuid {
     .await
     .unwrap();
     id
+}
+
+/// A site as the release before the move made it: its roles, held by its
+/// owner. Today's `create_site` writes its tiles as items with placements,
+/// which that schema does not have.
+async fn site_before(pool: &PgPool, name: &str) -> Uuid {
+    let tenant = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+        .bind(tenant)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    let owner = account(pool, &format!("{name}_owner"), tenant).await;
+    let mut tx = pool.begin().await.unwrap();
+    trovato_kernel::services::site_roles::seed_site_in(&mut tx, tenant, owner)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tenant
 }
 
 async fn site(pool: &PgPool, name: &str) -> Uuid {
@@ -366,7 +403,7 @@ async fn checks_again(pool: &PgPool) -> Result<(), sqlx::Error> {
 async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
     let db = before_the_move("bg15f_move", true).await;
     let pool = db.pool();
-    let old_site = site(pool, "bg15f_before").await;
+    let old_site = site_before(pool, "bg15f_before").await;
     // As the release before the move made a site: no role of it has a media
     // permission, nor the author one for the type `media` of that schema, and
     // one of its own types is named like a permission's end.
@@ -979,7 +1016,7 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
 async fn the_move_makes_the_types_it_needs_and_leaves_a_sites_own_alone() {
     let db = before_the_move("bg15f_names", false).await;
     let pool = db.pool();
-    let tenant = site(pool, "bg15f_names").await;
+    let tenant = site_before(pool, "bg15f_names").await;
     let ann = account(pool, "bg15f_ann", NETWORK).await;
     // A content type of the site's own already uses one of the names, and a
     // hosted site has its own `audio`.

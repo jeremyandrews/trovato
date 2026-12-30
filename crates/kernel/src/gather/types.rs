@@ -875,7 +875,7 @@ pub struct QueryContext {
     /// Optional language code for translation overlay.
     ///
     /// When set to a non-default language, the gather query builder will
-    /// LEFT JOIN `item_translation` and COALESCE `title` and `fields` so
+    /// LEFT JOIN the published translation items and COALESCE `title` and `fields` so
     /// that translated content is returned when available, falling back to
     /// the original values.
     pub language: Option<String>,
@@ -1749,7 +1749,7 @@ impl Default for GatherQuery {
             description: None,
             definition: QueryDefinition::default(),
             display: QueryDisplay::default(),
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             created: 0,
             changed: 0,
         }

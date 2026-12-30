@@ -41,8 +41,10 @@ Read every doc below from that directory.
 
 `trovato plugin new <name>` from the repository root scaffolds `plugins/<name>/`
 (manifest, crate, taps, migrations directory and an `AGENTS.md`) and adds the
-crate to the workspace members. The name is lowercase letters, digits and
-underscores, starting with a letter.
+crate to the workspace members. The name is 2 to 40 lowercase letters, digits
+and underscores, starting with a letter, and the directory, the manifest file and
+the `name` in it all have it. A plugin kept outside this repository does not start
+its name with `trovato_` or `test_` (`docs/plugin-development.md`, "Plugin names").
 
 ## The manifest
 

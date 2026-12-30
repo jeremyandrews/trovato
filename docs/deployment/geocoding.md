@@ -18,7 +18,9 @@ With nothing set, nothing changes: a lookup answers "not available" and a plugin
 that asked leaves its point empty. A chosen plugin must be installed and enabled,
 offer the slot (`[slots] provides = ["geo.geocode"]`) and implement
 `tap_slot_geo_geocode`, or the server refuses to start and says which. It cannot
-be disabled until the setting is changed.
+be disabled until the setting is changed. An enabled
+plugin refused for its name ([plugin names](../plugin-development.md#plugin-names))
+stops no start; the slot does not work until that is put right.
 
 ## The Nominatim plugin
 

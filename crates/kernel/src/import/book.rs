@@ -26,7 +26,7 @@ use super::record::BookPageRecord;
 use super::{ImportFailed, Outcome, Run, SiteTable, refuse_other_site, require_id};
 
 /// The plugin whose table this is.
-const PLUGIN: &str = "trovato_book";
+const PLUGIN: &str = crate::plugin::names::BOOK;
 
 /// Refuse a run on a site where the plugin does not run: its table holds one
 /// site's outline only where the plugin is enabled, and a record would put a
@@ -67,14 +67,17 @@ async fn table_exists(run: &mut Run<'_>) -> Result<bool> {
 /// an earlier line).
 async fn require_item(run: &mut Run<'_>, id: Uuid, what: &str) -> Result<()> {
     require_id(id, what)?;
-    let found: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM item WHERE id = $1 AND tenant_id = $2")
+    let translation: Option<bool> =
+        sqlx::query_scalar("SELECT kind = 8 FROM item WHERE id = $1 AND tenant_id = $2")
             .bind(id)
             .bind(run.tenant)
             .fetch_optional(&mut *run.tx)
             .await
             .context("failed to look up an item")?;
-    if found.is_none() {
+    if translation == Some(true) {
+        anyhow::bail!("{what} {id} is a translation: an outline holds the item it is of");
+    }
+    if translation.is_none() {
         refuse_other_site(run, SiteTable::Item, id).await?;
         anyhow::bail!("{what} {id} is not an item of this site (stored, or on an earlier line)");
     }

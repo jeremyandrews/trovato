@@ -3,7 +3,11 @@
 
 {#- The translations an item has, one row per site language, each linking to
     the screen that writes it. Context: item, languages, default_language,
-    translations (pairs of language and translated title), item_id, flash
+    translations (pairs of language and the title readers have), standings (by
+    language what is stored, for who may translate the item: title, published,
+    and the state, when that is not what readers have), changed (the
+    languages whose original changed since they were written), source_gone (those
+    written from a version of it that is no longer kept), item_id, flash
     (rendered by the shell). -#}
 
 {% block page_title %}{{ t(s="Translations: {title}", title=item.title) }}{% endblock page_title %}
@@ -34,6 +38,7 @@
                 {% for translation in translations %}
                     {% if translation.0 == language %}{% set_global translated_title = translation.1 %}{% endif %}
                 {% endfor %}
+                {% set standing = standings[language] | default(value=false) %}
                 <tr>
                     <th scope="row">{{ language_names[language] | default(value=language) }} <code>{{ language }}</code></th>
                     {% if language == item.language %}
@@ -42,8 +47,14 @@
                     <td class="operations"><a href="/admin/content/{{ item_id }}/edit">{{ t(s="Edit the original") }}</a></td>
                     {% elif translated_title %}
                     <td>{{ translated_title }}</td>
-                    <td>{{ t(s="Translated") }}</td>
-                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Edit the {language} translation", language=language_names[language] | default(value=language)) }}</a></td>
+                    <td>{{ t(s="Translated") }}{% if standing and standing.state %} <span class="badge">{{ t(s="{state} waits", state=t(s=standing.state)) }}</span>{% endif %}{% if language in changed %} <span class="badge badge--warning">{{ t(s="The original changed since") }}</span>{% elif language in source_gone %} <span class="badge">{{ t(s="Written from a version no longer kept") }}</span>{% endif %}</td>
+                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Edit the {language} translation", language=language_names[language] | default(value=language)) }}</a>
+                        <a href="/admin/content/{{ item_id }}/translate/{{ language }}/revisions">{{ t(s="Revisions in {language}", language=language_names[language] | default(value=language)) }}</a></td>
+                    {% elif standing %}
+                    <td>{% if standing.state %}{{ standing.title }}{% endif %}</td>
+                    <td>{% if standing.state %}{{ t(s="{state}, not on the site", state=t(s=standing.state)) }}{% else %}{{ t(s="Removed, words kept") }}{% endif %}</td>
+                    <td class="operations"><a href="/admin/content/{{ item_id }}/translate/{{ language }}">{{ t(s="Open the {language} translation", language=language_names[language] | default(value=language)) }}</a>
+                        <a href="/admin/content/{{ item_id }}/translate/{{ language }}/revisions">{{ t(s="Revisions in {language}", language=language_names[language] | default(value=language)) }}</a></td>
                     {% else %}
                     <td></td>
                     <td>{{ t(s="Not translated") }}</td>

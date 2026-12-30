@@ -42,7 +42,10 @@ logs such an unchosen provider once at startup.
   interface the slot forbids. Both are checked when the manifest loads.
 - **The check at startup**, after plugins load: every non built in provider named
   must be installed, enabled, offer the slot and implement its tap, or the server
-  refuses to start, naming the slot, the plugin and the reason.
+  refuses to start, naming the slot, the plugin and the reason. One exception: an
+  enabled provider refused for its name
+  ([plugin names](../plugin-development.md#plugin-names)) stops no start. The
+  slot does not work until that is put right, and the log says so.
 - **The guard**: disabling a plugin that fills a chosen slot is refused in the
   admin and in `trovato plugin disable`, naming the slot and the setting to
   change first.
@@ -329,8 +332,8 @@ with a plugin chosen, only withholding `translate content` or returning the
 setting to `builtin` does.
 
 **What the editor sees.** A note on the prefilled form names the provider and
-model; the saved translation carries one flag (`item_translation.machine_draft`,
-a column of `trovato_content_translation`) that the translation screen shows.
+model; the saved translation carries one flag (`item_revision.ai_generated`
+of its version, `machine_draft` in the view `item_translation`) that the translation screen shows.
 
 The fixture provider is `plugins/test_text_translate`; the suite is
 `crates/kernel/tests/text_translate_slot_test.rs`. No vendor plugin ships.

@@ -680,6 +680,24 @@ pub async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
 
     let marker = format!("agree{sfx}");
     remove_titled(app, &marker);
+    // A comment is on an item: here a tag, which no rule opens, so the comments
+    // are closed to every viewer but the administrator. It is not of the
+    // site's types, so no listing reads it.
+    let tag = name("h");
+    make_type(app, &tag, "tag").await;
+    let host = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, stage_id, created, changed, fields) \
+         VALUES ($1, $2, $3, $4, 1, $5, 1, 1, '{}')",
+    )
+    .bind(host)
+    .bind(&tag)
+    .bind(format!("{marker} host"))
+    .bind(Uuid::nil())
+    .bind(LIVE_STAGE_ID)
+    .execute(&app.db)
+    .await
+    .expect("insert the comments' host");
     let mut made = Vec::new();
     let count = if extra == Extra::Nothing {
         ITEMS
@@ -706,8 +724,8 @@ pub async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
         let language = if rng.gen_bool(0.3) { "it" } else { "en" };
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, stage_id, language, \
-                               created, changed, fields) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{\"field_city\": \"Barga\"}')",
+                               created, changed, fields, host_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{\"field_city\": \"Barga\"}', $10)",
         )
         .bind(id)
         .bind(item_type)
@@ -718,18 +736,14 @@ pub async fn generate(app: &TestApp, rng: &mut StdRng, extra: Extra) -> Site {
         .bind(language)
         .bind(when)
         .bind(2_000 - when)
+        .bind((*item_type == comment).then_some(host))
         .execute(&app.db)
         .await
         .expect("insert an item");
-        if rng.gen_bool(0.2) {
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title, fields) \
-                 VALUES ($1, 'it', 'tradotto', '{}')",
-            )
-            .bind(id)
-            .execute(&app.db)
-            .await
-            .expect("translate an item");
+        // An item is not translated into its own language, nor a comment at all.
+        if rng.gen_bool(0.2) && *item_type != comment {
+            let other = if language == "it" { "en" } else { "it" };
+            common::translate(&app.db, id, other, "tradotto", serde_json::json!({})).await;
         }
         if *item_type != comment && rng.gen_bool(0.5) {
             groups

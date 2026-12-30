@@ -44,6 +44,15 @@ def EDIT_ANY_MEDIA : String := "edit any media"
 def DELETE_OWN_MEDIA : String := "delete own media"
 /-- `DELETE_ANY_MEDIA`. -/
 def DELETE_ANY_MEDIA : String := "delete any media"
+/-- `TILE_CODE` (`crates/kernel/src/content/kind.rs`): the code of the tile
+kind, decided by the tile rule (`step_tile`, BG15 part 13). -/
+def TILE_CODE : Int := 6
+/-- The tile rule's permissions (`crates/kernel/src/access/tile.rs`):
+`ADMINISTER_SITE_TILES`, which opens a hosted site's own tile screens. -/
+def ADMINISTER_SITE_TILES : String := "administer site tiles"
+/-- `ADMINISTER_SITE`, which opens the network's and a single site's tile
+screens. -/
+def ADMINISTER_SITE : String := "administer site"
 /-- `COMMENT_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
 comment kind, decided by the comment rule (`step_comment`, BG11 part 8). -/
 def COMMENT_CODE : Int := 1
@@ -59,11 +68,29 @@ def DELETE_OWN_COMMENTS : String := "delete own comments"
 def EDIT_ANY_COMMENT : String := "edit any comment"
 /-- `DELETE_ANY_COMMENT`. -/
 def DELETE_ANY_COMMENT : String := "delete any comment"
+/-- `TAG_CODE` (`crates/kernel/src/content/kind.rs`): the code of the tag kind,
+decided by the tag rule (`step_tag`, BG11 part 12). -/
+def TAG_CODE : Int := 2
+/-- The tag rule's permissions (`crates/kernel/src/access/tag.rs`). -/
+def ADMINISTER_CATEGORIES : String := "administer categories"
+/-- `CREATE_TERMS`. -/
+def CREATE_TERMS : String := "create category terms"
+/-- `EDIT_TERMS`. -/
+def EDIT_TERMS : String := "edit category terms"
+/-- `DELETE_TERMS`. -/
+def DELETE_TERMS : String := "delete category terms"
 /-- `MENU_LINK_CODE` (`crates/kernel/src/content/kind.rs`): the code of the menu
 link kind, decided by the menu link rule (`step_link`, BG15 part 18). -/
 def MENU_LINK_CODE : Int := 7
 /-- `LINK_WRITES` (`crates/kernel/src/access/menu_link.rs`). -/
 def LINK_WRITES : List String := ["create", "edit", "update", "delete"]
+/-- `TRANSLATION_CODE` (`crates/kernel/src/content/kind.rs`): the code of the
+translation kind, decided by the translation rule (`step_translation`, BG167). -/
+def TRANSLATION_CODE : Int := 8
+/-- `TRANSLATE_CONTENT` (`crates/kernel/src/access/translation.rs`). -/
+def TRANSLATE_CONTENT : String := "translate content"
+/-- `TRANSLATION_WRITES` (`crates/kernel/src/access/translation.rs`). -/
+def TRANSLATION_WRITES : List String := ["create", "edit", "update"]
 /-- `ANONYMOUS_ROLE`: the site role every anonymous visitor holds. -/
 def ANONYMOUS_ROLE : String := "anonymous"
 /-- `AUTHENTICATED_ROLE`: the site role every signed in user holds. -/
@@ -90,16 +117,33 @@ item: the anonymous visitor and the `system` account never are. -/
 def viewer_is_author (viewer : ViewerFacts) (author : String) : Bool :=
   viewer.authenticated && !viewer.background && viewer.id == author
 
+/-- `OriginalFacts`: what the viewer may do with the item a translation is of,
+as the item check answers it, and whether that item is content. -/
+structure OriginalFacts where
+  content : Bool
+  viewable : Bool
+  editable : Bool
+  deletable : Bool
+  deriving Repr, DecidableEq, Inhabited
+
 /-- `ItemFacts`. `kind` is the item's kind code (`item.kind`, an `i16` in
 Rust); serde reads a missing one as content, and so does the decoder.
 `used_by_viewable`: an item the viewer may view uses this one, read by the
 media rule alone; serde reads a missing one as false, and so does the decoder.
 `host_viewable`: the viewer may view the item a comment is on, read by the
-comment rule alone, with the same default.
-`menu_permission`: the permission that changes the menus of the site a menu link
-is on, none for a link of a site the request is not on; `target_viewable`: the
-viewer may follow the link. Both are read by the menu link rule alone, and a
-missing one reads as none and false. -/
+comment rule alone, with the same default. `tag_owned`: the tag's category
+is owned by a plugin's owner, and `owner_permission`: the viewer holds the
+permission that owner declares, both read by the tag rule alone, with the same
+default. `menu_permission`: the permission that changes the menus of the site a
+menu link is on, none for a link of a site the request is not on;
+`target_viewable`: the viewer may follow the link. Both are read by the menu
+link rule alone, and a missing one reads as none and false.
+`original`: the facts about the item a translation is of, read by the
+translation rule alone; none when it could not be read, and a missing one reads
+as none.
+`tile_permission`: the permission that opens the tile screens of the site a
+tile is on where the request is, none for a tile of a site the request is not
+on. Read by the tile rule alone; a missing one reads as none. -/
 structure ItemFacts where
   id : String
   item_type : String
@@ -108,8 +152,12 @@ structure ItemFacts where
   kind : Int := CONTENT_CODE
   used_by_viewable : Bool := false
   host_viewable : Bool := false
+  tag_owned : Bool := false
+  owner_permission : Bool := false
   menu_permission : Option String := none
   target_viewable : Bool := false
+  original : Option OriginalFacts := none
+  tile_permission : Option String := none
   deriving Repr, Inhabited
 
 /-- `StageVisibilityFact`. -/
@@ -221,9 +269,23 @@ inductive AccessStep where
   | CommentPluginGrant
   | CommentPluginDeny
   | CommentDeny
+  | TagSiteWide
+  | TagAdminister
+  | TagTermPermission
+  | TagOwnerPermission
+  | TagOwnerGrant
+  | TagOwnerDeny
+  | TagDeny
   | LinkAdminister
   | LinkFollow
   | LinkDeny
+  | TileAdminister
+  | TileDeny
+  | TranslationPublished
+  | TranslationEdit
+  | TranslationTranslate
+  | TranslationDelete
+  | TranslationDeny
   deriving Repr, DecidableEq, Inhabited
 
 /-- `AccessDecision`. -/
@@ -553,6 +615,57 @@ def step_comment (facts : AccessFacts) : AccessDecision :=
   else if facts.plugins.contains .Grant then allow .CommentPluginGrant
   else comment_op facts
 
+/-- `term_permission`: the term permission of an operation on a site wide
+category, if it has one. -/
+def term_permission : String → Option String
+  | "create" => some CREATE_TERMS
+  | "update" => some EDIT_TERMS
+  | "edit" => some EDIT_TERMS
+  | "delete" => some DELETE_TERMS
+  | _ => Option.none
+
+/-- The view branch of `step_tag`: an unpublished tag is seen with `administer
+categories` alone; a published tag of a site wide category by anyone; one of
+an owned category with `administer categories`, the owner's declared
+permission, or the owner plugin's Grant. -/
+def tag_view (facts : AccessFacts) : AccessDecision :=
+  if !facts.item.published then
+    if has_permission facts.viewer ADMINISTER_CATEGORIES then allow .TagAdminister
+    else deny .TagDeny
+  else if !facts.item.tag_owned then allow .TagSiteWide
+  else if has_permission facts.viewer ADMINISTER_CATEGORIES then allow .TagAdminister
+  else if facts.item.owner_permission then allow .TagOwnerPermission
+  else if facts.plugins.contains .Grant then allow .TagOwnerGrant
+  else deny .TagDeny
+
+/-- The create, update and delete branches of `step_tag`, past `administer
+categories`: on a site wide category the operation's term permission `term`;
+on an owned one, never the anonymous visitor, then the owner plugin's Deny,
+its Grant, and the owner's declared permission. -/
+def tag_write (facts : AccessFacts) (term : String) : AccessDecision :=
+  if !facts.item.tag_owned then
+    if has_permission facts.viewer term then allow .TagTermPermission else deny .TagDeny
+  else if !facts.viewer.authenticated then deny .TagDeny
+  else if facts.plugins.contains .Deny then deny .TagOwnerDeny
+  else if facts.plugins.contains .Grant then allow .TagOwnerGrant
+  else if facts.item.owner_permission then allow .TagOwnerPermission
+  else deny .TagDeny
+
+/-- `step_tag` (`crates/kernel/src/access/tag.rs`): the tag rule, which decides
+a tag item in place of the Kind step's deny (BG11 part 12). The stage step
+holds first, as for content. A view is then `tag_view`; an operation with a
+term permission is `administer categories` or `tag_write`; any other is
+denied. -/
+def step_tag (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .TagDeny
+  else if facts.operation == "view" then tag_view facts
+  else match term_permission facts.operation with
+    | Option.none => deny .TagDeny
+    | some term =>
+      if has_permission facts.viewer ADMINISTER_CATEGORIES then allow .TagAdminister
+      else tag_write facts term
+
 /-- `step_link` (`crates/kernel/src/access/menu_link.rs`): the menu link rule,
 which decides a menu link in place of the Kind step's deny (BG15 part 18). The
 stage step holds first, as for content. Then only a view and the writes of
@@ -573,15 +686,75 @@ def step_link (facts : AccessFacts) : AccessDecision :=
       then allow .LinkFollow
       else deny .LinkDeny
 
+
+/-- `manages_tiles_here`, as `step_tile` reads it: the facts name the
+permission that opens the item's site's tile screens where the request is,
+one of `MANAGE_TILES` (`ADMINISTER_SITE_TILES` on a hosted site's own host,
+`ADMINISTER_SITE` elsewhere), and the viewer holds it. None named, for a
+tile of a site the request is not on, opens it to nobody. -/
+def manages_tiles (facts : AccessFacts) : Bool :=
+  match facts.item.tile_permission with
+  | some p => (p == ADMINISTER_SITE_TILES || p == ADMINISTER_SITE) && has_permission facts.viewer p
+  | none => false
+
+/-- Whether an operation is one the tile rule can allow. -/
+def tile_operation (op : String) : Bool :=
+  op == "view" || op == "create" || op == "update" || op == "edit" || op == "delete"
+
+/-- `step_tile` (`crates/kernel/src/access/tile.rs`): the tile rule outside
+rendering, which decides a tile item in place of the Kind step's deny (BG15
+part 13). The stage step holds first, as for content; then the permission
+that opens the site's tile screens here (`manages_tiles`) allows view,
+create, update, edit and delete, and nothing else allows anything. -/
+def step_tile (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .TileDeny
+  else if tile_operation facts.operation && manages_tiles facts then
+    allow .TileAdminister
+  else deny .TileDeny
+
+/-- `translation_write` (`crates/kernel/src/access/translation.rs`): whoever may
+edit the original may translate it, and content is also translated by who may
+view it and holds `translate content`. -/
+def translation_write (viewer : ViewerFacts) (original : OriginalFacts) : AccessDecision :=
+  if original.editable then allow .TranslationEdit
+  else if original.content && original.viewable && has_permission viewer TRANSLATE_CONTENT
+  then allow .TranslationTranslate
+  else deny .TranslationDeny
+
+/-- `step_translation` (`crates/kernel/src/access/translation.rs`): the
+translation rule, which decides a translation in place of the Kind step's deny
+(BG167). The stage step holds first, as for content. A translation whose
+original could not be read is nobody's. A published one is seen by who may view
+the original, and one that is not by who may translate it, who also writes it;
+it is deleted by who may delete the original. -/
+def step_translation (facts : AccessFacts) : AccessDecision :=
+  if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
+    deny .TranslationDeny
+  else
+    match facts.item.original with
+    | none => deny .TranslationDeny
+    | some original =>
+      if facts.operation == "view" && facts.item.published && original.viewable then
+        allow .TranslationPublished
+      else if facts.operation == "view" || TRANSLATION_WRITES.contains facts.operation then
+        translation_write facts.viewer original
+      else if facts.operation == "delete" && original.deletable then allow .TranslationDelete
+      else deny .TranslationDeny
+
 /-- `step_kind`: the Kind step, right after step 1. An item of any kind but
 content is decided by its kind's rule alone: a media item by `step_media`, a
-comment by `step_comment`, a menu link by `step_link`; no other kind has a rule yet, so each is denied, and
-no later step sees it. -/
+comment by `step_comment`, a tag by `step_tag`, a menu link by `step_link`, a
+tile by `step_tile`, a translation by `step_translation`; no other kind has a
+rule yet, so each is denied, and no later step sees it. -/
 def step_kind (facts : AccessFacts) : Option AccessDecision :=
   if facts.item.kind = CONTENT_CODE then none
   else if facts.item.kind = MEDIA_CODE then some (step_media facts)
   else if facts.item.kind = COMMENT_CODE then some (step_comment facts)
+  else if facts.item.kind = TAG_CODE then some (step_tag facts)
   else if facts.item.kind = MENU_LINK_CODE then some (step_link facts)
+  else if facts.item.kind = TILE_CODE then some (step_tile facts)
+  else if facts.item.kind = TRANSLATION_CODE then some (step_translation facts)
   else some (deny .KindDeny)
 
 /-- `step_stage`: step 2. -/

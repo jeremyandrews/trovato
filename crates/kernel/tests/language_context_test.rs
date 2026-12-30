@@ -99,22 +99,7 @@ async fn create_item(app: &TestApp, title: &str) -> Uuid {
 
 /// Record a translation of `item` into `language`.
 async fn translate(app: &TestApp, item: Uuid, language: &str, title: &str) {
-    // `item_translation` is the translation plugin's table, which the shared
-    // app does not create. Without this the file passed only when an earlier
-    // target in the same database had migrated the plugin, which is shard
-    // order, not a fixture.
-    common::ensure_translation_table(app);
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, $2, $3, '{}'::jsonb) \
-         ON CONFLICT (item_id, language) DO UPDATE SET title = EXCLUDED.title",
-    )
-    .bind(item)
-    .bind(language)
-    .bind(title)
-    .execute(&app.db)
-    .await
-    .expect("record translation");
+    common::translate(&app.db, item, language, title, serde_json::json!({})).await;
 }
 
 /// Ask the item route for `id` in `language`.

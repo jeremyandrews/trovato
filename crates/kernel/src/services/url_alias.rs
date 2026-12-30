@@ -1,7 +1,8 @@
 //! URL alias writes.
 //!
-//! Every alias a person or a route writes goes through here: the alias admin
-//! screens and the alias field on the front-end item form. What a write must
+//! The alias admin screens write through here. An item's own address, given
+//! on its forms or through the item tools, is written with the item, in its
+//! save's transaction (`content::item_alias`). What a write must
 //! also do lives on the model it wraps (the navigation cache is invalidated by
 //! [`UrlAlias`] itself) and the kernel defines no alias taps, so this is a thin
 //! layer, there so that the next side effect has one place to go. Pathauto
@@ -97,6 +98,11 @@ impl UrlAliasService {
     /// replacing the one it has there.
     /// A kernel path is refused here exactly as in [`Self::create`].
     pub async fn set_for_item(&self, item: &Item, alias: &str) -> Result<UrlAlias> {
+        if item.kind == crate::content::kind::TRANSLATION_CODE {
+            anyhow::bail!(
+                "a translation is shown at its original's address, and has none of its own"
+            );
+        }
         let alias = normalize_path(alias);
         if crate::services::reserved_path::is_reserved_alias(&self.pool, &alias).await? {
             anyhow::bail!("{alias} is a kernel path and cannot be aliased");

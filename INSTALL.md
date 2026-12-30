@@ -68,7 +68,8 @@ RUST_LOG=info,sqlx=warn
 | `SITE_URL` | `http://localhost:<PORT>` | The site's public base URL. Every absolute address the kernel emits is built from it: `sitemap.xml`, the `Sitemap:` line in `robots.txt`, the RSS feeds, `<link rel="canonical">`, the Open Graph tags and the links in outgoing mail. Set it to the scheme and host visitors actually use, or a crawler is handed addresses that resolve to a developer's laptop. A trailing slash is ignored. |
 | `DATABASE_MAX_CONNECTIONS` | `10` | PostgreSQL connection pool size |
 | `RUST_LOG` | `info,sqlx=warn` | Log filter, in `RUST_LOG` format; `info,tower_http=debug,sqlx=warn` also logs every request at DEBUG |
-| `PLUGINS_DIR` | `./plugins` | Plugin search path. Several directories may be given, separated by `:`; later ones win a name collision. |
+| `PLUGINS_DIR` | `./plugins` | Plugin search path. Several directories may be given, separated by `:`. List the directory of the plugins that ship with Trovato first: a plugin whose name starts with `trovato_` or `test_` loads from the first directory only, and a name held by two directories loads from neither, unless `PLUGIN_OVERRIDES` lists it. |
+| `PLUGIN_OVERRIDES` | *(empty: none)* | Plugin names, comma separated, that a directory other than the first of `PLUGINS_DIR` may provide. A listed `trovato_` or `test_` name loads from there, and of two directories holding a listed name the later one wins. It never allows a name the kernel uses for itself. See [plugin names](docs/plugin-development.md#plugin-names). |
 | `UPLOADS_DIR` | `./uploads` | Path for file uploads. The server checks at startup that it can write, read and delete a file there, and refuses to start if it cannot. |
 | `FILES_URL` | `/files` | Base URL that uploaded files are served under |
 | `UPLOAD_MAX_FILE_SIZE` | `10MiB` | The largest upload this process accepts, in bytes or with a `KiB`, `MiB` or `GiB` suffix (`25MiB`). Administrators can set lower limits, site wide, per file type group and per role, on `/admin/config/media`, never higher ones. A value above `1GiB`, or one that is not a size, refuses to start. **An upload is held in memory** (the request body, then the file, which can be copied once more to strip image metadata), so the number of uploads that can run at once times this value must fit in the memory you give the process; raise it only as far as that allows. |
@@ -109,10 +110,31 @@ RUST_LOG=info,sqlx=warn
 | `TIMER_MIN_REPEAT_SECS` | *(none)* | Shortest repeat interval a timer may have, in seconds, overriding the throttle (default 60). |
 | `TIMER_MAX_PAYLOAD_BYTES` | *(none)* | Largest JSON payload a timer may carry, overriding the throttle (default 4096, at most 65536). |
 | `JWT_SECRET` | *(none)* | Required for OAuth2 plugin (min 32 bytes) |
-| `ENCRYPTION_KEY` | *(none)* | Optional master key for secrets encrypted at rest, such as the AI provider keys typed on the admin screen (without it a provider's key can only be named as an environment variable, and a hosted site, which has no such choice, cannot have AI at all): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable |
+| `ENCRYPTION_KEY` | *(none)* | Optional master key for secrets encrypted at rest, such as the key of an account's authenticator app (without it nobody can set up two-factor authentication at `/user/two-factor`, and an account that has it cannot sign in except with a passkey) and the AI provider keys typed on the admin screen (without it a provider's key can only be named as an environment variable, and a hosted site, which has no such choice, cannot have AI at all): 32 bytes as 64 hex characters or base64, e.g. `openssl rand -hex 32`. Malformed refuses startup. Back it up; changing it makes sealed values unreadable, and the accounts with two-factor authentication then need `trovato user reset-second-factor <user>` |
 | `UPDATE_CHECK` | `1` | Whether the kernel may check for Trovato releases. Set to `0` (or `false`/`off`/`no`) for a deployment that must make no outbound requests at all. See "Update checks" below. |
 | `UPDATE_CHECK_INTERVAL_SECS` | `86400` | Minimum seconds between update checks |
 | `UPDATE_CHECK_ENDPOINT` | GitHub's latest-release API | The endpoint the check asks. Configurable so a test can point it at a local server. |
+
+### Plugin limits
+
+What one call of a plugin may use. The defaults suit every plugin that ships with
+Trovato. A plugin that meets a limit gets an error, and the server's log names the
+plugin and the limit.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `PLUGIN_LIMIT_QUERY_ROWS` | `10000` | The most rows one SQL statement of a plugin may return. One more is an error, never a shorter answer. |
+| `PLUGIN_LIMIT_QUERY_BYTES` | `16777216` (16 MB) | The most bytes one SQL statement of a plugin may return. |
+| `PLUGIN_LOCK_TIMEOUT_MS` | `2000` | How long a plugin's SQL statement waits for a lock, in milliseconds. |
+| `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` | `1800` | How long one statement of a plugin's migration may run, in seconds. Raise it before you upgrade a plugin that rewrites a very large table. |
+| `PLUGIN_ENABLE_FUEL` | `true` | Whether the instructions a plugin runs are counted. Off, only the time limit stops a plugin that never ends. |
+| `PLUGIN_FUEL_LIMIT` | `10000000000` | The instructions one call may run. |
+| `PLUGIN_BACKGROUND_FUEL_LIMIT` | `150000000000` | The same for background work: cron, queue jobs, timers and installing. Unset, it is 1,000,000,000 for each second of `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` (150), and never less than `PLUGIN_FUEL_LIMIT`. |
+
+A zero for any of these numbers reads as the default. A value is in memory once
+before it is counted, so one row of 1 GB, the most PostgreSQL sends, takes 1 GB for a
+moment in each call that asks for it. The memory and time limits
+are in `crates/kernel/src/config.rs` (`PluginConfig::from_env`).
 
 `.env.example` is the fuller reference, including the `POSTGRES_*` and
 `REDIS_PORT` settings that only `docker compose` reads.

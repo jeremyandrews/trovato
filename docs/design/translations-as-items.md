@@ -1,6 +1,6 @@
 # Translations as items
 
-Status: design and part plan (BG167). T1 is done; each other part in
+Status: design and part plan (BG167). T1 to T4 are done; each other part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (kinds, row effects, the
 Kind access step), [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md)
@@ -8,11 +8,12 @@ Kind access step), [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md
 revisions, review, undo). Until the parts land, those documents describe the
 code and this one describes the target.
 
-A translation today is one row that every save overwrites. The words that were
-there before are gone. A translation also has no draft, no review, no place on
-a stage and no address that belongs to it. An item has all of these. So a
-translation becomes an item: a small one, that holds the words of one other
-item in one language.
+A translation was one row that every save overwrote. The words that were there
+before were gone. It also had no draft, no review, no place on a stage and no
+address that belongs to it. An item has all of these. So a translation is an
+item since T3: a small one, that holds the words of one other item in one
+language. The drafts, the review, the place on a stage and the address are the
+parts after it.
 
 The first thing people get from it is **go back**: a saved translation can be
 put back to an earlier version, in one language, for every kind of item that
@@ -21,7 +22,7 @@ can be translated.
 ## Contents
 
 1. [Principles](#principles)
-2. [Where `main` stands](#where-main-stands)
+2. [Where `main` stood](#where-main-stood)
 3. [Inventory](#inventory)
 4. [Survey](#survey)
 5. [The translation item](#the-translation-item)
@@ -56,7 +57,11 @@ can be translated.
 In this document **the original** is the item that is translated, and **a
 translation** is the item that holds its words in another language.
 
-## Where `main` stands
+## Where `main` stood
+
+What this section and the inventory describe is `main` before T3. Since T3 every
+translation is an item, `item_translation` is a view, and `ItemService::write_translation`
+writes them; the column "Becomes" says what each place did about it.
 
 Checked against commit `60e61e14`.
 
@@ -145,7 +150,7 @@ else.
 | `content/media.rs` (two) | media upload and file replacement | never for a translation |
 | `content/comment_kind.rs`, `models/comment.rs` (two) | comments | never for a translation |
 | `config_storage/direct.rs` | config import, every type since T1 | T3: a translation, by the item path |
-| `import/item.rs` (three) | `trovato import` | T10 adds a translation record |
+| `import/item.rs` (three) | `trovato import` | stays; T10: `import/translation.rs` writes a language, through the one door |
 | `generate.rs` (three), `generate/demo.rs` | generated content | T3: demo translations get a version |
 | `services/domain_rewrite.rs` | `domain rewrite-links` | T3: includes translations |
 | `stage/undo.rs` (two) | the undo of a publish, and a deleted item put back | T3: also for its translations |
@@ -171,17 +176,25 @@ Every listing that says `kind = 0` is already safe. These say "not a comment"
 | `services/data_export.rs`, `routes/user_data_export.rs` | **includes** them: words a person wrote |
 | `services/domain_rewrite.rs` (three) | **includes** them |
 | `import/comment.rs`, `content/comment_kind.rs` | refuse a translation as the thing commented on |
-| `access/files.rs` | **includes** them: a file linked in translated text is used |
+| `access/files.rs` | **includes** them: a file linked in translated text is used. A published translation opens a file to who may view its original, judged on the original's row; one that is removed opens nothing, and neither does a value the page does not show, of a field that is the same in every language now (`translation_shows`). The count of public uses leaves them out |
 | `stage/execute.rs` | no change in this one, which only maps a comment's status; its snapshot of a stage's items takes translations with their original |
 | triggers `item_search_index_queue_*`, `vote_purge_target` | leave them out until T9 |
 
-`aggregate/mod.rs` reads every row with a `host_id` as a comment, and must say
-`kind = 1`.
+`aggregate/mod.rs` read every row with a `host_id` as a comment. It says
+`kind = 1` since the first part of T3.
 
-To keep this from being found one at a time again, T2 adds
-`content::kind::standalone_predicate()` (`kind NOT IN (1, 8)`, "an item that
-stands on its own") beside `listable_predicate()`, and a test that fails on
-any `kind <> 1` written by hand in `crates/kernel/src`.
+To keep this from being found one at a time again, T2 added
+`content::kind::standalone_predicate()` (`kind NOT IN (1, 7, 8)`, "an item that
+stands on its own", which a menu link does not either) beside `listable_predicate()`, and
+`not_comment_predicate()` (`kind <> 1`) for the rows above that include
+translations. `translation_guard_test.rs` fails on either written by hand in the
+source of a crate or a plugin, or in a new migration.
+
+One place is outside the test's reach, because it compares the name of a kind
+and not its code: the filter of the exported types in
+`config_storage/direct.rs`. Since the first part of T3 it asks
+`content::kind::is_kernels_own`, which names the types of a comment, a menu link
+and a translation.
 
 ## Survey
 
@@ -259,17 +272,35 @@ CREATE UNIQUE INDEX idx_item_translation_language
 ALTER TABLE item_revision ADD COLUMN source_revision_id UUID;
 ```
 
+The check also holds that a comment has a host, which no constraint said
+before. The migration stops, and names the row, when a statement written by hand
+left a comment without one or gave a host to an item of another kind.
+
 A trigger keeps what a constraint cannot say: the host is not a comment, a
 submission or another translation; the language is not the host's own; stage
 and site are the host's. The stage and site are checked at commit (a deferred
 constraint trigger), because a publish moves an item and its translations in
-one statement, in no fixed order. Whatever moves an item (a publish, a stage
-move of one item, an undo) moves its translations in the same function that
-moves its address and menu links, `move_dependents`. Changing an item's
+one statement, in no fixed order. A stage move of one item (`move_dependents`)
+and a publish, which an undo is too, move its translations with their references in
+one function, `stage::hosted::move_with`, one statement for all of them. The
+date a translation changed is left alone, as a move changes no word. The locks
+have one order: an original before its translations. Whoever holds the
+original may lock them, a save of a translation locks its own row and never the
+original after it, and a translation that is being added waits for the
+original (the trigger takes it `FOR SHARE`), so none is left on the wrong
+stage. Whoever locks items by a list or a condition orders them `kind = 8, id`,
+and a rebuild writes the translations of a page in a transaction of their own:
+by id alone it could take a translation and then wait for whoever deletes its
+original, who waits for the translation. A new reference takes its target
+`FOR KEY SHARE`, so a save that makes a translation refer to its own original
+locks the original first. A migration that writes translations and then
+alters `item` in the same transaction runs `SET CONSTRAINTS ALL IMMEDIATE` between the
+two, because PostgreSQL alters no table that has checks waiting. Changing an item's
 language to one it already has a translation in is refused with a message that says so.
 
 `source_revision_id` is the original's version that was on the translator's
-screen. It lets a screen say "the original changed since". It is written from
+screen: the form carries it, and a writer that names none gets the current one.
+A removal keeps that of the words it removes. It lets a screen say "the original changed since". It is written from
 T3 on, because a version cannot be changed afterwards to add it.
 
 ### One per language, in every stage
@@ -299,13 +330,34 @@ A field is **translatable** or **shared**. By its type:
 | `PageBuilder`, `Blocks`, `Compound` | the words are translatable, the layout is shared (T8). Until T8, and where a translation holds a whole value of its own, that value is used whole |
 | numbers, dates, booleans, e-mail, files, media, references, categories, lists | shared |
 
+Until T8 a field of `PageBuilder`, `Blocks` or `Compound` is translated whole.
+
 `settings.translatable` on a field turns it over, so that a site can have a
 photo with words in it for each language. A plugin's field kind that says
 nothing is shared.
 
+For a link, `true` gives each language an address of its own and `false` shares
+the title too. A plugin's declaration of a field never changes what a site chose.
+
 A shared field is never written to a translation: the screens do not offer it,
 and a value sent for it is left out of the save, with a line in the log. A
-price that changes on the original has changed in every language.
+price that changes on the original has changed in every language. A key that is no
+field of the type is stored as it is sent, as it is for an item.
+
+A link in a translation is its title alone, under `_words`, while the rest of it
+is the original's: the address, the item it leads to and whether it opens in a
+new tab. A translation that was sent the link without a title keeps an empty one,
+and the page shows none.
+
+A link that each language had its own address for, and that has one address now,
+stays in the translation whole, unseen but for its title. That is the language's
+title until a save writes one under `_words`; an entry there without a title says
+that the language has none of its own any more, and the original's shows. Turned
+back, the link has the language's address again, with the newest title.
+
+On the translate screen an empty title box means "not translated", unless the box
+was empty when the form was opened: a link that says it has no title, and one
+nobody translated, are both saved as they were.
 
 **A save carries forward what it does not show.** Words of a field that was
 removed from the type, was made shared, or belongs to a block that is gone, are
@@ -314,8 +366,12 @@ and content retention, which deletes old versions, never deletes the only copy.
 
 **Turning `settings.translatable` off**, in the field form or by a config
 import, is refused while a translation holds a value that differs from its
-original's, as an import that removes a field holding values is. The refusal
-lists them, and the person can then confirm.
+original's, as an import that removes a field holding values is. For a link that
+keeps its title in each language, the value that counts is its address. The refusal
+lists them, and the person can then confirm on the form. An import cannot
+confirm: it names the field, and goes through once the form was confirmed.
+Confirming moves no value: they stay in the translations, unseen, and are
+shown again when the field is turned back.
 
 ### Reading: one merge function
 
@@ -377,6 +433,10 @@ the measurements say the direct read is fast enough.
 The `fields` column shows a link's title under `_words`; `list-translations`
 gives the whole link, put together by the merge function.
 
+A gather names one word of a translation as `fields._words.booking.title`, and the
+rule of the field `booking` decides it, in a column, a filter and a sort. One that
+names `fields._words`, the words of every field at once, is refused.
+
 `machine_draft` becomes `item_revision.ai_generated`, a column that exists and
 that nothing writes yet. So the mark belongs to a version: a person's
 correction clears it, and going back brings it back.
@@ -426,11 +486,80 @@ The Italian has versions I1 to I4. Bruno opens the Italian history and goes
 back to I2. That makes I5, with I2's words, and I3 and I4 stay in the history.
 English, French and German have no new version. The price, changed last week,
 stays as it is: it is on the original. If I2 has words for a field that has
-since been removed, the screen says so and the words stay in I2.
+since been removed, or that is the same in every language now, the screen says so
+and the words stay in I2.
+
+I5 is a save of I2's words (`ItemService::revert_translation`), so it is decided
+and checked as any save is. It says that it was made from the version of the
+original that I2 was made from, not from today's: the words are that old. It is on
+the site if I2 was, so going back to the version of a removal takes the language
+off the site again. Going back to the words that are there makes no version.
+
+A title of a link that the original has not got now is in no whole link. I2's
+comes back all the same, under `_words`, where it waits for the link; and when I2
+had none, a later title goes. A field that the translator may not change and that
+I2 has other words for refuses the whole step. Where I2 has none, the field stays as
+it is, and when that is all that differs the screen says that the translation stays
+as it is, not that it has these words already.
+
+The history has one address, under the original:
+`/admin/content/{id}/translate/{lang}/revisions`. The screens are the item's own
+(`routes::item::history_page` and its neighbours). The version screens of an item
+answer 404 to a translation's id.
 
 Going back on the **original** does change shared facts, for all languages,
-because there is one price. The screen names the languages it is about to
-change.
+because there is one price. The list of its versions names, at each version, the
+languages that going back to it would change besides, and in which fields: a
+shared fact, a text or a title a language has not got of its own, and whether the
+item is on the site. The description of the tool `item_revert`, which a person reads
+before they apply what an agent proposed, names them too. Nothing is said of a version
+that going back to changes nothing on the site: on a moderated type that save can
+be a draft, as every save that continues a draft is.
+
+Retention takes no draft that waits: of an item and of a language, the latest
+version on Live stays however old it is. It counted from its own date, so a draft
+nobody touched for the kept time was deleted (mended in T5, for items too). The undo of
+a published deletion follows the same rule: it brings back what the sweep would have
+left, so a draft that waited longer than its kept time waits again.
+
+### When the original changes
+
+Each version of a translation says which version of the original it was made from.
+When the original's current version is another one, the translation's screens
+compare the two, and say so if something a translator translates differs: the
+title, a field that is translated whole, the title of a link. A new price is
+nobody's work, so it is not mentioned. A translation that does not say what it was
+made from, as those from before T3 do not, has no note until it is saved again.
+
+The version it was made from can be gone: the site keeps versions for a time, and
+`trovato item revision-delete` deletes one. Then nobody knows whether the words of
+the original changed. The note says that, in words of its own, and the list of
+languages does not call it a change. A save clears it like the other.
+
+A translator who finds that the words still fit **saves them as they are**. A save
+without changes makes no version, but for this one: the form names the version of
+the original it showed, and when that is the current one and its words are not those
+the translation was made from, or that is not known, the save makes a version with
+the same words that says it was made from the new one. It is as old as the words were, and its log reads "Checked against the original". A
+plugin or an import that writes the words that are there does not say what it
+looked at, and still makes no version.
+
+A translator is told only of fields they may view, so their save says nothing of the
+others. When one of those changed too, a version they save keeps what the one before
+it was made from, and whoever may view the field still has the note. Theirs stays as
+well when something changed that they do see, and says who can settle it. A save of
+theirs without changes makes no version then. Who may read the history but not open
+the form has the note without the advice to save.
+
+`trovato domain rewrite-links` gives the original a version with other text and
+nothing to translate. A translation that was up to date gets a version, in the same
+transaction, that says it is of the new one, whether or not it held the address
+itself; one that was behind stays behind. Where only a draft that waits holds the
+address, only the draft gets a new version, for an item and for a language: what
+readers have is not touched. The count and the examples of a dry run have it.
+
+We rejected a button of its own: it would
+be a second way to say what the save says, with a route, a tool and a permission.
 
 ### On a stage: one language, or all of them
 
@@ -462,6 +591,15 @@ Spring holds changes to the English, the Italian and the French.
   translation held back holds the deletion. The undo record keeps each
   translation with its versions, and undo puts them back.
 
+  What the deletion records is `stage_deletion.base_version`: the id and
+  current version of each translation, as text, and the empty text for an item
+  with none. A deletion that knows its item's version and not its translations
+  (from an undo record made before translations were items) takes any
+  translation for a change; one that knows neither goes by time, as for the
+  item. A translation that is gone since is no conflict: there is nothing left
+  to lose. The rule is in the Lean model of the plan
+  (`translated_since`, theorem case `byTranslation`).
+
 ### An address for each language
 
 `/it/il-casale` belongs to a version of the Italian item, as `/the-farmhouse`
@@ -480,12 +618,21 @@ switcher and every link work as they do now.
   key. Today they stay behind.
 - **A translation, "Remove"**: a new version with status 0. Readers get the
   original's words, and an editor can go back. `delete-translation` does the
-  same.
+  same. The translate screen shows the words of a removed translation, and saving
+  them brings it back, as going back in its history does. A config export has them
+  too, with `status: 0`.
 - **A translation, "Delete for good"**: deletes the item and its versions,
   after a page that says how many versions go and which stages hold one. It
-  needs the permission that deletes the original.
+  needs the permission that deletes the original. It holds the original first, as
+  every write of a translation does. The newest version and the number of them are
+  sent with the request, and when either is another by then nothing is deleted and
+  the page asks again: the newest alone would miss a version with an older date. The
+  tool `item_translation_delete` needs both too. A call without them is refused, and
+  the refusal says what they are, so a proposal names what it takes, and one applied
+  days later, or sent twice, takes nothing it did not name.
 - **One version**: as for any item, `trovato item revision-delete`. A current
-  or pending version is refused.
+  or pending version is refused. The screens of a language do not offer it, so
+  that only Delete for good deletes words there.
 - **An account**: a person's own items go, with every translation of them. A
   translation they wrote of someone else's item is that item's text: it stays,
   and its author and the author of its versions become the anonymous account, as
@@ -495,9 +642,10 @@ switcher and every link work as they do now.
   export.
 - **Content retention**: a translation goes when its original goes, never by
   its own age. Its old versions expire after the same number of days as its
-  original's, never the current one nor one a stage holds.
+  original's, never the current one nor one a stage holds. A past version that
+  `trovato import` brings has no such number, as an item's has none.
 - **A language**: deleting a language that has translations is refused, with
-  their number.
+  their number. Removed ones count: their words would go.
 
 ### Imported items
 
@@ -510,6 +658,22 @@ put on a page without a version would still have been lost to the next save, so
 T1 also gave a version, once, to every item whose words were not its current
 version's.
 
+Since T10 a file of `trovato import` brings languages: a `translation` record is the
+words as they are now, and `revision` records with the translation's id are their
+history. Both go through the one door, which takes the ids, dates and authors the file
+gives (`translation::Recorded`). Where a form leaves a value out that a translation
+cannot hold, a record with another value than the original's is refused, since nobody
+reads a log after an import of 50,000 lines. A past version never sorts after the
+current one, or it would be read as a draft that waits. What the words were made from
+is what the file says; when it says nothing, the original's current version for the
+words as they are now, and not known for a past version. What a translation stores
+of a record depends on the original and the settings of the time, so whether a record
+is stored already is not asked of `compose` alone but of `translation::recorded`. A
+past version's own value of a shared field is left out, with a warning of the import.
+The door refuses a past version of a language that is not there: it would become the
+published words. The rules of the record are in
+[`import.md`](import.md#translation).
+
 ## Who may do what
 
 The rule is about the original. `decide_item_access` gets a step for kind 8
@@ -519,20 +683,66 @@ model.
 | Action | Rule |
 |---|---|
 | See a published translation | who may see the original |
-| See a draft or an old version of one | who may translate the original |
+| See a draft or an old version of one | who may translate the original; `view revisions` alone is not enough, since an old version may never have been public |
+| Go back in one language | who may translate the original |
 | Translate **content** | who may edit it; or who has `translate content` and may see it, as today |
 | Translate **media, tiles, menu links, tags, profiles** | who may edit that item, by its own kind's rule, as today |
 | Publish a translation of a moderated type | the transitions of the original type's workflow |
-| Read or write one field | `tap_field_access`, asked with the original's type and the original |
+| Read or write one field | `tap_field_access`, asked with the original's type and the original; the translate form has no box for a field its translator may not view, and its save keeps the words of it |
 | Delete for good | who may delete the original |
 
 The author of a translation has no rights from being its author. "Edit own" is
 about the original's author.
 
-**Moderation.** From T5 a translation of a moderated type follows the
-workflow of that type, with a state on each of its versions: a translator who
-may not publish makes a draft. Translations that exist are published ones and
-stay so. For a type without moderation nothing changes: saving publishes.
+**Moderation.** A translation of a moderated type follows the workflow of that
+type, with a state on each of its versions: a translator who may not publish makes
+a draft. `content::moderation` decides, with the original's type and the state of
+the language's own latest words (`content::translation_drafts::decide`), under the
+lock the write holds. Translations from before T5 have no state and are read as
+published ones.
+
+- **A draft beside published words** is a version that is not current, on Live, as
+  an item's is. The row keeps the published words, and every reader reads the row.
+  A first translation that is a draft is a row that is not published.
+- **A save goes on from the latest words**, a waiting draft before the published
+  ones. A form says which version it shows, or that there was none. When the latest
+  words are not published and are not the ones it showed, the save is refused once and
+  the form comes back with what was typed: over a draft beside published words, over a
+  first draft, and after somebody took the language off the site. The refusal names the
+  version it was refused for, and the form that comes back has that one; a form shown
+  again for a mistake keeps the one it was opened with. A plugin or a tool that does not
+  say what it was shown is not asked. An item has no such check, and going back has none
+  either, on an item or a language.
+- **A draft or taken off** is told apart by the state: a state whose words take the row
+  (`default_revision`), as Archived does, is not a draft. On a type that is no longer
+  moderated the states of the built in workflow say it, and any other state is a draft,
+  so that nothing is published by mistake.
+- **Its files are kept.** A file that a draft names gets its media item when the draft is
+  saved, as with every save, so the cleanup of unused uploads leaves it. The references
+  are the row's, so nobody is served the file for reading the item before the words are
+  published.
+- **Remove** is the move from published to archived, asked of the published words. A
+  draft that waits is written again on top, so it goes on waiting. Who has no such
+  move cannot take a language off the site.
+- **Going back** asks for the status of the old version, as on an item: a published
+  version is published again, and a draft over published words archives them. While
+  a draft waits, going back to a published version goes on with the draft: the old
+  words wait in its place until somebody publishes them.
+- **An import** that would change words a draft waits beside is refused on a moderated
+  type, as for an item.
+- **A clone** is new content: its languages get the published words, in the default
+  state.
+
+For a type without moderation nothing changes for whoever saves as before: saving
+publishes. The form has a box, **Published**, and without it the words are a draft,
+beside the published ones or alone. Whoever may translate may use it. Such a draft
+records the state `draft`: a version that is not published and has no state was
+made by a removal, and the two are shown, and gone back to, differently. There an
+import publishes its words and the draft goes on waiting beside them.
+
+The list of moderated content is the one place where a translation has a row of its
+own. A row is for who may translate the original, and leads to the version that
+waits.
 
 Comments and form submissions are not translated: they are what one person
 said, in the language they said it in.
@@ -655,7 +865,16 @@ shortened. C has the plan of A.
 
 **A listing index must leave translations out.** With `idx_item_created` as it
 is, a listing walks four translations for each item it returns. With an index
-`(created DESC, id DESC) WHERE kind = 0` it does not. T3 brings that index.
+`(created DESC, id DESC) WHERE kind = 0` it does not. The first part of T3 brought
+that index, and `idx_item_listed_created` (`kind <> 8`) in place of
+`idx_item_created` for the listings that show other kinds too. Both are needed:
+beside 800,000 comments, the newest 20 of 200,000 pages are 8 database pages
+through the first and 54 through the second.
+
+**A listing must say the condition itself.** PostgreSQL uses a partial index only
+when the statement implies its condition. A gather that names its kinds asked
+for them with a subquery on `item_kind`, which implies nothing, so it now says
+`item.kind <> 8` beside it.
 
 ## Cost at scale
 
@@ -666,19 +885,28 @@ measured above, for text that hardly compresses (real prose takes less):
 |---|---|---|---|
 | Today: a row of `item_translation` | 3,445 | 81 | 1.41 TB |
 | A translation item, `item`'s indexes as they are | 3,486 | 552 | 1.62 TB |
-| **A translation item, listing indexes without translations (T3)** | 3,486 | 118 | **1.44 TB** |
+| **A translation item, listing indexes without translations (T3)** | 3,486 | 213 | **1.48 TB** |
 | Each version kept (`item_revision`) | 3,433 | 215 | 1.46 TB for one version of each |
 
-So the item itself costs 2 percent more than today's row. The history costs one
+The 213 bytes were measured on the migrated schema: 200,000 pages with 4
+translations each, every index rebuilt, with the translations and without. An
+earlier figure here, 118, was too low. What a translation still enters serves
+more than listings: `idx_item_site_page` (50 bytes), which walks every item of a
+site; the unique index on original and language (41); the primary key (32);
+`idx_item_group` (32); `idx_item_comment_thread` (17), through which deleting an
+original finds what goes with it; and six narrow ones, 7 bytes each.
+
+So the item itself costs 5 percent more than today's row. The history costs one
 more copy of the words for each version, as it does for every item: with one
 version each, translations take about 2.9 TB where they take 1.4 TB today.
 Content retention (`retention_days`) is what limits it.
 
 Each row more is a row in the one table every item is in, so the indexes of
 `item` matter. As they are, a translation enters all of the ones that are not
-partial. T3 rebuilds those that only serve listings with `WHERE kind <> 8`.
+partial. The first part of T3 rebuilt those that only serve listings with
+`WHERE kind <> 8`: they are named `idx_item_listed_*`.
 PostgreSQL proves that condition from `kind = 0`, from `kind = 1` and from
-`kind NOT IN (1, 8)`, so every listing still uses them; it does not from
+`kind NOT IN (1, 7, 8)`, so every listing still uses them; it does not from
 `kind <> 1`, which is one more reason for the standalone predicate.
 
 | Page | Statements today | After |
@@ -695,15 +923,17 @@ Saving is the one thing that costs more, and it is what buys the history.
 | A plugin uses | After |
 |---|---|
 | `list-translations` | the same: published, on Live, at most 100 ids |
-| `save-translation` | the same call and answers. It makes a version. A shared field in it is left out; a whole link is accepted and its title kept |
-| `delete-translation` | the same call and answers. The words stay in the history |
+| `get-item`, `save-item`, `delete-item` with a translation's own id | as for an id that is not there |
+| `save-translation` | the same call and answers. It makes a version. A shared field in it is left out; a whole link is accepted and its title kept. On a moderated type it goes on in the state the words are in, or makes a draft beside published words the user may not publish; a first one starts as new content does; a move the user may not make is `-60` |
+| `delete-translation` | the same call and answers. The words stay in the history. On a moderated type it is the move to archived, or `-60` |
 | A join or query on `item_translation` | the same names and columns, from the view. An open draft never shows. In `fields`, a translated link is its title under `_words` |
-| `db` writes to `item_translation` | refused. The plugin guide already says not to |
-| `tap_item_update` | fires with the original when its words on Live change, as today |
+| `db` writes to `item_translation` | refused. The plugin guide already said not to |
+| The table in `db_tables` | any plugin may name it, to read. The kernel's other tables stay closed to `db` |
+| `tap_item_update` | fires with the original when its words on Live change, as today. Of a tag `tap_categories_term_update` fires instead, with the tag as stored: no item tap hears of a tag |
 | Other item taps | never fire for a translation |
 
-On a moderated type `save-translation` follows the workflow from T5: it does
-what `save-item` does there. That is a change of when readers see the words,
+On a moderated type `save-translation` follows the workflow since T5: it does
+what `save-item` that names no state does there. That is a change of when readers see the words,
 so it is made before 1.0.0. Everything a plugin may want later (versions of a
 translation, drafts, an expected version on a save) can be added; nothing here
 stands in its way.
@@ -733,8 +963,13 @@ version. The version is dated by the move, and its log line gives the row's own
 date. Its author is the `system` account, because the table never recorded one.
 Every key is kept, with two exceptions that lose no words:
 
-- a shared field whose value equals the original's is a copy, and is left out;
+- a shared field whose value equals the original's is a copy, and is left out, and
+  so is a link that is no object (a list of links) and equals it;
 - a link whose address equals the original's keeps its title, under `_words`.
+
+Copies are compared strictly: a field that is `null` in one and absent in the
+other differs, because a template can tell. A row whose `fields` is no object,
+which nothing ever showed, keeps the value under `_fields`; `null` becomes none.
 
 A shared field whose value **differs** is shown on the page today. The
 migration keeps it, sets `settings.translatable` on that field, and lists the
@@ -742,7 +977,13 @@ field in its output. `UPGRADING.md` says to export those types to the site's
 config files, and an import that would turn the setting off again stops, as
 above. An owner who finds a stale copy there turns the setting off by hand.
 
-So no page changes on the day of the upgrade and nothing is lost. This is also
+The first file also stops at anything of the site's own that depends on the table
+(a view, a foreign key), because the third could not drop the table under it, and
+nothing of the site's is removed for it.
+
+So no page loses anything on the day of the upgrade, and no words are lost. (A
+picture that only a translation uses starts to show to visitors, who were refused
+its file.) This is also
 why the rule about shared fields arrives **with** the move and not before it: a
 release that left shared values out while saves still overwrite would lose the
 ones that differ.
@@ -759,7 +1000,8 @@ overwritten in silence. Any other row whose item exists becomes an old version
 in that language's history. A row whose item is gone is deleted, as above. The
 empty table is dropped in the next release. The function
 `stage_retire_item_copies()`, kept for a stage that is converted late, deletes
-from `item_translation`; T3 redefines it to move the translation items.
+from `item_translation`; T3 redefines it to keep the translation items of a copy
+there, each with its status and all its versions, in two columns it adds.
 
 **The plugin's table becomes the kernel's.** Uninstalling the plugin then
 removes the screens and no longer destroys every translation. Giving the table
@@ -770,11 +1012,21 @@ uninstall leave alone the names of the kernel's views too. The plugin's
 migrations 001 to 004 stay in the manifest and do nothing when the view is
 there.
 
-**Undo records** made before T3 hold translations as rows. Undo turns them
-into items by the function the migration uses.
+**Undo records** made before T3 hold translations as rows, under
+`translations`. Undo turns them into items by the function the migration uses,
+`translation_into_item`, which stays for that. A record made since does not hold
+the rows of the view as well.
+A record that keeps translations as items has them under `translation_items`,
+each with its row, its versions and its publish history; an undo that cannot
+put every one of them back (its language was removed since, or its row is there
+again) puts nothing back and says why.
 
 **Config files** keep their name and format. A `status` key is added, 1 when
-it is missing.
+it is missing. A link is exported whole, so a file reads the same as before. One
+that is held whole beside a newer title is exported as those two, each as stored.
+Tags that are items are not exported yet, and no screen makes one, but a translation of
+one would be: a file about an item that the import does not have. The part that exports
+tags as items writes both, and until then leaves the translations of tags out.
 
 ## Planned work checked for waste
 
@@ -805,21 +1057,24 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    words an old import left without a version survive the next save, and a
    stage's publish over them is a conflict.
 
-2. **T2. One door for translations.**
-   Scope: every write goes through one function of `ItemService` (screens,
-   host functions, config import, demo generator, clone); one overlay function
-   for every reader; `standalone_predicate()` and its guard test. What is
-   stored and what is shown do not change.
+2. **T2. One door for translations.** Done (BG167b).
+   Scope: every write goes through one function of `ItemService`,
+   `write_translation` (screens, host functions, config import, demo generator,
+   clone); one overlay for every reader, `content::translation::overlay`, with
+   its title and its fields as parts for a reader that has only one of them;
+   `standalone_predicate()` and its guard test. What is stored and what is shown
+   do not change.
    Migration: none. Waits on: T1. Used by: all later parts.
    Tests that fail today, `translation_one_door_test.rs`: a config import of a
    translation is refused what the screen is refused (a comment's, the item's
-   own language) and fires `tap_item_update`; the guard finds no handwritten
-   `kind <> 1` and no second writer of the table.
+   own language, words without a title) and fires `tap_item_update` for one it
+   changed; `translation_guard_test.rs`: no handwritten `kind <> 1` and no
+   second writer of the table.
 
-3. **T3. Translations move into items.** Three pull requests, all in one
-   release: the kind, the access step with its Lean model and the indexes;
-   deletion, stage moves and undo for hosted items; then the move, the readers
-   and the view.
+3. **T3. Translations move into items.** Done, in three pull requests of one
+   release: the kind, the access step with its Lean model and the indexes
+   (BG167c1); deletion, stage moves and undo for hosted items (BG167c2); then
+   the move, the readers and the view (BG167c3).
    Scope: [the translation item](#the-translation-item) and
    [Upgrades](#upgrades); `settings.translatable` and the rule about shared
    fields; `_words`, for links; Remove as a version with status 0; `source_revision_id`; `domain rewrite-links`;
@@ -846,7 +1101,7 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    stage recorded the original's deletion is a conflict; the plugin
    uninstalls and the words stay. The statement counts of the item and gather pages do not change.
 
-4. **T4. History and go back, for each language.**
+4. **T4. History and go back, for each language.** Done.
    Scope: a Versions tab for each translation, with the list, the comparison
    and "go back" that items have; Delete for good; the
    note that the original changed since. For every kind that can be translated
@@ -858,7 +1113,7 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    without the right to edit the original can go back in a translation of
    content.
 
-5. **T5. Drafts and review for translations.**
+5. **T5. Drafts and review for translations.** Done.
    Scope: a published box on the translation form; for a moderated type its
    workflow, with states, transitions and the moderated content list, which
    shows the language.
@@ -866,7 +1121,10 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    Screenshots: the form, the moderated list.
    Tests that fail today, `translation_moderation_test.rs`: a translator's
    draft is not public; the published words stay up while it waits; an English
-   draft and an Italian fix do not touch each other.
+   draft and an Italian fix do not touch each other. Besides: who may not publish
+   does so by no route; a removal, an import, a moved site and retention leave a
+   draft waiting; a state that only a translation holds is not dropped from its
+   workflow.
 
 6. **T6. Translations on stages.**
    Scope: saving, removing and starting a language in a stage; review entries
@@ -893,7 +1151,8 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    answer on Live; two items cannot claim one.
 
 8. **T8. Page builder words by block.**
-   Scope: `_words` for the page builder, `Blocks` and `Compound`; an id for
+   Scope: `_words` for the page builder, `Blocks` and `Compound`, whose files
+   `translation_shows` has to open then (it opens none of `_words`, which holds titles); an id for
    each block or part that has none, made from its type and content (and its
    number among equals), so that an old version read again, or a draft made
    before T8, gives the same block the same id and never another's words; a
@@ -918,11 +1177,14 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
    Tests that fail today, `search_translation_test.rs`: an Italian word finds
    the item, once; an unpublished translation is not found.
 
-10. **T10. Translations in `trovato import`.**
-    Scope: a `translation` record, with versions if the source has them.
+10. **T10. Translations in `trovato import`.** Done.
+    Scope: a `translation` record, with versions if the source has them: `revision`
+    records that name the translation.
     Migration: none. Waits on: T3. Used by: importers.
     Tests that fail today, `import_translation_test.rs`: a file with an item
-    and two languages imports, and importing it again changes nothing.
+    and two languages imports, and importing it again changes nothing. Besides: a
+    `delete` of an item that names a translation deleted its words for good, and is
+    refused.
 
 11. **T11. The Translate tab on every kind.**
     Scope: media, tiles, menu links, tags and profiles, each when its own move
@@ -978,14 +1240,15 @@ What a part builds, and what the later parts do with it.
 | Part | Builds | What later parts do with it |
 |---|---|---|
 | T1 | a version for every import | T3 relies on it for history, T6 for conflicts |
-| T2 | the one write function, the overlay function, the predicate | T3 changes where the function writes and adds the rule about shared fields; T5 and T6 add a state and a stage to it; T8 adds blocks to the overlay; T9 uses the predicate |
+| T2 | the one write function, the overlay function, the two predicates | T3 changes where the function writes and adds the rule about shared fields; T5 and T6 add a state and a stage to it; T8 adds blocks to the overlay; T9 uses the predicate |
 | T3 | the kind, the unique index, the access step, `settings.translatable`, `_words`, `source_revision_id`, the view | T4 to T11 use them as they are; T6 gives a language an entry of its own beside its original's; T8 adds blocks to `_words` |
-| T4 | the version screens | T5 adds states to them, T6 the stage's versions, T7 the address, T11 shows them on more kinds |
-| T5 | drafts and states | T6 carries them on a stage, T11 on more kinds |
+| T4 | the version screens (`routes::item::History`), `Source` on a write of a translation, `content/translation_history.rs` | T5 adds states to them, T6 the stage's versions, T7 the address, T11 shows them on more kinds |
+| T5 | drafts and states: `content/translation_drafts.rs` (`Asked`, `decide`, `InWork`), the tools `item_translation_save` and `item_translation_remove`, the rows of the moderated list | T6 carries them on a stage, T11 on more kinds |
 | T6 | stage entries for a language, `hold` | T7 adds the address to the entry, T11 more kinds |
 | T7 | an address on a translation's version | T9 links results to it, T11 uses it for media and tags with a page |
 | T8 | words by block | T9 searches them |
-| T9, T10, T11 | search, import, screens | nothing follows |
+| T10 | the `translation` record (`import/translation.rs`), `Recorded` and `Past` on a write of a translation | T6 says what a record does on a stage, which T10 refuses; T7 adds the address to the record; T8 checks and takes the words by block of a record |
+| T9, T11 | search, screens | nothing follows |
 
 Two things that exist today end: the `item_translation` table (T3, into the
 view) and `stage_retired_copy_translation` (T6). Neither is built by this plan.

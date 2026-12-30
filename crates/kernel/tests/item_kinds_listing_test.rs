@@ -5,7 +5,8 @@
 //! items only unless it asks for another kind.
 //!
 //! Each test seeds one type of every kind (`content`, `comment`, `tag`,
-//! `form`, `profile`, and `media` since BG15 part 2a) through `ItemType`,
+//! `form`, `profile`, `media` since BG15 part 2a, `tile` since BG15 part 13
+//! and `translation` since BG167) through `ItemType`,
 //! each with a published, promoted item and an unpublished one, and runs a
 //! listing over them. Titles carry the
 //! test's own stamp, so another file's items never decide an assertion.
@@ -32,7 +33,16 @@ use trovato_kernel::routes::feed::build_feed_router;
 use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
 use uuid::Uuid;
 
-const KINDS: [&str; 6] = ["content", "comment", "tag", "form", "profile", "media"];
+const KINDS: [&str; 8] = [
+    "content",
+    "comment",
+    "tag",
+    "form",
+    "profile",
+    "media",
+    "tile",
+    "translation",
+];
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
@@ -61,6 +71,15 @@ impl Seed {
     }
     fn draft(&self, kind: &str) -> String {
         format!("DRAFT {kind} {}", self.stamp)
+    }
+    /// Where one more item of `kind` is, and in which language: a comment is on
+    /// an item, a translation of one that has none in the language yet.
+    fn another_on(&self, kind: &str) -> (Option<Uuid>, &'static str) {
+        match kind {
+            "comment" => (Some(self.ids_of("content").1), "en"),
+            "translation" => (Some(self.ids_of("tag").0), "he"),
+            _ => (None, "en"),
+        }
     }
     fn non_content(&self) -> impl Iterator<Item = &'static str> {
         KINDS.into_iter().filter(|k| *k != "content")
@@ -117,7 +136,20 @@ async fn insert_item(
 /// [`insert_item`] on a site, by an author: `(site, author)`.
 async fn insert_item_of(
     pool: &PgPool,
+    home: (Uuid, Uuid),
+    item_type: &str,
+    title: &str,
+    status: i16,
+    promote: i16,
+) -> Uuid {
+    insert_item_on(pool, home, None, item_type, title, status, promote).await
+}
+
+/// [`insert_item_of`] on another item, in a language: `(host, language)`.
+async fn insert_item_on(
+    pool: &PgPool,
     (tenant, author): (Uuid, Uuid),
+    on: Option<(Uuid, &str)>,
     item_type: &str,
     title: &str,
     status: i16,
@@ -126,8 +158,8 @@ async fn insert_item_of(
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item (id, type, title, status, author_id, created, changed, stage_id, \
-         fields, promote, sticky, tenant_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, '{}'::jsonb, $8, 1, $9)",
+         fields, promote, sticky, tenant_id, host_id, language) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, '{}'::jsonb, $8, 1, $9, $10, $11)",
     )
     .bind(id)
     .bind(item_type)
@@ -138,6 +170,8 @@ async fn insert_item_of(
     .bind(LIVE_STAGE_ID)
     .bind(promote)
     .bind(tenant)
+    .bind(on.map(|(host, _)| host))
+    .bind(on.map_or("en", |(_, language)| language))
     .execute(pool)
     .await
     .expect("insert an item");
@@ -158,7 +192,8 @@ async fn insert_item_of(
 }
 
 /// The settings of the seeded type of `kind`: no fields, moderated; a media
-/// type also names its source and the source field it needs (BG15 part 2a).
+/// type also names its source and the source field it needs (BG15 part 2a),
+/// and a tile type its renderer (BG15 part 13).
 fn settings_of(kind: &str) -> Value {
     if kind == "media" {
         return json!({
@@ -166,6 +201,10 @@ fn settings_of(kind: &str) -> Value {
             "media": { "source": "file", "source_field": "file" },
             "moderation": true
         });
+    }
+    // A tile type names its renderer (BG15 part 13).
+    if kind == "tile" {
+        return json!({ "fields": [], "tile": { "renderer": "text" }, "moderation": true });
     }
     json!({ "fields": [], "moderation": true })
 }
@@ -219,8 +258,22 @@ async fn seed_of(app: &TestApp, home: (Uuid, Uuid)) -> Seed {
     };
     for kind in KINDS {
         let (name, pool) = (seed.type_of(kind), &app.db);
-        let live = insert_item_of(pool, home, name, &seed.published(kind), 1, 1).await;
-        let draft = insert_item_of(pool, home, name, &seed.draft(kind), 0, 0).await;
+        // A comment is on an item, here the draft; a translation is of one,
+        // here the tag of its own status.
+        let (on_live, on_draft) = match kind {
+            "comment" => {
+                let (_, draft) = seed.ids_of("content");
+                (Some((draft, "en")), Some((draft, "en")))
+            }
+            "translation" => {
+                let (live, draft) = seed.ids_of("tag");
+                (Some((live, "it")), Some((draft, "it")))
+            }
+            _ => (None, None),
+        };
+        let (title, draft) = (seed.published(kind), seed.draft(kind));
+        let live = insert_item_on(pool, home, on_live, name, &title, 1, 1).await;
+        let draft = insert_item_on(pool, home, on_draft, name, &draft, 0, 0).await;
         seed.ids.push((kind, live, draft));
     }
     seed
@@ -748,7 +801,7 @@ fn the_plugin_query_items_function_returns_content_only() {
         let app = shared_app().await;
         let seed = seed(app).await;
         let items = Arc::clone(app.state.items());
-        // One engine and one compiled module for the five kinds.
+        // One engine and one compiled module for the kinds.
         let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
         let mut linker: wasmtime::Linker<trovato_kernel::plugin::PluginState> =
             wasmtime::Linker::new(&engine);
@@ -835,17 +888,22 @@ fn the_database_sets_the_kind_whatever_the_writer_sent() {
             ("form", 3),
             ("profile", 4),
             ("media", 5),
+            ("translation", 8),
         ];
         for (kind, code) in codes {
             let id = Uuid::now_v7();
+            let (host, language) = seed.another_on(kind);
             sqlx::query(
                 "INSERT INTO item (id, type, title, status, author_id, created, changed, \
-                 stage_id, fields, kind) VALUES ($1, $2, 'raw', 1, $3, 1, 1, $4, '{}', 0)",
+                 stage_id, fields, kind, host_id, language) \
+                 VALUES ($1, $2, 'raw', 1, $3, 1, 1, $4, '{}', 0, $5, $6)",
             )
             .bind(id)
             .bind(seed.type_of(kind))
             .bind(Uuid::nil())
             .bind(LIVE_STAGE_ID)
+            .bind(host)
+            .bind(language)
             .execute(&app.db)
             .await
             .expect("raw insert naming kind 0");
@@ -1541,14 +1599,18 @@ fn the_static_index_queue_takes_content_only() {
             clear(&mut tx).await;
             // A new row, then the row's delete.
             let new = Uuid::now_v7();
+            let (host, language) = seed.another_on(kind);
             sqlx::query(
                 "INSERT INTO item (id, type, title, status, author_id, created, changed, \
-                 stage_id, fields) VALUES ($1, $2, 'k5b new', 1, $3, 1, 1, $4, '{}'::jsonb)",
+                 stage_id, fields, host_id, language) \
+                 VALUES ($1, $2, 'k5b new', 1, $3, 1, 1, $4, '{}'::jsonb, $5, $6)",
             )
             .bind(new)
             .bind(seed.type_of(kind))
             .bind(Uuid::nil())
             .bind(LIVE_STAGE_ID)
+            .bind(host)
+            .bind(language)
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -1820,6 +1882,8 @@ fn the_autocomplete_suggests_content_unless_a_field_targets_another_kind() {
                     // `access media overview` browses media, as the
                     // administrator does; seeing one used is not browsing.
                     ("media", "an author" | "an administrator") => live(kind),
+                    // A translation is suggested to nobody: its original is.
+                    ("translation", _) => Vec::new(),
                     // The Kind step opens the rest to the administrator alone.
                     (_, "an administrator") => live(kind),
                     _ => Vec::new(),
@@ -1908,8 +1972,10 @@ fn an_item_of_another_kind_has_no_page() {
     });
 }
 
-/// The JSON address returns a media item to whoever may see it, as before,
-/// and nobody a form item, nor a tag or profile with no page to go to.
+/// The JSON address returns a media item to whoever may see it, as before, a
+/// tile item to who may open the tile screens (here the administrator alone,
+/// BG15 part 13), and nobody a form item, nor a tag or profile with no page to
+/// go to.
 #[test]
 fn the_json_address_returns_media_and_no_other_kind() {
     run_test(async {
@@ -1928,7 +1994,10 @@ fn the_json_address_returns_media_and_no_other_kind() {
                 for id in [live, draft] {
                     let (status, _, body) =
                         answer(app, cookies, &format!("/api/v1/item/{id}")).await;
-                    let expect = if kind == "media" && !cookies.is_empty() {
+                    let manages_tiles = who == "an administrator";
+                    let expect = if (kind == "media" && !cookies.is_empty())
+                        || (kind == "tile" && manages_tiles)
+                    {
                         StatusCode::OK
                     } else {
                         StatusCode::NOT_FOUND
@@ -2368,6 +2437,12 @@ fn a_stage_takes_content_only() {
                 edit.expect("content is edited in a stage");
                 moved.expect("content is moved to a stage");
                 created.expect("content is made in a stage");
+                continue;
+            }
+            if kind == "translation" {
+                // No door for items finds one.
+                assert!(edit.expect("asked").is_none() && moved.expect("asked").is_none());
+                created.expect_err(kind);
                 continue;
             }
             let mut refusals = vec![

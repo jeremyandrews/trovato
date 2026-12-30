@@ -13,8 +13,8 @@ per field.
 > [everything-is-an-item.md](everything-is-an-item.md). Until those parts land,
 > the comment and category sections below describe the current code, and that
 > document describes the target. Field constraints (part 1 of its plan), rules
-> across fields (part 2) and unique fields (part 4a) are in the field
-> validation section.
+> across fields (part 2), the admin screens and editable types (part 3) and
+> unique fields (part 4a) are in the field validation section.
 
 ---
 
@@ -27,7 +27,7 @@ somewhere to put them. A table per field means that loading an item joins
 every table that holds one of its fields, and that cost grows with each field
 a type gains. Trovato stores all custom fields of an item in one JSONB column,
 `item.fields`, so a load is one row read. A GIN index on the column
-(`idx_item_fields`) serves containment queries. Comparisons on a single field
+(`idx_item_listed_fields`) serves containment queries. Comparisons on a single field
 are served by the field indexes in the [Gather query engine](Design-Query-Engine.md#indexes-for-field-queries).
 
 The trade is the reverse of a table per field. Loading is cheap, and a
@@ -70,10 +70,11 @@ them with the type.
 | `comment_mode` | TEXT | A per item override of the type's comment setting. |
 | `retention_days` | INTEGER | A per item retention period. |
 | `tenant_id` | UUID | The site the row belongs to. |
-| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 7 menu link. A copy of its type's kind, set by a database trigger. |
-| `host_id` | UUID | A comment's host: the item it is on. References `item(id)` and goes with it. NULL for every other kind. |
+| `kind` | SMALLINT | What the item is: 0 content, 1 comment, 2 tag, 3 form submission, 4 profile, 5 media, 6 tile, 7 menu link, 8 translation. A copy of its type's kind, set by a database trigger. |
+| `host_id` | UUID | A comment's host, the item it is on, or a translation's original. References `item(id)` and goes with it. NULL for every other kind, which a check (`item_host_by_kind`) holds. |
 | `menu_name` | VARCHAR(64) | The menu a menu link item is in, by the name of its `menu` record. NULL for every other kind, which a check holds. |
 | `thread` | TEXT | A comment's place in its host's thread: one segment per level joined by `.`, so that keys sort into thread order. NULL for every other kind. |
+| `category_id` | VARCHAR(32) | A tag's category. References `category(id)`, and goes with it. NULL for every other kind, which a check constraint keeps. |
 
 ### Item kinds
 
@@ -90,9 +91,11 @@ items in the one `item` table, told apart by a kind. A type has a kind
 | `form` | 3 |
 | `profile` | 4 |
 | `media` | 5 |
+| `tile` | 6 |
 | `menu_link` | 7 |
+| `translation` | 8 |
 
-The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so is `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds. Code 6 is kept for tiles.
+The kinds are rows of a global `item_kind` registry table (`code`, `name`, `searchable`; no `tenant_id`), not code: a kind is registered by inserting one row, and `item_type.kind` is a foreign key to `item_kind.name`. The first five above are seeded by the item kinds migration; `media` is one more row, inserted by its own migration (BG15 part 2a), and so are `tile` (BG15 part 13), whose eight types the kernel seeds, `menu_link` (BG15 part 18), whose type `menu_link` the kernel seeds, and `translation` (BG167) with its type `translation`.
 
 A `BEFORE INSERT OR UPDATE OF type, kind` trigger on `item` sets `kind` from the
 type, whatever the writer sent, so the writers that bypass `ItemService`
@@ -110,7 +113,10 @@ returns content only unless it asks for another kind. The predicate is the liter
 a generic plan can still prove a partial index; it is added beside the site
 filter, never instead of it. A load by id, and a count that must include every
 kind (deletion, erasure, a type's item count before the type is deleted), are
-not listings and stay unfiltered. The design is in
+not listings and stay unfiltered. The indexes that only serve listings
+(`idx_item_listed_*`) leave translations out: PostgreSQL uses one where the
+statement itself says `kind = 0`, `kind <> 8` or `kind NOT IN (1, 7, 8)`, so a
+listing always says one of them. The design is in
 [everything-is-an-item.md](everything-is-an-item.md#item-kinds), with
 [every statement over `item`](everything-is-an-item.md#every-statement-over-item)
 and why it is a listing or not.
@@ -144,6 +150,33 @@ moderation screen, mail and votes. `comment`, the name of the table comments
 were in, is a view with its columns that refuses every write. The search vector
 of an item holds the words of the comments a visitor of it sees. See part 9 of
 [everything-is-an-item.md](everything-is-an-item.md#comments-as-items).
+
+### Tag items
+
+A category tag can be stored as an item of the kernel's type `tag` (kind
+`tag`, code 2) in its category (`item.category_id`; a category names its tag
+type in `category.tag_type`, `tag` by default): its title is the label, its
+fields are `description`, `weight`, `slug` and `parent` (the tags of the same
+category it is under). `ItemService::create_tag`, `update_tag`, `delete_tag`,
+`tag_by_slug`, `tags_in_order`, `tags_by_prefix`, `tag_children` and
+`tag_and_descendant_ids` (`crate::content::tag_kind`) are its operations. A
+generic create refuses the type, because a tag needs its category; a generic
+edit or delete of a tag item is the tag's. The site still reads and writes the
+tags of `category_tag`; the tags move to items in part 13 of
+[everything-is-an-item.md](everything-is-an-item.md#tags-as-items).
+
+`item_tag_parent` holds one row per tag and parent, an index of the `parent`
+field written by every writer of an item row in the write's own transaction
+(`content::item_write::apply_row_effects`), so an import follows the same rules
+as the service: a parent is a tag of the same category on the same site, a
+flat category takes none and one of `hierarchy` 1 at most one, and no change
+makes a tag its own ancestor. A write that changes a tag's parents first locks
+its category's row, then reads the tree. A slug is unique in its category on
+its site (`idx_item_tag_slug`), refused as the `unique` code of the `slug`
+field. Deleting a tag leaves its children, without it as a parent, and the
+items holding it, as a delete of a `category_tag` row does. Tag items are Live
+only, are in no listing, and fire the category tag taps with today's payload,
+never the item taps.
 
 ### Media items
 
@@ -225,6 +258,38 @@ update of a revision row. The one exception is that deleting a user may
 replace the revision's `author_id` with the nil UUID, which anonymizes it.
 Revisions are append only, so history cannot be rewritten.
 
+### Tile items
+
+A tile is an item of a type of kind `tile` (BG15 parts 13 and 15), and a row of
+`tile_placement` says where it is drawn: a theme or every one, a region, a
+weight, whether it is shown, and conditions. A
+tile type names the kernel renderer that draws it in
+`item_type.settings.tile.renderer` (`text`, `menu`, `gather`,
+`language_switcher`, `user_login`, `search_form`, `section_menu` or `chat`),
+and its fields hold what the tile screens and files call its `config`, one field
+per key. The kernel seeds eight tile types, one per `tile_type` those know:
+`basic` (their `custom_html`), `menu`, `gather_query`,
+`language_switcher`, `user_login`, `search_form`, `section_menu` and `chat`,
+each with `has_page` off. A site may add fields to them, and add tile types of
+its own on the `text` renderer.
+
+The model `Tile` is one placement with its tile, in the words the screens, the
+tools, `trovato import` and `tile.*.yml` have always used: its id, machine name,
+region, weight and visibility are the placement's, its label, type, config and
+dates the item's. `models::tile_store` turns the one into the other
+(`content::tile_kind` for the config, `models::tile_conditions` for the
+visibility). A tile made there has one id for the item and its placement. A
+change of its words is a revision of the item and shows wherever it is placed; a
+delete takes the placement, and the item with the last one.
+
+A page reads its placements with their tiles in one statement and draws those
+whose conditions hold. A tile is drawn only when published. Outside a region (the JSON
+API, MCP, `item-api.get-item`, a gather) it is seen and changed only by a
+holder of `administer site tiles` or `administer site`, the permissions that
+open the tile screens. It has no page (`/item/{id}` answers 404), is in no
+listing, search or sitemap, and is Live only for now: a tile item's save in a
+stage is refused ([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#tiles)).
+
 ### The Item struct
 
 The kernel's `Item` (`crates/kernel/src/models/item.rs`) maps the columns
@@ -239,7 +304,7 @@ The `fields` object is keyed by field name. A field's `FieldType` decides the
 stored shape, and the one place that knows each shape is
 `content::field_value`. The kinds are `Text`, `TextLong`, `Integer`, `Float`,
 `Boolean`, `RecordReference`, `CategoryReference`, `File`, `Date`, `Email`,
-`Link`, `List`, `Telephone`, `DateTime`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
+`Link`, `List`, `Telephone`, `DateTime`, `Media`, `Plugin` (a kind a plugin declares: one JSON object of named parts), `Compound`, `Blocks` and `PageBuilder`.
 `FieldType` is `#[non_exhaustive]`, so a new kind is an addition.
 
 | Kind | Stored as |
@@ -248,6 +313,8 @@ stored shape, and the one place that knows each shape is
 | `TextLong` | A JSON string, or `{"value": "...", "format": "filtered_html"}` when a text format was chosen. |
 | `Integer`, `Float`, `Boolean` | A JSON number or boolean. |
 | `RecordReference` | A UUID string, or an object holding `target_id`. |
+| `Media` | A media item's UUID string, or an array of them when the field's cardinality is not 1, as `RecordReference`. |
+| `File` | A file's UUID string, or an array of them. Deprecated for new fields: use `Media`. |
 | `CategoryReference(category)` | A JSON array of tag UUID strings, whatever the field's cardinality. |
 | `Link` | `{"uri": "...", "title": "...", "new_tab": true}`, the last two left out when empty. In place of `uri` it may name an item of the site, `{"target_item": "<uuid>"}`, and then prints that item's address as it is now, in the language of the page, to who may see the item. A value with both is refused. |
 | `Telephone` | `{"value": "as entered", "e164": "+..."}`, `e164` left out when no country prefix is recognisable. |
@@ -343,6 +410,33 @@ a rule names is refused until the rule is changed. A type whose
 `at_least_one` rule names the title, or whose title constraints are set, lets
 the item form, the JSON API and `trovato import` leave the title empty; the
 rules decide.
+
+**Set in the admin.** The field edit form offers a control for each
+constraint the field's type can hold (`constraints::applies`) and refuses what
+`constraints::definition_problems` refuses, beside the control; the content
+type edit form edits `settings.title_constraints` and `settings.rules`, one
+row per rule, checked row by row by `rules::type_problems`. A rule a plugin
+anchors on a field is judged too and is not edited there. A constraint items
+already stored break is allowed, and the form says how many items hold such a
+value; they keep it and still save while it is left alone. A site's own types
+(`administer site item types`) use the same forms.
+
+**Editable types.** Every type is editable whatever created it. A plugin's
+declaration (`tap_item_info`) is merged at every boot setting by setting
+(`content::declared`): beside each field it declared, the registry keeps the
+plugin's last declaration of it in the field's `settings.declared`, and beside
+the type the type's label, description and title label and the names of the
+fields declared, in the type's `settings.declared`. A setting (a top-level key
+of the field, one key of its `settings`, one constraint) still equal to the
+last declaration takes the plugin's new value; one that differs was changed by
+an administrator and stays. A field the plugin stops declaring stays, and the
+plugins page lists it. The record is bookkeeping: the registry strips it from
+every definition it reads, so no form, template or API sees it; config export
+leaves it out; a field edit and a config import keep the stored one. A config
+import replaces a type with the file's definition, lists what it would replace
+in `--dry-run` (`config_storage::preview`), and refuses to remove a field that
+any item holds a value in, an open stage revision and a translation included
+(`content::type_import`).
 
 **What is judged.** Every write path reaches `check_item`: `ItemService`
 create and update (the admin and item forms, the item JSON API, MCP, plugin
@@ -450,8 +544,8 @@ removing the field, deletes the field's claims in the same statement.
 columns reference `item(id)` `ON DELETE CASCADE`, so deleting either side
 deletes its rows. It is a lookup index, rebuildable from the fields, never a
 second source of truth (`content::references`). Its rows come
-from `RecordReference` fields, and from `File` fields and `/files/` paths
-embedded in any text (through the media item that owns the file); `Media` and
+from `RecordReference` and `Media` fields, and from `File` fields and `/files/`
+paths embedded in any text (through the media item that owns the file).
 A `Link` value that names an item (`target_item`) is indexed too. Its row
 does not open a media item to the people who see the page, as the row of a
 `File` field does: a link shows nothing of what it leads to.
@@ -519,8 +613,16 @@ for item writes. A create or update runs in this order:
    point `current_revision_id` at the new revision. An update locks the item
    row first and judges its field values again against it. The row's side
    effects (`apply_row_effects`: the unique claims) are written in the same
-   transaction.
-5. Write the URL alias, purge the CDN tags for the item, and fire
+   transaction, and so is the item's web address (`content::item_alias`),
+   which the revision records in `item_revision.alias`: a value of the
+   revision, written before it because revisions are immutable. An address
+   another item holds, on Live or in an open stage, refuses the save as the
+   `unique` error of `url_alias`. A Live update that keeps the address
+   follows the type's pathauto pattern here too, when one is set and no
+   address of the item follows it yet, so the revision records the address
+   the update ends at; a revert to a revision that recorded none keeps the
+   current address, the pattern not applied either.
+5. Purge the CDN tags for the item, and fire
    `tap_item_insert` or `tap_item_update`. These are notifications: a
    handler's answer is not read and a failure is logged.
 6. Fire `tap_item_update_index` and refresh the item's embedding so search
@@ -531,8 +633,11 @@ A plugin whose handler is already running a write is not called again for the
 writes that handler causes, so a plugin cannot re-enter itself through a write tap.
 
 On a moderated type a save over a published item may only add a draft
-revision. Then the item row, its alias, its file references and the search
-index keep the published revision, and the update taps do not fire.
+revision. Then the item row, its file references and the search index keep
+the published revision, and the update taps do not fire. An address change
+made with such a save is written on the item's row in the draft's own
+transaction, after its checks, and answers at once, as before addresses were
+revision values: a refusal of either saves neither.
 
 **Config import** writes items with SQL of its own
 (`config_storage/direct.rs`, `save_item`) and keeps the same promise: an item
@@ -614,13 +719,34 @@ is the answer:
    allows), then `administer comments`, `edit any comment` or `delete any
    comment`, `edit own comments` or `delete own comments` for its signed in
    author, and `post comments` to create one. The SQL forms of the rule admit
-   no comment row, since nothing lists comment items yet. A menu link item
+   no comment row, since nothing lists comment items yet. A tag item (kind
+   `tag`, code 2) is decided by the tag rule (BG11 part 12,
+   `crate::access::tag`), today's category rule, after the same two stage
+   denials: a published tag of a site wide category is seen by anyone; a tag
+   of a category a plugin owns with `administer categories`, the permission
+   the owner's declaration names, or the owner plugin's grant
+   (`tap_vocabulary_owner_access`, `view`); an unpublished tag, which only an
+   import can store, with `administer categories` alone. To create, edit or
+   delete one, `administer categories`; otherwise, on a site wide category,
+   the operation's term permission (`create category terms`, `edit category
+   terms`, `delete category terms`), and on an owned one, for a signed in
+   viewer, the owner plugin's answer (`administer terms`: a Deny denies, a
+   Grant allows) or the owner's declared permission. The SQL forms of the rule
+   admit no tag row either. A menu link item
    (kind `menu_link`, code 7) is decided by the menu link rule (BG15 part 18,
    `crate::access::menu_link`), after the same two stage denials: to make,
    change or delete it, the viewer must hold the permission that changes the
    menus of its site (`services::site_menu::permission_here`), who also see
    every link of it; anybody else sees an enabled link they may follow, one to
-   an item they may view or to a path nothing closes to them. No
+   an item they may view or to a path nothing closes to them. A translation item
+   (kind `translation`, code 8) is decided by the translation rule (BG167,
+   `crate::access::translation`), after the same two stage denials, by what the
+   viewer may do with the item it is a translation of (`OriginalFacts`, which
+   the caller reads with this same check): a published one is seen by who may
+   view the original; one that is not published is seen, and any is written, by
+   who may translate the original, as `ItemService::may_translate` decides it
+   (they may edit it, or it is content they may view and they hold `translate
+   content`); and it is deleted by who may delete the original. No
    other kind has its rule yet, so each is denied (`AccessStep::KindDeny`);
    each kind's own part replaces the deny with its rule.
 2. **Stage.** An item whose stage cannot be found is denied. An item on an
@@ -662,7 +788,8 @@ The Kind step is the literal `item.kind = 0` (never a bound parameter) on every
 allowing branch of the site rule, on the plugin region and on the group
 predicate, which also never counts a row of another kind as governed: no SQL
 form of the rule admits such a row to a viewer the bypass does not admit,
-but a media row by the media rule. The site rule's media branch is the literal
+but a media row by the media rule. A gather that lists translations is read
+by the access scan for everyone but the administrator. The site rule's media branch is the literal
 `item.kind = 5` with the media permissions and the author, and, to view, a
 subquery over the item reference index that counts a source on Live in no
 group which the content rule admits: a source the item check reaches only
@@ -721,7 +848,7 @@ an item of each seeded kind.
 A Lean 4 model of the rule (`verification/Trovato/Access.lean`, B400a) mirrors
 `decide_item_access` step for step, and the Lean kernel proves its properties
 (`verification/Trovato/AccessTheorems.lean`): default deny; every item of a
-kind but content and media is denied to every viewer but the administrator
+kind but content, media, comment, menu link and translation is denied to every viewer but the administrator
 (`non_content_denied`), so a form submission is never visible without a grant
 on its form; a media item is decided by the media rule alone
 (`media_decided_by_its_rule`), is visible only to the administrator, a holder of
@@ -793,6 +920,22 @@ row until a publish.
   `entity_id`, `deleted_at`, `deleted_by`). The item is not removed until the
   publish, and discarding the row undoes it. Aliases and menu links record
   deletions the same way.
+- **An address** changed in a stage is the stage's pending revision's value
+  (`item_revision.alias`), a `url_alias` row of the item on the stage, and a
+  deletion record of the item's Live row. The stage's lookup reads its own
+  rows before Live's and skips the Live rows it removes, so the old address
+  answers on Live and not in the stage until the publish carries out the
+  deletion and moves the row. An address removed in a stage is the deletion
+  record alone. `url_alias.item_id` names the item a row belongs to and
+  `revision_id` the revision whose value it indexes; every address of an
+  item is claimed in `item_unique` (item type `*`, field
+  `alias:<language>`) whatever writes the row, so no two items hold one
+  address on Live or in any open stage. A translation's address is changed
+  on Live only. An extra Live address of the item that becomes its address
+  in the stage is hidden there too, so the publish makes way for the stage's
+  row. The stage's row and its removal of the Live row belong to the pending
+  revision: they are discarded with it, never alone, and a publish that
+  skips the revision, or the stage's address, keeps the Live one.
 
 `stage_published_revision` records each stage revision that a publish made
 current, with the time and a time ordered `publish_order`, so the history of a

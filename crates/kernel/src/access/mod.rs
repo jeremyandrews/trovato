@@ -11,6 +11,13 @@
 //!   place of the Kind step's deny, and "the media the viewer may use".
 //! - [`comment`]: the comment rule (BG11 part 8), which decides a comment item
 //!   the same way.
+//! - [`tag`]: the tag rule (BG11 part 12), which decides a tag item the same
+//!   way.
+//! - [`tile`]: the tile rule (BG15 part 13), which decides a tile item outside
+//!   rendering the same way.
+//! - [`menu_link`]: the menu link rule (BG15 part 18), for a menu link item.
+//! - [`translation`]: the translation rule (BG167), for a translation item, by
+//!   what the viewer may do with the item it is a translation of.
 //!
 //! See the access section of `docs/design/Design-Content-Model.md`.
 
@@ -20,10 +27,13 @@ pub(crate) mod files;
 pub mod media;
 pub mod menu_link;
 pub mod sql;
+pub mod tag;
+pub mod tile;
+pub mod translation;
 
 pub use decide::{
     AccessDecision, AccessFacts, AccessStep, GroupAccessFacts, GroupDecision, GroupRoleFacts,
-    GroupStanding, GroupTypeFacts, ItemFacts, Membership, PluginVerdict, StageFacts,
+    GroupStanding, GroupTypeFacts, ItemFacts, Membership, OriginalFacts, PluginVerdict, StageFacts,
     StageVisibilityFact, Standing, ViewerFacts, decide_item_access,
 };
 

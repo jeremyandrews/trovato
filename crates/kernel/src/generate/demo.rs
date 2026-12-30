@@ -25,8 +25,11 @@ use sha2::{Digest, Sha256};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
+use crate::content::translation::{Source, TranslationChange, TranslationWrite};
+use crate::content::translation_drafts::Asked;
 use crate::display::lens::{self, LabelPosition, LensField};
 use crate::file::service::{FileStatus, MetadataChoice, StoreFile};
+use crate::models::tile_store::TileRow;
 use crate::state::AppState;
 
 /// The demos `--demo` names.
@@ -234,12 +237,15 @@ pub fn fields() -> Vec<FieldDefinition> {
         field.settings = serde_json::json!({ "constraints": constraints });
         field
     };
+    // The demo's pictures are files (`generate`), as sites of 1.x have them.
+    #[allow(deprecated)]
+    let image = FieldType::File;
     vec![
         FieldDefinition::new("field_body", FieldType::TextLong)
             .required()
             .label("Body"),
         FieldDefinition::new("field_blocks", FieldType::Blocks).label("Blocks"),
-        FieldDefinition::new("field_image", FieldType::File).label("Image"),
+        FieldDefinition::new("field_image", image).label("Image"),
         text("field_place", "Place", 120, serde_json::json!({})),
         text("field_conditions", "Conditions", 60, serde_json::json!({})),
         text(
@@ -368,7 +374,7 @@ pub async fn seed(
             description: Some("A post of the theme demo sites".to_string()),
             has_title: Some(true),
             title_label: None,
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(serde_json::json!({ "fields": definitions })),
         },
     )
@@ -384,16 +390,13 @@ pub async fn seed(
             description: Some("A row of a venue's price list".to_string()),
             has_title: Some(true),
             title_label: None,
-            plugin: "core".to_string(),
+            plugin: crate::plugin::names::CORE.to_string(),
             settings: Some(serde_json::json!({ "fields": prices })),
         },
     )
     .await?;
     save_price_lens(pool, &prices).await?;
 
-    // The translation table is its plugin's: a network without it gets the
-    // demo's pages in English only.
-    let translations = has_table(pool, "item_translation").await?;
     let mut posts = 0u64;
     for site in &content.site {
         let owner = site
@@ -704,21 +707,31 @@ pub async fn seed(
                 .with_context(|| format!("writing comment {n} of {key}"))?;
                 parents.push(comment_id);
             }
-            if let Some(it) = &post.it
-                && translations
-            {
-                sqlx::query(
-                    "INSERT INTO item_translation (item_id, language, title, fields, created, \
-                     changed, tenant_id) VALUES ($1, 'it', $2, $3, $4, $4, $5)",
+            if let Some(it) = &post.it {
+                crate::content::ItemService::write_translation(
+                    &mut tx,
+                    &TranslationWrite {
+                        item_id: item,
+                        language: "it",
+                        change: TranslationChange::Save {
+                            title: &it.title,
+                            fields: &serde_json::json!({
+                                "field_body": { "value": it.body.trim(), "format": post.format },
+                            }),
+                            machine_draft: None,
+                        },
+                        asked: Asked::Record(
+                            true,
+                            &crate::tap::UserContext::administrator(Uuid::nil(), Vec::new()),
+                        ),
+                        seen: crate::content::translation_drafts::Seen::Unsaid,
+                        at: Some(created),
+                        author: None,
+                        source: Source::Current,
+                        record: None,
+                    },
+                    &Default::default(),
                 )
-                .bind(item)
-                .bind(&it.title)
-                .bind(serde_json::json!({
-                    "field_body": { "value": it.body.trim(), "format": post.format },
-                }))
-                .bind(created)
-                .bind(tenant)
-                .execute(&mut *tx)
                 .await
                 .with_context(|| format!("the Italian of {key}"))?;
             }
@@ -835,20 +848,30 @@ async fn write_index(pool: &sqlx::PgPool, site: &Site, tenant: Uuid, label: &str
         ));
     }
     list.push_str("</ul>");
-    sqlx::query(
-        "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
-         weight, status, plugin, stage_id, created, changed, tenant_id) \
-         VALUES ($1, $2, $3, 'sidebar', 'custom_html', $4, '{}', 0, 1, 'core', $5, 0, 0, $6)",
-    )
-    .bind(id(&format!("tile:{}:index", site.machine_name)))
-    .bind(format!("{}_index", site.machine_name))
-    .bind(label)
-    .bind(serde_json::json!({ "body": list, "format": "filtered_html" }))
-    .bind(crate::models::stage::LIVE_STAGE_ID)
-    .bind(tenant)
-    .execute(pool)
-    .await
-    .with_context(|| format!("writing the {} index", site.machine_name))?;
+    let tile = crate::models::tile::Tile {
+        id: id(&format!("tile:{}:index", site.machine_name)),
+        machine_name: format!("{}_index", site.machine_name),
+        label: label.to_string(),
+        region: "sidebar".to_string(),
+        tile_type: "custom_html".to_string(),
+        config: serde_json::json!({ "body": list, "format": "filtered_html" }),
+        visibility: serde_json::json!({}),
+        weight: 0,
+        status: 1,
+        plugin: crate::plugin::names::CORE.to_string(),
+        stage_id: crate::models::stage::LIVE_STAGE_ID,
+        created: 0,
+        changed: 0,
+        fields: None,
+        placed: None,
+    };
+    let writing = || format!("writing the {} index", site.machine_name);
+    let mut tx = pool.begin().await?;
+    let (row, _) = TileRow::of(&mut tx, &tile, tenant, None)
+        .await
+        .with_context(writing)?;
+    row.insert(&mut tx).await.with_context(writing)?;
+    tx.commit().await.with_context(writing)?;
     Ok(())
 }
 
@@ -893,14 +916,6 @@ async fn save_lenses(pool: &sqlx::PgPool, definitions: &[FieldDefinition]) -> Re
         }
     }
     Ok(())
-}
-
-/// Whether the database has the table `name` (a plugin's, installed or not).
-async fn has_table(pool: &sqlx::PgPool, name: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(name)
-        .fetch_one(pool)
-        .await?)
 }
 
 #[cfg(test)]

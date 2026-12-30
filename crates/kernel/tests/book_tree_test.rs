@@ -34,9 +34,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("book fixture app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("book fixture app init thread panicked")
     })
 }
 
@@ -1026,5 +1031,74 @@ fn a_post_without_the_kernels_form_changes_nothing() {
             rows, 0,
             "no book is created from a post the kernel did not check"
         );
+    });
+}
+
+/// A book longer than one read of the plugin's is shown whole and in order:
+/// its outline, its pages' navigation and its count in the listing (B365).
+#[test]
+fn a_book_longer_than_one_read_is_shown_whole() {
+    common::run_test(async {
+        let app = app();
+        let admin = book_admin(app).await;
+        app.ensure_conference_type().await;
+        let run = Uuid::now_v7().simple().to_string();
+        // Long titles, so that the rows of the whole book pass what one read of
+        // the plugin's can hold; two weights, so that a read ends between ties.
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, promote, \
+             sticky, fields, language) \
+             SELECT gen_random_uuid(), 'conference', \
+                    lpad(n::text, 5, '0') || ' ' || $1 || ' ' || repeat('界', 210), $2, 1, $3, $3, \
+                    0, 0, '{}'::jsonb, 'en' \
+             FROM generate_series(1, 1201) AS n RETURNING id",
+        )
+        .bind(&run)
+        .bind(Uuid::nil())
+        .bind(chrono::Utc::now().timestamp())
+        .fetch_all(&app.db)
+        .await
+        .expect("seed the pages");
+        let (db, seeded) = (app.db.clone(), ids.clone());
+        common::defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM book_page WHERE item_id = ANY($1)",
+                "DELETE FROM item WHERE id = ANY($1)",
+            ] {
+                sqlx::query(sql).bind(&seeded).execute(&db).await.ok();
+            }
+        });
+        let root: Uuid =
+            sqlx::query_scalar("SELECT id FROM item WHERE id = ANY($1) AND title LIKE '00001 %'")
+                .bind(&ids)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO book_page (item_id, book_id, parent_item_id, weight) \
+             SELECT id, $2, CASE WHEN id = $2 THEN NULL ELSE $2 END, \
+                    CASE WHEN title < '00700' THEN 0 ELSE 1 END \
+             FROM item WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .bind(root)
+        .execute(&app.db)
+        .await
+        .expect("place the pages");
+
+        let html = page_html(app, &admin, &format!("/admin/structure/books/{root}")).await;
+        let shown: Vec<&str> = html
+            .match_indices(&format!(" {run} "))
+            .map(|(at, _)| &html[at - 5..at])
+            .collect();
+        let expected: Vec<String> = (1..=1201).map(|n| format!("{n:05}")).collect();
+        assert_eq!(shown, expected, "every page, in reading order");
+
+        let list = page_html(app, &admin, "/admin/structure/books").await;
+        let row = list
+            .split("<tr>")
+            .find(|row| row.contains(&run))
+            .expect("the book is listed");
+        assert!(row.contains("<td>1201</td>"), "{row}");
     });
 }

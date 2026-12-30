@@ -293,19 +293,19 @@ pub(crate) async fn plugin_rows(
 ) -> anyhow::Result<()> {
     for (owner, column, table, statement) in [
         (
-            "trovato_content_locking",
+            crate::plugin::names::CONTENT_LOCKING,
             "editing_lock.user_id",
             "public.editing_lock",
             "DELETE FROM editing_lock WHERE user_id=$1",
         ),
         (
-            "trovato_record_ref",
+            crate::plugin::names::RECORD_REF,
             "record_event.author_id",
             "public.record_event",
             "DELETE FROM record_event WHERE author_id=$1",
         ),
         (
-            "trovato_audit_log",
+            crate::plugin::names::AUDIT_LOG,
             "audit_log.entity_id",
             "public.audit_log",
             "",
@@ -396,6 +396,8 @@ pub struct Impact {
     pub other_comments: i64,
     /// Comments that must remain as placeholders on surviving items.
     pub tombstones: i64,
+    /// Translations the account wrote of other people's items, which stay.
+    pub translations: i64,
     /// Revisions retained on surviving items.
     pub revisions: i64,
     /// Files owned by the account.
@@ -413,17 +415,21 @@ pub async fn preview(pool: &sqlx::PgPool, id: uuid::Uuid) -> anyhow::Result<Impa
 /// Count across the network because accounts are shared across sites.
 pub async fn impact(conn: &mut sqlx::PgConnection, id: uuid::Uuid) -> anyhow::Result<Impact> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND kind NOT IN (1, {links})) AS items,
+        "SELECT (SELECT count(*) FROM item WHERE author_id=$1 AND {alone}) AS items,
            {comments},
+           (SELECT count(*) FROM item t JOIN item o ON o.id=t.host_id
+            WHERE t.author_id=$1 AND t.kind=8 AND o.author_id<>$1) AS translations,
            (SELECT count(*) FROM item_revision r JOIN item i ON i.id=r.item_id
-            WHERE r.author_id=$1 AND i.author_id<>$1 AND i.kind<>1) AS revisions,
+            WHERE r.author_id=$1 AND i.author_id<>$1 AND {words}) AS revisions,
            (SELECT count(*) FROM file_managed WHERE owner_id=$1) AS files,
            (SELECT count(*) FROM file_managed f WHERE f.owner_id=$1 AND EXISTS
              (SELECT 1 FROM (SELECT f.media_id AS id UNION
                 SELECT r.source_id FROM item_reference r WHERE r.target_id=f.media_id) u
               JOIN item i ON i.id=u.id
-              WHERE i.author_id<>$1 AND {names})) AS shared_files",
-        links = crate::content::kind::MENU_LINK_CODE,
+              LEFT JOIN item o ON o.id=i.host_id AND i.kind=8
+              WHERE COALESCE(o.author_id,i.author_id)<>$1 AND {names})) AS shared_files",
+        alone = crate::content::kind::standalone_predicate(),
+        words = crate::content::kind::not_comment_predicate_on("i"),
         comments = crate::models::comment::erasure_impact_sql(),
         names = crate::content::references::names_file("i", "f"),
     )))
@@ -441,24 +447,28 @@ async fn remove_file_values(
     owner: uuid::Uuid,
 ) -> anyhow::Result<()> {
     use crate::content::file_refs;
-    let mut last = None::<uuid::Uuid>;
+    let mut last = None::<(bool, uuid::Uuid)>;
     loop {
-        let rows: Vec<(uuid::Uuid, String, serde_json::Value)> = sqlx::query_as(
-            "SELECT i.id,i.type,i.fields FROM item i WHERE ($2::uuid IS NULL OR i.id>$2)
+        // A translation's fields are its original's.
+        let rows: Vec<(uuid::Uuid, String, serde_json::Value, bool)> = sqlx::query_as(
+            "SELECT i.id,COALESCE(o.type,i.type),i.fields,i.kind=8 FROM item i
+             LEFT JOIN item o ON o.id=i.host_id AND i.kind=8
+             WHERE ($2::uuid IS NULL OR (i.kind=8,i.id)>($3::bool,$2))
              AND i.author_id<>$1 AND i.id IN
                (SELECT f.media_id FROM file_managed f WHERE f.owner_id=$1
                 UNION SELECT r.source_id FROM file_managed f
                       JOIN item_reference r ON r.target_id=f.media_id WHERE f.owner_id=$1)
-             ORDER BY i.id LIMIT 128 FOR UPDATE",
+             ORDER BY i.kind=8,i.id LIMIT 128 FOR UPDATE OF i",
         )
         .bind(owner)
-        .bind(last)
+        .bind(last.map(|(_, id)| id))
+        .bind(last.map(|(translation, _)| translation))
         .fetch_all(&mut **tx)
         .await?;
         if rows.is_empty() {
             return Ok(());
         }
-        last = rows.last().map(|r| r.0);
+        last = rows.last().map(|r| (r.3, r.0));
         let ids: Vec<_> = rows.iter().map(|r| r.0).collect();
         let refs: Vec<(uuid::Uuid, uuid::Uuid, String)> =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -473,7 +483,7 @@ async fn remove_file_values(
             .await?;
         let mut definitions = std::collections::HashMap::new();
         let mut updated = Vec::new();
-        for (id, kind, mut fields) in rows {
+        for (id, kind, mut fields, _) in rows {
             if !definitions.contains_key(&kind) {
                 definitions.insert(
                     kind.clone(),
@@ -501,6 +511,36 @@ async fn remove_file_values(
     }
 }
 
+/// Make `deleted` the author of the translations `account` wrote: one of
+/// somebody else's item is that item's text, and stays, with every version of
+/// it. Those of the account's own items go with them.
+///
+/// The originals are locked first, and with them the account's own items that
+/// have translations, which it locks later: an original before its translations
+/// (`stage::hosted`), for the whole erasure.
+async fn release_translations(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+    deleted: uuid::Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT 1 FROM item WHERE id IN (SELECT host_id FROM item WHERE author_id=$1 AND kind=8)
+           OR (author_id=$1 AND {}
+               AND EXISTS (SELECT 1 FROM item t WHERE t.host_id=item.id AND t.kind=8))
+         ORDER BY id FOR UPDATE",
+        crate::content::kind::standalone_predicate(),
+    )))
+    .bind(account)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("UPDATE item SET author_id=$2 WHERE author_id=$1 AND kind=8")
+        .bind(account)
+        .bind(deleted)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn erase(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
@@ -509,9 +549,6 @@ pub(crate) async fn erase(
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     let hosts = crate::content::comment_kind::hold_hosts_of_author(tx, id).await?;
-    if impact.shared_files > 0 {
-        remove_file_values(tx, id).await?;
-    }
     let tenant: uuid::Uuid = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id=$1")
         .bind(id)
         .fetch_one(&mut **tx)
@@ -522,6 +559,10 @@ pub(crate) async fn erase(
         crate::models::user::ServiceKind::Deleted,
     )
     .await?;
+    release_translations(tx, id, deleted).await?;
+    if impact.shared_files > 0 {
+        remove_file_values(tx, id).await?;
+    }
     // A menu is the site's, not the person's: its links stay, by nobody.
     sqlx::query("UPDATE item SET author_id=$2 WHERE author_id=$1 AND kind=$3")
         .bind(id)
@@ -530,11 +571,12 @@ pub(crate) async fn erase(
         .execute(&mut **tx)
         .await?;
     loop {
-        let items: Vec<crate::models::Item> = sqlx::query_as(
-            // The account's comments are not deleted with its items: each is
-            // erased below, once, or goes with the item it is on.
-            "SELECT * FROM item WHERE author_id=$1 AND kind<>1 ORDER BY id LIMIT 128 FOR UPDATE",
-        )
+        // The account's comments are not deleted with its items: each is
+        // erased below, once, or goes with the item it is on.
+        let items: Vec<crate::models::Item> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM item WHERE author_id=$1 AND {} ORDER BY id LIMIT 128 FOR UPDATE",
+            crate::content::kind::standalone_predicate(),
+        )))
         .bind(id)
         .fetch_all(&mut **tx)
         .await?;

@@ -208,6 +208,30 @@ pub struct LiveItem {
     pub title: String,
 }
 
+/// A translation (an item of its own, on its original) that goes where an item
+/// of the stage goes: one the stage moves to Live, or one it deletes (BG167).
+/// It has no entry of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedTranslation {
+    /// The item it is of.
+    pub original: Uuid,
+    /// The translation.
+    pub id: Uuid,
+    /// Its language code.
+    pub language: String,
+    /// Its title.
+    pub title: String,
+    /// Its current revision.
+    pub revision: Option<Uuid>,
+    /// When it last changed.
+    pub changed: i64,
+    /// Whether it was added or changed after the stage recorded the deletion
+    /// of its original: deleting that item would lose it, so it is a live
+    /// modified conflict of the deletion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub since_deletion: bool,
+}
+
 /// A URL alias on Live pointing at an item the stage deletes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveAlias {
@@ -292,6 +316,11 @@ pub struct LiveRow {
     pub label: String,
     /// When it last changed.
     pub changed: i64,
+    /// The item a URL alias row is an address of (`url_alias.item_id`),
+    /// when it is one; `None` for a menu link and in a snapshot recorded
+    /// before rows named their item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Uuid>,
     /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
     /// before rows named their site, which matches any site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,6 +411,10 @@ pub struct PublishSnapshot {
     /// parent in neither list is taken to be nowhere.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parents: Vec<ParentLink>,
+    /// The translations of the items the stage holds and of those it deletes
+    /// (BG167), which go with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub translations: Vec<HostedTranslation>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -772,25 +805,15 @@ fn item_conflict(id: Uuid, title: &str, other_stages: Vec<Uuid>) -> ConflictInfo
 /// is not known. Any other is decided by time, in whole seconds, so a Live
 /// edit in the same second as the deletion counts as after it: a needless
 /// report costs the editor one Overwrite, where a missed one loses the Live
-/// edit.
+/// edit. Either way an item is changed when one of its translations is, as the
+/// deletion takes them all ([`HostedTranslation::since_deletion`]).
 fn item_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<ConflictInfo> {
     item_deletions_with_base(snapshot)
         .into_iter()
         .filter_map(|(id, deleted_at, base)| {
             let live = index.live_items.get(&id);
-            let modified = match (live, base) {
-                (Some(_), Some(base)) => {
-                    index
-                        .live_current
-                        .get(&id)
-                        .is_none_or(|current| *current != Some(base))
-                        || based_dependents_changed(snapshot, id)
-                }
-                // Not on Live, its delete still takes what points at it.
-                (None, Some(_)) => based_dependents_changed(snapshot, id),
-                (Some(live), None) => live.changed >= deleted_at,
-                (None, None) => false,
-            };
+            let modified = item_itself_modified(snapshot, index, id, deleted_at, base)
+                || translated_since(snapshot, id);
             modified.then(|| {
                 let (title, live_changed) = match live {
                     Some(live) => (live.title.as_str(), live.changed),
@@ -814,6 +837,58 @@ fn item_live_modified(snapshot: &PublishSnapshot, index: &SnapshotIndex) -> Vec<
             })
         })
         .collect()
+}
+
+/// Whether deleted item `id` itself, or what points at it, changed on Live
+/// after its deletion was recorded: [`item_live_modified`] without its
+/// translations.
+fn item_itself_modified(
+    snapshot: &PublishSnapshot,
+    index: &SnapshotIndex,
+    id: Uuid,
+    deleted_at: i64,
+    base: Option<Uuid>,
+) -> bool {
+    match (index.live_items.get(&id), base) {
+        (Some(_), Some(base)) => {
+            index
+                .live_current
+                .get(&id)
+                .is_none_or(|current| *current != Some(base))
+                || based_dependents_changed(snapshot, id)
+        }
+        // Not on Live, its delete still takes what points at it.
+        (None, Some(_)) => based_dependents_changed(snapshot, id),
+        (Some(live), None) => live.changed >= deleted_at,
+        (None, None) => false,
+    }
+}
+
+/// The deleted items in conflict for a translation and not for a change of
+/// their own: when Live says they changed is then no edit anyone made, as a
+/// publish sets it too.
+pub(super) fn only_translated_since(snapshot: &PublishSnapshot) -> BTreeSet<Uuid> {
+    if !snapshot.translations.iter().any(|t| t.since_deletion) {
+        return BTreeSet::new();
+    }
+    let index = SnapshotIndex::of(snapshot);
+    item_deletions_with_base(snapshot)
+        .into_iter()
+        .filter(|(id, deleted_at, base)| {
+            translated_since(snapshot, *id)
+                && !item_itself_modified(snapshot, &index, *id, *deleted_at, *base)
+        })
+        .map(|(id, ..)| id)
+        .collect()
+}
+
+/// Whether deleting item `id` would take a translation of it that was added or
+/// changed after the deletion was recorded.
+fn translated_since(snapshot: &PublishSnapshot, id: Uuid) -> bool {
+    snapshot
+        .translations
+        .iter()
+        .any(|t| t.original == id && t.since_deletion)
 }
 
 /// Whether deleting item `id` under a based deletion would take a Live
@@ -1549,6 +1624,32 @@ fn held_conflict(entity_type: &str, entity_id: String, target: &str) -> Conflict
     )
 }
 
+/// Whether the stage's removal of Live alias row `id` stays unapplied
+/// because the address it makes way for does not move: the row is an
+/// address of an item whose revision is skipped, or of an item whose staged
+/// address in the row's language is skipped (BG15x). The item keeps its Live
+/// address rather than losing it while the stage keeps the new one.
+fn address_kept(
+    snapshot: &PublishSnapshot,
+    skipped: &BTreeSet<(String, String)>,
+    id: Uuid,
+) -> bool {
+    let Some(item) = snapshot
+        .live
+        .rows
+        .iter()
+        .find(|r| r.entity_type == URL_ALIAS && r.id == id)
+        .and_then(|r| r.item)
+    else {
+        return false;
+    };
+    item_skipped(skipped, item)
+        || snapshot
+            .aliases
+            .iter()
+            .any(|a| item_of_path(&a.source) == Some(item) && alias_skipped(skipped, &a.alias))
+}
+
 /// Delete what the deleted items leave dangling and what the stage deleted,
 /// but nothing of an item that stays though the stage deletes it, then move
 /// every staged alias and menu link that is not skipped, not deleted and whose
@@ -1570,7 +1671,9 @@ fn plan_dependents(
             // A based deletion whose row changed on Live and is skipped
             // leaves the row as it is (B432).
             Deletion::UrlAlias { id, .. } => {
-                if !skipped.contains(&(URL_ALIAS.to_string(), id.to_string())) {
+                if !skipped.contains(&(URL_ALIAS.to_string(), id.to_string()))
+                    && !address_kept(snapshot, skipped, *id)
+                {
                     delete_aliases.insert(*id);
                 }
             }
@@ -2460,6 +2563,7 @@ mod tests {
             label: "/x".into(),
             changed: 1,
             tenant: None,
+            item: None,
         }];
         on_live.live.menu_links = vec![LiveMenuLink {
             tenant: None,
@@ -2719,6 +2823,7 @@ mod tests {
             label: label.into(),
             changed: 1,
             tenant: None,
+            item: None,
         };
         PublishSnapshot {
             stage_id: stage(),
@@ -3210,6 +3315,7 @@ mod tests {
                         label: a.alias.clone(),
                         changed: 1,
                         tenant: None,
+                        item: None,
                     });
                 }
                 snapshot
@@ -3231,6 +3337,7 @@ mod tests {
                         label: l.path.clone(),
                         changed: 1,
                         tenant: None,
+                        item: None,
                     });
                 }
                 snapshot

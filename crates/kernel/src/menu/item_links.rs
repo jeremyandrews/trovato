@@ -142,7 +142,7 @@ pub fn links_sql(items: &ItemService) -> String {
         .access_fields_sql("t.type", "t.fields")
         .unwrap_or_else(|| "NULL::jsonb".to_string());
     let links = menu_link_predicate_on("l");
-    let linkable = crate::content::menu_link_kind::linkable_predicate("t");
+    let linkable = crate::content::kind::standalone_predicate_on("t");
     format!(
         "WITH links AS MATERIALIZED ( \
              SELECT l.id, l.menu_name, l.title, l.status, l.fields -> 'link' AS link, \
@@ -195,7 +195,8 @@ pub async fn load(state: &AppState, menus: &[&str], language: &str) -> Result<It
     let translated = prefixed && language != languages.default_language();
     // The texts of the links and of the items they name, in one statement. Only
     // the content translation plugin has the table.
-    let texts = if translated && state.is_plugin_enabled("trovato_content_translation") {
+    let texts = if translated && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION)
+    {
         let ids: Vec<Uuid> = rows
             .iter()
             .map(|row| row.id)

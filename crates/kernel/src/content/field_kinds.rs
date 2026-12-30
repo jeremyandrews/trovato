@@ -643,14 +643,15 @@ pub async fn load(dispatcher: &crate::tap::TapDispatcher) -> FieldKinds {
 /// implements `tap_field_kinds` (none, usually, which costs nothing).
 pub async fn load_for_cli(
     pool: &sqlx::PgPool,
-    plugins_dirs: &[std::path::PathBuf],
+    path: impl Into<crate::plugin::PluginPath>,
     enabled: &std::collections::HashSet<String>,
 ) -> FieldKinds {
     use crate::plugin::{PluginConfig, PluginRuntime};
     use crate::tap::{TapDispatcher, TapRegistry};
 
-    let discovered = PluginRuntime::discover_plugins(plugins_dirs).await;
-    let wanted: std::collections::HashSet<String> = discovered
+    let discovery = crate::plugin::discovery::discover(&path.into()).await;
+    let wanted: std::collections::HashSet<String> = discovery
+        .found
         .iter()
         .filter(|(name, (info, _))| {
             enabled.contains(*name) && info.taps.implements.iter().any(|t| t == "tap_field_kinds")
@@ -667,7 +668,7 @@ pub async fn load_for_cli(
             return FieldKinds::default();
         }
     };
-    if let Err(e) = runtime.load_enabled(plugins_dirs, &wanted).await {
+    if let Err(e) = runtime.load_discovered(&discovery, &wanted).await {
         tracing::error!(error = %e, "could not load the plugins that declare field kinds");
         return FieldKinds::default();
     }

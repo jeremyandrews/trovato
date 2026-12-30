@@ -82,6 +82,7 @@ docker run -d --name ritrovo-kernel --network ritrovo -p 3000:3000 \
   -e COOKIE_SECURE=never \
   -e RUST_LOG=info,sqlx=warn,tower_http=warn \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -e TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates \
   -e STATIC_DIR=/var/lib/ritrovo/index:/app/static:/ritrovo/docs/tutorial/static \
   -e UPLOADS_DIR=/var/lib/ritrovo/uploads \
@@ -201,7 +202,7 @@ shows on the next page load; one asked for without its current version goes out
 `no-cache`.
 
 A plugin's database writes go through the kernel too. When a plugin writes to
-`item`, `item_revision` or `item_translation`, with a structured call or with
+`item` or `item_revision`, with a structured call or with
 its own SQL, the server that ran the write drops its cached items before the call returns, and the kernel bumps the items counter so every other server drops its
 cached items within a quarter of a second. So Ritrovo's editorial screen,
 which moves a conference to another stage with its own SQL through the `db` host
@@ -426,6 +427,7 @@ docker run -d --name ritrovo-restore-kernel --network ritrovo -p 3001:3000 \
   -e COOKIE_SECURE=never \
   -e RUST_LOG=info,sqlx=warn,tower_http=warn \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -e TEMPLATES_DIR=/app/templates:/ritrovo/docs/tutorial/templates \
   -e STATIC_DIR=/var/lib/ritrovo/index:/app/static:/ritrovo/docs/tutorial/static \
   -e UPLOADS_DIR=/var/lib/ritrovo/uploads \
@@ -585,6 +587,7 @@ docker run --rm --network ritrovo \
   -e DATABASE_URL=postgres://trovato:trovato@ritrovo-postgres:5432/ritrovo \
   -e REDIS_URL=redis://ritrovo-redis:6379/0 \
   -e PLUGINS_DIR=/app/plugins:/ritrovo/overlay/plugins \
+  -e PLUGIN_OVERRIDES=ritrovo_importer \
   -v "$PWD":/ritrovo:ro \
   ghcr.io/jeremyandrews/trovato:nightly-NEWSHA ./trovato migrate --dry-run
 ```

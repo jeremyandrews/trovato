@@ -91,6 +91,11 @@ static CACHE_TURN: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 static CACHE_READERS: SharedAcrossProcesses =
     SharedAcrossProcesses::new("tenant_isolation_test:cache_turn");
 
+/// The way into [`CACHE_READERS`] across processes. A watching test keeps it
+/// from the moment it asks, and a reader passes it, so readers of another copy
+/// that never all pause at once cannot keep the watching test out.
+const CACHE_GATE: &str = "tenant_isolation_test:cache_gate";
+
 /// The tests of this file that use the fixture type, in every copy of this
 /// binary on the database: the last one to finish removes it, so the suite
 /// leaves no type behind, and never while another copy's test still uses it.
@@ -105,6 +110,27 @@ async fn lock_session() -> sqlx::PgConnection {
     sqlx::PgConnection::connect(&url)
         .await
         .expect("a connection to hold an advisory lock on")
+}
+
+const TRY_SHARED: &str = "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))";
+const TRY_ALONE: &str = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))";
+
+/// Take the advisory lock `key` on `session` with `try_lock`, asking again until
+/// it is free.
+///
+/// Not `pg_advisory_lock`, which waits inside a statement. A waiting statement
+/// is an open transaction, and an index build on `item` waits for those while
+/// it holds the table: a test that has this lock and wants the table alone
+/// (`triggers::begin_without_triggers`) would then wait for itself.
+async fn wait_for_lock(session: &mut sqlx::PgConnection, try_lock: &'static str, key: &str) {
+    while !sqlx::query_scalar::<_, bool>(try_lock)
+        .bind(key)
+        .fetch_one(&mut *session)
+        .await
+        .expect("ask for an advisory lock")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// A session advisory lock this process holds shared while any of its
@@ -129,11 +155,7 @@ impl SharedAcrossProcesses {
         let mut held = self.held.lock().await;
         if held.0 == 0 {
             let mut session = lock_session().await;
-            sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))")
-                .bind(self.key)
-                .execute(&mut session)
-                .await
-                .expect("pg_advisory_lock_shared");
+            wait_for_lock(&mut session, TRY_SHARED, self.key).await;
             held.1 = Some(session);
         }
         held.0 += 1;
@@ -162,7 +184,7 @@ impl SharedAcrossProcesses {
 struct CacheTurn {
     _read: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
     _write: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
-    /// The writer's session holding the key exclusively.
+    /// The writer's session, holding [`CACHE_GATE`] and the key exclusively.
     exclusive: Option<sqlx::PgConnection>,
 }
 
@@ -175,10 +197,12 @@ impl Drop for CacheTurn {
                 CACHE_READERS.leave().await;
             }
             if let Some(mut session) = exclusive {
-                let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-                    .bind(CACHE_READERS.key)
-                    .execute(&mut session)
-                    .await;
+                for key in [CACHE_READERS.key, CACHE_GATE] {
+                    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                        .bind(key)
+                        .execute(&mut session)
+                        .await;
+                }
                 let _ = sqlx::Connection::close(session).await;
             }
         });
@@ -186,10 +210,16 @@ impl Drop for CacheTurn {
 }
 
 /// [`CACHE_TURN`] shared: here first (a writer waiting here goes before),
-/// then across processes.
+/// then across processes, where a writer waiting at [`CACHE_GATE`] goes before
+/// too. The gate is asked for outside [`CACHE_READERS`]' own mutex, which a
+/// reader that finishes needs.
 async fn cache_turn_read() -> CacheTurn {
     let read = CACHE_TURN.read().await;
+    let mut gate = lock_session().await;
+    wait_for_lock(&mut gate, TRY_SHARED, CACHE_GATE).await;
     CACHE_READERS.join().await;
+    // Closing the session gives the gate back.
+    let _ = sqlx::Connection::close(gate).await;
     CacheTurn {
         _read: Some(read),
         _write: None,
@@ -202,11 +232,9 @@ async fn cache_turn_read() -> CacheTurn {
 async fn cache_turn_write() -> CacheTurn {
     let write = CACHE_TURN.write().await;
     let mut session = lock_session().await;
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-        .bind(CACHE_READERS.key)
-        .execute(&mut session)
-        .await
-        .expect("pg_advisory_lock");
+    for key in [CACHE_GATE, CACHE_READERS.key] {
+        wait_for_lock(&mut session, TRY_ALONE, key).await;
+    }
     CacheTurn {
         _read: None,
         _write: Some(write),
@@ -334,7 +362,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM redirect WHERE tenant_id = $1",
             "DELETE FROM menu_link WHERE tenant_id = $1",
-            "DELETE FROM tile WHERE tenant_id = $1",
+            common::tiles::REMOVE_OF_SITE,
             common::comments::REMOVE_OF_SITE,
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
@@ -617,15 +645,12 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
     // tenant: it stands for a vocabulary every site uses, B's tag in it is
     // still B's alone.
     // `item_revision` rows are immutable to a normal session (a trigger
-    // refuses every update), so the move runs as a replica session, which
-    // skips that trigger, in one transaction of its own.
+    // refuses every update), so the move runs with the triggers off, in one
+    // transaction of its own.
     // The rows are written as `author` and move to B as B's own account.
     let b_author = app.account_on(tenant, author).await;
-    let mut tx = app.db.begin().await.expect("begin move onto B");
-    sqlx::query("SET LOCAL session_replication_role = replica")
-        .execute(&mut *tx)
-        .await
-        .expect("replica session");
+    let mut tx =
+        common::triggers::begin_without_triggers(&app.db, &["item", "item_revision"]).await;
     for sql in [
         "UPDATE item SET tenant_id = $1, created = $3, changed = $3 WHERE id = $2",
         "UPDATE item_revision SET tenant_id = $1 WHERE item_id = $2 AND $3 > 0",
@@ -661,7 +686,7 @@ async fn seed_b(app: &TestApp, tenant: Uuid, author: Uuid) -> SiteB {
         .execute(&mut *tx)
         .await
         .expect("second revision current");
-    tx.commit().await.expect("commit move onto B");
+    common::triggers::commit_with_triggers(tx, &["item", "item_revision"]).await;
     sqlx::query("UPDATE category SET tenant_id = $1 WHERE id = $2")
         .bind(tenant)
         .bind(&category)
@@ -3121,7 +3146,7 @@ fn menu_links_and_tiles_render_per_site() {
                     .bind(tenant)
                     .execute(&db)
                     .await;
-                let _ = sqlx::query("DELETE FROM tile WHERE tenant_id = $1")
+                let _ = sqlx::query(common::tiles::REMOVE_OF_SITE)
                     .bind(tenant)
                     .execute(&db)
                     .await;
@@ -3293,7 +3318,7 @@ fn menu_links_and_tiles_render_per_site() {
                 .fetch_one(&app.db)
                 .await
                 .expect("B's link");
-        let b_tile: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE tenant_id = $1")
+        let b_tile: Uuid = sqlx::query_scalar("SELECT id FROM tile_placement WHERE tenant_id = $1")
             .bind(tenant_b)
             .fetch_one(&app.db)
             .await
@@ -3463,7 +3488,7 @@ fn every_part_three_write_on_site_a_stores_site_a() {
                 .execute(&db)
                 .await;
         });
-        let rows: [(&str, &'static str, Uuid); 6] = [
+        let rows: [(&str, &'static str, Uuid); 7] = [
             (
                 "url_alias",
                 "SELECT tenant_id FROM url_alias WHERE id = $1",
@@ -3489,7 +3514,16 @@ fn every_part_three_write_on_site_a_stores_site_a() {
                 "SELECT tenant_id FROM menu_link WHERE id = $1",
                 link.id,
             ),
-            ("tile", "SELECT tenant_id FROM tile WHERE id = $1", tile.id),
+            (
+                "tile",
+                "SELECT tenant_id FROM tile_placement WHERE id = $1",
+                tile.id,
+            ),
+            (
+                "the tile's item",
+                "SELECT tenant_id FROM item WHERE id = $1",
+                tile.id,
+            ),
         ];
         for (table, sql, id) in rows {
             let stored = stored_tenant(app, sql, id).await;
@@ -6429,6 +6463,63 @@ fn the_static_index_queue_is_emptied_where_the_index_is_off() {
             .execute(&mut *turn)
             .await
             .expect("give the discard's turn back");
+    });
+}
+
+/// The queue is emptied around a row that another transaction is writing, which
+/// stays for the next cycle. Waiting for it is a deadlock when that transaction
+/// then asks for a row the discard has taken, as the delete of a site's items does.
+#[test]
+fn emptying_the_static_index_queue_waits_for_no_one() {
+    run_test(async {
+        let app = host_app();
+        let ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+        let (db, cleanup) = (app.db.clone(), ids.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&cleanup)
+                .execute(&db)
+                .await;
+        });
+        // One discard at a time, as in the test above. Of the transaction, so a
+        // failure here gives the turn back.
+        let mut turn = app.db.begin().await.expect("a transaction for the turn");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind("tenant_isolation_test static index discard")
+            .execute(&mut *turn)
+            .await
+            .expect("take the discard's turn");
+        sqlx::query(
+            "INSERT INTO search_index_queue (item_id, op, reason) \
+             SELECT id, 2, 'item' FROM unnest($1::uuid[]) AS q(id)",
+        )
+        .bind(&ids)
+        .execute(&app.db)
+        .await
+        .expect("queue three deleted items");
+        let mut writing = app.db.begin().await.expect("another transaction");
+        sqlx::query("UPDATE search_index_queue SET op = 1 WHERE item_id = $1")
+            .bind(ids[1])
+            .execute(&mut *writing)
+            .await
+            .expect("hold one of them");
+        // The limit only ends a discard that waits for the row held here.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            trovato_kernel::cron::discard_static_index_queue(&app.db),
+        )
+        .await
+        .expect("the discard waited for a row another transaction holds")
+        .expect("empty the queue");
+        writing.commit().await.expect("finish the other write");
+        let left: Vec<Uuid> =
+            sqlx::query_scalar("SELECT item_id FROM search_index_queue WHERE item_id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&app.db)
+                .await
+                .expect("read the queue");
+        assert_eq!(left, [ids[1]], "the one that was being written");
+        turn.commit().await.expect("give the discard's turn back");
     });
 }
 
@@ -9985,25 +10076,18 @@ fn a_plugin_site_content_row_is_stored_on_its_items_site() {
         {
             let db = app.db.clone();
             defer_cleanup(move || async move {
-                let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = ANY($1)")
-                    .bind([item_a, item_b])
-                    .execute(&db)
-                    .await;
+                for item in [item_a, item_b] {
+                    common::remove_translations(&db, item).await;
+                }
             });
         }
         for item in [item_a, item_b] {
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title) VALUES ($1, 'it', 'Tradotto')",
-            )
-            .bind(item)
-            .execute(&app.db)
-            .await
-            .expect("store a translation");
+            common::translate(&app.db, item, "it", "Tradotto", serde_json::json!({})).await;
         }
         let stored = |item: Uuid| async move {
             stored_tenant(
                 app,
-                "SELECT tenant_id FROM item_translation WHERE item_id = $1",
+                "SELECT tenant_id FROM item WHERE kind = 8 AND host_id = $1",
                 item,
             )
             .await
@@ -10889,6 +10973,15 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/content/{item}/translate"),
     ("GET", "/admin/content/{item}/translate/it"),
     ("POST", "/admin/content/{item}/translate/it/delete"),
+    ("GET", "/admin/content/{item}/translate/it/delete-for-good"),
+    ("POST", "/admin/content/{item}/translate/it/delete-for-good"),
+    ("POST", "/admin/content/{item}/translate/it/revert/{rev}"),
+    ("GET", "/admin/content/{item}/translate/it/revisions"),
+    (
+        "GET",
+        "/admin/content/{item}/translate/it/revisions/compare?from={rev}&to={rev}",
+    ),
+    ("GET", "/admin/content/{item}/translate/it/revisions/{rev}"),
     ("GET", "/admin/extend"),
     ("GET", "/admin/extend/overview"),
     ("GET", "/admin/gather"),
@@ -11100,6 +11193,8 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/user/linked-accounts"),
     ("GET", "/user/login"),
     ("POST", "/user/login/json"),
+    ("GET", "/user/login/verify"),
+    ("POST", "/user/login/verify"),
     ("POST", "/user/mail/resubscribe"),
     ("GET", "/user/mail/unsubscribe/bg4j-missing-token"),
     ("GET", "/user/passkeys"),
@@ -11123,6 +11218,10 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/user/sessions/{none}/rename"),
     ("POST", "/user/sessions/{none}/revoke"),
     ("GET", "/user/tokens"),
+    ("GET", "/user/two-factor"),
+    ("POST", "/user/two-factor/confirm"),
+    ("POST", "/user/two-factor/remove"),
+    ("POST", "/user/two-factor/setup"),
     ("GET", "/user/verify-email/bg4j-missing-token"),
     ("GET", "/user/verify/bg4j-missing-token"),
     ("POST", "/user/webauthn/login/finish"),
@@ -11200,6 +11299,7 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("POST", "/admin/people/{none}/delete"),
     ("POST", "/admin/people/{none}/edit"),
     ("POST", "/admin/people/{none}/password-reset"),
+    ("POST", "/admin/people/{none}/second-factor/reset"),
     ("POST", "/admin/people/{none}/unlock"),
     ("POST", "/admin/preferences"),
     ("POST", "/admin/recovery"),
@@ -12667,7 +12767,7 @@ const SITE_TABLE_CHECKSUMS: &[&str] = &[
     "SELECT 'url_alias', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM url_alias t WHERE tenant_id = $1",
     "SELECT 'menu', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.name), '')) FROM menu t WHERE tenant_id = $1",
     "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM menu_link t WHERE tenant_id = $1",
-    "SELECT 'tile', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile t WHERE tenant_id = $1",
+    "SELECT 'tile_placement', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile_placement t WHERE tenant_id = $1",
     "SELECT 'file_managed', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM file_managed t WHERE tenant_id = $1",
     "SELECT 'gather_query', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.query_id), '')) FROM gather_query t WHERE tenant_id = $1",
     "SELECT 'site_item_type', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.type), '')) FROM site_item_type t WHERE tenant_id = $1",
@@ -12806,8 +12906,8 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
                 "config": {"body": "BG43a"}, "visibility": {}, "weight": 0, "status": 1,
                 "plugin": "core", "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
             key: tile.to_string(),
-            stored: "SELECT tenant_id FROM tile WHERE id::text = $1",
-            remove: &["DELETE FROM tile WHERE id::text = $1"],
+            stored: "SELECT tenant_id FROM tile_placement WHERE id::text = $1",
+            remove: &["DELETE FROM item WHERE id::text = $1"],
         },
         ConfigRow {
             file: format!("menu_link.{link}.yml"),
@@ -12984,7 +13084,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         // menus and the tiles that draw them.
         let made_with: std::collections::BTreeSet<String> = sqlx::query_scalar(
             "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
-             UNION ALL SELECT 'tile.' || id || '.yml' FROM tile \
+             UNION ALL SELECT 'tile.' || id || '.yml' FROM tile_placement \
              WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid",
         )
         .bind(tenant_a)
@@ -13408,7 +13508,7 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         let menu: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM tile WHERE tenant_id = $1)",
+                  + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1)",
         )
         .bind(tenant_a)
         .fetch_one(&app.db)
@@ -13458,7 +13558,7 @@ fn an_in_process_content_import_for_a_site_writes_only_its_rows() {
         let mut failures = Vec::new();
         for (sql, id) in [
             ("SELECT tenant_id FROM item WHERE id = $1", item),
-            ("SELECT tenant_id FROM tile WHERE id = $1", tile),
+            ("SELECT tenant_id FROM tile_placement WHERE id = $1", tile),
         ] {
             let stored = stored_tenant(app, sql, id).await;
             if stored != Some(tenant_a) {
@@ -13603,54 +13703,60 @@ static MAIL_APP: std::sync::OnceLock<MailFixture> = std::sync::OnceLock::new();
 static MAIL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A host mode app that mails through a sink, with the mail plugin installed
-/// (a catalogue plugin is `required` by default: it runs on every blog).
+/// (a catalogue plugin is `required` by default: it runs on every blog). Its
+/// row is put back once the app is built; a test that needs it there takes it
+/// with [`hold_mail_plugin`].
 fn mail_fixture() -> &'static MailFixture {
     MAIL_APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
-            handle.block_on(async {
-                trovato_test_utils::env::load_dotenv();
-                let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-                common::ensure_database_migrated(&database_url).await;
-                let pool = sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(2)
-                    .connect(&database_url)
-                    .await
-                    .expect("connect for fixture setup");
-                trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
-                    .await
-                    .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
-                pool.close().await;
-                let sink = SmtpSink::start().await;
-                let port = sink.port;
-                let app = TestApp::with_config(move |config| {
-                    config.runtime.tenant_resolution = TenantResolution::Host;
-                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
-                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
-                    if std::env::var_os("PLUGINS_DIR").is_none() {
-                        config.plugins_dirs = vec![common::project_root().join("plugins")];
+            handle.block_on(common::plugin_turns::in_plugin_status_turns_put_back(
+                &[MAIL_PLUGIN],
+                async {
+                    trovato_test_utils::env::load_dotenv();
+                    let database_url =
+                        std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+                    common::ensure_database_migrated(&database_url).await;
+                    let pool = sqlx::postgres::PgPoolOptions::new()
+                        .max_connections(2)
+                        .connect(&database_url)
+                        .await
+                        .expect("connect for fixture setup");
+                    trovato_kernel::plugin::status::install_plugin(&pool, MAIL_PLUGIN, "0.107.0")
+                        .await
+                        .unwrap_or_else(|e| panic!("failed to install '{MAIL_PLUGIN}': {e:#}"));
+                    pool.close().await;
+                    let sink = SmtpSink::start().await;
+                    let port = sink.port;
+                    let app = TestApp::with_config(move |config| {
+                        config.runtime.tenant_resolution = TenantResolution::Host;
+                        config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                        config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                        if std::env::var_os("PLUGINS_DIR").is_none() {
+                            config.plugins_dirs = vec![common::project_root().join("plugins")];
+                        }
+                        // Beside the other apps of this file in two processes at once,
+                        // a small pool keeps the database under its connection limit.
+                        config.database_max_connections = 3;
+                        config.smtp_host = Some("127.0.0.1".to_string());
+                        config.smtp_port = port;
+                        config.smtp_encryption = "none".to_string();
+                        config.smtp_from_email = "no-reply@bg39.example.test".to_string();
+                        // A public address, so account mail is sent on a blog's host.
+                        config.site_url = format!("http://{NETWORK_HOST}");
+                        config.runtime.site_url = format!("http://{NETWORK_HOST}");
+                    })
+                    .await;
+                    let network_name = trovato_kernel::models::SiteConfig::site_name(&app.db)
+                        .await
+                        .expect("the network's name");
+                    MailFixture {
+                        app,
+                        sink,
+                        network_name,
                     }
-                    // Beside the other apps of this file in two processes at once,
-                    // a small pool keeps the database under its connection limit.
-                    config.database_max_connections = 3;
-                    config.smtp_host = Some("127.0.0.1".to_string());
-                    config.smtp_port = port;
-                    config.smtp_encryption = "none".to_string();
-                    config.smtp_from_email = "no-reply@bg39.example.test".to_string();
-                    // A public address, so account mail is sent on a blog's host.
-                    config.site_url = format!("http://{NETWORK_HOST}");
-                    config.runtime.site_url = format!("http://{NETWORK_HOST}");
-                })
-                .await;
-                let network_name = trovato_kernel::models::SiteConfig::site_name(&app.db)
-                    .await
-                    .expect("the network's name");
-                MailFixture {
-                    app,
-                    sink,
-                    network_name,
-                }
-            })
+                },
+            ))
         })
         .join()
         .expect("mail fixture init thread panicked")
@@ -13658,10 +13764,13 @@ fn mail_fixture() -> &'static MailFixture {
 }
 
 /// Hold the mail plugin's catalogue row against every other process for the
-/// whole test: install it (it may have been removed or disabled by a copy of
-/// this binary that finished first) and put the row back as found at the end.
+/// whole test: install it ([`mail_fixture`] and every other target that uses
+/// the plugin leave it as they found it, or off) and put the row back as found
+/// at the end.
 async fn hold_mail_plugin(db: &sqlx::PgPool) {
-    common::hold_across_processes(db, "tenant_isolation_test:mail_plugin").await;
+    common::plugin_turns::plugin_status_turn(MAIL_PLUGIN)
+        .hold()
+        .await;
     let prior: Option<(i16,)> = sqlx::query_as("SELECT status FROM plugin_status WHERE name = $1")
         .bind(MAIL_PLUGIN)
         .fetch_optional(db)
@@ -15249,8 +15358,9 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         // B's export holds exactly B's items: the starter set's two and,
         // where the media types are installed, the one media item that owns
         // B's copy of the starter file (BG15 part 2a), each remapped into C.
+        // Its tiles are items too, in files of their own.
         let b_items: std::collections::BTreeSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1")
+            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind <> 6")
                 .bind(tenant_b)
                 .fetch_all(&app.db)
                 .await

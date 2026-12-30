@@ -76,15 +76,14 @@ async fn fixture(app: &TestApp) -> (String, Uuid, String) {
     let tag = Uuid::now_v7().simple().to_string();
     let original = format!("Original {tag}");
     let item = create_item(app, &original).await;
-    sqlx::query(
-        "INSERT INTO item_translation (item_id, language, title, fields) \
-         VALUES ($1, 'it', $2, '{\"field_note\": \"tradotto\"}'::jsonb)",
+    common::translate(
+        &app.db,
+        item,
+        "it",
+        &format!("Tradotto {tag}"),
+        serde_json::json!({"field_note": "tradotto"}),
     )
-    .bind(item)
-    .bind(format!("Tradotto {tag}"))
-    .execute(&app.db)
-    .await
-    .expect("record translation");
+    .await;
 
     let name = format!("transadmin_{tag}");
     let cookies = app
@@ -164,9 +163,9 @@ fn the_translation_page_renders_an_existing_and_a_missing_translation() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "missing translation: {html}");
-        // The language code is a placeholder in one translatable sentence
-        // since B199, no longer set in <code> mid-sentence.
-        assert!(html.contains("This item has no he translation yet."));
+        // The language is a placeholder in one translatable sentence since
+        // B199, and its name rather than its code since BG167d.
+        assert!(html.contains("This item has no Hebrew translation yet."));
     });
 }
 

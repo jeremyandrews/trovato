@@ -14,6 +14,7 @@ use tower_sessions::Session;
 use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
+use crate::content::translation_history::told_together;
 use crate::content::{FieldMode, ItemRevisions, RevisionAccess, RevisionSelection};
 use crate::error::AppError;
 use crate::form::FormElement;
@@ -29,7 +30,7 @@ use super::helpers::{PageId, html_escape};
 /// The revision list's one revert form. Each row's Revert button joins it
 /// through its `form` attribute and posts to its own revision's address with
 /// `formaction`, so the list builds one form however long the history is.
-const REVERT_FORM_ID: &str = "revision_revert_form";
+pub(super) const REVERT_FORM_ID: &str = "revision_revert_form";
 
 /// The revision list's compare form, a GET form. The rows' From and To radio
 /// buttons and the Compare button join it through their `form` attribute.
@@ -632,6 +633,26 @@ async fn own_address(
     }
 }
 
+/// Where the page of translation `id` is, for a `viewer` who may see it: its
+/// original's, in its language. `None` for anything else, a translation too that
+/// they may not see, whose original is no content and so has no page here, or
+/// whose language the site does not have now.
+async fn translation_address(state: &AppState, viewer: &UserContext, id: Uuid) -> Option<String> {
+    let shown = state.items().translation_shown_at(id, viewer).await;
+    let (original, language) = shown
+        .inspect_err(
+            |e| tracing::warn!(item_id = %id, error = %e, "a translation could not be read"),
+        )
+        .ok()??;
+    if original.kind != crate::content::kind::CONTENT_CODE
+        || original.stage_id != LIVE_STAGE_ID
+        || !state.known_languages().contains(&language)
+    {
+        return None;
+    }
+    Some(super::helpers::item_path_in(state, original.id, &language).await)
+}
+
 /// A permanent redirect to `address`.
 fn moved_to(address: String) -> Response {
     (
@@ -645,7 +666,7 @@ fn moved_to(address: String) -> Response {
 ///
 /// `/item/{id}` is content's address. An item of another kind answers 404, or
 /// redirects to its own address when it has one the viewer may open
-/// ([`own_address`]).
+/// ([`own_address`], [`translation_address`]).
 async fn view_item(
     State(state): State<AppState>,
     Extension(lang): Extension<ResolvedLanguage>,
@@ -679,8 +700,13 @@ async fn view_item(
                 )),
             };
         }
-        Ok(Some(item)) => state.items().view_loaded(item, &user).await,
-        Ok(None) => Ok(None),
+        Ok(Some(item)) => Box::pin(state.items().view_loaded(item, &user)).await,
+        // In a box: a rare answer that would otherwise take room on the stack
+        // of every page.
+        Ok(None) => match Box::pin(translation_address(&state, &user, id)).await {
+            Some(address) => return Ok(moved_to(address)),
+            None => Ok(None),
+        },
         Err(e) => Err(e),
     };
     let (mut item, render_outputs) = match viewed {
@@ -786,16 +812,26 @@ async fn view_item(
     // viewer may fetch, under the rule `/files/{path}` applies, in a fixed
     // number of statements. The rendered fields, `referenced_files` and
     // `referenced_items` all read it.
-    let page = resolve_page(&state, &user, &item.fields, &content_type_fields).await;
+    // Its media likewise, read once from the stage the page reads.
+    let page = Box::pin(resolve_page(
+        &state,
+        &user,
+        Some(item.id),
+        &item.fields,
+        &content_type_fields,
+        stage.as_slice(),
+    ))
+    .await;
 
-    // Render fields through filter pipeline
+    // Render fields through filter pipeline. Boxed, as the files above: each is
+    // a large future, which held in this one takes its size from every page.
     // The item's fields through the display plan and the `full` lens.
     let crate::display::load::Rendered {
         tree: display,
         stylesheets: page_stylesheets,
         scripts: page_scripts,
         page_root,
-    } = crate::display::load::render(
+    } = Box::pin(crate::display::load::render(
         &state,
         &user,
         crate::display::load::Request {
@@ -811,7 +847,7 @@ async fn view_item(
             changed: Some(item.changed),
         },
         &page,
-    )
+    ))
     .await;
     let mut children_html = display.lens.html();
 
@@ -1117,8 +1153,14 @@ async fn view_item(
     }
     context.insert("available_translations", &translations);
 
-    super::helpers::inject_site_context_for(&state, &session, &user, &mut context, &item_path)
-        .await;
+    Box::pin(super::helpers::inject_site_context_for(
+        &state,
+        &session,
+        &user,
+        &mut context,
+        &item_path,
+    ))
+    .await;
 
     // The breadcrumb trail, walked from the address the item was asked at, or
     // from its canonical address when that was `/item/{uuid}` (so the item
@@ -1183,7 +1225,7 @@ async fn view_item(
     let item_html = format!("{launchers}{item_html}");
 
     // The comment thread, under the item. Empty when comments are disabled.
-    let comments_html = super::comment::render_thread(
+    let comments_html = Box::pin(super::comment::render_thread(
         &state,
         &session,
         &item,
@@ -1191,7 +1233,7 @@ async fn view_item(
         &canonical_path,
         query.comment.as_deref(),
         thread_place,
-    )
+    ))
     .await;
     let item_html = format!("{item_html}{comments_html}");
 
@@ -1217,7 +1259,15 @@ pub(crate) async fn render_item_fields(
     viewer: &UserContext,
     request: crate::display::load::Request<'_>,
 ) -> crate::display::load::Rendered {
-    let page = resolve_page(state, viewer, request.fields, request.definitions).await;
+    let page = resolve_page(
+        state,
+        viewer,
+        request.id,
+        request.fields,
+        request.definitions,
+        request.stage.as_slice(),
+    )
+    .await;
     crate::display::load::render(state, viewer, request, &page).await
 }
 
@@ -1243,10 +1293,14 @@ pub(crate) type ReferencedItems = std::collections::HashMap<String, Vec<serde_js
 #[derive(Debug, Default)]
 pub(crate) struct PageResolution {
     /// Every file the page may show the viewer: its own File fields' files
-    /// and its referenced items' files.
+    /// and its referenced items' files; and every media item its Media fields
+    /// and theirs name that the viewer may see, by the media item's id
+    /// ([`crate::content::ItemService::media_for_rows`]).
     pub files: PageFiles,
     /// The `referenced_items` the template reads.
     pub references: ReferencedItems,
+    /// What the page's one read of its media looked for.
+    pub media: crate::content::media_load::PageMedia,
 }
 
 /// Resolve what `fields` point at for `viewer` ([`PageResolution`]), in a
@@ -1261,7 +1315,12 @@ pub(crate) struct PageResolution {
 ///   resolve together in one lookup through the rule `/files/{path}` applies
 ///   ([`crate::content::ItemService::servable_files_by_id`]): a file the
 ///   viewer may not be served is left out, for a referenced item exactly as
-///   for the page's own fields.
+///   for the page's own fields;
+/// - the media items of the page's Media fields and of those items' resolve
+///   together in one statement ([`crate::content::ItemService::media_for_rows`]).
+///
+/// `id` is the page's own item, `None` when it is not saved; `stages` the stages
+/// the page reads its media from, none for Live alone.
 ///
 /// No query is made when no such field has a value. A failed lookup is
 /// logged and resolves nothing, so the page renders without it rather than
@@ -1269,8 +1328,10 @@ pub(crate) struct PageResolution {
 pub(crate) async fn resolve_page(
     state: &AppState,
     viewer: &UserContext,
+    id: Option<Uuid>,
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
+    stages: &[Uuid],
 ) -> PageResolution {
     // The stored ids of each RecordReference field, in field order.
     let reference_fields: Vec<(String, Vec<Uuid>)> = content_type_fields
@@ -1344,7 +1405,7 @@ pub(crate) async fn resolve_page(
     }
     file_ids.sort();
     file_ids.dedup();
-    let files = if file_ids.is_empty() {
+    let mut files = if file_ids.is_empty() {
         PageFiles::new()
     } else {
         let storage = state.files().storage();
@@ -1357,6 +1418,21 @@ pub(crate) async fn resolve_page(
                 PageFiles::new()
             })
     };
+
+    // One more for every media item they name.
+    let mut media_ids: Vec<Uuid> =
+        crate::content::media_field::ids_in(fields, content_type_fields).collect();
+    for item in referenced.values() {
+        media_ids.extend(crate::content::media_field::ids_in(
+            &item.fields,
+            &definitions[&item.item_type],
+        ));
+    }
+    let shown_on: Vec<Uuid> = id.into_iter().chain(referenced.keys().copied()).collect();
+    let mut media = crate::content::media_load::PageMedia::on(stages);
+    media
+        .read(state, viewer, media_ids, &shown_on, &mut files)
+        .await;
 
     // Each viewable target's entry, built once however often it is named.
     let entries: std::collections::HashMap<Uuid, serde_json::Value> = referenced
@@ -1379,12 +1455,17 @@ pub(crate) async fn resolve_page(
         })
         .collect();
 
-    PageResolution { files, references }
+    PageResolution {
+        files,
+        references,
+        media,
+    }
 }
 
 /// One referenced item as the template reads it (see [`ReferencedItems`]):
 /// `{id, title, type, url, files, image, caption, credit}`, its files those of `files` its own
-/// File fields name, in field order.
+/// File and Media fields name, in field order. A media item keeps the alt text
+/// it has: none says its image is decorative.
 fn referenced_item_entry(
     item: &crate::models::Item,
     definitions: &[trovato_sdk::types::FieldDefinition],
@@ -1403,10 +1484,18 @@ fn referenced_item_entry(
         .filter(|a| !a.is_empty());
     let entries: Vec<serde_json::Value> = definitions
         .iter()
-        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
-        .flat_map(|d| crate::content::file_refs::file_field_ids(item.fields.get(&d.field_name)))
-        .filter_map(|id| files.get(&id).cloned())
-        .map(|mut file| {
+        .filter(|d| draws_files(d))
+        .flat_map(|d| {
+            let own_alt = crate::content::media_field::is_media_field(d);
+            crate::content::file_refs::file_field_ids(item.fields.get(&d.field_name))
+                .into_iter()
+                .map(move |id| (id, own_alt))
+        })
+        .filter_map(|(id, own_alt)| Some((files.get(&id).cloned()?, own_alt)))
+        .map(|(mut file, own_alt)| {
+            if own_alt {
+                return file;
+            }
             let file_alt = file
                 .get("alt")
                 .and_then(|v| v.as_str())
@@ -1461,7 +1550,14 @@ fn referenced_item_entry(
     })
 }
 
-/// The File field values of `fields` as a template reads them
+/// Whether `field` names what a page's files hold: a File field's files, or a
+/// Media field's media items.
+fn draws_files(field: &trovato_sdk::types::FieldDefinition) -> bool {
+    crate::content::file_refs::is_file_field(field)
+        || crate::content::media_field::is_media_field(field)
+}
+
+/// The File and Media field values of `fields` as a template reads them
 /// (`referenced_files`): keyed by field name, each the field's servable files
 /// from `files`, in the field's order. A field with none is left out.
 fn files_by_field(
@@ -1471,7 +1567,7 @@ fn files_by_field(
 ) -> std::collections::HashMap<String, Vec<serde_json::Value>> {
     content_type_fields
         .iter()
-        .filter(|d| matches!(d.field_type, trovato_sdk::types::FieldType::File))
+        .filter(|d| draws_files(d))
         .filter_map(|d| {
             let entries: Vec<serde_json::Value> =
                 crate::content::file_refs::file_field_ids(fields.get(&d.field_name))
@@ -1618,6 +1714,7 @@ async fn item_form_page(
         item,
         &action,
         extra,
+        posted,
         preview_html.is_some(),
     )
     .await
@@ -1911,8 +2008,11 @@ async fn create_item(
         "moderation_state": request.moderation_state,
         "comment_mode": request.comment_mode,
         "retention_days": retention,
+        // The address, written with the item; none (or an empty box) leaves
+        // the type's automatic one.
+        "url_alias": request.url_alias,
     });
-    let item = super::web_tool::run_for(
+    let saved = super::web_tool::run_for(
         &state,
         user.id,
         token.as_ref().map(|t| &t.0),
@@ -1920,16 +2020,37 @@ async fn create_item(
         created,
     )
     .await
-    .map_err(|e| super::web_tool::app_error(&e))
-    .and_then(|output| {
-        super::web_tool::item_of(output).map_err(|e| super::web_tool::app_error(&e))
-    })?;
+    .and_then(super::web_tool::item_of);
+    let item = match saved {
+        Ok(item) => item,
+        // A value refused (an address another item holds, a field's check)
+        // comes back on the form, beside the field it names; a write gate
+        // stays the 403 it is on every write.
+        Err(e) => {
+            if let (Some(posted), true, Some(errors)) = (
+                request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
+                super::web_tool::form_errors(&e),
+            ) {
+                return item_form_page(
+                    &state,
+                    &session,
+                    &user,
+                    &content_type,
+                    None,
+                    Some(posted),
+                    &errors,
+                    None,
+                )
+                .await;
+            }
+            return Err(super::web_tool::app_error(&e));
+        }
+    };
 
     if let Some(posted) = request.posted.as_ref() {
         super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
     }
-    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true, false)
-        .await;
 
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
@@ -1947,6 +2068,7 @@ async fn create_item(
     // client gets the item as JSON, as it always has.
     if request.posted.is_some() {
         super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
+        super::item_form::flash_hidden_media(&state, &session, &user, &item).await;
         return Ok(saved_landing(
             &state,
             &session,
@@ -1974,7 +2096,7 @@ const LOCK_ENTITY: &str = "item";
 fn edit_locks(state: &AppState) -> Option<&crate::services::content_lock::ContentLockService> {
     state
         .content_lock()
-        .filter(|_| state.is_plugin_enabled("trovato_content_locking"))
+        .filter(|_| state.is_plugin_enabled(crate::plugin::names::CONTENT_LOCKING))
         .map(AsRef::as_ref)
 }
 
@@ -2220,7 +2342,6 @@ async fn update_item(
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
-    let row_stage = stored.stage_id;
 
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is. The edit decision comes before the form
@@ -2282,9 +2403,6 @@ async fn update_item(
         return Err(refusal);
     }
 
-    // Naming the stage the item is already on is no move (the service clears
-    // it), so it does not make a stage save a Live one here either.
-    let moves = stage_id.is_some_and(|to| to != row_stage);
     // The retention window is on the item row, so a stage's own edit of a Live
     // item leaves it: the tool refuses a different one from a stage. An empty
     // box clears it, which the tool spells 0.
@@ -2304,6 +2422,9 @@ async fn update_item(
         "moderation_state": request.moderation_state,
         "comment_mode": request.comment_mode,
         "retention_days": requested_retention.map(|days| days.unwrap_or(0)),
+        // The address, on the stage only for a save in one: an empty box
+        // removes it there, and Live's stays until the stage is published.
+        "url_alias": request.url_alias,
     });
     match super::web_tool::run_for(
         &state,
@@ -2317,21 +2438,6 @@ async fn update_item(
     {
         Ok(item) => {
             release_edit_lock(&state, &user, id).await;
-            // A stage revision's item carries the stage, so the alias and a
-            // new menu link are written on the stage, never on Live.
-            let staged_revision = stage.is_some()
-                && !moves
-                && Some(row_stage) != stage
-                && Some(item.stage_id) == stage;
-            super::item_form::apply_url_alias(
-                &state,
-                &item,
-                request.url_alias.as_deref(),
-                false,
-                staged_revision,
-            )
-            .await;
-
             if let Some(posted) = request.posted.as_ref() {
                 super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
             }
@@ -2352,6 +2458,7 @@ async fn update_item(
                 && let Some(content_type) = state.content_types().get(&item.item_type)
             {
                 super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
+                super::item_form::flash_hidden_media(&state, &session, &user, &item).await;
                 return Ok(saved_landing(
                     &state,
                     &session,
@@ -2388,7 +2495,30 @@ async fn update_item(
                 Err(AppError::not_found_id("item", id))
             }
         }
-        Err(e) => Err(super::web_tool::app_error(&e)),
+        Err(e) => {
+            // A value refused (an address another item holds, a field's
+            // check) comes back on the form, beside the field it names; a
+            // write gate stays the 403 it is on every write.
+            if let (Some(posted), true, Some(errors), Some(content_type)) = (
+                request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
+                super::web_tool::form_errors(&e),
+                state.content_types().get(&stored.item_type),
+            ) {
+                return item_form_page(
+                    &state,
+                    &session,
+                    &user,
+                    &content_type,
+                    Some(&stored),
+                    Some(posted),
+                    &errors,
+                    None,
+                )
+                .await;
+            }
+            Err(super::web_tool::app_error(&e))
+        }
     }
 }
 
@@ -2639,6 +2769,106 @@ async fn delete_item_confirmed(
     }
 }
 
+/// Whose versions a revision page shows: an item's own, or one language's of it
+/// (`routes::admin_translation`). The pages are the same; the addresses and some
+/// of the words are not.
+pub(super) struct History {
+    /// The item, or the one that is translated.
+    pub item: crate::models::Item,
+    /// The versions the page asked for, cut to the fields the viewer may see.
+    pub revisions: Vec<crate::models::ItemRevision>,
+    /// The version that is current.
+    pub current: Option<Uuid>,
+    /// The draft of a language that waits beside it.
+    pub waiting: Option<Uuid>,
+    /// Where the pages are: the list is at `{base}/revisions`.
+    pub base: String,
+    /// The language whose versions they are, by its code and its name.
+    pub language: Option<(String, String)>,
+}
+
+impl From<ItemRevisions> for History {
+    fn from(ItemRevisions { item, revisions }: ItemRevisions) -> Self {
+        Self {
+            current: item.current_revision_id,
+            waiting: None,
+            base: format!("/item/{}", item.id),
+            item,
+            revisions,
+            language: None,
+        }
+    }
+}
+
+impl History {
+    /// What every revision template needs, for the page at `path`.
+    fn context(&self, path: &str) -> tera::Context {
+        let mut context = tera::Context::new();
+        context.insert("path", path);
+        context.insert("base", &self.base);
+        context.insert("item_id", &self.item.id);
+        context.insert("item_title", &self.item.title);
+        context.insert(
+            "item_has_page",
+            &(self.item.kind == crate::content::kind::CONTENT_CODE),
+        );
+        if let Some((_, name)) = &self.language {
+            context.insert("language_name", name);
+        }
+        context
+    }
+
+    /// The item's type's moderation workflow, which is its translations' too;
+    /// `None` on a type that is not moderated.
+    async fn workflow(
+        &self,
+        state: &AppState,
+    ) -> Option<crate::content::moderation::ModerationWorkflow> {
+        state
+            .items()
+            .moderation_workflow(&self.item.item_type)
+            .await
+    }
+
+    /// Revision `revision` as the templates show it. On a type without a workflow
+    /// one of a language that is not published is a draft, or was made by taking
+    /// the language off the site
+    /// ([`crate::content::translation_drafts::is_draft_state`]).
+    fn summary(
+        &self,
+        revision: &crate::models::ItemRevision,
+        authors: &std::collections::HashMap<Uuid, String>,
+        workflow: Option<&crate::content::moderation::ModerationWorkflow>,
+    ) -> serde_json::Value {
+        let mut summary = revision_summary(revision, authors, self.current, workflow);
+        if self.language.is_some() && revision.status != 1 {
+            let state = revision.moderation_state.as_deref();
+            let draft = crate::content::translation_drafts::is_draft_state(workflow, state);
+            summary["off_site"] = match workflow {
+                Some(_) => state.is_none().into(),
+                None => (!draft).into(),
+            };
+            if workflow.is_none() && draft {
+                summary["state"] = "Draft".into();
+            }
+        }
+        summary["waits"] = serde_json::json!(self.waiting == Some(revision.id));
+        summary
+    }
+}
+
+/// What a revision list offers and says beside the versions.
+#[derive(Default)]
+pub(super) struct Offers {
+    /// Whether the viewer may go back to a version.
+    pub revert: bool,
+    /// Whether the viewer may delete one.
+    pub delete: bool,
+    /// What a row says of going back to its version, by version: keys of the
+    /// row in the template.
+    pub notes: std::collections::HashMap<Uuid, serde_json::Value>,
+}
+
 /// Load an item and the revisions a revision page asks for, as the session's
 /// user, or the response that refuses them.
 ///
@@ -2748,61 +2978,115 @@ async fn list_revisions(
     session: Session,
     PageId(id): PageId<Uuid>,
 ) -> Response {
-    let ItemRevisions { item, revisions } =
-        match revisions_for_session(&state, &session, id, RevisionSelection::All).await {
-            Ok(loaded) => loaded,
-            Err(refusal) => return refusal,
-        };
-
-    let authors = revision_authors(&state, &revisions).await;
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
-    let mut rev_data: Vec<serde_json::Value> = revisions
-        .iter()
-        .map(|rev| revision_summary(rev, &authors, item.current_revision_id, workflow.as_ref()))
-        .collect();
-    for (row, (n, of)) in rev_data.iter_mut().zip(same_second_places(&revisions)) {
-        if of > 1 {
-            row["same_second"] = serde_json::json!({ "n": n.to_string(), "of": of.to_string() });
-        }
-    }
+    let loaded = match revisions_for_session(&state, &session, id, RevisionSelection::All).await {
+        Ok(loaded) => loaded,
+        Err(refusal) => return refusal,
+    };
 
     // What each row offers. A revert is an edit of the item; a delete needs
     // `delete revisions` and delete access. The submit decides both again.
     let viewer = get_user_context(&session, &state).await;
-    let may_revert = state
-        .items()
-        .check_access(&item, "edit", &viewer)
-        .await
-        .unwrap_or(false);
-    let may_delete = state
-        .items()
-        .may_delete_revisions(&item, &viewer)
-        .await
-        .unwrap_or(false);
+    let mut offers = Offers {
+        revert: state
+            .items()
+            .check_access(&loaded.item, "edit", &viewer)
+            .await
+            .unwrap_or(false),
+        delete: state
+            .items()
+            .may_delete_revisions(&loaded.item, &viewer)
+            .await
+            .unwrap_or(false),
+        ..Default::default()
+    };
+    // Going back changes what is the same in every language, so a row says
+    // which other languages it would change.
+    if offers.revert {
+        let changes = state
+            .items()
+            .languages_changed_by_revert(&loaded.item, &loaded.revisions, &viewer)
+            .await;
+        match changes {
+            Ok(changes) if changes.is_empty() => {}
+            Ok(changes) => {
+                let names = crate::models::Language::names(state.db()).await;
+                let definitions = state.items().field_definitions(&loaded.item.item_type);
+                offers.notes = changes
+                    .into_iter()
+                    .map(|(id, of)| {
+                        let also: Vec<_> = told_together(&of, &definitions, &names)
+                            .into_iter()
+                            .map(|(languages, fields)| {
+                                serde_json::json!({ "languages": languages, "fields": fields })
+                            })
+                            .collect();
+                        (id, serde_json::json!({ "also_changes": also }))
+                    })
+                    .collect();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, item_id = %id, "failed to compare the item's languages");
+                return super::helpers::render_server_error("Failed to load revisions");
+            }
+        }
+    }
+    history_page(&state, &session, &viewer, &loaded.into(), &offers, None).await
+}
+
+/// The list of the versions of `history`: pick two to compare, view one, and
+/// what `offers` has. `more` is for a page that shows more than the versions.
+pub(super) async fn history_page(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    history: &History,
+    offers: &Offers,
+    more: Option<tera::Context>,
+) -> Response {
+    let base = &history.base;
+    let revisions = &history.revisions;
+    let authors = revision_authors(state, revisions).await;
+    let workflow = history.workflow(state).await;
+    let mut rev_data: Vec<serde_json::Value> = revisions
+        .iter()
+        .map(|rev| history.summary(rev, &authors, workflow.as_ref()))
+        .collect();
+    for ((row, rev), (n, of)) in rev_data
+        .iter_mut()
+        .zip(revisions)
+        .zip(same_second_places(revisions))
+    {
+        if of > 1 {
+            row["same_second"] = serde_json::json!({ "n": n.to_string(), "of": of.to_string() });
+        }
+        if let Some(notes) = offers.notes.get(&rev.id).and_then(|n| n.as_object()) {
+            for (name, note) in notes {
+                row[name] = note.clone();
+            }
+        }
+    }
 
     // The revert form, when some row offers a Revert.
-    let revertible = revisions
-        .iter()
-        .any(|r| Some(r.id) != item.current_revision_id);
+    let revertible = revisions.iter().any(|r| Some(r.id) != history.current);
     // Only a signed-in viewer reaches the list; its forms are built for them.
-    let account = match super::helpers::require_login(&state, &session).await {
+    let account = match super::helpers::require_login(state, session).await {
         Ok(account) => account,
         Err(refusal) => return refusal,
     };
     let compare = crate::form::Form::new(COMPARE_FORM_ID)
         .method("get")
-        .action(format!("/item/{id}/revisions/compare"))
+        .action(format!("{base}/revisions/compare"))
         .attribute("hidden", "hidden");
-    let compare_form =
-        match super::admin_form::render(&state, &session, &account, compare, &[]).await {
-            Ok(html) => html,
-            Err(response) => return response,
-        };
-    let revert_form = if may_revert && revertible {
+    let compare_form = match super::admin_form::render(state, session, &account, compare, &[]).await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let revert_form = if offers.revert && revertible {
         let form = crate::form::Form::new(REVERT_FORM_ID)
-            .action(format!("/item/{id}/revisions"))
+            .action(format!("{base}/revisions"))
             .attribute("hidden", "hidden");
-        match super::admin_form::render(&state, &session, &account, form, &[]).await {
+        match super::admin_form::render(state, session, &account, form, &[]).await {
             Ok(html) => Some(html),
             Err(response) => return response,
         }
@@ -2810,29 +3094,19 @@ async fn list_revisions(
         None
     };
 
-    let mut context = tera::Context::new();
-    context.insert("may_revert", &may_revert);
-    context.insert("may_delete", &may_delete);
-    context.insert("path", &format!("/item/{id}/revisions"));
-    context.insert("item_id", &id);
-    context.insert("item_title", &item.title);
-    context.insert(
-        "item_has_page",
-        &(item.kind == crate::content::kind::CONTENT_CODE),
-    );
+    let mut context = history.context(&format!("{base}/revisions"));
+    context.insert("may_revert", &offers.revert);
+    context.insert("may_delete", &offers.delete);
     context.insert("revisions", &rev_data);
     context.insert("revert_form", &revert_form);
     context.insert("revert_form_id", REVERT_FORM_ID);
     context.insert("compare_form", &compare_form);
     context.insert("compare_form_id", COMPARE_FORM_ID);
+    if let Some(more) = more {
+        context.extend(more);
+    }
 
-    super::helpers::render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/revisions.html",
-        context,
-    )
-    .await
+    super::helpers::render_admin_template(state, viewer, "admin/revisions.html", context).await
 }
 
 /// Preview one past revision: its title and fields, rendered as the item page
@@ -2842,18 +3116,27 @@ async fn preview_revision(
     session: Session,
     PageId((id, rev_id)): PageId<(Uuid, Uuid)>,
 ) -> Response {
-    let ItemRevisions { item, revisions } = match revisions_for_session(
-        &state,
-        &session,
-        id,
-        RevisionSelection::Ids(&[rev_id]),
-    )
-    .await
-    {
-        Ok(loaded) => loaded,
+    let which = RevisionSelection::Ids(&[rev_id]);
+    let history: History = match revisions_for_session(&state, &session, id, which).await {
+        Ok(loaded) => loaded.into(),
         Err(refusal) => return refusal,
     };
-    let Some(revision) = revisions.first() else {
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    version_page(&state, &viewer, &history, None, None).await
+}
+
+/// One version of `history`, the first it holds, as the item page would show it.
+/// `fields` are those of the page when they are not the version's alone, and
+/// `left_behind` names what going back to it would not bring back.
+pub(super) async fn version_page(
+    state: &AppState,
+    viewer: &UserContext,
+    history: &History,
+    fields: Option<&serde_json::Value>,
+    left_behind: Option<String>,
+) -> Response {
+    let item = &history.item;
+    let Some(revision) = history.revisions.first() else {
         return super::helpers::render_not_found();
     };
 
@@ -2862,23 +3145,25 @@ async fn preview_revision(
         .get(&item.item_type)
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
-    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
     let crate::display::load::Rendered {
         tree,
         stylesheets: page_stylesheets,
         scripts: page_scripts,
         page_root,
     } = render_item_fields(
-        &state,
-        &viewer,
+        state,
+        viewer,
         crate::display::load::Request {
             id: Some(item.id),
             item_type: &item.item_type,
             title: &revision.title,
-            fields: &revision.fields,
+            fields: fields.unwrap_or(&revision.fields),
             definitions: &content_type_fields,
             lens: crate::display::lens::FULL,
-            language: &item.language,
+            language: history
+                .language
+                .as_ref()
+                .map_or(&item.language, |(code, _)| code),
             stage: None,
             created: Some(item.created),
             changed: Some(revision.created),
@@ -2886,27 +3171,21 @@ async fn preview_revision(
     )
     .await;
     let fields_html = tree.lens.html();
-    let authors = revision_authors(&state, &revisions).await;
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let authors = revision_authors(state, &history.revisions).await;
+    let workflow = history.workflow(state).await;
 
-    let mut context = tera::Context::new();
-    context.insert("path", &format!("/item/{id}/revisions/{rev_id}"));
-    context.insert("item_id", &id);
-    context.insert("item_title", &item.title);
-    context.insert(
-        "item_has_page",
-        &(item.kind == crate::content::kind::CONTENT_CODE),
-    );
+    let mut context = history.context(&format!("{}/revisions/{}", history.base, revision.id));
     context.insert(
         "revision",
-        &revision_summary(
-            revision,
-            &authors,
-            item.current_revision_id,
-            workflow.as_ref(),
-        ),
+        &history.summary(revision, &authors, workflow.as_ref()),
     );
-    context.insert("current_revision_id", &item.current_revision_id);
+    context.insert("current_revision_id", &history.current);
+    context.insert("left_behind", &left_behind);
+    // The translation form asks for the permission by name.
+    context.insert(
+        "may_open",
+        &(history.language.is_some() && viewer.can(crate::content::TRANSLATE_CONTENT)),
+    );
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),
@@ -2919,7 +3198,7 @@ async fn preview_revision(
         context.insert("page_root", page_root);
     }
 
-    super::helpers::render_admin_template(&state, &viewer, "admin/revision-preview.html", context)
+    super::helpers::render_admin_template(state, viewer, "admin/revision-preview.html", context)
         .await
 }
 
@@ -3029,6 +3308,7 @@ async fn latest_version(
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/latest"));
+    context.insert("base", &format!("/item/{id}"));
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
     context.insert(
@@ -3073,34 +3353,38 @@ async fn latest_version(
 
 /// The two revisions a compare is asked for.
 #[derive(Debug, Deserialize)]
-struct CompareQuery {
-    from: Uuid,
-    to: Uuid,
+pub(super) struct CompareQuery {
+    pub from: Uuid,
+    pub to: Uuid,
 }
 
 /// Compare two revisions of an item, field by field.
-///
-/// Computed from the two filtered `fields` snapshots by
-/// [`crate::content::revision_compare::compare_revisions`]; the older of the two
-/// is always the left side, whichever order they were picked in.
 async fn compare_revisions(
     State(state): State<AppState>,
     session: Session,
     PageId(id): PageId<Uuid>,
     Query(query): Query<CompareQuery>,
 ) -> Response {
-    let ItemRevisions { item, revisions } = match revisions_for_session(
-        &state,
-        &session,
-        id,
-        RevisionSelection::Ids(&[query.from, query.to]),
-    )
-    .await
-    {
-        Ok(loaded) => loaded,
+    let which = RevisionSelection::Ids(&[query.from, query.to]);
+    let history: History = match revisions_for_session(&state, &session, id, which).await {
+        Ok(loaded) => loaded.into(),
         Err(refusal) => return refusal,
     };
-    let [first, second] = revisions.as_slice() else {
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    comparison_page(&state, &viewer, &history).await
+}
+
+/// The comparison of the two versions `history` holds.
+///
+/// Computed from the two filtered `fields` snapshots by
+/// [`crate::content::revision_compare::compare_revisions`]; the older of the two
+/// is always the left side, whichever order they were picked in.
+pub(super) async fn comparison_page(
+    state: &AppState,
+    viewer: &UserContext,
+    history: &History,
+) -> Response {
+    let [first, second] = history.revisions.as_slice() else {
         return super::helpers::render_not_found();
     };
     let (from, to) = if (second.created, second.id) < (first.created, first.id) {
@@ -3111,7 +3395,7 @@ async fn compare_revisions(
 
     let content_type_fields = state
         .content_types()
-        .get(&item.item_type)
+        .get(&history.item.item_type)
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
     let comparison = crate::content::revision_compare::compare_revisions(
@@ -3121,40 +3405,22 @@ async fn compare_revisions(
         &to.fields,
         &content_type_fields,
     );
-    let authors = revision_authors(&state, &revisions).await;
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let authors = revision_authors(state, &history.revisions).await;
+    let workflow = history.workflow(state).await;
 
-    let mut context = tera::Context::new();
-    context.insert("path", &format!("/item/{id}/revisions/compare"));
-    context.insert("item_id", &id);
-    context.insert("item_title", &item.title);
-    context.insert(
-        "item_has_page",
-        &(item.kind == crate::content::kind::CONTENT_CODE),
-    );
-    context.insert(
-        "from",
-        &revision_summary(from, &authors, item.current_revision_id, workflow.as_ref()),
-    );
-    context.insert(
-        "to",
-        &revision_summary(to, &authors, item.current_revision_id, workflow.as_ref()),
-    );
+    let mut context = history.context(&format!("{}/revisions/compare", history.base));
+    context.insert("from", &history.summary(from, &authors, workflow.as_ref()));
+    context.insert("to", &history.summary(to, &authors, workflow.as_ref()));
     context.insert("comparison", &comparison);
 
-    super::helpers::render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/revision-compare.html",
-        context,
-    )
-    .await
+    super::helpers::render_admin_template(state, viewer, "admin/revision-compare.html", context)
+        .await
 }
 
 /// Check a submission of the revision form `form_id` from the session's
 /// user: the form pipeline's token and saved state. `Err` is the response
 /// that refuses it.
-async fn check_revision_form(
+pub(super) async fn check_revision_form(
     state: &AppState,
     session: &Session,
     user: &UserContext,
@@ -3169,7 +3435,7 @@ async fn check_revision_form(
 }
 
 /// Tell plugins a revision form's submission was saved (`tap_form_submit`).
-async fn revision_form_submitted(
+pub(super) async fn revision_form_submitted(
     state: &AppState,
     user: &UserContext,
     form_state: &crate::form::FormState,
@@ -3430,9 +3696,10 @@ async fn list_items_by_type(
 ///
 /// GET /api/v1/item/{id}?include=author
 ///
-/// A content item, or a media item to whoever may see it. A comment redirects
-/// to its own resource, a tag and a profile to their pages ([`own_address`]);
-/// any other kind is a 404.
+/// A content item, or a media or tile item to whoever may see it (a tile item
+/// to who may open the tile screens, BG15 part 13). A comment redirects to its
+/// own resource, a tag and a profile to their pages ([`own_address`]); any
+/// other kind is a 404.
 async fn get_item_api(
     State(state): State<AppState>,
     session: Session,
@@ -3452,6 +3719,7 @@ async fn get_item_api(
         .ok_or_else(|| AppError::not_found_id("item", id))?;
     if item.kind != crate::content::kind::CONTENT_CODE
         && item.kind != crate::content::kind::MEDIA_CODE
+        && item.kind != crate::content::kind::TILE_CODE
     {
         return match own_address(&state, &user, &item, ItemAddress::Json).await {
             Some(address) => Ok(moved_to(address)),
@@ -3675,6 +3943,8 @@ mod api_gate_tests {
 }
 
 #[cfg(test)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x.
+#[allow(deprecated)]
 mod tests {
     use super::{PageFiles, referenced_item_entry};
     use serde_json::json;

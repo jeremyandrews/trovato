@@ -1,0 +1,4 @@
+# Requests for static files a minute from one address: 2000 on a site as
+# installed. The same minute made 1758 (see variable.rate_limit.forms.yml).
+key: rate_limit.static
+value: "20000"

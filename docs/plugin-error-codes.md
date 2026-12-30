@@ -19,13 +19,14 @@ The authoritative source is `crates/plugin-sdk/src/host_errors.rs`.
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
 | -11 | `ERR_DDL_REJECTED` | SQL statement rejected (CREATE, DROP, ALTER, etc., or a function raw SQL may not call) | Use `execute_raw()` for DML; `query_raw()` for SELECT only; call only the [listed functions](plugin-capabilities.md#functions-raw-sql-may-call) |
-| -12 | `ERR_SQL_FAILED` | SQL execution failed (syntax, constraint, timeout) | Review query; check statement timeout (5s for plugins) |
+| -12 | `ERR_SQL_FAILED` | SQL execution failed (syntax, constraint, timeout) | Review query; check statement timeout (5s for plugins) and lock timeout (2s) |
 | -13 | `ERR_SERIALIZE_FAILED` | Result serialization to JSON failed | Kernel bug — file issue |
 | -14 | `ERR_PARAM_DESERIALIZE` | JSON parameter deserialization failed | Check parameter JSON format |
 | -15 | `ERR_INVALID_IDENTIFIER` | Invalid table or column name | Names must match `[a-zA-Z_][a-zA-Z0-9_]*` |
 | -82 | `ERR_DB_BATCH_TOO_LARGE` | `insert-many` was given more than 500 rows, `batch` more than 50 ops or a `batch` answer too large for the output buffer (rolled back), or `search-index-enqueue` more than 10,000 ids; nothing was written (added by B80; B218) | Split the batch |
 | -87 | `ERR_DB_GUARD_UNMATCHED` | A guarded `update` or `delete` of `batch` matched no row; the whole batch was rolled back (added by B491) | Treat it as "the condition no longer holds", for example a balance that is too low |
 | -88 | `ERR_DB_CONSTRAINT` | A unique or exclusion constraint refused a write of `batch`; the whole batch was rolled back (added by B491) | Treat it as "this fact was already recorded" |
+| -89 | `ERR_DB_RESULT_TOO_LARGE` | A statement returned more rows or bytes than one statement of a plugin may (10,000 rows, 16 MB, both settings), a write's `RETURNING` included; no rows are handed over and a write was rolled back (added by B365) | Read a page at a time, with a `limit` and a condition on the last key seen |
 
 An array `where` on `update` or `delete` that is empty, names an unknown op, or has an empty `in` list is `-14`, as are a `batch` that is empty or holds a malformed op, an `update` op with neither `set` nor `add`, `insert-many` rows that disagree on their columns, and a `search-index-enqueue` argument that is not a JSON array of UUIDs.
 
@@ -86,7 +87,7 @@ returns `-14` for a language the site does not have, or the item's own, and
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
-| -60 | `ERR_ITEM_ACCESS_DENIED` | The user the plugin acts for may not make this write: no `edit` or `delete` access, no `create {type} content`, a field they may not edit, or a publish change without `publish content`. Also any call made while an access decision is in progress, and, on a site's own host, a structured `db` write to a table whose rows take their item's site (`book_page`, `item_translation`, `editing_lock`, `doc_ingest_status`) that names an item the site does not hold. Never returned by a read: a denied read is `null`, like a missing item | Do the work on behalf of a user who may, or from a background context with `item_background` |
+| -60 | `ERR_ITEM_ACCESS_DENIED` | The user the plugin acts for may not make this write: no `edit` or `delete` access, no `create {type} content`, a field they may not edit, or a publish change without `publish content`; on a type with a moderation workflow, a move of the item, or of its translation, that they have no transition for. Also any call made while an access decision is in progress, and, on a site's own host, a structured `db` write to a table whose rows take their item's site (`book_page`, `editing_lock`, `doc_ingest_status`) that names an item the site does not hold. Never returned by a read: a denied read is `null`, like a missing item | Do the work on behalf of a user who may, or from a background context with `item_background` |
 | -61 | `ERR_ITEM_BACKGROUND_DENIED` | Called from cron or a queue worker without the `item_background` capability | Declare `item_background = true` in `[capabilities]` if the plugin needs kernel authority there |
 | -62 | `ERR_ITEM_NOT_FOUND` | `delete-item` was given an id that names no item | Treat as already deleted if that is what you meant |
 | -63 | `ERR_ITEM_WRITE_DEPTH` | A write made from inside item write taps nested 4 deep | A tap that writes items should not depend on a chain of other plugins' taps writing in turn |
@@ -95,6 +96,7 @@ returns `-14` for a language the site does not have, or the item's own, and
 | -67 | `ERR_ITEM_SEARCH_IDS_TOO_MANY` | `search-items` was given more than 10,000 `item_ids` to restrict the search to. Nothing was searched; the list is refused, never truncated | Search in slices, or restrict by something the search itself can narrow (`types`) |
 | -68 | `ERR_ITEM_VISIBLE_IDS_TOO_MANY` | `visible-items` was given more than 1,000 item ids. Nothing was decided; the list is refused, never truncated | Ask in slices of at most 1,000 ids |
 | -69 | `ERR_ITEM_CHANGED` | `save-item` named an `expected_revision_id` that is no longer the item's latest revision: somebody saved the item after the plugin read it. Nothing was written | Read the item again and decide again on what it says now, a few times at most: an item with a draft ahead of its published revision answers this until the draft is published or discarded |
+| -78 | `ERR_ITEM_ADDRESS_TAKEN` | `save-item` asked for an `address` that is one of the kernel's own paths or another page's address on the item's stage. Nothing was written, unless another request took it between the check and the write: then the item is saved without it | Ask for another address |
 
 ## Text Format Errors
 
@@ -118,17 +120,34 @@ read from cron or the queue without `item_background`.
 | -80 | `ERR_QUERY_INVALID` | The definition is refused: `stage_aware = false` on content, an include, `semantic_similarity`, a plugin-table base joining content, a `url` filter other than `equals` or `in`, or anything the gather validator rejects | The host log names the reason; see `docs/design/plugin-query-surface.md` |
 | -81 | `ERR_QUERY_BOUND` | More than 100 rows per call, 32 filters (grouped ones and `having` included), 8 sorts, 3 relationships, filter groups nested past 3, or more than 8 `group_by` columns or aggregates | Page with `page`, or split the query |
 
+## Vote Errors
+
+Returned by `host::cast_vote` and `host::retract_vote` (`trovato:kernel/vote`,
+added by BG172). They also return `-12` when the write fails and `-14` for a
+request that is not valid JSON.
+
+| Code | Constant | Meaning | Recovery |
+|------|----------|---------|----------|
+| -116 | `ERR_VOTE_NOT_FOUND` | No such vote kind or target, or the user may not view the target | Answer as for a missing page |
+| -117 | `ERR_VOTE_DENIED` | Not signed in, no `vote <kind>`, the user's own content, or a call from cron, a queue worker or a `tap_vote` handler | Offer the vote only where it is allowed |
+| -118 | `ERR_VOTE_INVALID` | The value or reaction does not fit the kind, or the kind takes no votes on this target | Fix the request or the kind |
+| -119 | `ERR_VOTE_RATE_LIMITED` | Over 60 casts, changes and retracts a minute | Ask the user to wait |
+
 ## Vocabulary Errors
 
-Returned by `host::create_owned_vocabulary` and `host::list_owned_vocabularies`
-(`trovato:kernel/vocabulary`, added by B108). They also return `-12` when the
+Returned by `host::create_owned_vocabulary`, `host::list_owned_vocabularies`,
+`host::find_tags` and `host::add_tag` (`trovato:kernel/vocabulary`, added by
+B108; the tag calls by BG172). They also return `-12` when the
 write or read fails and `-14` for a request that is not valid JSON.
 
 | Code | Constant | Meaning | Recovery |
 |------|----------|---------|----------|
 | -90 | `ERR_VOCABULARY_OWNER_UNDECLARED` | The owner type is not one this plugin declares under `[[vocabulary_owners]]` | Declare it in the manifest |
-| -91 | `ERR_VOCABULARY_INVALID` | The id is not a machine name of at most 32 characters, the label is empty, or the owner id is empty or longer than 255 | Fix the request |
+| -91 | `ERR_VOCABULARY_INVALID` | The id is not a machine name of at most 32 characters, the label is empty, or the owner id is empty or longer than 255. For the tag calls: over 1,000 names, an empty label or one over 255 characters, or a slug that is not lowercase letters, digits and hyphens | Fix the request |
 | -92 | `ERR_VOCABULARY_EXISTS` | A vocabulary with this id exists | Put the owner in the id, or list the owner's vocabularies first |
+| -93 | `ERR_VOCABULARY_DENIED` | The acting user may not add a tag to this vocabulary | Grant `create category terms` to the role, or offer only the tags there are |
+| -94 | `ERR_VOCABULARY_NOT_FOUND` | This site has no such vocabulary, or it is the workflow stages' | Create or import the vocabulary |
+| -115 | `ERR_VOCABULARY_TAG_EXISTS` | Another tag of the vocabulary has this slug | Choose another slug, or send none and the kernel makes a free one |
 
 ## Crypto API JWT Signing Errors
 

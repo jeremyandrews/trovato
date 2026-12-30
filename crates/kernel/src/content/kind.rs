@@ -11,8 +11,10 @@
 //! `item_kind`. Only content, the default every listing shows, is known here,
 //! as the literal `kind = 0` of [`listable_predicate`], media by name
 //! ([`MEDIA_KIND`]), whose types have a source, comment ([`COMMENT_KIND`]),
-//! whose items have a host, and menu link ([`MENU_LINK_KIND`]), whose items are
-//! in a menu.
+//! whose items have a host, tag ([`TAG_KIND`]), whose items are in a
+//! category, menu link ([`MENU_LINK_KIND`]), whose items are in a menu, tile
+//! ([`TILE_KIND`]), whose types have a renderer, and translation
+//! ([`TRANSLATION_KIND`]), whose host is the item its words are of.
 //!
 //! The predicates are literal SQL text, never a bound parameter, so a generic
 //! plan can still prove a partial index on `kind`. An explicit list of kinds
@@ -49,8 +51,25 @@ pub const COMMENT_KIND: &str = "comment";
 /// `20261231003300_item_kinds.sql` registers.
 pub const COMMENT_CODE: i16 = 1;
 
-/// The name of the tag kind: a category term, shown at its own page.
+/// The name of the tile kind (BG15 part 13), whose types name a kernel
+/// renderer ([`crate::content::tile_kind`]) and whose items are drawn in a
+/// theme's regions, never listed and never given a page.
+pub const TILE_KIND: &str = "tile";
+
+/// The code of the tile kind, as `item.kind` stores it: the row
+/// `20270101110847_tile_kind.sql` registers. The access rule decides a tile
+/// item by its own rule ([`crate::access::tile`]).
+pub const TILE_CODE: i16 = 6;
+
+/// The name of the tag kind (BG11 part 12), whose items are in a category
+/// (`item.category_id`) with their parents in `item_tag_parent`
+/// ([`crate::content::tag_kind`]), and are decided by a rule of their own
+/// ([`crate::access::tag`]).
 pub const TAG_KIND: &str = "tag";
+
+/// The code of the tag kind, as `item.kind` stores it: a row
+/// `20261231003300_item_kinds.sql` registers.
+pub const TAG_CODE: i16 = 2;
 
 /// The name of the profile kind: an account's profile, shown at `/user/{id}`.
 pub const PROFILE_KIND: &str = "profile";
@@ -63,6 +82,41 @@ pub const MENU_LINK_KIND: &str = "menu_link";
 /// The code of the menu link kind, as `item.kind` stores it: the row the
 /// `menu_link_items` migration registers.
 pub const MENU_LINK_CODE: i16 = 7;
+
+/// The code of the form kind: a form submission.
+const FORM_CODE: i16 = 3;
+
+/// The name of the translation kind (BG167): the words of another item, its
+/// host, in one language. Decided by a rule of its own
+/// ([`crate::access::translation`]).
+pub const TRANSLATION_KIND: &str = "translation";
+
+/// The code of the translation kind, as `item.kind` stores it: the row the
+/// `translation_items` migration registers.
+pub const TRANSLATION_CODE: i16 = 8;
+
+/// The machine name of the one type of the translation kind, which the
+/// `translation_items` migration makes. It has no fields of its own: a
+/// translation's fields are checked by its original's type.
+pub const TRANSLATION_TYPE: &str = "translation";
+
+/// Whether a type of the kind `name` is the kernel's own, seeded on every site
+/// and offered to no editor: its items are made on another item, in a menu or in
+/// a category, never by themselves.
+pub fn is_kernels_own(name: &str) -> bool {
+    matches!(
+        name,
+        COMMENT_KIND | TAG_KIND | MENU_LINK_KIND | TRANSLATION_KIND
+    )
+}
+
+/// Whether an item of kind `kind` can be translated. A comment and a form
+/// submission are what one person said, in the language they said it in, and a
+/// translation is not translated again. The database holds the same
+/// (`item_translation_of`).
+pub const fn translatable(kind: i16) -> bool {
+    !matches!(kind, COMMENT_CODE | FORM_CODE | TRANSLATION_CODE)
+}
 
 /// The status an item of kind `kind` gets from a stored revision's `status`.
 /// Statuses 2 and 3 are a comment's alone, and the database refuses them
@@ -92,10 +146,72 @@ pub const fn listable_predicate_qualified() -> &'static str {
     "item.kind = 0"
 }
 
+/// An item that stands on its own: not a comment and not a translation (code
+/// 8, `docs/design/translations-as-items.md`), which both belong to the item
+/// they hang on, and not a menu link, which belongs to its menu. For a
+/// statement over `item` alone that lists, counts or deletes a person's or a
+/// site's items of every other kind, or asks which of them can have a page.
+///
+/// Write this, never `kind <> 1`: `translation_guard_test` refuses that by hand.
+/// PostgreSQL proves the partial indexes that leave translations out from it.
+pub const fn standalone_predicate() -> &'static str {
+    "kind NOT IN (1, 7, 8)"
+}
+
+/// [`standalone_predicate`] for a statement that aliases `item`, or names it
+/// beside other tables (`alias` is then `item`): a name written in code, never
+/// request text.
+pub fn standalone_predicate_on(alias: &str) -> String {
+    format!("{alias}.{}", standalone_predicate())
+}
+
+/// Whether an item of kind `kind` stands on its own: [`standalone_predicate`]
+/// of a loaded row.
+pub const fn stands_alone(kind: i16) -> bool {
+    !matches!(kind, COMMENT_CODE | MENU_LINK_CODE | TRANSLATION_CODE)
+}
+
+/// Every item but a comment, translations and menu links included: for what follows a
+/// person's words wherever they are (a data export, a link rewrite), where the
+/// comments have a statement of their own.
+pub const fn not_comment_predicate() -> &'static str {
+    "kind <> 1"
+}
+
+/// [`not_comment_predicate`] for a statement that aliases `item`.
+pub fn not_comment_predicate_on(alias: &str) -> String {
+    format!("{alias}.{}", not_comment_predicate())
+}
+
+/// What a reference field can suggest by title: every item but a menu link and
+/// a translation, which no field refers to. The field's target type says which
+/// of the others.
+pub const fn referable_predicate() -> &'static str {
+    "kind NOT IN (7, 8)"
+}
+
+/// Translations only, for a statement that names its tables: the literal
+/// `item.kind = 8`, so the partial index on an item's translations applies.
+pub const fn translation_predicate_qualified() -> &'static str {
+    "item.kind = 8"
+}
+
 /// Media only, for a statement that names its tables: the literal
 /// `item.kind = 5`, never a bound parameter.
 pub const fn media_predicate_qualified() -> &'static str {
     "item.kind = 5"
+}
+
+/// Tiles only, for a statement that names its tables: the literal
+/// `item.kind = 6`, never a bound parameter.
+pub const fn tile_predicate_qualified() -> &'static str {
+    "item.kind = 6"
+}
+
+/// Comments only, for a statement that names its tables: the literal
+/// `item.kind = 1`, never a bound parameter.
+pub const fn comment_predicate_qualified() -> &'static str {
+    "item.kind = 1"
 }
 
 /// Menu links only, for a statement that names its tables: the literal
@@ -132,7 +248,10 @@ pub fn is_kind_name(name: &str) -> bool {
 /// qualified). An empty list is content only, the default of a gather. The
 /// codes come from the registry in the same statement, so a kind added as a
 /// row needs no code; names that are not [`is_kind_name`]-shaped are dropped,
-/// and a list of only such names matches nothing.
+/// and a list of only such names matches nothing. A list that does not name
+/// [`TRANSLATION_KIND`] says so in a literal too: the indexes that serve
+/// listings hold no translation, and PostgreSQL uses one only where the
+/// statement itself leaves them out.
 pub fn kinds_predicate(names: &[String]) -> String {
     if names.is_empty() {
         return listable_predicate_qualified().to_string();
@@ -145,10 +264,15 @@ pub fn kinds_predicate(names: &[String]) -> String {
     if quoted.is_empty() {
         return "1 = 0".to_string();
     }
-    format!(
+    let codes = format!(
         "item.kind IN (SELECT code FROM item_kind WHERE name IN ({}))",
         quoted.join(", ")
-    )
+    );
+    if names.iter().any(|n| n == TRANSLATION_KIND) {
+        codes
+    } else {
+        format!("item.kind <> 8 AND {codes}")
+    }
 }
 
 /// The refusal of a save in a stage, or a move to one, of an item that is not
@@ -174,14 +298,15 @@ impl std::fmt::Display for LiveOnly {
 impl std::error::Error for LiveOnly {}
 
 /// The name of the kind with this code; `None` when none is registered.
-/// Content, comments, media and menu links, whose codes the kernel knows, are answered
-/// without a statement.
+/// Content, comments, media, menu links and translations, whose codes the kernel
+/// knows, are answered without a statement.
 pub async fn name_of(pool: &PgPool, code: i16) -> Result<Option<Cow<'static, str>>> {
     let known = match code {
         CONTENT_CODE => Some(CONTENT_KIND),
         COMMENT_CODE => Some(COMMENT_KIND),
         MEDIA_CODE => Some(MEDIA_KIND),
         MENU_LINK_CODE => Some(MENU_LINK_KIND),
+        TRANSLATION_CODE => Some(TRANSLATION_KIND),
         _ => None,
     };
     if let Some(known) = known {
@@ -254,8 +379,13 @@ mod tests {
             listable_predicate().to_string(),
             listable_predicate_qualified().to_string(),
             listable_predicate_on("i"),
+            standalone_predicate().to_string(),
+            standalone_predicate_on("i"),
+            not_comment_predicate().to_string(),
+            not_comment_predicate_on("i"),
             menu_link_predicate_qualified().to_string(),
             menu_link_predicate_on("l"),
+            translation_predicate_qualified().to_string(),
             kinds_predicate(&[]),
             kinds_predicate(&names),
         ];
@@ -265,8 +395,31 @@ mod tests {
         assert_eq!(kinds_predicate(&[]), "item.kind = 0");
         assert_eq!(
             kinds_predicate(&names),
-            "item.kind IN (SELECT code FROM item_kind WHERE name IN ('form', 'tag'))"
+            "item.kind <> 8 AND \
+             item.kind IN (SELECT code FROM item_kind WHERE name IN ('form', 'tag'))"
         );
+        assert_eq!(
+            kinds_predicate(&["translation".to_string()]),
+            "item.kind IN (SELECT code FROM item_kind WHERE name IN ('translation'))"
+        );
+    }
+
+    /// What a statement and a loaded row say of each kind.
+    #[test]
+    fn what_belongs_to_an_item_or_a_menu_does_not_stand_alone() {
+        assert_eq!(standalone_predicate_on("i"), "i.kind NOT IN (1, 7, 8)");
+        assert_eq!(not_comment_predicate_on("i"), "i.kind <> 1");
+        for kind in 0..=9 {
+            assert_eq!(stands_alone(kind), !matches!(kind, 1 | 7 | 8), "{kind}");
+        }
+    }
+
+    /// What one person said, and a translation itself, are not translated.
+    #[test]
+    fn the_kinds_that_are_not_translated() {
+        for kind in 0..=9 {
+            assert_eq!(translatable(kind), !matches!(kind, 1 | 3 | 8), "{kind}");
+        }
     }
 
     #[test]

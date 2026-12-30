@@ -63,6 +63,10 @@ fi
 
 : "${DATABASE_URL:?DATABASE_URL must be set (see CONTRIBUTING.md)}"
 : "${REDIS_URL:?REDIS_URL must be set (see CONTRIBUTING.md)}"
+if ! ./scripts/ci-database-role.sh --check > /dev/null 2>&1; then
+  echo "NOTE: DATABASE_URL connects as a superuser, so a test that needs one passes here and fails in CI." >&2
+  echo "      ./scripts/ci-database-role.sh --check says why, UPGRADING.md how to change it." >&2
+fi
 if [ ! -f "$ROOT/plugins/trovato_blog/trovato_blog.wasm" ]; then
   echo "The WASM test plugins are not built. Run ./scripts/ci-build-plugins.sh once, then this." >&2
   exit 1

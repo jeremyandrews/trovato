@@ -1,0 +1,1 @@
+A plugin can cast and retract the acting user's vote on an item or a comment through the new `vote` host interface, by the rules of the REST routes: the kind, the permission, the rate limit, who may view the target and the bar on voting for one's own content. A vote cast while `tap_vote` runs is refused.

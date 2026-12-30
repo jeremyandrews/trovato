@@ -1445,14 +1445,19 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         let author = real_user(app, &made).await;
         let now = chrono::Utc::now().timestamp();
         let mut ids = Vec::new();
-        for t in &types {
+        // A comment is on an item, here one nobody but the administrator may
+        // view (a tag, which no rule opens), so it is closed to them all; the
+        // comments are made last, when there is one.
+        let mut hidden: Option<Uuid> = None;
+        let comment_last = [0, 2, 3, 4, 1].map(|kind: usize| (kind, &types[kind]));
+        for (kind, t) in comment_last {
             for status in [0_i16, 1] {
                 for by in [author, Uuid::nil()] {
                     let id = Uuid::now_v7();
                     sqlx::query(
                         "INSERT INTO item (id, type, title, status, author_id, created, changed, \
-                         stage_id, fields, promote, sticky) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, '{}'::jsonb, 0, 0)",
+                         stage_id, fields, promote, sticky, host_id) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, '{}'::jsonb, 0, 0, $8)",
                     )
                     .bind(id)
                     .bind(t)
@@ -1461,10 +1466,14 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                     .bind(by)
                     .bind(now)
                     .bind(LIVE_STAGE_ID)
+                    .bind(hidden.filter(|_| kind == 1))
                     .execute(&app.db)
                     .await
                     .expect("insert an item");
                     ids.push(id);
+                    if kind == 2 {
+                        hidden = Some(id);
+                    }
                 }
             }
         }

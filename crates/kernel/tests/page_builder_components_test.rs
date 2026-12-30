@@ -53,9 +53,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("page builder components app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("page builder components app init thread panicked")
     })
 }
 
@@ -663,7 +668,7 @@ fn each_footer_mode_saves_and_renders_its_footer() {
 
         // The sitewide tile, shown on these pages and one page with no page
         // builder content at all.
-        sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+        sqlx::query(common::tiles::REMOVE_NAMED)
             .bind(FOOTER_TILE)
             .execute(&app.db)
             .await
@@ -692,7 +697,7 @@ fn each_footer_mode_saves_and_renders_its_footer() {
         let pool = app.db.clone();
         let tile_id = tile.id;
         common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM tile WHERE id = $1")
+            sqlx::query(common::tiles::REMOVE)
                 .bind(tile_id)
                 .execute(&pool)
                 .await
@@ -1070,11 +1075,7 @@ fn a_first_translation_may_carry_the_layout_unchanged() {
         let id = create(page.clone()).await.unwrap();
         let pool = app.db.clone();
         common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .ok();
+            common::remove_translations(&pool, id).await;
         });
         let (user_id, _) =
             common::user_holding(app, "layout-translator", &["edit any content"]).await;

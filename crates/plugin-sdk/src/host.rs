@@ -256,6 +256,8 @@ unsafe extern "C" {
     fn __group_is_member(g_ptr: i32, g_len: i32) -> i32;
     #[link_name = "has-permission"]
     fn __group_has_permission(g_ptr: i32, g_len: i32, p_ptr: i32, p_len: i32) -> i32;
+    #[link_name = "allows"]
+    fn __group_allows(i_ptr: i32, i_len: i32, o_ptr: i32, o_len: i32) -> i32;
     #[link_name = "member-roles"]
     fn __group_member_roles(g_ptr: i32, g_len: i32, out_ptr: i32, out_max: i32) -> i32;
     #[link_name = "my-groups"]
@@ -283,6 +285,15 @@ unsafe extern "C" {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[link(wasm_import_module = "trovato:kernel/vote")]
+unsafe extern "C" {
+    #[link_name = "cast"]
+    fn __vote_cast(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+    #[link_name = "retract"]
+    fn __vote_retract(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+}
+
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "trovato:kernel/vocabulary")]
 unsafe extern "C" {
     #[link_name = "create-owned"]
@@ -297,6 +308,10 @@ unsafe extern "C" {
         out_ptr: i32,
         out_max_len: i32,
     ) -> i32;
+    #[link_name = "find-tags"]
+    fn __find_tags(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
+    #[link_name = "add-tag"]
+    fn __add_tag(req_ptr: i32, req_len: i32, out_ptr: i32, out_max_len: i32) -> i32;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1687,6 +1702,27 @@ pub fn group_has_permission(group_id: &str, permission: &str) -> Result<bool, i3
     if r < 0 { Err(r) } else { Ok(r == 1) }
 }
 
+/// Whether the groups an item is in, or the group it is, let the acting user
+/// `"view"`, `"update"` or `"delete"` it, by their rules alone: `true` where
+/// none governs the operation, `false` for an item that is not there. Needs the
+/// `group-api` host interface.
+///
+/// It asks no plugin, so a `tap_item_access` handler may call it, where every
+/// `item-api` call is refused: one that grants an edit by its own rule asks
+/// first whether the user may see the item at all.
+#[cfg(target_arch = "wasm32")]
+pub fn group_allows(item_id: &str, operation: &str) -> Result<bool, i32> {
+    let r = unsafe {
+        __group_allows(
+            item_id.as_ptr() as i32,
+            item_id.len() as i32,
+            operation.as_ptr() as i32,
+            operation.len() as i32,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r == 1) }
+}
+
 #[cfg(target_arch = "wasm32")]
 fn group_out(call: impl FnOnce(i32, i32) -> i32) -> Result<String, i32> {
     let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
@@ -1765,6 +1801,11 @@ pub fn group_is_member(_group_id: &str) -> Result<bool, i32> {
 /// Native stub: there is no kernel.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn group_has_permission(_group_id: &str, _permission: &str) -> Result<bool, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+/// Native stub: there is no kernel.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_allows(_item_id: &str, _operation: &str) -> Result<bool, i32> {
     Err(crate::host_errors::ERR_NO_SERVICES)
 }
 /// Native stub: there is no kernel.
@@ -1885,6 +1926,52 @@ pub fn group_directory(_type_name: &str) -> Result<String, i32> {
     Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
+/// Cast or change the acting user's vote. Needs the `vote` host interface.
+///
+/// Refused with [`ERR_VOTE_NOT_FOUND`](crate::host_errors::ERR_VOTE_NOT_FOUND),
+/// [`ERR_VOTE_DENIED`](crate::host_errors::ERR_VOTE_DENIED),
+/// [`ERR_VOTE_INVALID`](crate::host_errors::ERR_VOTE_INVALID) or
+/// [`ERR_VOTE_RATE_LIMITED`](crate::host_errors::ERR_VOTE_RATE_LIMITED).
+#[cfg(target_arch = "wasm32")]
+pub fn cast_vote(request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __vote_cast(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Retract the acting user's vote; the request's ballot is not read. Needs the
+/// `vote` host interface. Refused as [`cast_vote`] is.
+#[cfg(target_arch = "wasm32")]
+pub fn retract_vote(request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __vote_retract(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
 /// Create a vocabulary owned by one owner of a type this plugin declares
 /// under `[[vocabulary_owners]]` (B108). Needs the `vocabulary` host
 /// interface.
@@ -1928,6 +2015,59 @@ pub fn list_owned_vocabularies(
             owner_type.len() as i32,
             owner_id.as_ptr() as i32,
             owner_id.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// The tags of one vocabulary with the ids, slugs or labels `request` names,
+/// by label. Needs the `vocabulary` host interface.
+///
+/// It reaches the site's own vocabularies and those of the owners this plugin
+/// declares: any other owner's is
+/// [`ERR_VOCABULARY_OWNER_UNDECLARED`](crate::host_errors::ERR_VOCABULARY_OWNER_UNDECLARED),
+/// none at all
+/// [`ERR_VOCABULARY_NOT_FOUND`](crate::host_errors::ERR_VOCABULARY_NOT_FOUND).
+#[cfg(target_arch = "wasm32")]
+pub fn find_tags(request: &crate::types::FindTagsRequest) -> Result<Vec<crate::types::Tag>, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __find_tags(
+            json.as_ptr() as i32,
+            json.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if result < 0 {
+        return Err(result);
+    }
+    buf.truncate(result as usize);
+    serde_json::from_slice(&buf).map_err(|_| crate::host_errors::ERR_SDK_DESERIALIZE)
+}
+
+/// Add a tag to a vocabulary, as the acting user, or find the one it has under
+/// this label. Needs the `vocabulary` host interface.
+///
+/// The user needs what the add-term screen needs, else
+/// [`ERR_VOCABULARY_DENIED`](crate::host_errors::ERR_VOCABULARY_DENIED); a slug
+/// another tag has is
+/// [`ERR_VOCABULARY_TAG_EXISTS`](crate::host_errors::ERR_VOCABULARY_TAG_EXISTS).
+#[cfg(target_arch = "wasm32")]
+pub fn add_tag(request: &crate::types::AddTagRequest) -> Result<crate::types::AddedTag, i32> {
+    let json = serde_json::to_string(request).map_err(|_| crate::host_errors::ERR_SDK_SERIALIZE)?;
+    let mut buf = vec![0u8; MAX_OUTPUT_BUFFER];
+    let result = unsafe {
+        __add_tag(
+            json.as_ptr() as i32,
+            json.len() as i32,
             buf.as_mut_ptr() as i32,
             buf.len() as i32,
         )
@@ -2076,6 +2216,9 @@ pub fn variables_set(_name: &str, _value: &str) -> Result<(), i32> {
 /// Log a message through the kernel's tracing system.
 ///
 /// Valid levels: `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"`.
+///
+/// The line carries the name the kernel knows the plugin by; `plugin_name` is
+/// ignored. A message is one line, cut at 8 KB.
 #[cfg(target_arch = "wasm32")]
 pub fn log(level: &str, plugin_name: &str, message: &str) {
     unsafe {
@@ -2265,6 +2408,19 @@ pub fn http_close(_handle: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// Cast a vote (stub for native testing): there is no kernel, so none is cast.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cast_vote(_request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
+/// Retract a vote (stub for native testing): there is no kernel, so there is
+/// none.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn retract_vote(_request: &crate::types::VoteRequest) -> Result<crate::types::VoteAnswer, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
+}
+
 /// Create an owned vocabulary (stub for native testing): there is no
 /// kernel, so nothing is created.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2281,6 +2437,19 @@ pub fn list_owned_vocabularies(
     _owner_id: &str,
 ) -> Result<Vec<crate::types::Vocabulary>, i32> {
     Ok(Vec::new())
+}
+
+/// Find tags (stub for native testing): none.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn find_tags(_request: &crate::types::FindTagsRequest) -> Result<Vec<crate::types::Tag>, i32> {
+    Ok(Vec::new())
+}
+
+/// Add a tag (stub for native testing): there is no kernel, so nothing is
+/// added.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn add_tag(_request: &crate::types::AddTagRequest) -> Result<crate::types::AddedTag, i32> {
+    Err(crate::host_errors::ERR_NO_SERVICES)
 }
 
 /// Set a timer (stub for native testing): there is no kernel, so nothing is
@@ -2398,6 +2567,12 @@ pub fn list_translations(item_ids: &[&str]) -> Result<Vec<crate::types::ItemTran
 /// holds the translated values and is replaced whole. The language must be one
 /// of the site's and not the item's own.
 ///
+/// On a type with a moderation workflow the words go through it, as an item
+/// saved without a `moderation_state` does: a first translation is a draft, and
+/// a later save stays in the state the words are in, or is a draft beside
+/// published words the user may not publish. What comes back are the
+/// words as saved, on the site or not.
+///
 /// # Errors
 ///
 /// A host error code; see [`crate::host_errors`], "Item API":
@@ -2417,7 +2592,8 @@ pub fn save_translation(
 }
 
 /// Remove an item's translation in one language, decided as
-/// [`save_translation`] is. `Ok(true)` when there was one to remove.
+/// [`save_translation`] is. `Ok(true)` when there was one to remove. On a type
+/// with a moderation workflow this is its move from published to archived.
 ///
 /// # Errors
 ///
@@ -2496,8 +2672,9 @@ pub fn delete_translation(_item_id: &str, _language: &str) -> Result<bool, i32> 
 /// Each is confined to the plugin's effective allowlist (the tables its
 /// migrations create and its `db_tables`), under the kernel's protected floor;
 /// a table outside it is [`crate::host_errors::ERR_TABLE_NOT_DECLARED`]. No
-/// `raw_sql` is needed. Content is not written here: `item_translation` and the
-/// item tables belong to [`crate::host::save_item`] and [`crate::host::save_translation`],
+/// `raw_sql` is needed. Content is not written here: the item tables, and
+/// `item_translation` which shows the translations among them and is only read,
+/// belong to [`crate::host::save_item`] and [`crate::host::save_translation`],
 /// which decide access, fire the item taps and keep the cache right.
 ///
 /// A `where` is a map (each key equal to its value) or an array of

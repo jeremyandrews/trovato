@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! Performance tests: what each page costs, in exact counts (BG14).
 //!
 //! Each test loads one page of a generated site (see `common::perf`) as each
@@ -603,6 +606,235 @@ fn page_with_item_references() {
     });
 }
 
+/// Pages of `Media` fields (BG15 part 10): an item page with two of them, and a
+/// listing of 5 and of 20 items with one each. Each reads all its media in one
+/// statement, so the listing of 20 costs what the listing of 5 does.
+///
+/// Holds the site alone while the types and items exist, as
+/// [`page_with_media_references`] does.
+#[test]
+fn pages_with_media_fields() {
+    run_test(async {
+        use trovato_kernel::display::store;
+        use trovato_sdk::types::{FieldDefinition, FieldType};
+
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let (photo_type, page_type) = ("perf_photo", "perf_album");
+        let listings = [("perf_albums_5", 5_u32), ("perf_albums_20", 20)];
+
+        let alone = site.alone().await;
+        // A fallback should the setup itself fail, as in the test above.
+        {
+            let (pool, gather) = (app.db.clone(), app.state.gather().clone());
+            common::defer_cleanup(move || async move {
+                for name in ["perf_album", "perf_photo"] {
+                    let _ = sqlx::query("DELETE FROM item WHERE type = $1")
+                        .bind(name)
+                        .execute(&pool)
+                        .await;
+                }
+                let _ = store::delete(&pool, "perf_album", "summary").await;
+                for (id, _) in listings {
+                    let _ = gather.delete_query(id).await;
+                }
+            });
+        }
+        for name in [page_type, photo_type] {
+            app.cleanup_content_type_on_exit(name);
+        }
+        let mut photos = FieldDefinition::new("field_photos", FieldType::Media).label("Photos");
+        photos.cardinality = -1;
+        let page_fields = vec![
+            FieldDefinition::new("field_lead", FieldType::Media).label("Lead"),
+            photos,
+        ];
+        let photo_fields = vec![
+            FieldDefinition::new("file", FieldType::File).label("File"),
+            FieldDefinition::new("alt", FieldType::Text { max_length: None }).label("Alt"),
+        ];
+        for (name, kind, settings) in [
+            (
+                photo_type,
+                "media",
+                serde_json::json!({
+                    "fields": photo_fields,
+                    "media": { "source": "image", "source_field": "file" },
+                }),
+            ),
+            (
+                page_type,
+                "content",
+                serde_json::json!({ "fields": page_fields }),
+            ),
+        ] {
+            trovato_kernel::models::ItemType::create(
+                &app.db,
+                trovato_kernel::models::CreateItemType {
+                    type_name: name.to_string(),
+                    label: name.to_string(),
+                    description: None,
+                    has_title: Some(true),
+                    title_label: None,
+                    plugin: "core".to_string(),
+                    settings: Some(settings),
+                    kind: kind.to_string(),
+                },
+            )
+            .await
+            .expect("create a type");
+        }
+        app.state.content_types().reload_from_db().await.unwrap();
+        let lens = serde_json::from_value(serde_json::json!({
+            "fields": [
+                { "field": "title", "look": "title" },
+                { "field": "field_lead", "look": "media" },
+            ]
+        }))
+        .unwrap();
+        store::save(&app.db, page_type, "summary", &lens, &page_fields)
+            .await
+            .unwrap()
+            .expect("a lens with a media look");
+
+        let create = |item_type: &'static str, title: String, fields: serde_json::Value| {
+            let admin = admin.clone();
+            async move {
+                app.state
+                    .items()
+                    .create(
+                        trovato_kernel::models::CreateItem {
+                            item_type: item_type.to_string(),
+                            title,
+                            author_id: uuid::Uuid::nil(),
+                            status: Some(1),
+                            promote: Some(0),
+                            sticky: Some(0),
+                            fields: Some(fields),
+                            stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                            language: Some("en".to_string()),
+                            log: None,
+                        },
+                        &admin,
+                    )
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        let mut files = Vec::new();
+        let mut media = Vec::new();
+        let mut albums = Vec::new();
+        for n in 1..=20 {
+            let file = app
+                .state
+                .files()
+                .upload(
+                    uuid::Uuid::nil(),
+                    &format!("perf-album-{n}.png"),
+                    "image/png",
+                    &small_png(),
+                )
+                .await
+                .unwrap()
+                .id;
+            let store = app.state.files().clone();
+            common::defer_cleanup(move || async move {
+                let _ = store.delete(file).await;
+            });
+            files.push(file);
+            let fields = serde_json::json!({
+                "file": file.to_string(), "alt": format!("Perf photo {n}."),
+            });
+            media.push(create(photo_type, format!("Perf photo item {n}"), fields).await);
+        }
+        for (n, lead) in media.iter().enumerate() {
+            // The first one's page shows ten more.
+            let others: Vec<String> = media
+                .iter()
+                .skip(1)
+                .take(if n == 0 { 10 } else { 0 })
+                .map(ToString::to_string)
+                .collect();
+            let fields =
+                serde_json::json!({ "field_lead": lead.to_string(), "field_photos": others });
+            albums.push(create(page_type, format!("Perf album {n}"), fields).await);
+        }
+        for (id, rows) in listings {
+            let mut listing = lens_listing(id, rows, "/unused");
+            listing.definition.item_type = Some(page_type.to_string());
+            listing.display.feed = None;
+            app.state
+                .gather()
+                .register_query(listing)
+                .await
+                .expect("register the listing");
+        }
+
+        let mut visits = Vec::new();
+        for (page, path) in [
+            ("media_field_page", format!("/item/{}", albums[0])),
+            ("media_field_listing_5", "/gather/perf_albums_5".to_string()),
+            (
+                "media_field_listing_20",
+                "/gather/perf_albums_20".to_string(),
+            ),
+        ] {
+            for caches in BOTH {
+                visits.push(alone.visit(page, Visitor::Anonymous, caches, &path).await);
+            }
+        }
+
+        // Remove everything before any other test may visit.
+        for (id, _) in listings {
+            app.state.gather().delete_query(id).await.unwrap();
+        }
+        store::delete(&app.db, page_type, "summary").await.unwrap();
+        for id in albums.into_iter().chain(media) {
+            app.state.items().delete(id, &admin).await.unwrap();
+        }
+        for name in [page_type, photo_type] {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(name)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.content_types().invalidate(name);
+        }
+        for id in files {
+            app.state.files().delete(id).await.unwrap();
+        }
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        for (visit, images) in visits.iter().zip([11, 11, 5, 5, 20, 20]) {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            assert_eq!(
+                visit.body.matches("alt=\"Perf photo ").count(),
+                images,
+                "{}: {}",
+                visit.key,
+                visit.body
+            );
+        }
+        for (five, twenty) in [(&visits[2], &visits[4]), (&visits[3], &visits[5])] {
+            assert_eq!(
+                five.counts.queries, twenty.counts.queries,
+                "{} and {} must cost the same statements",
+                five.key, twenty.key
+            );
+        }
+        for visit in &visits {
+            check(visit);
+        }
+    });
+}
+
 #[test]
 fn category_page() {
     run_test(async {
@@ -896,8 +1128,12 @@ fn the_generated_site_is_what_was_asked_for() {
             i64::try_from(options.items).unwrap()
         );
         assert_eq!(
-            count("SELECT count(*) FROM item_revision").await,
-            // One of each post and one of each comment.
+            count(
+                "SELECT count(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
+                 WHERE i.kind <> 6"
+            )
+            .await,
+            // One of each post and one of each comment, beside the menu tiles'.
             i64::try_from(options.items + options.comments).unwrap()
         );
         assert_eq!(
@@ -948,7 +1184,7 @@ fn the_generated_site_is_what_was_asked_for() {
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, item_id, author_id, title, fields, \
                  created), ',' ORDER BY id)) FROM item_revision \
-                 WHERE item_id IN (SELECT id FROM item WHERE kind <> 1)"
+                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 6))"
             )
             .await,
             REVISION_DIGEST
@@ -3227,6 +3463,7 @@ fn generate_seeds_media_items_that_own_their_files() {
             tags: 2,
             users: 2,
             media: 50,
+            tiles: 0,
             menu_links: 0,
             seed: 5,
             batch: 7,

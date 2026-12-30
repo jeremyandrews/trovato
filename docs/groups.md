@@ -391,11 +391,14 @@ from stored Gather definitions.
 ## Plugins
 
 A plugin that declares the `group-api` host interface reads and changes
-membership as the acting user, and the group's rules decide every call:
+membership as the acting user, and the group's rules decide every call. From
+`tap_cron` and `tap_queue_worker` the acting user is the background principal,
+which reads as itself and may change no membership:
 
 | Call | What it does |
 |---|---|
 | `is-member`, `member-roles`, `has-permission` | The user's standing in a group |
+| `allows` | Whether the groups an item is in, or the group it is, let the user `view`, `update` or `delete` it, by their rules alone: yes where none governs the operation, no for an item that is not there. It asks no plugin, so a `tap_item_access` handler may call it, where every `item-api` call is refused |
 | `my-groups`, `group-members` | Paged lists (at most 100 a page; a reply too large for the caller's buffer is `-103`, never cut short). `group-members` lists active members, and everyone to a user who may administer members |
 | `add-relationship`, `remove-relationship` | `{kind: "member" or "content", target_id, op?, roles?, name_or_email?, create?}`. A member relationship for the acting user is a join or a request by the group's policy, or, with `op` `accept`, an acceptance (joining an `open` group one is already in, as its creator is, changes nothing and answers `join`); for another user an addition (by `target_id`, or with `op` `add` by `name_or_email`), an invitation, an approval, a rejection or a role change; for content a placement, or a creation with `create`. Removing one's own membership with `op` `decline`, `withdraw` or `leave` ends it only while it is an invitation, a request or an active membership, so a stale form cannot end one that changed; without `op` it ends it in any state. A background principal gets `-112` from both calls |
 | `group-info` | The group, its policy, the user's standing and what they may do; refused to a user who may not view the group |

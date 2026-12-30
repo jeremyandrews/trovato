@@ -7,7 +7,7 @@ use serde_json::Value;
 use trovato_kernel::host;
 use trovato_kernel::plugin::limits::ResourceLimits;
 use trovato_kernel::plugin::{DbPolicy, PluginState};
-use trovato_kernel::tap::{RequestState, UserContext};
+use trovato_kernel::tap::{RequestServices, RequestState, UserContext};
 use wasmtime::{Engine, Linker, Module, Store};
 
 use crate::shared_app;
@@ -45,28 +45,53 @@ fn probe_wat(func: &str, args: &[&str], out: bool) -> String {
 
 /// What the host answered `func(args)` for a plugin holding `policy`.
 pub async fn call(policy: &DbPolicy, func: &str, args: &[&str], out: bool) -> i64 {
-    let app = shared_app().await;
+    let services = shared_app().await.state.tap_services().clone();
+    call_within(policy, ResourceLimits::default(), services, func, args, out)
+        .await
+        .0
+}
+
+/// [`call`] under `limits`, on the database of `services`, with what the host
+/// wrote to the output buffer.
+pub async fn call_within(
+    policy: &DbPolicy,
+    limits: ResourceLimits,
+    services: RequestServices,
+    func: &str,
+    args: &[&str],
+    out: bool,
+) -> (i64, String) {
     let engine = Engine::new(&wasmtime::Config::new()).unwrap();
     let mut linker: Linker<PluginState> = Linker::new(&engine);
     host::register_all(&mut linker).expect("register host functions");
     let module = Module::new(&engine, probe_wat(func, args, out)).expect("compile probe");
     let state = PluginState::with_db_policy(
-        RequestState::new(UserContext::anonymous(), app.state.tap_services().clone()),
+        RequestState::new(UserContext::anonymous(), services),
         policy.plugin_name().to_string(),
         Arc::new(policy.clone()),
-        ResourceLimits::default(),
+        limits,
     );
     let mut store = Store::new(&engine, state);
     let instance = linker
         .instantiate_async(&mut store, &module)
         .await
         .expect("the probe instantiates against the kernel linker");
-    instance
+    let code = instance
         .get_typed_func::<(), i64>(&mut store, "run")
         .unwrap()
         .call_async(&mut store, ())
         .await
-        .expect("run completes")
+        .expect("run completes");
+    let mut written = Vec::new();
+    if out && code > 0 {
+        let memory = instance.get_memory(&mut store, "memory").unwrap();
+        written.resize(usize::try_from(code).unwrap(), 0);
+        memory.read(&store, 524_288, &mut written).unwrap();
+    }
+    (
+        code,
+        String::from_utf8(written).expect("the host wrote UTF-8"),
+    )
 }
 
 /// What `query-raw` answered: the length of its rows, or an error code.

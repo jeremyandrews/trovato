@@ -127,7 +127,8 @@ async fn list_content(
     // (Drupal's content overview). A one-language site pays nothing for it.
     let known_languages = state.known_languages();
     let multilingual = known_languages.len() > 1;
-    let translations = multilingual && state.is_plugin_enabled("trovato_content_translation");
+    let translations =
+        multilingual && state.is_plugin_enabled(crate::plugin::names::CONTENT_TRANSLATION);
     let language_filter = params
         .get("language")
         .map(String::as_str)
@@ -490,8 +491,14 @@ fn stage_cells_of(
         .collect()
 }
 
+/// How many rows the moderated content list has at most.
+const MODERATED_ROWS: i64 = 200;
+
 /// The moderated content list: every item of a moderated type whose latest
-/// revision is not published, newest change first.
+/// revision is not published, and every translation of one whose latest words
+/// are not, newest change first. The only listing where a translation has a row
+/// of its own; it leads to the screens of its language, for who may translate
+/// the item.
 ///
 /// GET /admin/content/moderated, `?state=<id>` to narrow it to one state. For
 /// a holder of `view latest version` or `edit any content`.
@@ -576,7 +583,7 @@ async fn list_moderated(
         &published_states,
         only_state.as_ref().map(std::slice::from_ref),
         only_workflow.as_deref(),
-        200,
+        MODERATED_ROWS,
     )
     .await
     {
@@ -586,7 +593,26 @@ async fn list_moderated(
             return render_server_error("Failed to load moderated content.");
         }
     };
+    let translations = match crate::models::Item::list_moderated_translations(
+        state.db(),
+        &type_workflows,
+        &published_states,
+        only_state.as_ref().map(std::slice::from_ref),
+        only_workflow.as_deref(),
+        MODERATED_ROWS,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list moderated translations");
+            return render_server_error("Failed to load moderated content.");
+        }
+    };
+    let originals: std::collections::HashSet<uuid::Uuid> =
+        translations.iter().map(|t| t.item_id).collect();
     let mut ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
+    ids.extend(&originals);
     ids.sort_unstable();
     ids.dedup();
     // An item this viewer may not see is not listed.
@@ -594,17 +620,20 @@ async fn list_moderated(
         .await
         .unwrap_or_default();
     let mut visible = std::collections::HashSet::new();
+    // A draft of a language is for who may translate the item.
+    let mut translatable = std::collections::HashSet::new();
     for item in &items {
-        if state
-            .items()
-            .check_access(item, "view", &viewer)
-            .await
-            .unwrap_or(false)
-        {
-            visible.insert(item.id);
+        if !allowed(&state, item, "view", &viewer).await {
+            continue;
+        }
+        visible.insert(item.id);
+        if originals.contains(&item.id) && state.items().may_translate(item, &viewer).await {
+            translatable.insert(item.id);
         }
     }
+    let language_names = crate::models::Language::names(state.db()).await;
     let mut author_ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.author_id).collect();
+    author_ids.extend(translations.iter().map(|t| t.author_id));
     author_ids.sort_unstable();
     author_ids.dedup();
     let authors = state
@@ -628,27 +657,56 @@ async fn list_moderated(
         .iter()
         .map(|(t, w)| (t.as_str(), w))
         .collect();
-    let listed: Vec<serde_json::Value> = rows
+    let row = |item_type: &str, author: uuid::Uuid, row_state: &str, more: serde_json::Value| {
+        let state_label = workflow_of_type
+            .get(item_type)
+            .map(|w| w.label(row_state))
+            .unwrap_or_else(|| row_state.to_string());
+        let mut row = serde_json::json!({
+            "type": labels.get(item_type).map_or(item_type, String::as_str),
+            "author": authors.get(&author).cloned().unwrap_or_else(|| {
+                crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
+            }),
+            "state": state_label,
+        });
+        if let (Some(row), Some(more)) = (row.as_object_mut(), more.as_object()) {
+            row.extend(more.clone());
+        }
+        row
+    };
+    let mut listed: Vec<(i64, serde_json::Value)> = rows
         .iter()
         .filter(|r| visible.contains(&r.id))
         .map(|r| {
-            let state_label = workflow_of_type
-                .get(r.item_type.as_str())
-                .map(|w| w.label(&r.state))
-                .unwrap_or_else(|| r.state.clone());
-            serde_json::json!({
-                "id": r.id,
-                "title": r.title,
-                "type": labels.get(&r.item_type).unwrap_or(&r.item_type),
-                "author": authors.get(&r.author_id).cloned().unwrap_or_else(|| {
-                    crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
-                }),
-                "state": state_label,
-                "ahead": r.ahead,
-                "changed": r.changed,
-            })
+            let more = serde_json::json!({
+                "id": r.id, "title": r.title, "ahead": r.ahead, "changed": r.changed,
+            });
+            (r.changed, row(&r.item_type, r.author_id, &r.state, more))
         })
         .collect();
+    listed.extend(
+        translations
+            .iter()
+            .filter(|t| translatable.contains(&t.item_id))
+            .map(|t| {
+                let screens = format!("/admin/content/{}/translate/{}", t.item_id, t.language);
+                let more = serde_json::json!({
+                    // Its row's id on the page, not an item's.
+                    "id": format!("{}-{}", t.item_id, t.language),
+                    "title": t.title, "ahead": t.ahead, "changed": t.changed,
+                    "language": language_names.get(&t.language).unwrap_or(&t.language),
+                    "review": format!("{screens}/revisions/{}", t.version),
+                    "revisions": format!("{screens}/revisions"),
+                    // The form asks for the permission by name.
+                    "edit": viewer.can(crate::content::TRANSLATE_CONTENT).then_some(screens),
+                });
+                (t.changed, row(&t.item_type, t.author_id, &t.state, more))
+            }),
+    );
+    // Each was cut at the same number by itself, so that however many languages
+    // wait, they push no item out.
+    listed.sort_by_key(|(changed, _)| std::cmp::Reverse(*changed));
+    let listed: Vec<serde_json::Value> = listed.into_iter().map(|(_, row)| row).collect();
 
     // The filter: one select, its empty choice every non-published state.
     let filter = crate::form::Form::new(MODERATED_FILTER_FORM_ID)
@@ -886,6 +944,7 @@ async fn render_content_form_page(
         item,
         &path,
         extra,
+        posted,
         preview_html.is_some(),
     )
     .await
@@ -1062,6 +1121,9 @@ async fn add_content_submit(
         // The item's own comment override (B239), applied by the tool as its
         // own write once the create has succeeded.
         "comment_mode": super::item_form::requested_comment_mode(&posted),
+        // The address, written with the item; an empty box leaves the
+        // automatic one.
+        "url_alias": posted.get("url_alias"),
     });
     match super::web_tool::run(&state, user.id, "item_create", created)
         .await
@@ -1069,8 +1131,6 @@ async fn add_content_submit(
     {
         Ok(item) => {
             super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
-            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true, false)
-                .await;
 
             state
                 .forms()
@@ -1091,6 +1151,7 @@ async fn add_content_submit(
                 .link(format!("/admin/content/{}/edit", item.id), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, item.stage_id).await;
+            super::item_form::flash_hidden_media(&state, &session, &user_ctx, &item).await;
 
             // On the new item, as Drupal lands an editor on the post they made.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item.id).await)
@@ -1313,7 +1374,6 @@ async fn edit_content_submit(
         Ok(gate) => gate,
         Err(refusal) => return refusal,
     };
-    let row_stage = item.stage_id;
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
@@ -1398,7 +1458,6 @@ async fn edit_content_submit(
         return response;
     }
 
-    let moves = stage_id.is_some_and(|to| to != row_stage);
     // The retention window is on the item row, so a stage's own edit of a Live
     // item leaves it, and a different one posted from a stage is refused (by
     // the tool, beside the field) rather than dropped. An empty box clears it,
@@ -1426,6 +1485,9 @@ async fn edit_content_submit(
         // own write; a stage edit of a Live item leaves it as it is.
         "comment_mode": super::item_form::requested_comment_mode(&posted),
         "retention_days": publishing.retention.map(|days| days.unwrap_or(0)),
+        // The address, on the stage only for a save in one; an empty box
+        // removes it.
+        "url_alias": posted.get("url_alias"),
     });
     match super::web_tool::run(&state, user_ctx.id, "item_update", updated)
         .await
@@ -1433,17 +1495,7 @@ async fn edit_content_submit(
     {
         Ok(updated) => {
             super::item::release_edit_lock(&state, &user_ctx, item_id).await;
-            let staged_revision =
-                crate::tools::is_staged_revision(stage, moves, row_stage, updated.stage_id);
             super::item_form::apply_menu(&state, &session, &user_ctx, &updated, &posted).await;
-            super::item_form::apply_url_alias(
-                &state,
-                &updated,
-                posted.get("url_alias"),
-                false,
-                staged_revision,
-            )
-            .await;
 
             state
                 .forms()
@@ -1463,6 +1515,7 @@ async fn edit_content_submit(
                 .link(format!("/admin/content/{item_id}/edit"), "Edit {title}");
             flash::set(&session, flash::Level::Status, msg).await;
             super::stage_ui::flash_saved_in_stage(&state, &session, updated.stage_id).await;
+            super::item_form::flash_hidden_media(&state, &session, &user_ctx, &updated).await;
 
             // On the item, as Drupal lands an editor on the post they saved.
             Redirect::to(&super::helpers::item_landing(&state, &user_ctx, item_id).await)
@@ -2041,11 +2094,11 @@ mod tests {
         uuid::Uuid::parse_str(s).unwrap()
     }
 
-    /// The title sort is the expression idx_item_title_natural indexes, so the
+    /// The title sort is the expression idx_item_listed_title indexes, so the
     /// first page of a large site reads from the index in either direction.
     #[test]
     fn the_title_sort_is_the_natural_index_expression() {
-        let index = include_str!("../../migrations/20261218000003_item_title_natural_index.sql");
+        let index = include_str!("../../migrations/20270101064312_item_listed_title_index.sql");
         let title_sql = CONTENT_SORTS
             .iter()
             .find(|(k, _)| *k == "title")
@@ -2055,7 +2108,8 @@ mod tests {
         assert!(index.starts_with("-- no-transaction\n"), "{index}");
         assert!(
             index.contains(&format!(
-                "CREATE INDEX CONCURRENTLY idx_item_title_natural ON item (({title_sql}));"
+                "CREATE INDEX CONCURRENTLY idx_item_listed_title\n    \
+                 ON item (({title_sql})) WHERE kind <> 8;"
             )),
             "{index}"
         );

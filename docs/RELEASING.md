@@ -31,6 +31,23 @@ The sweep commit lands before the changes it versions, or after them. Either
 works. What matters is that the tag goes on a commit where the declared version,
 the changelog section and the code all say the same thing.
 
+`scripts/sync-version.sh` also writes the releases before this one, from the
+tags, into the binary and the image's labels, so run `git fetch --tags` first. A
+site upgrades only from the newest of them while its servers run
+([UPGRADING.md](../UPGRADING.md#skipping-releases)). So never tag a patch of an
+older line once a later release is out: that release would refuse its sites.
+
+**A release that fixes a security hole is a rollback floor.** Put the line
+`Rollback floor: yes`, alone, in its `UPGRADING.md` entry and run
+`scripts/sync-version.sh` again: servers older than it then refuse to serve once
+it has migrated the schema.
+
+**Upgrade notes are short.** An `UPGRADING.md` entry says only what an operator
+must do by hand, as commands, in a few lines, or "Nothing to do". Work a
+migration can do belongs in the migration, never in the notes. No migration
+released in a major version is deleted or edited within it, so a stopped site can
+take every release of the major at once.
+
 ## 2. The changelog section
 
 Every entry names a root cause, not a symptom. The section heading is
@@ -75,7 +92,26 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --all -- --test-threads=1     # needs Postgres and Redis
 scripts/security-audit.sh --live        # live fetch: a release gates on today
+git fetch --tags && scripts/sync-version.sh && git diff --exit-code   # knows every earlier tag
 scripts/semver-check.sh                 # the SDK against the newest v* tag, as CI runs it
+```
+
+CI must also have finished green on that exact commit, not on a later one. A
+commit on `main` may have no run of its own: when a newer commit is pushed while
+its run waits, GitHub drops the run and shows it as cancelled
+([testing-ci.md](testing-ci.md#what-a-new-push-cancels)). Look first, and
+dispatch CI on the commit if no line reads `completed success`. The command
+leaves out the nightly run, which runs none of the tests a release needs:
+
+```sh
+sha=$(git rev-parse HEAD)
+gh run list --workflow=ci.yml --commit "$sha" \
+  --json databaseId,event,status,conclusion \
+  --jq '.[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.databaseId) \(.event) \(.status) \(.conclusion)"'
+# Only if it has no green run:
+git push origin "$sha:refs/heads/ci-$sha"
+gh workflow run ci.yml --ref "ci-$sha" -f runs=0
+git push origin --delete "ci-$sha"        # once that run has ended
 ```
 
 CI runs the suite in six shards against a database each, so **CI green does

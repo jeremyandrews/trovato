@@ -24,6 +24,11 @@
 //! stage, a media item that is not on Live, a use that names the media item
 //! itself, and every use a group rule or a plugin could have a say in.
 //!
+//! A published translation shows a file on the page of its original, so it opens
+//! the file to who may view that original: its status, stage, site, groups and
+//! plugins decide, and nothing of the translation's own row but that it is
+//! published and shows the field ([`translations_from`]). The count leaves such a use out.
+//!
 //! Its uploader is also served a file no content item uses.
 //!
 //! A file with no owner is an upload no item uses yet: it is its uploader's
@@ -42,7 +47,7 @@
 
 use super::decide::ViewerFacts;
 use super::sql::{content_rule, fast_path_on, live_stage};
-use crate::content::kind::{MEDIA_CODE, listable_predicate_on};
+use crate::content::kind::{MEDIA_CODE, TRANSLATION_CODE, listable_predicate_on};
 use crate::group::GroupPredicate;
 
 /// The row aliased `alias` is on Live, or on a stage that exists and, when
@@ -166,10 +171,15 @@ impl SourceRule {
              AND r.tenant_id = {file}.tenant_id AND item.tenant_id = {file}.tenant_id \
              AND item.stage_id = {live} AND {published} AND {shown} AND {by_value})) \
              OR EXISTS (SELECT 1 {from} AND NOT r.source_live_published AND {other} \
-             AND {shown} AND {by_value}))",
+             AND {shown} AND {by_value}) \
+             OR EXISTS (SELECT 1 {translations} AND {other} \
+             AND {translation_shown} AND {translation_by_value}))",
             by_value = crate::content::references::not_by_link("item", "r"),
             live = live_stage(),
-            shown = shown_by_use(media, file, self.reading),
+            shown = shown_by_use("item", media, file, self.reading),
+            translations = translations_from(media, file, self.reading),
+            translation_shown = shown_by_use("words", media, file, self.reading),
+            translation_by_value = crate::content::references::not_by_link("words", "r"),
             published = self.published,
             from = uses_from(media, file, self.reading),
             other = self.other,
@@ -177,7 +187,7 @@ impl SourceRule {
     }
 }
 
-/// The use `r` by the row `item` shows the file of the media item `media`: it
+/// The use `r` by the row `source` shows the file of the media item `media`: it
 /// names the file, or the media item is one every reader of its users may see.
 ///
 /// A page that names a media item kept as a draft, or put in a group, did not
@@ -185,15 +195,26 @@ impl SourceRule {
 /// now. A file attached or embedded shows whatever its media item's status:
 /// that item was made for it, unpublished. A value names the media item when a
 /// string anywhere in it is that item's id, in any form a uuid is written in.
-fn shown_by_use(media: &str, file: &str, reading: Reading) -> String {
+fn shown_by_use(source: &str, media: &str, file: &str, reading: Reading) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM {items} WHERE w.id = {media} AND w.status = 1 \
-           AND w.stage_id = {live} AND NOT EXISTS (SELECT 1 FROM group_relationship wg \
-             WHERE wg.target_type = 'item' AND wg.target_id = w.id AND wg.kind = 'content')) \
+        "(EXISTS (SELECT 1 FROM {items} WHERE w.id = {media} AND {open}) \
           OR NOT {names})",
         items = reading.items("w", file),
+        open = shown_to_readers("w"),
+        names = names_uuid(&format!("{source}.fields -> r.field"), media),
+    )
+}
+
+/// The media item row `media` is one every reader of an item naming it may see:
+/// published, on Live, and in no group. What the `Media` field's formatter asks
+/// too ([`crate::content::media_load`]), so a page and its files agree.
+pub(crate) fn shown_to_readers(media: &str) -> String {
+    format!(
+        "({media}.status = 1 AND {media}.stage_id = {live} \
+          AND NOT EXISTS (SELECT 1 FROM group_relationship wg \
+             WHERE wg.target_type = 'item' AND wg.target_id = {media}.id \
+             AND wg.kind = 'content'))",
         live = live_stage(),
-        names = names_uuid("item.fields -> r.field", media),
     )
 }
 
@@ -208,9 +229,15 @@ pub(crate) fn names_uuid(value: &str, id: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM jsonb_path_query({value}, '$.** ? (@.type() == \"string\")') v \
          WHERE CASE WHEN length(btrim(v #>> '{{}}', E' \\t\\n\\r')) <= {UUID_TEXT_MAX} \
-           THEN lower(regexp_replace(v #>> '{{}}', '[{{}}[:space:]-]|urn:uuid:', '', 'gi')) \
-                = replace({id}::text, '-', '') ELSE FALSE END)"
+           THEN {bare} = replace({id}::text, '-', '') ELSE FALSE END)",
+        bare = uuid_text("v #>> '{}'"),
     )
+}
+
+/// The text `text` with all but the digits of a uuid left out, whatever form it
+/// is written in ([`names_uuid`]): 32 hexadecimal digits when it is one.
+pub(crate) fn uuid_text(text: &str) -> String {
+    format!("lower(regexp_replace({text}, '[{{}}[:space:]-]|urn:uuid:', '', 'gi'))")
 }
 
 /// The items whose values use the media item `media` as the file row `file`
@@ -222,6 +249,23 @@ fn uses_from(media: &str, file: &str, reading: Reading) -> String {
          WHERE r.target_id = {media} AND r.tenant_id = {file}.tenant_id \
          AND item.tenant_id = {file}.tenant_id \
          AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id)",
+        items = reading.items("item", file),
+    )
+}
+
+/// [`uses_from`] for the uses by published translations, as `words`: `item` is
+/// the original of each, by whose row the use is judged. A value the page does
+/// not show is no use: a field that is the same in every language now can still
+/// hold one (`translation_shows`, in the database).
+fn translations_from(media: &str, file: &str, reading: Reading) -> String {
+    format!(
+        "FROM item_reference r JOIN item words ON words.id = r.source_id \
+         AND words.kind = {TRANSLATION_CODE} AND words.status = 1 \
+         JOIN {items} ON item.id = words.host_id \
+         WHERE r.target_id = {media} AND r.tenant_id = {file}.tenant_id \
+         AND words.tenant_id = {file}.tenant_id AND item.tenant_id = {file}.tenant_id \
+         AND r.stage_id = COALESCE({file}.media_stage_id, item.stage_id) \
+         AND translation_shows(item.type, item.tenant_id, r.field)",
         items = reading.items("item", file),
     )
 }
@@ -289,7 +333,10 @@ pub(crate) fn decide_sql(
         )
     };
     let held = held_by_others("f", reading);
-    let content = format!("item.kind <> {MEDIA_CODE}");
+    // What takes a file from its uploader: a content item that uses it. A
+    // translation takes none: its uploader may not be one who may view the
+    // original, and read the file until now.
+    let content = format!("item.kind NOT IN ({MEDIA_CODE}, {TRANSLATION_CODE})");
     let open = format!(
         "({owner_shown} AND {owner_used}) \
          OR EXISTS ({held} SELECT 1 FROM held h WHERE {holder_shown} \
@@ -354,17 +401,28 @@ fn undecided_sql(
         declared.unwrap_or("NULL::jsonb")
     );
     let holders = other_holders("f", reading);
-    let of_holder = uses_from("h.id", "f", reading);
+    // Each use by an item, and each by a translation, whose original is asked
+    // about.
+    let through = |media: &str| {
+        [
+            ("item", uses_from(media, "f", reading)),
+            ("words", translations_from(media, "f", reading)),
+        ]
+        .map(|(source, uses)| {
+            format!(
+                "SELECT {columns} {uses} AND NOT f.open AND {region} AND {shown}",
+                shown = shown_by_use(source, media, "f", reading)
+            )
+        })
+        .join(" UNION ALL ")
+    };
     format!(
-        "SELECT {columns} {of_owner} AND NOT f.open AND {owner_shown} AND {region} \
-         AND {shown_by_owner} \
+        "SELECT o.* FROM ({of_owner}) o WHERE {owner_shown} \
          UNION ALL \
          SELECT s.* FROM (SELECT h.id, h.stage_id {holders} AND NOT f.open) h \
-         JOIN LATERAL (SELECT {columns} {of_holder} AND {region} \
-           AND {shown_by_holder}) s ON {holder_shown}",
-        of_owner = uses_from("f.media_id", "f", reading),
-        shown_by_owner = shown_by_use("f.media_id", "f", reading),
-        shown_by_holder = shown_by_use("h.id", "f", reading),
+         JOIN LATERAL ({of_holder}) s ON {holder_shown}",
+        of_owner = through("f.media_id"),
+        of_holder = through("h.id"),
     )
 }
 

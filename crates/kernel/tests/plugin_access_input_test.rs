@@ -49,8 +49,10 @@ const FIELDS_TYPE: &str = "test_b411_fields";
 /// A type no plugin answers about.
 const NEUTRAL_TYPE: &str = "test_b411_neutral";
 
-/// Held while the fixture is enabled for an app to load it.
-const FIXTURE_LOCK: i64 = 0x_B411_0000_0001;
+/// Held while the fixture is enabled for an app to load it: the lock
+/// `common::boot_with_plugins_enabled` takes, through which `gather_counted_seed`
+/// enables the same fixture and puts its status back.
+const FIXTURE_LOCK: i64 = common::plugin_turns::PLUGIN_BOOT_ADVISORY_KEY;
 
 /// Serializes seeding of the item types across binaries and shards.
 const TYPE_SEED_LOCK: i64 = 0x_B411_0000_0002;
@@ -1073,23 +1075,13 @@ fn every_joined_row_of_an_item_is_decided_from_its_fields() {
         let ids = vec![denied, shown];
         let pool = app().db.clone();
         common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM item_translation WHERE item_id = ANY($1)")
-                .bind(&ids)
-                .execute(&pool)
-                .await
-                .expect("remove the translations");
+            for id in ids {
+                common::remove_translations(&pool, id).await;
+            }
         });
         for id in [denied, shown] {
-            for language in ["de", "fr"] {
-                sqlx::query(
-                    "INSERT INTO item_translation (item_id, language, title, fields) \
-                     VALUES ($1, $2, 'b411', '{}'::jsonb)",
-                )
-                .bind(id)
-                .bind(language)
-                .execute(&app().db)
-                .await
-                .expect("insert a translation");
+            for language in ["he", "it"] {
+                common::translate(&app().db, id, language, "b411", serde_json::json!({})).await;
             }
         }
 
@@ -1169,15 +1161,7 @@ fn a_translation_does_not_open_a_docs_card_a_plugin_refuses() {
                 fields(audience, "English."),
             )
             .await;
-            sqlx::query(
-                "INSERT INTO item_translation (item_id, language, title, fields) \
-                 VALUES ($1, 'it', 'Guida', $2)",
-            )
-            .bind(id)
-            .bind(fields("everyone", "Italiano."))
-            .execute(&app.db)
-            .await
-            .unwrap();
+            common::translate(&app.db, id, "it", "Guida", fields("everyone", "Italiano.")).await;
             let link = MenuLink::create(
                 &app.db,
                 CreateMenuLink {

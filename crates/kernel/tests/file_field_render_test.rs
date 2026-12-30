@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and these tests are what hold that.
+#![allow(deprecated)]
 //! The item page renders a File field as the file, never as its stored id.
 //!
 //! A File field stores a `file_managed` uuid. `render_item_fields` had arms for

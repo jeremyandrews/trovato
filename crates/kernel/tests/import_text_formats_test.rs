@@ -53,7 +53,7 @@ fn forget_rows(app: &TestApp, table: &'static str, ids: Vec<Uuid>) {
                     "DELETE FROM item WHERE id = $1",
                 ],
                 "comment" => &["DELETE FROM item WHERE id = $1"],
-                "tile" => &["DELETE FROM tile WHERE id = $1"],
+                "tile" => &[common::tiles::REMOVE],
                 other => panic!("no cleanup for {other}"),
             };
             for sql in statements {
@@ -181,12 +181,9 @@ async fn bg112_stored(app: &TestApp, [item, comment, tile]: [Uuid; 3]) -> [Optio
         .fetch_optional(&app.db)
         .await
         .unwrap();
-    let tile = sqlx::query_scalar("SELECT config->>'format' FROM tile WHERE id = $1")
-        .bind(tile)
-        .fetch_optional(&app.db)
+    let tile = common::tiles::by_id(&app.db, tile)
         .await
-        .unwrap()
-        .flatten();
+        .and_then(|tile| tile.config["format"].as_str().map(str::to_string));
     [item, comment, tile]
 }
 

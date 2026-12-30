@@ -680,6 +680,7 @@ async fn draw_promoted(
             title: item.title,
             fields: item.fields,
             files: std::collections::HashMap::new(),
+            media_read: false,
             comments: stories.comments.get(&item.id).copied(),
             comment_mode: item.comment_mode,
         })

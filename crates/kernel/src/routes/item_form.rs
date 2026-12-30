@@ -34,6 +34,9 @@ pub(crate) fn tap_state(state: &AppState, user: &UserContext) -> RequestState {
 /// Build the item form for `item` (or a new item of `content_type`), with the
 /// route's own `extra` elements, through `FormService::build`.
 ///
+/// `posted` is the submission the form is shown again for: the media it chose
+/// are listed though they are not stored.
+///
 /// `previewed` says the form is shown again under a preview of what was
 /// submitted, which is what lets a type whose preview is required offer Save.
 #[allow(clippy::too_many_arguments)]
@@ -45,6 +48,7 @@ pub(crate) async fn build(
     item: Option<&Item>,
     action: &str,
     extra: Vec<(String, FormElement)>,
+    posted: Option<&PostedForm>,
     previewed: bool,
 ) -> anyhow::Result<Form> {
     let type_name = &content_type.machine_name;
@@ -60,10 +64,13 @@ pub(crate) async fn build(
         None => HashMap::new(),
     };
     let language = active_language(state, session).await;
+    let media_choices =
+        media_choices(state, user, content_type, item, posted, &modes, &language).await?;
     let mut builder = FormBuilder::new(content_type.clone())
         .with_field_kinds(state.field_kinds().clone())
         .with_permitted_formats(permitted_text_formats(user))
         .with_reference_titles(titles)
+        .with_media_choices(media_choices)
         .with_item_id(item.map(|i| i.id))
         .with_placeholders(record_reference_placeholders(
             state,
@@ -80,10 +87,8 @@ pub(crate) async fn build(
     // still enforces the limit on the upload.
     // Only a form with a file field has anywhere to show it.
     let has_file_field = content_type.fields.iter().any(|f| {
-        matches!(
-            f.field_type,
-            trovato_sdk::types::FieldType::File | trovato_sdk::types::FieldType::Compound { .. }
-        )
+        crate::content::file_refs::is_file_field(f)
+            || matches!(f.field_type, trovato_sdk::types::FieldType::Compound { .. })
     });
     if has_file_field && let Ok(limit) = state.files().upload_limit_summary(user.id).await {
         builder = builder.with_upload_limit(limit);
@@ -96,9 +101,12 @@ pub(crate) async fn build(
             &text,
             &moderation.workflow,
             &moderation.state,
+            "moderation_state",
+            "You may not change the state of this item.",
         ));
     }
-    extra.push(url_alias_element(state, item).await);
+    let stage = super::helpers::viewer_stage(state, user, session).await;
+    extra.push(url_alias_element(state, item, stage).await);
     extra.extend(publishing_element(state, user, type_name, item).await);
     let type_row = match crate::models::ItemType::find_by_type(state.db(), type_name).await {
         Ok(row) => row,
@@ -301,6 +309,97 @@ async fn reference_titles(
     titles
 }
 
+/// What each `Media` field on the form lists: the media sent and stored, then the
+/// newest the user may use, each unpublished one marked. A field the user may
+/// not see is not read.
+async fn media_choices(
+    state: &AppState,
+    user: &UserContext,
+    content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
+    posted: Option<&PostedForm>,
+    modes: &HashMap<String, FieldMode>,
+    language: &str,
+) -> anyhow::Result<HashMap<String, Vec<(String, String)>>> {
+    let fields: Vec<&trovato_sdk::types::FieldDefinition> = content_type
+        .fields
+        .iter()
+        .filter(|f| crate::content::media_field::is_media_field(f))
+        .filter(|f| modes.get(&f.field_name) != Some(&FieldMode::Hidden))
+        .collect();
+    if fields.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let chosen = fields
+        .iter()
+        .map(|field| {
+            let name = &field.field_name;
+            let sent = posted.map_or_else(Vec::new, |p| p.checkbox_values(name));
+            let mut ids: Vec<Uuid> = sent
+                .iter()
+                .filter_map(|id| id.trim().parse().ok())
+                .collect();
+            ids.extend(crate::content::file_refs::distinct_uuids(
+                item.and_then(|i| i.fields.get(name)),
+            ));
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(*id));
+            (name.clone(), ids)
+        })
+        .collect();
+    let unseen = translate(state, "A media item you may not see", language);
+    let hidden = translate(state, "not shown to visitors", language);
+    let choices = state.items().media_choices(user, &fields, &chosen).await?;
+    Ok(choices
+        .into_iter()
+        .map(|(field, listed)| {
+            let options = listed
+                .into_iter()
+                .map(|choice| {
+                    let name = choice.name.unwrap_or_else(|| unseen.clone());
+                    let label = if choice.shown {
+                        name
+                    } else {
+                        format!("{name} ({hidden})")
+                    };
+                    (choice.id.to_string(), label)
+                })
+                .collect();
+            (field, options)
+        })
+        .collect())
+}
+
+/// After `item` was saved published: a warning naming the media it holds that
+/// its visitors are not shown, so nobody finds the gap on the page first. The
+/// save itself is never refused for it.
+pub(crate) async fn flash_hidden_media(
+    state: &AppState,
+    session: &Session,
+    user: &UserContext,
+    item: &Item,
+) {
+    let Some(content_type) = state.content_types().get(&item.item_type) else {
+        return;
+    };
+    let ids: Vec<Uuid> =
+        crate::content::media_field::ids_in(&item.fields, &content_type.fields).collect();
+    if !item.is_published() || ids.is_empty() {
+        return;
+    }
+    match state.items().media_hidden_from_visitors(user, &ids).await {
+        Ok(names) if names.is_empty() => {}
+        Ok(names) => {
+            let message = crate::i18n::UiMessage::new(
+                "Media not shown to visitors, because it is not published or is in a group: {names}",
+            )
+            .arg("names", names.join(", "));
+            super::flash::set(session, super::flash::Level::Warning, message).await;
+        }
+        Err(e) => tracing::warn!(error = %e, item_id = %item.id, "hidden media not checked"),
+    }
+}
+
 /// The language a `RecordReference` placeholder or hint is translated into:
 /// the session's override, the same one `negotiate_language` reads, else the
 /// site default. A form is built well after that middleware has run, and
@@ -422,14 +521,17 @@ pub(crate) async fn moderation_context(
     }
 }
 
-/// The moderation control: the current state, and a `moderation_state`
-/// select of the states this user may move the item to, defaulting to the
-/// current one when they may stay. The service decides the transition again.
-fn moderation_element(
+/// The moderation control: the current state, and a select called `name` of the
+/// states this user may move the item, or its words in one language, to,
+/// defaulting to the current one when they may stay. The service decides the
+/// transition again. `none` is said to a user who may make no move.
+pub(super) fn moderation_element(
     user: &UserContext,
     text: &super::admin_nav::AdminText,
     workflow: &crate::content::moderation::ModerationWorkflow,
     current: &str,
+    name: &str,
+    none: &str,
 ) -> (String, FormElement) {
     let targets = workflow.targets(current, user);
     let current_label = workflow.label(current);
@@ -451,7 +553,7 @@ fn moderation_element(
             "_moderation_none",
             FormElement::markup(format!(
                 r#"<p class="moderation-none">{}</p>"#,
-                text.html("You may not change the state of this item.", &[])
+                text.html(none, &[])
             ))
             .weight(1),
         );
@@ -469,7 +571,7 @@ fn moderation_element(
             .weight(1);
         // Required, so the template offers no empty "- Select -" of its own.
         select.required = true;
-        fieldset = fieldset.child("moderation_state", select);
+        fieldset = fieldset.child(name, select);
     }
     ("moderation".to_string(), fieldset)
 }
@@ -669,6 +771,21 @@ pub(crate) fn redisplay(form: &mut Form, posted: &PostedForm) {
                 | ElementType::Markup { .. }
                 | ElementType::Hidden
                 | ElementType::Password => {}
+                // None selected posts nothing, which is what the user last saw.
+                // Those selected come first, in the order they were sent.
+                ElementType::Select {
+                    multiple: true,
+                    ref mut options,
+                } => {
+                    let sent = posted.checkbox_values(name);
+                    let mut place = HashMap::new();
+                    for (at, value) in sent.iter().enumerate() {
+                        place.entry(value.to_string()).or_insert(at);
+                    }
+                    options
+                        .sort_by_key(|(value, _)| place.get(value).copied().unwrap_or(sent.len()));
+                    element.default_value = Some(serde_json::json!(sent));
+                }
                 _ => {
                     if let Some(value) = posted.get(name) {
                         element.default_value = Some(Value::String(value.to_string()));
@@ -1294,7 +1411,8 @@ async fn menu_choices(
         links.sort_by(|a, b| a.menu_name.cmp(&b.menu_name));
     }
     let own = |link: &crate::models::MenuLink| {
-        link.plugin == "core" && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
+        link.plugin == crate::plugin::names::CORE
+            && item.is_some_and(|item| link.path == format!("/item/{}", item.id))
     };
     let named = crate::services::menu_edit::menus_of_type(settings);
     let (mut menus, others): (Vec<_>, Vec<_>) = crate::models::Menu::list(state.db())
@@ -1674,18 +1792,20 @@ pub(crate) async fn delete_link_element(
 
 /// The URL alias input, on the add and the edit form alike, so an alias can be
 /// given when the item is created and not only afterwards. An existing item's
-/// current alias is filled in.
+/// address is filled in: its own, or in `stage` the stage's (BG15x), which is
+/// what a save there leaves when the field is sent back unchanged.
 pub(crate) async fn url_alias_element(
     state: &AppState,
     item: Option<&Item>,
+    stage: Option<Uuid>,
 ) -> (String, FormElement) {
     let current = match item {
-        Some(item) => {
-            crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
-                .await
-                .unwrap_or(None)
-                .unwrap_or_default()
-        }
+        Some(item) => crate::content::item_alias::value_on(state.db(), item.id, stage)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, item_id = %item.id, "reading the item's address failed");
+                String::new()
+            }),
         None => String::new(),
     };
     let description = if item.is_some() {
@@ -1702,54 +1822,6 @@ pub(crate) async fn url_alias_element(
             .default_value(current)
             .weight(crate::content::LOG_WEIGHT - 10),
     )
-}
-
-/// Apply the alias a saved form asked for to `item`: a value replaces the
-/// alias the pathauto pattern gave it, if any, on the item's stage and in its
-/// language. An empty field on the edit form (`created` false) removes the
-/// item's aliases; on the add form it leaves the automatic one. `None` (the
-/// field was not posted) changes nothing. A refused alias is logged, not
-/// fatal: the item is already saved.
-///
-/// `staged` is an edit in a stage of an item that is not the stage's own
-/// (B441): `item` is the stage's version, and an empty field clears only the
-/// aliases on that stage, never Live's address or another stage's.
-pub(crate) async fn apply_url_alias(
-    state: &AppState,
-    item: &Item,
-    requested: Option<&str>,
-    created: bool,
-    staged: bool,
-) {
-    let Some(alias) = requested.map(str::trim) else {
-        return;
-    };
-    if alias.is_empty() {
-        let cleared = match (created, staged) {
-            (true, _) => Ok(0),
-            (false, true) => state.aliases().clear_for_item_on_its_stage(item).await,
-            (false, false) => state.aliases().clear_for_item(item).await,
-        };
-        if let Err(e) = cleared {
-            tracing::warn!(error = %e, "failed to delete url alias");
-        }
-        return;
-    }
-    // The edit form shows the current alias; sent back unchanged it is not
-    // written again.
-    if !created
-        && crate::models::UrlAlias::get_canonical_alias(state.db(), &format!("/item/{}", item.id))
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some(alias)
-    {
-        return;
-    }
-    if let Err(e) = state.aliases().set_for_item(item, alias).await {
-        tracing::warn!(error = %e, "failed to update url alias");
-    }
 }
 
 #[cfg(test)]

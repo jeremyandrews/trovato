@@ -38,9 +38,14 @@ static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
         let handle = common::shared_runtime_handle();
-        std::thread::spawn(move || handle.block_on(build_app()))
-            .join()
-            .expect("owned vocabulary fixture app init thread panicked")
+        std::thread::spawn(move || {
+            handle.block_on(common::plugin_turns::in_plugin_status_turns(
+                &[PLUGIN],
+                build_app(),
+            ))
+        })
+        .join()
+        .expect("owned vocabulary fixture app init thread panicked")
     })
 }
 
@@ -225,11 +230,7 @@ async fn manage(app: &TestApp, club_id: &str, user: Uuid) {
 /// Leave the fixture disabled, so it does not load in other test binaries.
 /// This app read its enabled set at construction and keeps it.
 async fn disable_plugin(app: &TestApp) {
-    sqlx::query("UPDATE plugin_status SET status = 0 WHERE name = $1")
-        .bind(PLUGIN)
-        .execute(&app.db)
-        .await
-        .ok();
+    common::plugin_turns::switch_plugins_off(&app.db, &[PLUGIN]).await;
 }
 
 /// A creator: a user holding `create test clubs`.
@@ -1382,6 +1383,170 @@ fn a_listing_draws_only_the_terms_its_viewer_may_read() {
             "the site administrator"
         );
 
+        disable_plugin(app).await;
+    });
+}
+
+/// What the host functions run with, for a plugin that declares no owner type.
+fn tag_services(app: &TestApp) -> trovato_kernel::tap::RequestServices {
+    let services = trovato_kernel::tap::RequestServices::for_background(
+        app.db.clone(),
+        None,
+        None,
+        reqwest::Client::new(),
+    );
+    services.set_item_service(app.state.items());
+    services.set_gather_service(app.state.gather());
+    services
+}
+
+/// `add-tag` is decided as the add-term screen is, returns the tag a vocabulary
+/// has under the label, and refuses what it cannot add; `find-tags` finds by
+/// id, slug and label. Neither reaches another owner's vocabulary or the
+/// workflow stages.
+#[test]
+fn a_plugin_finds_and_adds_tags_as_the_add_term_screen_does() {
+    use trovato_kernel::host::vocabulary::{add_for, find_for};
+    use trovato_sdk::host_errors as codes;
+
+    common::run_test(async {
+        let app = app();
+        let services = tag_services(app);
+        let site = unique("words");
+        let owned = unique("theirs");
+        sqlx::query(
+            "INSERT INTO category (id, label, owner_type, owner_id) \
+             VALUES ($1, 'Words', NULL, NULL), ($2, 'Theirs', 'nobodys_club', '1')",
+        )
+        .bind(&site)
+        .bind(&owned)
+        .execute(&app.db)
+        .await
+        .unwrap();
+
+        let plain = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
+        let author =
+            UserContext::authenticated(Uuid::now_v7(), vec!["create category terms".into()]);
+        let manager =
+            UserContext::authenticated(Uuid::now_v7(), vec!["administer categories".into()]);
+        let add = |user: &UserContext, body: serde_json::Value| {
+            let (user, services) = (user.clone(), &services);
+            async move {
+                add_for(services, "some_plugin", &user, &body.to_string())
+                    .await
+                    .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap())
+            }
+        };
+        let find = |body: serde_json::Value| {
+            let services = &services;
+            async move {
+                find_for(services, "some_plugin", &body.to_string())
+                    .await
+                    .map(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).unwrap())
+            }
+        };
+
+        // Who may add.
+        let request = serde_json::json!({"vocabulary": site, "label": " Garbage Collection "});
+        for refused in [&UserContext::anonymous(), &plain] {
+            assert_eq!(
+                add(refused, request.clone()).await,
+                Err(codes::ERR_VOCABULARY_DENIED)
+            );
+        }
+        assert_eq!(
+            find(serde_json::json!({"vocabulary": site, "labels": ["garbage collection"]})).await,
+            Ok(vec![])
+        );
+        let made = add(&author, request).await.unwrap();
+        assert_eq!(made["label"], "Garbage Collection");
+        assert_eq!(made["slug"], "garbage-collection");
+        assert_eq!(made["created"], true);
+
+        // The same label, whatever its case, is the same tag.
+        let again = add(
+            &author,
+            serde_json::json!({"vocabulary": site, "label": "garbage COLLECTION"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["id"], made["id"]);
+        assert_eq!(again["created"], false);
+
+        // Refused: a slug another tag has, a slug of no shape, no label.
+        for (body, code) in [
+            (
+                serde_json::json!({"vocabulary": site, "label": "Other", "slug": "garbage-collection"}),
+                codes::ERR_VOCABULARY_TAG_EXISTS,
+            ),
+            (
+                serde_json::json!({"vocabulary": site, "label": "Other", "slug": "No Slug"}),
+                codes::ERR_VOCABULARY_INVALID,
+            ),
+            (
+                serde_json::json!({"vocabulary": site, "label": "  "}),
+                codes::ERR_VOCABULARY_INVALID,
+            ),
+            (
+                serde_json::json!({"vocabulary": unique("none"), "label": "Other"}),
+                codes::ERR_VOCABULARY_NOT_FOUND,
+            ),
+            (
+                serde_json::json!({"vocabulary": "stages", "label": "Other"}),
+                codes::ERR_VOCABULARY_NOT_FOUND,
+            ),
+            (
+                serde_json::json!({"vocabulary": owned, "label": "Other"}),
+                codes::ERR_VOCABULARY_OWNER_UNDECLARED,
+            ),
+        ] {
+            assert_eq!(add(&manager, body.clone()).await, Err(code), "{body}");
+        }
+
+        // Found by id, slug and label, by label, and once each.
+        let chosen = add(
+            &manager,
+            serde_json::json!({"vocabulary": site, "label": "Allocators", "slug": "alloc", "description": "Memory"}),
+        )
+        .await
+        .unwrap();
+        let found = find(serde_json::json!({
+            "vocabulary": site,
+            "ids": [made["id"]],
+            "slugs": ["alloc", "nothing"],
+            "labels": ["GARBAGE collection"],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            found,
+            vec![
+                serde_json::json!({"id": chosen["id"], "label": "Allocators", "slug": "alloc", "description": "Memory"}),
+                serde_json::json!({"id": made["id"], "label": "Garbage Collection", "slug": "garbage-collection", "description": null}),
+            ]
+        );
+        assert_eq!(
+            find(serde_json::json!({"vocabulary": owned, "slugs": ["alloc"]})).await,
+            Err(codes::ERR_VOCABULARY_OWNER_UNDECLARED)
+        );
+        assert_eq!(
+            find(serde_json::json!({"vocabulary": "stages", "slugs": ["live"]})).await,
+            Err(codes::ERR_VOCABULARY_NOT_FOUND)
+        );
+
+        // The write is the term screen's: it is in the audit log.
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE entity_type = 'tag' AND entity_id = $1",
+        )
+        .bind(chosen["id"].as_str().unwrap())
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(audited, 1);
+
+        for id in [&site, &owned] {
+            Category::delete(&app.db, id).await.unwrap();
+        }
         disable_plugin(app).await;
     });
 }

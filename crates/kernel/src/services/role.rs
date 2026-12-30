@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sqlx::PgPool;
 use tracing::info;
 use uuid::Uuid;
@@ -135,6 +135,69 @@ pub(super) async fn grants_event_in(
         .await
 }
 
+/// What `revoke_everywhere_in` took from one role.
+#[derive(Debug, Clone)]
+pub struct RevokedGrants {
+    role_id: Uuid,
+    name: String,
+    diff: GrantDiff,
+}
+
+/// Take `permissions` from every role of the network and of every site, but
+/// not one in `kept` from a role of the site beside it, nor one in `systems`
+/// from a `system` role. Writes
+/// `role.permissions_changed` for each role that lost one, all on `conn`.
+/// Call [`RoleService::revoked`] with the result once it has committed.
+///
+/// # Errors
+///
+/// When a grant cannot be taken or an event cannot be written; the caller's
+/// transaction must then roll back.
+pub(crate) async fn revoke_everywhere_in(
+    audit: &AuditTrail,
+    conn: &mut sqlx::PgConnection,
+    permissions: &[String],
+    kept: &[(Uuid, String)],
+    systems: &[String],
+) -> Result<Vec<RevokedGrants>> {
+    let (sites, names): (Vec<Uuid>, Vec<String>) = kept.iter().cloned().unzip();
+    let taken: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "DELETE FROM role_permissions rp USING roles r \
+         WHERE r.id = rp.role_id AND rp.permission = ANY($1) \
+           AND NOT EXISTS (SELECT 1 FROM unnest($2::uuid[], $3::text[]) AS k(site, permission) \
+                           WHERE k.site = r.tenant_id AND k.permission = rp.permission) \
+           AND NOT (r.machine_name = $4 AND rp.permission = ANY($5)) \
+         RETURNING r.id, r.name, rp.permission",
+    )
+    .bind(permissions)
+    .bind(&sites)
+    .bind(&names)
+    .bind(site_roles::SYSTEM)
+    .bind(systems)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut by_role: std::collections::BTreeMap<Uuid, RevokedGrants> =
+        std::collections::BTreeMap::new();
+    for (role_id, name, permission) in taken {
+        by_role
+            .entry(role_id)
+            .or_insert_with(|| RevokedGrants {
+                role_id,
+                name,
+                diff: GrantDiff::default(),
+            })
+            .diff
+            .revoked
+            .push(permission);
+    }
+    let mut revoked: Vec<RevokedGrants> = by_role.into_values().collect();
+    for role in &mut revoked {
+        role.diff.revoked.sort();
+        grants_event_in(audit, conn, role.role_id, &role.name, &role.diff).await?;
+    }
+    Ok(revoked)
+}
+
 /// Record a committed role write as a content audit row.
 pub(super) async fn record_role(audit: &AuditTrail, action: &str, role_id: Uuid, name: &str) {
     audit
@@ -256,6 +319,20 @@ impl RoleService {
         Ok(())
     }
 
+    /// After a committed [`revoke_everywhere_in`]: every server drops the
+    /// access it has cached, and each role that lost a permission has its
+    /// audit row.
+    pub(crate) async fn revoked(&self, roles: &[RevokedGrants]) {
+        if roles.is_empty() {
+            return;
+        }
+        self.inner.permissions.invalidate_all();
+        crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+        for role in roles {
+            record_grants(&self.inner.audit, role.role_id, &role.name, &role.diff).await;
+        }
+    }
+
     /// Find a role by ID.
     pub async fn find_by_id(&self, id: Uuid) -> Result<Option<Role>> {
         Role::find_by_id(&self.inner.pool, id).await
@@ -296,6 +373,19 @@ impl RoleService {
         label: &str,
         is_admin: bool,
     ) -> Result<Role> {
+        self.create_role_requiring(machine_name, label, is_admin, false)
+            .await
+    }
+
+    /// [`Self::create_role`], requiring a second factor of the role's holders
+    /// when `requires_second_factor` says so.
+    pub async fn create_role_requiring(
+        &self,
+        machine_name: Option<&str>,
+        label: &str,
+        is_admin: bool,
+        requires_second_factor: bool,
+    ) -> Result<Role> {
         let mut tx = self.inner.pool.begin().await?;
         let mut role = match machine_name {
             Some(machine_name) => {
@@ -306,13 +396,14 @@ impl RoleService {
         if is_admin && let Some(set) = Role::set_is_admin(&mut *tx, role.id, true).await? {
             role = set;
         }
-        self.inner
-            .audit
-            .security_in(
-                &mut tx,
-                role_event(SecurityEventKind::RoleCreated, role.id, &role.name),
-            )
-            .await?;
+        let mut event = role_event(SecurityEventKind::RoleCreated, role.id, &role.name);
+        if requires_second_factor
+            && let Some(set) = Role::set_requires_second_factor(&mut *tx, role.id, true).await?
+        {
+            role = set;
+            event = event.detail("requires_second_factor_now", true);
+        }
+        self.inner.audit.security_in(&mut tx, event).await?;
         tx.commit().await?;
         info!(role_id = %role.id, machine_name = %role.machine_name, name = %role.name, "role created");
         self.record_role("create", role.id, &role.name).await;
@@ -340,6 +431,19 @@ impl RoleService {
         id: Uuid,
         name: &str,
         is_admin: Option<bool>,
+    ) -> Result<Option<Role>> {
+        self.update_requiring(id, name, is_admin, None).await
+    }
+
+    /// [`Self::update_with`], and whether the role requires a second factor
+    /// when `requires_second_factor` is given. That one setting changes no
+    /// session: it is read when somebody signs in.
+    pub async fn update_requiring(
+        &self,
+        id: Uuid,
+        name: &str,
+        is_admin: Option<bool>,
+        requires_second_factor: Option<bool>,
     ) -> Result<Option<Role>> {
         // The two implicit roles are held by nobody's assignment, so a role
         // property read from assignments would never reach their holders:
@@ -372,8 +476,20 @@ impl RoleService {
                     .await?;
             }
         }
+        let mut factor_change: Option<(bool, bool)> = None;
+        if let (Some(required), Some(current)) = (requires_second_factor, role.as_ref())
+            && current.requires_factor() != required
+        {
+            factor_change = Some((!required, required));
+            role = Role::set_requires_second_factor(&mut *tx, id, required).await?;
+        }
         if let Some(ref r) = role {
             let mut event = role_event(SecurityEventKind::RoleChanged, r.id, &r.name);
+            if let Some((was, now)) = factor_change {
+                event = event
+                    .detail("requires_second_factor_was", was)
+                    .detail("requires_second_factor_now", now);
+            }
             if let Some((was, now)) = property_change {
                 event = event.detail("was_admin", was).detail("is_admin", now);
             }
@@ -545,13 +661,21 @@ impl RoleService {
         item_type: &str,
         field: Option<&str>,
     ) -> Result<()> {
-        let revoked = Role::revoke_field_permissions(
-            &self.inner.pool,
-            item_type,
-            field,
-            crate::tenant_scope::site_host_tenant(),
-        )
-        .await?;
+        let site = crate::tenant_scope::site_host_tenant();
+        let mut tx = self.inner.pool.begin().await?;
+        // A site being made copies the network's roles, their field grants
+        // with them, which this cannot see until it commits. A network
+        // field's deletion waits for every one under way and holds off the
+        // next, as a network type's does (`ItemType::delete`), so no copy
+        // keeps a grant of the field.
+        if site.is_none() {
+            sqlx::query("SELECT pg_advisory_xact_lock(96, 2)")
+                .execute(&mut *tx)
+                .await
+                .context("failed to wait for the sites being made")?;
+        }
+        let revoked = Role::revoke_field_permissions(&mut *tx, item_type, field, site).await?;
+        tx.commit().await?;
         if revoked > 0 {
             self.inner.permissions.invalidate_all();
         }

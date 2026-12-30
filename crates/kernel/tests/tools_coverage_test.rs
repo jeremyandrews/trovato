@@ -64,8 +64,10 @@ const METHODS: &[&str] = &["post", "put", "delete", "patch"];
 /// in its own file) names none of them: the write is the tool's.
 const DIRECT_WRITES: &[&str] = &[
     "items().create_retained(",
+    "items().create_addressed(",
     "items().update(",
     "items().update_moderated_in(",
+    "items().update_addressed(",
     "items().delete(",
     "items().revert_to_revision(",
     "items().delete_revision(",

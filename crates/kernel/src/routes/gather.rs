@@ -32,11 +32,8 @@ use crate::gather::page_size;
 /// The language a gather runs in for a page in `language`: `Some` when the
 /// translation overlay applies, `None` when it does not.
 ///
-/// The overlay reads `item_translation`, which belongs to the content
-/// translation plugin, so it applies only where that plugin is on, and only
-/// in a language other than the site default. A site with two languages and
-/// no content translation used to JOIN the missing table on every gather page
-/// outside the default language and answer 500 (B371).
+/// The overlay applies only where the content translation plugin is on, as on
+/// an item's own page, and only in a language other than the site default.
 pub fn query_language(state: &AppState, language: &str) -> Option<String> {
     overlay_language(
         language,
@@ -45,8 +42,8 @@ pub fn query_language(state: &AppState, language: &str) -> Option<String> {
     )
 }
 
-/// The plugin that owns `item_translation`.
-const TRANSLATION_PLUGIN: &str = "trovato_content_translation";
+/// The plugin that turns translations on.
+const TRANSLATION_PLUGIN: &str = crate::plugin::names::CONTENT_TRANSLATION;
 
 /// [`query_language`] without the state it reads.
 fn overlay_language(language: &str, default: &str, translation_enabled: bool) -> Option<String> {
@@ -1285,7 +1282,8 @@ async fn content_region(
         return layout.main_column(sidebar, &|_| false);
     }
     // Tiles that cannot be read are the page's to report when it draws them.
-    let Ok(active) = state.tiles().active().await else {
+    let theme = state.theme().current_theme_name();
+    let Ok(active) = state.tiles().active_under(&theme).await else {
         return layout.main_column(sidebar, &|_| false);
     };
     let roles = crate::services::tile::viewer_roles(page.viewer);
@@ -1678,7 +1676,7 @@ async fn preload_widget_data(
     // or are narrowed by.
     let field_name = |path: &str| {
         let path = path.strip_prefix("fields.").unwrap_or(path);
-        path.split('.').next().unwrap_or(path).to_string()
+        crate::gather::governing_field(path).to_string()
     };
     // A `List` field left at the default Text widget lists its allowed values.
     let list_field = |filter: &crate::gather::QueryFilter| {
@@ -2666,7 +2664,7 @@ mod language_context_tests {
         assert_eq!(overlay_language("fr", "en", true), Some("fr".to_string()));
     }
 
-    /// Without the plugin there is no `item_translation` to read.
+    /// Without the plugin a listing is in the default language.
     #[test]
     fn none_in_another_language_with_translation_off() {
         assert_eq!(overlay_language("fr", "en", false), None);

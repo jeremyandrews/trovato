@@ -308,7 +308,7 @@ it.
 | Language prefix routing, default-language prefix, negotiation | user/operator | `crates/kernel/src/middleware/language.rs` | yes: /it/ pages (tile comments) | P7.1; P7.2 |
 | Content translation admin (translate, edit, delete per language) | admin | `crates/kernel/src/routes/admin_translation.rs` | yes: tutorial page--admin--content--translations.html | P7.4 |
 | Translations as config (`item_translation.<uuid>.<lang>.yml`) | operator | `crates/kernel/src/config_storage/direct.rs` | yes: demo/config/seed-italian | P7.3 |
-| Plugin translation writes through item-api | developer | `crates/kernel/src/host/item.rs` | no (ritrovo_translate uses raw_sql on item_translation) | not taught: `ritrovo_translate` writes translations with SQL; P10 gives the item-api rule |
+| Plugin translation writes through item-api | developer | `crates/kernel/src/host/item.rs` | no | not taught: `ritrovo_translate` wrote translations with SQL, which is refused since they are items; P10 gives the item-api rule |
 | hreflang links, front-page translations, `<html lang>` | user | `crates/kernel/src/routes/front.rs` | yes: ritrovo_translate/src/lib.rs (hreflang) | P7.2 (`<html lang>`, the front page); hreflang links not taught: no step reads the page head |
 | Admin interface translation function `t`, pseudo-locales | admin/developer | `crates/kernel/src/i18n.rs` | no | not taught: admin interface languages, no story step |
 | Admin JavaScript strings translated | admin | `static/js/ai-admin.js` | no | not taught: internal (no user or developer action) |
@@ -581,7 +581,7 @@ it.
 | Paths: `PLUGINS_DIR`, `TEMPLATES_DIR`, `STATIC_DIR`, `THEMES_DIR`, `UPLOADS_DIR`, `FILES_URL`, `PAGEFIND_OUTPUT_DIR` | operator | `crates/kernel/src/config.rs` | yes: demo-bootstrap.sh:32 | P2.3 |
 | Storage: `FILE_STORAGE`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_ALLOW_HTTP` | operator | `crates/kernel/src/config.rs` | no | P8.6 (`FILE_STORAGE`) |
 | Cron and timers: `CRON_KEY`, `CRON_INTERVAL_SECS`, `TIMER_MAX_*`, `TIMER_MIN_REPEAT_SECS` | operator | `crates/kernel/src/config.rs` | yes: CRON_KEY in demo-cron.sh | P2.3 (`CRON_INTERVAL_SECS`); P8.1 (`CRON_KEY`); `TIMER_*` not taught: the defaults suit Ritrovo |
-| Plugin limits: `PLUGIN_FUEL_LIMIT`, `PLUGIN_ENABLE_FUEL`, `PLUGIN_LIMIT_*`, `PLUGIN_MAX_*`, `PLUGIN_*_WALLCLOCK_SECS`, `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS`, `DISABLED_PLUGINS` | operator | `crates/kernel/src/config.rs` | no | not taught: defaults suit Ritrovo; plugin-development.md lists them |
+| Plugin limits: `PLUGIN_FUEL_LIMIT`, `PLUGIN_BACKGROUND_FUEL_LIMIT`, `PLUGIN_ENABLE_FUEL`, `PLUGIN_LIMIT_*`, `PLUGIN_LOCK_TIMEOUT_MS`, `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`, `PLUGIN_MAX_*`, `PLUGIN_*_WALLCLOCK_SECS`, `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS`, `DISABLED_PLUGINS` | operator | `crates/kernel/src/config.rs` | no | not taught: defaults suit Ritrovo; INSTALL.md lists them |
 | Mail: `SMTP_*` (env only), `MAIL_WORKERS`, `MAIL_BATCH`, `MAIL_*_LIMIT`, `MAIL_*_RETENTION_DAYS` | operator | `crates/kernel/src/config.rs` | no | P6.10 |
 | Security: `TRUSTED_PROXIES`, `CLIENT_IP_STORAGE`, `COOKIE_SECURE`, `COOKIE_SAME_SITE`, `CSP_REPORT_URI`, `CSP_REPORT_ONLY`, `CORS_ALLOWED_ORIGINS`, `JWT_SECRET`, `SECURITY_AUDIT_RETENTION_DAYS` | operator | `crates/kernel/src/config.rs` | no | P8.1; P8.6 |
 | Rate limits: `TROVATO_RATE_LIMIT_<BUCKET>[__<ROLE>]` | operator | `crates/kernel/src/middleware/rate_limit.rs` | no | P8.1 |

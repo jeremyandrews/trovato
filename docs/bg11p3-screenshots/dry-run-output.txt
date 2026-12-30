@@ -1,0 +1,7 @@
+Would import 1 config entities (/tmp/shots/one)
+  item_type: 1
+Changes to item types:
+  event: label "Event" becomes "Meetup"
+  event: rules [{"at_least_one":["code","topic"]},{"compare":{"left":"opens","op":"lt","right":"closes"}},{"required_when":{"field":"other_topic","when":{"equals":"other","field":"topic"}}}] becomes [{"at_least_one":["code","topic"]},{"compare":{"left":"opens","op":"lt","right":"closes"}}]
+  event: field code, constraint max_length 8 becomes 12
+  event: field other_topic removed (no item holds a value)

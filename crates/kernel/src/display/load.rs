@@ -142,6 +142,7 @@ pub(crate) async fn render(
         references: page.references.clone(),
         field_kinds: state.field_kinds().clone(),
         image_styles: state.image_styles().is_some(),
+        media: page.media.clone(),
         ..Support::default()
     };
 
@@ -362,7 +363,7 @@ pub(crate) fn targets_of(
 /// shown only as its linked label is loaded for its title and nothing below
 /// it is. The files of the items drawn through a lens that the page has not
 /// resolved yet are resolved in one more lookup, under the rule
-/// `/files/{path}` applies. Nothing is loaded when no reference look is in
+/// `/files/{path}` applies, and their media in another. Nothing is loaded when no reference look is in
 /// use, which is the generated default's case.
 pub(crate) async fn load_targets(
     state: &AppState,
@@ -454,7 +455,7 @@ pub(crate) async fn load_targets(
         .flat_map(|item| {
             item.definitions
                 .iter()
-                .filter(|d| matches!(d.field_type, FieldType::File))
+                .filter(|d| crate::content::file_refs::is_file_field(d))
                 .flat_map(|d| {
                     crate::content::file_refs::file_field_values(item.fields.get(&d.field_name))
                 })
@@ -473,4 +474,15 @@ pub(crate) async fn load_targets(
             Err(e) => tracing::warn!(error = %e, "failed to resolve referenced items' files"),
         }
     }
+
+    // Their media, those the page has not read yet.
+    let media: Vec<Uuid> = drawn
+        .iter()
+        .filter_map(|id| support.items.get(id))
+        .flat_map(|item| crate::content::media_field::ids_in(&item.fields, &item.definitions))
+        .collect();
+    let Support {
+        media: page, files, ..
+    } = support;
+    page.read(state, viewer, media, &drawn, files).await;
 }

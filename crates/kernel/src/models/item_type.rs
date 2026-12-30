@@ -102,6 +102,9 @@ impl ItemType {
         if self.kind == crate::content::kind::MEDIA_KIND {
             crate::content::media::check_type_settings(&self.type_name, &self.settings)?;
         }
+        if self.kind == crate::content::kind::TILE_KIND {
+            crate::content::tile_kind::check_type_settings(&self.type_name, &self.settings)?;
+        }
         Ok(())
     }
 }
@@ -135,6 +138,14 @@ impl CreateItemType {
                 .clone()
                 .unwrap_or_else(|| serde_json::json!({}));
             crate::content::media::check_type_settings(&self.type_name, &settings)?;
+        }
+        // A tile type names a kernel renderer (BG15 part 13).
+        if self.kind == crate::content::kind::TILE_KIND {
+            let settings = self
+                .settings
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            crate::content::tile_kind::check_type_settings(&self.type_name, &settings)?;
         }
         Ok(())
     }
@@ -370,10 +381,11 @@ impl ItemType {
     ///
     /// On conflict this replaces the label, description and the whole
     /// `settings` column, `fields` included. Only for callers that mean to
-    /// overwrite a definition: config import and
-    /// [`ContentTypeRegistry::replace`](crate::content::ContentTypeRegistry::replace).
-    /// Plugin registration does not: it keeps what an admin saved, through
-    /// [`Self::upsert_plugin_declared`]. On a site's host it writes the site's
+    /// overwrite a definition:
+    /// [`ContentTypeRegistry::replace`](crate::content::ContentTypeRegistry::replace)
+    /// (config import writes through [`Self::import_replace`]). Plugin
+    /// registration does not: it merges into what an admin saved
+    /// ([`crate::content::declared`]). On a site's host it writes the site's
     /// own type, and fails for a name the network holds.
     pub async fn upsert(pool: &PgPool, input: CreateItemType) -> Result<Self> {
         Self::upsert_with(pool, input, true).await
@@ -386,9 +398,110 @@ impl ItemType {
         Self::upsert_with(pool, input, false).await
     }
 
+    /// Why config may not write the type `type_name` with `kind`: the type is
+    /// one of the kernel's own ([`crate::content::kind::is_kernels_own`]),
+    /// which holds what the kernel puts there, and the file gives it another
+    /// kind (a file that names none means `content`). `None` when it may.
+    ///
+    /// Asked of the stored type, not of the name alone: a network that used
+    /// the name `comment` for a content type before comments were items keeps
+    /// that type, and imports its own export.
+    pub async fn kernels_own_problem(
+        pool: &PgPool,
+        type_name: &str,
+        kind: &str,
+    ) -> Result<Option<String>> {
+        if kind == type_name || !crate::content::kind::is_kernels_own(type_name) {
+            return Ok(None);
+        }
+        let stored = Self::find_network(pool, type_name).await?;
+        Ok(stored.filter(|t| t.kind == type_name).map(|_| {
+            format!(
+                "item type '{type_name}' is the kernel's own, of kind '{type_name}', and cannot \
+                 become one of kind '{kind}': give your type another name"
+            )
+        }))
+    }
+
     async fn upsert_with(pool: &PgPool, input: CreateItemType, set_kind: bool) -> Result<Self> {
         let site = crate::tenant_scope::site_host_tenant();
         input.check_kind(pool, site).await?;
+        let mut tx = pool.begin().await.context("failed to start a type write")?;
+        let row = Self::upsert_in(&mut tx, input, site, set_kind).await?;
+        tx.commit()
+            .await
+            .context("failed to commit the type write")?;
+        Ok(row)
+    }
+
+    /// Config import's write of a whole type: [`Self::upsert`], in one
+    /// transaction that first locks the stored row (the site's own on a
+    /// site's host, the network's elsewhere), refuses a write that would
+    /// drop a field holding values ([`crate::content::type_import::refuse_dropping_held`]),
+    /// and keeps the stored record of what a plugin last declared
+    /// ([`crate::content::declared::carry_records`]). A record the input
+    /// carries is never written: it is the kernel's bookkeeping, not config.
+    pub async fn import_replace(pool: &PgPool, mut input: CreateItemType) -> Result<Self> {
+        let site = crate::tenant_scope::site_host_tenant();
+        input.check_kind(pool, site).await?;
+        let mut tx = pool.begin().await.context("failed to start a type write")?;
+        let stored = Self::lock_own(&mut tx, site, &input.type_name).await?;
+        let mut settings = input
+            .settings
+            .take()
+            .unwrap_or_else(|| serde_json::json!({}));
+        crate::content::declared::strip_type_settings(&mut settings);
+        if let Some(stored) = &stored {
+            crate::content::type_import::refuse_dropping_held(&mut tx, site, stored, &settings)
+                .await?;
+            crate::content::declared::carry_records(&stored.settings, &mut settings);
+        }
+        input.settings = Some(settings);
+        let row = Self::upsert_in(&mut tx, input, site, true).await?;
+        tx.commit()
+            .await
+            .context("failed to commit the type write")?;
+        Ok(row)
+    }
+
+    /// The type `type_name` this scope writes (the site's own on a site's
+    /// host, the network's elsewhere), its row locked until `conn`'s
+    /// transaction ends.
+    async fn lock_own(
+        conn: &mut sqlx::PgConnection,
+        site: Option<Uuid>,
+        type_name: &str,
+    ) -> Result<Option<Self>> {
+        let row = match site {
+            Some(site) => {
+                let sql = format!(
+                    "SELECT {SITE_COLS} FROM site_item_type WHERE tenant_id = $1 AND type = $2 FOR UPDATE"
+                );
+                sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+                    .bind(site)
+                    .bind(type_name)
+                    .fetch_optional(&mut *conn)
+                    .await
+            }
+            None => {
+                let sql =
+                    format!("SELECT {NETWORK_COLS} FROM item_type WHERE type = $1 FOR UPDATE");
+                sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+                    .bind(type_name)
+                    .fetch_optional(&mut *conn)
+                    .await
+            }
+        };
+        row.context("failed to lock the item type")
+    }
+
+    /// [`Self::upsert_with`]'s statement, in the caller's transaction.
+    async fn upsert_in(
+        conn: &mut sqlx::PgConnection,
+        input: CreateItemType,
+        site: Option<Uuid>,
+        set_kind: bool,
+    ) -> Result<Self> {
         let type_name = input.type_name.clone();
         let kind_update = if set_kind {
             ", kind = EXCLUDED.kind"
@@ -417,13 +530,12 @@ impl ItemType {
         };
         // A stored media type keeps its kind through an upsert that does not
         // set it: the row written is checked, before it commits.
-        let mut tx = pool.begin().await.context("failed to start a type write")?;
         let row = Self::bind_input(
             sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql)),
             input,
             site,
         )
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| match e {
             // The database refuses a change of kind for a type with items.
@@ -438,9 +550,6 @@ impl ItemType {
             e => anyhow::Error::new(e).context("failed to upsert item type"),
         })?;
         row.refuse_invalid_media()?;
-        tx.commit()
-            .await
-            .context("failed to commit the type write")?;
         Ok(row)
     }
 
@@ -495,6 +604,76 @@ impl ItemType {
             })?;
 
         Ok(item_type)
+    }
+
+    /// The network type `type_name`, its row locked until `conn`'s
+    /// transaction ends: what plugin registration merges a declaration into
+    /// ([`crate::content::declared`]). A plugin's types are the network's,
+    /// whatever the scope.
+    pub(crate) async fn lock_network(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+    ) -> Result<Option<Self>> {
+        Self::lock_own(conn, None, type_name).await
+    }
+
+    /// Insert a type a plugin declares for the first time, as `input` gives
+    /// it, unless a row of that name exists: `None` then, and the caller
+    /// merges into the row instead.
+    pub(crate) async fn insert_plugin_declared(
+        conn: &mut sqlx::PgConnection,
+        input: CreateItemType,
+    ) -> Result<Option<Self>> {
+        let sql = format!(
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
+             VALUES ($1, $2, $3, $4, COALESCE($5, 'Title'), $6, $7::jsonb) \
+             ON CONFLICT (type) DO NOTHING \
+             RETURNING {NETWORK_COLS}"
+        );
+        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .bind(&input.type_name)
+            .bind(&input.label)
+            .bind(&input.description)
+            .bind(input.has_title.unwrap_or(true))
+            .bind(&input.title_label)
+            .bind(&input.plugin)
+            .bind(input.settings.unwrap_or(serde_json::json!({"fields": []})))
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to insert a plugin-declared item type")
+    }
+
+    /// Write a plugin's merged declaration into the network type
+    /// `type_name`, locked by [`Self::lock_network`] in the same
+    /// transaction. `plugin` and `kind` stay as the row has them.
+    pub(crate) async fn write_plugin_merge(
+        conn: &mut sqlx::PgConnection,
+        type_name: &str,
+        label: &str,
+        description: Option<&str>,
+        title_label: Option<&str>,
+        settings: &serde_json::Value,
+    ) -> Result<Self> {
+        let sql = format!(
+            "UPDATE item_type SET label = $2, description = $3, has_title = true, \
+                title_label = COALESCE($4, item_type.title_label, 'Title'), settings = $5 \
+             WHERE type = $1 AND kind = 'content' \
+             RETURNING {NETWORK_COLS}"
+        );
+        sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
+            .bind(type_name)
+            .bind(label)
+            .bind(description)
+            .bind(title_label)
+            .bind(settings)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to write a plugin's declaration")?
+            .with_context(|| {
+                format!(
+                    "item type '{type_name}' exists with a kind other than content, so a plugin cannot declare it"
+                )
+            })
     }
 
     /// Delete a content type: the request's site's own on a site's host (never

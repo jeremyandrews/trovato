@@ -1,4 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// `FieldType::File` is deprecated for new fields; its values work for all of 1.x,
+// and the card lens draws the image a File field names on the stored posts.
+#![allow(deprecated)]
 //! B540: page builder references drawn through lenses, gather references
 //! with arguments, and the "as listed" order.
 //!

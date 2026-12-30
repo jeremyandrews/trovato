@@ -70,7 +70,12 @@ variable with a documented fallback (`config.rs:120-192`):
 | Tap epoch deadline | 10 s | **none** |
 | Invoke epoch deadline | 10 s | **none** |
 | Background tap deadline | 150 s | `PLUGIN_BACKGROUND_TAP_DEADLINE_SECS` |
-| Fuel | **off** | `PLUGIN_ENABLE_FUEL`, `PLUGIN_FUEL_LIMIT` |
+| Fuel | 10,000,000,000 a call | `PLUGIN_ENABLE_FUEL`, `PLUGIN_FUEL_LIMIT` |
+| Fuel, background tap | 150,000,000,000 a call | `PLUGIN_BACKGROUND_FUEL_LIMIT` |
+| Rows one SQL statement returns | 10,000 | `PLUGIN_LIMIT_QUERY_ROWS` |
+| Bytes one SQL statement returns | 16 MB | `PLUGIN_LIMIT_QUERY_BYTES` |
+| Wait of an SQL statement for a lock | 2 s | `PLUGIN_LOCK_TIMEOUT_MS` |
+| One statement of a plugin's migration | 30 min | `PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS` |
 
 *Invariant:* a plugin cannot exhaust host memory or CPU, and a breach is
 attributed to the plugin rather than failing anonymously. Growth breaches raise
@@ -80,9 +85,20 @@ a trap carrying the plugin name (`limits.rs:165-198`).
 only**. Time parked in a host call is credited back
 (`tap/dispatcher.rs:364-377`), by design, labelled F-WALLCLOCK. Per host call
 bounds exist separately (database 5 s, HTTP transfer budget 60 s), but a plugin
-looping over slow host calls has no single overall deadline. Fuel being off by
-default means epoch interruption is the only CPU bound in the shipped
-configuration.
+looping over slow host calls has no single overall deadline. Fuel is on by
+default (B365), so a call has two CPU bounds: a time, checked once a second, and
+a number of instructions, which does not depend on how busy the machine is.
+
+*Invariant:* a statement of a plugin's `db` call that returns more rows or bytes
+than its limit is refused, and a write rolled back, before the rest is read; its
+connection is closed, not returned to the pool with rows still to come
+(`host/db.rs`, `Reader`). The row that passes the limit is held once, by the
+database driver, before it is counted, so one value of up to PostgreSQL's 1 GB
+can be in memory for a moment, once for each call that asks for one. A JSON
+value over 64 KB is copied as text, never taken apart. The `query` interface has
+a reader of its own, bounded by its page of at most 100 rows and a statement
+timeout of 5 seconds, and not by bytes. A callee of `invoke` has a budget of its
+own, so what bounds a chain of them is the request's wall clock.
 
 **Capability model.** A plugin ships `{name}.info.toml` with a `[capabilities]`
 table parsed into six fields (`info_parser.rs:158-251`), every one deny by
@@ -305,10 +321,16 @@ Cookie flags (`session.rs:34-40`): `Secure` and `HttpOnly` hardcoded true,
 `SameSite` configurable and defaulting to `Strict`, expiry `OnInactivity(24h)`,
 no explicit `Path` or `Domain`.
 
-*Invariant:* every authentication state change rotates the session id. There is
-one seam, `setup_session` (`routes/auth.rs:194-211`), whose first act is
-`cycle_id()`, and password login, passkey login, recovery, password change,
-going passwordless and a username change all go through it.
+*Invariant:* every authentication state change rotates the session id. A session
+is made in one place, `sign_in` in `routes/sign_in.rs`: its private
+`setup_session`, whose first act is `cycle_id()`, is the only code that writes
+`SESSION_USER_ID` to a session that is kept, and `second_factor_login_test`
+checks that. (`middleware/api_token.rs` puts it in a session made for one request
+and never stored.) `sign_in` takes a `Cleared`, which only that module can make:
+from `decide`, for an account that owes no code, from `check_code`, after a right
+one, or for a verified passkey. Password, JSON, external and recovery sign in and
+the passkey login all come through it. A password change, going passwordless and a
+username change rotate the id of the session they are in.
 
 *Worth attention:* there is **no absolute session lifetime**, only the 24 hour
 idle timeout. "Remember me" is written to the session and read nowhere;
@@ -340,10 +362,86 @@ timeout, and is removed **before** verification so a replayed finish has
 nothing to verify against. The counter is re-checked by the kernel itself
 rather than trusting the library; a regression flags and audits but
 deliberately does not auto revoke. A passkey is a **full password replacement**,
-not a second factor, and an account may drop its password entirely only when a
+which asks for no code (below), and an account may drop its password entirely only when a
 passkey and a non password recovery path both exist. The kernel sets no
 explicit user verification policy, so whatever `webauthn-rs` 0.5.5 defaults to
 applies.
+
+**Two factor.** An account can set up an authenticator app at
+`/user/two-factor` (`routes/two_factor.rs`, `services/second_factor.rs`), and
+sign in then asks for its code (`routes/sign_in.rs`). *Invariants at sign in:*
+
+- After a right password, an external sign in or an account recovery there is no
+  session, only a marker under a new session id: account, site, what was asked for
+  and the time. It lives five minutes on that site. It holds a digest of the
+  password hash and the sealed factor, so a password change, a removed, replaced
+  or reset factor ends it, and it ends when another sign in starts, at sign out
+  and when it is used.
+- `/user/login/verify` repeats every check made before the password (blocked
+  account, lock, access rules by what was typed and by the account's name), then
+  checks and spends the code with the account's row locked. A code, a recovery
+  code and a marker each make one session at most, also when two requests come
+  together.
+- A wrong code counts toward the account's lock and its `password` limit. Failed
+  attempts are cleared, the login recorded and `auth.login_succeeded` sent only
+  once the session is stored, so a right password resets nothing. Wrong codes are
+  also counted under a name of their own, which a new password (recovery, a reset
+  link) and an unlock of one's own account leave alone.
+- An account whose factor this server cannot check (`ENCRYPTION_KEY` missing or
+  another one) is refused and the log says why.
+- A passkey asks for no code. JSON sign in answers 401 `second_factor_required`
+  and keeps nothing.
+- An administrator (`user_second_factor_reset`, from a browser only, never their
+  own) and `trovato user reset-second-factor` take a factor off without a code.
+
+**A role can require a second factor** (`roles.requires_second_factor`, B353). *Invariants:*
+
+- It is decided in one place, `decide` in `routes/sign_in.rs`, after the password, the
+  external provider or the recovery proof and never before: a wrong password says
+  nothing of a role or a passkey. An error while reading the roles fails the sign in.
+- An account with an app is asked for its code. One with a passkey that works on this
+  site and no app is refused by every other way in. One with neither gets a session
+  that carries `second_factor_required`.
+- The required action gate (`middleware/required_action.rs`) reads that flag from the
+  session alone. A held session reaches the two factor pages, the passkey page and the
+  two registration routes, by the methods they take, sign out and static files. A
+  password that must change comes first.
+- The flag goes when the account sets a factor up in that session, or when no role
+  requires one any more. If the account got a factor elsewhere, the session stays held
+  and can set up nothing: it proved the password alone.
+- The last factor cannot be removed by its owner while a role requires one. Both
+  removals and both enrolments take the account's row lock first.
+- Only an administrator (on a hosted site, an owner) at the role's form in a browser
+  changes the setting or deletes a role that has it. A config import can too, from a shell.
+- Whether a passkey works is asked of the site's addresses, never of the request's `Host`:
+  a caller could pick a host where the owner's passkey does not count, and enrol.
+
+*Known:* somebody who has only the password of an account that never set a factor up can
+sign in and set up their own. The setting protects an account from the moment it has a
+factor.
+
+*Invariants of the factor:* the secret is sealed under
+`ENCRYPTION_KEY` and shown only in the answer to the post that made it, the ten
+recovery codes only in the answer to the post that confirmed; a confirmed
+factor is never replaced, and only a current code or an unused recovery code
+removes it, spent in the same transaction; every checked code counts in the
+account's `password` limit, refused when Redis cannot be read; no form tap is
+handed a typed code (`Form::rendered_inputs`); starting a setup asks for the
+account's current password, when it has one; turning the factor on ends every other
+session of the account, which was made without a code, and a sign in is in the
+account's device list before it looks for a factor once more, so one that overlaps is
+stopped or ended. *Known:* the browser that turns the factor on keeps its session id,
+so a copy of its cookie lives on as its session does. Ending sessions goes by the
+device list, one session id for each device, looked at after a request is handled: an
+older session forked by two sign ins at once, or under an id the list has not seen yet,
+has one more request, as after a password change. In it, as before the factor was on,
+it could add a passkey or a token. Further, an account without a password
+is not asked for one, so whoever holds an open session of it can set a factor up.
+Registering a passkey asks for neither a password nor a code, on any account: whoever
+holds an open session of one can add a passkey of their own and later sign in with it
+without a code. It stays until it is revoked, or removed with a second factor reset. Guesses are bounded by
+the lock and by 5 a minute for an account, with no daily limit. API tokens and OAuth
+clients have no second factor of their own.
 
 **API tokens.** 32 random bytes hex, SHA-256 at rest, raw value returned once,
 maximum 25 per user, optional expiry enforced in the lookup query, revocation a
@@ -486,9 +584,16 @@ editorial stage must be made a full superuser, which also hands them
 from `tap_perm`, dispatched at boot and persisted to `plugin_permission`
 (`plugin/permission_registry.rs`). That table is a **cache of declarations,
 never a grant**: `role_permissions` remains the only place a permission is held.
-Three rejections stop collision or escalation at declaration time: a name in
-`KERNEL_PERMISSIONS`, a name another plugin already declared, and an empty or
-over long name. A rejection is logged and skipped, never fatal.
+A permission belongs to the plugin that first declared it, by that table's
+`plugin` column (`settle` decides, under an advisory lock), also while its owner
+is disabled, removed or no longer declares it with a role still holding it. An
+uninstall takes the grants and frees the name in one transaction. The names of
+the shipped plugins are theirs from the start (`plugin/shipped_permissions.rs`).
+Refused at declaration time: a name of another plugin's, a name in
+`KERNEL_PERMISSIONS` or one the kernel derives (content types, fields, text
+formats, vote kinds, workflows), and an empty or over long name or one with a
+control character. A rejection is logged, listed at `/admin/plugins` and skipped,
+never fatal.
 
 *Note:* `crates/kernel/src/plugin/gate.rs` is **not** part of the permission
 model despite the name. It is plugin auto enablement and conditional route
@@ -880,8 +985,8 @@ and never a `Component`. RUSTSEC-2026-0325: not reachable, the host linker
 defines no tags and rejects imports outside the declared kernel interfaces and
 `wasi_snapshot_preview1`. RUSTSEC-2026-0326: not reachable, there is no
 `try_call` anywhere. RUSTSEC-2026-0315: reachable only with
-`PLUGIN_ENABLE_FUEL=true`, which is off by default, and epoch interruption
-bounds CPU regardless. RUSTSEC-2026-0316: not reachable, component model only.
+`PLUGIN_ENABLE_FUEL=true`, which was off by default then and is on since B365,
+and epoch interruption bounds CPU regardless. RUSTSEC-2026-0316: not reachable, component model only.
 Each is a claim to check rather than a result to trust, like everything else in
 this brief.
 
@@ -1193,6 +1298,7 @@ complete), and it does not run again once installed.
 
 Environment variables all live in `.env.example`, loaded by `dotenvy`. The ones
 that matter: `PORT`, `DATABASE_URL`, `REDIS_URL`, `SITE_URL`, `PLUGINS_DIR`,
+`PLUGIN_OVERRIDES`,
 `CRON_KEY`, `JWT_SECRET` (required by the OAuth2 plugin, minimum 32 bytes),
 `TRUSTED_PROXIES` (empty by default, and section 1.9 explains why that matters),
 and `TROVATO_RATE_LIMIT_<BUCKET>`.
@@ -1205,8 +1311,13 @@ following `INSTALL.md` verbatim gets a server with zero plugins and no error
 explaining why. The prebuilt container image does carry them; the clone does
 not.
 
-The loader expects `PLUGINS_DIR/<dir>/<name>.wasm` where `<name>` matches the
-`.info.toml` in that directory. There is **no single documented command** that
+The loader expects `PLUGINS_DIR/<name>/<name>.wasm` beside `<name>.info.toml`,
+which names the same `<name>`. A name belongs to one plugin and never to the
+kernel (`crates/kernel/src/plugin/names.rs` lists the kernel's own and the
+plugins it treats specially, `plugin/discovery.rs` applies the rules): a
+`trovato_` or `test_` name loads from the first directory of `PLUGINS_DIR` only,
+and a name in two directories from neither, unless the operator lists it in
+`PLUGIN_OVERRIDES`. There is **no single documented command** that
 builds and installs them all for a native run; the following is assembled from
 the `Dockerfile`'s own list and copy step:
 

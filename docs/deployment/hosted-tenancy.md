@@ -376,7 +376,11 @@ package.
 builds it with that repository's own `rust-toolchain.toml`, and writes
 `<out_dir>/<name>/` with the manifest, the module and any `migrations/`, the
 shape the image gives its own plugins. The install appends `<out_dir>` to
-`PLUGINS_DIR` (`deploy/hosted/hosted.env.example`).
+`PLUGINS_DIR` (`deploy/hosted/hosted.env.example`). A plugin from there needs a
+name of its own: one that starts with `trovato_` or `test_`, or that a plugin of
+the image has, is refused unless `PLUGIN_OVERRIDES` lists it
+([plugin names](../plugin-development.md#plugin-names)), and **Plugins** in the
+admin and `trovato plugin check` say why.
 
 - To add a plugin, add a `[[plugin]]` table and run the script.
 - To move a pin, change `rev` to the new full SHA, run the script, then restart.
@@ -566,11 +570,12 @@ These stay on `SITE_URL`, the network's address, on every site: the WebAuthn
 relying party, and the form action origin kept by `full_html` (a process wide
 filter with no site at hand; on a site an absolute form action to the site's
 own address is dropped rather than kept, which is the safe side). Passkeys
-therefore work on `SITE_URL`'s own host only: the relying
+therefore work on `SITE_URL`'s own host only, and on a site's host that is listed in
+`WEBAUTHN_RELATED_ORIGINS` ([changing the domain](../operations/changing-domain.md)): the relying
 party's ID is that host and its origin is exactly `SITE_URL`
 (`services/webauthn.rs` `build_webauthn`, which allows no subdomains), so a
 passkey ceremony started on a site's host, a subdomain of `BASE_DOMAIN` or
-a custom domain, fails the origin check. A user with a passkey signs in on
+a custom domain, fails the origin check unless that host is listed. A user with a passkey signs in on
 the network's host (`SITE_URL`, normally `NETWORK_HOST`). A single site,
 and `NETWORK_HOST`, use `SITE_URL` exactly as before.
 
@@ -683,6 +688,60 @@ nothing there.
 `member add` answers the same whether or not an account of that name or
 address exists, and a site's member list shows its own members only. Group
 types inside a site map to its roles by name ([groups](../groups.md)).
+
+### Copies of the network's roles
+
+A new site also gets its own copy of each ordinary role of the network: the
+roles plugins seed (`category_admin`, `comment_moderator`, `media_admin`,
+`redirect_admin` and the others an enabled plugin adds) and the roles an
+operator wrote. The copy is the site's own role from then on: changing or
+deleting the network's role changes nothing on any site, and the site's owner
+changes its copy as they change any role of theirs, which reaches neither the
+network nor another site. A copy holds only what a site role may hold of the
+network role's permissions; a role left with none (`oauth_admin`, which holds
+only `administer oauth clients`) is not copied. The `anonymous`,
+`authenticated` and administrator roles are never copied, and a name the site
+has already (`owner`, `author`, `moderator`, `system`) keeps the site's own
+role. The permissions that spend or show the site's own AI (`use ai`,
+`configure ai`, `view ai usage`) are never copied: only the site's owner
+gives them, and `--replace` below leaves those a copy was given. Nobody is
+given a copy: the site's owner gives it on the account form, as they give
+every role of theirs (and whom they let manage the site's people may give it
+when they hold every permission it holds). A copy takes the network role's
+label, or its machine name when another role of the site has that label, or
+its machine name and a number when that is taken too.
+
+A site created before a role existed, or before this release, does not get
+it by itself. Give it one:
+
+```sh
+trovato site adopt-template jibnotes role comment_moderator
+trovato site adopt-template jibnotes role comment_moderator --replace
+```
+
+The first prints the permissions the copy holds; run again, it says nothing
+changed and leaves the site's role as it is. With `--replace` the site's role
+of that name is given the network role's permissions as they are now, and the
+command prints what it added and what it took away. `role` is the only kind
+there is so far; any other kind, an unknown site or an unknown role is refused
+and nothing changes. Each copy records the role it came from and a hash of
+what it held, so a later release can tell a copy from a role the site wrote.
+
+### What the code ships
+
+`trovato site catalogue` lists every item type, gather and text format the
+kernel and the enabled plugins ship, one a line: owner, kind, id and
+`shipped` (stored as the code shipped it), `edited` (changed since, on the
+network) or `missing` (not stored). The catalogue reports an edit and changes
+nothing. A start leaves an edited gather or text format as it is; a plugin's
+item type has its label, description and declared fields written again from
+the plugin at every start, as before. `--json` adds both hashes. The
+load testing plugin, `goose`, is not built with the others and ships no
+catalogue file, so its item types are not listed.
+
+```sh
+trovato site catalogue
+```
 
 ## A site's own settings
 
@@ -927,7 +986,7 @@ finds it. A plugin's migrations still run once per install, since the code is
 shared.
 
 A plugin's own table that holds one site's content (`book_page`,
-`item_translation`, `editing_lock`, `doc_ingest_status`) names its site in
+`editing_lock`, `doc_ingest_status`) names its site in
 `tenant_id`, taken from the item each row is about, whatever writes the row.
 The owning plugin reads and writes those rows by item, so it works on a
 site's own host as it did before. Plugin cache entries, variables and jobs

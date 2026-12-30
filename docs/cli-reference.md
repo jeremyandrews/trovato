@@ -27,20 +27,22 @@ account; the content importer keeps each record's own author.
 | `trovato` / `trovato serve` | Start the HTTP server. |
 | `trovato migrate` | Apply pending kernel and plugin migrations. |
 | `trovato plugin new <name>` | Scaffold a plugin under `plugins/`. |
-| `trovato plugin list` | List discovered plugins and their status. |
+| `trovato plugin list` | List discovered plugins and their status, then the plugins that do not load and why. |
+| `trovato plugin check` | Say which plugins on the search path would not load, and why, from `PLUGINS_DIR` and `PLUGIN_OVERRIDES` alone: it needs no database or Redis and writes nothing. Fails when one would not load, so it can run with a new release before an upgrade. |
 | `trovato plugin install <name>` | Run a plugin's migrations and enable it: its `tap_install`, then `tap_enable`, run. |
 | `trovato plugin migrate [<name>]` | Run pending migrations for one plugin, or all. |
 | `trovato plugin enable <name>` / `disable <name>` | Change a plugin's stored status (servers apply it on restart), calling its `tap_enable` (after its pending migrations, and `tap_install` on a first enable) or `tap_disable`. A failed `tap_enable` leaves it disabled and is the command's error; a failed `tap_disable` is printed and the plugin is disabled anyway. When the plugins cannot be loaded, `disable` still stores the plugin disabled, without its `tap_disable`, and says so. |
-| `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
+| `trovato plugin uninstall <name>` | Uninstall a disabled plugin: its `tap_uninstall` runs, then the tables its applied migrations created are dropped and those migrations forgotten. Its permissions are taken from every role, on hosted sites too, and their names are free for another plugin. It stays installed and disabled; enabling it again sets it up afresh. Refused while it is enabled, and when the tables cannot be known (its files are gone or a migration cannot be read). |
 | `trovato config export [<dir>] [--clean] [--site <name>]` | Export configuration to YAML; with `--site`, one site's own configuration only. |
-| `trovato config import [<dir>] [--dry-run] [--skip-unchanged] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. With `--skip-unchanged`, a file the site already holds exactly is left alone and counted as `unchanged` (an import with `--site` always does this); a role is always written. |
+| `trovato config import [<dir>] [--dry-run] [--skip-unchanged] [--site <name>]` | Import configuration from YAML; with `--site`, into that site and nowhere else. `--dry-run` writes nothing and lists what the import would change in each item type ([below](#trovato-config-import---dry-run)); an import never removes a field that items hold values in. With `--skip-unchanged`, a file the site already holds exactly is left alone and counted as `unchanged` (an import with `--site` always does this); a role is always written. |
 | `trovato install --admin-user <user> [--admin-mail <address>] --admin-password-stdin --site-name <name> [--site-mail <address>]` | Create the first administrator and complete the site step, with no browser involved. Idempotent: does nothing on an already installed site. |
 | `trovato user create <user> [--mail <address>] [--role <role>]... [--blocked] [--no-password]` | Create an account, as the admin "Add user" form does; the password is read from stdin. |
 | `trovato user reset-password <user> [<password>] [--site <name>]` | Set a password (read from stdin if omitted), end the user's sessions and clear a sign in lock. With `--site`, the account of that site; without it, the network's. |
-| `trovato user unlock <user> [--site <name>]` | Clear the lock too many wrong passwords put on an account's sign in, typed as its username or its email address, from every address; says whether there was one. The password is not changed. With `--site`, the account of that site; without it, the network's. |
+| `trovato user unlock <user> [--site <name>]` | Clear the lock too many wrong passwords or codes put on an account's sign in, typed as its username or its email address, from every address; says whether there was one. The password is not changed. With `--site`, the account of that site; without it, the network's. |
+| `trovato user reset-second-factor <user> [--passkeys] [--site <name>]` | Take the second factor off an account whose owner lost their phone and recovery codes, or whose server lost its `ENCRYPTION_KEY` (this command needs none): deletes the app's key and the recovery codes, ends the account's sessions, and records it. The password alone signs in again, to the pages that set up a new factor when one of the account's roles requires one. With `--passkeys`, removes the account's passkeys too. An account without a second factor is left alone, and the command says so. With `--site`, the account of that site; without it, the network's. |
 | `trovato user replay-erasures` | Delete again every account the erasure ledger lists that exists in the database. Run it right after restoring a backup. See [data retention](deployment/data-retention.md). |
 | `trovato user role-add <user> <role>` (alias `grant-role`) / `role-remove <user> <role>` / `roles <user>` | Manage a user's roles. `role-add <user> <role>` with a role that has the every permission setting (`administrator` unless an ordinary role already held the name) is the way back in when no active user holds an administrator role; it needs shell access. `role-remove` refuses to take the last administrator role from the last active holder. |
-| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, and create the owner as an account of the site (no password) holding `owner`. |
+| `trovato site create <machine_name> --owner <user> [--owner-mail <address>] [--name <name>] [--domain <host>]` | Create a site, seed its owner, author and moderator roles and its main menu, give it a copy of each ordinary network role, and create the owner as an account of the site (no password) holding `owner`. |
 | `trovato site domain add <machine_name> <hostname>` | Route a further host name to an existing site; only `default` may take the `BASE_DOMAIN` apex. |
 | `trovato site domain primary <machine_name> <hostname>` / `remove <machine_name> <hostname>` | Make one of a site's domains its primary (the address its links name), or remove a domain that is not the primary; each says whether anything changed. |
 | `trovato site plugin enable <machine_name> <plugin>` / `disable <machine_name> <plugin>` | Switch a `site_choice` or `operator_assigned` plugin on one site, live; enabling is refused when another plugin on the site serves one of its route shapes. The plugin's `tap_enable` or `tap_disable` runs on that site alone. |
@@ -48,6 +50,8 @@ account; the content importer keeps each record's own author.
 | `trovato site role add <machine_name> <role> [--permission <p>]...` | Add a role of the site's own, or permissions to one; a network only permission is refused. Prints `grants added: <n>`. |
 | `trovato site role list <machine_name> [<role>] [--json]` | List the site's own roles and their permissions, one grant a line, sorted. |
 | `trovato site role remove <machine_name> <role> [--permission <p>]...` | Take permissions from a site role (prints `grants removed: <n>`), or with no `--permission` delete a role the site added. |
+| `trovato site adopt-template <machine_name> <kind> <id> [--replace]` | Give an existing site its own copy of a network template; the only kind is `role`. Run again it changes nothing; `--replace` gives the copy the template's permissions and prints what it added and removed. |
+| `trovato site catalogue [--json]` | List what the kernel and the enabled plugins ship (item types, gathers, text formats): owner, kind, id and `shipped`, `edited` or `missing`. |
 | `trovato site item list <machine_name> [--type <t>] [--status published\|unpublished] [--after <id>] [--limit <n>] [--json]` | List one site's items, read only, by id, a page at a time. |
 | `trovato site disable <machine_name>` / `enable <machine_name>` | Disable a site (503 "not available" to all but its members) or enable it again, live. |
 | `trovato site static import <machine_name> <directory>` | Make a site's own static files, served under `/static/` on its addresses only, match a directory. |
@@ -68,7 +72,7 @@ account; the content importer keeps each record's own author.
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
 | `trovato export users [--site <name>] [-o <file>]` | Write a site's own accounts (or the network's) as `user` import records: no password, no roles. `export groups` takes `--site` too. |
-| `trovato import <file> [--dry-run] [--in-process] [--site <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato import <file> [--dry-run] [--in-process] [--site <name>] [--skip-upload-limits]` | Import content from another site (users, items with their revisions and translations, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks); `--demo themes` writes the theme demo sites instead. |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
@@ -76,7 +80,7 @@ account; the content importer keeps each record's own author.
 ## `trovato migrate`
 
 ```
-trovato migrate [--status | --dry-run] [--lock-timeout <SECONDS>]
+trovato migrate [--status | --dry-run | --check] [--servers-stopped] [--lock-timeout <SECONDS>]
                [--lock-attempts <N>] [--retry-backoff-ms <MS>]
 ```
 
@@ -97,11 +101,21 @@ exits 0, or exits nonzero on any failure.
   plugin, and ends with `Pending: <n>`. Unknown ones were applied by a newer
   release. Takes no lock, writes nothing.
 - `--dry-run`: lists what would be applied. Takes no lock, writes nothing.
+- It refuses a schema that is more than one release behind, or that belongs to a
+  newer release ([Skipping releases](../UPGRADING.md#skipping-releases)).
+  `--servers-stopped` migrates one that is behind, within one major version: stop
+  every server and take a backup first.
+- `--check`: says whether this release may migrate the schema, and exits nonzero
+  when it may not. Takes no lock, writes nothing.
 - `--lock-timeout <SECONDS>` (default 1; 0 waits forever): how long one
   statement may wait for a table lock before it is cancelled and its
   transaction rolls back. It does not apply to the wait for another run, which polls
   the lock. A `-- no-transaction` kernel migration (a concurrent index build)
   runs without it, and it is put back for every other migration.
+- One statement of a plugin's migration may run for 30 minutes
+  (`PLUGIN_MIGRATION_STATEMENT_TIMEOUT_SECS`); past that the plugin's migrations
+  roll back and the command fails. The kernel's own migrations have no such
+  limit.
 - `--lock-attempts <N>` (default 20) and `--retry-backoff-ms <MS>` (default
   100): a statement cancelled on the lock timeout is tried again in a fresh
   transaction, after a random wait up to the backoff, which doubles each try
@@ -411,6 +425,38 @@ type maps to them by name there.
 The default tenant is the network itself and is refused by all of these;
 its roles are the network's (`trovato user role-add`).
 
+## `trovato site adopt-template` and `trovato site catalogue`
+
+```
+trovato site adopt-template <machine_name> <kind> <id> [--replace]
+trovato site catalogue [--json]
+```
+
+Hosted tenancy part S4, through `services::site_templates` and `catalogue`.
+
+- `adopt-template` gives an existing site its own copy of a network template.
+  The only kind is `role`, and `<id>` is the network role's machine name. A new
+  site gets a copy of every ordinary network role when it is created; this is
+  for a site made before the role existed. The copy holds the permissions a
+  site role may hold of the network role's, is given to nobody, and records the
+  role and a hash of what it held in `template_origin`. A site that has a role
+  of that name already keeps it as it is and the command says nothing changed.
+  With `--replace`, that role is given the network role's permissions: the
+  command prints `added: ` and `removed: ` lines naming them, and writes the
+  events every role change writes. The site's own AI permissions (`use ai`,
+  `configure ai`, `view ai usage`) are never copied and never taken away by
+  `--replace`: only the site's owner gives them. An unknown site, kind or role, an implicit
+  or administrator role, a name every site has (`owner`, `author`,
+  `moderator`, `system`) and a role holding no permission a site role may hold
+  are refused, and nothing changes.
+- `catalogue` lists every item type, gather and text format the kernel and
+  the enabled plugins ship, as `owner`, `kind`, `id` and `state`, tab
+  separated: `shipped` when the stored definition is what the code shipped,
+  `edited` when it has changed since, `missing` when it is not stored.
+  `--json` adds the shipped and the stored hash. The hashes ship with the code
+  (`crates/kernel/catalogue/`) and every start writes them to
+  `catalogue_definition`.
+
 ## `trovato site item list`
 
 ```
@@ -615,7 +661,7 @@ next request. How the strings are used:
 
 ```
 trovato generate --items <N> [--comments <N>] [--tags <N>] [--users <N>]
-                 [--media <N>] [--menu-links <N>] [--seed <N>]
+                 [--media <N>] [--menu-links <N>] [--tiles <N>] [--seed <N>]
                  [--batch <ROWS>] [--parallel <N>]
                  --admin-password <PASSWORD>
 ```
@@ -642,6 +688,10 @@ dates, authors and tags all come from the seed and the row number. It writes:
   without it. It needs `trovato_media` installed and enabled.
 - `--menu-links` menu link items (default 0) in the `main` menu, each with one
   revision. No page draws them yet: menus still come from the `menu_link` table.
+- `--tiles` tile items (default 0), one of each of the eight tile types in
+  turn (`basic`, `menu`, `gather_query`, `language_switcher`, `user_login`,
+  `search_form`, `section_menu`, `chat`), each published on Live with one
+  revision. Pages do not draw them yet: no placement names them.
 
 It then sets the front page to `/blog` and analyses the tables. Every
 generated account has the `--admin-password` password, at least 12 characters.
@@ -662,7 +712,8 @@ Comment text is not added to search. `--items 20000000`, with the default
 20,000,000 comments, takes about half an hour on a Mac Studio.
 
 `trovato_blog` must be on the plugin path: the posts are its `blog` type.
-`--demo` refuses every size option, `--media` and `--menu-links` included.
+`--demo` refuses every size option, `--media`, `--menu-links` and `--tiles`
+included.
 
 ### Demo content
 
@@ -863,6 +914,44 @@ as the administrator, like every other command on this page
 Log lines from `trovato stage` go to stderr, so stdout is only the output
 above.
 
+## `trovato config import --dry-run`
+
+```
+trovato config import [<dir>] --dry-run [--site <machine_name>]
+```
+
+Runs every check an import runs and writes nothing. Besides the count of
+entities per type, it lists, under "Changes to item types", each change the
+import would make to an item type it names, one per line:
+
+```
+Changes to item types:
+  event: label "Event" becomes "Meetup"
+  event: field venue, constraint max_length 120 becomes 80
+  event: field venue, required false becomes true
+  event: rules (none) becomes [{"at_least_one":["title","body"]}]
+  event: field order venue, starts becomes starts, venue
+  event: field notes removed (no item holds a value)
+  event: field room added
+```
+
+The file is the truth for what it names: an import replaces the type's label,
+description, title settings, kind, rules and fields (and their order) with
+the file's, so an edit made in the admin since the export is replaced; the
+dry run lists each of these that would change. A field the database has and
+the file lacks is removed only when no item holds a value in it: a value of
+the live item, of a stage's open revision of it, or of one of its
+translations (the title it has of a link too) counts, one of a removed
+translation does not, and a value the kernel judges empty (blank text, an
+empty list, a long text with no text) does not. Otherwise the import (and the
+dry run) fails before writing anything, naming the type, the field and how
+many items hold it, and the exit code is 1: keep the field in the file, or
+empty it on those items first. The type's own write checks again with its
+items locked, so a value saved while the import runs keeps its field; that
+refusal names the type, which is then not written, while the files before it
+in the import stay written. A plugin's record of what it last declared is
+never in a file and is kept through an import.
+
 ## `trovato config export` and `import` with `--site`
 
 ```
@@ -928,8 +1017,8 @@ Imports content from another site, keeping each record's id and its created
 and changed dates: what a site migration writes instead of SQL. The file is
 newline delimited JSON, one record per line, each with a `type`, a caller
 chosen `id` (a UUID) and that type's keys; `-` reads stdin. Every record
-type in the format is imported: `user`, `file`, `item`, `revision`, `comment`,
-`alias`, `redirect` and `tile`. A `file` record reads, measures and validates
+type in the format is imported: `user`, `file`, `item`, `revision`,
+`translation`, `comment`, `alias`, `redirect` and `tile`. A `file` record reads, measures and validates
 the file it registers through the site's own file store, so it works the same
 on a local directory (`UPLOADS_DIR`) and on an S3 compatible bucket
 (`FILE_STORAGE=s3`). The format, every key and every rule
@@ -951,6 +1040,10 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   revision, dated the record's `changed`. A stored revision is never
   rewritten: a `revision` record whose id is stored with other content fails
   the import. Records absent from the file are left alone.
+- **Languages.** A `translation` record brings an item's words in one language,
+  and `revision` records that name it bring their history. Words written on the
+  site stay in the history of the language, and a `delete` of a translation takes
+  the language off the site and keeps its words.
 - **No restart.** After a commit that changed anything, every cache kind is
   bumped once, as `trovato cache clear` does, so running servers serve the
   imported content on their next request. The search vectors and the static
@@ -1002,7 +1095,7 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   than the main site: every row is read and written in that site
   only, a record naming another site's id fails, and `user` records create,
   update and delete that site's own accounts (an id held by another site fails
-  naming it); `item`, `revision` and `comment` records name authors among them.
+  naming it); `item`, `revision`, `translation` and `comment` records name authors among them.
   One file loads a whole site: its content, its authors and its people.
 - A job whose server stops while it runs is rolled back with that server's
   connection, marked failed when next seen by any server or waiting command,
@@ -1109,4 +1202,7 @@ After a domain move: counts, per table and column, the stored rows that hold a
 link to the old origin (either scheme, host boundary respected) with up to 10
 examples. Without `--apply` nothing changes. `--apply` rewrites them in one
 transaction, item fields as a new revision logged `Domain move: <old> to <new>`,
-and drops the affected caches. See [changing the domain](operations/changing-domain.md).
+and drops the affected caches. A translation that was up to date with its item stays
+so: it gets a revision too when the item's text changed. A draft that waits beside
+published words is rewritten too and goes on waiting; when only the draft holds a link,
+it is counted, and what visitors read gets no revision. See [changing the domain](operations/changing-domain.md).

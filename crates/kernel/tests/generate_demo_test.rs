@@ -224,8 +224,8 @@ fn the_demo_writes_seven_sites_once() {
         let (docs_links, docs_tiles): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT count(*) FROM menu_link m WHERE m.tenant_id = d.tenant_id \
                AND m.menu_name = 'docs'), \
-               (SELECT count(*) FROM tile t WHERE t.tenant_id = d.tenant_id \
-               AND t.config->>'menu_name' = 'docs') \
+               (SELECT count(*) FROM tile_placement p JOIN item i ON i.id = p.tile_id \
+               WHERE p.tenant_id = d.tenant_id AND i.fields->>'menu' = 'docs') \
              FROM tenant_domain d WHERE d.hostname = 'progetto.demo.test'",
         )
         .fetch_one(pool)

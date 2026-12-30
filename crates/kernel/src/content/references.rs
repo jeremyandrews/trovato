@@ -53,12 +53,13 @@ pub(crate) fn has_reference_fields(definitions: &[FieldDefinition]) -> bool {
 }
 
 /// Whether the field `definition` names items: a `RecordReference`, a `Link`,
-/// which may name the item it leads to, or a `File` field, which names the
-/// media item owning each file.
+/// which may name the item it leads to, a `Media` field, or a `File` field, which
+/// names the media item owning each file.
+#[allow(deprecated)] // `File` values keep their uses for as long as they are stored.
 fn names_items(definition: &FieldDefinition) -> bool {
     matches!(
         definition.field_type,
-        FieldType::RecordReference(_) | FieldType::Link | FieldType::File
+        FieldType::RecordReference(_) | FieldType::Link | FieldType::Media | FieldType::File
     )
 }
 
@@ -67,7 +68,7 @@ fn names_items(definition: &FieldDefinition) -> bool {
 pub(crate) fn file_fields(definitions: &[FieldDefinition]) -> Vec<String> {
     definitions
         .iter()
-        .filter(|d| matches!(d.field_type, FieldType::File))
+        .filter(|d| crate::content::file_refs::is_file_field(d))
         .map(|d| d.field_name.clone())
         .collect()
 }
@@ -86,7 +87,7 @@ pub(crate) fn references_in(
     for definition in definitions.iter().filter(|d| names_items(d)) {
         let mut ids = BTreeSet::new();
         let value = fields.get(&definition.field_name);
-        if matches!(definition.field_type, FieldType::File) {
+        if crate::content::file_refs::is_file_field(definition) {
             // A `File` value as the file references read it, so the index
             // names the media item of exactly the files the item attaches.
             ids.extend(crate::content::file_refs::file_field_ids(value));
@@ -441,9 +442,10 @@ struct Holder {
 }
 
 /// What items `ids` hold, with the field definitions of each one's own site.
-/// The items' rows are locked first. With `reference_types_only`, an item
-/// whose type has no field that names items and whose text embeds no file is
-/// left out.
+/// The items' rows are locked first, a translation after its original
+/// (`stage::hosted`). A translation's fields are its original's, so it is read
+/// by the original's type. With `reference_types_only`, an item whose type has
+/// no field that names items and whose text embeds no file is left out.
 async fn holders(
     conn: &mut PgConnection,
     ids: &[Uuid],
@@ -451,7 +453,9 @@ async fn holders(
 ) -> Result<Vec<Holder>> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
     let items: Vec<(Uuid, String, Value, Uuid)> = sqlx::query_as(
-        "SELECT id, type, fields, tenant_id FROM item WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+        "SELECT i.id, COALESCE(o.type, i.type), i.fields, i.tenant_id FROM item i \
+         LEFT JOIN item o ON o.id = i.host_id AND i.kind = 8 \
+         WHERE i.id = ANY($1) ORDER BY i.kind = 8, i.id FOR UPDATE OF i",
     )
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -628,35 +632,37 @@ pub async fn rebuild(pool: &PgPool, tenant: Uuid) -> Result<RebuildReport> {
     let mut report = RebuildReport::default();
     let mut after: Option<Uuid> = None;
     loop {
-        let mut tx = pool
-            .begin()
-            .await
-            .context("failed to start a rebuild batch")?;
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM item WHERE tenant_id = $1 AND ($2::uuid IS NULL OR id > $2) \
+        let page: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT id, kind = 8 FROM item WHERE tenant_id = $1 AND ($2::uuid IS NULL OR id > $2) \
              ORDER BY id LIMIT $3",
         )
         .bind(tenant)
         .bind(after)
         .bind(REBUILD_BATCH)
-        .fetch_all(&mut *tx)
+        .fetch_all(pool)
         .await
         .context("failed to read a batch of items")?;
-        let Some(last) = ids.last().copied() else {
+        let Some((last, _)) = page.last().copied() else {
             break;
         };
-        rewrite(&mut tx, &ids, false).await?;
-        let written: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM item_reference WHERE source_id = ANY($1)")
-                .bind(&ids)
-                .fetch_one(&mut *tx)
+        for ids in crate::stage::hosted::in_lock_order(&page) {
+            let mut tx = pool
+                .begin()
                 .await
-                .context("failed to count the batch's references")?;
-        tx.commit()
-            .await
-            .context("failed to commit a rebuild batch")?;
-        report.items += ids.len() as u64;
-        report.references += u64::try_from(written).unwrap_or_default();
+                .context("failed to start a rebuild batch")?;
+            rewrite(&mut tx, &ids, false).await?;
+            let written: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM item_reference WHERE source_id = ANY($1)")
+                    .bind(&ids)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .context("failed to count the batch's references")?;
+            tx.commit()
+                .await
+                .context("failed to commit a rebuild batch")?;
+            report.items += ids.len() as u64;
+            report.references += u64::try_from(written).unwrap_or_default();
+        }
         after = Some(last);
     }
     Ok(report)
