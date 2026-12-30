@@ -25,6 +25,7 @@ pub mod site_settings_ops;
 pub mod surface_allowlist;
 pub mod theme_ops;
 pub mod tile_ops;
+mod translation_ops;
 pub mod user_ops;
 
 pub use builtin::is_staged_revision;

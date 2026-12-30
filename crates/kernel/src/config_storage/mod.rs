@@ -804,6 +804,12 @@ pub trait ConfigStorage: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// What the saves since the last call did not store as its file said, for
+    /// the import's report. None by default.
+    fn take_warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The import of the items `items` has ended: forget them. A no-op by
     /// default.
     fn forget_items(&self, _items: &[Uuid]) {}

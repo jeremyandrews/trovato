@@ -62,7 +62,7 @@ async fn site(app: &TestApp) -> Uuid {
     let db = app.db.clone();
     defer_cleanup(move || async move {
         for sql in [
-            "DELETE FROM tile WHERE tenant_id = $1",
+            common::tiles::REMOVE_OF_SITE,
             "DELETE FROM site_config WHERE tenant_id = $1",
             "DELETE FROM users WHERE tenant_id = $1",
             "DELETE FROM tenant WHERE id = $1",
@@ -93,14 +93,11 @@ async fn use_theme(app: &TestApp, tenant: Uuid, theme: &str) {
 /// The site's tiles but the standard menus': machine name, region and config,
 /// by name.
 async fn tiles(app: &TestApp, tenant: Uuid) -> Vec<(String, String, serde_json::Value)> {
-    sqlx::query_as(
-        "SELECT machine_name, region, config FROM tile WHERE tenant_id = $1 \
-         AND id <> md5($1::text || ':' || machine_name)::uuid ORDER BY machine_name",
-    )
-    .bind(tenant)
-    .fetch_all(&app.db)
-    .await
-    .unwrap()
+    common::tiles::made_on(&app.db, tenant)
+        .await
+        .into_iter()
+        .map(|tile| (tile.machine_name, tile.region, tile.config))
+        .collect()
 }
 
 #[test]
@@ -132,16 +129,11 @@ fn a_theme_places_its_tiles_once_and_never_undoes_the_owner() {
         );
 
         // The owner moves the pager and removes the contents.
-        for sql in [
-            "UPDATE tile SET region = 'sidebar' WHERE tenant_id = $1 AND machine_name = 'docs_pager'",
-            "DELETE FROM tile WHERE tenant_id = $1 AND machine_name = 'docs_contents'",
-        ] {
-            sqlx::query(sql)
-                .bind(tenant)
-                .execute(&app.db)
-                .await
-                .unwrap();
-        }
+        common::tiles::change(&app.db, tenant, "docs_pager", |tile| {
+            tile.region = "sidebar".to_string();
+        })
+        .await;
+        common::tiles::remove(&app.db, tenant, "docs_contents").await;
         use_theme(app, tenant, "stock").await;
         use_theme(app, tenant, "handbook").await;
         assert_eq!(
@@ -199,13 +191,10 @@ fn a_placed_language_switcher_keeps_its_languages_through_config() {
         )
         .await
         .expect("export the site");
-        let id: Uuid = sqlx::query_scalar(
-            "SELECT id FROM tile WHERE tenant_id = $1 AND machine_name = 'language_switcher'",
-        )
-        .bind(tenant)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
+        let id = common::tiles::own(&app.db, tenant, "language_switcher")
+            .await
+            .unwrap()
+            .id;
         let file = format!("tile.{id}.yml");
         let text = std::fs::read_to_string(exported.path().join(&file)).expect("the tile's file");
         assert!(
@@ -214,11 +203,10 @@ fn a_placed_language_switcher_keeps_its_languages_through_config() {
         );
 
         // Imported over a tile with no choice, as setup.sh of trovato.rs does.
-        sqlx::query("UPDATE tile SET config = '{}' WHERE id = $1")
-            .bind(id)
-            .execute(&app.db)
-            .await
-            .unwrap();
+        common::tiles::change(&app.db, tenant, "language_switcher", |tile| {
+            tile.config = json!({});
+        })
+        .await;
         let set = tempfile::tempdir().unwrap();
         std::fs::write(set.path().join(&file), &text).unwrap();
         trovato_kernel::tenant_scope::scope(

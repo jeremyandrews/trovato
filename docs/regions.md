@@ -54,15 +54,20 @@ theme does not have, the tiles page marks it **Not shown by this theme**, the
 tile stays as it is, and it shows again when you return to a theme that has
 that region (or move the tile).
 
-### Coming: one tile in several places
+### One tile in several places
 
-This is built and not yet in use: today a tile is in one region, and you set
-who sees it on its own form. When the existing tiles move, a tile and its
-places become two things. The tile is the content. A **placement** says where
+A tile and its places are two things. The tile is the content. A **placement** says where
 it is shown: a region, one theme or every theme, a weight, and conditions of its
 own. The same tile can then be placed any number of times, and an edit of it
 shows in every place. A site may have up to 500 placements for each theme, and
 500 for every theme.
+
+Today a tile you add on the tile screens gets one placement, for every theme, and
+the tile's form sets both. A screen for more places, and for the conditions the
+form does not have, is coming. When a tile is in several places, a change of its
+region, weight, visibility or **Active** is about the one you opened, a change of
+the rest is about all of them, and **Delete** takes away the one, and the tile
+with the last.
 
 A placement is shown when all of its conditions hold. A condition left empty is
 no rule.
@@ -95,6 +100,10 @@ Each list may hold 100 patterns of up to 255 bytes.
 
 `/shop{,/**}` is `/shop` and everything under it. Write a path as you read it,
 with its accents and spaces, not percent encoded.
+
+The older spelling of `trovato import`, the tile tools and `tile.*.yml` files stays
+as it was: there a rule is the path as its address has it (`/caf%C3%A9`), only a
+`*` at the very end is special, and it matches anything, `/` too.
 
 ## For a theme author
 

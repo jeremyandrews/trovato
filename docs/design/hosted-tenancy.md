@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 136 tables: 93 site, 22 both, 21 operator (template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 56 of them carry an
+**Counts.** 135 tables: 92 site, 22 both, 21 operator (template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 55 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 and S4 closed V6, so 28 are open.
@@ -265,7 +265,6 @@ and S4 closed V6, so 28 are open.
 | `tenant` | site | `id` | `id` | - | the site itself |
 | `tenant_domain` | site | `tenant_id` | `tenant_id` | - | domains travel; DNS moves |
 | `text_format` | operator | none (catalogue) | catalogue hash | V8 | read live by every site |
-| `tile` | site | `tenant_id` | `tenant_id` | V10 | `machine_name` install wide |
 | `tile_placement` | site | `tenant_id` | `tenant_id` | - | BG15 part 14: where a tile item is drawn; only the kernel writes it |
 | `tool_invocation` | site | none | via user | V29 | assistant tool calls |
 | `tool_proposal` | site | `tenant_id` | `tenant_id` | - | part 6 |
@@ -3559,9 +3558,10 @@ site role may hold, opened the screens. Now:
   whether another site has it. The network's administrator may still name one
   that does not exist yet. A tile in a format its editor may not use keeps its
   body, format and type.
-- **One name, one tile.** `tile` has no unique index, and existing installs may
-  hold duplicates, so an add looks for the name and inserts under the lock
-  default tiles are placed under (`theme::default_tiles::lock_names`).
+- **One name, one tile.** A site's placements have unique names (BG15 part 15;
+  the table `tile` had no such index). An add still looks for the name and
+  inserts under the lock default tiles are placed under
+  (`theme::default_tiles::lock_names`), so that it can say so.
 
 ## What BG79 built: every site has its own main menu
 

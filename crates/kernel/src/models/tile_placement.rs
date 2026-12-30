@@ -7,7 +7,8 @@
 //! placement at all. Writes are [`crate::services::tile_placement`]'s, which
 //! checks them; the database itself refuses a tile of another site.
 //!
-//! No page draws from placements yet (BG15 part 15).
+//! Every page draws from placements (BG15 part 15): a
+//! [`Tile`](super::tile::Tile) is one placement with its tile.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
