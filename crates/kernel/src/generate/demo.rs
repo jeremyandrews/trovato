@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
-use crate::content::translation::{TranslationChange, TranslationWrite};
+use crate::content::translation::{Source, TranslationChange, TranslationWrite};
 use crate::display::lens::{self, LabelPosition, LensField};
 use crate::file::service::{FileStatus, MetadataChoice, StoreFile};
 use crate::state::AppState;
@@ -722,7 +722,7 @@ pub async fn seed(
                         copied: false,
                         at: Some(created),
                         author: None,
-                        source: None,
+                        source: Source::Current,
                     },
                     &Default::default(),
                 )

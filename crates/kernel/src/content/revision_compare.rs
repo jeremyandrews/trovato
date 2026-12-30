@@ -91,6 +91,12 @@ pub fn field_label(definitions: &[FieldDefinition], name: &str) -> String {
         })
 }
 
+/// The labels of `fields`, as a page lists them.
+pub fn field_labels(definitions: &[FieldDefinition], fields: &[String]) -> String {
+    let labels: Vec<String> = fields.iter().map(|f| field_label(definitions, f)).collect();
+    labels.join(", ")
+}
+
 /// Compare an older revision (`from`) with a newer one (`to`).
 ///
 /// Per field name over both snapshots: added, removed, changed (by JSON

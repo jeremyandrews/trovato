@@ -12,8 +12,8 @@
 // direct API or database write), saves it through the builder and deletes
 // it, so the whole round trip runs once. The others only need the script:
 // they serve their definition to the create page and capture what Save
-// submits, writing nothing. Form posts are rate limited per address (30 a
-// minute), and every spec in this harness shares that budget.
+// submits, writing nothing. Form posts are rate limited per address, and
+// every spec in this harness shares that budget (fixtures/limits).
 import { test, expect } from '@playwright/test';
 import { useProjectLanguage } from './helpers.mjs';
 
