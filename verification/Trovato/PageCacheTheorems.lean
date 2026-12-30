@@ -5,22 +5,27 @@ import Trovato.PageCache
 
 The seven properties of the anonymous page cache (B400s), over the model in
 `Trovato/PageCache.lean`, for every request, response and run: any list of
-lookups, stores, commits, invalidations and expiries of any number of
-requests, interleaved in any order.
+lookups, checks, evictions, stores, commits, invalidations and expiries of
+any number of requests, interleaved in any order. A lookup answers in two
+steps, as the Rust does: the lookup reads the entry and the purge counter,
+and the check reads the entry's versions, so a hit is the answer of a check.
 
-1. `never_personal`: a hit only for an anonymous `GET` or `HEAD`.
+1. `never_personal`: a hit only answers a lookup of an anonymous `GET` or
+   `HEAD`.
 2. `never_ineligible` and `stored_entries_eligible`: only a shareable page,
    within the size cap, of a path and query within their limits, is stored.
 3. `key_separation`: requests for different pages get different keys, given
-   SHA 256 collision resistance (an explicit hypothesis, not an axiom);
-   `encodeParts_injective` is the pre hash encoding's half.
+   that SHA 256 has no collision between their two encodings (an explicit
+   hypothesis, not an axiom); `key_preimages_differ` proves the encodings
+   differ, from `encodeParts_injective`.
 4. `freshness` and `freshness_stored_before`: after an invalidation of a tag,
-   no lookup returns an entry whose versions were read before it.
-5. `no_race`: a render that began before an invalidation never stores.
+   no check returns an entry whose versions were read before it.
+5. `no_race`: a render whose lookup came before an invalidation never stores.
 6. `clear_everywhere_misses`: after `clear_everywhere` every page stored
    before it is a miss.
-7. `hit_equals_miss`: a hit is the stored page, with the edge cache headers
-   the miss that stored it had.
+7. `hit_equals_miss`: a hit serves what the store step that made its entry
+   was given (`present_hist` finds that step in the run), with the edge
+   cache headers the miss that stored it had.
 -/
 
 namespace Trovato.PageCache
@@ -512,5 +517,792 @@ theorem lastBump_exec (cfg : Config) (s : State) (evs : List Event) (h : Inv cfg
   | nil => exact Nat.le_refl _
   | cons ev evs ih =>
     exact Nat.le_trans (lastBump_step cfg s ev h t) (ih _ (inv_step cfg s ev h))
+
+/-! ## Where a value came from -/
+
+/-- A found entry was found by a lookup of that request, with its request. -/
+theorem reading_step (cfg : Config) (s : State) (ev : Event) (rid : Nat) (rd : Reading)
+    (h : (step cfg s ev).1.reading rid = some rd) :
+    s.reading rid = some rd ∨ ev = .lookup rid rd.req := by
+  cases ev with
+  | lookup rid' r =>
+    simp only [step] at h
+    split at h
+    · exact Or.inl h
+    · split at h
+      · exact Or.inl h
+      · split at h
+        · exact Or.inl h
+        · rcases upd_some h with ⟨rfl, hsome⟩ | h
+          · simp only [Option.some.injEq] at hsome; subst hsome; exact Or.inr rfl
+          · exact Or.inl h
+  | check rid' =>
+    simp only [step] at h
+    split at h
+    · exact Or.inl h
+    · split at h
+      · exact Or.inl (upd_none_some h)
+      · exact Or.inl (upd_none_some h)
+  | evict rid' =>
+    simp only [step] at h
+    split at h
+    · exact Or.inl h
+    · split at h
+      · split at h
+        · exact Or.inl h
+        · exact Or.inl h
+      · exact Or.inl h
+  | store rid' resp ep =>
+    simp only [step] at h
+    split at h
+    · exact Or.inl h
+    · split at h
+      · exact Or.inl h
+      · split at h
+        · exact Or.inl h
+        · split at h
+          · exact Or.inl h
+          · exact Or.inl h
+  | commit rid' =>
+    simp only [step] at h
+    split at h
+    · exact Or.inl h
+    · exact Or.inl h
+  | invalidate tags all =>
+    simp only [step, tick, foldl_reading] at h
+    exact Or.inl h
+  | expire k => exact Or.inl h
+
+theorem reading_hist_from (cfg : Config) (evs : List Event) : ∀ (s : State) (rid : Nat)
+    (rd : Reading), (exec cfg s evs).reading rid = some rd →
+    s.reading rid = some rd ∨ ∃ a b, evs = a ++ .lookup rid rd.req :: b := by
+  induction evs with
+  | nil => intro s rid rd h; exact Or.inl h
+  | cons ev evs ih =>
+    intro s rid rd h
+    rcases ih _ rid rd h with h | ⟨a, b, rfl⟩
+    · rcases reading_step cfg s ev rid rd h with h | h
+      · exact Or.inl h
+      · subst h; exact Or.inr ⟨[], evs, rfl⟩
+    · exact Or.inr ⟨ev :: a, b, rfl⟩
+
+theorem reading_hist (cfg : Config) (evs : List Event) (rid : Nat) (rd : Reading)
+    (h : (exec cfg init evs).reading rid = some rd) :
+    ∃ a b, evs = a ++ .lookup rid rd.req :: b := by
+  rcases reading_hist_from cfg evs init rid rd h with h | h
+  · simp [init] at h
+  · exact h
+
+/-- An entry is in the cache, decided and not yet written, or found by a
+lookup and not yet checked. -/
+def Present (s : State) (k : Bytes) (e : Entry) : Prop :=
+  s.entries k = some e ∨ (∃ rid, s.writing rid = some (k, e)) ∨
+    (∃ rid rd, s.reading rid = some rd ∧ rd.key = k ∧ rd.entry = e)
+
+/-- The store step of request `rid` for response `resp`, run on `s`, stored
+`e` under `k`: it answered `stored true`, and `e` holds the status, content
+type, language, body and map of `resp`. -/
+def MadeBy (cfg : Config) (s : State) (k : Bytes) (e : Entry) (rid : Nat) (resp : Response)
+    (ep : String) : Prop :=
+  ∃ p, s.pending rid = some p ∧ p.key = k ∧ (step cfg s (.store rid resp ep)).2 = .stored true ∧
+    storeGate cfg p resp = some (e.content_type, e.tags) ∧ e.status = resp.status ∧
+    e.content_language = resp.content_language ∧ e.body = resp.body ∧ e.map = resp.map
+
+theorem present_step (cfg : Config) (s : State) (ev : Event) (k : Bytes) (e : Entry)
+    (h : Present (step cfg s ev).1 k e) :
+    Present s k e ∨ ∃ rid resp ep, ev = .store rid resp ep ∧ MadeBy cfg s k e rid resp ep := by
+  rcases h with he | ⟨rid, hw⟩ | ⟨rid, rd, hr, hk, hre⟩
+  · -- An entry: committed from a write, or there before.
+    cases ev with
+    | commit rid' =>
+      simp only [step] at he
+      split at he
+      · exact Or.inl (Or.inl he)
+      · rename_i k₀ e₀ hw₀
+        rcases upd_some he with ⟨rfl, hsome⟩ | he
+        · cases hsome; exact Or.inl (Or.inr (Or.inl ⟨rid', hw₀⟩))
+        · exact Or.inl (Or.inl he)
+    | evict rid' =>
+      simp only [step] at he
+      split at he
+      · exact Or.inl (Or.inl he)
+      · split at he
+        · split at he
+          · exact Or.inl (Or.inl (upd_none_some he))
+          · exact Or.inl (Or.inl he)
+        · exact Or.inl (Or.inl he)
+    | expire k' => exact Or.inl (Or.inl (upd_none_some he))
+    | invalidate tags all =>
+      simp only [step, tick, foldl_entries] at he
+      exact Or.inl (Or.inl he)
+    | lookup rid' r =>
+      simp only [step] at he
+      split at he
+      · exact Or.inl (Or.inl he)
+      · split at he
+        · exact Or.inl (Or.inl he)
+        · split at he
+          · exact Or.inl (Or.inl he)
+          · exact Or.inl (Or.inl he)
+    | check rid' =>
+      simp only [step] at he
+      split at he
+      · exact Or.inl (Or.inl he)
+      · split at he
+        · exact Or.inl (Or.inl he)
+        · exact Or.inl (Or.inl he)
+    | store rid' resp ep =>
+      simp only [step] at he
+      split at he
+      · exact Or.inl (Or.inl he)
+      · split at he
+        · exact Or.inl (Or.inl he)
+        · split at he
+          · exact Or.inl (Or.inl he)
+          · split at he
+            · exact Or.inl (Or.inl he)
+            · exact Or.inl (Or.inl he)
+  · -- A write: decided by this store, or there before.
+    cases ev with
+    | store rid' resp ep =>
+      have hstep := hw
+      simp only [step] at hw
+      split at hw
+      · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+      · rename_i p hp
+        split at hw
+        · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+        · rename_i ct tags hg
+          split at hw
+          · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+          · rename_i hsize
+            split at hw
+            · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+            · rename_i hpur
+              rcases upd_some hw with ⟨rfl, hsome⟩ | hw
+              · simp only [Option.some.injEq, Prod.mk.injEq] at hsome
+                obtain ⟨rfl, rfl⟩ := hsome
+                refine Or.inr ⟨rid, resp, ep, rfl, p, hp, rfl, ?_, hg, rfl, rfl, rfl, rfl⟩
+                simp only [step, hp, hg]
+                simp only [hsize, hpur, ↓reduceIte]
+              · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+    | commit rid' =>
+      simp only [step] at hw
+      split at hw
+      · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+      · exact Or.inl (Or.inr (Or.inl ⟨rid, upd_none_some hw⟩))
+    | invalidate tags all =>
+      simp only [step, tick, foldl_writing] at hw
+      exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+    | expire k' => exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+    | lookup rid' r =>
+      simp only [step] at hw
+      split at hw
+      · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+      · split at hw
+        · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+        · split at hw
+          · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+          · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+    | check rid' =>
+      simp only [step] at hw
+      split at hw
+      · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+      · split at hw
+        · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+        · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+    | evict rid' =>
+      simp only [step] at hw
+      split at hw
+      · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+      · split at hw
+        · split at hw
+          · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+          · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+        · exact Or.inl (Or.inr (Or.inl ⟨rid, hw⟩))
+  · -- A found entry: in the cache when the lookup read it, or found before.
+    subst hk hre
+    rcases reading_step cfg s ev rid rd hr with hr' | hev
+    · exact Or.inl (Or.inr (Or.inr ⟨rid, rd, hr', rfl, rfl⟩))
+    · subst hev
+      simp only [step] at hr
+      split at hr
+      · exact Or.inl (Or.inr (Or.inr ⟨rid, rd, hr, rfl, rfl⟩))
+      · rename_i k₀ hk₀
+        split at hr
+        · exact Or.inl (Or.inr (Or.inr ⟨rid, rd, hr, rfl, rfl⟩))
+        · rename_i e₀ he₀
+          split at hr
+          · exact Or.inl (Or.inr (Or.inr ⟨rid, rd, hr, rfl, rfl⟩))
+          · rcases upd_some hr with ⟨-, hsome⟩ | hr
+            · rw [← Option.some.inj hsome]; exact Or.inl (Or.inl he₀)
+            · exact Or.inl (Or.inr (Or.inr ⟨rid, rd, hr, rfl, rfl⟩))
+
+/-- Where an entry present after a run from `s` came from. -/
+theorem present_hist_from (cfg : Config) (evs : List Event) : ∀ (s : State) (k : Bytes)
+    (e : Entry), Present (exec cfg s evs) k e →
+    Present s k e ∨ ∃ a b rid resp ep, evs = a ++ .store rid resp ep :: b ∧
+      MadeBy cfg (exec cfg s a) k e rid resp ep := by
+  induction evs with
+  | nil => intro s k e h; exact Or.inl h
+  | cons ev evs ih =>
+    intro s k e h
+    rcases ih _ k e h with h | ⟨a, b, rid, resp, ep, rfl, hm⟩
+    · rcases present_step cfg s ev k e h with h | ⟨rid, resp, ep, rfl, hm⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨[], evs, rid, resp, ep, rfl, hm⟩
+    · exact Or.inr ⟨ev :: a, b, rid, resp, ep, rfl, hm⟩
+
+/-- Every entry in the cache, being written, or found was made by a store
+step of the run, which answered `stored true` for a response whose status,
+content type, language, body and map it holds. -/
+theorem present_hist (cfg : Config) (evs : List Event) (k : Bytes) (e : Entry)
+    (h : Present (exec cfg init evs) k e) :
+    ∃ a b rid resp ep, evs = a ++ .store rid resp ep :: b ∧
+      MadeBy cfg (exec cfg init a) k e rid resp ep := by
+  rcases present_hist_from cfg evs init k e h with h | h
+  · rcases h with h | ⟨_, h⟩ | ⟨_, _, h, -⟩ <;> simp [init] at h
+  · exact h
+
+theorem present_stamp (cfg : Config) (evs : List Event) (k : Bytes) (e : Entry)
+    (h : Present (exec cfg init evs) k e) : e.stamp < (exec cfg init evs).clock := by
+  have hinv := inv_reachable cfg evs
+  rcases h with h | ⟨rid, h⟩ | ⟨rid, rd, h, rfl, rfl⟩
+  · exact (hinv.entries_ok _ _ h).2.2.1
+  · exact (hinv.writing_ok _ _ _ h).2.2.1
+  · exact (hinv.reading_ok _ _ h).2.2.2.2.1
+
+/-! ## The lookup -/
+
+theorem lookupKey_some {r : Request} {k : Bytes} (h : lookupKey r = some k) :
+    requestMayBeShared r.get_or_head r.has_session_cookie r.has_authorization = true ∧
+    ∃ host, r.host = some host ∧ host ≠ [] ∧ r.tenant_from_header = false ∧
+      keyPreimage r.tenant r.https host (keyPath r) r.query = some k := by
+  unfold lookupKey at h
+  split at h
+  · simp at h
+  · rename_i hg
+    refine ⟨by simpa using hg, ?_⟩
+    split at h
+    · simp at h
+    · simp at h
+    · rename_i host hh hne
+      split at h
+      · simp at h
+      · rename_i ht
+        exact ⟨host, hne, fun he => hh he, by simpa using ht, h⟩
+
+/-- A check that hits served the entry its lookup found, and found it fresh. -/
+theorem hit_entry {cfg : Config} {s : State} {rid : Nat} {e : Entry}
+    (h : (step cfg s (.check rid)).2 = .hit e) :
+    ∃ rd, s.reading rid = some rd ∧ rd.entry = e ∧ fresh s e = true := by
+  simp only [step] at h
+  split at h
+  · simp at h
+  · rename_i rd hrd
+    split at h
+    · rename_i hf
+      simp only [Output.hit.injEq] at h
+      subst h
+      exact ⟨rd, hrd, rfl, hf⟩
+    · simp at h
+
+/-! ## 1. Never personal -/
+
+/-- Lookup returns a stored entry only for a `GET` or `HEAD` request with no session cookie and no `Authorization`. -/
+theorem never_personal (cfg : Config) (evs : List Event) (rid : Nat) (e : Entry)
+    (h : (step cfg (exec cfg init evs) (.check rid)).2 = .hit e) :
+    ∃ a b r, evs = a ++ .lookup rid r :: b ∧
+      r.get_or_head = true ∧ r.has_session_cookie = false ∧ r.has_authorization = false := by
+  obtain ⟨rd, hrd, -, -⟩ := hit_entry h
+  obtain ⟨hk, -, -⟩ := (inv_reachable cfg evs).reading_ok rid rd hrd
+  obtain ⟨a, b, hab⟩ := reading_hist cfg evs rid rd hrd
+  have := (lookupKey_some hk).1
+  simp only [requestMayBeShared, Bool.and_eq_true, Bool.not_eq_true'] at this
+  exact ⟨a, b, rd.req, hab, this.1.1, this.1.2, this.2⟩
+
+/-! ## 2. Never ineligible -/
+
+theorem keyPreimage_some {tenant : Bytes} {https : Bool} {host path query k : Bytes}
+    (h : keyPreimage tenant https host path query = some k) :
+    path.length ≤ MAX_PATH_BYTES ∧ query.length ≤ MAX_QUERY_BYTES ∧
+    k = encodeParts [tenant, schemeBytes https, lowerBytes host, path, query] := by
+  unfold keyPreimage at h
+  split at h
+  · simp at h
+  · rename_i hn
+    simp only [Option.some.injEq] at h
+    exact ⟨by omega, by omega, h.symm⟩
+
+theorem path_le_keyPath (r : Request) : r.path.length ≤ (keyPath r).length := by
+  unfold keyPath; split <;> simp; omega
+
+/-- What the store gate passing means. -/
+theorem storeGate_some {cfg : Config} {p : Pending} {resp : Response} {ct : String}
+    {tags : List String} (h : storeGate cfg p resp = some (ct, tags)) :
+    p.head = false ∧
+    (decisionInput (edgeInput cfg p.req resp)).couldBeShared = true ∧
+    (decisionInput (edgeInput cfg p.req resp)).handler_set_cache_control = false ∧
+    resp.sandboxed = false ∧ (EdgeCache.prepare (edgeInput cfg p.req resp)).2 = [] ∧
+    resp.content_type = some ct ∧ resp.size_known = true ∧
+    resp.body.utf8ByteSize ≤ MAX_BODY_BYTES ∧ resp.body_utf8 = true ∧ tags = pageTags resp.tags := by
+  unfold storeGate at h
+  simp only at h
+  split at h; · simp at h
+  rename_i hhead
+  split at h; · simp at h
+  rename_i hpc
+  split at h; · simp at h
+  rename_i hsb
+  split at h; · simp at h
+  rename_i hv
+  split at h
+  · simp at h
+  · rename_i ct' hct
+    split at h; · simp at h
+    rename_i hsz
+    split at h; · simp at h
+    rename_i hu
+    simp only [Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp only [DecisionInput.pageCacheable, Bool.and_eq_true, Bool.not_eq_true',
+      Bool.not_eq_false] at hpc
+    refine ⟨by simpa using hhead, hpc.1, hpc.2, by simpa using hsb, by simpa using hv, hct,
+      by simp at hsz; exact hsz.1, by simp at hsz; omega, by simpa using hu, rfl⟩
+
+/-- An entry is stored only when the full shareability rule passes, the body is within the cap, and the path and query are within their limits. -/
+theorem never_ineligible (cfg : Config) (evs : List Event) (rid : Nat) (resp : Response)
+    (ep : String) (h : (step cfg (exec cfg init evs) (.store rid resp ep)).2 = .stored true) :
+    ∃ p, (exec cfg init evs).pending rid = some p ∧
+      (decisionInput (edgeInput cfg p.req resp)).couldBeShared = true ∧
+      (decisionInput (edgeInput cfg p.req resp)).handler_set_cache_control = false ∧
+      resp.size_known = true ∧ resp.body.utf8ByteSize ≤ MAX_BODY_BYTES ∧
+      p.req.path.length ≤ MAX_PATH_BYTES ∧ (keyPath p.req).length ≤ MAX_PATH_BYTES ∧
+      p.req.query.length ≤ MAX_QUERY_BYTES := by
+  have hinv := inv_reachable cfg evs
+  simp only [step] at h
+  split at h
+  · simp at h
+  · rename_i p hp
+    split at h
+    · simp at h
+    · rename_i ct tags hg
+      obtain ⟨-, h1, h2, -, -, -, h3, h4, -⟩ := storeGate_some hg
+      obtain ⟨hk, -, -⟩ := hinv.pending_ok rid p hp
+      obtain ⟨-, host, -, -, -, hpre⟩ := lookupKey_some hk
+      obtain ⟨hpath, hq, -⟩ := keyPreimage_some hpre
+      exact ⟨p, hp, h1, h2, h3, h4, Nat.le_trans (path_le_keyPath _) hpath, hpath, hq⟩
+
+/-- Every entry in the cache passed the store gate: the full shareability rule, the size cap, and the path and query limits. -/
+theorem stored_entries_eligible (cfg : Config) (evs : List Event) (k : Bytes) (e : Entry)
+    (h : (exec cfg init evs).entries k = some e) :
+    ∃ (p : Pending) (resp : Response), p.key = k ∧
+      (decisionInput (edgeInput cfg p.req resp)).couldBeShared = true ∧
+      (decisionInput (edgeInput cfg p.req resp)).handler_set_cache_control = false ∧
+      resp.size_known = true ∧ resp.body.utf8ByteSize ≤ MAX_BODY_BYTES ∧ e.body = resp.body ∧
+      p.req.path.length ≤ MAX_PATH_BYTES ∧ p.req.query.length ≤ MAX_QUERY_BYTES := by
+  obtain ⟨⟨p, resp, hk, hpk, hg, -, -, hb, -, -, -⟩, -⟩ := (inv_reachable cfg evs).entries_ok k e h
+  obtain ⟨-, h1, h2, -, -, -, h3, h4, -⟩ := storeGate_some hg
+  obtain ⟨-, host, -, -, -, hpre⟩ := lookupKey_some hk
+  obtain ⟨hpath, hq, -⟩ := keyPreimage_some hpre
+  exact ⟨p, resp, hpk, h1, h2, h3, h4, hb, Nat.le_trans (path_le_keyPath _) hpath, hq⟩
+
+/-! ## 3. Key separation -/
+
+theorem be8_length (n : Nat) : (be8 n).length = 8 := rfl
+
+theorem be8_injective {a b : Nat} (ha : a < 2^64) (hb : b < 2^64) (h : be8 a = be8 b) :
+    a = b := by
+  simp only [be8, List.cons.injEq, and_true] at h
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
+  simp only [Nat.reducePow] at *
+  omega
+
+/-- The pre hash encoding is injective: parts each shorter than `2^64` bytes
+are read back from their encoding. -/
+theorem encodeParts_injective : ∀ (ps qs : List Bytes), ps.length = qs.length →
+    (∀ p ∈ ps, p.length < 2^64) → (∀ q ∈ qs, q.length < 2^64) →
+    encodeParts ps = encodeParts qs → ps = qs
+  | [], [], _, _, _, _ => rfl
+  | [], _ :: _, hl, _, _, _ => by simp at hl
+  | _ :: _, [], hl, _, _, _ => by simp at hl
+  | p :: ps, q :: qs, hl, hp, hq, h => by
+    simp only [encodeParts, encodePart, List.append_assoc] at h
+    obtain ⟨h8, hrest⟩ := List.append_inj h (by simp [be8_length])
+    have hlen : p.length = q.length :=
+      be8_injective (hp p (by simp)) (hq q (by simp)) h8
+    obtain ⟨hpq, hrest⟩ := List.append_inj hrest hlen
+    subst hpq
+    have := encodeParts_injective ps qs (by simpa using hl)
+      (fun x hx => hp x (by simp [hx])) (fun x hx => hq x (by simp [hx]))
+      (List.append_cancel_left hrest)
+    rw [this]
+
+theorem lowerBytes_length (s : Bytes) : (lowerBytes s).length = s.length := by
+  simp [lowerBytes]
+
+theorem schemeBytes_injective {a b : Bool} (h : schemeBytes a = schemeBytes b) : a = b := by
+  cases a <;> cases b <;> simp_all [schemeBytes]
+
+/-- The pre hash encodings of two requests that differ in tenant, resolved
+scheme, host (ignoring case), path or raw query are different. -/
+theorem key_preimages_differ (r₁ r₂ : Request) (k₁ k₂ host₁ host₂ : Bytes)
+    (hk₁ : lookupKey r₁ = some k₁) (hk₂ : lookupKey r₂ = some k₂)
+    (hh₁ : r₁.host = some host₁) (hh₂ : r₂.host = some host₂)
+    (bounded : r₁.tenant.length < 2^64 ∧ r₂.tenant.length < 2^64 ∧
+      host₁.length < 2^64 ∧ host₂.length < 2^64)
+    (differ : r₁.tenant ≠ r₂.tenant ∨ r₁.https ≠ r₂.https ∨
+      lowerBytes host₁ ≠ lowerBytes host₂ ∨ keyPath r₁ ≠ keyPath r₂ ∨ r₁.query ≠ r₂.query) :
+    k₁ ≠ k₂ := by
+  intro hkk
+  obtain ⟨-, h₁, hh₁', -, -, hp₁⟩ := lookupKey_some hk₁
+  obtain ⟨-, h₂, hh₂', -, -, hp₂⟩ := lookupKey_some hk₂
+  rw [hh₁] at hh₁'; rw [hh₂] at hh₂'
+  simp only [Option.some.injEq] at hh₁' hh₂'
+  subst hh₁' hh₂'
+  obtain ⟨pa₁, qa₁, e₁⟩ := keyPreimage_some hp₁
+  obtain ⟨pa₂, qa₂, e₂⟩ := keyPreimage_some hp₂
+  subst e₁ e₂
+  have hs : ∀ b, (schemeBytes b).length < 2^64 := by
+    intro b; cases b <;> simp [schemeBytes]
+  have := encodeParts_injective
+    [r₁.tenant, schemeBytes r₁.https, lowerBytes host₁, keyPath r₁, r₁.query]
+    [r₂.tenant, schemeBytes r₂.https, lowerBytes host₂, keyPath r₂, r₂.query] rfl
+    (by
+      intro x hx
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl | rfl | rfl | rfl
+      · exact bounded.1
+      · exact hs _
+      · rw [lowerBytes_length]; exact bounded.2.2.1
+      · simp only [MAX_PATH_BYTES] at pa₁; omega
+      · simp only [MAX_QUERY_BYTES] at qa₁; omega)
+    (by
+      intro x hx
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+      rcases hx with rfl | rfl | rfl | rfl | rfl
+      · exact bounded.2.1
+      · exact hs _
+      · rw [lowerBytes_length]; exact bounded.2.2.2
+      · simp only [MAX_PATH_BYTES] at pa₂; omega
+      · simp only [MAX_QUERY_BYTES] at qa₂; omega)
+    hkk
+  simp only [List.cons.injEq, and_true] at this
+  obtain ⟨t, sc, ho, pa, q⟩ := this
+  rcases differ with d | d | d | d | d
+  · exact d t
+  · exact d (schemeBytes_injective sc)
+  · exact d ho
+  · exact d pa
+  · exact d q
+
+/-- Two requests that differ in tenant, resolved scheme, host (ignoring case), path or raw query get different keys, assuming SHA 256 has no collision between their two encodings. -/
+theorem key_separation {α : Type} (sha256 : Bytes → α)
+    (r₁ r₂ : Request) (k₁ k₂ host₁ host₂ : Bytes)
+    (hk₁ : lookupKey r₁ = some k₁) (hk₂ : lookupKey r₂ = some k₂)
+    (no_collision : sha256 k₁ = sha256 k₂ → k₁ = k₂)
+    (hh₁ : r₁.host = some host₁) (hh₂ : r₂.host = some host₂)
+    (bounded : r₁.tenant.length < 2^64 ∧ r₂.tenant.length < 2^64 ∧
+      host₁.length < 2^64 ∧ host₂.length < 2^64)
+    (differ : r₁.tenant ≠ r₂.tenant ∨ r₁.https ≠ r₂.https ∨
+      lowerBytes host₁ ≠ lowerBytes host₂ ∨ keyPath r₁ ≠ keyPath r₂ ∨ r₁.query ≠ r₂.query) :
+    sha256 k₁ ≠ sha256 k₂ := fun heq =>
+  key_preimages_differ r₁ r₂ k₁ k₂ host₁ host₂ hk₁ hk₂ hh₁ hh₂ bounded differ (no_collision heq)
+
+/-! ## 4. Freshness -/
+
+theorem foldl_bumpOne_lastBump_mem (ts : List String) (s : State) (t : String) (h : t ∈ ts) :
+    (ts.foldl bumpOne s).lastBump t = s.clock := by
+  rcases foldl_bumpOne_lastBump ts s t with ⟨-, hn⟩ | ⟨h', -⟩
+  · exact absurd h hn
+  · exact h'
+
+/-- Once an invalidation of tag `t` has completed, no later lookup returns an entry carrying `t` whose versions were read before it. -/
+theorem freshness (cfg : Config) (evs₁ evs₂ : List Event) (tags : List String) (all : Bool)
+    (t : String) (ht : t ∈ bumped tags all) (rid : Nat) (e : Entry)
+    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate tags all] ++ evs₂)) (.check rid)).2
+      = .hit e)
+    (hte : t ∈ e.tags) :
+    (exec cfg init evs₁).clock < e.stamp := by
+  let s₁ := exec cfg init evs₁
+  let s₂ := (step cfg s₁ (.invalidate tags all)).1
+  have hs₂ : exec cfg init (evs₁ ++ [.invalidate tags all]) = s₂ := by
+    rw [exec_append]; rfl
+  have hinv₁ : Inv cfg s₁ := inv_reachable cfg evs₁
+  have hinv₂ : Inv cfg s₂ := inv_step cfg s₁ _ hinv₁
+  have hb : s₂.lastBump t = s₁.clock := by
+    show (tick { (bumped tags all).foldl bumpOne s₁ with purges := s₁.purges + 1 }).lastBump t
+      = s₁.clock
+    simp only [tick]
+    exact foldl_bumpOne_lastBump_mem _ _ _ ht
+  rw [exec_append, hs₂] at h
+  let s₃ := exec cfg s₂ evs₂
+  have hinv₃ : Inv cfg s₃ := inv_exec cfg s₂ evs₂ hinv₂
+  have hmono : s₂.lastBump t ≤ s₃.lastBump t := lastBump_exec cfg s₂ evs₂ hinv₂ t
+  obtain ⟨rd, hrd, hre, hf⟩ := hit_entry h
+  obtain ⟨-, -, -, -, -, hvi⟩ := hinv₃.reading_ok rid rd hrd
+  rw [hre] at hvi
+  simp only [fresh, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true] at hf
+  obtain ⟨⟨⟨⟨-, hlen⟩, -⟩, -⟩, hall⟩ := hf
+  obtain ⟨v, hv⟩ := mem_zip_of_mem hlen hte
+  have heq : s₃.versions t = v := by simpa using hall _ hv
+  have := (hvi t v hv).2 heq.symm
+  show s₁.clock < e.stamp
+  omega
+
+/-- Once an invalidation of tag `t` has completed, no later lookup returns an entry stored, decided, or found before it that carries `t`. -/
+theorem freshness_stored_before (cfg : Config) (evs₁ evs₂ : List Event) (tags : List String)
+    (all : Bool) (t : String) (ht : t ∈ bumped tags all) (rid : Nat) (e e₀ : Entry) (k : Bytes)
+    (before : Present (exec cfg init evs₁) k e₀)
+    (h : (step cfg (exec cfg init (evs₁ ++ [.invalidate tags all] ++ evs₂)) (.check rid)).2
+      = .hit e)
+    (hte : t ∈ e.tags) : e ≠ e₀ := by
+  have hlt := freshness cfg evs₁ evs₂ tags all t ht rid e h hte
+  have hst := present_stamp cfg evs₁ k e₀ before
+  intro heq
+  subst heq
+  omega
+
+/-! ## 5. No race -/
+
+/-- What a request's render and found entry hold of the purge counter. -/
+def PurgesAtMost (s : State) (rid P : Nat) : Prop :=
+  (∀ p, s.pending rid = some p → p.purges ≤ P) ∧ (∀ rd, s.reading rid = some rd → rd.purges ≤ P)
+
+theorem purgesAtMost_step (cfg : Config) (s : State) (ev : Event) (rid P : Nat)
+    (h : PurgesAtMost s rid P) (hev : ∀ r, ev ≠ .lookup rid r) :
+    PurgesAtMost (step cfg s ev).1 rid P := by
+  obtain ⟨hp, hr⟩ := h
+  have keep : ∀ s' : State, s'.pending rid = s.pending rid → s'.reading rid = s.reading rid →
+      PurgesAtMost s' rid P := by
+    intro s' h1 h2
+    exact ⟨fun p h => hp p (h1 ▸ h), fun rd h => hr rd (h2 ▸ h)⟩
+  cases ev with
+  | lookup rid' r =>
+    have hne : rid ≠ rid' := fun he => hev r (by rw [he])
+    simp only [step]
+    split
+    · exact keep _ rfl rfl
+    · split
+      · exact keep _ (by simp [tick, beginRender, upd_other _ _ hne]) rfl
+      · split
+        · exact keep _ (by simp [tick, beginRender, upd_other _ _ hne]) rfl
+        · exact keep _ rfl (by simp [tick, upd_other _ _ hne])
+  | check rid' =>
+    simp only [step]
+    split
+    · exact keep _ rfl rfl
+    · rename_i rd hrd
+      by_cases hne : rid = rid'
+      · subst hne
+        split
+        · exact ⟨fun p h => hp p h, fun rd' h => by simp [tick] at h⟩
+        · refine ⟨fun p h => ?_, fun rd' h => by simp [tick, beginRender] at h⟩
+          simp only [tick, beginRender, upd_same, Option.some.injEq] at h
+          subst h
+          exact hr rd hrd
+      · split
+        · exact keep _ rfl (by simp [tick, upd_other _ _ hne])
+        · exact keep _ (by simp [tick, beginRender, upd_other _ _ hne])
+            (by simp [tick, beginRender, upd_other _ _ hne])
+  | evict rid' =>
+    simp only [step]
+    split
+    · exact keep _ rfl rfl
+    · split
+      · split
+        · exact keep _ rfl rfl
+        · exact keep _ rfl rfl
+      · exact keep _ rfl rfl
+  | store rid' resp ep =>
+    have hpend : ∀ s' : State, s'.pending = upd s.pending rid' none →
+        s'.reading = s.reading → PurgesAtMost s' rid P := by
+      intro s' h1 h2
+      refine ⟨fun p h => ?_, fun rd h => hr rd (h2 ▸ h)⟩
+      rw [h1] at h
+      exact hp p (upd_none_some h)
+    simp only [step]
+    split
+    · exact keep _ rfl rfl
+    · split
+      · exact hpend _ rfl rfl
+      · split
+        · exact hpend _ rfl rfl
+        · split
+          · exact hpend _ rfl rfl
+          · exact hpend _ rfl rfl
+  | commit rid' =>
+    simp only [step]
+    split
+    · exact keep _ rfl rfl
+    · exact keep _ rfl rfl
+  | invalidate tags all => exact keep _ (by simp [step, tick]) (by simp [step, tick])
+  | expire k => exact keep _ rfl rfl
+
+theorem purgesAtMost_exec (cfg : Config) (s : State) (evs : List Event) (rid P : Nat)
+    (h : PurgesAtMost s rid P) (hev : ∀ ev ∈ evs, ∀ r, ev ≠ .lookup rid r) :
+    PurgesAtMost (exec cfg s evs) rid P := by
+  induction evs generalizing s with
+  | nil => exact h
+  | cons ev evs ih =>
+    exact ih _ (purgesAtMost_step cfg s ev rid P h (hev ev (by simp)))
+      (fun e he => hev e (by simp [he]))
+
+/-- A store never succeeds when a purge happened since its render began. -/
+theorem store_refused_after_purge (cfg : Config) (s : State) (rid : Nat) (p : Pending)
+    (resp : Response) (ep : String) (hp : s.pending rid = some p) (hne : s.purges ≠ p.purges) :
+    (step cfg s (.store rid resp ep)).2 = .stored false := by
+  simp only [step, hp]
+  split
+  · rfl
+  · split
+    · rfl
+    · simp_all
+
+/-- For any interleaving, a render that began before an invalidation which completes before its store never stores. -/
+theorem no_race (cfg : Config) (evs₁ evs₂ evs₃ : List Event) (rid : Nat) (r : Request)
+    (resp : Response) (ep : String) (tags : List String) (all : Bool)
+    (hother : ∀ ev ∈ evs₂ ++ evs₃, ∀ r', ev ≠ .lookup rid r') :
+    (step cfg (exec cfg init (evs₁ ++ [.lookup rid r] ++ evs₂ ++ [.invalidate tags all] ++ evs₃))
+      (.store rid resp ep)).2 = .stored false := by
+  let s₀ := exec cfg init evs₁
+  let P := s₀.purges
+  have hinv₀ : Inv cfg s₀ := inv_reachable cfg evs₁
+  -- The lookup left every render and found entry of the request at the
+  -- counter it read, or older.
+  have h₁ : PurgesAtMost (step cfg s₀ (.lookup rid r)).1 rid P := by
+    have hp := hinv₀.pending_ok rid
+    have hr := hinv₀.reading_ok rid
+    simp only [step]
+    split
+    · exact ⟨fun p h => (hp p h).2.2, fun rd h => (hr rd h).2.1⟩
+    · split
+      · refine ⟨fun p h => ?_, fun rd h => (hr rd h).2.1⟩
+        simp only [tick, beginRender, upd_same, Option.some.injEq] at h
+        subst h; exact Nat.le_refl _
+      · split
+        · refine ⟨fun p h => ?_, fun rd h => (hr rd h).2.1⟩
+          simp only [tick, beginRender, upd_same, Option.some.injEq] at h
+          subst h; exact Nat.le_refl _
+        · refine ⟨fun p h => (hp p h).2.2, fun rd h => ?_⟩
+          simp only [tick, upd_same, Option.some.injEq] at h
+          subst h; exact Nat.le_refl _
+  have hl : evs₁ ++ [.lookup rid r] ++ evs₂ ++ [.invalidate tags all] ++ evs₃ =
+      evs₁ ++ ([.lookup rid r] ++ (evs₂ ++ [.invalidate tags all] ++ evs₃)) := by simp
+  rw [hl, exec_append, exec_append]
+  have e1 : exec cfg (exec cfg init evs₁) [.lookup rid r] = (step cfg s₀ (.lookup rid r)).1 := rfl
+  rw [e1]
+  have hrest : ∀ ev ∈ evs₂ ++ [.invalidate tags all] ++ evs₃, ∀ r', ev ≠ .lookup rid r' := by
+    intro ev hev r' heq
+    subst heq
+    simp only [List.mem_append, List.mem_singleton] at hev
+    rcases hev with (h | h) | h
+    · exact hother _ (by simp [h]) r' rfl
+    · cases h
+    · exact hother _ (by simp [h]) r' rfl
+  have h₂ := purgesAtMost_exec cfg _ _ rid P h₁ hrest
+  have hgt : P < (exec cfg (step cfg s₀ (.lookup rid r)).1
+      (evs₂ ++ [.invalidate tags all] ++ evs₃)).purges :=
+    Nat.lt_of_le_of_lt (purges_step cfg s₀ (.lookup rid r))
+      (purges_exec_invalidate cfg _ (evs₂ ++ [.invalidate tags all] ++ evs₃) tags all (by simp))
+  generalize exec cfg (step cfg s₀ (.lookup rid r)).1 (evs₂ ++ [.invalidate tags all] ++ evs₃)
+    = S at h₂ hgt ⊢
+  cases hp : S.pending rid with
+  | none => simp [step, hp]
+  | some p =>
+    exact store_refused_after_purge cfg S rid p resp ep hp (by have := h₂.1 p hp; omega)
+
+/-! ## 6. Clear everything -/
+
+/-- After `clear_everywhere`, every entry stored before it is a miss: a later hit is always of an entry whose versions were read after it began. -/
+theorem clear_everywhere_misses (cfg : Config) (evs₁ between evs₂ : List Event) (rid : Nat)
+    (e : Entry)
+    (h : (step cfg (exec cfg init (evs₁ ++ clearEverywhere between ++ evs₂)) (.check rid)).2
+      = .hit e) :
+    (exec cfg init evs₁).clock < e.stamp := by
+  have hl : evs₁ ++ clearEverywhere between ++ evs₂ =
+      evs₁ ++ [.invalidate [] true] ++ (between ++ [.invalidate [] true] ++ evs₂) := by
+    simp [clearEverywhere]
+  rw [hl] at h
+  have hinv := inv_reachable cfg (evs₁ ++ [.invalidate [] true] ++
+    (between ++ [.invalidate [] true] ++ evs₂))
+  obtain ⟨rd, hrd, hre, -⟩ := hit_entry h
+  have hsite := (hinv.reading_ok rid rd hrd).2.2.2.1
+  rw [hre] at hsite
+  exact freshness cfg evs₁ _ [] true SITE (by simp [bumped]) rid e h hsite
+
+/-- After `clear_everywhere`, no entry stored, being stored, or found before it is ever served again. -/
+theorem clear_everywhere_stored_before (cfg : Config) (evs₁ between evs₂ : List Event)
+    (rid : Nat) (e e₀ : Entry) (k : Bytes) (before : Present (exec cfg init evs₁) k e₀)
+    (h : (step cfg (exec cfg init (evs₁ ++ clearEverywhere between ++ evs₂)) (.check rid)).2
+      = .hit e) : e ≠ e₀ := by
+  have hlt := clear_everywhere_misses cfg evs₁ between evs₂ rid e h
+  have hst := present_stamp cfg evs₁ k e₀ before
+  intro heq
+  subst heq
+  omega
+
+/-! ## 7. Hit equals miss -/
+
+theorem hitInput_prepare (cfg : Config) (r : Request) (e : Entry) :
+    EdgeCache.prepare (hitInput cfg r e) = ([], []) := by
+  simp [EdgeCache.prepare, EdgeCache.handlerLines, hitInput]
+
+/-- The edge cache layer leaves the same headers on a response the store gate
+accepted as on the hit that serves the entry stored from it. -/
+theorem layer_hit_eq_miss (cfg : Config) (p : Pending) (resp : Response) (r : Request)
+    (e : Entry) (hr : requestMayBeShared r.get_or_head r.has_session_cookie r.has_authorization)
+    (hg : storeGate cfg p resp = some (e.content_type, e.tags)) (hs : e.status = resp.status) :
+    EdgeCache.layer (edgeInput cfg p.req resp) = EdgeCache.layer (hitInput cfg r e) := by
+  obtain ⟨-, hsh, hset, -, hv, hct, -, -, -, -⟩ := storeGate_some hg
+  have hcc : (EdgeCache.prepare (edgeInput cfg p.req resp)).1 = [] := by
+    simpa [decisionInput] using hset
+  have hdi : decisionInput (edgeInput cfg p.req resp) = decisionInput (hitInput cfg r e) := by
+    simp only [DecisionInput.couldBeShared, DecisionInput.requestPart, DecisionInput.responsePart,
+      requestMayBeShared, Bool.and_eq_true, Bool.not_eq_true'] at hsh
+    simp only [requestMayBeShared, Bool.and_eq_true, Bool.not_eq_true'] at hr
+    simp only [decisionInput, hitInput_prepare, hcc] at hsh ⊢
+    simp only [edgeInput, hitInput] at hsh ⊢
+    simp only [hct, Option.map_some, Option.getD_some, hs] at hsh ⊢
+    obtain ⟨⟨⟨h1, h2⟩, h3⟩, ⟨⟨⟨h4, h5⟩, h6⟩, h7⟩⟩ := hsh
+    simp [h1, h2, h3, h6, h7, hr.1.1, hr.1.2, hr.2]
+  unfold EdgeCache.layer
+  rw [hdi, hitInput_prepare, hcc, hv]
+  rfl
+
+/-- A hit serves the status, content type, language and body of the response whose store made its entry (no body for a `HEAD`, as on a miss), and records tags naming the same tag header, so the edge cache emits the same headers as on the miss that stored it. -/
+theorem hit_equals_miss (cfg : Config) (evs : List Event) (rid : Nat) (e : Entry)
+    (h : (step cfg (exec cfg init evs) (.check rid)).2 = .hit e) :
+    ∃ (rd : Reading), (exec cfg init evs).reading rid = some rd ∧ rd.entry = e ∧
+      (∃ a b, evs = a ++ .lookup rid rd.req :: b) ∧
+      ∃ (a b : List Event) (rid' : Nat) (resp : Response) (ep : String) (p : Pending),
+        evs = a ++ .store rid' resp ep :: b ∧
+        (exec cfg init a).pending rid' = some p ∧ p.key = rd.key ∧
+        (step cfg (exec cfg init a) (.store rid' resp ep)).2 = .stored true ∧
+        hitServed rd.req.head e = { missServed rd.req.head resp with recorded := e.tags } ∧
+        (∀ t, headerTags e.tags t ↔ headerTags resp.tags t) ∧
+        EdgeCache.layer (edgeInput cfg p.req resp) = EdgeCache.layer (hitInput cfg rd.req e) := by
+  obtain ⟨rd, hrd, hre, -⟩ := hit_entry h
+  obtain ⟨hk, -, -⟩ := (inv_reachable cfg evs).reading_ok rid rd hrd
+  obtain ⟨a, b, rid', resp, ep, hab, p, hp, hpk, hst, hg, hs, hl, hb, -⟩ :=
+    present_hist cfg evs rd.key e (Or.inr (Or.inr ⟨rid, rd, hrd, rfl, hre⟩))
+  have hgate := storeGate_some hg
+  refine ⟨rd, hrd, hre, reading_hist cfg evs rid rd hrd, a, b, rid', resp, ep, p, hab, hp, hpk,
+    hst, ?_, ?_, layer_hit_eq_miss cfg p resp rd.req e (lookupKey_some hk).1 hg hs⟩
+  · simp only [hitServed, missServed, hs, hl, hb, hgate.2.2.2.2.2.1]
+  · intro t
+    rw [hgate.2.2.2.2.2.2.2.2.2]
+    unfold headerTags pageTags
+    split
+    · rfl
+    · simp only [List.mem_cons]
+      constructor
+      · rintro (h | h | h)
+        · exact Or.inl h
+        · exact Or.inl h
+        · exact Or.inr h
+      · rintro (h | h)
+        · exact Or.inl h
+        · exact Or.inr (Or.inr h)
 
 end Trovato.PageCache
