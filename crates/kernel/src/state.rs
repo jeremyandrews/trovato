@@ -1432,6 +1432,12 @@ impl AppState {
             .await
             .context("failed to register default gather queries")?;
 
+        // What the kernel and the enabled plugins ship, as the code shipped it
+        // (hosted tenancy part S4): one statement, and none on a request.
+        crate::catalogue::record_shipped(&db, |name| enabled_set.contains(name))
+            .await
+            .context("failed to record the catalogue")?;
+
         // Feed autodiscovery, per audience, from the same query sets the live
         // feed routes are built from (replaced on every rebuild).
         let feeds =

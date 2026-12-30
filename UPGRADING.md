@@ -50,6 +50,48 @@ WHERE s.stage_id <> l.stage_id AND s.source <> l.source;
 **What to do:** plan the downtime. Resolve any conflict listed above in its
 stage before or after the upgrade.
 
+## Sites get their own copies of the network's roles
+
+**Who this affects:** a hosted network (`TENANT_RESOLUTION_METHOD=host` or
+`header`) with sites. A single site install is not affected. There is no
+downtime: the migration only adds two tables (`catalogue_definition` and
+`template_origin`), which the previous release never reads, so it may keep
+running beside this one while the upgrade rolls out.
+
+**What changed:** a site created from this release on gets its own copy of
+each ordinary network role: the roles plugins seed (`category_admin`,
+`comment_moderator`, `media_admin`, `redirect_admin`, ...) and the roles you
+wrote, each with the permissions a site role may hold of it. Nobody is given
+a copy; the site's owner gives it. Existing sites keep exactly the roles they
+have. To give an existing site one of the network's roles:
+
+```sh
+trovato site adopt-template <site> role <role>
+```
+
+Run again, it changes nothing. With `--replace`, a role the site already has of
+that name is given the network role's permissions, and the command prints what
+it added and what it took away.
+
+Every start now also records what the kernel and the enabled plugins ship (item
+types, gathers, text formats) with a hash of each. `trovato site catalogue`
+lists them and marks the ones edited on the network. Recording them changes no
+definition: an edited gather or text format stays as it is. A plugin's item type
+has its label, description and declared fields written again from the plugin at
+every start, as before this release, so an edit to those is not kept and the
+catalogue then lists the type as shipped.
+
+**Find out before you upgrade.** The roles page of the network,
+`/admin/people/roles` on the main site, lists the roles a new site may get a copy
+of. It gets none of `anonymous`, `authenticated`, the administrator roles, or a
+role named `owner`, `author`, `moderator` or `system`, which every site has of
+its own. Of the rest, a copy holds only the permissions a site role may hold,
+and a role holding none of those (`oauth_admin`, which holds only `administer
+oauth clients`, or a role with no permission) is not copied.
+
+A role you would not want on new sites can be deleted from the network before
+you create them; deleting it later changes no site that already has a copy.
+
 ## Translations of moderated types go through review
 
 **Who this affects:** a site that has a content type with moderation and translates
