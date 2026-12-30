@@ -784,8 +784,8 @@ per region.
   part 15 rewrites stored rules into it: a pattern is at most 128 KiB
   compiled, so a small one cannot make a huge one, and `[!a]`, `[^a]` and a
   bracket or brace without its other half are refused. Until part 17 a page is
-  judged by the one path it passes, and each pattern is compiled when it is
-  judged. From part 17 each
+  judged by the one path it passes, and each pattern is compiled the first time it
+  is judged and kept (part 15). From part 17 each
   pattern compiles to an anchored regular expression; every placement's
   patterns of one region are compiled into one `regex::RegexSet` (the kernel
   already depends on `regex`), so judging a page is one pass per region over
@@ -1830,15 +1830,13 @@ store), BG11u (stages for non content kinds).
     500 is counted under the lock a new tile's name takes. No page draws from
     placements yet. `item.tenant_id` has no cascade, so whoever deletes a site
     deletes its items first, and the placements go with them.
-    **For part 15**: until part 17 keeps compiled patterns, a page compiles
-    each pattern it judges (about 0.05 ms for a simple one, up to 1.5 ms for the
-    largest allowed). The most a site may store, 1,000 placements of 200
+    Compiling a pattern takes about 0.05 ms, and up to 1.5 ms for the
+    largest allowed. The most a site may store, 1,000 placements of 200
     patterns for one theme, would take 10 seconds or more of a worker on every
-    page, so no page may draw from placements until the compiled patterns are
-    kept between pages, which part 15 has to bring forward from part 17.
+    page, so part 15 keeps the compiled patterns between pages.
     Waits on: BG15n. Unblocks: BG15p.
 
-15. **Tiles move (BG15p).**
+15. **Tiles move (BG15p).** **Built.**
     Scope: the `_incompatible_` move of [Upgrades](#upgrades); pages render
     from placements and tile items; `TileService` switched to tile items and
     placements behind its signatures, so the old tile admin keeps working
@@ -1852,6 +1850,41 @@ store), BG11u (stages for non content kinds).
     it; the old tile admin creates, edits and deletes a tile after the move.
     **Split if needed**: the migration and its test first; rendering from
     placements and the `TileService` switch second.
+    As built, in one pull request, without the split:
+    - **One id for three things.** A tile's id is its item's and its one
+      placement's, so `md5(site || ':main_menu')` still names the seeded tile.
+    - **`Tile` and `TileService` are a front.** A `Tile` is one placement with
+      its item, in the words of the screens, the tools and the files.
+      `models::tile_store` is the Rust half of the conversion the migration does
+      in SQL, and `tile_move_test` holds the two together: a file exported before
+      the move imports into what the move made. An edit changes the item, a
+      delete takes the placement, and the item when nothing else places it.
+    - **What a stored rule meant, it means.** Beside the escapes above: a rule
+      is percent decoded, since patterns are matched against the path decoded; a
+      rule holding a character an address has encoded (`/café`) matched no page
+      and is dropped; an empty `paths` or `roles` hid the tile everywhere and is
+      a placement that is not shown; `paths_exclude` beside `paths` was never
+      read and is dropped. Each is said.
+    - **What cannot be carried over** stops the move by name (rules that cannot
+      be read, over the bounds, an id an item has) or is kept and not shown (a
+      type nothing draws, a tile of another stage, a setting its renderer refused).
+      Two live tiles of one name in a site, which nothing forbade, become `name`
+      and `name_2`.
+    - **One statement for a page's tiles**, as before the move: the placements
+      drawn under the page's theme joined to their items, in the tile's own
+      words. `render_placed_regions` (part 14) stays for part 17, which brings
+      the translations.
+    - **Compiled patterns are kept between pages**, in the process
+      (`pattern_store::PatternStore`), keyed by the pattern's own text, so no
+      write has to clear them and two sites with one pattern share it. The store
+      holds up to 64 MiB of them, remembers a pattern that does not compile, and
+      drops single entries when it is full. A save keeps what its check
+      compiled, once it has committed. A page that spends more than 50 ms
+      compiling logs one warning, at most one in ten minutes for a site. The patterns
+      of fields (`content::constraints`) are in a store of their own of the
+      same kind.
+    - A site's tile items go with the site by a trigger on `tenant`, since
+      `item.tenant_id` has no cascade.
     Waits on: BG15o. Unblocks: BG15q, BG15r, BG15za.
 
 16. **The tile library, the placement screen and tile config (BG15q).**

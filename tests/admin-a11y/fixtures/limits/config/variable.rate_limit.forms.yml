@@ -1,0 +1,7 @@
+# Form posts a minute from one address: 30 on a site as installed. Every spec
+# posts from one address as fast as a browser can, and which specs follow each
+# other changes with each page the checks gain (scripts/parts.mjs): three modes
+# of the gather builder in one minute made 37. No spec here checks a limit; the
+# tests of crates/kernel/src/middleware/rate_limit.rs do.
+key: rate_limit.forms
+value: "600"

@@ -63,11 +63,15 @@ started. A new case goes in the function of its group.
 drift and suite gates, which need every shard's timings, and a job summary
 of each shard and the suite against their budgets.
 
-**Cluster** builds the release image and runs `cluster_test` against two
+**Cluster** runs `cluster_test` against two
 kernels behind a proxy, under nextest. Then it runs the hosting's restore
 drill with the same image (`deploy/aws/scripts/test-restore-drill.sh`): a site
 with files is dumped, changed, restored to the moment of the dump into a second
-database and bucket, and checked.
+database and bucket, and checked. It compiles nothing. The image is the release
+image, built by the **Cluster image** job, on `main`, on a dispatched run and on
+a pull request that changes what the image build reads specially; on any other
+pull request it is assembled from what the run built anyway
+([below](#the-cluster-jobs-image)).
 
 **Coverage**, six shards like the Test job, on every push to `main` that
 gets a run, and on a pull request that changes something that can break the
@@ -142,15 +146,16 @@ one:
 
 ### What a pull request may skip
 
-Three pieces of work take more than half of a full run's job minutes: Theme
+Four pieces of work take more than half of a full run's job minutes: Theme
 accessibility (143 of 552 in run 52307350749), Coverage (111) and the second
-pass of the Test shards (about 45). A pull request runs each only as far as its
+pass of the Test shards (about 45), and the release image the Cluster job
+tests ([below](#the-cluster-jobs-image)). A pull request runs each only as far as its
 change can affect it (B575bv, B575bx). The job *Which checks this change needs*
 (`changes` in `ci.yml`) decides, from the files the pull request's merge commit
 changes, by the rule in `crates/ci-tools/src/changed_jobs.rs`, and its summary
 gives the reasons. A list of files that cannot be read, is empty, or holds fewer
-files than the pull request says it changes runs all three. When that job fails,
-Coverage and every theme run; the Test shards do not read it, and each asks the
+files than the pull request says it changes runs all four. When that job fails,
+Coverage and every theme run and the release image is built; the Test shards do not read it, and each asks the
 same rule itself ([One pass](#one-pass)). The job runs on pull requests alone: a push to `main` and a
 dispatched run always run everything, and the nightly run always runs the theme
 checks on every theme (it has never run Coverage). Every other job runs on every
@@ -159,8 +164,8 @@ kernel included.
 
 What a pull request leaves out can therefore fail on `main` first. That is
 accepted: it is a break in a theme the pull request did not check, a test that
-passes once and fails on a used database, and what only instrumentation brings
-out.
+passes once and fails on a used database, what only instrumentation brings
+out, and what only the optimised release build does.
 
 **Coverage** runs when a changed path is one of these: `.github/`, `scripts/`
 (the list of plugins the job builds is there), `.config/`, `.cargo/`,
@@ -278,6 +283,82 @@ gate by that little, dispatch both passes on the branch to see which it is.
 
 The weights come from runs on `main` alone, and a shard of one pass is refused
 there too (`scripts/ci-complete-timings.sh`).
+
+### The Cluster job's image
+
+The Cluster job (B575by) tests one of two images, with every check it has:
+
+| Image | When | What it holds |
+|---|---|---|
+| `release` | every push to `main`, every dispatched run, and a pull request that changes something on the list below | The release `Dockerfile`, built by the Cluster image job: 11 to 16 minutes with the dependencies cached, 9 to 20 more without. |
+| `prebuilt` | any other pull request | The `Dockerfile`'s own runtime stage around the kernel Accessibility kernel built (dev profile) and the plugins Build tests built. Nothing is compiled. |
+
+A pull request builds the release image when a changed path is one of these:
+`Dockerfile`, `.dockerignore`, `rust-toolchain.toml`, any `Cargo.toml`,
+`Cargo.lock` or `build.rs`, `.cargo/`, a compose file or `docker/` (what the
+compose files mount), `.github/`, a script the two cluster jobs or the
+`Dockerfile` run (`RELEASE_IMAGE_FILES`), or the rule itself, which is
+`needs_release_image` in `crates/ci-tools/src/changed_jobs.rs`. A unit test
+looks up every path in the two jobs and the `Dockerfile`, and in the scripts
+those run, and fails when one is a file of the repository that is neither on the
+list nor named in the test as data. It follows a path from the root or from
+the script's own directory, a variable in front of it or not; one put together
+some other way it cannot see. A list of changed files that cannot be read builds
+the image too.
+
+So what a pull request may no longer show is a fault only the release build
+brings out while nothing on the list changed: one of the optimized profile, of
+Debian's libraries, or of a file `.dockerignore` keeps from the build. It shows
+on `main`.
+
+`scripts/ci-cluster-image.sh` makes the `prebuilt` image, and there is no second
+Dockerfile to drift: it builds the same file with two stages replaced
+(`docker buildx build --build-context`). `builder` becomes a directory with the
+kernel, the plugins and the committed plugin sources where the real stage leaves
+them, and `runtime-base` becomes `ubuntu:26.04`, by digest from the
+[CI mirror](#where-cis-images-come-from): the kernel is linked on the runner,
+whose C library is newer than Debian bookworm's. The script refuses a
+kernel built from another commit, a missing artifact, and any set of plugins but
+the one the `Dockerfile` builds, which `scripts/ci-image-plugins.sh` reads from
+that file. It then starts the kernel once with `--version`.
+
+**When `ubuntu-latest` moves to a newer release** that start fails, naming the C
+library version it lacks (`GLIBC_...`), on every ordinary pull request. Move the
+base with it: the new release's digest in `MIRROR_IMAGES`
+(`.github/workflows/ci-image-mirror.yml`), the mirror workflow run on the
+branch, and `RUNTIME_BASE` in the `cluster` job.
+
+The job starts when the jobs it takes something from have ended (`needs`), and
+does not poll for their artifacts as the Test shards do. A shard overlaps two
+minutes of its own setup with the wait, and the run ends on the shards. This job
+has under one minute of setup and ends well before them either way, so polling
+would hold a runner idle for 5 to 10 minutes to save one that nobody waits
+for. It runs whatever those jobs ended as, because a skipped job counts as passed:
+its first step (`scripts/ci-cluster-source.sh`) fails it at once and names the
+job that built nothing.
+
+`cluster_test` itself is built by Build tests, after the upload the shards wait
+for, so it costs their path nothing; the Flake gate takes the same artifact
+(`prebuilt-cluster-test`). The image's plugins (`prebuilt-image-plugins`) come
+last, and on pull requests alone.
+
+### The Rollback job's programs
+
+The Rollback job compiles nothing either (B575by). The test,
+`previous_release_serves_on_this_schema`, and this change's kernel are in Build
+tests' `prebuilt-tests`; `scripts/ci-rollback-test.sh` runs that one test by its
+exact name and fails unless its output shows that the previous kernel ran.
+
+The previous release's kernel is the same commit in every run until the next
+tag, so it is an entry of the Actions cache, `previous-kernel-...`. Its key holds
+the tag's commit, the toolchain, the runner's operating system and the hash of
+`scripts/ci-build-previous.sh`, which builds it and strips its debug symbols.
+Only `main` saves it, and every run restores it. A restored program is used only
+when the commit beside it is the tag's and its own `--version` is the tag's
+release; else it is built. On a miss, the first run after a
+tag or after an eviction, the job builds it, 9 to 13 minutes. While no tag
+qualifies the previous commit is used instead; that is another commit in every
+run, so it is built each time and never cached.
 
 ### Kubernetes schemas
 
@@ -547,11 +628,12 @@ exceeded`, and rerunning did not help.
 
 The mirror holds the service containers' `postgres:16`, `redis:7` and
 `pgvector:pg16`, the Cluster compose file's `pgvector:pg17`, `redis:7-alpine`
-and `haproxy:2.9-alpine`, the BuildKit builder the Cluster job's
-`docker/setup-buildx-action` starts (`buildkit:buildx-stable-1`), and the
+and `haproxy:2.9-alpine`, the BuildKit builder the Cluster image job's
+`docker/setup-buildx-action` starts (`buildkit:buildx-stable-1`), the
 Dockerfile's two base images at the digests it pins (`rust:1-bookworm` and
-`debian:bookworm-slim`). Each copy carries every architecture its source has
-and the source's manifest digest, so the Cluster build's
+`debian:bookworm-slim`), and the base of the Cluster job's own image, pinned too
+(`ubuntu:26.04`). Each copy carries every architecture its source has
+and the source's manifest digest, so the image build's
 `BASE_REGISTRY=ghcr.io/jeremyandrews/ci-mirror` resolves the same `@sha256`
 pins the Dockerfile names. The images and versions are the ones CI used
 before; only where they come from changed.
@@ -1054,15 +1136,15 @@ compiling no test:
 - Build tests' integration targets (`prebuilt-tests`), as a Test shard does
   (`scripts/ci-wait-prebuilt.sh`);
 - and only when the selection needs them, each from the job that already
-  builds it, as an artifact of its own uploaded before that job runs its
-  tests: the root workspace's unit tests from Unit tests
-  (`prebuilt-unit-tests`), `cluster_test` from Cluster
-  (`prebuilt-cluster-test`), the Pagefind harness from Pagefind Harness
+  builds it, as an artifact of its own uploaded before that job runs any
+  test: the root workspace's unit tests from Unit tests
+  (`prebuilt-unit-tests`), `cluster_test` from Build tests
+  (`prebuilt-cluster-test`, made after `prebuilt-tests` is up), the Pagefind harness from Pagefind Harness
   (`prebuilt-pagefind-harness`). Each job writes its manifest lines from
   cargo's own messages (`flake-gate --manifest-from`: `unit <package>
   <executable>` for a unit test binary, `test ...` as Build tests writes for
   a target), and the gate appends them to Build tests' manifest. None of them
-  is in Build tests, which every Test shard waits on.
+  is in `prebuilt-tests`, which every Test shard waits on.
 
 One of those three the run cannot give (expired after its day, or its job
 ended without it) is not an error: the wait prints a notice, the gate prints
@@ -1133,9 +1215,9 @@ overrides either.
 With a budget the gate waits for the prebuilt binaries the tests the pull
 request adds or changes need, and for the unit tests whenever any selected
 test is one (the Unit tests job ends before Build tests does). A target
-selected only through a changed helper whose binary comes from a slower job
-(`cluster_test`, from Cluster, about 19 minutes; the Pagefind harness) would
-spend the whole budget waiting, so it is left to the daily run and the gate
+selected only through a changed helper whose binary comes later
+(`cluster_test`; the Pagefind harness) would
+spend the budget waiting, so it is left to the daily run and the gate
 says so.
 
 "Adds or changes" means the test's own lines changed. A test named only
@@ -1224,7 +1306,8 @@ issues=true`. A pull request's gate ignores these inputs.
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Cluster | 40 minutes: expected up to 35 (a pull request that changes a dependency: 31 and 35 in two runs; 19 when none does) | `timeout-minutes` on the Cluster job |
+| Cluster image | 40 minutes: expected up to 30 (a change to a dependency; under 20 when none changed) | `timeout-minutes` on the Cluster image job |
+| Cluster | 40 minutes: expected under 10 | `timeout-minutes` on the Cluster job |
 
 nextest marks a unit test SLOW in the log after 10 s (`slow-timeout` in the
 `ci` profile, `.config/nextest.toml`). That is a warning; the 30 s line is the
@@ -1599,8 +1682,6 @@ comments. A cold dependency cache (a new toolchain, a change to the dev
 profile) adds about six minutes to a Test shard. Caches are saved on `main`
 only: the repository has 10 GB of cache storage, and when pull requests saved
 their own copies they pushed `main`'s out, so `main`'s next run started cold.
-Cluster reads Build tests' cache for the same reason: its own copy was evicted
-so often that a third of its runs compiled every crate (B575az).
 Keep `main`'s caches together under 10 GB (the Actions caches page, or
 `gh api repos/{owner}/{repo}/actions/cache/usage`); a job that adds one should
 say what it costs.

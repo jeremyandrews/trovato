@@ -260,29 +260,35 @@ Revisions are append only, so history cannot be rewritten.
 
 ### Tile items
 
-A tile (BG15 part 13) can be stored as an item of a type of kind `tile`. A
+A tile is an item of a type of kind `tile` (BG15 parts 13 and 15), and a row of
+`tile_placement` says where it is drawn: a theme or every one, a region, a
+weight, whether it is shown, and conditions. A
 tile type names the kernel renderer that draws it in
 `item_type.settings.tile.renderer` (`text`, `menu`, `gather`,
 `language_switcher`, `user_login`, `search_form`, `section_menu` or `chat`),
-and its fields hold what a row of `tile` keeps in its `config`, one field per
-key. The kernel seeds eight tile types, one per tile type a row of `tile` can
-have: `basic` (today's `custom_html`), `menu`, `gather_query`,
+and its fields hold what the tile screens and files call its `config`, one field
+per key. The kernel seeds eight tile types, one per `tile_type` those know:
+`basic` (their `custom_html`), `menu`, `gather_query`,
 `language_switcher`, `user_login`, `search_form`, `section_menu` and `chat`,
 each with `has_page` off. A site may add fields to them, and add tile types of
 its own on the `text` renderer.
 
-A tile item is drawn by `services::tile::render_tile_item_html`, which turns
-its fields back into the config of a row of `tile` (`content::tile_kind`) and
-hands it to the renderers rows of `tile` go through, so the two draw the
-same HTML; the machine name, id and region it is drawn with are its
-placement's. It is drawn only when published. Outside a region (the JSON
+The model `Tile` is one placement with its tile, in the words the screens, the
+tools, `trovato import` and `tile.*.yml` have always used: its id, machine name,
+region, weight and visibility are the placement's, its label, type, config and
+dates the item's. `models::tile_store` turns the one into the other
+(`content::tile_kind` for the config, `models::tile_conditions` for the
+visibility). A tile made there has one id for the item and its placement. A
+change of its words is a revision of the item and shows wherever it is placed; a
+delete takes the placement, and the item with the last one.
+
+A page reads its placements with their tiles in one statement and draws those
+whose conditions hold. A tile is drawn only when published. Outside a region (the JSON
 API, MCP, `item-api.get-item`, a gather) it is seen and changed only by a
 holder of `administer site tiles` or `administer site`, the permissions that
 open the tile screens. It has no page (`/item/{id}` answers 404), is in no
 listing, search or sitemap, and is Live only for now: a tile item's save in a
-stage is refused. Pages still draw the rows of `tile`; placing tile items is
-BG15 part 14, and moving the rows BG15 part 15
-([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#tiles)).
+stage is refused ([media-tiles-menus-as-items.md](media-tiles-menus-as-items.md#tiles)).
 
 ### The Item struct
 

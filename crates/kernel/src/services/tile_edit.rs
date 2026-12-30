@@ -34,6 +34,7 @@ use crate::models::tile::{
     gather_tile_hides_title, gather_tile_items, gather_tile_route_args, section_menu_settings,
     switcher_languages, tile_title_heading,
 };
+use crate::models::tile_placement::MAX_PER_THEME;
 use crate::routes::helpers::is_valid_machine_name;
 use crate::services::ai_switch::AiFeature;
 use crate::services::audit::AuditActor;
@@ -79,7 +80,7 @@ pub const DEFAULT_MENU: &str = "main";
 /// The `audience` values a tile may have, besides none for everyone.
 pub const AUDIENCE_VALUES: [&str; 2] = ["anonymous", "authenticated"];
 
-/// The longest machine name and label the `tile` table holds.
+/// The longest machine name and label a tile may have.
 const MACHINE_NAME_MAX: usize = 128;
 const LABEL_MAX: usize = 255;
 
@@ -808,6 +809,14 @@ async fn check_new(
     } else if Tile::name_is_taken(state.db(), machine_name).await? {
         check.problems.push(name_taken(machine_name));
     }
+    // The bound of every placement (`services::tile_placement`).
+    if Tile::count_here(state.db()).await? >= MAX_PER_THEME {
+        check.refuse(
+            "machine_name",
+            UiMessage::new("A site may have at most {max} placements for one theme.")
+                .arg("max", MAX_PER_THEME.to_string()),
+        );
+    }
     let checked = check.all(fields).await?;
     Ok((checked, check.problems))
 }
@@ -892,10 +901,15 @@ pub async fn create(
         plugin: None,
         stage_id: None,
     };
-    as_user(user, state.tiles().create_named(input))
-        .await?
-        // Taken between the check and the write.
-        .ok_or_else(|| SaveError::Invalid(vec![name_taken(machine_name)]))
+    if let Some(tile) = as_user(user, state.tiles().create_named(input)).await? {
+        return Ok(tile);
+    }
+    // The name, or the last place, was taken between the check and the write.
+    let (_, mut problems) = check_new(state, user, machine_name, fields).await?;
+    if problems.is_empty() {
+        problems.push(name_taken(machine_name));
+    }
+    Err(SaveError::Invalid(problems))
 }
 
 /// How often [`update`] starts again when the tile changed under it.

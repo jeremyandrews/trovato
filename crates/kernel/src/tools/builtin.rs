@@ -56,6 +56,7 @@ pub(super) fn register_all(registry: &mut Registry) -> Result<(), RegistryError>
     super::site_settings_ops::register(registry)?;
     super::theme_ops::register(registry)?;
     super::tile_ops::register(registry)?;
+    super::translation_ops::register(registry)?;
     super::user_ops::register(registry)?;
     Ok(())
 }

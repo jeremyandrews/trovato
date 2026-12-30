@@ -181,17 +181,17 @@ async fn new_site(label: &str) -> Site {
 /// footer menu and the account links, and tiles draw the rest.
 async fn older_site(label: &str) -> Site {
     let site = new_site(label).await;
-    for sql in [
-        "DELETE FROM tile WHERE tenant_id = $1 AND machine_name IN ('footer_menu', 'account_menu')",
+    for name in ["footer_menu", "account_menu"] {
+        common::tiles::remove(&app().db, site.tenant, name).await;
+    }
+    sqlx::query(
         "UPDATE site_config SET value = value - 'footer_menu' - 'account_menu' \
          WHERE tenant_id = $1 AND key = 'theme_tiles_placed'",
-    ] {
-        sqlx::query(sql)
-            .bind(site.tenant)
-            .execute(&app().db)
-            .await
-            .expect("a site from before");
-    }
+    )
+    .bind(site.tenant)
+    .execute(&app().db)
+    .await
+    .expect("a site from before");
     site
 }
 
@@ -275,14 +275,19 @@ async fn put_link(app: &TestApp, tenant: Uuid, menu: &str, title: &str, path: &s
 
 /// The machine name, region and display of every menu tile of `tenant`.
 async fn tiles(db: &PgPool, tenant: Uuid) -> Vec<(String, String, String)> {
-    sqlx::query_as(
-        "SELECT machine_name, region, COALESCE(config->>'display', '') FROM tile \
-         WHERE tenant_id = $1 AND tile_type = 'menu' ORDER BY machine_name COLLATE \"C\"",
-    )
-    .bind(tenant)
-    .fetch_all(db)
-    .await
-    .expect("read the tiles")
+    common::tiles::of_site(db, tenant)
+        .await
+        .into_iter()
+        .filter(|tile| tile.tile_type == "menu")
+        .map(|tile| {
+            let display = tile.config["display"].as_str().unwrap_or_default();
+            (
+                tile.machine_name.clone(),
+                tile.region.clone(),
+                display.to_string(),
+            )
+        })
+        .collect()
 }
 
 fn placements(without: &[&str]) -> Vec<(String, String, String)> {
@@ -644,17 +649,15 @@ fn a_theme_places_the_menus_once_and_leaves_the_owners_changes() {
         );
         site.use_theme("foglio").await;
         assert_eq!(site.tiles().await, placements(&[]));
-        for sql in [
-            "UPDATE tile SET region = 'sidebar' WHERE tenant_id = $1 AND machine_name = 'footer_menu'",
-            "UPDATE tile SET config = config - 'display' WHERE tenant_id = $1 AND machine_name = 'legal_menu'",
-            "DELETE FROM tile WHERE tenant_id = $1 AND machine_name = 'social_menu'",
-        ] {
-            sqlx::query(sql)
-                .bind(site.tenant)
-                .execute(&app().db)
-                .await
-                .unwrap();
-        }
+        common::tiles::change(&app().db, site.tenant, "footer_menu", |tile| {
+            tile.region = "sidebar".to_string();
+        })
+        .await;
+        common::tiles::change(&app().db, site.tenant, "legal_menu", |tile| {
+            tile.config.as_object_mut().unwrap().remove("display");
+        })
+        .await;
+        common::tiles::remove(&app().db, site.tenant, "social_menu").await;
         let theirs = site.tiles().await;
         assert_eq!(theirs.len(), 5);
         for theme in ["pietra", "stock", "inside", "foglio"] {
@@ -680,8 +683,8 @@ fn a_menu_the_site_already_places_gets_no_second_tile() {
     run_test(async {
         let site = older_site("bg100dbl").await;
         sqlx::query(
-            "UPDATE tile SET machine_name = 'ours', id = gen_random_uuid(), region = 'sidebar' \
-             WHERE tenant_id = $1 AND machine_name = 'social_menu'",
+            "UPDATE tile_placement SET machine_name = 'ours', id = gen_random_uuid(), \
+             region = 'sidebar' WHERE tenant_id = $1 AND machine_name = 'social_menu'",
         )
         .bind(site.tenant)
         .execute(&app().db)
@@ -709,18 +712,11 @@ fn a_tile_takes_a_menu_over_from_the_template() {
         let site = older_site("bg100tak").await;
         site.fill().await;
         for (menu, display) in [("footer", "footer_nav"), ("account", "account_nav")] {
-            sqlx::query(
-                "INSERT INTO tile (id, machine_name, label, region, tile_type, config, created, \
-                 changed, tenant_id) VALUES (gen_random_uuid(), $2, 'Moved', 'sidebar', 'menu', \
-                 jsonb_build_object('menu_name', $3::text, 'display', $4::text), 0, 0, $1)",
-            )
-            .bind(site.tenant)
-            .bind(format!("own_{menu}"))
-            .bind(menu)
-            .bind(display)
-            .execute(&app().db)
-            .await
-            .unwrap();
+            let tile = json!({
+                "machine_name": format!("own_{menu}"), "label": "Moved", "tile_type": "menu",
+                "config": { "menu_name": menu, "display": display },
+            });
+            common::tiles::put(&app().db, site.tenant, tile).await;
         }
         each_once(&site.front().await, "taken over");
     });
@@ -744,23 +740,27 @@ fn a_restricted_tile_leaves_the_menu_in_the_template_elsewhere() {
     run_test(async {
         let site = older_site("bg100res").await;
         site.fill().await;
-        site.sql(
-            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
-             created, changed, tenant_id) VALUES \
-             (gen_random_uuid(), 'bg100_searching', 'Ours', 'sidebar', 'menu', \
-              '{\"menu_name\": \"footer\", \"display\": \"footer_nav\"}', '{\"paths\": [\"/search\"]}', 0, 0, $1), \
-             (gen_random_uuid(), 'bg100_insiders', 'Members', 'sidebar', 'menu', \
-              '{\"menu_name\": \"account\", \"display\": \"account_nav\"}', \
-              '{\"audience\": \"authenticated\"}', 0, 0, $1)",
-        )
-        .await;
+        for tile in [
+            json!({
+                "machine_name": "bg100_searching", "label": "Ours", "tile_type": "menu",
+                "config": { "menu_name": "footer", "display": "footer_nav" },
+                "visibility": { "paths": ["/search"] },
+            }),
+            json!({
+                "machine_name": "bg100_insiders", "label": "Members", "tile_type": "menu",
+                "config": { "menu_name": "account", "display": "account_nav" },
+                "visibility": { "audience": "authenticated" },
+            }),
+        ] {
+            common::tiles::put(&app().db, site.tenant, tile).await;
+        }
         each_once(&site.front().await, "where the tiles are hidden");
         each_once(&site.inner().await, "where one is shown");
         // A region the theme does not have draws nothing.
-        site.sql(
-            "UPDATE tile SET region = 'nowhere', visibility = '{}' \
-             WHERE tenant_id = $1 AND machine_name = 'bg100_searching'",
-        )
+        common::tiles::change(&app().db, site.tenant, "bg100_searching", |tile| {
+            tile.region = "nowhere".to_string();
+            tile.visibility = json!({});
+        })
         .await;
         each_once(&site.front().await, "in no region");
         // A theme chosen then places none for a menu a tile of theirs has.
@@ -776,12 +776,17 @@ fn a_tile_that_shows_nothing_takes_no_menu_away() {
     run_test(async {
         let site = older_site("bg100off").await;
         site.fill().await;
-        site.sql(
-            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, status, created, \
-             changed, tenant_id) VALUES (md5($1::text || ':footer_menu')::uuid, 'bg100_off', 'Off', \
-             'footer', 'menu', '{\"menu_name\": \"footer\", \"display\": \"footer_nav\"}', 0, 0, 0, $1)",
-        )
-        .await;
+        let usual: Uuid = sqlx::query_scalar("SELECT md5($1::text || ':footer_menu')::uuid")
+            .bind(site.tenant)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        let off = json!({
+            "id": usual, "machine_name": "bg100_off", "label": "Off", "region": "footer",
+            "tile_type": "menu", "config": { "menu_name": "footer", "display": "footer_nav" },
+            "status": 0,
+        });
+        common::tiles::put(&app().db, site.tenant, off).await;
         each_once(&site.front().await, "as it was");
         site.use_theme("rivista").await;
         each_once(&site.front().await, "with a theme chosen");
@@ -801,8 +806,7 @@ fn a_tile_that_shows_nothing_takes_no_menu_away() {
 fn a_theme_does_not_publish_links_no_tile_showed() {
     run_test(async {
         let site = older_site("bg100pub").await;
-        site.sql("DELETE FROM tile WHERE tenant_id = $1 AND machine_name = 'legal_menu'")
-            .await;
+        common::tiles::remove(&app().db, site.tenant, "legal_menu").await;
         site.sql(
             "UPDATE site_config SET value = value - 'legal_menu' \
              WHERE tenant_id = $1 AND key = 'theme_tiles_placed'",
@@ -1073,14 +1077,8 @@ fn the_upgrade_keeps_what_sites_have() {
                 .await
                 .unwrap();
         assert_eq!(left, 0);
-        let names: String = sqlx::query_scalar(
-            "SELECT config->>'menu_name' FROM tile WHERE tenant_id = $1 AND machine_name = 'members'",
-        )
-        .bind(plain)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(names, "account");
+        let members = common::tiles::own(pool, plain, "members").await.unwrap();
+        assert_eq!(members.config["menu_name"], "account");
     });
 }
 
@@ -1138,14 +1136,12 @@ fn the_standard_tiles_move_to_a_clean_site_unchanged() {
     run_test(async {
         let (a, b) = (new_site("bg100out").await, new_site("bg100in").await);
         a.fill().await;
-        sqlx::query(
-            "UPDATE tile SET region = 'sidebar', label = 'Find us', weight = 7 \
-             WHERE tenant_id = $1 AND machine_name = 'social_menu'",
-        )
-        .bind(a.tenant)
-        .execute(&app().db)
-        .await
-        .unwrap();
+        common::tiles::change(&app().db, a.tenant, "social_menu", |tile| {
+            tile.region = "sidebar".to_string();
+            tile.label = "Find us".to_string();
+            tile.weight = 7;
+        })
+        .await;
         let dir = tempfile::tempdir().unwrap();
         let storage = DirectConfigStorage::new(app().db.clone());
         tenant_scope::scope(
@@ -1158,14 +1154,11 @@ fn the_standard_tiles_move_to_a_clean_site_unchanged() {
         import_into(&b.machine, dir.path()).await;
         assert_eq!(b.tiles().await, a.tiles().await);
         let whole = |tenant: Uuid| async move {
-            sqlx::query_scalar::<_, Value>(
-                "SELECT to_jsonb(t) - 'id' - 'tenant_id' - 'created' - 'changed' FROM tile t \
-                 WHERE tenant_id = $1 ORDER BY machine_name",
-            )
-            .bind(tenant)
-            .fetch_all(&app().db)
-            .await
-            .unwrap()
+            let mut tiles = common::tiles::of_site(&app().db, tenant).await;
+            for tile in &mut tiles {
+                (tile.id, tile.created, tile.changed) = (Uuid::nil(), 0, 0);
+            }
+            serde_json::to_value(tiles).unwrap()
         };
         assert_eq!(whole(b.tenant).await, whole(a.tenant).await);
         each_once(&b.front().await, "the clean site");

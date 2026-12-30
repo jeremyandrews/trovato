@@ -156,6 +156,8 @@ fn the_kernel_registers_every_operation() {
         "item_publish",
         "item_revert",
         "item_revision_delete",
+        "item_translation_delete",
+        "item_translation_revert",
         "item_unpublish",
         "item_update",
         "menu_create",

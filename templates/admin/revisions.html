@@ -1,13 +1,19 @@
 {% extends "page--admin.html" %}
 {% import "admin/macros/list.html" as list %}
 {% import "admin/macros/tabs.html" as tabs %}
+{% import "admin/macros/translation.html" as translation %}
 
-{% block page_title %}{{ t(s="Revisions: {title}", title=item_title) }}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="Every saved version of this item, newest first. Pick two to compare them, or view, revert to or delete an earlier one.") }}</p>{% endblock page_intro %}
+{#- The versions of an item, or of its translation into `language_name`
+    (routes::item::history_page). `base` is where they are. -#}
+
+{% block page_title %}{% if language_name %}{{ t(s="Revisions in {language}: {title}", language=language_name, title=item_title) }}{% else %}{{ t(s="Revisions: {title}", title=item_title) }}{% endif %}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{% if language_name %}{{ t(s="Every saved version of the {language} translation, newest first. Pick two to compare them, or view or revert to an earlier one. Reverting changes no other language.", language=language_name) }}{% else %}{{ t(s="Every saved version of this item, newest first. Pick two to compare them, or view, revert to or delete an earlier one.") }}{% endif %}</p>{% endblock page_intro %}
 {% block page_actions %}{% if item_has_page %}<a href="/item/{{ item_id }}" class="button">{{ t(s="View item") }}</a>{% endif %}{% endblock page_actions %}
 {% block local_tasks %}{% if local_tasks is defined %}{{ tabs::tab_bar(local_tasks=local_tasks) }}{% endif %}{% endblock local_tasks %}
 
 {% block content %}
+{# SAFE: every address below is `base`, escaped here; only its slashes are put back #}
+{% if original_change %}{{ translation::original_changed(change=original_change) }}{% endif %}
 {# The compare form (routes::item::COMPARE_FORM_ID, a GET form) and the
    revert form stand alone, before the table: a form nested in another is
    ended by the browser at the inner one. The radio buttons and the Compare
@@ -21,7 +27,7 @@
 {% if revisions %}
 <div class="table-scroll" role="region" aria-labelledby="revisions-caption" tabindex="0">
     <table class="table">
-        <caption id="revisions-caption">{{ t(s="Revisions of {title}", title=item_title) }}</caption>
+        <caption id="revisions-caption">{% if language_name %}{{ t(s="Revisions of {title} in {language}", title=item_title, language=language_name) }}{% else %}{{ t(s="Revisions of {title}", title=item_title) }}{% endif %}</caption>
         <thead>
             <tr>
                 <th scope="col">{{ t(s="From") }}</th>
@@ -54,19 +60,25 @@
                 </td>
                 <th scope="row">{{ admin_time(ts=rev.created, seconds=true) }}</th>
                 <td>{{ rev.author }}</td>
-                <td>{{ rev.title }}{% if rev.state %} <span class="badge">{{ t(s=rev.state) }}</span>{% endif %}</td>
+                <td>{{ rev.title }}{% if rev.state %} <span class="badge">{{ t(s=rev.state) }}</span>{% endif %}{% if rev.off_site %} <span class="badge">{{ t(s="Not on the site") }}</span>{% endif %}</td>
                 <td>{{ rev.log | default(value="-") }}</td>
-                <td class="operations">
-                    <a href="/item/{{ item_id }}/revisions/{{ rev.id }}" class="button button--small">{{ t(s="View the revision of {date}", date=date) }}</a>
+                <td class="operations operations--wrap">
+                    <a href="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}/revisions/{{ rev.id }}" class="button button--small">{{ t(s="View the revision of {date}", date=date) }}</a>
                     {% if rev.is_current %}
                     <em class="revision-current">{{ t(s="Current revision") }}</em>
                     {% else %}
                     {% if may_revert %}
-                    <button type="submit" form="{{ revert_form_id }}" formaction="/item/{{ item_id }}/revert/{{ rev.id }}" class="button button--small">{{ t(s="Revert to the revision of {date}", date=date) }}</button>
+                    <button type="submit" form="{{ revert_form_id }}" formaction="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}/revert/{{ rev.id }}" class="button button--small">{{ t(s="Revert to the revision of {date}", date=date) }}</button>
                     {% endif %}
                     {% if may_delete %}
-                    <a href="/item/{{ item_id }}/revisions/{{ rev.id }}/delete" class="button button--small button--danger">{{ t(s="Delete the revision of {date}", date=date) }}</a>
+                    <a href="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}/revisions/{{ rev.id }}/delete" class="button button--small button--danger">{{ t(s="Delete the revision of {date}", date=date) }}</a>
                     {% endif %}
+                    {% endif %}
+                    {% if may_revert and not rev.is_current %}
+                    {% if rev.also_changes %}{% for also in rev.also_changes %}
+                    <p class="operations__note operations__note--below">{{ t(s="Also changes {languages}: {fields}.", languages=also.languages, fields=also.fields) }}</p>
+                    {% endfor %}{% endif %}
+                    {% if rev.left_behind %}{{ translation::left_behind(fields=rev.left_behind) }}{% endif %}
                     {% endif %}
                 </td>
             </tr>

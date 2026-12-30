@@ -616,6 +616,11 @@ assistant and the AI Assistant also ask for their own permission.
 | `/admin/content/{id}/translate` | GET | `translate content` |
 | `/admin/content/{id}/translate/{lang}` | GET, POST | `translate content` |
 | `/admin/content/{id}/translate/{lang}/delete` | POST | `translate content` |
+| `/admin/content/{id}/translate/{lang}/revisions` | GET | whoever may translate the item: `translate content` and view access to content, or edit access |
+| `/admin/content/{id}/translate/{lang}/revisions/compare` | GET | as above |
+| `/admin/content/{id}/translate/{lang}/revisions/{rev_id}` | GET | as above |
+| `/admin/content/{id}/translate/{lang}/revert/{rev_id}` | POST | as above |
+| `/admin/content/{id}/translate/{lang}/delete-for-good` | GET, POST | delete access to the item |
 
 ## Search
 

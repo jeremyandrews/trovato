@@ -1,4 +1,7 @@
 //! Tile (block) model for placing content in page regions.
+//!
+//! A [`Tile`] is one placement of a tile item with that item's settings
+//! (BG15 part 15): `tile_store.rs` says how the two are stored.
 
 use crate::tenant_scope::scoped_sql as scoped;
 use anyhow::{Context, Result};
@@ -7,6 +10,9 @@ use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
+use super::tile_conditions::PageFacts;
+use super::tile_placement::{MAX_PER_THEME, Placement};
+use super::tile_store::{self, Placed, StoreError, TileRow, tiles_sql};
 
 /// [`scoped`] for a statement that lists tiles, which outside a scope leaves
 /// out what other sites were seeded with.
@@ -14,8 +20,13 @@ fn own_tiles(sql: &str) -> String {
     crate::services::site_menu::without_seeded_tiles(&scoped(sql))
 }
 
-/// Tile record.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+/// Tile record: a placement and the tile it draws.
+///
+/// Its `id`, `machine_name`, `region`, `weight` and `visibility` are the
+/// placement's; its `label`, `tile_type`, `config` and dates the tile's. It is
+/// shown (`status` 1) when the placement is and the tile is published. Its
+/// `plugin` is always `core` and its `stage_id` Live.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tile {
     pub id: Uuid,
     pub machine_name: String,
@@ -34,12 +45,16 @@ pub struct Tile {
     #[serde(default = "crate::models::unix_now")]
     pub changed: i64,
     /// A tile item's own field values (BG15 part 13), which its templates
-    /// read as `tile.fields`: set only when a tile item is drawn
-    /// ([`crate::services::tile::render_tile_item_html`]), never stored in
-    /// `tile`, and left out of what a row of `tile` serializes to.
-    #[sqlx(skip)]
+    /// read as `tile.fields`: set for a tile of a type of the site's own, and
+    /// when a tile item is drawn by itself
+    /// ([`crate::services::tile::render_tile_item_html`]). Left out of what
+    /// any other tile serializes to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<serde_json::Value>,
+    /// Where it is stored and as what; `None` for one that was not read from
+    /// the database. Never serialized.
+    #[serde(skip)]
+    pub placed: Option<Box<Placed>>,
 }
 
 /// Input for creating a tile.
@@ -71,113 +86,121 @@ pub struct UpdateTile {
     pub stage_id: Option<Uuid>,
 }
 
+impl CreateTile {
+    /// The tile this asks for, with its defaults.
+    fn into_tile(self) -> Tile {
+        let now = chrono::Utc::now().timestamp();
+        Tile {
+            id: Uuid::now_v7(),
+            machine_name: self.machine_name,
+            label: self.label,
+            region: self.region.unwrap_or_else(|| "sidebar".to_string()),
+            tile_type: self.tile_type.unwrap_or_else(|| "custom_html".to_string()),
+            config: self.config.unwrap_or_else(|| serde_json::json!({})),
+            visibility: self.visibility.unwrap_or_else(|| serde_json::json!({})),
+            weight: self.weight.unwrap_or(0),
+            status: self.status.unwrap_or(1),
+            plugin: self
+                .plugin
+                .unwrap_or_else(|| crate::plugin::names::CORE.to_string()),
+            stage_id: self.stage_id.unwrap_or(LIVE_STAGE_ID),
+            created: now,
+            changed: now,
+            fields: None,
+            placed: None,
+        }
+    }
+}
+
 impl Tile {
-    /// Create a new tile.
+    /// Create a new tile: a tile item and the placement that draws it, both
+    /// with one id.
     pub async fn create(pool: &PgPool, input: CreateTile) -> Result<Self> {
-        Self::insert(pool, input).await
+        Ok(Self::create_within(pool, input, i64::MAX).await??)
     }
 
     /// [`Self::create`], unless a tile of the request's site already has the
-    /// machine name on that stage: `None` then, and nothing is stored. Two
-    /// calls at once store one tile.
+    /// machine name, or the site draws as many tiles as it may
+    /// ([`MAX_PER_THEME`]): `None` then, and nothing is stored. Two calls at
+    /// once store one tile, and never one too many.
     ///
     /// Takes the lock a theme takes to place its tiles
     /// (`crate::theme::default_tiles::lock_names`).
     pub async fn create_named(pool: &PgPool, input: CreateTile) -> Result<Option<Self>> {
+        Ok(Self::create_within(pool, input, MAX_PER_THEME).await?.ok())
+    }
+
+    /// Store a new tile where the site has fewer than `most`, or say why not.
+    async fn create_within(
+        pool: &PgPool,
+        input: CreateTile,
+        most: i64,
+    ) -> Result<std::result::Result<Self, StoreError>> {
         let tenant = crate::tenant_scope::write_tenant();
+        let tile = input.into_tile();
         let mut tx = pool.begin().await.context("failed to begin")?;
         crate::theme::default_tiles::lock_names(&mut tx, tenant).await?;
-        let stage_id = input.stage_id.unwrap_or(LIVE_STAGE_ID);
-        if Self::name_exists(&mut *tx, &input.machine_name, stage_id).await? {
-            return Ok(None);
+        // Counted under the lock: before it, two at once both find a place.
+        if most < i64::MAX && Placement::count_for(&mut tx, "").await? >= most {
+            return Ok(Err(StoreError::Refused {
+                name: tile.machine_name,
+                why: format!("its site has {most} tiles already"),
+            }));
         }
-        let tile = Self::insert(&mut *tx, input).await?;
+        let (row, notes) = TileRow::of(&mut tx, &tile, tenant, None).await?;
+        match row.insert(&mut tx).await {
+            Ok(()) => {}
+            Err(StoreError::Failed(error)) => return Err(error),
+            Err(refused) => return Ok(Err(refused)),
+        }
+        let made = Self::read(&mut *tx, tile.id)
+            .await?
+            .context("the tile just stored is not there")?;
         tx.commit().await.context("failed to commit the tile")?;
-        Ok(Some(tile))
+        row.keep_patterns();
+        say(&tile, &notes);
+        Ok(Ok(made))
     }
 
-    /// Whether a live tile of the request's site has this machine name.
+    /// Whether a tile of the request's site has this machine name.
     pub async fn name_is_taken(pool: &PgPool, machine_name: &str) -> Result<bool> {
-        Self::name_exists(pool, machine_name, LIVE_STAGE_ID).await
+        tile_store::name_is_taken(
+            pool,
+            crate::tenant_scope::write_tenant(),
+            machine_name,
+            None,
+        )
+        .await
     }
 
-    async fn name_exists(
-        db: impl sqlx::PgExecutor<'_>,
-        machine_name: &str,
-        stage_id: Uuid,
-    ) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM tile \
-             WHERE tenant_id = $1 AND stage_id = $2 AND machine_name = $3)",
-        )
-        .bind(crate::tenant_scope::write_tenant())
-        .bind(stage_id)
-        .bind(machine_name)
-        .fetch_one(db)
-        .await
-        .context("failed to look up the machine name")
-    }
-
-    async fn insert(db: impl sqlx::PgExecutor<'_>, input: CreateTile) -> Result<Self> {
-        let id = Uuid::now_v7();
-        let now = chrono::Utc::now().timestamp();
-        let region = input.region.unwrap_or_else(|| "sidebar".to_string());
-        let tile_type = input.tile_type.unwrap_or_else(|| "custom_html".to_string());
-        let config = input.config.unwrap_or_else(|| serde_json::json!({}));
-        let visibility = input.visibility.unwrap_or_else(|| serde_json::json!({}));
-        let weight = input.weight.unwrap_or(0);
-        let status = input.status.unwrap_or(1);
-        let plugin = input
-            .plugin
-            .unwrap_or_else(|| crate::plugin::names::CORE.to_string());
-        let stage_id = input.stage_id.unwrap_or(LIVE_STAGE_ID);
-
-        let tile = sqlx::query_as::<_, Tile>(
-            r#"
-            INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, weight, status, plugin, stage_id, created, changed, tenant_id)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-            RETURNING *
-            "#,
-        )
-        .bind(id)
-        .bind(&input.machine_name)
-        .bind(&input.label)
-        .bind(&region)
-        .bind(&tile_type)
-        .bind(&config)
-        .bind(&visibility)
-        .bind(weight)
-        .bind(status)
-        .bind(&plugin)
-        .bind(stage_id)
-        .bind(now)
-        .bind(now)
-        .bind(crate::tenant_scope::write_tenant())
-        .fetch_one(db)
-        .await
-        .context("failed to create tile")?;
-
-        Ok(tile)
+    /// How many places the request's site draws tiles in, for every theme.
+    pub(crate) async fn count_here(pool: &PgPool) -> Result<i64> {
+        let mut conn = pool.acquire().await?;
+        Placement::count_for(&mut conn, "").await
     }
 
     /// Find a tile by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
-        let tile = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
-            "SELECT * FROM tile WHERE id = $1 /*TENANT*/",
-        )))
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .context("failed to fetch tile by id")?;
+        Self::read(pool, id).await
+    }
 
-        Ok(tile)
+    async fn read(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> Result<Option<Self>> {
+        sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(tiles_sql!(
+            "SELECT *",
+            "WHERE id = $1 /*TENANT*/"
+        ))))
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .context("failed to fetch tile by id")
     }
 
     /// Find a tile by machine name.
     pub async fn find_by_machine_name(pool: &PgPool, machine_name: &str) -> Result<Option<Self>> {
-        let tile = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
-            "SELECT * FROM tile WHERE machine_name = $1 /*TENANT*/",
-        )))
+        let tile = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(tiles_sql!(
+            "SELECT *",
+            "WHERE machine_name = $1 /*TENANT*/"
+        ))))
         .bind(machine_name)
         .fetch_optional(pool)
         .await
@@ -188,9 +211,11 @@ impl Tile {
 
     /// List all tiles, ordered by region then weight.
     pub async fn list_all(pool: &PgPool) -> Result<Vec<Self>> {
-        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(own_tiles(
-            "SELECT * FROM tile WHERE true /*TENANT*//*SEEDED*/ ORDER BY region ASC, weight ASC, label ASC",
-        )))
+        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(own_tiles(tiles_sql!(
+            "SELECT *",
+            "WHERE true /*TENANT*//*SEEDED*/ \
+             ORDER BY region ASC, weight ASC, label ASC, id ASC"
+        ))))
         .fetch_all(pool)
         .await
         .context("failed to list tiles")?;
@@ -198,34 +223,33 @@ impl Tile {
         Ok(tiles)
     }
 
-    /// List active tiles for a region and stage, ordered by weight.
+    /// List active tiles for a region and stage, drawn under every theme,
+    /// ordered by weight.
     pub async fn list_by_region(pool: &PgPool, region: &str, stage_id: Uuid) -> Result<Vec<Self>> {
-        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(own_tiles(
-            r#"
-            SELECT * FROM tile
-            WHERE region = $1 AND stage_id = $2 AND status = 1 /*TENANT*//*SEEDED*/
-            ORDER BY weight ASC, label ASC
-            "#,
-        )))
-        .bind(region)
-        .bind(stage_id)
-        .fetch_all(pool)
-        .await
-        .context("failed to list tiles by region")?;
-
+        let mut tiles = Self::list_active(pool, stage_id).await?;
+        tiles.retain(|tile| tile.region == region);
         Ok(tiles)
     }
 
-    /// List every active tile of a stage in one statement, ordered by weight
-    /// then label: the page groups them by region (`TileService::render_regions`).
+    /// List every active tile of a stage drawn under every theme, in one
+    /// statement, ordered by weight then label: the page groups them by region
+    /// (`TileService::render_regions`).
     pub async fn list_active(pool: &PgPool, stage_id: Uuid) -> Result<Vec<Self>> {
-        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(own_tiles(
-            r#"
-            SELECT * FROM tile
-            WHERE stage_id = $1 AND status = 1 /*TENANT*//*SEEDED*/
-            ORDER BY weight ASC, label ASC
-            "#,
-        )))
+        Self::list_active_under(pool, "", stage_id).await
+    }
+
+    /// [`Self::list_active`], with those drawn under `theme` alone.
+    pub async fn list_active_under(
+        pool: &PgPool,
+        theme: &str,
+        stage_id: Uuid,
+    ) -> Result<Vec<Self>> {
+        let tiles = sqlx::query_as::<_, Tile>(AssertSqlSafe(own_tiles(tiles_sql!(
+            "SELECT *",
+            "WHERE theme IN ('', $1) AND stage_id = $2 AND status = 1 /*TENANT*//*SEEDED*/ \
+             ORDER BY weight ASC, label ASC, id ASC"
+        ))))
+        .bind(theme)
         .bind(stage_id)
         .fetch_all(pool)
         .await
@@ -234,10 +258,8 @@ impl Tile {
         Ok(tiles)
     }
 
-    /// Update a tile.
-    ///
-    /// Uses COALESCE in a single query to apply partial updates atomically,
-    /// avoiding a separate SELECT + UPDATE race condition.
+    /// Update a tile: what the input names, the rest as it is. Its words, type
+    /// and settings change wherever it is placed, the rest here alone.
     pub async fn update(pool: &PgPool, id: Uuid, input: UpdateTile) -> Result<Option<Self>> {
         Self::update_where(pool, id, None, input).await
     }
@@ -259,75 +281,46 @@ impl Tile {
         before: Option<&Self>,
         input: UpdateTile,
     ) -> Result<Option<Self>> {
-        let now = chrono::Utc::now().timestamp();
-
-        let updated = sqlx::query_as::<_, Tile>(AssertSqlSafe(scoped(
-            r#"
-            UPDATE tile
-            SET label      = COALESCE($1, label),
-                region     = COALESCE($2, region),
-                tile_type  = COALESCE($3, tile_type),
-                config     = COALESCE($4, config),
-                visibility = COALESCE($5, visibility),
-                weight     = COALESCE($6, weight),
-                status     = COALESCE($7, status),
-                plugin     = COALESCE($8, plugin),
-                stage_id   = COALESCE($9, stage_id),
-                changed    = $10
-            WHERE id = $11 /*TENANT*/
-              AND ($12::text IS NULL
-                   OR (tile_type = $12 AND config = $13 AND visibility = $14))
-            RETURNING *
-            "#,
-        )))
-        .bind(input.label)
-        .bind(input.region)
-        .bind(input.tile_type)
-        .bind(input.config)
-        .bind(input.visibility)
-        .bind(input.weight)
-        .bind(input.status)
-        .bind(input.plugin)
-        .bind(input.stage_id)
-        .bind(now)
-        .bind(id)
-        .bind(before.map(|tile| &tile.tile_type))
-        .bind(before.map(|tile| &tile.config))
-        .bind(before.map(|tile| &tile.visibility))
-        .fetch_optional(pool)
-        .await
-        .context("failed to update tile")?;
-
+        let mut tx = pool.begin().await.context("failed to begin")?;
+        let Some((stored, tenant)) =
+            tile_store::lock(&mut tx, id, crate::tenant_scope::tenant()).await?
+        else {
+            return Ok(None);
+        };
+        if before.is_some_and(|before| {
+            (&before.tile_type, &before.config, &before.visibility)
+                != (&stored.tile_type, &stored.config, &stored.visibility)
+        }) {
+            return Ok(None);
+        }
+        let mut tile = stored.clone();
+        tile.label = input.label.unwrap_or(tile.label);
+        tile.region = input.region.unwrap_or(tile.region);
+        tile.tile_type = input.tile_type.unwrap_or(tile.tile_type);
+        tile.config = input.config.unwrap_or(tile.config);
+        tile.visibility = input.visibility.unwrap_or(tile.visibility);
+        tile.weight = input.weight.unwrap_or(tile.weight);
+        tile.status = input.status.unwrap_or(tile.status);
+        tile.stage_id = input.stage_id.unwrap_or(tile.stage_id);
+        tile.changed = chrono::Utc::now().timestamp();
+        let (row, notes) = TileRow::of(&mut tx, &tile, tenant, Some(&stored)).await?;
+        row.store(&mut tx, &stored).await?;
+        let updated = Self::read(&mut *tx, id).await?;
+        tx.commit().await.context("failed to update tile")?;
+        row.keep_patterns();
+        tile_store::written(tenant);
+        say(&tile, &notes);
         Ok(updated)
     }
 
-    /// Delete a tile.
+    /// Delete a tile from where it is placed, and the tile itself when nothing
+    /// else places it.
     pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(scoped(
-            "DELETE FROM tile WHERE id = $1 /*TENANT*/",
-        )))
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to delete tile")?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// [`Self::delete`] inside the caller's transaction.
-    pub async fn delete_in(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        id: Uuid,
-    ) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(scoped(
-            "DELETE FROM tile WHERE id = $1 /*TENANT*/",
-        )))
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .context("failed to delete tile")?;
-
-        Ok(result.rows_affected() > 0)
+        let mut tx = pool.begin().await.context("failed to begin")?;
+        let gone = tile_store::delete(&mut tx, &[id], crate::tenant_scope::tenant()).await?;
+        tx.commit().await.context("failed to delete tile")?;
+        gone.iter().copied().for_each(tile_store::written);
+        Ok(!gone.is_empty())
     }
 
     /// Check if this tile is visible for a given request path, user roles,
@@ -349,6 +342,10 @@ impl Tile {
     ///   `item_type` is `None` there, not a type the rule could name. An empty
     ///   list is no rule, as the tile form's blank field is.
     /// - `{}` — always visible
+    ///
+    /// What they are stored as is judged ([`super::tile_conditions`]). A
+    /// condition on the page's language, which no rule here can give, holds on
+    /// no page then: a page is judged by [`Self::is_shown_on`].
     pub fn is_visible(
         &self,
         path: &str,
@@ -356,63 +353,35 @@ impl Tile {
         authenticated: bool,
         item_type: Option<&str>,
     ) -> bool {
-        // Audience check
-        if let Some(audience) = self.visibility.get("audience").and_then(|v| v.as_str()) {
-            match audience {
-                "anonymous" if authenticated => return false,
-                "authenticated" if !authenticated => return false,
-                _ => {}
-            }
-        }
+        self.is_shown_on(&PageFacts::new(
+            path,
+            "",
+            authenticated,
+            user_roles,
+            item_type,
+        ))
+    }
 
-        // Role check
-        if let Some(roles) = self.visibility.get("roles").and_then(|v| v.as_array()) {
-            let role_match = roles.iter().any(|r| {
-                let required = r.as_str().unwrap_or("");
-                user_roles.iter().any(|ur| ur == required)
-            });
-            if !role_match {
-                return false;
-            }
+    /// Whether the tile's visibility lets it on `page`.
+    pub fn is_shown_on(&self, page: &PageFacts<'_>) -> bool {
+        match &self.placed {
+            Some(placed) => match &placed.conditions {
+                Some(conditions) => conditions.hold(page),
+                None => {
+                    tracing::warn!(tile = %self.machine_name, "the conditions of a tile cannot be read");
+                    false
+                }
+            },
+            None => tile_store::rules_of(&self.visibility, None)
+                .is_ok_and(|rules| !rules.hidden && rules.conditions.hold(page)),
         }
+    }
+}
 
-        // Item type check (B186). An empty list is no rule, the way the tile
-        // form shows and saves it ("blank for every page"): otherwise a tile
-        // imported with `[]` would be hidden everywhere until an unrelated
-        // edit saved the blank field and made it visible everywhere.
-        if let Some(item_types) = self
-            .visibility
-            .get("item_types")
-            .and_then(|v| v.as_array())
-            .filter(|types| !types.is_empty())
-        {
-            let type_match =
-                item_type.is_some_and(|t| item_types.iter().any(|v| v.as_str() == Some(t)));
-            if !type_match {
-                return false;
-            }
-        }
-
-        // Path check
-        if let Some(paths) = self.visibility.get("paths").and_then(|v| v.as_array()) {
-            return paths.iter().any(|p| {
-                let pattern = p.as_str().unwrap_or("");
-                path_matches(pattern, path)
-            });
-        }
-
-        if let Some(paths) = self
-            .visibility
-            .get("paths_exclude")
-            .and_then(|v| v.as_array())
-        {
-            return !paths.iter().any(|p| {
-                let pattern = p.as_str().unwrap_or("");
-                path_matches(pattern, path)
-            });
-        }
-
-        true
+/// Say in the log what a write of `tile` did not carry over as it stood.
+fn say(tile: &Tile, notes: &[String]) {
+    for note in notes {
+        tracing::warn!(tile = %tile.machine_name, id = %tile.id, "{note}");
     }
 }
 
@@ -675,15 +644,6 @@ pub fn parse_section_menu_min(typed: &str) -> std::result::Result<u32, &'static 
         .ok_or(SECTION_MENU_MIN_ERROR)
 }
 
-/// Simple glob-style path matching (supports trailing `*` only).
-fn path_matches(pattern: &str, path: &str) -> bool {
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        path.starts_with(prefix)
-    } else {
-        path == pattern
-    }
-}
-
 #[cfg(test)]
 // Tests are allowed to use unwrap/expect freely.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -706,6 +666,7 @@ mod tests {
             created: 0,
             changed: 0,
             fields: None,
+            placed: None,
         }
     }
 
@@ -876,6 +837,9 @@ mod tests {
 
     #[test]
     fn path_matches_glob() {
+        let path_matches = |pattern: &str, path: &str| {
+            make_tile(serde_json::json!({ "paths": [pattern] })).is_visible(path, &[], false, None)
+        };
         assert!(path_matches("/admin/*", "/admin/people"));
         assert!(path_matches("/admin/*", "/admin/"));
         assert!(!path_matches("/admin/*", "/user/login"));

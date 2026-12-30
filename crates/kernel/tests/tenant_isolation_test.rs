@@ -91,6 +91,11 @@ static CACHE_TURN: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 static CACHE_READERS: SharedAcrossProcesses =
     SharedAcrossProcesses::new("tenant_isolation_test:cache_turn");
 
+/// The way into [`CACHE_READERS`] across processes. A watching test keeps it
+/// from the moment it asks, and a reader passes it, so readers of another copy
+/// that never all pause at once cannot keep the watching test out.
+const CACHE_GATE: &str = "tenant_isolation_test:cache_gate";
+
 /// The tests of this file that use the fixture type, in every copy of this
 /// binary on the database: the last one to finish removes it, so the suite
 /// leaves no type behind, and never while another copy's test still uses it.
@@ -105,6 +110,27 @@ async fn lock_session() -> sqlx::PgConnection {
     sqlx::PgConnection::connect(&url)
         .await
         .expect("a connection to hold an advisory lock on")
+}
+
+const TRY_SHARED: &str = "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))";
+const TRY_ALONE: &str = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))";
+
+/// Take the advisory lock `key` on `session` with `try_lock`, asking again until
+/// it is free.
+///
+/// Not `pg_advisory_lock`, which waits inside a statement. A waiting statement
+/// is an open transaction, and an index build on `item` waits for those while
+/// it holds the table: a test that has this lock and wants the table alone
+/// (`triggers::begin_without_triggers`) would then wait for itself.
+async fn wait_for_lock(session: &mut sqlx::PgConnection, try_lock: &'static str, key: &str) {
+    while !sqlx::query_scalar::<_, bool>(try_lock)
+        .bind(key)
+        .fetch_one(&mut *session)
+        .await
+        .expect("ask for an advisory lock")
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// A session advisory lock this process holds shared while any of its
@@ -129,11 +155,7 @@ impl SharedAcrossProcesses {
         let mut held = self.held.lock().await;
         if held.0 == 0 {
             let mut session = lock_session().await;
-            sqlx::query("SELECT pg_advisory_lock_shared(hashtextextended($1, 0))")
-                .bind(self.key)
-                .execute(&mut session)
-                .await
-                .expect("pg_advisory_lock_shared");
+            wait_for_lock(&mut session, TRY_SHARED, self.key).await;
             held.1 = Some(session);
         }
         held.0 += 1;
@@ -162,7 +184,7 @@ impl SharedAcrossProcesses {
 struct CacheTurn {
     _read: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
     _write: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
-    /// The writer's session holding the key exclusively.
+    /// The writer's session, holding [`CACHE_GATE`] and the key exclusively.
     exclusive: Option<sqlx::PgConnection>,
 }
 
@@ -175,10 +197,12 @@ impl Drop for CacheTurn {
                 CACHE_READERS.leave().await;
             }
             if let Some(mut session) = exclusive {
-                let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-                    .bind(CACHE_READERS.key)
-                    .execute(&mut session)
-                    .await;
+                for key in [CACHE_READERS.key, CACHE_GATE] {
+                    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                        .bind(key)
+                        .execute(&mut session)
+                        .await;
+                }
                 let _ = sqlx::Connection::close(session).await;
             }
         });
@@ -186,10 +210,16 @@ impl Drop for CacheTurn {
 }
 
 /// [`CACHE_TURN`] shared: here first (a writer waiting here goes before),
-/// then across processes.
+/// then across processes, where a writer waiting at [`CACHE_GATE`] goes before
+/// too. The gate is asked for outside [`CACHE_READERS`]' own mutex, which a
+/// reader that finishes needs.
 async fn cache_turn_read() -> CacheTurn {
     let read = CACHE_TURN.read().await;
+    let mut gate = lock_session().await;
+    wait_for_lock(&mut gate, TRY_SHARED, CACHE_GATE).await;
     CACHE_READERS.join().await;
+    // Closing the session gives the gate back.
+    let _ = sqlx::Connection::close(gate).await;
     CacheTurn {
         _read: Some(read),
         _write: None,
@@ -202,11 +232,9 @@ async fn cache_turn_read() -> CacheTurn {
 async fn cache_turn_write() -> CacheTurn {
     let write = CACHE_TURN.write().await;
     let mut session = lock_session().await;
-    sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-        .bind(CACHE_READERS.key)
-        .execute(&mut session)
-        .await
-        .expect("pg_advisory_lock");
+    for key in [CACHE_GATE, CACHE_READERS.key] {
+        wait_for_lock(&mut session, TRY_ALONE, key).await;
+    }
     CacheTurn {
         _read: None,
         _write: Some(write),
@@ -334,7 +362,7 @@ async fn seed_site(app: &TestApp, label: &str, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM redirect WHERE tenant_id = $1",
             "DELETE FROM menu_link WHERE tenant_id = $1",
-            "DELETE FROM tile WHERE tenant_id = $1",
+            common::tiles::REMOVE_OF_SITE,
             common::comments::REMOVE_OF_SITE,
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
@@ -3118,7 +3146,7 @@ fn menu_links_and_tiles_render_per_site() {
                     .bind(tenant)
                     .execute(&db)
                     .await;
-                let _ = sqlx::query("DELETE FROM tile WHERE tenant_id = $1")
+                let _ = sqlx::query(common::tiles::REMOVE_OF_SITE)
                     .bind(tenant)
                     .execute(&db)
                     .await;
@@ -3290,7 +3318,7 @@ fn menu_links_and_tiles_render_per_site() {
                 .fetch_one(&app.db)
                 .await
                 .expect("B's link");
-        let b_tile: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE tenant_id = $1")
+        let b_tile: Uuid = sqlx::query_scalar("SELECT id FROM tile_placement WHERE tenant_id = $1")
             .bind(tenant_b)
             .fetch_one(&app.db)
             .await
@@ -3460,7 +3488,7 @@ fn every_part_three_write_on_site_a_stores_site_a() {
                 .execute(&db)
                 .await;
         });
-        let rows: [(&str, &'static str, Uuid); 6] = [
+        let rows: [(&str, &'static str, Uuid); 7] = [
             (
                 "url_alias",
                 "SELECT tenant_id FROM url_alias WHERE id = $1",
@@ -3486,7 +3514,16 @@ fn every_part_three_write_on_site_a_stores_site_a() {
                 "SELECT tenant_id FROM menu_link WHERE id = $1",
                 link.id,
             ),
-            ("tile", "SELECT tenant_id FROM tile WHERE id = $1", tile.id),
+            (
+                "tile",
+                "SELECT tenant_id FROM tile_placement WHERE id = $1",
+                tile.id,
+            ),
+            (
+                "the tile's item",
+                "SELECT tenant_id FROM item WHERE id = $1",
+                tile.id,
+            ),
         ];
         for (table, sql, id) in rows {
             let stored = stored_tenant(app, sql, id).await;
@@ -10936,6 +10973,15 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/content/{item}/translate"),
     ("GET", "/admin/content/{item}/translate/it"),
     ("POST", "/admin/content/{item}/translate/it/delete"),
+    ("GET", "/admin/content/{item}/translate/it/delete-for-good"),
+    ("POST", "/admin/content/{item}/translate/it/delete-for-good"),
+    ("POST", "/admin/content/{item}/translate/it/revert/{rev}"),
+    ("GET", "/admin/content/{item}/translate/it/revisions"),
+    (
+        "GET",
+        "/admin/content/{item}/translate/it/revisions/compare?from={rev}&to={rev}",
+    ),
+    ("GET", "/admin/content/{item}/translate/it/revisions/{rev}"),
     ("GET", "/admin/extend"),
     ("GET", "/admin/extend/overview"),
     ("GET", "/admin/gather"),
@@ -12721,7 +12767,7 @@ const SITE_TABLE_CHECKSUMS: &[&str] = &[
     "SELECT 'url_alias', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM url_alias t WHERE tenant_id = $1",
     "SELECT 'menu', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.name), '')) FROM menu t WHERE tenant_id = $1",
     "SELECT 'menu_link', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM menu_link t WHERE tenant_id = $1",
-    "SELECT 'tile', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile t WHERE tenant_id = $1",
+    "SELECT 'tile_placement', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM tile_placement t WHERE tenant_id = $1",
     "SELECT 'file_managed', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.id), '')) FROM file_managed t WHERE tenant_id = $1",
     "SELECT 'gather_query', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.query_id), '')) FROM gather_query t WHERE tenant_id = $1",
     "SELECT 'site_item_type', count(*), md5(coalesce(string_agg(t::text, ',' ORDER BY t.type), '')) FROM site_item_type t WHERE tenant_id = $1",
@@ -12860,8 +12906,8 @@ fn site_config(app: &TestApp) -> Vec<ConfigRow> {
                 "config": {"body": "BG43a"}, "visibility": {}, "weight": 0, "status": 1,
                 "plugin": "core", "stage_id": LIVE_STAGE_ID, "created": at, "changed": at}),
             key: tile.to_string(),
-            stored: "SELECT tenant_id FROM tile WHERE id::text = $1",
-            remove: &["DELETE FROM tile WHERE id::text = $1"],
+            stored: "SELECT tenant_id FROM tile_placement WHERE id::text = $1",
+            remove: &["DELETE FROM item WHERE id::text = $1"],
         },
         ConfigRow {
             file: format!("menu_link.{link}.yml"),
@@ -13038,7 +13084,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         // menus and the tiles that draw them.
         let made_with: std::collections::BTreeSet<String> = sqlx::query_scalar(
             "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
-             UNION ALL SELECT 'tile.' || id || '.yml' FROM tile \
+             UNION ALL SELECT 'tile.' || id || '.yml' FROM tile_placement \
              WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid",
         )
         .bind(tenant_a)
@@ -13462,7 +13508,7 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         let menu: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM tile WHERE tenant_id = $1)",
+                  + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1)",
         )
         .bind(tenant_a)
         .fetch_one(&app.db)
@@ -13512,7 +13558,7 @@ fn an_in_process_content_import_for_a_site_writes_only_its_rows() {
         let mut failures = Vec::new();
         for (sql, id) in [
             ("SELECT tenant_id FROM item WHERE id = $1", item),
-            ("SELECT tenant_id FROM tile WHERE id = $1", tile),
+            ("SELECT tenant_id FROM tile_placement WHERE id = $1", tile),
         ] {
             let stored = stored_tenant(app, sql, id).await;
             if stored != Some(tenant_a) {
@@ -15312,8 +15358,9 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
         // B's export holds exactly B's items: the starter set's two and,
         // where the media types are installed, the one media item that owns
         // B's copy of the starter file (BG15 part 2a), each remapped into C.
+        // Its tiles are items too, in files of their own.
         let b_items: std::collections::BTreeSet<Uuid> =
-            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1")
+            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind <> 6")
                 .bind(tenant_b)
                 .fetch_all(&app.db)
                 .await

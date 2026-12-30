@@ -107,6 +107,7 @@ impl TilePlacementService {
         check_place(Some(&input.theme), Some(&input.region), &mut problems);
         // Before the lock, which the site's other saves wait for.
         let given = GivenConditions::read(&input.conditions);
+        let patterns = given.patterns();
 
         let mut tx = self.db.begin().await?;
         default_tiles::lock_names(&mut tx, write_tenant()).await?;
@@ -135,6 +136,7 @@ impl TilePlacementService {
             )]));
         }
         tx.commit().await?;
+        patterns.keep();
         self.written("create", user, &placement).await;
         Ok(placement)
     }
@@ -155,6 +157,7 @@ impl TilePlacementService {
         may_place(user)?;
         // Before the lock, which the site's other saves wait for.
         let given = input.conditions.as_ref().map(GivenConditions::read);
+        let patterns = given.as_ref().map(GivenConditions::patterns);
         let mut tx = self.db.begin().await?;
         default_tiles::lock_names(&mut tx, write_tenant()).await?;
         // The tile before the placement, the order its deletion takes them in.
@@ -200,6 +203,9 @@ impl TilePlacementService {
         }
         after.store(&mut tx).await?;
         tx.commit().await?;
+        if let Some(patterns) = patterns {
+            patterns.keep();
+        }
         self.written("update", user, &after).await;
         Ok(after)
     }
