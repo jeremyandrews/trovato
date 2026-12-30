@@ -1370,15 +1370,27 @@ async fn blocked_by(watch: &mut sqlx::PgConnection, pid: i32) -> Option<i32> {
     .unwrap()
 }
 
-/// A network type deleted while a site is being made leaves the new site's
-/// roles no grant: the delete waits for the site, and takes the grants with
-/// the type.
+/// Whether the site `tenant` has a type of its own named `kind`.
+async fn has_own_type(tenant: Uuid, kind: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM site_item_type WHERE tenant_id = $1 AND type = $2)",
+    )
+    .bind(tenant)
+    .bind(kind)
+    .fetch_one(&app().db)
+    .await
+    .unwrap()
+}
+
+/// A type of the main site's deleted while a site is being made: the delete
+/// waits for the site, which was given its own copy, and that copy keeps its
+/// grants. A role never holds one for a type the site does not have.
 #[test]
-fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
+fn a_type_deleted_while_a_site_is_made_leaves_the_sites_copy_its_grants() {
     run_test(async {
         let app = app();
         let a = seed_site("b659g").await;
-        let network = network_type("raced").await;
+        let network = template("raced").await;
         let machine = format!("b659h-{}", suffix());
 
         // The new site's host name, held so its making stops at it: after its
@@ -1423,7 +1435,8 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
         };
 
         let (db, kind) = (app.db.clone(), network.clone());
-        let deleting = tokio::spawn(async move { common::remove_type(&db, &kind).await });
+        let deleting =
+            tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
         while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }
@@ -1438,19 +1451,20 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
             machine,
             owner: created.owner_id,
         };
+        assert!(has_own_type(site.tenant, &network).await, "no copy");
         for role in ["system", "author"] {
             let grants = held(role_id(&site, role).await).await;
             assert!(grants.contains(&"create page content".to_string()));
             assert!(
-                !grants.contains(&format!("create {network} content")),
-                "{role} keeps a grant for a type that is gone"
+                grants.contains(&format!("create {network} content")),
+                "{role} lost the grant of the site's own type"
             );
         }
     });
 }
 
-/// A network type made and deleted again while a site is being made leaves the
-/// new site's roles no grant either: the type was not there when the making
+/// A type of the main site's made and deleted again while a site is being made
+/// leaves the new site's roles no grant without a type: the type was not there when the making
 /// began, so nothing but the delete's own wait for the site covers it (B660).
 #[test]
 fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
@@ -1478,8 +1492,8 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         let mut watch = app.db.acquire().await.unwrap();
         let mut held_machine = app.db.begin().await.unwrap();
         sqlx::query(
-            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-             VALUES ($1, 'B660 brief', '', TRUE, 'Title', 'core', '{\"fields\": []}')",
+            "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, template) \
+             VALUES ($1, 'B660 brief', '', TRUE, 'Title', 'core', '{\"fields\": []}', TRUE)",
         )
         .bind(&network)
         .execute(&mut *held_machine)
@@ -1551,7 +1565,8 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         };
 
         let (db, kind) = (app.db.clone(), network.clone());
-        let deleting = tokio::spawn(async move { common::remove_type(&db, &kind).await });
+        let deleting =
+            tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
         while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }
@@ -1569,7 +1584,11 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         .fetch_all(&app.db)
         .await
         .unwrap();
-        assert!(left.is_empty(), "grants for a type that is gone: {left:?}");
+        assert_eq!(
+            left.is_empty(),
+            !has_own_type(created.tenant.id, &network).await,
+            "grants without the type, or the type without them: {left:?}"
+        );
     });
 }
 

@@ -62,9 +62,11 @@ async fn the_main_sites_copy_decides_no_preset() {
     drop(state);
     let state = install.start().await;
     let main = state.content_types().get(TYPE).expect("the type");
-    assert_eq!(
-        main.fields[0].field_type,
-        trovato_sdk::types::FieldType::Integer,
+    assert!(
+        matches!(
+            main.fields[0].field_type,
+            trovato_sdk::types::FieldType::Integer
+        ),
         "the main site's copy is as shipped, so this shows nothing"
     );
     assert!(
