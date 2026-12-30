@@ -35,7 +35,7 @@
 //! levels a menu is drawn with.
 //!
 //! - **Parent**: a link's parent is the id of another link of the same menu,
-//!   written as a hyphenated lower case UUID string ([`parent_in`]), which the
+//!   written as a hyphenated lower case UUID string (`parent_in`), which the
 //!   checks' SQL reads as Rust does.
 //! - **Loop**: one recursive read up from the new parent (and from the old one),
 //!   one row per level by the primary key of `item`; the link may not be
