@@ -594,6 +594,10 @@ async fn release_unheld(conn: &mut PgConnection, id: Uuid) -> Result<()> {
 }
 
 /// [`release_unheld`] with the item's type and its unique fields known.
+///
+/// The item's address claims (item type `*`) are never released here: they
+/// go when no `url_alias` row of the item holds the address (the
+/// `url_alias_claim` trigger), whatever the item's fields hold.
 async fn release_unheld_with(
     conn: &mut PgConnection,
     id: Uuid,
@@ -613,7 +617,8 @@ async fn release_unheld_with(
     let held: Vec<(String, String)> = held.into_iter().collect();
     let (names, keys) = split(&held);
     sqlx::query(
-        "DELETE FROM item_unique u WHERE u.item_id = $1 AND NOT (u.item_type = $2 \
+        "DELETE FROM item_unique u WHERE u.item_id = $1 AND u.item_type <> '*' \
+         AND NOT (u.item_type = $2 \
          AND (u.field, u.value_key) IN \
              (SELECT field, value_key FROM unnest($3::text[], $4::text[]) AS h(field, value_key)))",
     )

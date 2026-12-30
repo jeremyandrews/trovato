@@ -818,6 +818,20 @@ async fn insert_plan_item(
 /// Insert a URL alias `alias` for `source` on `stage`.
 async fn insert_plan_alias(app: &common::TestApp, stage: Uuid, source: &str, alias: &str) -> Uuid {
     let id = Uuid::now_v7();
+    // Two items at one address on Live and a stage is a state no write makes
+    // since an address is claimed (BG15x), but an upgraded site can hold it:
+    // the upgrade keeps both rows and leaves the claim with the first holder.
+    // The row is inserted so, the claim kept by whoever held it before.
+    let mut tx = app.db.begin().await.expect("begin");
+    let held: Vec<(Uuid, String, String, String, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "DELETE FROM item_unique WHERE item_type = '*' AND field = 'alias:en' \
+         AND value_key = 'v:' || $1 \
+         RETURNING tenant_id, item_type, field, value_key, item_id, stage_id",
+    )
+    .bind(alias)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("set the claim aside");
     sqlx::query(
         "INSERT INTO url_alias (id, source, alias, language, stage_id, created) VALUES ($1, $2, $3, 'en', $4, $5)",
     )
@@ -826,9 +840,36 @@ async fn insert_plan_alias(app: &common::TestApp, stage: Uuid, source: &str, ali
     .bind(alias)
     .bind(stage)
     .bind(chrono::Utc::now().timestamp())
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await
     .expect("failed to create plan test alias");
+    for (tenant, item_type, field, key, item, claim_stage) in held {
+        sqlx::query(
+            "DELETE FROM item_unique WHERE tenant_id = $1 AND item_type = $2 AND field = $3 \
+             AND value_key = $4",
+        )
+        .bind(tenant)
+        .bind(&item_type)
+        .bind(&field)
+        .bind(&key)
+        .execute(&mut *tx)
+        .await
+        .expect("drop the new claim");
+        sqlx::query(
+            "INSERT INTO item_unique (tenant_id, item_type, field, value_key, item_id, stage_id) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(tenant)
+        .bind(&item_type)
+        .bind(&field)
+        .bind(&key)
+        .bind(item)
+        .bind(claim_stage)
+        .execute(&mut *tx)
+        .await
+        .expect("put the first holder's claim back");
+    }
+    tx.commit().await.expect("commit");
     id
 }
 
@@ -1309,8 +1350,10 @@ fn a_malformed_item_deletion_fails_the_publish_and_stays_recorded() {
     });
 }
 
-/// A staged alias the editor skips stays on its stage even when the same
-/// publish deletes the item it points at.
+/// A staged alias the editor skips does not stop the publish that deletes the
+/// item it points at. Since an item's addresses are its own (BG15x:
+/// `url_alias.item_id` references the item, `ON DELETE CASCADE`), the alias
+/// goes with its item; the other stage's alias at the same path stays.
 #[test]
 fn a_skipped_alias_to_a_deleted_item_stays_on_its_stage() {
     run_test(async {
@@ -1352,7 +1395,15 @@ fn a_skipped_alias_to_a_deleted_item_stays_on_its_stage() {
                 .fetch_one(&app.db)
                 .await
                 .expect("count staged aliases");
-        assert_eq!(on_stage, 1, "the skipped alias should stay on its stage");
+        assert_eq!(on_stage, 0, "the skipped alias went with its item");
+        let elsewhere: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM url_alias WHERE alias = $1 AND stage_id = $2")
+                .bind(&path)
+                .bind(stage_b)
+                .fetch_one(&app.db)
+                .await
+                .expect("count the other stage's aliases");
+        assert_eq!(elsewhere, 1, "the other stage's alias stays");
 
         cleanup_after_publish(
             app,

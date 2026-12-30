@@ -73,11 +73,21 @@ macro_rules! row_version {
     };
 }
 
+/// [`row_version!`] of a URL alias row: also without the item it names and the
+/// revision it indexes (BG15x), which follow from its `source` and from the
+/// item's saves. A row's version is what it was before they were added, so a
+/// deletion record or publish record made before the upgrade still matches.
+macro_rules! alias_row_version {
+    () => {
+        "md5((to_jsonb(t) - 'stage_id' - 'changed' - 'created' - 'item_id' - 'revision_id')::text)"
+    };
+}
+
 /// The Live URL alias rows `$2` of site stage `$1`, with their versions.
 pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
     "SELECT t.id, ",
-    row_version!(),
-    " AS version, t.alias AS label, t.changed, t.tenant_id FROM url_alias t \
+    alias_row_version!(),
+    " AS version, t.alias AS label, t.changed, t.tenant_id, t.item_id AS item FROM url_alias t \
      WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
 
@@ -85,7 +95,7 @@ pub(crate) const LIVE_ALIAS_VERSIONS: &str = concat!(
 pub(crate) const LIVE_LINK_VERSIONS: &str = concat!(
     "SELECT t.id, ",
     row_version!(),
-    " AS version, t.title AS label, t.changed, t.tenant_id FROM menu_link t \
+    " AS version, t.title AS label, t.changed, t.tenant_id, NULL::uuid AS item FROM menu_link t \
      WHERE t.stage_id = $1 AND t.id = ANY($2)"
 );
 
@@ -281,7 +291,7 @@ async fn version_of(conn: &mut PgConnection, entity: &str, id: Uuid) -> Result<O
     let sql = if entity == URL_ALIAS {
         concat!(
             "SELECT ",
-            row_version!(),
+            alias_row_version!(),
             " FROM url_alias t WHERE t.id = $1"
         )
     } else {
@@ -633,9 +643,9 @@ async fn restore_revision(
     let new_revision = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-         moderation_state, tenant_id, stage_id, retention_days) \
+         moderation_state, tenant_id, stage_id, retention_days, alias) \
          SELECT $1, i.id, $3, r.title, r.status, r.fields, $4, $5, r.moderation_state, \
-         i.tenant_id, $6, i.retention_days \
+         i.tenant_id, $6, i.retention_days, r.alias \
          FROM item i JOIN item_revision r ON r.id = $7 AND r.item_id = i.id WHERE i.id = $2",
     )
     .bind(new_revision)

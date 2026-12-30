@@ -1,0 +1,7 @@
+# What this owner ships: kind, id and the SHA-256 of its canonical JSON, one per line. Generated; do not edit.
+# Regenerate: UPDATE_CATALOGUE=1 cargo test -p trovato-kernel --test catalogue_shipped_test
+item_type	audio	f745ed2c6d69079c6e77c3f357b3b8b13fcc1e41b22b6835a3263954c6abe5d3
+item_type	document	635c25d1116760ce4a62b2197515d5ffc4ba6ae7e6599b7c3ef769fcd8fa2546
+item_type	image	6e8264d4fe96eecad8a87f928a701c9da948b8eae58ce15ee92343705be88cfd
+item_type	remote_video	8022acefb13897c91ba8b0c4eed6ca8190046c791b108ba59c58742969ef0ab0
+item_type	video	8da9de5611642a36024fd87b830fb1a2d270753fdd7f3f460926befbb627d074
