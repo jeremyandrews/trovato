@@ -1,21 +1,22 @@
 //! What this CI run needs of Coverage, the theme checks, the Test shards'
-//! second pass and the release image: `ci-changed-jobs EVENT [CHANGED_FILES]`,
-//! or `ci-changed-jobs --list FILE`.
+//! second pass, the release image and the modes of the admin checks:
+//! `ci-changed-jobs EVENT [CHANGED_FILES]`, or `ci-changed-jobs --list FILE`.
 //!
 //! EVENT is the workflow's event name and CHANGED_FILES the number of files
 //! the pull request says it changes, which the list read from git is held to.
 //! Any other event needs everything; `ci.yml` asks on pull requests alone.
 //! `--list` answers for a pull request that changes the paths in FILE, one a
 //! line, to try the rule by hand. Prints `coverage=true|false`,
-//! `themes=none|all|["<theme>",..]`, `second_pass=true|false` and
-//! `release_image=true|false` with the reasons, and writes them to
+//! `themes=none|all|["<theme>",..]`, `second_pass=true|false`,
+//! `release_image=true|false` and `admin_modes=all|["<mode>",..]` with the
+//! reasons, and writes them to
 //! `$GITHUB_OUTPUT` and `$GITHUB_STEP_SUMMARY` when set. Exits 0 with an
 //! answer, 2 when it cannot write one. See `trovato_ci_tools::changed_jobs`.
 
 use std::io::Write;
 use std::process::ExitCode;
 
-use trovato_ci_tools::changed_jobs::{Decision, Themes, changed_files, decide, themes_in};
+use trovato_ci_tools::changed_jobs::{Decision, Modes, Themes, changed_files, decide, themes_in};
 use trovato_ci_tools::paths;
 
 /// Appends `text` to the file the variable `name` names, if it is set.
@@ -95,6 +96,16 @@ fn main() -> ExitCode {
                 d.release_image.run.to_string(),
                 runs(d.release_image.run),
                 &d.release_image.why,
+            ),
+            (
+                "Admin accessibility",
+                "admin_modes",
+                d.admin_modes.modes.to_string(),
+                match &d.admin_modes.modes {
+                    Modes::All => "runs in every mode".to_string(),
+                    Modes::Only(names) => format!("runs in {}", names.join(", ")),
+                },
+                &d.admin_modes.why,
             ),
         ] {
             println!("{output}={value}  ({why})");

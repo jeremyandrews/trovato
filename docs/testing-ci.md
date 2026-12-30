@@ -160,22 +160,24 @@ Four pieces of work take more than half of a full run's job minutes: Theme
 accessibility (143 of 552 in run 52307350749), Coverage (111) and the second
 pass of the Test shards (about 45), and the release image the Cluster job
 tests ([below](#the-cluster-jobs-image)). A pull request runs each only as far as its
-change can affect it (B575bv, B575bx). The job *Which checks this change needs*
+change can affect it (B575bv, B575bx). The fifth answer is the modes the
+administration is checked in (B575ce). The job *Which checks this change needs*
 (`changes` in `ci.yml`) decides, from the files the pull request's merge commit
 changes, by the rule in `crates/ci-tools/src/changed_jobs.rs`, and its summary
 gives the reasons. A list of files that cannot be read, is empty, or holds fewer
-files than the pull request says it changes runs all four. When that job fails,
-Coverage and every theme run and the release image is built; the Test shards do not read it, and each asks the
+files than the pull request says it changes runs everything. When that job fails,
+Coverage and every theme run, the release image is built and the administration
+is checked in every mode; the Test shards do not read it, and each asks the
 same rule itself ([One pass](#one-pass)). The job runs on pull requests alone: a push to `main` and a
 dispatched run always run everything, and the nightly run always runs the theme
-checks on every theme (it has never run Coverage). Every other job runs on every
-pull request as before, the administration's accessibility checks and their
-kernel included.
+checks on every theme and the administration's in every mode (it has never run
+Coverage). Every other job runs on every pull request as before, the kernel of
+the accessibility checks included.
 
 What a pull request leaves out can therefore fail on `main` first. That is
-accepted: it is a break in a theme the pull request did not check, a test that
-passes once and fails on a used database, what only instrumentation brings
-out, and what only the optimised release build does.
+accepted: it is a break in a theme or in a mode of the administration the pull
+request did not check, a test that passes once and fails on a used database, what
+only instrumentation brings out, and what only the optimised release build does.
 
 **Coverage** runs when a changed path is one of these: `.github/`, `scripts/`
 (the list of plugins the job builds is there), `.config/`, `.cargo/`,
@@ -245,6 +247,46 @@ cannot read, or that names a theme that does not exist, is every theme. The job
 `main`, or says that the checks were skipped (`scripts/ci-theme-a11y-result.sh`).
 It works the list out again itself, and fails when a part failed, was cancelled,
 was skipped for any other reason, or did not run on the themes it should have.
+
+**Admin accessibility** runs on every pull request and opens every page of the
+administration. What is decided is in which of its four modes (`light`, `dark`,
+`narrow`, `rtl`; [accessibility.md](admin/accessibility.md#in-ci)):
+
+- *All four*, when a changed path is a stylesheet anywhere (`.css`, `.scss`,
+  `.sass`, `.less`) or one these checks run on: `tests/admin-a11y/`,
+  `parts.mjs`, `costs.json` and `unpack-kernel.sh` in `tests/theme-a11y/scripts/`
+  (the dealing of the parts and what unpacks the kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
+  `scripts/ci-database-role.sh` with `docker/postgres/init/`, or the rule
+  itself. A unit test holds the scripts to what `ci.yml` names.
+- *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in one
+  part instead of two.
+
+`light` stays because many of the specs run in it alone. `rtl` was chosen on
+2026-12-30 by reading every run of a pull request or `main` in which these checks
+failed since they began on 2026-11-25: all runs of the last ten days, and before
+those all that failed or were cancelled, 1,837 runs in all.
+
+| Mode | Runs that failed an accessibility check on a page `light` passed | What it was |
+|---|---|---|
+| `rtl` | 6, of two pull requests | Buttons whose name lacked their visible text, on `/admin/system/ai` (B409b); links under 24 px too close together, on a stage's page (B430). Markup and wording: no stylesheet had changed at B430's failing commits, and B409b's fix was the text. |
+| `narrow` | 1 | Every page scrolled sideways (B431). That pull request changed `admin.css` and `base.css`, so it would still check all four. |
+| `dark` | 0 | |
+
+`rtl` also failed alone in seven runs for reasons that are not accessibility: a
+form that timed out (6) and a rate limit. So what a pull request without a
+stylesheet can no longer show is mostly a page that scrolls sideways at 320 px,
+the menu of a narrow screen, and a contrast that only dark colors break. `main`
+and the nightly run show it.
+
+`admin-a11y-modes` takes the answer and names the parts
+(`scripts/ci-admin-a11y-modes.sh`); one it cannot read, that names a mode the
+checks do not have, or that lacks `light` or `rtl`, is every mode. It is a job of its own so that `a11y-kernel`,
+which the theme checks and the Cluster job wait for too, never waits for
+`changes`. The job `Admin accessibility` works the modes out again
+(`scripts/ci-admin-a11y-result.sh`), holds the parts' reports to exactly the
+tests of those modes, and names in its summary the modes to check and those left
+to `main`. Its last line there, that the modes were checked, is written only when
+every part passed and every test was counted.
 
 **The second pass** runs when a changed path is under
 `crates/kernel-test-common/`, `scripts/`, `.config/`, `.github/` or

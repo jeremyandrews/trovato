@@ -1,12 +1,12 @@
 //! What a CI run needs of the Coverage job, the Theme accessibility checks, the
-//! Test shards' second pass (B575bv, B575bx) and a release image of its own
-//! (B575by).
+//! Test shards' second pass (B575bv, B575bx), a release image of its own
+//! (B575by) and the modes of the Admin accessibility checks (B575ce).
 //!
 //! They ran on every pull request, whatever it changed, and took most of a
 //! run's job minutes. The `changes` job of `ci.yml` asks this module once, and
-//! Coverage, the theme checks and the image build read its answers; a Test
-//! shard asks it for the second pass itself, so that it need not wait for a
-//! runner to take that job (`scripts/ci-test-passes.sh`). Every other job runs
+//! Coverage, the theme and the admin checks and the image build read its answers;
+//! a Test shard asks it for the second pass itself, so that it need not wait for
+//! a runner to take that job (`scripts/ci-test-passes.sh`). Every other job runs
 //! as before, and no other event skips anything for what changed.
 //!
 //! The rules fail in different directions, on purpose:
@@ -26,6 +26,10 @@
 //!   ([`needs_release_image`]). Otherwise the Cluster job tests the kernel and
 //!   the plugins the run built anyway, in the same runtime stage: it runs on
 //!   every pull request either way, and `main` always builds the real image.
+//! * The administration's checks run on every pull request, on every page. They
+//!   run in all four modes when a changed path is a stylesheet or one the
+//!   checks themselves run on ([`checks_every_mode`]), and otherwise in
+//!   [`STANDING_MODES`]. A path nobody listed checks those two.
 //!
 //! What a pull request leaves out runs on `main`. A list of changed files that
 //! cannot be read, is empty or is cut short runs everything.
@@ -75,6 +79,37 @@ pub struct ThemesAnswer {
     pub why: String,
 }
 
+/// The modes the administration is checked in. Displayed as the `admin_modes`
+/// output of the `changes` job: `all`, or a JSON array of names. An answer that
+/// skips the checks whole would be `none`, as in [`Themes`]; nothing gives it,
+/// and what reads the output takes it, like any answer it does not know, for
+/// `all`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Modes {
+    /// Every mode `npm test` runs in `tests/admin-a11y/`.
+    All,
+    /// These, each a project of `tests/admin-a11y/playwright.config.mjs`.
+    Only(Vec<String>),
+}
+
+impl fmt::Display for Modes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("all"),
+            Self::Only(names) => write!(f, "{}", serde_json::Value::from(names.as_slice())),
+        }
+    }
+}
+
+/// The modes' answer, and why, for the job summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModesAnswer {
+    /// The modes the run checks the administration in.
+    pub modes: Modes,
+    /// The reason, as in [`Answer`].
+    pub why: String,
+}
+
 /// The answers for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
@@ -86,6 +121,8 @@ pub struct Decision {
     pub second_pass: Answer,
     /// Whether the release image is built, for the Cluster job to test.
     pub release_image: Answer,
+    /// Which modes the Admin accessibility checks run in.
+    pub admin_modes: ModesAnswer,
 }
 
 /// A theme of the checkout: a directory under `themes/` with a `theme.toml`.
@@ -104,6 +141,16 @@ pub struct Theme {
 /// and comments that `trovato_rs`'s has not. `docs/testing-ci.md`, "What a pull
 /// request may skip", has the comparison.
 pub const STANDING_THEMES: [&str; 2] = ["pietra", "trovato_rs"];
+
+/// The two modes every pull request checks the administration in. `light`
+/// stays because many specs run in it alone. Until B575ce, six runs of two pull
+/// requests failed an accessibility check in `rtl` on a page `light` passed, all
+/// from markup or label text; `narrow` had one such run, from a pull request that
+/// changed a stylesheet, and `dark` none. `docs/testing-ci.md`, "What a pull
+/// request may skip", has the evidence.
+/// `scripts/ci-admin-a11y-modes.sh` reads the pair from the line below, and
+/// takes no list without both.
+pub const STANDING_MODES: [&str; 2] = ["light", "rtl"];
 
 /// Directories whose content the Coverage job itself runs on: the workflows,
 /// the CI scripts and their configuration (`docker/postgres/init/` is what
@@ -205,6 +252,29 @@ const EVERY_THEME: &[&str] = &[
     "tests/theme-a11y/",
 ];
 
+/// What the Admin accessibility jobs themselves run on, so that a change to it
+/// could break or blind the checks in any mode: a directory with its `/`, or a
+/// file.
+const EVERY_MODE: &[&str] = &[
+    ".github/workflows/ci.yml",
+    "crates/ci-tools/src/bin/ci-changed-jobs.rs",
+    "crates/ci-tools/src/changed_jobs.rs",
+    // What scripts/ci-database-role.sh applies.
+    "docker/postgres/init/",
+    "scripts/ci-admin-a11y-modes.sh",
+    "scripts/ci-admin-a11y-result.sh",
+    "scripts/ci-database-role.sh",
+    "tests/admin-a11y/",
+    // What these checks share with the theme checks: the dealing of the parts,
+    // the times it reads, and what unpacks the kernel.
+    "tests/theme-a11y/scripts/costs.json",
+    "tests/theme-a11y/scripts/parts.mjs",
+    "tests/theme-a11y/scripts/unpack-kernel.sh",
+];
+
+/// The endings of a stylesheet's name, in lower case.
+const STYLESHEETS: &[&str] = &[".css", ".less", ".sass", ".scss"];
+
 /// Directories that both passes of a Test shard stand on: the shared fixture,
 /// and the CI itself.
 const SECOND_PASS_DIRS: &[&str] = &[
@@ -252,6 +322,16 @@ pub fn checks_every_theme(path: &str) -> bool {
     EVERY_THEME
         .iter()
         .any(|p| path == *p || (p.ends_with('/') && path.starts_with(p)))
+}
+
+/// Whether a change to `path` could break the administration in one mode alone,
+/// as a stylesheet can, or break or blind its checks in any.
+pub fn checks_every_mode(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    STYLESHEETS.iter().any(|end| lower.ends_with(end))
+        || EVERY_MODE
+            .iter()
+            .any(|p| path == *p || (p.ends_with('/') && path.starts_with(p)))
 }
 
 /// Whether a change to `path` needs the integration tests run twice on one
@@ -408,6 +488,25 @@ fn decide_themes(files: &[String], themes: &[Theme]) -> ThemesAnswer {
     }
 }
 
+/// The modes' answer for a pull request that changes `files`.
+fn decide_modes(files: &[String], themes: &[Theme]) -> ModesAnswer {
+    match files.iter().find(|f| checks_every_mode(f)) {
+        Some(f) => ModesAnswer {
+            modes: Modes::All,
+            why: format!(
+                "`{}` is a stylesheet or a file these checks run on",
+                named(f, themes)
+            ),
+        },
+        None => ModesAnswer {
+            modes: Modes::Only(STANDING_MODES.map(String::from).to_vec()),
+            why: "nothing changed is a stylesheet or a file these checks run on; every page is \
+                  checked, and the other modes are on `main`"
+                .to_string(),
+        },
+    }
+}
+
 /// The answers for a run on `event` that changes `files`, or `Err` with the
 /// reason the list could not be read, in a checkout that holds `themes`.
 pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> Decision {
@@ -420,10 +519,14 @@ pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> 
             coverage: answer.clone(),
             themes: ThemesAnswer {
                 themes: Themes::All,
-                why,
+                why: why.clone(),
             },
             second_pass: answer.clone(),
             release_image: answer,
+            admin_modes: ModesAnswer {
+                modes: Modes::All,
+                why,
+            },
         }
     };
     if event != "pull_request" {
@@ -478,6 +581,7 @@ pub fn decide(event: &str, files: Result<&[String], &str>, themes: &[Theme]) -> 
         themes: decide_themes(files, themes),
         second_pass,
         release_image,
+        admin_modes: decide_modes(files, themes),
     }
 }
 
@@ -1201,6 +1305,142 @@ mod tests {
         assert!(extra.is_empty(), "listed, and run by neither: {extra:?}");
     }
 
+    /// The `admin_modes` output for a pull request that changes `files`.
+    fn modes(files: &[&str]) -> String {
+        decided(files).admin_modes.modes.to_string()
+    }
+
+    const PAIR: &str = r#"["light","rtl"]"#;
+
+    #[test]
+    fn an_ordinary_change_checks_the_administration_in_the_standing_modes() {
+        for path in [
+            "crates/kernel/src/routes/admin.rs",
+            "crates/kernel/migrations/2027_a.sql",
+            "templates/admin/dashboard.html",
+            "static/js/admin.js",
+            "plugins/trovato_blog/templates/a.html",
+            "docs/admin/inventory.md",
+            "tests/theme-a11y/specs/axe.spec.mjs",
+            // The theme checks' own, which these never run.
+            "tests/theme-a11y/scripts/seed-site.sh",
+            "tests/theme-a11y/scripts/manifest.test.mjs",
+            "tests/theme-a11y/scripts/summary.mjs",
+            "scripts/ci-test-shard.sh",
+            ".github/workflows/lean.yml",
+            "Cargo.lock",
+            "a-path-nobody-listed",
+            // Names that only hold a listed one.
+            "docs/base.css.md",
+            "tests/admin-a11y-more/a.mjs",
+        ] {
+            assert_eq!(modes(&[path]), PAIR, "{path}");
+        }
+        let why = decided(&["docs/a.md"]).admin_modes.why;
+        assert!(why.contains("main"), "{why}");
+    }
+
+    #[test]
+    fn a_stylesheet_or_what_the_checks_run_on_checks_every_mode() {
+        for path in [
+            "static/css/admin.css",
+            "static/css/base.CSS",
+            "themes/foglio/static/css/foglio.css",
+            "plugins/trovato_comments/static/a.css",
+            "a.scss",
+            "tests/admin-a11y/specs/axe.spec.mjs",
+            "tests/admin-a11y/scripts/costs.json",
+            "tests/theme-a11y/scripts/parts.mjs",
+            "tests/theme-a11y/scripts/costs.json",
+            "tests/theme-a11y/scripts/unpack-kernel.sh",
+            "scripts/ci-admin-a11y-modes.sh",
+            "scripts/ci-admin-a11y-result.sh",
+            "scripts/ci-database-role.sh",
+            "docker/postgres/init/10-roles.sql",
+            ".github/workflows/ci.yml",
+            "crates/ci-tools/src/changed_jobs.rs",
+            "crates/ci-tools/src/bin/ci-changed-jobs.rs",
+        ] {
+            assert_eq!(modes(&[path]), "all", "{path}");
+            // In a mix too, and the reason names it.
+            let d = decided(&["docs/a.md", "crates/kernel/src/state.rs", path]);
+            assert_eq!(d.admin_modes.modes, Modes::All, "{path}");
+            assert!(d.admin_modes.why.contains(path), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_nobody_can_read_or_another_event_checks_every_mode() {
+        assert_eq!(modes(&[]), "all");
+        let short = paths_of(b"docs/a.md\0", 2).unwrap_err();
+        for why in ["git failed", short.as_str()] {
+            let d = decide("pull_request", Err(why), &themes());
+            assert_eq!(d.admin_modes.modes, Modes::All, "{why}");
+            assert!(d.admin_modes.why.contains(why), "{d:?}");
+        }
+        let docs = ["docs/groups.md".to_string()];
+        for event in ["push", "workflow_dispatch", "schedule", ""] {
+            let d = decide(event, Ok(&docs), &themes());
+            assert_eq!(d.admin_modes.modes, Modes::All, "{event}");
+        }
+        // The modes do not wait on the themes of the checkout.
+        let kernel = ["crates/kernel/src/state.rs".to_string()];
+        let d = decide("pull_request", Ok(&kernel), &[]);
+        assert_eq!(d.admin_modes.modes.to_string(), PAIR);
+    }
+
+    /// Both are projects of the checks, `npm test` runs them, and `light`,
+    /// which many specs run in alone, is one.
+    #[test]
+    fn the_standing_modes_are_modes_of_the_checks() {
+        let root = crate::paths::repo_root().join("tests/admin-a11y");
+        let config = std::fs::read_to_string(root.join("playwright.config.mjs")).unwrap();
+        let package = std::fs::read_to_string(root.join("package.json")).unwrap();
+        let package: serde_json::Value = serde_json::from_str(&package).unwrap();
+        let test = package["scripts"]["test"].as_str().unwrap();
+        for mode in STANDING_MODES {
+            assert!(config.contains(&format!("name: '{mode}',")), "{mode}");
+            let project = format!("--project={mode}");
+            assert!(test.split(' ').any(|word| word == project), "{mode}");
+        }
+        assert!(STANDING_MODES.contains(&"light"));
+    }
+
+    /// Every file the administration's jobs run is one whose change checks
+    /// every mode.
+    #[test]
+    fn every_script_of_the_administrations_jobs_checks_every_mode() {
+        let root = crate::paths::repo_root();
+        let workflow = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        let start = workflow
+            .find("\n  admin-a11y-modes:\n")
+            .expect("the admin-a11y-modes job");
+        let jobs = &workflow[start..];
+        let jobs = &jobs[..jobs
+            .find("\n  theme-a11y-themes:\n")
+            .expect("the job after them")];
+        let run = files_run(&root, jobs, &[]);
+        assert!(run.len() >= 5, "{run:?}");
+        // A compiled plugin is what a build wrote: there on one machine and not on
+        // the next.
+        let missing: Vec<&String> = run
+            .iter()
+            .filter(|f| !f.ends_with(".wasm") && !checks_every_mode(f))
+            .collect();
+        assert!(missing.is_empty(), "not on the list: {missing:?}");
+        // What the dealing of the parts takes from the theme checks.
+        let parts = std::fs::read_to_string(root.join("tests/admin-a11y/scripts/parts.mjs"));
+        let parts = parts.unwrap();
+        let taken: Vec<&str> = parts
+            .split('\'')
+            .filter_map(|word| word.strip_prefix("../../"))
+            .collect();
+        assert!(!taken.is_empty());
+        for file in taken {
+            assert!(checks_every_mode(&format!("tests/{file}")), "{file}");
+        }
+    }
+
     #[test]
     fn a_list_cut_short_is_not_read() {
         assert_eq!(paths_of(b"a\0b c\n\0", 2).unwrap(), ["a", "b c\n"]);
@@ -1260,6 +1500,7 @@ mod tests {
                 &d.themes.why,
                 &d.second_pass.why,
                 &d.release_image.why,
+                &d.admin_modes.why,
             ] {
                 assert!(
                     !why.contains(['\n', '\r', '#', '*', '<', '\u{202e}']),
