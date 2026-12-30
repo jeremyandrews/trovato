@@ -517,7 +517,7 @@ it.
 | trovato_page_builder: Puck page composition (default on) | user | `plugins/trovato_page_builder/trovato_page_builder.info.toml` | no | not taught: Ritrovo does not use the page builder |
 | trovato_record_ref: reference lightweight-record type (default off) | developer | `plugins/trovato_record_ref/trovato_record_ref.info.toml` | no | not taught: reference plugin for record types |
 | trovato_recovery_ref: reference tap_account_recovery (default off) | developer | `plugins/trovato_recovery_ref/trovato_recovery_ref.info.toml` | no | not taught: reference plugin for account recovery |
-| trovato_redirects: redirects with alias-change tracking | admin | `plugins/trovato_redirects/trovato_redirects.info.toml` | no | P8.6 |
+| trovato_redirects: redirects, stored by the kernel | admin | `plugins/trovato_redirects/trovato_redirects.info.toml` | no | P8.6 |
 | trovato_scheduled_publishing: future publish and unpublish | admin | `plugins/trovato_scheduled_publishing/trovato_scheduled_publishing.info.toml` | no | P4.5 |
 | trovato_search: Pagefind client search (on for a new site from 0.107) | user | `plugins/trovato_search/trovato_search.info.toml` | yes: enabled in demo-bootstrap.sh:90 | P2.5; P9.1 |
 | trovato_seo: meta tags, Open Graph, sitemap, JSON-LD | user | `plugins/trovato_seo/trovato_seo.info.toml` | no | P8.1 |

@@ -29,9 +29,26 @@ while the plugin is on, with the broken path filled in. The same redirects are
 in the JSON API under `/api/v1/redirects` and `/api/v1/redirect`, and
 `trovato config export` and `config import` carry them.
 
-The manifest describes "automatic alias-change tracking", but nothing in this
-checkout does that: changing an item's alias leaves no redirect behind, and the
-old address answers 404 until you add one.
+The manifest used to describe "automatic alias-change tracking", but nothing
+in this checkout does that: changing an item's alias leaves no redirect behind,
+and the old address answers 404 until you add one.
+
+A source is stored without a trailing slash (the root aside): `/old/` is kept
+as `/old`, and a request for `/old/` finds it.
+
+## Where the redirects are stored
+
+The `redirect` table is the kernel's: its migrations make it whether or not
+the plugin has ever been on, and the plugin's own migrations find it there. The
+plugin serves what the table holds, and gives it its screens, permissions and
+role. `trovato import` stores redirects on a site without the plugin and warns
+that none of them is served until the plugin is enabled.
+
+A redirect may also send to an item rather than a path (`target_item_id`,
+written by `trovato import` and config import for now, with no field on the
+form): it answers the item's current alias, follows a change of it, answers
+404 to a visitor who may not view the item, and is deleted with the item. The
+list shows such a redirect's destination as `/item/<id>`.
 
 ## Permissions
 

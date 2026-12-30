@@ -151,7 +151,7 @@ These subsystems implement feature logic that lives in the kernel but could be e
 
 ### 2a. Redirect Service — partial extraction, remainder stays in kernel
 
-**Current state:** `services/redirect.rs` + `middleware/redirect.rs` + `RedirectCache` in AppState (conditional). The `trovato_redirects` plugin provides permissions and menu definitions. The middleware and cache are now conditional on plugin enablement. Dead code (`create_redirect_for_alias_change`) removed.
+**Current state:** `services/redirect.rs` + `middleware/redirect.rs` + `RedirectCache` in AppState (conditional). The kernel owns the `redirect` table (BG15w); the `trovato_redirects` plugin provides permissions and menu definitions. The middleware and cache are now conditional on plugin enablement. Dead code (`create_redirect_for_alias_change`) removed.
 
 **Completed:**
 - ✅ `RedirectCache` is `Option<Arc<>>` in AppState, instantiated only when `is_plugin_enabled("redirects")`

@@ -218,7 +218,7 @@ changed or were wrong are marked **changed**.
   Lookups (`middleware/path_alias.rs`) try the session stage and then Live,
   case insensitively with a 301 to the stored spelling, and cache exact
   answers per process (`EXACT_ALIASES`).
-- **Changed**: the `redirect` table is created by the `trovato_redirects`
+- **Changed** (until BG15w, which moved it to the kernel): the `redirect` table is created by the `trovato_redirects`
   plugin's migrations (`plugins/trovato_redirects/migrations/001_create_redirect.sql`,
   `004_tenant_id.sql`), not by the kernel, although the kernel's
   `middleware/redirect.rs` and `services/redirect.rs` read it. Shape:
@@ -230,7 +230,8 @@ changed or were wrong are marked **changed**.
   (`middleware/path_alias.rs`) (true).
 - **Changed**: nothing creates a redirect when an alias changes. The
   `trovato_redirects` manifest describes "automatic alias-change tracking",
-  but the plugin implements only `tap_menu` and `tap_perm`.
+  but the plugin implements only `tap_menu` and `tap_perm` (BG15w corrected
+  the description).
 - Inside a stage: **changed by BG15x** (part 23). Before it, a form or API
   edit of a Live item in a stage wrote a stage row, but the old address kept
   answering in the stage, a publish left it beside the new one, and the alias
@@ -2067,7 +2068,7 @@ store), BG11u (stages for non content kinds).
 
 ### Aliases and redirects
 
-22. **Redirect storage owned by the kernel (BG15w).**
+22. **Redirect storage owned by the kernel (BG15w).** **Built.**
     Scope: the kernel migration creating or extending `redirect`
     (`match_kind`, `weight`, `target_item_id` with its index, `origin`); the
     guard on `trovato_redirects`' constraint; sources normalized without a
@@ -2086,6 +2087,23 @@ store), BG11u (stages for non content kinds).
     on `main`.
     Waits on: nothing. Unblocks: BG15y, pattern redirects and the URL tester,
     the trailing slash setting.
+    What landed: `20270102021744_redirect_kernel_table.sql` makes the table
+    (or adds the four columns to the plugin's), rewrites sources without a
+    trailing slash (each row dropped is a `NOTICE` in the migration's log);
+    `20270102024840_redirect_target_item_index.sql` builds the partial
+    `idx_redirect_target_item` concurrently. The plugin's `004` adds its
+    constraint in a `DO` block, only when it is missing: the plugin runner
+    records files by name and never rechecks their content, so no `005` was
+    needed. The plugin keeps `[config] tables = ["redirect"]` through an
+    `EXCEPTIONS` entry (`plugin/db_policy.rs`), so config export and import
+    carry every column. Serving stays gated on the plugin being enabled, as
+    B371 made it: the kernel stores and finds rows without it, `trovato
+    import` stores them and warns that none is served, and enabling the
+    plugin serves them. A request path is looked up without its trailing
+    slash, still one exact probe. **For BG15y**: whether a redirect of
+    `origin` 1 serves on a site without `trovato_redirects` (today nothing
+    does, so an alias change there would leave a row nobody is sent
+    through).
 
 23. **Aliases owned by item revisions (BG15x).**
     Scope: `item_revision.alias`, `url_alias.item_id` and `revision_id`;
