@@ -769,9 +769,9 @@ in the work pod: stage it in its `/tmp` through `start`'s prefix
 `tar -C DIR -cf - . | PREFIX tar -C /tmp/x -xf -`). A file a command writes
 (`config export`) is in the work pod's `/tmp` and goes with it: copy it out
 before `stop`. Two commands have no use on AWS, in a work pod as in a server:
-`plugin install` copies into the pod's own plugin directory, which no server reads (a plugin reaches the
-servers in the image), and `files migrate-to-s3` reads a local uploads
-directory, which a site on S3 never had.
+`plugin install` copies into the pod's own plugin directory, which no server
+reads (a plugin reaches the servers in the image), and `files migrate-to-s3`
+reads a local uploads directory, which a site on S3 never had.
 
 The servers' memory: each asks for 768Mi, what a warm server holds and a
 little more, with a limit of 1536Mi. A `t4g.medium` has 4 GiB; EKS keeps
