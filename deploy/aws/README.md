@@ -51,8 +51,9 @@ What is where:
 | `observability/` | What Grafana Cloud holds: the alert rules, the outside checks, who is told; and the status page's settings |
 | `ops/Dockerfile` | The image the drills run from |
 | `mail-transport.json` | The sites that do not mail through Postmark's shared token by default (section 7) |
+| `plugin-overrides.json` | The plugins each site's image brings under a name the kernel keeps, for `PLUGIN_OVERRIDES` ([A hosted network](#a-hosted-network)) |
 | `sites/<site>/` | Each site's rendered manifests, committed (no secret is in them) |
-| `scripts/` | `platform.sh`, `init-secrets.sh`, `add-site.sh`, `render-site.sh`, `deploy.sh`, `rollback.sh`, `set-profile.sh`, `mail-setup.sh`, `rotate-postmark-token.sh`, `setup-drills.sh`, `run-drill.sh` and the drills themselves, `setup-observability.sh`, `break-glass.sh` |
+| `scripts/` | `platform.sh`, `init-secrets.sh`, `add-site.sh`, `render-site.sh`, `deploy.sh`, `rollback.sh`, `set-profile.sh`, `mail-setup.sh`, `rotate-postmark-token.sh`, `setup-drills.sh`, `run-drill.sh` and the drills themselves, `setup-observability.sh`, `break-glass.sh`, `work-pod.sh` |
 
 ## 1. Before you start
 
@@ -678,12 +679,14 @@ The production sequence for `trovato.site`, with sites at
 5. Install the network: a new database is not installed, and until it is the
    server sends every visitor to the installer, where the first visitor would
    make the administrator. Do this before any DNS record points at the load
-   balancer. The password is typed here, not shown, and goes to the server on
-   standard input (set `ADMIN`, `MAIL` and the site name):
+   balancer. The command runs in a work pod of its own, not in a server
+   ([Running a command on a site](#running-a-command-on-a-site)). The password
+   is typed here, not shown, and reaches the command on standard input (set
+   `ADMIN`, `MAIL` and the site name):
 
    ```sh
    read -rs -p 'Administrator password: ' PW; echo
-   printf '%s\n' "$PW" | kubectl --context trovato -n network exec -i deploy/trovato -- ./trovato install --admin-user ADMIN --admin-mail MAIL --admin-password-stdin --site-name 'Trovato' --site-mail MAIL
+   printf '%s\n' "$PW" | deploy/aws/scripts/work-pod.sh network run install --admin-user ADMIN --admin-mail MAIL --admin-password-stdin --site-name 'Trovato' --site-mail MAIL
    unset PW
    ```
 
@@ -699,8 +702,8 @@ The production sequence for `trovato.site`, with sites at
    `OWNER` is the site's owner: a new account of the site `trovato-rs` (not
    the network's administrator), made with no password. The script imports
    `deploy/network-site/config` and the pictures beside it, runs
-   `deploy/hosted/sites/trovato-rs/setup.sh` in one server pod, and prints at the end the two commands that set the
-   owner's password (typed, not shown) and restart the servers. Run them. It
+   `deploy/hosted/sites/trovato-rs/setup.sh` in one work pod, which it removes
+   at the end, and prints the two commands that set the owner's password (typed, not shown) and restart the servers. Run them. It
    is safe to run again: a rerun changes nothing, and a site loaded before
    trovato.rs became a stock site is brought up to date in place. What the
    hosted site still does differently from the standalone one is in
@@ -716,6 +719,64 @@ Check it with `curl -sI https://trovato.site/` and `curl -sI https://trovato.rs/
 and `kubectl --context trovato -n network get cronjob trovato-cron` (a Job
 a minute). Cloudflare's universal certificate covers `trovato.site` and
 `*.trovato.site`, one level down, which is what the sites use.
+
+### Running a command on a site
+
+Every `trovato` command on a site on AWS runs in a work pod, never with
+`kubectl exec` in a server. A command is a kernel of its own: in a server's
+container it adds about 470 MB to the 660 MB a server holds once it has
+worked for a while, and a server past its memory limit is killed. A work pod
+is made from the live Deployment's own pod (the servers' image, settings,
+Secret, service account, volumes and security settings, and nothing they lack),
+without the probes, with memory of its own, and labelled
+`app.kubernetes.io/component=work`: the Service sends it no request, and the
+autoscaler, the disruption budget and the zone spread do not count it as a
+server. Kubernetes ends it after four hours (`WORK_POD_SECONDS`) even if nobody
+removes it.
+
+```sh
+deploy/aws/scripts/work-pod.sh SITE run ARGUMENTS   # one command; removed after, Ctrl-C too
+deploy/aws/scripts/work-pod.sh SITE start           # a pod that waits; prints its exec prefix
+deploy/aws/scripts/work-pod.sh SITE stop NAME       # removes it; refuses any other pod
+```
+
+`run` passes standard input to the command, shows its output and exits with
+its status. A password goes on standard input, never in the arguments, which
+reach the Kubernetes API as a command line. To set a user's password:
+
+```sh
+read -rs -p 'Password: ' PW; echo
+printf '%s\n' "$PW" | deploy/aws/scripts/work-pod.sh network run user reset-password NAME --site trovato-rs
+unset PW
+```
+
+`start` is for a script that runs many commands or stages files: it prints
+`kubectl --context trovato -n SITE exec -i pod/trovato-work-... --`, the prefix
+that runs a program in the pod, and the script calls `stop` with the pod's
+name when it ends, on a failure too (`load-network.sh` does this). The load
+script of a site kept in another repository takes that prefix as its exec
+prefix, in place of `kubectl ... exec -i deploy/trovato --`.
+
+What a command changes reaches the servers as it does from a command in a
+server's container, which is a separate process too: settings, content and
+accounts through PostgreSQL, with the caches' counters in Valkey, which every
+server reads four times a second; files through S3; a search rebuild as a
+request in the database, which a server's cron carries out on the Pagefind
+volume. A plugin enabled or disabled is loaded at the servers' next restart.
+A file a command reads (`config import DIR`, `site static import DIR`) must be
+in the work pod: stage it in its `/tmp` through `start`'s prefix
+(`PREFIX mkdir /tmp/x`, then `tar -C DIR -cf - . | PREFIX tar -C /tmp/x -xf -`). A file a command writes
+(`config export`) is in the work pod's `/tmp` and goes with it: copy it out
+before `stop`.
+
+The servers' memory: each asks for 768Mi, what a warm server holds and a
+little more, with a limit of 1536Mi. A `t4g.medium` has 4 GiB; EKS keeps
+255Mi plus 11Mi a pod (17 on that size) for itself and 100Mi for eviction,
+which leaves about 3.3 GiB. Two servers ask for 1536Mi, and the collector
+and kube-state-metrics, if both land on the same node, 240Mi more: 1776Mi,
+so two servers still fit one node, with room for a work pod (512Mi) beside
+them.
+
 
 ## 4. Deploying and rolling back
 
@@ -752,6 +813,11 @@ over the new base first, then travel's `deploy/hosted/aws-image.sh` over the
 image that prints, and the last digest is the one to give `deploy.sh`. That
 repository is on the Studio only too
 (`/Users/jandrews/jesse-runs/local/travel.git`, `docs/hosted/AWS.md`).
+`trovato_groups` is a name the kernel keeps for itself, so it loads from
+`/app/plugins-extra` only because `PLUGIN_OVERRIDES` names it: the entry of
+`network` in `deploy/aws/plugin-overrides.json`, which `render-site.sh` reads.
+A site with no entry there has no `PLUGIN_OVERRIDES`. Add a site's entry there,
+never in its rendered `30-config.yaml`, or the next render drops it.
 
 `deploy.sh` first asks the new image whether it may migrate the site's schema
 (`trovato migrate --check`), and stops, with nothing changed, when it would skip a

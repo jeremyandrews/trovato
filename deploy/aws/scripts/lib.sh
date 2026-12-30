@@ -104,6 +104,25 @@ wait_job() {
     return 1
 }
 
+# A pod template that is a site's server in all but serving, from the live
+# Deployment's JSON on stdin: the servers' image, settings, Secret, service
+# account, volumes and security settings, the trovato container alone, with
+# no probe, port or hook. Labelled <component>, never `server`, so neither
+# the Service, the autoscaler, the disruption budget nor the zone spread,
+# which all select app.kubernetes.io/component=server, counts it; and with no
+# zone spread of its own. Its own resources: a command is a kernel of its own,
+# so it takes its memory from this pod's limit, never from a server's.
+# Prints {metadata, spec}; the caller wraps it and sets the command.
+# replay-erasures.sh makes a Job of it, work-pod.sh a pod.
+offline_pod() { # offline_pod <component> < deployment JSON
+    [[ "$1" =~ ^[a-z]+$ && "$1" != server ]] || die "offline_pod: '$1' is not a component other than server"
+    jq --arg component "$1" '{
+        metadata: {labels: {"app.kubernetes.io/name": "trovato", "app.kubernetes.io/component": $component}},
+        spec: (.spec.template.spec | del(.topologySpreadConstraints) | .restartPolicy = "Never"
+            | .containers |= map(select(.name == "trovato") | del(.livenessProbe, .readinessProbe, .startupProbe, .lifecycle, .ports)
+                | .resources = {requests: {cpu: "250m", memory: "512Mi"}, limits: {memory: "1Gi"}}))}'
+}
+
 # Run one trovato command from an image, as the migrate Job runs, and print what
 # it says. kubectl alone, so it also works with the break-glass file, which can
 # read no registry.
@@ -301,6 +320,20 @@ mail_route() {
     [[ "$route" =~ ^(builtin|plugin:[a-z0-9_]+)(,(builtin|plugin:[a-z0-9_]+))*$ ]] ||
         die "$1 in $routes must be a chain of providers, such as plugin:trovato_mail_postmark"
     printf '%s' "$route"
+}
+
+# The plugins a site's image brings under a name the kernel image keeps for
+# its own (a trovato_ name outside /app/plugins), which load only when
+# PLUGIN_OVERRIDES names them: from the committed
+# deploy/aws/plugin-overrides.json, comma separated, or nothing for a site
+# with no entry. A file that cannot be read ends the script: taken for "none",
+# it would cost a site its plugins at the next apply.
+plugin_overrides() {
+    local file="${PLUGIN_OVERRIDES_FILE:-$AWS_DIR/plugin-overrides.json}" names
+    names="$(jq -r --arg s "$1" '.[$s] // ""' "$file")" || die "could not read $file"
+    [[ -z "$names" || "$names" =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]] ||
+        die "$1 in $file must be plugin names, comma separated, such as trovato_groups"
+    printf '%s' "$names"
 }
 
 # Log docker in to an ECR registry with a config of this run's own, in the
