@@ -1344,12 +1344,7 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
             .add_permission(role, &permission)
             .await
             .unwrap();
-        assert!(
-            app.config_storage()
-                .delete("item_type", &network)
-                .await
-                .unwrap()
-        );
+        assert!(common::remove_type(&app.db, &network).await.unwrap());
         assert_eq!(held(desk).await, keep);
         assert!(held(role).await.is_empty());
         let left: i64 =
@@ -1428,8 +1423,7 @@ fn a_type_deleted_while_a_site_is_made_leaves_no_grant() {
         };
 
         let (db, kind) = (app.db.clone(), network.clone());
-        let deleting =
-            tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
+        let deleting = tokio::spawn(async move { common::remove_type(&db, &kind).await });
         while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }
@@ -1557,8 +1551,7 @@ fn a_type_made_and_deleted_while_a_site_is_made_leaves_no_grant() {
         };
 
         let (db, kind) = (app.db.clone(), network.clone());
-        let deleting =
-            tokio::spawn(async move { trovato_kernel::models::ItemType::delete(&db, &kind).await });
+        let deleting = tokio::spawn(async move { common::remove_type(&db, &kind).await });
         while !deleting.is_finished() && blocked_by(&mut watch, maker).await.is_none() {
             pause().await;
         }

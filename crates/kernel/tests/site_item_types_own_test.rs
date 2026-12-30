@@ -1408,6 +1408,30 @@ fn a_gather_reads_a_field_as_the_items_own_site_has_it() {
         );
         let high = is("fields.rank", "equals", json!("high"));
         assert_eq!(gathered(&other, &name, high, "fields.rank").await, ["high"]);
+
+        // What a facet offers.
+        let facet = async |site: &Site| -> Vec<String> {
+            let definition =
+                serde_json::from_value(json!({ "base_table": "item", "item_type": name })).unwrap();
+            let none = std::collections::HashMap::new();
+            tenant_scope::scope(scope_of(site.tenant), async {
+                let access = gather
+                    .facet_access(&definition, &admin(), &[LIVE_STAGE_ID])
+                    .await
+                    .unwrap();
+                let mut values = gather
+                    .fetch_faceted_distinct_values("fields.rank", &name, &[], "", &none, &access)
+                    .await
+                    .unwrap()
+                    .values
+                    .clone();
+                values.sort();
+                values
+            })
+            .await
+        };
+        assert_eq!(facet(&site).await, ["40", "5", "9"]);
+        assert_eq!(facet(&other).await, ["high", "low"]);
     });
 }
 
