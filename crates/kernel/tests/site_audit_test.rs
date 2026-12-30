@@ -51,7 +51,7 @@ fn app() -> &'static TestApp {
         let handle = common::shared_runtime_handle();
         std::thread::spawn(move || {
             handle.block_on(async {
-                TestApp::with_config(|config| {
+                let app = TestApp::with_config(|config| {
                     config.database_max_connections = 8;
                     config.runtime.tenant_resolution = TenantResolution::Host;
                     config.runtime.network_host = Some(NETWORK_HOST.to_string());
@@ -59,7 +59,17 @@ fn app() -> &'static TestApp {
                     config.site_url = format!("https://{NETWORK_HOST}");
                     config.runtime.site_url = format!("https://{NETWORK_HOST}");
                 })
-                .await
+                .await;
+                // The plugin's own migrations make its table and its gather,
+                // which an app built on a fresh database has not read yet.
+                common::ensure_plugin_tables(&app, PLUGIN);
+                app.ensure_plugin_enabled(PLUGIN).await;
+                app.state
+                    .gather()
+                    .reload_from_db()
+                    .await
+                    .expect("reload gathers");
+                app
             })
         })
         .join()
