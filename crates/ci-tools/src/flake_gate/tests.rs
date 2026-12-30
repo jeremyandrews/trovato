@@ -2527,6 +2527,78 @@ fn hunt_issues_a_shard_that_names_no_test_gets_an_issue() {
 }
 
 #[test]
+fn hunt_issues_a_shard_that_stopped_early_reports_what_it_found() {
+    let part = |table: &str| {
+        table.replacen(
+            "\n\n",
+            "\n\nThe hunt did not finish: 3 of 10 passes ran.\n\n",
+            1,
+        )
+    };
+    let (found, clean) = (part(HUNT_TABLE), part(HUNT_CLEAN));
+    let r = hunt_reports(&[Some(&found), Some(&clean)]);
+    assert_eq!(
+        titles(&r),
+        [
+            HUNT_TITLE,
+            "Flake hunt: shard 1 failed and named no test",
+            "Flake hunt: shard 2 failed and named no test",
+        ]
+    );
+    for r in &r[1..] {
+        assert!(r.new.contains("3 of 10 passes ran"), "{}", r.new);
+    }
+}
+
+#[test]
+fn hunt_issues_a_long_list_keeps_its_first_and_last_messages() {
+    let messages: Vec<String> = (1..=25).map(|n| format!("m{n}")).collect();
+    let row = format!(
+        "| cache_test a | 1 of 5 | 1 | 0 | {} |",
+        messages.join("<br>")
+    );
+    let body = &hunt_reports(&[Some(&hunt_table(&[&row]))])[0].new;
+    assert!(
+        body.contains("```text\nm1\n") && body.contains("\nm10\n... 5 more ...\nm16\n"),
+        "{body}"
+    );
+    assert!(body.contains("\nm25\n```"), "{body}");
+}
+
+#[test]
+fn flake_issues_one_refused_write_keeps_no_other_back() {
+    let table = hunt_table(&[
+        "| cache_test a | 1 of 5 | 1 | 0 | one |",
+        "| cache_test b | 1 of 5 | 1 | 0 | one &lt;br> two |",
+    ]);
+    let items = hunt_reports(&[Some(&table)]);
+    assert!(
+        items[1].new.contains("\none <br> two\n"),
+        "{}",
+        items[1].new
+    );
+    let (calls, mut gh) =
+        fake_gh(r#"[{"number": 7, "title": "Flake: a (trovato-kernel cache_test)", "body": ""}]"#);
+    let mut locked = |args: &[String]| match args[1].as_str() {
+        "comment" => Err("gh issue comment: the issue is locked".to_string()),
+        _ => gh(args),
+    };
+    let mut out = Vec::new();
+    let e = issues::post(&items, &mut locked, &mut out).unwrap_err();
+    assert!(
+        e.contains("a: gh issue comment: the issue is locked"),
+        "{e}"
+    );
+    assert!(
+        calls
+            .borrow()
+            .iter()
+            .any(|c| c[0] == "issue" && c[1] == "create")
+    );
+    assert!(String::from_utf8(out).unwrap().contains("for b"));
+}
+
+#[test]
 fn hunt_issues_no_failure_reports_nothing() {
     assert_eq!(hunt_reports(&[Some(HUNT_CLEAN); 4]), []);
 }

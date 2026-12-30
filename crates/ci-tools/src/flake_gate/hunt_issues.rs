@@ -8,8 +8,8 @@
 //!
 //! `DIR` holds the shards' artifacts as the workflow downloads them, each
 //! with the table `scripts/ci-flake-hunt.sh` wrote. A shard whose table is
-//! missing, or holds neither a row nor the line that says no test failed,
-//! stopped before it was done. The hunt job never turns the workflow red, so
+//! missing, or says it did not finish, stopped before it was done; what its
+//! table has by then is reported too. The hunt job never turns the workflow red, so
 //! the tables are all there is to go by.
 //!
 //! What a test printed is data: names are taken only when they look like
@@ -28,7 +28,11 @@ use crate::pystr::re;
 /// The line of a table with no rows.
 const NONE_FAILED: &str = "No test failed.";
 
-/// The most messages of one test an issue shows; the artifact has them all.
+/// How the line of a table starts whose hunt stopped before its last pass.
+const UNFINISHED: &str = "The hunt did not finish: ";
+
+/// The most messages of one test an issue shows, half of them the first and
+/// half the last, as the one that matters is seldom in the middle.
 const MESSAGES_MAX: usize = 20;
 
 static TARGET: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Za-z0-9_-]+$"));
@@ -104,7 +108,9 @@ fn rows(table: &str) -> Vec<Row> {
             pass2: c[3].clone(),
             messages: c[4]
                 .split("<br>")
-                .map(|m| m.chars().filter(|c| !c.is_control()).collect())
+                .map(|m| m.chars().filter(|c| !c.is_control()).collect::<String>())
+                // The hunt's way to write one that a test printed.
+                .map(|m| m.replace("&lt;br>", "<br>"))
                 .collect(),
         })
         .collect()
@@ -133,15 +139,19 @@ fn fenced(lines: &[String]) -> String {
         .unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
     let mut text = format!("{fence}text\n");
-    for line in lines.iter().take(MESSAGES_MAX) {
-        text.push_str(line);
-        text.push('\n');
+    let left_out = lines.len().saturating_sub(MESSAGES_MAX);
+    let half = MESSAGES_MAX / 2;
+    for (i, line) in lines.iter().enumerate() {
+        if left_out > 0 && i == half {
+            text.push_str(&format!("... {left_out} more ...\n"));
+        }
+        if left_out == 0 || i < half || i >= half + left_out {
+            text.push_str(line);
+            text.push('\n');
+        }
     }
     text.push_str(&fence);
     text.push('\n');
-    if lines.len() > MESSAGES_MAX {
-        text.push_str(&format!("\nand {} more.\n", lines.len() - MESSAGES_MAX));
-    }
     text
 }
 
@@ -154,7 +164,7 @@ fn run_lines(run_url: &str, sha: &str) -> String {
     format!("- the run: {run_url}\n{commit}")
 }
 
-const WHERE_TO_READ: &str = "\ndocs/testing-ci.md, \"The flake hunt\", says how it runs; the run's `flake-hunt-shard-N` artifact holds every pass's output for 30 days.\n";
+const WHERE_TO_READ: &str = "\ndocs/testing-ci.md, \"The flake hunt\", says how it runs; the run's `flake-hunt-shard-N` artifact holds the output of each pass that ran, if the job came as far as keeping it, for 30 days.\n";
 
 /// What failed in one test or process, over every shard that names it.
 #[derive(Default)]
@@ -175,7 +185,7 @@ fn failure_report(name: &str, target: &str, f: &Failure, run_url: &str, sha: &st
             run_lines(run_url, sha)
         );
         b.push_str(&format!(
-            "\nThe first line of each distinct message:\n\n{}",
+            "\nThe first line of each distinct message, cut at 200 characters:\n\n{}",
             fenced(&f.messages)
         ));
         b.push_str("\nRepeat it on a machine of your own:\n\n```sh\n");
@@ -203,7 +213,7 @@ fn failure_report(name: &str, target: &str, f: &Failure, run_url: &str, sha: &st
 
 fn unnamed_report(shard: usize, why: &str, lines: &[String], run_url: &str, sha: &str) -> Report {
     let mut b = format!(
-        "Shard {shard} of the nightly flake hunt on `main` failed and named no test: {why}\n\n{}",
+        "Shard {shard} of the nightly flake hunt on `main` failed for a reason that is no test's: {why}\n\n{}",
         run_lines(run_url, sha)
     );
     if !lines.is_empty() {
@@ -234,7 +244,8 @@ pub fn reports(
     for shard in shards {
         let table = shard.table.as_deref().unwrap_or("");
         let rows = rows(table);
-        if rows.is_empty() {
+        let unfinished = table.lines().find(|l| l.starts_with(UNFINISHED));
+        if rows.is_empty() && unfinished.is_none() {
             if !table.lines().any(|l| l == NONE_FAILED) {
                 let why = "it left no table of results, so it stopped before the hunt was done (a setup step, a build, the time limit).";
                 out.push(unnamed_report(shard.number, why, &[], run_url, sha));
@@ -273,8 +284,15 @@ pub fn reports(
                 }
             }
         }
+        if let Some(line) = unfinished {
+            unnamed.insert(0, line.to_string());
+        }
         if !unnamed.is_empty() {
-            let why = "a pass failed with no failing test to show for it.";
+            let why = if unfinished.is_some() {
+                "it stopped before its last pass (a server, the time limit). What failed until then has issues of its own."
+            } else {
+                "a pass failed with no failing test to show for it."
+            };
             out.push(unnamed_report(shard.number, why, &unnamed, run_url, sha));
         }
     }

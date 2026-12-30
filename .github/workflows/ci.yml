@@ -1626,8 +1626,8 @@ jobs:
 
   # The nightly hunt's issues (B575cb): one labelled `flake` for each test the
   # four tables name, or a comment on the open one about that test of that
-  # target, and one for a shard that left no table or a failed pass with no
-  # test. As the daily Flake gate's Flake issues job (flake-gate.yml), with the
+  # target, and one for a shard that left no table, did not finish, or had a
+  # failed pass with no test. As the daily Flake gate's Flake issues job (flake-gate.yml), with the
   # same tool. It reads the tables, not `needs.flake-hunt.result`: a job with
   # `continue-on-error` counts as a success there. Only this job of the hunt
   # may write issues. It goes red when it cannot report, never for a failing

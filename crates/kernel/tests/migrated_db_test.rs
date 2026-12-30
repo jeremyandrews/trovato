@@ -9,10 +9,11 @@
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
@@ -189,9 +190,12 @@ fn a_refused_forced_drop_still_cleans_up_leftovers() {
     );
     assert!(child.status.success(), "{said}");
     assert!(said.contains("1 passed"), "the child ran the test: {said}");
+    // The cleanup is on the tests' database; the drop as the child exits, on
+    // `postgres`, comes too late for what the child checks.
+    let refused = server.refused.lock().unwrap().clone();
     assert!(
-        server.refused.load(Ordering::SeqCst) > 0,
-        "the server refused a forced drop: {said}"
+        refused.contains(&server.database),
+        "the cleanup's drop was refused, not only {refused:?}: {said}"
     );
 }
 
@@ -201,7 +205,25 @@ fn a_refused_forced_drop_still_cleans_up_leftovers() {
 struct RefusingServer {
     /// `DATABASE_URL` with the relay's address.
     url: String,
-    refused: Arc<AtomicUsize>,
+    /// The database that URL names.
+    database: String,
+    /// The database each refused connection was to.
+    refused: Arc<Mutex<Vec<String>>>,
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accepting: Option<JoinHandle<()>>,
+}
+
+impl Drop for RefusingServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the accept, which then ends and closes the listener.
+        if TcpStream::connect(self.address).is_ok()
+            && let Some(accepting) = self.accepting.take()
+        {
+            let _ = accepting.join();
+        }
+    }
 }
 
 impl RefusingServer {
@@ -217,16 +239,20 @@ impl RefusingServer {
         let login = authority
             .rsplit_once('@')
             .map_or(String::new(), |(login, _)| format!("{login}@"));
-        let refused = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&refused);
-        // Ends with the process, as the accept has nothing to end it.
-        std::thread::spawn(move || {
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&refused);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let accepting = std::thread::spawn(move || {
             for client in listener.incoming().map_while(Result::ok) {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
                 let server = TcpStream::connect((upstream.0.as_str(), upstream.1)).unwrap();
-                let counter = Arc::clone(&counter);
+                let record = Arc::clone(&record);
                 // An error is a side that closed: the other is closed too.
                 std::thread::spawn(move || {
-                    let _ = relay(&client, &server, &counter);
+                    let _ = relay(&client, &server, &record);
                     let _ = server.shutdown(Shutdown::Both);
                     let _ = client.shutdown(Shutdown::Both);
                 });
@@ -234,7 +260,11 @@ impl RefusingServer {
         });
         Self {
             url: format!("{scheme}://{login}{address}/{path}"),
+            database: options.get_database().unwrap().to_string(),
             refused,
+            address,
+            stop,
+            accepting: Some(accepting),
         }
     }
 }
@@ -243,7 +273,7 @@ impl RefusingServer {
 fn relay(
     mut client: &TcpStream,
     mut server: &TcpStream,
-    refused: &AtomicUsize,
+    refused: &Mutex<Vec<String>>,
 ) -> std::io::Result<()> {
     // The first message has no type byte. A client may first ask for TLS (a
     // message of this code), which the relay could not read: `N`, no.
@@ -254,6 +284,14 @@ fn relay(
         startup = read_body(client)?;
     }
     server.write_all(&message(None, &startup))?;
+    // After the version: names and values in turn, each ended by a zero.
+    let fields: Vec<&[u8]> = startup[4..].split(|b| *b == 0).collect();
+    let database = fields
+        .chunks(2)
+        .find(|field| field[0] == b"database")
+        .map_or(String::new(), |field| {
+            String::from_utf8_lossy(field[1]).into_owned()
+        });
     let (mut answers, mut back) = (server.try_clone()?, client.try_clone()?);
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut answers, &mut back);
@@ -263,9 +301,17 @@ fn relay(
         let mut kind = [0];
         client.read_exact(&mut kind)?;
         let body = read_body(client)?;
-        // `Q` is a whole statement; `P` begins one that ends with a sync, `S`.
-        let forced = body.windows(12).any(|part| part == b"WITH (FORCE)");
-        if !(forced && matches!(kind[0], b'P' | b'Q')) {
+        // `Q` is a whole statement. `P` begins one that ends with a sync, `S`,
+        // and has a name before the text. A statement that only writes of a
+        // forced drop, in a string, is none.
+        let text = match kind[0] {
+            b'Q' => body.split(|b| *b == 0).next(),
+            b'P' => body.split(|b| *b == 0).nth(1),
+            _ => None,
+        };
+        let forced = text
+            .is_some_and(|sql| sql.starts_with(b"DROP DATABASE") && sql.ends_with(b"WITH (FORCE)"));
+        if !forced {
             server.write_all(&message(Some(kind[0]), &body))?;
             continue;
         }
@@ -273,7 +319,7 @@ fn relay(
             client.read_exact(&mut kind)?;
             read_body(client)?;
         }
-        refused.fetch_add(1, Ordering::SeqCst);
+        refused.lock().unwrap().push(database.clone());
         // The server waits for a statement, so nothing else writes to the
         // client now: the error, then ready for the next one.
         client.write_all(&message(

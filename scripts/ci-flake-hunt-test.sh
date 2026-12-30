@@ -52,6 +52,11 @@ if [ -n "${FAKE_FAIL:-}" ]; then
     echo "assertion \`left == right\` failed"
     echo "  left: None"
   fi
+  # FAKE_FAIL=tab: what separates the parser's columns and a row's messages.
+  if [ "$FAKE_FAIL" = tab ]; then
+    printf 'thread %s panicked at tests/alpha_test.rs:2:2:\none\ttab and <br> here\n' "'it_works'"
+    printf 'thread %s panicked at tests/alpha_test.rs:3:3:\nthe refusal\n' "'it_works'"
+  fi
   echo "failures:"
   echo "test result: FAILED. 0 passed; 1 failed"
   echo "::endgroup::"
@@ -72,13 +77,14 @@ echo "test it_works ... ok"
 echo "test result: ok. 1 passed; 0 failed"
 echo "::endgroup::"
 EOF
-# psql: logs each -c statement; CREATE fails when FAKE_EXISTS is set.
+# psql: logs each -c statement; CREATE fails when FAKE_EXISTS is set, or from
+# the second one on with FAKE_EXISTS=later.
 cat > "$T/bin/psql" << 'EOF'
 #!/usr/bin/env bash
 while [ $# -gt 0 ]; do
   if [ "$1" = "-c" ]; then
     echo "$2" >> "$FAKE_PSQL_LOG"
-    case "$2" in CREATE*) [ -z "${FAKE_EXISTS:-}" ] || { echo "ERROR: database exists" >&2; exit 1; } ;; esac
+    case "$2" in CREATE*) [ -z "${FAKE_EXISTS:-}" ] || { [ "$FAKE_EXISTS" = later ] && [ "$(grep -c ^CREATE "$FAKE_PSQL_LOG")" = 1 ]; } || { echo "ERROR: database exists" >&2; exit 1; } ;; esac
     shift
   fi
   shift
@@ -169,8 +175,19 @@ row='| alpha_test it_works | 2 of 2 | 2 | 2 | the made up failure<br>called `Res
 check "a panic made on purpose does not hide the failure" 'grep -qF "$row" "$T/purpose.out"'
 check "a message is shown once, and the last one too" 'grep -q "ran)<br>assertion .left == right. failed |$" "$T/purpose.out"'
 check "and no message is run" '[ -z "$(find "$T" -name "*.ran")" ]'
+hunt tab FAKE_FAIL=tab -- --runs 1 --shard 1
+check "a tab and a <br> in a message hide nothing after it" 'grep -qF "| 1 of 1 | 1 | 1 | the made up failure<br>one tab and &lt;br> here<br>the refusal |" "$T/tab.out"'
+check "and add no row" '[ "$(grep -c "^| [a-z(]" "$T/tab.out")" = 1 ]'
 hunt err FAKE_ERR=1 -- --runs 1 --shard 1
 check "without a panic the row shows the first line" 'grep -q "| alpha_test it_works | 1 of 1 | 1 | 1 | Error: the first line |" "$T/err.out"'
+
+# A hunt that stops in its second run leaves what the first one found.
+hunt cut FAKE_FAIL=1 FAKE_EXISTS=later -- --runs 2 --shard 1 --out "$T/cut.md"
+rc=$?
+check "a hunt that cannot start its second run fails" '[ "$rc" -eq 1 ]'
+check "its table has the first run's failure" 'grep -q "| alpha_test it_works | 1 of 2 | 1 | 1 | the made up failure |" "$T/cut.md"'
+check "and says how far it came" 'grep -qx "The hunt did not finish: 2 of 4 passes ran." "$T/cut.md"'
+check "which a finished hunt does not" '! grep -q "did not finish" "$T/failing.out" "$T/clean.out"'
 
 # A --keep directory holding an earlier hunt's failing run 2: not counted.
 mkdir -p "$T/keep"

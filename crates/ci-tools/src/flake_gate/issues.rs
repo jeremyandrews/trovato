@@ -341,6 +341,7 @@ pub fn reports(log: &str, run_url: &str, sha: &str) -> Vec<Report> {
 }
 
 /// Opens an issue for each of `items`, or comments on the open one about it.
+/// Tries them all; the error names those that failed.
 pub fn post(items: &[Report], gh: &mut Gh<'_>, out: &mut dyn Write) -> Result<(), String> {
     let w = |out: &mut dyn Write, s: String| writeln!(out, "{s}").map_err(|e| e.to_string());
     // The label, once: an error only says it exists already.
@@ -354,18 +355,20 @@ pub fn post(items: &[Report], gh: &mut Gh<'_>, out: &mut dyn Write) -> Result<()
         "A test the daily flake gate run found failing",
     ]));
     let issues = open_issues(gh)?;
+    // One that GitHub refuses (a locked issue) keeps none of the others back.
+    let mut refused = Vec::new();
     for item in items {
-        if let Some(i) = find_open(&issues, item) {
+        let done = if let Some(i) = find_open(&issues, item) {
             gh(&[
                 "issue".into(),
                 "comment".into(),
                 i.number.to_string(),
                 "--body".into(),
                 item.again.clone(),
-            ])?;
-            w(out, format!("commented on #{} for {}", i.number, item.name))?;
+            ])
+            .map(|_| format!("commented on #{} for {}", i.number, item.name))
         } else {
-            let url = gh(&[
+            gh(&[
                 "issue".into(),
                 "create".into(),
                 "--label".into(),
@@ -374,11 +377,19 @@ pub fn post(items: &[Report], gh: &mut Gh<'_>, out: &mut dyn Write) -> Result<()
                 item.title.clone(),
                 "--body".into(),
                 item.new.clone(),
-            ])?;
-            w(out, format!("opened {} for {}", url.trim(), item.name))?;
+            ])
+            .map(|url| format!("opened {} for {}", url.trim(), item.name))
+        };
+        match done {
+            Ok(line) => w(out, line)?,
+            Err(e) => refused.push(format!("{}: {e}", item.name)),
         }
     }
-    Ok(())
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("not reported: {}", refused.join("; ")))
+    }
 }
 
 /// How the command is called.
