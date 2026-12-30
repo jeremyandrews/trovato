@@ -934,7 +934,8 @@ expect "raises: no budgets file" 1 env BUDGETS_REPO="$BR" "$ROOT/scripts/ci-chec
 # An origin with `main` two commits past a branch, and the merge commit GitHub
 # makes of them; each case a clone of one commit, as CI checks out.
 CO="$WORK/origin"; mkdir -p "$CO/scripts"
-cp "$ROOT/scripts/ci-changed-files.sh" "$CO/scripts/"
+cp "$ROOT/scripts/ci-changed-files.sh" "$ROOT/scripts/ci-check-budget-raises.sh" "$CO/scripts/"
+mkdir "$CO/.config"; echo "target 150" > "$CO/.config/ci-budgets.txt"
 g() { git -C "$CO" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false "$@"; }
 g init -q -b main; g config uploadpack.allowAnySHA1InWant true; g config uploadpack.allowFilter true
 echo 1 > "$CO/kept"; echo 1 > "$CO/theirs"; g add .; g commit -q -m base
@@ -949,6 +950,18 @@ listed() { # listed <name> <wanted, space separated> <variable>...
 }
 clone pull; listed "a pull request's are its own, not main's" "kept ours" GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/1/merge
 clone topic; listed "a dispatched run's are its branch's" "kept ours" GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/topic
+# The checkout of the Format job, where an earlier step fetched main's tip.
+git -C "$WORK/clone" fetch -q --no-tags --depth=1 origin main
+listed "and after an earlier step fetched main" "kept ours" GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/topic
+# The guard without a base finds it itself, in such a checkout too.
+for event in "workflow_dispatch refs/heads/topic topic" "pull_request refs/pull/1/merge pull"; do
+  set -- $event; clone "$3"
+  own() { env GITHUB_EVENT_NAME="$1" GITHUB_REF="$2" "$WORK/clone/scripts/ci-check-budget-raises.sh"; }
+  expect "raises: the numbers of the base, on $1" 0 own "$1" "$2"
+  echo "target 151" > "$WORK/clone/.config/ci-budgets.txt"
+  expect "raises: a raised one, on $1" 1 own "$1" "$2"
+  if grep -qF "target raised from 150 to 151" "$WORK/out"; then pass "raises: against the base's number"; else fail "raises: against the base's number"; fi
+done
 clone main; listed "a push to main has none" "" GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main
 clone topic; expect "changed files: a pull request's checkout that is no merge fails" 1 env GITHUB_EVENT_NAME=pull_request "$WORK/clone/scripts/ci-changed-files.sh"
 clone pull; git -C "$WORK/clone" remote set-url origin "file://$WORK/gone"

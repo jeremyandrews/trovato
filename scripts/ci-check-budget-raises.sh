@@ -23,10 +23,14 @@ FILE=.config/ci-budgets.txt
 say() { echo "::error::ci-check-budget-raises.sh: $*" >&2; exit 2; }
 
 base=${1:-}
-[ -n "$base" ] || base=$("$ROOT/scripts/ci-changed-files.sh" --base) || say "no base to compare with"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-git -C "$ROOT" show "$base:$FILE" > "$TMP/before" 2> "$TMP/err" || say "cannot read $FILE at $base: $(cat "$TMP/err")"
+if [ -n "$base" ]; then
+  git -C "$ROOT" show "$base:$FILE" > "$TMP/before" 2> "$TMP/err" || say "cannot read $FILE at $base: $(cat "$TMP/err")"
+else
+  base="the base"
+  "$ROOT/scripts/ci-changed-files.sh" --show "$FILE" > "$TMP/before" || say "cannot read $FILE at the base"
+fi
 [ -s "$TMP/before" ] || say "$FILE is empty at $base"
 [ -s "$ROOT/$FILE" ] || say "$FILE is missing or empty"
 

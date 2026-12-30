@@ -64,7 +64,10 @@ entry() {
 : > "$WORK/runs"
 if [ -d "$samples" ]; then ls "$samples" > "$WORK/recent"; else : > "$WORK/recent"; fi
 # A recent run that cannot be read is a broken report, not one to pass over.
-while read -r id; do echo "$id $samples/$id"; done < "$WORK/recent" | xargs -P 4 -n 2 "$WORK/measure"
+# GNU xargs runs its command once on empty input, so it is not given any.
+if [ -s "$WORK/recent" ]; then
+  while read -r id; do echo "$id $samples/$id"; done < "$WORK/recent" | xargs -P 4 -n 2 "$WORK/measure"
+fi
 while read -r id; do entry "$id" recent; done < "$WORK/recent"
 
 over=$(tool --over)
@@ -77,7 +80,7 @@ if [ -n "$over" ]; then
     { d = substr($2, 1, 10) }
     ($1 in skip) || (d in seen) { next }
     { seen[d] = 1; if (++n <= 30) print $1 }' "$WORK/list" > "$WORK/older"
-  xargs -P 4 -n 1 "$WORK/fetch" < "$WORK/older"
+  if [ -s "$WORK/older" ]; then xargs -P 4 -n 1 "$WORK/fetch" < "$WORK/older"; fi
   while read -r id; do entry "$id" kept; done < "$WORK/older"
 fi
 
