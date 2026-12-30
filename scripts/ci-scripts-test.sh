@@ -42,6 +42,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/case-groups.sh"
 WORK=$(mktemp -d)
 FAILS=0
+# shellcheck disable=SC2034 # case-groups.sh reads it
 TIMES="${1:-}"
 trap finish EXIT
 # bash 3.2 runs no EXIT trap when a signal ends it.
@@ -3598,6 +3599,14 @@ expect "shared files: no shared file changed, nothing built or run" 0 grep -q 'n
 expect "shared files: no shared file changed, no skip line" 1 grep -q 'shared files check .* skipped' "$WORK/sf.out"
 }
 
+# The hanging group of the small runner below leaves a process outside its tree.
+last_stopped() {
+  local p
+  for p in $(cat "$1"/groups/state/*.pid 2> /dev/null); do
+    case "$(ps -o args= -p "$p" 2> /dev/null)" in ("sleep 62"*) kill -KILL "$p" 2> /dev/null || true ;; esac
+  done
+}
+
 last_cases() {
 # ── case-groups.sh (B575bc) ─────────────────────────────────────────────────
 # The runner of this script's own groups, driven by a small one: a failed case
@@ -3715,7 +3724,7 @@ if grep -q '^::warning .*They took 201 s' "$WORK/out"; then pass "slow warning: 
 unit_scripts=$(sed -n 's|^          \./scripts/\([a-z0-9-]*-test\.sh\)$|\1|p' "$ROOT/.github/workflows/ci.yml" | sort)
 mac_scripts=$(grep -oE '[a-z0-9-]+-test\.sh' "$ROOT/scripts/ci-bash32-tests.sh" | sort -u)
 if [ -n "$unit_scripts" ] && [ "$unit_scripts" = "$mac_scripts" ]; then pass "macOS bash: the job runs every test script Linux runs"
-else fail "macOS bash: the job runs every test script Linux runs"; printf '     Linux: %s\n     macOS: %s\n' "$(echo $unit_scripts)" "$(echo $mac_scripts)"; fi
+else fail "macOS bash: the job runs every test script Linux runs"; printf '     Linux: %s\n     macOS: %s\n' "$(tr "\n" " " <<< "$unit_scripts")" "$(tr "\n" " " <<< "$mac_scripts")"; fi
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 

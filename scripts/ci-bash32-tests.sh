@@ -61,6 +61,7 @@ MAIN=""
 collect
 
 echo
+# shellcheck disable=SC2031 # the subshell of a group counts its own
 echo "the test scripts took $SECONDS s; each group's own seconds, the slowest first:"
 sort -k2,2 -rn "$STEP_TIMES" | sed 's/^/  /'
 if [ "$FAILS" -ne 0 ]; then
