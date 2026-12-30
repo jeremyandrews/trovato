@@ -2,7 +2,7 @@
 use super::linked_accounts;
 use crate::external_identity as protocol;
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Router,
@@ -603,7 +603,7 @@ pub(crate) const ACCOUNT_ROUTES: &[AccountRoute] = &[
     AccountRoute {
         path: "/user/linked-accounts",
         param: Param::Any,
-        methods: || get(linked_accounts::page).post(linked_accounts::change),
+        methods: || get(linked_accounts::page).post(linked_accounts::change.erased()),
     },
     AccountRoute {
         path: "/user/external/{provider}/start",

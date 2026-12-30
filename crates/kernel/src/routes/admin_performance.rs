@@ -12,7 +12,7 @@
 //! forms pipeline, so it needs the page's single use token.
 
 use super::flash;
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
@@ -41,7 +41,7 @@ pub const CLEARED: &str = "Caches cleared.";
 const MAX_PURGE_TAGS: usize = 500;
 
 pub fn router() -> Router<AppState> {
-    Router::new().route(PATH, get(performance_page).post(handle_post))
+    Router::new().route(PATH, get(performance_page).post(handle_post.erased()))
 }
 
 /// The Clear all caches form, through the forms pipeline.

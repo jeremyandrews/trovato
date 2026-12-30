@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Form, Router};
@@ -80,7 +80,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/reports/mail", get(network_list))
         .route(
             "/admin/reports/mail/suppressions",
-            get(suppression_list).post(suppress_address),
+            get(suppression_list).post(suppress_address.erased()),
         )
         .route(
             "/admin/reports/mail/suppressions/remove",

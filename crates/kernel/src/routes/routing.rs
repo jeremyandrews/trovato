@@ -30,7 +30,7 @@ impl<S> Clone for Erased<S> {
 }
 
 /// Marks [`Erased`]'s implementation apart from axum's, which are for functions.
-struct ByErasure;
+pub struct ByErasure;
 
 impl<S: Send + Sync + 'static> Handler<ByErasure, S> for Erased<S> {
     type Future = Answer;
@@ -69,4 +69,23 @@ where
     S: Clone + Send + Sync + 'static,
 {
     axum::routing::post(erase(handler))
+}
+
+/// What [`get`] and [`post`] do to their handler, for one that is chained:
+/// `get(list).post(save.erased())`. The chained methods are axum's own, and
+/// compile their layers for each handler's type unless it is erased first.
+pub trait Erase<T, S>: Handler<T, S, Future = Answer> {
+    /// This handler with its type erased.
+    fn erased(self) -> impl Handler<ByErasure, S>;
+}
+
+impl<H, T, S> Erase<T, S> for H
+where
+    H: Handler<T, S, Future = Answer>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    fn erased(self) -> impl Handler<ByErasure, S> {
+        erase(self)
+    }
 }

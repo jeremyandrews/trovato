@@ -1,6 +1,6 @@
 //! Admin routes for user, role, and permission management.
 
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
@@ -3272,7 +3272,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] =
     &[super::account::AccountRoute {
         path: "/user/{id}/cancel",
         param: super::account::Param::Uuid,
-        methods: || get(cancel_form_page).post(cancel_submit),
+        methods: || get(cancel_form_page).post(cancel_submit.erased()),
     }];
 
 /// Build the router for admin user, role, and permission routes.
@@ -3281,19 +3281,19 @@ pub fn router() -> Router<AppState> {
         .route("/admin/people", get(list_users))
         .route(
             "/admin/people/add",
-            get(add_user_form).post(add_user_submit),
+            get(add_user_form).post(add_user_submit.erased()),
         )
         .route(
             "/admin/people/{id}/edit",
-            get(edit_user_form).post(edit_user_submit),
+            get(edit_user_form).post(edit_user_submit.erased()),
         )
         .route(
             "/admin/people/{id}/delete",
-            get(delete_user_form).post(delete_user),
+            get(delete_user_form).post(delete_user.erased()),
         )
         .route(
             "/admin/people/{id}/cancel",
-            get(cancel_form).post(cancel_submit),
+            get(cancel_form).post(cancel_submit.erased()),
         )
         .route("/admin/people/{id}/unlock", post(unlock_user))
         .route(
@@ -3307,19 +3307,19 @@ pub fn router() -> Router<AppState> {
         .route("/admin/people/roles", get(list_roles))
         .route(
             "/admin/people/roles/add",
-            get(add_role_form).post(add_role_submit),
+            get(add_role_form).post(add_role_submit.erased()),
         )
         .route(
             "/admin/people/roles/{id}/edit",
-            get(edit_role_form).post(edit_role_submit),
+            get(edit_role_form).post(edit_role_submit.erased()),
         )
         .route(
             "/admin/people/roles/{id}/delete",
-            get(delete_role_form).post(delete_role),
+            get(delete_role_form).post(delete_role.erased()),
         )
         .route(
             "/admin/people/permissions",
-            get(permissions_matrix).post(save_permissions),
+            get(permissions_matrix).post(save_permissions.erased()),
         )
 }
 

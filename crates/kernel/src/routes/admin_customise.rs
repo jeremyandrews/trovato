@@ -8,7 +8,7 @@
 //! `admin_theme_images`' form, drawn here and posted to its own route.
 
 use crate::content::submission::PostedForm;
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -55,7 +55,7 @@ pub fn router() -> Router<AppState> {
         .route(&format!("{BASE}/use"), post(use_theme))
         .route(
             &format!("{BASE}/customise"),
-            get(customise).post(customise_submit),
+            get(customise).post(customise_submit.erased()),
         )
         .route(&format!("{BASE}/customise/accent"), get(accent_fragment))
         .route(&format!("{BASE}/preview"), post(preview))

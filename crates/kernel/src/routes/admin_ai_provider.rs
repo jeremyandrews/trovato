@@ -5,7 +5,7 @@
 //! list's Test buttons belong to.
 
 use super::flash;
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::response::{IntoResponse, Json, Redirect, Response};
 use axum::{Form, Router};
@@ -1181,15 +1181,15 @@ pub fn router() -> Router<AppState> {
         .route(BASE, get(list_providers))
         .route(
             "/admin/system/ai-providers/add",
-            get(add_provider_form).post(add_provider_submit),
+            get(add_provider_form).post(add_provider_submit.erased()),
         )
         .route(
             "/admin/system/ai-providers/{id}/edit",
-            get(edit_provider_form).post(edit_provider_submit),
+            get(edit_provider_form).post(edit_provider_submit.erased()),
         )
         .route(
             "/admin/system/ai-providers/{id}/delete",
-            get(delete_provider_form).post(delete_provider),
+            get(delete_provider_form).post(delete_provider.erased()),
         )
         .route("/admin/system/ai-providers/{id}/test", post(test_provider))
         .route("/admin/system/ai-providers/defaults", post(save_defaults))

@@ -15,7 +15,7 @@
 use super::flash;
 use std::collections::HashMap;
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
@@ -759,7 +759,10 @@ async fn save_assistant_config(
 
 /// Build the assistant admin route.
 pub fn router() -> Router<AppState> {
-    Router::new().route(PATH, get(assistant_config_page).post(save_assistant_config))
+    Router::new().route(
+        PATH,
+        get(assistant_config_page).post(save_assistant_config.erased()),
+    )
 }
 
 #[cfg(test)]

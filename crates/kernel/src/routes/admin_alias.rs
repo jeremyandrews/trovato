@@ -4,7 +4,7 @@
 //! (`routes::admin_form`): the add and edit form, and the confirmation that
 //! deletes an alias.
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form as PostedBody, Router};
@@ -518,14 +518,14 @@ pub fn router() -> Router<AppState> {
         .route("/admin/structure/aliases", get(list_aliases))
         .route(
             "/admin/structure/aliases/add",
-            get(add_alias_form).post(add_alias_submit),
+            get(add_alias_form).post(add_alias_submit.erased()),
         )
         .route(
             "/admin/structure/aliases/{id}/edit",
-            get(edit_alias_form).post(edit_alias_submit),
+            get(edit_alias_form).post(edit_alias_submit.erased()),
         )
         .route(
             "/admin/structure/aliases/{id}/delete",
-            get(delete_alias_form).post(delete_alias),
+            get(delete_alias_form).post(delete_alias.erased()),
         )
 }

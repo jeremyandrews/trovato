@@ -3,7 +3,7 @@
 //! The configuration form goes through `FormService` (B83c).
 
 use super::flash;
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
@@ -572,5 +572,5 @@ async fn save_chat_config(
 
 /// Build the AI chat admin routes.
 pub fn router() -> Router<AppState> {
-    Router::new().route(PATH, get(chat_config_page).post(save_chat_config))
+    Router::new().route(PATH, get(chat_config_page).post(save_chat_config.erased()))
 }

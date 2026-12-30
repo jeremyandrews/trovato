@@ -15,7 +15,7 @@
 //! through the forms pipeline.
 
 use super::flash;
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
@@ -87,15 +87,18 @@ pub const PREDEFINED_LANGUAGES: &[(&str, &str, &str)] = &[
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route(BASE, get(list_languages).post(save_settings))
-        .route(&format!("{BASE}/add"), get(add_form).post(add_submit))
+        .route(BASE, get(list_languages).post(save_settings.erased()))
+        .route(
+            &format!("{BASE}/add"),
+            get(add_form).post(add_submit.erased()),
+        )
         .route(
             &format!("{BASE}/{{code}}/edit"),
-            get(edit_form).post(edit_submit),
+            get(edit_form).post(edit_submit.erased()),
         )
         .route(
             &format!("{BASE}/{{code}}/delete"),
-            get(delete_form).post(delete_submit),
+            get(delete_form).post(delete_submit.erased()),
         )
 }
 

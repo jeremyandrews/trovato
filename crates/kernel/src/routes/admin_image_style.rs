@@ -12,7 +12,7 @@
 //! address names the new version and a page cached with the old one is
 //! redirected to it.
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::Form as PostedBody;
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -69,27 +69,27 @@ pub fn router() -> Router<AppState> {
         .route(&format!("{BASE}/preview"), get(preview))
         .route(
             &format!("{BASE}/add"),
-            get(add_style_form).post(add_style_submit),
+            get(add_style_form).post(add_style_submit.erased()),
         )
         .route(
             &format!("{BASE}/{{name}}/edit"),
-            get(edit_style_form).post(edit_style_submit),
+            get(edit_style_form).post(edit_style_submit.erased()),
         )
         .route(
             &format!("{BASE}/{{name}}/delete"),
-            get(delete_style_form).post(delete_style_submit),
+            get(delete_style_form).post(delete_style_submit.erased()),
         )
         .route(
             &format!("{BASE}/sets/add"),
-            get(add_set_form).post(add_set_submit),
+            get(add_set_form).post(add_set_submit.erased()),
         )
         .route(
             &format!("{BASE}/sets/{{name}}/edit"),
-            get(edit_set_form).post(edit_set_submit),
+            get(edit_set_form).post(edit_set_submit.erased()),
         )
         .route(
             &format!("{BASE}/sets/{{name}}/delete"),
-            get(delete_set_form).post(delete_set_submit),
+            get(delete_set_form).post(delete_set_submit.erased()),
         )
 }
 

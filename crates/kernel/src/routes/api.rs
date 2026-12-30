@@ -21,7 +21,6 @@ use axum::{
     Router,
     body::Body,
     extract::State,
-    handler::Handler,
     http::{HeaderValue, Method, Request},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -29,6 +28,7 @@ use axum::{
 };
 
 use super::route_metadata::{ParamMeta, RouteMetadata};
+use crate::routes::routing::Erase;
 use crate::state::AppState;
 
 /// The prefix every kernel JSON endpoint is served under.
@@ -166,37 +166,57 @@ impl ApiRoutes {
     /// `GET` `path` (relative to [`PREFIX`]).
     pub fn get<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::GET, path, on(MethodFilter::GET, handler), doc)
+        self.route(
+            Method::GET,
+            path,
+            on(MethodFilter::GET, handler.erased()),
+            doc,
+        )
     }
 
     /// `POST` `path` (relative to [`PREFIX`]).
     pub fn post<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::POST, path, on(MethodFilter::POST, handler), doc)
+        self.route(
+            Method::POST,
+            path,
+            on(MethodFilter::POST, handler.erased()),
+            doc,
+        )
     }
 
     /// `PUT` `path` (relative to [`PREFIX`]).
     pub fn put<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::PUT, path, on(MethodFilter::PUT, handler), doc)
+        self.route(
+            Method::PUT,
+            path,
+            on(MethodFilter::PUT, handler.erased()),
+            doc,
+        )
     }
 
     /// `DELETE` `path` (relative to [`PREFIX`]).
     pub fn delete<H, T>(self, path: &str, handler: H, doc: Doc) -> Self
     where
-        H: Handler<T, AppState>,
+        H: Erase<T, AppState>,
         T: 'static,
     {
-        self.route(Method::DELETE, path, on(MethodFilter::DELETE, handler), doc)
+        self.route(
+            Method::DELETE,
+            path,
+            on(MethodFilter::DELETE, handler.erased()),
+            doc,
+        )
     }
 
     /// A route whose method router is built by the caller, for one that

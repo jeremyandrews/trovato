@@ -61,7 +61,7 @@
 //! A site with no active administrator cannot be administered back into having one.
 //! The refusal is explicit, and audited.
 
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -777,7 +777,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/delete/confirm",
         param: super::account::Param::Any,
-        methods: || get(delete_confirm_form).post(delete_confirm_submit),
+        methods: || get(delete_confirm_form).post(delete_confirm_submit.erased()),
     },
 ];
 

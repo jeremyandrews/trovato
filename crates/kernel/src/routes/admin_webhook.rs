@@ -16,7 +16,7 @@
 //! and shown once, on the page after an add or a rotation, through the
 //! session. It is never rendered again, logged or audited.
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form as PostedBody, Router};
@@ -878,17 +878,17 @@ async fn redeliver(
 
 /// The webhook admin routes.
 pub fn router() -> Router<AppState> {
-    use axum::routing::post;
+    use crate::routes::routing::post;
     Router::new()
         .route(BASE, get(list_webhooks))
-        .route("/admin/config/webhooks/add", get(add_form).post(add_submit))
+        .route("/admin/config/webhooks/add", get(add_form).post(add_submit.erased()))
         .route(
             "/admin/config/webhooks/{id}/edit",
-            get(edit_form).post(edit_submit),
+            get(edit_form).post(edit_submit.erased()),
         )
         .route(
             "/admin/config/webhooks/{id}/delete",
-            get(delete_confirm).post(delete_submit),
+            get(delete_confirm).post(delete_submit.erased()),
         )
         .route("/admin/config/webhooks/{id}/rotate", post(rotate))
         .route("/admin/config/webhooks/{id}/test", post(send_test))

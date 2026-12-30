@@ -115,11 +115,16 @@ impl PluginMailTransport {
         tracing::warn!(plugin = %self.plugin, "mail transport plugin {what}");
         TransportError::temporary(format!("plugin {} {what}", self.plugin))
     }
-}
 
-#[async_trait]
-impl MailTransport for PluginMailTransport {
-    async fn send(&self, mail: &OutgoingMail) -> Result<(), TransportError> {
+    /// What `send` does.
+    fn send_shallow<'a>(
+        &'a self,
+        mail: &'a OutgoingMail,
+    ) -> crate::shallow::Shallow<'a, Result<(), TransportError>> {
+        crate::shallow::shallow(self.send_boxed(mail))
+    }
+
+    async fn send_boxed(&self, mail: &OutgoingMail) -> Result<(), TransportError> {
         let input = serde_json::to_string(&slot_request(mail))
             .map_err(|e| TransportError::permanent(format!("cannot encode the message: {e}")))?;
         let cap = trovato_sdk::abi::PLUGIN_IO_MAX_BYTES;
@@ -156,6 +161,22 @@ impl MailTransport for PluginMailTransport {
             ))),
             Err(CircuitBreakerError::ServiceError(e)) => Err(e),
         }
+    }
+}
+
+#[async_trait]
+impl MailTransport for PluginMailTransport {
+    // Not an `async fn`: see `crate::shallow`.
+    fn send<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mail: &'life1 OutgoingMail,
+    ) -> crate::shallow::Shallow<'async_trait, Result<(), TransportError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.send_shallow(mail)
     }
 
     fn breaker_state(&self) -> Option<&'static str> {

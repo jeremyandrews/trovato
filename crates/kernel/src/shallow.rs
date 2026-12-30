@@ -14,6 +14,13 @@
 //! The functions that go through [`shallow`] are the ones that many routes reach
 //! and that reach far themselves: each is a short `async fn` that awaits its
 //! own body, `<name>_boxed`. One call costs one allocation.
+//!
+//! A method of an `#[async_trait]` impl has it worst. Its lifetimes carry bounds,
+//! so rustc keeps no answer from outside the method and walks all that `self`
+//! holds again, for the item service that is every service there is. Where that
+//! costs a second, the impl has the method in the form the macro would give it,
+//! with no `async` block of its own: it hands on the [`Shallow`] of a plain
+//! function.
 
 use std::future::Future;
 use std::pin::Pin;

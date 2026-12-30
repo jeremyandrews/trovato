@@ -6,7 +6,7 @@
 //! confirmation, and the search settings page's forms.
 
 use super::flash;
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Json, Router};
@@ -4108,25 +4108,25 @@ pub fn router() -> Router<AppState> {
         .route("/admin/structure/types", get(list_content_types))
         .route(
             "/admin/structure/types/add",
-            get(add_content_type_form).post(add_content_type_submit),
+            get(add_content_type_form).post(add_content_type_submit.erased()),
         )
         .route(
             "/admin/structure/types/{type}/edit",
-            get(edit_content_type_form).post(edit_content_type_submit),
+            get(edit_content_type_form).post(edit_content_type_submit.erased()),
         )
         .route("/admin/structure/types/{type}/fields", get(manage_fields))
         .route("/admin/structure/types/{type}/fields/add", post(add_field))
         .route(
             "/admin/structure/types/{type}/fields/{field}/edit",
-            get(edit_field_form).post(edit_field_submit),
+            get(edit_field_form).post(edit_field_submit.erased()),
         )
         .route(
             "/admin/structure/types/{type}/fields/{field}/delete",
-            get(delete_field_form).post(delete_field_submit),
+            get(delete_field_form).post(delete_field_submit.erased()),
         )
         .route(
             "/admin/structure/types/{type}/search",
-            get(manage_search_config).post(save_search_switches),
+            get(manage_search_config).post(save_search_switches.erased()),
         )
         .route(
             "/admin/structure/types/{type}/search/add",
@@ -4134,7 +4134,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/admin/structure/types/{type}/search/{field}/delete",
-            get(remove_search_config_form).post(remove_search_config),
+            get(remove_search_config_form).post(remove_search_config.erased()),
         )
         .route(
             "/admin/structure/types/{type}/search/reindex",

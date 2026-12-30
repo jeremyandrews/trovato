@@ -3,7 +3,7 @@
 //! Every form here (the query editor, the listing's clone buttons, delete)
 //! is built and checked through `FormService` (`routes::admin_form`).
 
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
@@ -1373,13 +1373,16 @@ fn is_valid_query_id(id: &str) -> bool {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(BASE, get(list_queries))
-        .route("/admin/gather/create", get(create_form).post(create_submit))
+        .route(
+            "/admin/gather/create",
+            get(create_form).post(create_submit.erased()),
+        )
         .route("/admin/gather/{id}/edit", get(edit_form))
         .route("/admin/gather/{id}/save", post(save_submit))
         .route("/admin/gather/{id}/clone", post(clone_query))
         .route(
             "/admin/gather/{id}/delete",
-            get(delete_form).post(delete_query),
+            get(delete_form).post(delete_query.erased()),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }

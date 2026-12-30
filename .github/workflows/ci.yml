@@ -631,7 +631,9 @@ jobs:
       #
       # `--long=31`: each bundle links its own copy of the kernel, and only a
       # window of 2 GB sees the copies as copies. Every job that unpacks this
-      # needs the same flag (docs/testing-ci.md, "The hand over").
+      # needs the same flag. The two `ldm` settings keep the table of what was
+      # seen at 8 MB: with zstd's own 128 MB the self hosted runner packed for
+      # 55 s, not 9 (docs/testing-ci.md, "The hand over").
       - name: Pack the tests
         working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         run: |
@@ -642,7 +644,7 @@ jobs:
             awk '$1 == "bundle" || $1 == "bin" { print $2 } $1 == "test" { print $4 }' "$m" | sed "s|^$PWD/||"
             ls plugins/*/*.wasm plugins/ritrovo_importer/BUILT_FROM
           } > "$RUNNER_TEMP/prebuilt-files"
-          tar -cf - -T "$RUNNER_TEMP/prebuilt-files" | zstd -T0 -6 --long=31 -q -o "$RUNNER_TEMP/prebuilt-tests.tar.zst"
+          tar -cf - -T "$RUNNER_TEMP/prebuilt-files" | zstd -T0 -3 --long=31 --zstd=ldmHashLog=20,ldmHashRateLog=11 -q -o "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           echo "packed $(wc -l < "$RUNNER_TEMP/prebuilt-files") files: $(du -sh "$RUNNER_TEMP/prebuilt-tests.tar.zst" | cut -f1) compressed, $(xargs du -cb < "$RUNNER_TEMP/prebuilt-files" | tail -1 | cut -f1) bytes before"
           df -h /
 

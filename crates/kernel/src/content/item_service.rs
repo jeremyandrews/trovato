@@ -91,10 +91,16 @@ struct SearchPluginJudge {
 
 #[async_trait::async_trait]
 impl crate::search::PluginJudge for SearchPluginJudge {
-    async fn judge(&self, rows: Vec<crate::search::RegionRow>) -> crate::search::PluginCorrection {
-        self.items
-            .search_plugin_correction(rows, &self.viewer)
-            .await
+    // Not an `async fn`: see `crate::shallow`.
+    fn judge<'life0, 'async_trait>(
+        &'life0 self,
+        rows: Vec<crate::search::RegionRow>,
+    ) -> crate::shallow::Shallow<'async_trait, crate::search::PluginCorrection>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.items.search_plugin_correction(rows, &self.viewer)
     }
 }
 
@@ -1416,7 +1422,7 @@ impl ItemService {
         self.dispatch_write_tap_for(
             Self::written(input),
             tap,
-            |_| Some(std::borrow::Cow::Borrowed(input)),
+            &|_| Some(std::borrow::Cow::Borrowed(input)),
             user,
         )
         .await
@@ -1468,7 +1474,7 @@ impl ItemService {
         self.dispatch_write_tap_for(
             written,
             tap,
-            |plugin| super::item_taps::payload_for(plugin, &kind, json),
+            &|plugin| super::item_taps::payload_for(plugin, &kind, json),
             user,
         )
         .await
@@ -1518,9 +1524,9 @@ impl ItemService {
         &self,
         written: Option<Uuid>,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
-        + Send
-        + Sync,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
         user: &UserContext,
     ) -> Vec<TapResult> {
         crate::shallow::shallow(self.dispatch_write_tap_for_boxed(written, tap, input_for, user))
@@ -1532,9 +1538,9 @@ impl ItemService {
         &self,
         written: Option<Uuid>,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
-        + Send
-        + Sync,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1575,9 +1581,9 @@ impl ItemService {
     async fn run_write_tap<'a>(
         &self,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
-        + Send
-        + Sync,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1764,7 +1770,7 @@ impl ItemService {
             self.dispatch_write_tap_for(
                 None,
                 "tap_item_presave",
-                |plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
+                &|plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
                 user,
             )
             .await
@@ -6590,7 +6596,16 @@ impl ItemService {
     /// once with the plugins' answers and once without (B401). A row that
     /// cannot be decided counts as denied: a list of filter options drawn
     /// from these rows (B436) has no later check of its own.
-    async fn search_plugin_correction(
+    fn search_plugin_correction<'a>(
+        &'a self,
+        rows: Vec<crate::search::RegionRow>,
+        viewer: &'a UserContext,
+    ) -> crate::shallow::Shallow<'a, crate::search::PluginCorrection> {
+        crate::shallow::shallow(self.search_plugin_correction_boxed(rows, viewer))
+    }
+
+    /// [`search_plugin_correction`]'s body, boxed by it (`crate::shallow`).
+    async fn search_plugin_correction_boxed(
         &self,
         rows: Vec<crate::search::RegionRow>,
         viewer: &UserContext,

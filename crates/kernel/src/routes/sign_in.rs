@@ -29,7 +29,7 @@
 //! `tap_user_login`) and `auth.login_succeeded` sent only once the session
 //! exists.
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::Router;
 use axum::extract::{Form as Posted, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -1109,7 +1109,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] =
     &[super::account::AccountRoute {
         path: "/user/login/verify",
         param: super::account::Param::Any,
-        methods: || get(page).post(verify),
+        methods: || get(page).post(verify.erased()),
     }];
 
 /// The code page's router.

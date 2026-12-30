@@ -1197,7 +1197,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/passkeys",
         param: super::account::Param::Any,
-        methods: || axum::routing::get(passkeys_page),
+        methods: || crate::routes::routing::get(passkeys_page),
     },
     super::account::AccountRoute {
         path: "/user/webauthn/register/start",

@@ -16,7 +16,7 @@
 use super::flash;
 use std::collections::HashMap;
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Router};
@@ -82,15 +82,15 @@ pub fn router() -> Router<AppState> {
         .route(PATH, get(list_timers))
         .route(
             "/admin/reports/timers/settings",
-            get(settings_form).post(save_settings),
+            get(settings_form).post(save_settings.erased()),
         )
         .route(
             "/admin/reports/timers/{id}/edit",
-            get(edit_form).post(edit_submit),
+            get(edit_form).post(edit_submit.erased()),
         )
         .route(
             "/admin/reports/timers/{id}/{action}",
-            get(cancel_form).post(row_action),
+            get(cancel_form).post(row_action.erased()),
         )
 }
 

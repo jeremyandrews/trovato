@@ -7,7 +7,7 @@
 //! Every route takes `administer themes`; the form goes through `FormService`.
 
 use super::flash;
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -39,7 +39,7 @@ const FORM_ID: &str = "appearance_form";
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route(BASE, get(appearance).post(appearance_submit))
+        .route(BASE, get(appearance).post(appearance_submit.erased()))
         .route(&format!("{BASE}/{{theme}}/screenshot"), get(screenshot))
 }
 

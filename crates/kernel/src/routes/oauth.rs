@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::body::Bytes;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Extension, Query, State};
@@ -64,7 +64,7 @@ pub fn router() -> Router<AppState> {
         .route(RESOURCE_METADATA_AT_PATH, get(resource_metadata))
         .route(SERVER_METADATA, get(server_metadata))
         .route("/oauth/register", post(register))
-        .route("/oauth/authorize", get(authorize).post(decide))
+        .route("/oauth/authorize", get(authorize).post(decide.erased()))
         .route("/oauth/token", post(token))
         .route("/oauth/revoke", post(revoke))
 }

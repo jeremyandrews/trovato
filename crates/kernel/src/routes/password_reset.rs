@@ -16,7 +16,7 @@
 //! `user_password_reset_request` and `user_password_reset`, are built and
 //! checked through the forms pipeline.
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -611,12 +611,12 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/password-reset",
         param: super::account::Param::Any,
-        methods: || get(request_form).post(request_reset),
+        methods: || get(request_form).post(request_reset.erased()),
     },
     super::account::AccountRoute {
         path: "/user/password-reset/{token}",
         param: super::account::Param::Any,
-        methods: || get(validate_token).post(set_password),
+        methods: || get(validate_token).post(set_password.erased()),
     },
 ];
 

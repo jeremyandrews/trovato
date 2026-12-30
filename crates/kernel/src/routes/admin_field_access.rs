@@ -31,7 +31,7 @@
 //! Rules by role inside a group (the item block of `tap_field_access`) are not
 //! on this screen; a follow up adds a second table for group roles.
 
-use crate::routes::routing::get;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -57,7 +57,10 @@ const FORM_ID: &str = "field_access_form";
 
 /// The routes of the tab.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/admin/structure/types/{type}/access", get(show).post(save))
+    Router::new().route(
+        "/admin/structure/types/{type}/access",
+        get(show).post(save.erased()),
+    )
 }
 
 fn anyone_name(field: &str, op: &str) -> String {

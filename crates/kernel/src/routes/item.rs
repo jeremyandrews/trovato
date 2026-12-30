@@ -2,7 +2,7 @@
 //!
 //! Provides endpoints for viewing, creating, editing, and deleting content items.
 
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::{
     Extension, Form, Json, Router,
     extract::{Path, Query, State},
@@ -437,7 +437,7 @@ pub fn router() -> Router<AppState> {
         .route("/item/{id}/edit", get(edit_item_form))
         .route("/item/{id}/edit", post(update_item))
         // Delete item: a confirmation page, then the POST it sends
-        .route("/item/{id}/delete", get(delete_item_page).post(delete_item))
+        .route("/item/{id}/delete", get(delete_item_page).post(delete_item.erased()))
         // Revision history
         .route("/item/{id}/revisions", get(list_revisions))
         .route("/item/{id}/revisions/compare", get(compare_revisions))
@@ -446,7 +446,7 @@ pub fn router() -> Router<AppState> {
         .route("/item/{id}/revert/{rev_id}", post(revert_revision))
         .route(
             "/item/{id}/revisions/{rev_id}/delete",
-            get(confirm_delete_revision).post(delete_revision),
+            get(confirm_delete_revision).post(delete_revision.erased()),
         )
 }
 

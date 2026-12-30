@@ -35,7 +35,7 @@
 
 use super::auth::LoginError;
 use super::{flash, sign_in};
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -1266,7 +1266,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/recover",
         param: super::account::Param::Any,
-        methods: || get(recover_page).post(recover_submit),
+        methods: || get(recover_page).post(recover_submit.erased()),
     },
     super::account::AccountRoute {
         path: "/user/recovery-codes/generate",
@@ -1281,7 +1281,7 @@ pub fn router() -> Router<AppState> {
         Router::new()
             .route(
                 "/admin/recovery",
-                get(admin_recovery_page).post(admin_recovery_save),
+                get(admin_recovery_page).post(admin_recovery_save.erased()),
             )
             // Not found where the page does not exist (BG102, `admin_nav::At`).
             .layer(axum::middleware::from_fn(

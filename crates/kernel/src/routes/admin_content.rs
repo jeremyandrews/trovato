@@ -1,7 +1,7 @@
 //! Admin routes for content item management.
 
 use super::flash;
-use crate::routes::routing::{get, post};
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Form, Router};
@@ -2072,19 +2072,19 @@ pub fn router() -> Router<AppState> {
         .route("/admin/content/add", get(select_content_type))
         .route(
             "/admin/content/add/{type}",
-            get(add_content_form).post(add_content_submit),
+            get(add_content_form).post(add_content_submit.erased()),
         )
         .route(
             "/admin/content/{id}/edit",
-            get(edit_content_form).post(edit_content_submit),
+            get(edit_content_form).post(edit_content_submit.erased()),
         )
         .route(
             "/admin/content/{id}/delete",
-            get(delete_content_form).post(delete_content),
+            get(delete_content_form).post(delete_content.erased()),
         )
         .route(
             "/admin/content/{id}/clone",
-            get(clone_content_form).post(clone_content_submit),
+            get(clone_content_form).post(clone_content_submit.erased()),
         )
         .route("/admin/content/bulk", post(bulk_content_action))
 }
