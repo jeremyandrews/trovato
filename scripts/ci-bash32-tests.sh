@@ -56,7 +56,7 @@ other_scripts_cases() {
 
 # On a runner without the pinned toolchain the first cargo command installs it.
 # Nothing may run beside that: with the other scripts starting processes the
-# whole macOS runner froze in it, log and all, in about one job of ten (B575ca).
+# whole macOS runner froze, log and all, in 4 jobs of 32 (B575ca).
 cargo --version > /dev/null
 
 in_background other_scripts
