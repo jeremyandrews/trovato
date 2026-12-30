@@ -755,6 +755,31 @@ pub fn cache_layer_headers(
     write_decision(decide(&input), &facts, response.headers_mut());
 }
 
+/// What the page cache would store of a finished response, from the request's
+/// method and headers: the first half of the layer (`prepare_headers`, on
+/// facts built by the middleware's own `layer_facts`), then the page cache's
+/// store gate (`page_cache::storable`) with the tags the render recorded.
+/// What the differential test against the Lean model of the page cache
+/// (B400s) runs.
+pub async fn page_cache_storable(
+    method: &Method,
+    request_headers: &HeaderMap,
+    settings: &LayerSettings,
+    response: &mut Response,
+    collected: &BTreeSet<String>,
+) -> Option<crate::middleware::page_cache::Storable> {
+    let facts = layer_facts(
+        request_facts_of(method, request_headers),
+        response,
+        settings,
+    );
+    let input = prepare_headers(&facts, response.headers_mut());
+    crate::middleware::page_cache::storable(*method == Method::HEAD, &input, response, || {
+        collected.clone()
+    })
+    .await
+}
+
 /// Fastly and Varnish's `Surrogate-Key` convention separates keys with
 /// whitespace, not commas: a comma is a legal character inside a key there,
 /// so joining with one would merge every tag into a single, unpurgeable key.

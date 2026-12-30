@@ -1744,6 +1744,40 @@ pub fn scoped_subscribers_see_every_callsite() {
     });
 }
 
+/// Install `subscriber` as the binary's global subscriber, while other tests
+/// run statements on other threads, without a callsite being cached as
+/// `never` on the way.
+///
+/// `set_global_default` registers the new dispatcher (`Dispatch::new`), which
+/// raises tracing's maximum level, before it stores it as the global one.
+/// While it is the only dispatcher, tracing-core asks a callsite that first
+/// fires in that gap of the thread's default (`get_default`), which is still
+/// no subscriber, so a concurrent test's statement fixes `never` on
+/// `sqlx::query` and the subscriber sees no statement for the rest of the
+/// run. A dispatcher that enables nothing (its level hint is `OFF`, so the
+/// level stays where it was), registered first and never dropped, makes the
+/// new one the second: tracing-core then asks every registered dispatcher,
+/// the new one among them, from before the level rises.
+///
+/// # Errors
+///
+/// Another global subscriber is already installed.
+pub fn set_global_subscriber<S>(
+    subscriber: S,
+) -> Result<(), tracing::subscriber::SetGlobalDefaultError>
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt;
+    static FIRST: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    FIRST.get_or_init(|| {
+        tracing::Dispatch::new(
+            tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF),
+        )
+    });
+    tracing::subscriber::set_global_default(subscriber)
+}
+
 /// Wait until the cache generations bumped by this test's writes so far have
 /// been seen and cleared.
 ///
