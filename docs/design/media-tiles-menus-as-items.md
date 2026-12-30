@@ -69,8 +69,8 @@ bind this document. Restated for this scope:
    the JSON API, MCP, the page cache, and here also file and derivative
    serving, tile rendering and menu rendering.
 5. **Never build or extend something the plan will throw away.** In
-   particular the file based `/admin/media` page, the two file pickers and
-   `file_reference` are replaced, not extended.
+   particular the file based `/admin/media` page (replaced by BG15h), the two
+   file pickers and `file_reference` are replaced, not extended.
 
 Kind numbers continue BG11a's: 0 content, 1 comment, 2 tag, 3 form
 submission, 4 profile, and here **5 media, 6 tile, 7 menu link**.
@@ -111,14 +111,15 @@ changed or were wrong are marked **changed**.
   permission `access files`) shows permanent `file_managed` rows in a grid
   with a type and name filter and an `OFFSET` pager. `GET
   /api/v1/media/browse` (`crates/kernel/src/routes/api_v1.rs`) lists the same
-  rows, also by `OFFSET`.
+  rows, also by `OFFSET`. Part 7 replaced the page with the media library; the
+  browse API is part 8's.
 - **Changed**: there is a picker, two in fact, both over files:
   `static/js/media-picker.js` (front end) and
   `static/js/admin-media-picker.js` (admin pages, a native `<dialog>` with
   labelled controls), behind the File field widget's "Browse media" button.
   Neither offers media types, allowed types per field, cardinality or a no
   JavaScript path.
-- `/admin/content/media` does not exist (true).
+- `/admin/content/media` does not exist (true). **Built since (BG15h).**
 - `plugins/trovato_media` declares a content type `media` (kind content, with
   `field_file`, `field_alt_text`, `field_caption`, `field_credit`), the four
   per type permissions, a `tap_item_access` granting authors their own
@@ -528,10 +529,9 @@ BG11a's Kind step requires.
   theme for editors who work on the front end; one handler, one list, the same
   permission (`access media overview`; 403 otherwise). This fixes the `/media`
   menu entry of BL-115 with a real route; the plugin's `/media` alias and its
-  `media_browser` gather are removed by the move. `GET /admin/media` keeps
-  serving its file list, reading `file_managed` joined to the media items,
-  until the library lands (BG15h), and answers 301 to `/admin/content/media`
-  from then on.
+  `media_browser` gather are removed by the move. `GET /admin/media`
+  answers 301 to `/admin/content/media` (BG15h). The table leaves out "uses"
+  until BG15j, which builds "used in".
 - **Grid and table**: `?display=grid|table`, remembered per user in
   `admin_preference`. The grid shows thumbnails (the `thumbnail` image style
   for images, an icon per source otherwise); the table shows name, type,
@@ -1652,10 +1652,23 @@ store), BG11u (stages for non content kinds).
    the revision case.
    Waits on: BG15f. Unblocks: BG15h, BG15k.
 
-7. **The media library list (BG15h).**
+7. **The media library list (BG15h).** **Built.** The list is
+   `crates/kernel/src/content/media_library.rs` and its pages
+   `crates/kernel/src/routes/media_library.rs`. Each page is one statement
+   with `LIMIT 51` that the planner reads as a scan of the sort's own index,
+   forwards or backwards (`media_library_test` explains every shape on the
+   real statistics of 20,000 rows of ten sites, not at production scale); a
+   link whose cursor no longer leads anywhere runs a second such statement for
+   the first page. The rows' items follow by primary key, then the files a
+   grid pictures or the authors a table names. Search's own statements ask
+   for content by kind, so the vector of kind 5 changes no search result. Its
+   postings are in `idx_item_listed_search` too, which keeps every kind but
+   translations, so a public search for a word many media hold reads their
+   postings before its kind test drops them; BG15i, which first reads the
+   words, weighs that against the statements that list every kind.
    Scope: `GET /admin/content/media` and `GET /media`; `/admin/media` 301;
    grid and table; the
-   four sorts alone and with one type; keyset pager; kind 5's search vector in
+   five sorts alone and with one type; keyset pager; kind 5's search vector in
    `item_search_vector` and its GIN index; the indexes of its rows in
    [Performance at scale](#performance-at-scale); BL-115's `/media` closed.
    Migration: indexes, `-- no-transaction`.

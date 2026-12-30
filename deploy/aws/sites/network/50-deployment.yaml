@@ -104,12 +104,17 @@ spec:
             preStop:
               exec:
                 command: ["sleep", "5"]
+          # Memory: a server that has worked for a while holds about 660 MB, so the
+          # request is that and a little more; two still fit a t4g.medium (README,
+          # Running a command on a site). The limit leaves it room for a peak. A
+          # trovato command is a kernel of its own and never runs here: it runs
+          # in a work pod (scripts/work-pod.sh), with memory of its own.
           resources:
             requests:
               cpu: 350m
-              memory: 384Mi
+              memory: 768Mi
             limits:
-              memory: 1Gi
+              memory: 1536Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -416,7 +416,7 @@ async fn kinds(app: &'static TestApp) -> Vec<Kind> {
             ]),
             told: true,
             deletes: strings(&["delete any media"]),
-            under: "/admin/media".to_string(),
+            under: "/admin/content/media".to_string(),
             edited_at: format!("/admin/content/{photo}/edit"),
         },
         Kind {
@@ -657,11 +657,12 @@ fn each_kind_leads_to_its_translations() {
                 "access content",
                 "access administration pages",
                 "access files",
+                "access media overview",
                 "edit any media",
             ],
         )
         .await;
-        let library = "/admin/media";
+        let library = "/admin/content/media";
         for path in [
             photo.edited_at.clone(),
             format!("/item/{}/edit", photo.item),
@@ -669,25 +670,32 @@ fn each_kind_leads_to_its_translations() {
             let html = keeper.page(&path).await;
             assert!(html.contains(&tab(photo.item)), "media: {path}");
         }
-        let file: String = sqlx::query_scalar(
-            "SELECT f.filename FROM file_managed f JOIN item i ON f.media_id = i.id WHERE i.id = $1",
-        )
-        .bind(photo.item)
-        .fetch_one(&app.db)
-        .await
-        .unwrap();
-        let library = format!("{library}?q={file}");
+        let created: i64 = sqlx::query_scalar("SELECT created FROM item WHERE id = $1")
+            .bind(photo.item)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        // The library has no words search (a later part adds it): a page of
+        // the newest that starts just after the greatest id of the photo's
+        // second starts at the photo, whatever else the site holds.
+        let library =
+            format!("{library}?sort=newest&after=ffffffff-ffff-ffff-ffff-ffffffffffff.{created}");
         assert!(
             keeper.page(&library).await.contains(&tab(photo.item)),
             "the library"
         );
         let onlooker = Browser::holding(
             app,
-            &["access content", "access files", "translate content"],
+            &[
+                "access content",
+                "access media overview",
+                "translate content",
+            ],
         )
         .await;
         let seen = onlooker.page(&library).await;
-        assert!(seen.contains(&file) && !seen.contains(&tab(photo.item)));
+        let row = format!("id=\"row-{}\"", photo.item);
+        assert!(seen.contains(&row) && !seen.contains(&tab(photo.item)));
 
         // Tiles: the form and the list.
         let builder = Browser::holding(app, &borrowed(&hours.edits)).await;

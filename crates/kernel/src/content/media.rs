@@ -610,6 +610,10 @@ fn type_for<'a>(types: &'a [MediaType], mime: &str) -> Option<&'a MediaType> {
 /// read: `alt`, and what the old type `media` calls it.
 pub(crate) const ALT_FIELDS: [&str; 2] = ["alt", "field_alt_text"];
 
+/// The field that marks a media item's picture decorative: it shows nothing a
+/// reader needs, so its alternative text is empty on purpose.
+pub(crate) const DECORATIVE_FIELD: &str = "decorative";
+
 /// What the media item row `alias` says its picture shows, as SQL: its words;
 /// `''` when it is marked decorative; NULL when nobody has said. An empty text
 /// and NULL are told apart because a screen reader must be. Constant SQL.
@@ -625,6 +629,27 @@ pub(crate) fn alt_sql(alias: &str) -> String {
         "COALESCE({}, CASE WHEN {alias}.fields ->> 'decorative' IN ('true', '1') THEN '' END)",
         words.join(", ")
     )
+}
+
+/// What a media item with the values `fields` says its picture shows, as
+/// [`alt_sql`] reads it from the row.
+pub(crate) fn alt_in(fields: &Value) -> Option<String> {
+    ALT_FIELDS
+        .iter()
+        .filter_map(|field| {
+            let value = &fields[*field];
+            value.get("value").unwrap_or(value).as_str()
+        })
+        .map(|words| words.trim_matches(' '))
+        .find(|words| !words.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let decorative = match &fields[DECORATIVE_FIELD] {
+                Value::String(said) => matches!(said.as_str(), "true" | "1"),
+                said => matches!(said.to_string().as_str(), "true" | "1"),
+            };
+            decorative.then(String::new)
+        })
 }
 
 /// Put what `words`, a translation of a media item whose fields `definitions`
