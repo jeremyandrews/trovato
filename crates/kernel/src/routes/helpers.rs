@@ -90,7 +90,7 @@ async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<(
 /// because `flush` clears it, and the index entry would otherwise outlive the
 /// session. Runs only for a blocked account, never on an ordinary request.
 async fn end_blocked_session(state: &AppState, session: &Session, user_id: Uuid) {
-    crate::shallow::shallow(end_blocked_session_boxed(state, session, user_id)).await
+    crate::shallow::shallow(end_blocked_session_boxed(state, session, user_id)).await;
 }
 
 /// `end_blocked_session`'s body, boxed by it (`crate::shallow`).
@@ -363,7 +363,7 @@ pub async fn inject_site_context_with_sections(
     crate::shallow::shallow(inject_site_context_with_sections_boxed(
         state, session, viewer, context, path, sections, tiles,
     ))
-    .await
+    .await;
 }
 
 /// `inject_site_context_with_sections`'s body, boxed by it (`crate::shallow`).

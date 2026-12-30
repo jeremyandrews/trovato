@@ -39,14 +39,17 @@ while read -r exe; do
   echo "${exe#"$here"/}"
 done < "$work/absolute" > "$work/binaries"
 
-# Side by side: a bundle is about 900 MB.
-mkdir "$work/stripped"
-sed 's|/[^/]*$||' "$work/binaries" | sort -u | while read -r dir; do mkdir -p "$work/stripped/$dir"; done
-xargs -P 4 -I '{}' "${OBJCOPY:-objcopy}" --strip-all --wildcard '--keep-section=.debug_*' '{}' "$work/stripped/{}" < "$work/binaries"
-
+# Everything is laid out in one directory first, which any tar can pack.
 {
   echo "${manifest#"$here"/}"
   ls plugins/*/*.wasm plugins/ritrovo_importer/BUILT_FROM
 } > "$work/files"
-tar -cf - -T "$work/files" -C "$work/stripped" -T "$work/binaries" | zstd -T0 -6 --long=31 -q -f -o "$out"
-echo "packed $(cat "$work/files" "$work/binaries" | wc -l | tr -d ' ') files: $(du -sh "$out" | cut -f1) compressed, $(du -shc "$work/stripped" | tail -1 | cut -f1) of binaries before"
+mkdir "$work/packed"
+sed 's|/[^/]*$||' "$work/files" "$work/binaries" | sort -u | while read -r dir; do mkdir -p "$work/packed/$dir"; done
+while read -r f; do cp "$f" "$work/packed/$f"; done < "$work/files"
+# Side by side: a bundle is about 900 MB.
+xargs -P 4 -I '{}' "${OBJCOPY:-objcopy}" --strip-all --wildcard '--keep-section=.debug_*' '{}' "$work/packed/{}" < "$work/binaries"
+
+cat "$work/files" "$work/binaries" > "$work/all"
+tar -C "$work/packed" -cf - -T "$work/all" | zstd -T0 -6 --long=31 -q -f -o "$out"
+echo "packed $(wc -l < "$work/all" | tr -d ' ') files: $(du -sh "$out" | cut -f1) compressed, $(du -sh "$work/packed" | cut -f1) before"

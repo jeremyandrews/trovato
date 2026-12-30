@@ -607,33 +607,28 @@ jobs:
         working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         env:
           PREBUILD: target/ci-prebuilt/manifest.txt
+          # Over this the step warns, naming the slowest parts, and never
+          # fails (scripts/ci-slow-build.sh): the build had grown by 40% in a
+          # week before anybody looked (B575cc).
+          WARN_OVER_SECONDS: WARNLIMIT
         run: |
           BUNDLE_PARTS=$(nproc)
           if [ "$BUNDLE_PARTS" -gt 4 ]; then BUNDLE_PARTS=4; fi
           export BUNDLE_PARTS
           echo "BUNDLE_PARTS=$BUNDLE_PARTS"
           mkdir -p target/ci-prebuilt
+          start=$(date +%s)
           ./scripts/ci-test-shard.sh
+          ./scripts/ci-slow-build.sh $(($(date +%s) - start)) "$WARN_OVER_SECONDS" target/cargo-timings/cargo-timing.html
 
-      # One file, so the executables keep their mode (an artifact does not)
-      # and the shards unpack it with one command: the binaries the manifest
-      # names, the manifest, and the plugins the tests load. Everything else
-      # a test reads (sources, templates, migrations, fixtures) is in the
-      # shard's own checkout, at the same path as here. On the self hosted
-      # runner the manifest's paths are under TROVATO_BUILD_TREE, this step's
-      # working directory, so `$PWD` strips them to the same relative paths.
+      # One file, stripped of its symbol tables and compressed with a window
+      # that sees the bundles' copies of the kernel as copies: the script says
+      # why. On the self hosted runner the manifest's paths are under
+      # TROVATO_BUILD_TREE, this step's working directory.
       - name: Pack the tests
         working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         run: |
-          set -euo pipefail
-          m=target/ci-prebuilt/manifest.txt
-          {
-            echo "$m"
-            awk '$1 == "bundle" || $1 == "bin" { print $2 } $1 == "test" { print $4 }' "$m" | sed "s|^$PWD/||"
-            ls plugins/*/*.wasm plugins/ritrovo_importer/BUILT_FROM
-          } > "$RUNNER_TEMP/prebuilt-files"
-          tar -cf - -T "$RUNNER_TEMP/prebuilt-files" | zstd -T0 -3 -q -o "$RUNNER_TEMP/prebuilt-tests.tar.zst"
-          echo "packed $(wc -l < "$RUNNER_TEMP/prebuilt-files") files: $(du -sh "$RUNNER_TEMP/prebuilt-tests.tar.zst" | cut -f1) compressed, $(xargs du -cb < "$RUNNER_TEMP/prebuilt-files" | tail -1 | cut -f1) bytes before"
+          ./scripts/ci-pack-tests.sh target/ci-prebuilt/manifest.txt "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           df -h /
 
       - name: Keep the tests for the shards
@@ -1145,7 +1140,7 @@ jobs:
           PASSES: ${{ steps.passes.outputs.passes }}
         run: |
           set -o pipefail
-          zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
+          zstd -d --long=31 -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp target/ci-timings
           # What every time budget reads a missing second pass by: only a 1
@@ -3125,7 +3120,7 @@ jobs:
       - name: Unpack the tests
         run: |
           set -o pipefail
-          zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
+          zstd -d --long=31 -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
           rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
           mkdir -p target/tmp
       # One test, by its exact name, and its evidence: the script fails when
