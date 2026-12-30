@@ -20,15 +20,12 @@ deployment="$(kubectl -n "$site" get deployment trovato -o json)"
     die "$site has servers: scale it to zero first, or they serve what is to be erased"
 job="replay-$(date +%Y%m%d%H%M%S)"
 # The Deployment's own pod, once: not labelled a server, so nothing sends it a
-# request, and with no probe to wait for.
-jq --arg job "$job" '{
+# request, and with no probe to wait for (lib.sh, offline_pod).
+offline_pod replay <<<"$deployment" | jq --arg job "$job" --arg ns "$site" '{
     apiVersion: "batch/v1", kind: "Job",
-    metadata: {name: $job, namespace: .metadata.namespace, labels: {"app.kubernetes.io/name": "trovato", "app.kubernetes.io/component": "replay"}},
-    spec: {backoffLimit: 0, activeDeadlineSeconds: 3600, ttlSecondsAfterFinished: 86400, template: {
-        metadata: {labels: {"app.kubernetes.io/name": "trovato", "app.kubernetes.io/component": "replay"}},
-        spec: (.spec.template.spec | del(.topologySpreadConstraints) | .restartPolicy = "Never"
-            | .containers |= map(select(.name == "trovato") | del(.livenessProbe, .readinessProbe, .startupProbe, .lifecycle, .ports)
-                | .command = ["sh", "-ec", "./trovato user replay-erasures; ./trovato cache clear"]))}}}' <<<"$deployment" |
+    metadata: {name: $job, namespace: $ns, labels: .metadata.labels},
+    spec: {backoffLimit: 0, activeDeadlineSeconds: 3600, ttlSecondsAfterFinished: 86400,
+        template: (.spec.containers[0].command = ["sh", "-ec", "./trovato user replay-erasures; ./trovato cache clear"])}}' |
     kubectl apply -f -
 wait_job "$site" "$job" 3600 || die "the erasures were not replayed: keep $site closed (kubectl -n $site logs job/$job)"
 kubectl -n "$site" logs "job/$job"
