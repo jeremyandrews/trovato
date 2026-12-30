@@ -3904,13 +3904,20 @@ else fail "groups: each group's seconds are written down"; sed 's/^/     /' "$WO
 printf 'budget 12\nci_tools start 1000\nattribution-check-test.sh start 1100\nrecipe start 1140\nci_tools 71\nwatchdog 57\n' > "$WORK/times"
 expect "slow warning: it fails nothing" 0 slow_warning 200 "$WORK/times" 1200
 has "slow warning: it names the slowest groups, those still running by their time so far" "$WORK/out" "::warning title=The script tests are slow::They have run for 200 s and are not done. The slowest: attribution-check-test.sh 100 s (still running), ci_tools 71 s, recipe 60 s (still running). Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
+# Two run and two have ended, all at 60 s. The two that run have the first and the
+# last name of the four, so no order by name alone puts both before the other two.
+printf 'recipe start 1000\nrecipe 71\nattribution-check-test.sh start 1140\nbash32 60\nwatchdog 60\nzz_last start 1140\n' > "$WORK/times"
+expect "slow warning: with times that tie it fails nothing" 0 slow_warning 200 "$WORK/times" 1200
+has "slow warning: of groups with the same seconds, those still running come first, after one that took longer" "$WORK/out" "::warning title=The script tests are slow::They have run for 200 s and are not done. The slowest: recipe 71 s, attribution-check-test.sh 60 s (still running), zz_last 60 s (still running). Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
 expect "slow warning: with no times written it still fails nothing" 0 slow_warning 200 "$WORK/no-such-times"
 if grep -q '^::warning .*They have run for 200 s' "$WORK/out"; then pass "slow warning: and still warns"; else fail "slow warning: and still warns"; sed 's/^/     /' "$WORK/out"; fi
 
 # ci-bash32-tests.sh (B575ca), with stand-ins for the scripts it runs. On Linux
 # /bin/bash is a newer one, so the copy goes without the line that refuses it.
 # A stand-in for sleep holds the wait for the warning, which is the only one that
-# long, until the test lets it go, so none of this reads real time.
+# long, until the test lets it go. One for date says that a day has passed by then,
+# so the script still running has taken longer than any that ended, however slow the
+# machine: the seconds of those that ended are real.
 MAC="$WORK/mac"
 mkdir -p "$MAC/scripts" "$MAC/bin"
 cp "$ROOT/scripts/case-groups.sh" "$MAC/scripts/"
@@ -3923,7 +3930,11 @@ case "$1" in
   (*) exec /bin/sleep "$@" ;;
 esac
 STUB
-chmod +x "$MAC/bin/cargo" "$MAC/bin/sleep"
+cat > "$MAC/bin/date" <<'STUB'
+#!/bin/bash
+if [ -e "$MAC/passed" ]; then echo 87400; else echo 1000; fi
+STUB
+chmod +x "$MAC/bin/cargo" "$MAC/bin/sleep" "$MAC/bin/date"
 # What the Linux job runs, by the lines of its one step.
 unit_scripts=$(awk '
   /^  [A-Za-z0-9_-]+:$/ { job = $1; step = 0 }
