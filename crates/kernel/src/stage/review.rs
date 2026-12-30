@@ -2183,6 +2183,7 @@ mod tests {
                     label: "/moved".into(),
                     changed: 6,
                     tenant: None,
+                    item: None,
                 }],
                 ..LiveState::default()
             },

@@ -190,8 +190,9 @@ fn location_path(path: &str) -> String {
     out
 }
 
-/// Look up an alias in one query, trying the active stage first then
-/// falling back to live.
+/// Look up an alias in one query: on Live, or in the active stage, whose
+/// rows come before Live's and which hides the Live rows it removes
+/// ([`UrlAlias::resolve_path`]).
 async fn lookup_alias(
     pool: &sqlx::PgPool,
     path: &str,
@@ -200,27 +201,13 @@ async fn lookup_alias(
 ) -> Option<AliasMatch> {
     let forms = candidates(path);
     let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
-    // Try active stage first
     match UrlAlias::resolve_path(pool, &forms, stage_id, language).await {
-        Ok(Some(found)) => return Some(found),
-        Ok(None) => {}
+        Ok(found) => found,
         Err(e) => {
             tracing::warn!(path = %path, stage = %stage_id, error = %e, "error looking up alias");
+            None
         }
     }
-
-    // Fall back to live if we were looking in a different stage
-    if stage_id != LIVE_STAGE_ID {
-        match UrlAlias::resolve_path(pool, &forms, LIVE_STAGE_ID, language).await {
-            Ok(Some(found)) => return Some(found),
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(path = %path, error = %e, "error looking up live alias fallback");
-            }
-        }
-    }
-
-    None
 }
 
 /// How long an answer of [`cached_exact_alias`] is kept without being
@@ -308,13 +295,18 @@ async fn cached_exact_alias(
     let forms = candidates(path);
     let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
     let languages = [language, default_language];
-    let lookup = |stage| UrlAlias::resolve_exact_in(pool, &forms, stage, language, &languages);
     let staged = if stage_id == LIVE_STAGE_ID {
         Ok(None)
     } else {
-        lookup(stage_id).await
+        UrlAlias::resolve_exact_in(pool, &forms, stage_id, language, &languages).await
     };
-    let live = lookup(LIVE_STAGE_ID).await;
+    // In a stage, Live's candidate is Live as the stage sees it: without the
+    // rows the stage removes.
+    let live = if stage_id == LIVE_STAGE_ID {
+        UrlAlias::resolve_exact_in(pool, &forms, LIVE_STAGE_ID, language, &languages).await
+    } else {
+        UrlAlias::resolve_exact_live_from(pool, &forms, stage_id, language, &languages).await
+    };
     let cacheable = staged.is_ok() && live.is_ok();
     let candidate = |result: anyhow::Result<Option<AliasMatch>>, stage: Uuid| {
         result.unwrap_or_else(|error| {
@@ -606,8 +598,9 @@ async fn answer(
 /// ([`crate::services::reserved_path::is_reserved`]), and kernel routes are
 /// matched before any live route, so no alias shadows one.
 ///
-/// A single cache entry holds both candidates. Stage access is checked only
-/// when a staged alias exists.
+/// A single cache entry holds both candidates. A session stage the viewer may
+/// not read is read as Live, so it neither serves the stage's aliases nor
+/// hides Live's.
 ///
 /// # Errors
 ///
@@ -624,6 +617,19 @@ pub async fn alias_before_gather_route(
     let stage = crate::routes::helpers::session_stage(session)
         .await
         .unwrap_or(LIVE_STAGE_ID);
+    // A stage the viewer may not read is no view of Live either: Live's
+    // candidates are read as Live has them.
+    let stage = if stage == LIVE_STAGE_ID {
+        stage
+    } else {
+        let viewer = crate::routes::helpers::get_user_context(session, state).await;
+        let readable = crate::routes::helpers::read_stages(state, &viewer, Some(stage)).await;
+        if readable.first() == Some(&stage) {
+            stage
+        } else {
+            LIVE_STAGE_ID
+        }
+    };
     let candidates = cached_exact_alias(
         state.db(),
         &asked.path,
@@ -632,14 +638,7 @@ pub async fn alias_before_gather_route(
         &default_language,
     )
     .await;
-    let mut found = candidates.live;
-    if let Some(staged) = candidates.staged {
-        let viewer = crate::routes::helpers::get_user_context(session, state).await;
-        let readable = crate::routes::helpers::read_stages(state, &viewer, Some(stage)).await;
-        if readable.first() == Some(&stage) {
-            found = Some(staged);
-        }
-    }
+    let found = candidates.staged.or(candidates.live);
     let Some(found) = found else {
         return Err(request);
     };

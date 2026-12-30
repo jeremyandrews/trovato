@@ -162,10 +162,21 @@ pub async fn get_pattern(pool: &PgPool, item_type: &str) -> Result<Option<String
 /// The alias an item's pattern expands to, with its leading slash, or `None`
 /// when the expansion is empty (a title of nothing but non-ASCII, say).
 fn base_alias(pattern: &str, item: &Item) -> Option<String> {
-    let created = DateTime::from_timestamp(item.created, 0).unwrap_or_else(Utc::now);
-    let expanded = expand_pattern(pattern, &item.title, &item.item_type, created);
-    if expanded.trim_matches('/').is_empty() {
-        tracing::debug!(item_id = %item.id, "skipping pathauto: expanded pattern is empty");
+    base_alias_for(pattern, &item.title, &item.item_type, item.created)
+}
+
+/// The alias an item not yet written expands to: its `title`, `item_type` and
+/// `created` time. `None` too when the expansion holds a sequence an alias
+/// may not ([`generate_unique_alias`]).
+pub fn base_alias_for(pattern: &str, title: &str, item_type: &str, created: i64) -> Option<String> {
+    let created = DateTime::from_timestamp(created, 0).unwrap_or_else(Utc::now);
+    let expanded = expand_pattern(pattern, title, item_type, created);
+    if expanded.trim_matches('/').is_empty()
+        || expanded.contains("..")
+        || expanded.contains("//")
+        || expanded.chars().any(char::is_control)
+    {
+        tracing::debug!(%item_type, "skipping pathauto: expanded pattern is empty or invalid");
         return None;
     }
     Some(if expanded.starts_with('/') {
@@ -253,9 +264,10 @@ pub async fn auto_alias_item(pool: &PgPool, item: &Item) -> Result<Option<String
 /// remove the pathauto pattern for the content type.
 ///
 /// The alias rewritten is the item's own on its stage and in its language
-/// when it has one, and otherwise its most recent; it is left on the item's
-/// stage and in its language, which repairs an alias an older release wrote
-/// in `en` on the live stage whatever the item's were.
+/// when it has one, and otherwise its most recent on its stage; it is left in
+/// the item's language, which repairs an alias an older release wrote in `en`
+/// whatever the item's were. A row of another stage is never taken: a
+/// stage's address is the stage's until it is published (BG15x).
 pub async fn update_alias_item(pool: &PgPool, item: &Item) -> Result<Option<String>> {
     let Some(pattern) = get_pattern(pool, &item.item_type).await? else {
         return Ok(None);
@@ -279,7 +291,6 @@ pub async fn update_alias_item(pool: &PgPool, item: &Item) -> Result<Option<Stri
         .iter()
         .find(|a| a.stage_id == item.stage_id && a.language == language)
         .or_else(|| existing.iter().find(|a| a.stage_id == item.stage_id))
-        .or_else(|| existing.first())
     else {
         // No alias exists yet — create one.
         return auto_alias_item(pool, item).await;
