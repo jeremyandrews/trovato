@@ -615,10 +615,10 @@ assistant and the AI Assistant also ask for their own permission.
 
 | Route | Method | Permission |
 |---|---|---|
-| `/admin/content/{id}/translate` | GET | `translate content` |
-| `/admin/content/{id}/translate/{lang}` | GET, POST | `translate content` |
-| `/admin/content/{id}/translate/{lang}/delete` | POST | `translate content` |
-| `/admin/content/{id}/translate/{lang}/revisions` | GET | whoever may translate the item: `translate content` and view access to content, or edit access |
+| `/admin/content/{id}/translate` | GET | content: `translate content` and view access; media, a tile or a menu link: edit access to it, and `translate content` opens none |
+| `/admin/content/{id}/translate/{lang}` | GET, POST | as above |
+| `/admin/content/{id}/translate/{lang}/delete` | POST | as above |
+| `/admin/content/{id}/translate/{lang}/revisions` | GET | whoever may translate the item: edit access, or for content `translate content` and view access |
 | `/admin/content/{id}/translate/{lang}/revisions/compare` | GET | as above |
 | `/admin/content/{id}/translate/{lang}/revisions/{rev_id}` | GET | as above |
 | `/admin/content/{id}/translate/{lang}/revert/{rev_id}` | POST | as above |

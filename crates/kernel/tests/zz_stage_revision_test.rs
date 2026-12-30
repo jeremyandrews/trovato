@@ -713,6 +713,7 @@ fn publishing_makes_the_stage_revision_current_on_the_same_item() {
                 id: item.id,
                 item_type: &item.item_type,
                 fields: &fields,
+                menu: None,
             },
             &[file],
             &[],

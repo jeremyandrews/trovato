@@ -63,6 +63,29 @@ async fn stored_item(run: &mut Run<'_>, id: Uuid, translations: bool) -> Result<
     Ok(stored)
 }
 
+/// The kind of the run's site's item `id`, about to be deleted (`None` for no
+/// such item), locking first, when it is a menu link, its menu: as every
+/// writer of links does, before any item row (`content::menu_tree`). [`Item::delete_in`] locks the item's own
+/// row. An id another site holds fails ([`refuse_other_site`]), its menu left
+/// alone.
+async fn stored_for_delete(run: &mut Run<'_>, id: Uuid) -> Result<Option<i16>> {
+    let sql = format!(
+        "WITH {} SELECT (SELECT kind FROM item WHERE id = $2 AND tenant_id = $1), \
+         (SELECT count(*) FROM held)",
+        crate::content::menu_tree::hold_menu_of_deleted_cte(Some("$1"))
+    );
+    let (stored, _): (Option<i16>, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(run.tenant)
+        .bind(id)
+        .fetch_one(&mut *run.tx)
+        .await
+        .context("failed to look up the item")?;
+    if stored.is_none() {
+        refuse_other_site(run, SiteTable::Item, id).await?;
+    }
+    Ok(stored)
+}
+
 /// Whether a revision `id` is stored, of any item.
 async fn revision_exists(run: &mut Run<'_>, id: Uuid) -> Result<bool> {
     let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM item_revision WHERE id = $1")
@@ -560,6 +583,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
             id: r.id,
             item_type: &r.item_type,
             fields: &fields,
+            menu: None,
         },
         &refs.ids,
         &refs.uris,
@@ -576,11 +600,13 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
             id: s.id,
             item_type: &s.item_type,
             fields: &s.fields,
+            menu: None,
         }),
         Some(ItemRow {
             id: r.id,
             item_type: &r.item_type,
             fields: &fields,
+            menu: None,
         }),
         WriteStage::Row,
     )
@@ -691,6 +717,7 @@ async fn import_pending_revision(
             id: stored.id,
             item_type: &stored.item_type,
             fields,
+            menu: None,
         },
         &refs.ids,
         &refs.uris,
@@ -704,11 +731,13 @@ async fn import_pending_revision(
             id: stored.id,
             item_type: &stored.item_type,
             fields: &current.2,
+            menu: None,
         }),
         Some(ItemRow {
             id: stored.id,
             item_type: &stored.item_type,
             fields,
+            menu: None,
         }),
         WriteStage::Pending(stage),
     )
@@ -725,11 +754,11 @@ async fn import_pending_revision(
 /// not a stored item is unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_item(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    let Some(stored) = stored_item(run, id, true).await? else {
+    let Some(kind) = stored_for_delete(run, id).await? else {
         return Ok(Outcome::Unchanged);
     };
     // It would delete the words for good, which only a person does.
-    if stored.kind == crate::content::kind::TRANSLATION_CODE {
+    if kind == crate::content::kind::TRANSLATION_CODE {
         anyhow::bail!(
             "item {id} is a translation: a delete of kind 'translation' takes it off the site and \
              keeps its words"

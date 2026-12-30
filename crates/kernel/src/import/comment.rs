@@ -222,6 +222,7 @@ pub(crate) async fn import_comment(run: &mut Run<'_>, r: CommentRecord) -> Resul
         id: r.id,
         item_type: COMMENT_TYPE,
         fields,
+        menu: None,
     };
     adopt_files(
         &mut run.tx,

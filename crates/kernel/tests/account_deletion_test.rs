@@ -1221,6 +1221,7 @@ fn deleting_two_thousand_items_preserves_the_bystanders_thread() {
                 id: neighbor.item_id,
                 item_type: "conference",
                 fields: &shown,
+                menu: None,
             },
             &[upload.id],
             &[],

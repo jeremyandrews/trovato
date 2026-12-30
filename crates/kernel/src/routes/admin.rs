@@ -511,6 +511,11 @@ struct FileMedia {
     /// Whether the viewer may edit it.
     #[sqlx(skip)]
     editable: bool,
+    /// Where its translations are, for who may translate it: whoever may edit
+    /// it, on a site that translates.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translations: Option<String>,
 }
 
 /// The media items of the files `ids`, by file id: two statements however many
@@ -532,10 +537,13 @@ async fn media_of_files(
     .await?;
     let media: Vec<uuid::Uuid> = found.iter().map(|m| m.id).collect();
     let editable = editable_items(state, viewer, &media).await?;
+    let translates = super::translation_home::offered(state);
     Ok(found
         .drain(..)
         .map(|mut m| {
             m.editable = editable.contains(&m.id);
+            m.translations =
+                (m.editable && translates).then(|| super::translation_home::languages_path(m.id));
             (m.file_id.to_string(), m)
         })
         .collect())

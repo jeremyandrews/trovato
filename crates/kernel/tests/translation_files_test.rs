@@ -119,7 +119,7 @@ fn a_translations_file_is_served_to_the_readers_of_its_original() {
                     assert_eq!(!listed.is_empty(), what == "published", "{why}: listed");
                     if what == "published" {
                         let row = items
-                            .files_for_rows(&[file.id], &[page], str::to_string)
+                            .files_for_rows(&[file.id], &[page], None, str::to_string)
                             .await
                             .unwrap();
                         assert_eq!(row[&file.id].referenced_by, [page], "{why}");

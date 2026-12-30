@@ -44,6 +44,36 @@ SELECT 'gather page', q.tenant_id, q.query_id
   WHERE r ->> 'path' = '/media';
 ```
 
+## Stored translations of media items and tiles show on the site
+
+**Who this affects:** a site that translates (the content translation plugin is on)
+and has a translation of a media item or a tile, made on the translate screen, by a
+tool, by an import or by a plugin.
+
+**What changed:** those words were stored, and at most the media item's own page showed
+them. Every page that uses the media item or draws the tile shows them now, from the
+first page after the upgrade, and nobody is asked first: the name, the alternative text
+and the transcript of a media item, and the title and the text of a tile. A draft is not
+shown, and a page in the site's own language is as before.
+
+**Look them over before you upgrade.** This lists every such translation, with the
+address of its screen. It reads only:
+
+```sql
+SELECT i.type, i.title, t.language, t.title AS translated,
+       '/admin/content/' || i.id || '/translate/' || t.language AS screen
+FROM item_translation t
+JOIN item i ON i.id = t.item_id
+JOIN item_type ty ON ty.type = i.type
+WHERE ty.plugin = 'trovato_media' OR ty.settings ? 'media' OR ty.settings ? 'tile'
+ORDER BY 1, 2, 3;
+```
+
+No row, nothing to do. Otherwise open each screen in the release you run, correct the
+words, or remove the translation if it should not be seen (release 0.107 deletes the
+words then, so keep a copy). An alternative text matters
+most: a visitor who cannot see the picture has nothing else.
+
 ## An item's web address belongs to its revision
 
 **Who this affects:** every site. The upgrade needs downtime: stop every

@@ -66,6 +66,13 @@ remote video as a link to its address.
 A translated item shows the media of its original: the field is the same in every
 language, unless its choice **In other languages** says that each has its own.
 
+The words of a media item are translated on the item itself: its name, its
+alternative text and a transcript. **Translate** is a tab on its form and a link
+beside it in the media library, for who may edit it. A page in Italian then shows the
+Italian words wherever the media item is used, and the item's own where it has none.
+The file is the same in every language: replacing it leaves the translations as they
+are, so look at their alternative texts when the new picture shows something else.
+
 A listing draws what its lens names: add the field to the type's `summary` lens,
 with the `media` look, to show it there.
 

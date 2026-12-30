@@ -10,17 +10,11 @@
 //! menus made of them; no page draws one yet, the menus of a page being the rows
 //! of the `menu_link` table until their move.
 //!
-//! # What is not checked yet
+//! # What is checked
 //!
-//! A parent must be a link of the same menu, and nothing more is asked of it:
-//! that links do not form a circle, are not nested deeper than their menu says
-//! (`menu.max_depth`), and are not too many, is BG15 part 19's, which checks
-//! them under a lock on the menu. **Until it does, nothing may offer menu link
-//! items to editors**: no form, no API and no tool makes or moves one. A circle
-//! or an endless nest is never drawn (the tree is bounded), but links in one are
-//! lost from their menu.
-
-use std::collections::BTreeSet;
+//! A parent must be a link of the same menu. That links form no circle, are not
+//! nested deeper than their menu says (`menu.max_depth`) and are not too many
+//! is checked under a lock on the menu ([`crate::content::menu_tree`]).
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -158,8 +152,9 @@ pub(crate) fn refuse_unplaced(kind: Option<&str>) -> Result<()> {
 
 /// Hold the menu `name` of the site written now until the transaction on `conn`
 /// ends, so that it is neither deleted nor renamed under the link about to be
-/// stored in it. A standard menu without a record, which every site has all the
-/// same, is given one.
+/// stored in it, and lock it ([`crate::content::menu_tree::lock_menus`]), so
+/// that no other write changes its links meanwhile. A standard menu without a
+/// record, which every site has all the same, is given one.
 ///
 /// # Errors
 ///
@@ -167,7 +162,7 @@ pub(crate) fn refuse_unplaced(kind: Option<&str>) -> Result<()> {
 pub(crate) async fn hold_menu(conn: &mut PgConnection, name: &str) -> Result<()> {
     let tenant = crate::tenant_scope::write_tenant();
     if lock_menu(conn, tenant, name).await? {
-        return Ok(());
+        return super::menu_tree::lock_menus(conn, &[name]).await;
     }
     if let Some((name, label)) = STANDARD_MENUS.iter().find(|(menu, _)| *menu == name) {
         sqlx::query(
@@ -181,10 +176,28 @@ pub(crate) async fn hold_menu(conn: &mut PgConnection, name: &str) -> Result<()>
         .await
         .context("failed to give a standard menu its record")?;
         if lock_menu(conn, tenant, name).await? {
-            return Ok(());
+            return super::menu_tree::lock_menus(conn, &[name]).await;
         }
     }
     Err(MenuLinkRefused::UnknownMenu.into())
+}
+
+/// The menu the link `id` of the request's site is in.
+///
+/// # Errors
+///
+/// The statement's failure.
+pub(crate) async fn menu_of(pool: &sqlx::PgPool, id: Uuid) -> Result<Option<String>> {
+    let menu: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT menu_name FROM item WHERE id = $1 AND kind = $2 AND tenant_id = $3",
+    )
+    .bind(id)
+    .bind(MENU_LINK_CODE)
+    .bind(crate::tenant_scope::write_tenant())
+    .fetch_optional(pool)
+    .await
+    .context("failed to read a link's menu")?;
+    Ok(menu.flatten())
 }
 
 /// Lock the menu's row, saying whether there is one.
@@ -209,18 +222,9 @@ fn bad_parent() -> anyhow::Error {
 }
 
 /// The link `fields` say theirs is under: `Ok(None)` for none, `Err` for a value
-/// that names none or several.
+/// that names no link id as one is written ([`super::menu_tree::parent_in`]).
 fn parent_of(fields: &Value) -> Result<Option<Uuid>> {
-    let value = &fields[PARENT];
-    if super::constraints::is_empty(Some(value)) {
-        return Ok(None);
-    }
-    let mut ids = BTreeSet::new();
-    super::references::ids_in(value, &mut ids);
-    match (ids.pop_first(), ids.is_empty()) {
-        (Some(id), true) => Ok(Some(id)),
-        _ => Err(bad_parent()),
-    }
+    super::menu_tree::parent_in(fields).map_err(|_| bad_parent())
 }
 
 /// Where a link of a menu is, for its check.
@@ -278,7 +282,9 @@ impl ItemService {
     /// another link of the same menu. One statement when it has a parent, or
     /// none when `previous` names the same one.
     ///
-    /// Circles, depth and counts are not checked (see the module).
+    /// A link named as its own parent is refused as a loop; the other loops,
+    /// depth and counts are checked under the menu's lock
+    /// ([`crate::content::menu_tree`]).
     pub(super) async fn check_menu_link(
         &self,
         link: LinkIn<'_>,
@@ -305,7 +311,7 @@ impl ItemService {
         }
         let (menu, id) = match link {
             LinkIn::New(menu) => (Some(menu), None),
-            LinkIn::Stored(id) if id == parent => return Err(bad_parent()),
+            LinkIn::Stored(id) if id == parent => return Err(super::menu_tree::cycle()),
             LinkIn::Stored(id) => (None, Some(id)),
         };
         let found: bool = sqlx::query_scalar(AssertSqlSafe(format!(

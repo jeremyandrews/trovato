@@ -190,6 +190,10 @@ struct Row {
     /// Where it is edited, for a viewer who may.
     #[serde(skip_serializing_if = "Option::is_none")]
     edit: Option<String>,
+    /// Where its translations are, for a viewer who may edit it, on a site
+    /// that translates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    translations: Option<String>,
     /// The type's label, which is site data.
     type_label: String,
     /// The type's source, which picks the icon.
@@ -521,6 +525,7 @@ async fn rows_of(
     };
     let authors = state.users().find_many(&author_ids).await?;
 
+    let translates = super::translation_home::offered(state);
     let mut rows = Vec::with_capacity(items.len());
     for ((item, may_read), file) in items.iter().zip(&access).zip(&file_of) {
         let (label, settings) = type_of
@@ -535,14 +540,17 @@ async fn rows_of(
                 .iter()
                 .chain([&media::DECORATIVE_FIELD])
                 .all(|name| may_read.get(*name).copied().unwrap_or(false));
+        let edit = state
+            .items()
+            .check_access(item, "edit", viewer)
+            .await?
+            .then(|| format!("/item/{}/edit", item.id));
         rows.push(Row {
             id: item.id,
             title: item.title.clone(),
-            edit: state
-                .items()
-                .check_access(item, "edit", viewer)
-                .await?
-                .then(|| format!("/item/{}/edit", item.id)),
+            translations: (edit.is_some() && translates)
+                .then(|| super::translation_home::languages_path(item.id)),
+            edit,
             type_label: label.to_string(),
             source: settings.map(|s| s.source.clone()).unwrap_or_default(),
             author: authors.get(&item.author_id).map(|user| user.name.clone()),

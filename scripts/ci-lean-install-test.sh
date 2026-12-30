@@ -7,7 +7,8 @@
 #   1. a download that fails twice is tried again, and one that keeps failing
 #      stops after three tries and is named;
 #   2. a failure to install is not tried again, nor called a download failure;
-#   3. lean.yml runs the proofs, the axiom check and the differential test
+#   3. each job of lean.yml installs through the script, builds, and runs
+#      its differential test (the lean job the axiom check too), all
 #      bare, so a failed proof fails on its first try.
 #
 #   ./scripts/ci-lean-install-test.sh
@@ -129,15 +130,33 @@ local_failure "elan binary cannot be written" elan "$BINARY_DISK"
 local_failure "toolchain cannot be installed" toolchain "$TOOLCHAIN_LOCAL"
 local_failure "toolchain cannot be written" toolchain "$TOOLCHAIN_DISK"
 
-# 3. The workflow.
+# 3. The workflow. Two jobs run proofs: `lean` (every proof, the axiom check
+# and every differential test) and `page-cache` (the nightly million cases of
+# the page cache test, too long to share a job with the rest). Each installs
+# through the script, builds and runs its differential test, once and bare.
 LEAN="$ROOT/.github/workflows/lean.yml"
-# once <run line, a fixed string>: exactly one line of lean.yml is this
-once() { same "lean.yml: one line is [$1]" 1 "$(sed 's/^ *//' "$LEAN" | grep -cxF -- "$1" || true)"; }
-once 'run: ./scripts/ci-lean-install.sh elan'
-once 'run: ./scripts/ci-lean-install.sh toolchain'
-once 'run: lake build'
-once 'run: lake env lean scripts/check_axioms.lean'
-once 'run: cargo test -p trovato-kernel --test access_lean_differential_test --test edge_cache_lean_differential_test --test gather_lean_differential_test --test permission_lean_differential_test --test stage_publish_lean_differential_test -- --nocapture'
+# job_lines <job>: the lines of one job of lean.yml, leading spaces dropped
+job_lines() {
+    awk -v job="  $1:" '$0 == job { on = 1; next } on && /^  [a-z][a-z0-9_-]*:$/ { on = 0 } on' "$LEAN" |
+        sed 's/^ *//'
+}
+# once_in <job> <run line, a fixed string>: exactly one line of the job is this
+once_in() {
+    same "lean.yml: job $1: one line is [$2]" 1 "$(job_lines "$1" | grep -cxF -- "$2" || true)"
+}
+same "lean.yml: its jobs are lean and page-cache" "lean page-cache" \
+    "$(awk '/^jobs:$/ { on = 1; next } on && /^[^ #]/ { on = 0 } on && /^  [a-z][a-z0-9_-]*:$/ { sub(/:$/, ""); sub(/^  /, ""); print }' "$LEAN" | tr '\n' ' ' | sed 's/ $//')"
+for job in lean page-cache; do
+    once_in "$job" 'run: ./scripts/ci-lean-install.sh elan'
+    once_in "$job" 'run: ./scripts/ci-lean-install.sh toolchain'
+    once_in "$job" 'run: lake build'
+done
+once_in lean 'run: lake env lean scripts/check_axioms.lean'
+once_in lean 'run: cargo test -p trovato-kernel --test access_lean_differential_test --test edge_cache_lean_differential_test --test gather_lean_differential_test $PAGE_CACHE_TARGET --test permission_lean_differential_test --test stage_publish_lean_differential_test -- --nocapture'
+# A pull request runs the page cache test in the lean job; the schedule, alone,
+# leaves it to the page-cache job.
+once_in lean "PAGE_CACHE_TARGET: \${{ github.event_name != 'schedule' && '--test page_cache_lean_differential_test' || '' }}"
+once_in page-cache 'run: cargo test -p trovato-kernel --test page_cache_lean_differential_test -- --nocapture'
 same "lean.yml: nothing is retried or optional in the workflow itself" "" \
     "$(grep -nE 'retry|continue-on-error' "$LEAN" | grep -vE '^[0-9]+: *#' || true)"
 

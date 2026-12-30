@@ -65,6 +65,7 @@
             {% endif %}
             {% endif %}
             <div class="media-card__state">{{ list::status(label=t(s=row.state.label), kind=row.state.kind) }}</div>
+            {% if row.translations is defined %}<a href="{{ row.translations }}" class="media-card__edit">{{ t(s="Translate {title}", title=row.title) }}</a>{% endif %}
         </div>
     </li>
     {% endfor %}
@@ -85,7 +86,7 @@
         <tbody>
             {% for row in library.rows %}
             <tr>
-                <th scope="row">{{ self::name(row=row) }}</th>
+                <th scope="row">{{ self::name(row=row) }}{% if row.translations is defined %} <a href="{{ row.translations }}" class="media-card__edit">{{ t(s="Translate {title}", title=row.title) }}</a>{% endif %}</th>
                 <td>{{ row.type_label }}</td>
                 <td>{% if row.author is defined %}{{ row.author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
                 <td>{{ list::status(label=t(s=row.state.label), kind=row.state.kind) }}</td>

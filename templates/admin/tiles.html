@@ -3,7 +3,8 @@
 
 {#- The tile listing, by region in render order. `list` is the filter and
     page (routes::admin_list); a region's order is its tiles' weights, so the
-    listing has no sort. -#}
+    listing has no sort. `translations` holds where the translations of each
+    are, by its id, on a site that translates. -#}
 
 {% block page_title %}{{ t(s="Tiles") }}{% endblock page_title %}
 {% block page_actions %}{{ list::add_link(url="/admin/structure/tiles/add", label=t(s="Add tile")) }}{% endblock page_actions %}
@@ -51,6 +52,7 @@
                 <td>{% if tile.status == 1 %}{{ t(s="Active") }}{% else %}{{ t(s="Disabled") }}{% endif %}</td>
                 <td class="operations">
                     {{ list::row_action(href="/admin/structure/tiles/" ~ tile.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ tile.id, row_id="row-" ~ tile.id) }}
+                    {% if translations[tile.id] %}{{ list::row_action(href=translations[tile.id], text=t(s="Translate", ctx="row action"), id="act-translate-" ~ tile.id, row_id="row-" ~ tile.id) }}{% endif %}
                     {{ list::delete_link(href="/admin/structure/tiles/" ~ tile.id ~ "/delete", text=t(s="Delete", ctx="row action"), id="act-delete-" ~ tile.id, row_id="row-" ~ tile.id) }}
                 </td>
             </tr>
