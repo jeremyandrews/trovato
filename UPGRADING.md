@@ -10,7 +10,24 @@ is you **before** you upgrade.
 ## Every account has a profile item
 
 **Who this affects:** every site. This change needs no downtime of its own: servers of
-the previous release keep working while the new one migrates the database.
+the build before it keep working while the new one migrates the database, but for the
+two things below.
+
+**Two things to leave until every server runs the new build.** To the build before it a
+profile is something its person wrote, so once the database is upgraded, and also after
+a rollback to that build:
+
+- **Do not create a site for an existing account.** Where the site would have taken the
+  account over, the old build gives it a copy of the account, with the same name and
+  address and no password, and the account itself stays on the network.
+- **Do not run a `trovato import` that deletes accounts.** The old build refuses the
+  file, since the account still has an item, and imports nothing of it. Import it again
+  when every server runs the new build.
+
+A site that was made in that time works, and its owner only has no password. Set one
+with `trovato user reset-password <user> --site <machine_name>`, or have the person ask
+for a new password on the site's own sign in page. The account on the network is a
+separate one: delete it if nobody needs it there.
 
 **What changed:** each person's account has one profile, an item that holds what they
 say about themselves and how they want to be told of things. The upgrade makes one for
@@ -46,8 +63,8 @@ missing ones and may be run again at any time:
 CALL profiles_for_accounts(10000);
 ```
 
-**If the upgrade is stopped while it builds the index** `idx_item_profile_author`, do
-as for any index of an upgrade: [Upgrades](docs/deployment/upgrades.md) says how.
+**If the upgrade is stopped while it builds an index**, `idx_item_profile_author` or one
+of the four whose names start with `idx_item_no_profile_`, do as for any index of an upgrade: [Upgrades](docs/deployment/upgrades.md) says how.
 
 ## The media library takes `/media` and `/admin/content/media`
 

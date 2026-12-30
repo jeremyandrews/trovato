@@ -2062,7 +2062,17 @@ impl GatherService {
             && !plain_rows
             && let (Some(items), Some(item_type)) = (
                 self.item_access.get(),
-                resolved_definition.item_type.clone(),
+                // A listing of profiles alone need not name their one type. What
+                // may list others beside them is held by the builder, row by row
+                // (`GatherQueryBuilder::add_profile_field_rule`).
+                resolved_definition.item_type.clone().or_else(|| {
+                    let kinds = &resolved_definition.kinds;
+                    (!kinds.is_empty()
+                        && kinds
+                            .iter()
+                            .all(|k| k == crate::content::kind::PROFILE_KIND))
+                    .then(|| crate::content::kind::PROFILE_TYPE.to_string())
+                }),
             )
         {
             let named = |field: &str| {

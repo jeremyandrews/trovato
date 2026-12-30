@@ -353,6 +353,8 @@ fn a_new_sites_owner_has_a_profile_on_the_site() {
         // Free: the site takes the account, and its profile with what it holds.
         let free = person(app, "bg11p14_free").await;
         let profile = one_profile(&app.db, free, "before").await;
+        // In the cache of items, with the site it was on.
+        load(app, profile).await;
         let machine = format!("bg11p14a-{}", &Uuid::now_v7().simple().to_string()[16..]);
         let taken = tenant_service::create_site(&app.db, "Taken", &machine, free, None, None, None)
             .await
@@ -361,6 +363,9 @@ fn a_new_sites_owner_has_a_profile_on_the_site() {
         assert_eq!(taken.owner_id, free, "its profile does not tie the account");
         assert_eq!(one_profile(&app.db, free, "adopted").await, profile);
         assert_eq!(profiles(&app.db, free).await[0].1, taken.tenant.id);
+        common::settle_cache_generations().await;
+        let there = on(taken.tenant.id, app.state.items().load(profile)).await;
+        assert!(there.unwrap().is_some(), "it is found on its site at once");
 
         // It belongs to another site now, so the next site gets a copy.
         let machine = format!("bg11p14c-{}", &Uuid::now_v7().simple().to_string()[16..]);
@@ -1303,7 +1308,13 @@ async fn nothing_left(db: &PgPool, id: Uuid, profile: Uuid) {
          UNION ALL SELECT 'its translations', count(*) FROM item WHERE host_id = $2 \
          UNION ALL SELECT 'its references', count(*) FROM item_reference \
            WHERE source_id = $2 OR target_id = $2 \
-         UNION ALL SELECT 'its values', count(*) FROM item_unique WHERE item_id = $2",
+         UNION ALL SELECT 'its values', count(*) FROM item_unique WHERE item_id = $2 \
+         UNION ALL SELECT 'its addresses', count(*) FROM url_alias \
+           WHERE source IN ('/item/' || $2::text, '/user/' || $1::text) \
+         UNION ALL SELECT 'its counts', count(*) FROM item_aggregate \
+           WHERE key IN ($1::text, $2::text) \
+         UNION ALL SELECT 'its place in the search queue', count(*) FROM search_index_queue \
+           WHERE item_id = $2",
     )
     .bind(id)
     .bind(profile)
@@ -1523,7 +1534,8 @@ fn the_backfill_resumes_and_never_makes_two() {
                 .fetch_all(pool)
                 .await
                 .unwrap();
-        assert_eq!(first.len(), 15, "three batches are kept");
+        // Three batches, and the four of the fourth that nobody held.
+        assert_eq!(first.len(), 19, "what was written is kept");
 
         for _ in 0..2 {
             sqlx::raw_sql("RESET lock_timeout; CALL profiles_for_accounts(5)")
@@ -1545,7 +1557,7 @@ fn the_backfill_resumes_and_never_makes_two() {
         .fetch_one(pool)
         .await
         .unwrap();
-        assert_eq!(kept, 15, "the first ones are the ones that stay");
+        assert_eq!(kept, 19, "the first ones are the ones that stay");
     });
 }
 
@@ -1707,6 +1719,39 @@ fn the_upgrade_makes_the_profiles_once_the_name_is_free() {
             let told = format!("{:#}", anyhow::Error::from(e));
             assert!(told.contains("UPGRADING.md"), "{label}: {told}");
             assert!(told.contains("`profile`"), "{label}: {told}");
+            let granted = async || -> Vec<(String, String)> {
+                sqlx::query_as(
+                    "SELECT r.machine_name, p.permission FROM role_permissions p \
+                     JOIN roles r ON r.id = p.role_id \
+                     WHERE p.permission LIKE 'create %' AND (p.permission LIKE '%profile content' \
+                       OR p.permission LIKE '%people content') \
+                     ORDER BY 1, 2",
+                )
+                .fetch_all(db)
+                .await
+                .unwrap()
+            };
+            sqlx::query(
+                "INSERT INTO role_permissions (role_id, permission) \
+                 SELECT id, 'create profile content' FROM roles WHERE machine_name = 'authenticated' \
+                 ON CONFLICT DO NOTHING",
+            )
+            .execute(db)
+            .await
+            .unwrap();
+            // A network type's; a site's is no `create` of the network's roles.
+            let network = label == "bg11p14_net";
+            let held: Vec<_> = granted()
+                .await
+                .into_iter()
+                .map(|(role, _)| (role, "create people content".to_string()))
+                .collect();
+            assert!(!held.is_empty(), "{label}");
+            assert_eq!(
+                held.iter().any(|(role, _)| role == "system"),
+                network,
+                "{label}: {held:?}"
+            );
 
             let script = "scripts/upgrade/rename-translation-type.sql";
             let mut cure = std::fs::read_to_string(common::project_root().join(script)).unwrap();
@@ -1737,7 +1782,909 @@ fn the_upgrade_makes_the_profiles_once_the_name_is_free() {
                 .await
                 .unwrap();
             assert_eq!(kept, ("people".to_string(), 0), "{label}: its items");
+            if network {
+                assert_eq!(granted().await, held, "{label}: who may make them");
+            }
             one_profile(db, account, label).await;
         }
+    });
+}
+// =============================================================================
+// Not read around its rule
+// =============================================================================
+
+/// Give the profile of `id` the notification fields `fields`, as stored.
+async fn set_fields(db: &PgPool, profile: Uuid, fields: Value) {
+    sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+        .bind(profile)
+        .bind(fields)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// Run `definition`, a gather nobody saved, as `viewer`: its rows and its
+/// total. `exposed` are the visitor's filter values and `args` the address's.
+async fn gather_of(
+    app: &TestApp,
+    definition: Value,
+    viewer: &UserContext,
+    exposed: Value,
+    args: &[(&str, &str)],
+) -> (Vec<Value>, u64) {
+    let context = trovato_kernel::gather::QueryContext {
+        current_user_id: viewer.authenticated.then_some(viewer.id),
+        viewer: Some(viewer.clone()),
+        url_args: args
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let result = app
+        .state
+        .gather()
+        .execute_definition(
+            &serde_json::from_value(definition.clone()).expect("a definition"),
+            &serde_json::from_value(json!({ "items_per_page": 50 })).unwrap(),
+            1,
+            serde_json::from_value(exposed).unwrap(),
+            LIVE_STAGE_ID,
+            &context,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{definition}: {e:#}"));
+    (result.items, result.total)
+}
+
+/// A published page of `author`'s titled `title`, gone when the test ends.
+async fn page_by(app: &TestApp, author: Uuid, title: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed) \
+         VALUES ($1, 'page', $2, $3, 1, 1, 1)",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(author)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    id
+}
+
+/// The viewers a gather is asked as: a reader of content, one of profiles, the
+/// person `id`, and an administrator.
+fn asked_as(id: Uuid) -> [(&'static str, UserContext); 4] {
+    let mut person = owner(id);
+    person.permissions = vec!["access content".to_string()];
+    [
+        ("a reader", holding(&["access content"])),
+        ("a reader of profiles", holding(&["access content", READS])),
+        ("the person", person),
+        ("an administrator", admin()),
+    ]
+}
+
+/// A gather that reaches `item` from another row never reaches a profile, for
+/// anybody: not as a joined row, a filter, or the answer of an `exists`.
+#[test]
+fn a_joined_item_is_never_a_profile() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_join").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        set_fields(&app.db, profile, json!({ "digest_frequency": "weekly" })).await;
+        let page = page_by(app, id, "BG11p14 joined page").await;
+        let kind = json!({ "field": "kind", "operator": "equals", "value": 4 });
+        let weekly =
+            json!({ "field": "fields.digest_frequency", "operator": "equals", "value": "weekly" });
+        let base = |relationship: Value, filters: Vec<Value>| {
+            let mut all = vec![json!({ "field": "author_id", "operator": "equals", "value": id })];
+            all.extend(filters);
+            json!({ "base_table": "item", "filters": all, "relationships": [relationship] })
+        };
+        let joined = |join: &str, conditions: Value| {
+            json!({ "name": "p", "target_table": "item", "local_field": "author_id",
+                "foreign_field": "author_id", "join_type": join, "conditions": conditions })
+        };
+        let shown = |mut definition: Value| {
+            definition["fields"] = json!([
+                { "field_name": "id" },
+                { "field_name": "fields.digest_frequency", "table_alias": "p", "label": "theirs" },
+            ]);
+            definition
+        };
+        let exists = json!({ "name": "p", "target_table": "item", "local_field": "author_id",
+            "foreign_field": "author_id", "mode": "exists", "conditions": [kind, weekly] });
+        for (who, viewer) in asked_as(id) {
+            let read = |definition: Value| {
+                let viewer = viewer.clone();
+                async move { gather_of(app, definition, &viewer, json!({}), &[]).await }
+            };
+            for join in ["inner", "right"] {
+                let (rows, total) = read(shown(base(joined(join, json!([kind])), vec![]))).await;
+                assert_eq!((rows.len(), total), (0, 0), "{who}: {join} {rows:?}");
+            }
+            let (rows, total) = read(shown(base(joined("left", json!([kind])), vec![]))).await;
+            assert_eq!(total, 1, "{who}: {rows:?}");
+            assert_eq!(rows[0]["id"], json!(page), "{who}");
+            assert_eq!(rows[0]["theirs"], Value::Null, "{who}");
+            // With no condition, the page alone is joined to itself.
+            let (rows, total) = read(shown(base(joined("inner", json!([])), vec![]))).await;
+            assert_eq!((rows.len(), total), (1, 1), "{who}: {rows:?}");
+            let mut on_p = weekly.clone();
+            on_p["table_alias"] = json!("p");
+            let (rows, total) =
+                read(shown(base(joined("left", json!([])), vec![on_p.clone()]))).await;
+            assert_eq!((rows.len(), total), (0, 0), "{who}, filtered: {rows:?}");
+            let (rows, total) = read(base(exists.clone(), vec![])).await;
+            assert_eq!((rows.len(), total), (0, 0), "{who}, exists: {rows:?}");
+            let not = json!({ "field": "p", "operator": "not_exists", "value": null });
+            let (_, total) = read(base(exists.clone(), vec![not])).await;
+            assert_eq!(total, 1, "{who}: not exists says nothing either");
+        }
+    });
+}
+
+/// Nor a translation of one, as an item or under the old table's name; the
+/// translation of a page is joined as before.
+#[test]
+fn a_joined_translation_is_never_a_profiles() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_jointr").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let page = page_by(app, id, "BG11p14 translated page").await;
+        let mark = Uuid::now_v7().simple().to_string();
+        for (of, title) in [(profile, "profile"), (page, "page")] {
+            common::translate(&app.db, of, "it", &format!("{title} {mark}"), json!({})).await;
+        }
+        for (table, name) in [("item", "id"), ("item_translation", "item_id")] {
+            // Every row of the site beside every other: only the title narrows.
+            let of = |title: &str, mode: &str| {
+                json!({ "base_table": "item",
+                    "filters": [{ "field": "id", "operator": "equals", "value": page }],
+                    "relationships": [{ "name": "t", "target_table": table, "mode": mode,
+                        "local_field": "tenant_id", "foreign_field": "tenant_id", "conditions": [
+                            { "field": "title", "operator": "equals",
+                              "value": format!("{title} {mark}") }] }],
+                    "fields": if mode == "join" {
+                        json!([{ "field_name": "id" },
+                               { "field_name": name, "table_alias": "t" }])
+                    } else { json!([]) } })
+            };
+            for (who, viewer) in asked_as(id) {
+                for mode in ["join", "exists"] {
+                    let (rows, total) =
+                        gather_of(app, of("profile", mode), &viewer, json!({}), &[]).await;
+                    assert_eq!(
+                        (rows.len(), total),
+                        (0, 0),
+                        "{who}, {table} {mode}: {rows:?}"
+                    );
+                    let (rows, _) = gather_of(app, of("page", mode), &viewer, json!({}), &[]).await;
+                    assert_eq!(rows.len(), 1, "{who}, {table} {mode}: a page's");
+                }
+            }
+        }
+    });
+}
+
+/// Who may read profiles but not their fields learns none of a field from the
+/// rows a listing has, their order or their number: whatever sets the filter,
+/// and in the words of a translation too.
+#[test]
+fn a_listing_says_nothing_of_a_profiles_hidden_fields() {
+    run_test(async {
+        let app = shared_app().await;
+        let (one, two) = (
+            person(app, "bg11p14_steer").await,
+            person(app, "bg11p14_steer").await,
+        );
+        let mut words = Vec::new();
+        for (id, digest) in [(one, "weekly"), (two, "daily")] {
+            let profile = one_profile(&app.db, id, "the account").await;
+            let fields = json!({ "digest_frequency": digest });
+            set_fields(&app.db, profile, fields.clone()).await;
+            words.push(common::translate(&app.db, profile, "it", "Profilo", fields).await);
+        }
+        let page = page_by(app, one, "BG11p14 beside profiles").await;
+        let reader = holding(&["access content", READS]);
+        let manager = holding(&["access content", READS, "administer users"]);
+        let mut own = owner(one);
+        own.permissions = vec!["access content".to_string(), READS.to_string()];
+
+        let profiles = json!({ "field": "author_id", "operator": "in", "value": [one, two] });
+        let translations = json!({ "field": "id", "operator": "in", "value": words });
+        for (kinds, scope, always) in [
+            (json!(["profile"]), &profiles, 0),
+            (json!(["content", "profile"]), &profiles, 0),
+            (json!(["translation"]), &translations, 0),
+            (json!(["profile", "translation"]), &profiles, 0),
+        ] {
+            let by = |filter: Value, place: &str| {
+                let mut definition = json!({ "base_table": "item", "kinds": kinds,
+                    "filters": [scope] });
+                match place {
+                    "filters" => definition["filters"].as_array_mut().unwrap().push(filter),
+                    _ => definition["filter_groups"] = json!([{ "filters": [filter] }]),
+                }
+                definition
+            };
+            let digest = |value: Value, exposed: bool| {
+                json!({ "field": "fields.digest_frequency", "operator": "equals",
+                    "value": value, "exposed": exposed })
+            };
+            for place in ["filters", "filter_groups"] {
+                for viewer in [&reader, &manager, &own] {
+                    let mut totals = Vec::new();
+                    for value in ["weekly", "daily", "never"] {
+                        // A fixed value, one of the address, and the visitor's.
+                        let fixed = gather_of(
+                            app,
+                            by(digest(json!(value), false), place),
+                            viewer,
+                            json!({}),
+                            &[],
+                        )
+                        .await
+                        .1;
+                        let arg = by(digest(json!({ "url_arg": "d" }), false), place);
+                        let argued = gather_of(app, arg, viewer, json!({}), &[("d", value)])
+                            .await
+                            .1;
+                        let asked = if place == "filters" {
+                            gather_of(
+                                app,
+                                by(digest(Value::Null, true), place),
+                                viewer,
+                                json!({ "fields.digest_frequency": value }),
+                                &[],
+                            )
+                            .await
+                            .1
+                        } else {
+                            0
+                        };
+                        totals.push([fixed, argued, asked]);
+                    }
+                    let what = format!("{kinds} in {place}: {totals:?}");
+                    if viewer.id == reader.id {
+                        assert_eq!(totals[0], totals[1], "{what}");
+                        assert_eq!(totals[1], totals[2], "{what}");
+                        assert_eq!(totals[0][..2], [always, always], "{what}");
+                    } else {
+                        // Who is shown the field finds by it: the person their own.
+                        assert_eq!(totals[0][0], totals[0][1], "{what}");
+                        assert!(totals[0][0] >= 1 || kinds[0] == "translation", "{what}");
+                        assert_eq!(totals[2][..2], [0, 0], "{what}");
+                    }
+                }
+            }
+        }
+
+        // The order.
+        let sorted = |kinds: Value, scope: &Value, direction: &str| {
+            json!({ "base_table": "item", "kinds": kinds, "filters": [scope], "sorts": [
+                { "field": "fields.digest_frequency", "direction": direction }] })
+        };
+        let ids = |rows: Vec<Value>| {
+            rows.into_iter()
+                .map(|r| r["id"].clone())
+                .collect::<Vec<_>>()
+        };
+        for (kinds, scope) in [
+            (json!(["profile"]), &profiles),
+            (json!(["content", "profile"]), &profiles),
+            (json!(["translation"]), &translations),
+        ] {
+            let mut orders = Vec::new();
+            for direction in ["asc", "desc"] {
+                let definition = sorted(kinds.clone(), scope, direction);
+                let (rows, total) = gather_of(app, definition, &reader, json!({}), &[]).await;
+                assert_eq!(total as usize, rows.len(), "{kinds}");
+                let mut rows = ids(rows);
+                rows.retain(|r| *r != json!(page));
+                orders.push(rows);
+            }
+            let other_way: Vec<Value> = orders[1].iter().rev().cloned().collect();
+            assert!(
+                orders[0] == orders[1] || (orders[0].len() < 2 && orders[0] == other_way),
+                "{kinds}: {orders:?}"
+            );
+        }
+        // A listing of profiles alone keeps its rows when the order is dropped,
+        // and one beside content keeps the content.
+        let (rows, _) = gather_of(
+            app,
+            sorted(json!(["profile"]), &profiles, "asc"),
+            &reader,
+            json!({}),
+            &[],
+        )
+        .await;
+        assert_eq!(rows.len(), 2);
+        let mixed = sorted(json!(["content", "profile"]), &profiles, "asc");
+        let (rows, _) = gather_of(app, mixed, &reader, json!({}), &[]).await;
+        assert!(rows.iter().any(|r| r["id"] == json!(page)), "{rows:?}");
+        // A filter on what everybody who reads the profile sees is as it was.
+        let plain = json!({ "base_table": "item", "kinds": ["profile"], "filters": [profiles,
+            { "field": "author_id", "operator": "equals", "value": two }] });
+        assert_eq!(gather_of(app, plain, &reader, json!({}), &[]).await.1, 1);
+    });
+}
+
+/// The options of a filter are values of fields: a profile gives them only to
+/// who is shown its fields, and a translation of it no more.
+#[test]
+fn a_filters_options_hold_no_hidden_field_of_a_profile() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_facet").await;
+        let other = person(app, "bg11p14_facet").await;
+        let mark = format!("v{}", Uuid::now_v7().simple());
+        let tag = Uuid::now_v7();
+        for account in [id, other] {
+            let profile = one_profile(&app.db, account, "the account").await;
+            let fields = json!({ "digest_frequency": mark, "topics": [tag] });
+            set_fields(&app.db, profile, fields.clone()).await;
+            common::translate(&app.db, profile, "it", "Profilo", fields).await;
+        }
+        let gather = app.state.gather();
+        let mut own = owner(id);
+        own.permissions = vec![READS.to_string()];
+        for (who, viewer, shown) in [
+            ("a visitor", UserContext::anonymous(), false),
+            ("a reader", holding(&[READS]), false),
+            ("the person", own, true),
+            (
+                "who administers accounts",
+                holding(&["administer users"]),
+                true,
+            ),
+            ("an administrator", admin(), true),
+        ] {
+            for kind in ["profile", "translation"] {
+                let mut definition: trovato_kernel::gather::QueryDefinition =
+                    serde_json::from_value(json!({ "base_table": "item", "kinds": [kind] }))
+                        .unwrap();
+                let access = gather
+                    .facet_access(&definition, &viewer, &[LIVE_STAGE_ID])
+                    .await
+                    .unwrap();
+                let tags = gather
+                    .fetch_faceted_reachable_tag_ids(
+                        "fields.topics",
+                        "",
+                        &[],
+                        "fields.topics",
+                        &Default::default(),
+                        &access,
+                    )
+                    .await
+                    .unwrap();
+                // The options of translations are drawn by the content rule, which
+                // admits none.
+                let expected = shown && kind == "profile";
+                if kind == "profile" || !viewer.is_admin() {
+                    assert_eq!(tags.contains(&tag), expected, "{who}: tags of a {kind}");
+                }
+                definition.item_type = Some(kind.to_string());
+                let access = gather
+                    .facet_access(&definition, &viewer, &[LIVE_STAGE_ID])
+                    .await
+                    .unwrap();
+                let values = gather
+                    .fetch_distinct_values("fields.digest_frequency", kind, &access)
+                    .await
+                    .unwrap();
+                if kind == "profile" || !viewer.is_admin() {
+                    assert_eq!(values.values.contains(&mark), expected, "{who}: {kind}");
+                }
+            }
+        }
+    });
+}
+
+// =============================================================================
+// At the same moment
+// =============================================================================
+
+async fn backend(conn: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}
+
+/// Until `run` waits for a lock `holder` has: whether it does. `false` when it
+/// ended without.
+async fn waits_for<T>(db: &PgPool, run: &tokio::task::JoinHandle<T>, holder: i32) -> bool {
+    loop {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(holder)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waits {
+            return true;
+        }
+        if run.is_finished() {
+            return false;
+        }
+    }
+}
+
+/// A database of its own with a second site and, as the previous release writes
+/// them, `accounts` accounts with no profile.
+async fn unhealed(prefix: &str, accounts: i32) -> (trovato_test_utils::ScratchDb, Uuid, Vec<Uuid>) {
+    let db = common::migrated_db::migrated_scratch_db(prefix).await;
+    let site = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'Second', 'second')")
+        .bind(site)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO users (id, name, pass, mail, status) \
+         SELECT ('0193a5a0-2222-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'late_' || n, \
+                '', '', 1 FROM generate_series(1, $1) n RETURNING id",
+    )
+    .bind(accounts)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    (db, site, ids)
+}
+
+const MOVE: &str = "UPDATE users SET tenant_id = $2 WHERE id = $1";
+const HEAL: &str = "SELECT create_profiles(ARRAY[$1::uuid])";
+
+/// A profile made at the moment its account moves to another site ends on the
+/// account's site, whichever comes first.
+#[test]
+fn a_profile_made_while_its_account_moves_is_on_the_accounts_site() {
+    run_test(async {
+        let (db, site, ids) = unhealed("bg11p14_move", 2).await;
+        let pool = db.pool();
+        for (id, moves_first) in [(ids[0], false), (ids[1], true)] {
+            let mut first = pool.begin().await.unwrap();
+            let holder = backend(&mut first).await;
+            let second = pool.clone();
+            let run = if moves_first {
+                sqlx::query(MOVE)
+                    .bind(id)
+                    .bind(site)
+                    .execute(&mut *first)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move { sqlx::query(HEAL).bind(id).execute(&second).await })
+            } else {
+                sqlx::query(HEAL)
+                    .bind(id)
+                    .execute(&mut *first)
+                    .await
+                    .unwrap();
+                tokio::spawn(
+                    async move { sqlx::query(MOVE).bind(id).bind(site).execute(&second).await },
+                )
+            };
+            let waited = waits_for(pool, &run, holder).await;
+            first.commit().await.unwrap();
+            run.await.unwrap().expect("the second one");
+            assert_eq!(
+                profiles(pool, id).await.len(),
+                1,
+                "moves first: {moves_first}"
+            );
+            assert_eq!(
+                profiles(pool, id).await[0].1,
+                site,
+                "moves first: {moves_first}, waited: {waited}"
+            );
+            assert!(waited, "moves first: {moves_first}");
+        }
+    });
+}
+
+/// Neither an account that is deleted nor a site that is keeps a profile made
+/// meanwhile, and none of them stops the other.
+#[test]
+fn a_profile_made_while_its_account_or_site_goes_goes_too() {
+    run_test(async {
+        let (db, site, ids) = unhealed("bg11p14_gone", 4).await;
+        let pool = db.pool();
+        sqlx::query("UPDATE users SET tenant_id = $1 WHERE id = ANY($2)")
+            .bind(site)
+            .bind(&ids[2..])
+            .execute(pool)
+            .await
+            .unwrap();
+        for (id, goes_first, sql, key) in [
+            (ids[0], false, "DELETE FROM users WHERE id = $1", ids[0]),
+            (ids[1], true, "DELETE FROM users WHERE id = $1", ids[1]),
+            (ids[2], false, "DELETE FROM users WHERE id = $1", ids[2]),
+            (ids[3], true, "DELETE FROM tenant WHERE id = $1", site),
+        ] {
+            let mut first = pool.begin().await.unwrap();
+            let holder = backend(&mut first).await;
+            let second = pool.clone();
+            let run = if goes_first {
+                sqlx::query(sql)
+                    .bind(key)
+                    .execute(&mut *first)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move { sqlx::query(HEAL).bind(id).execute(&second).await })
+            } else {
+                sqlx::query(HEAL)
+                    .bind(id)
+                    .execute(&mut *first)
+                    .await
+                    .unwrap();
+                tokio::spawn(async move { sqlx::query(sql).bind(key).execute(&second).await })
+            };
+            assert!(
+                waits_for(pool, &run, holder).await,
+                "{sql}, first: {goes_first}"
+            );
+            first.commit().await.unwrap();
+            run.await.unwrap().expect("no deadlock and no error");
+            assert!(
+                profiles(pool, id).await.is_empty(),
+                "{sql}, first: {goes_first}"
+            );
+        }
+    });
+}
+
+/// The backfill never holds one account while it waits for another, so nothing
+/// that takes accounts in another order can deadlock with it.
+#[test]
+fn the_backfill_waits_holding_nothing() {
+    run_test(async {
+        let (db, _, ids) = unhealed("bg11p14_order", 3).await;
+        let pool = db.pool();
+        let lock = "SELECT 1 FROM users WHERE id = $1 FOR UPDATE";
+        let mut other = pool.begin().await.unwrap();
+        let holder = backend(&mut other).await;
+        sqlx::query(lock)
+            .bind(ids[1])
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let filling = pool.clone();
+        let run = tokio::spawn(async move {
+            sqlx::raw_sql("CALL profiles_for_accounts(10)")
+                .execute(&filling)
+                .await
+        });
+        assert!(
+            waits_for(pool, &run, holder).await,
+            "it waits for the account"
+        );
+        // The accounts on both sides of it: refused at once if they are held.
+        for id in [ids[0], ids[2]] {
+            sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(id)
+                .execute(&mut *other)
+                .await
+                .expect("the backfill holds no account while it waits");
+        }
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(ids[1])
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        other.commit().await.unwrap();
+        run.await.unwrap().expect("the backfill ends");
+        for (id, left) in ids.into_iter().zip([1, 0, 1]) {
+            assert_eq!(profiles(pool, id).await.len(), left);
+        }
+    });
+}
+
+// =============================================================================
+// Through the other doors
+// =============================================================================
+
+/// An import record can neither write a profile nor change the type of them.
+#[test]
+fn an_import_changes_no_profile_and_not_their_type() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_imp").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let says = "is an account's profile, which";
+        for item_type in ["profile", "page"] {
+            let line = json!({ "type": "item", "id": profile, "item_type": item_type,
+                "title": "Taken", "author_id": id, "created": 1, "changed": 4_000_000_000_i64 });
+            let error =
+                trovato_kernel::import::import(&app.state, line.to_string().as_bytes(), false)
+                    .await
+                    .expect_err("a record of a profile");
+            let error = format!("{error:?}");
+            assert!(error.contains(says), "{item_type}: {error}");
+        }
+        assert_eq!(one_profile(&app.db, id, "after it").await, profile);
+
+        let stored = ItemType::find_by_type(&app.db, "profile")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut open = stored.clone();
+        open.settings["fields"][0]["settings"]["visibility"] = json!("public");
+        let mut fewer = stored.clone();
+        fewer.settings["fields"] = json!([]);
+        for changed in [open, fewer] {
+            let entity = trovato_kernel::config_storage::ConfigEntity::ItemType(changed);
+            let error = app.state.config_storage().save(&entity).await;
+            let error = format!("{:#}", error.expect_err("a record of the profile type"));
+            assert!(error.contains("the kernel's own"), "{error}");
+        }
+        let after = ItemType::find_by_type(&app.db, "profile")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.settings, stored.settings);
+    });
+}
+
+/// A group holds no profile: its type cannot list them, and one that says so
+/// from before the name was the kernel's still takes none in.
+#[test]
+fn a_group_holds_no_profile() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_grp").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let groups = app.state.groups();
+        let name = format!("bg11p14_g{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let mut kind = trovato_kernel::group::GroupType::new(
+            &name,
+            "BG11p14",
+            trovato_kernel::group::GroupVisibility::Private,
+        );
+        let (db, owned) = (app.db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM group_type WHERE machine_name = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&owned).execute(&db).await;
+            }
+        });
+        groups.save_type(&kind).await.expect("a group type");
+        kind.content_types
+            .push(trovato_kernel::group::GroupContentType {
+                item_type: "profile".to_string(),
+                cardinality: 1,
+            });
+        let error = groups
+            .save_type(&kind)
+            .await
+            .expect_err("profiles as content");
+        assert!(format!("{error:#}").contains("profile"), "{error:#}");
+        let mut named = kind.clone();
+        named.machine_name = "profile".to_string();
+        named.content_types.clear();
+        groups
+            .save_type(&named)
+            .await
+            .expect_err("a group of the name");
+
+        sqlx::query(
+            "UPDATE group_type SET config = jsonb_set(config, '{content_types}', \
+             '[{\"item_type\": \"profile\", \"cardinality\": 1}]') WHERE machine_name = $1",
+        )
+        .bind(&name)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let group = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed) \
+             VALUES ($1, $2, 'BG11p14 group', $3, 1, 1, 1)",
+        )
+        .bind(group)
+        .bind(&name)
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let error = groups.add_content(group, profile).await;
+        let error = format!("{:#}", error.expect_err("a profile in a group"));
+        assert!(error.contains("profile"), "{error}");
+        let line = json!({ "type": "relationship", "id": Uuid::now_v7(), "group_id": group,
+            "item_id": profile, "created": 1 })
+        .to_string();
+        trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+            .await
+            .expect_err("a relationship record of a profile");
+    });
+}
+
+/// An administrator of accounts on one site does not reach the profile of an
+/// account of another, and no export of accounts or groups holds any.
+#[test]
+fn a_profile_is_reached_from_no_other_site_and_in_no_export() {
+    run_test(async {
+        let app = shared_app().await;
+        let (here, person_here) = site(app, "bg11p14x").await;
+        let (there, person_there) = site(app, "bg11p14y").await;
+        let colleague = on(here, person(app, "bg11p14x_admin")).await;
+        let manages = |id: Uuid| {
+            let mut who = owner(id);
+            who.permissions = vec!["administer users".to_string(), READS.to_string()];
+            who
+        };
+        let profile = one_profile(&app.db, person_here, "the owner").await;
+        let items = app.state.items();
+        let save = |tenant: Uuid, manager: UserContext| async move {
+            let fields = change(json!({ "digest_frequency": "daily" }));
+            on(tenant, items.update(profile, fields, &manager)).await
+        };
+        assert!(
+            save(there, manages(person_there)).await.unwrap().is_none(),
+            "from another site"
+        );
+        let network = on(DEFAULT_TENANT_ID, items.load(profile)).await.unwrap();
+        assert!(network.is_none(), "from the network's own site");
+        assert!(on(there, items.load(profile)).await.unwrap().is_none());
+        let mut deny = Vec::new();
+        for (tenant, viewer) in [(there, manages(person_there)), (here, holding(&[READS]))] {
+            let words = json!({});
+            let write = on(
+                tenant,
+                items.translate(profile, "it", "Profilo", &words, &viewer),
+            );
+            deny.push(write.await.is_err());
+        }
+        assert_eq!(deny, [true, true], "no translation either");
+        assert!(
+            save(here, manages(colleague)).await.unwrap().is_some(),
+            "on its own"
+        );
+
+        let exports = on(here, async {
+            let users = trovato_kernel::import::export_users(&app.db).await.unwrap();
+            let groups = trovato_kernel::import::export_groups(&app.db)
+                .await
+                .unwrap();
+            serde_json::to_string(&(users, groups)).unwrap()
+        })
+        .await;
+        assert!(
+            exports.contains(&person_here.to_string()),
+            "the account is in it"
+        );
+        for hidden in [
+            profile.to_string().as_str(),
+            "digest_frequency",
+            "notify_email",
+        ] {
+            assert!(!exports.contains(hidden), "{hidden}");
+        }
+    });
+}
+
+// =============================================================================
+// What the upgrade leaves of the rest
+// =============================================================================
+
+/// A profile is as old as its account: one made by the upgrade is no newer than
+/// one made with an account.
+#[test]
+fn a_profile_is_as_old_as_its_account() {
+    run_test(async {
+        let (db, _, ids) = unhealed("bg11p14_age", 2).await;
+        let pool = db.pool();
+        sqlx::query("UPDATE users SET created = to_timestamp(1400000000) WHERE id = $1")
+            .bind(ids[0])
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql("CALL profiles_for_accounts(10)")
+            .execute(pool)
+            .await
+            .unwrap();
+        for id in ids {
+            let (account, created, changed, version): (i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT extract(epoch FROM u.created)::bigint, i.created, i.changed, r.created \
+                 FROM users u JOIN item i ON i.author_id = u.id AND i.kind = 4 \
+                 JOIN item_revision r ON r.id = i.current_revision_id WHERE u.id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!([created, changed, version], [account; 3]);
+        }
+    });
+}
+
+/// A language something is still written in is not deleted, and the profiles in
+/// it are not touched to find that out: the refusal waits for nobody who holds
+/// one. A language only profiles are in goes, and they move to the default.
+#[test]
+fn a_language_that_cannot_go_leaves_the_profiles_alone() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("bg11p14_lang").await;
+        let pool = db.pool();
+        let id = Uuid::now_v7();
+        for sql in [
+            "INSERT INTO language (id, label, weight, is_default, direction) \
+             VALUES ('xx', 'Leaving', 9, false, 'ltr')",
+            "INSERT INTO users (id, name, pass, mail, status) SELECT $1, 'speaker', '', '', 1",
+        ] {
+            let query = sqlx::query(sql);
+            let query = if sql.contains("$1") {
+                query.bind(id)
+            } else {
+                query
+            };
+            query.execute(pool).await.expect(sql);
+        }
+        sqlx::query(HEAL).bind(id).execute(pool).await.unwrap();
+        let profile = one_profile(pool, id, "the account").await;
+        let page = Uuid::now_v7();
+        sqlx::query("UPDATE item SET language = 'xx' WHERE id = $1")
+            .bind(profile)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, language) \
+             VALUES ($1, 'page', 'Written in it', $2, 1, 1, 1, 'xx')",
+        )
+        .bind(page)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let mut other = pool.begin().await.unwrap();
+        let holder = backend(&mut other).await;
+        sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
+            .bind(profile)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let deleting = pool.clone();
+        let run =
+            tokio::spawn(
+                async move { trovato_kernel::models::Language::delete(&deleting, "xx").await },
+            );
+        let waited = waits_for(pool, &run, holder).await;
+        other.rollback().await.unwrap();
+        let error = run.await.unwrap().expect_err("a page is written in it");
+        assert!(error.to_string().contains("1 item(s)"), "{error:#}");
+        assert!(!waited, "it held the profiles before it refused");
+
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(page)
+            .execute(pool)
+            .await
+            .unwrap();
+        let gone = trovato_kernel::models::Language::delete(pool, "xx").await;
+        assert!(gone.expect("only a profile is in it"));
+        let language: String = sqlx::query_scalar("SELECT language FROM item WHERE id = $1")
+            .bind(profile)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(language, "en");
     });
 }

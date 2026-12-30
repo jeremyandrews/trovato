@@ -51,6 +51,32 @@ const KEYS_ALIAS: &str = "gather_keys";
 /// that `item` does not have ([`GatherQueryBuilder::column_expr`]).
 const COMMENT_COUNT: &str = "comment_count";
 
+/// The columns of an item everybody who may open it is shown: a listing chosen or
+/// ordered by one of these tells nothing of a field.
+const PLAIN_ITEM_COLUMNS: [&str; 21] = [
+    "id",
+    "type",
+    "kind",
+    "title",
+    "author_id",
+    "status",
+    "created",
+    "changed",
+    "promote",
+    "sticky",
+    "stage_id",
+    "language",
+    "tenant_id",
+    "host_id",
+    "item_group_id",
+    "category_id",
+    "current_revision_id",
+    "retention_days",
+    "comment_mode",
+    COMMENT_COUNT,
+    LAST_ACTIVITY,
+];
+
 /// When an item was last changed or, if later, when the newest comment a
 /// visitor sees was made: another column of every item gather, computed for a
 /// gather that names it. `item.*` does not bring it.
@@ -669,6 +695,54 @@ impl GatherQueryBuilder {
         query.and_where(Expr::cust(crate::content::kind::kinds_predicate(
             &self.definition.kinds,
         )));
+        self.add_profile_field_rule(query);
+    }
+
+    /// Leave out the profiles whose fields the viewer is not shown, and the
+    /// translations of them, when the gather lists either and chooses or orders
+    /// its rows by a field: which rows match, their order and their number would
+    /// tell what the field holds. Every other row is filtered as before.
+    fn add_profile_field_rule(&self, query: &mut SelectStatement) {
+        let lists = super::access::ListedKinds::of(&self.definition);
+        if (lists.profiles || lists.translations)
+            && self.steers_by_a_field()
+            && let Some(rule) = crate::content::profile_kind::shown_fields_sql(self.viewer.as_ref())
+        {
+            query.and_where(Expr::cust(format!("({rule})")));
+        }
+    }
+
+    /// Whether a filter, a sort or a relationship reads the base item for
+    /// anything but the columns everybody who may open an item is shown
+    /// ([`PLAIN_ITEM_COLUMNS`]). A name that is not known counts.
+    fn steers_by_a_field(&self) -> bool {
+        let def = &self.definition;
+        let on_base = |alias: Option<&str>| {
+            alias.is_none_or(|a| !def.relationships.iter().any(|rel| rel.name == a))
+        };
+        let reads = |name: &str| !PLAIN_ITEM_COLUMNS.contains(&name);
+        let filters = def.all_filters().into_iter().any(|f| {
+            on_base(f.table_alias.as_deref())
+                && !matches!(
+                    f.operator,
+                    FilterOperator::Exists | FilterOperator::NotExists
+                )
+                && reads(&f.field)
+                // One that is not answered is not in the statement.
+                && self.build_scoped_condition(f, None).is_some()
+        });
+        filters
+            || def
+                .sorts
+                .iter()
+                .any(|s| on_base(s.table_alias.as_deref()) && reads(&s.field))
+            || def.relationships.iter().any(|rel| {
+                (on_base(rel.local_table.as_deref()) && reads(&rel.local_field))
+                    || rel.conditions.iter().any(|c| {
+                        c.table_alias.as_deref().is_some_and(|a| on_base(Some(a)))
+                            && reads(&c.field)
+                    })
+            })
     }
 
     /// Returns `true` when the base table is `"item"` — the only table
@@ -1117,6 +1191,16 @@ impl GatherQueryBuilder {
                     Alias::new(&rel.name),
                     on,
                 );
+                // A RIGHT join keeps the rows its ON refuses, beside no base
+                // row. (No tenant: a later RIGHT join found no row of this one.)
+                if matches!(rel.join_type, JoinType::Right)
+                    && let Some(rule) = Self::no_joined_profile(rel)
+                {
+                    let name = &rel.name;
+                    query.and_where(Expr::cust(format!(
+                        "(\"{name}\".\"tenant_id\" IS NULL OR ({rule}))"
+                    )));
+                }
             }
         }
     }
@@ -1149,10 +1233,25 @@ impl GatherQueryBuilder {
         self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
+    /// That `rel` reaches no profile ([`profile_kind::no_joined_profile_sql`]).
+    /// Said here and not in the registry of joinable tables, whose entries a
+    /// plugin may replace.
+    ///
+    /// [`profile_kind::no_joined_profile_sql`]: crate::content::profile_kind::no_joined_profile_sql
+    fn no_joined_profile(rel: &QueryRelationship) -> Option<String> {
+        if !is_safe_identifier(&rel.name) {
+            return Some("FALSE".to_string());
+        }
+        crate::content::profile_kind::no_joined_profile_sql(&rel.target_table, &rel.name)
+    }
+
     /// The registered row scope and the `conditions` of `rel`, as predicates
     /// on its alias.
     fn relationship_predicates(&self, rel: &QueryRelationship) -> Vec<SimpleExpr> {
         let mut out = Vec::new();
+        if let Some(rule) = Self::no_joined_profile(rel) {
+            out.push(Expr::cust(rule));
+        }
         if let Some(table) = super::joinable::joinable_table(&rel.target_table)
             && let Some(scope) = &table.row_scope
         {

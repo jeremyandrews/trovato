@@ -834,3 +834,71 @@ fn a_server_with_other_static_files_does_not_serve_the_stored_page() {
         }
     });
 }
+
+// --- an account that is blocked or opened again ---
+
+/// Whether a listing of profiles shows an account's depends on the account's
+/// state, so a change of it evicts the listings, as a save of an item does.
+/// Another change of the account leaves them.
+#[test]
+fn a_blocked_account_evicts_the_listings() {
+    run_test(async {
+        TEST_SERIAL.hold().await;
+        MAINTENANCE.hold_shared().await;
+        let app = app_with_page_cache(300).await;
+        let name = common::username("bg11p14_blocked");
+        let id = app
+            .state
+            .users()
+            .create(
+                trovato_kernel::models::CreateUser {
+                    name: name.clone(),
+                    password: "test-password-123".to_string(),
+                    mail: format!("{name}@example.com"),
+                    display_name: String::new(),
+                },
+                &admin(),
+                "admin",
+            )
+            .await
+            .expect("an account")
+            .id;
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(id)
+                .execute(&db)
+                .await;
+        });
+        let path = unique("/it/");
+        drain(&app).await;
+        for (what, input, evicts) in [
+            (
+                "its time zone",
+                serde_json::json!({ "timezone": "Europe/Rome" }),
+                false,
+            ),
+            ("blocked", serde_json::json!({ "status": 0 }), true),
+            ("opened again", serde_json::json!({ "status": 1 }), true),
+        ] {
+            get(&app, &path).await;
+            assert_eq!(
+                marker(&get(&app, &path).await).as_deref(),
+                Some("hit"),
+                "{what}"
+            );
+            app.state
+                .users()
+                .update(id, serde_json::from_value(input).unwrap(), &admin())
+                .await
+                .expect(what);
+            drain(&app).await;
+            let now = if evicts { "miss" } else { "hit" };
+            assert_eq!(
+                marker(&get(&app, &path).await).as_deref(),
+                Some(now),
+                "{what}"
+            );
+        }
+    });
+}

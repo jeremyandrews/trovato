@@ -825,6 +825,11 @@ anonymous viewer matches nothing), `ColumnIsTrue { column }`, and
 registered, and one registered by mistake is never found. A plugin's own
 tables keep working through the plugin table allowlist, outside the registry.
 
+One rule stands outside the registry, so no registration can take it away: a
+row of `item` or `item_translation` that a relationship reaches is never an
+account's profile nor a translation of one, for any viewer
+(`GatherQueryBuilder::relationship_predicates`).
+
 Validation (`validate_definition_with`) checks every new key and names the
 offending relationship: identifiers, known aliases, mode rules, the column
 allowlist, unique keys, and the limits above.

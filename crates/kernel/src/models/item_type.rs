@@ -454,6 +454,12 @@ impl ItemType {
         if let Some(stored) = &stored {
             crate::content::type_import::refuse_dropping_held(&mut tx, site, stored, &settings)
                 .await?;
+            if stored.kind == crate::content::kind::PROFILE_KIND {
+                crate::content::profile_kind::refuse_changing_own_fields(
+                    &stored.settings,
+                    &settings,
+                )?;
+            }
             crate::content::declared::carry_records(&stored.settings, &mut settings);
         }
         input.settings = Some(settings);

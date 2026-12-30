@@ -68,15 +68,10 @@ BEGIN
     UPDATE search_field_config SET bundle = new WHERE site IS NULL AND bundle = old;
     INSERT INTO lens_config (item_type, lens, config, changed)
         SELECT new, lens, config, changed FROM lens_config WHERE item_type = old;
-    IF site IS NULL THEN
-        DELETE FROM item_type WHERE type = old;
-    ELSE
-        DELETE FROM site_item_type WHERE type = old AND tenant_id = site;
-    END IF;
-    DELETE FROM lens_config WHERE item_type = old
-        AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old);
 
-    -- What a role may do with it. The new name starts with no grant of its own.
+    -- What a role may do with it: the new name starts with no grant of its own
+    -- and takes the old one's, before the old type goes, which would take the
+    -- `system` role's with it.
     DELETE FROM role_permissions p USING roles r
         WHERE r.id = p.role_id AND (site IS NULL OR r.tenant_id = site)
           AND (p.permission ~ ('^(view|create|edit|delete|clone) ' || new || ' content$')
@@ -89,6 +84,14 @@ BEGIN
           AND (p.permission ~ ('^(view|create|edit|delete|clone) ' || old || ' content$')
                OR p.permission ~ ('^(view|edit|delete) own ' || old || '$')
                OR p.permission ~ ('^(view|edit) field ' || old || ' '));
+
+    IF site IS NULL THEN
+        DELETE FROM item_type WHERE type = old;
+    ELSE
+        DELETE FROM site_item_type WHERE type = old AND tenant_id = site;
+    END IF;
+    DELETE FROM lens_config WHERE item_type = old
+        AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old);
 
     -- Fields of any type that refer to items of it.
     UPDATE item_type t SET settings = jsonb_set(t.settings, '{fields}', (

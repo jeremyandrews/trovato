@@ -965,6 +965,21 @@ and field access for free, which fields on the account row do not.
   every request to render the account, and a profile field must not be on that
   path. The profile type may show them on its form as account elements, not
   fields.
+- As old as its account: `created` and `changed` start at the account's own date.
+- Listings that show no profile read none, however many accounts there are: the
+  indexes that order them leave profiles out (`idx_item_no_profile_created` and
+  its siblings, `profile_items_plan_test`).
+- A gather that joins `item` or `item_translation`, or asks whether a row of them
+  exists, never reaches a profile or a translation of one, for any viewer. A
+  gather that lists profiles, or translations, and filters or orders by a field
+  leaves out the profiles whose fields the viewer is not shown, and the options
+  of an exposed filter never come from them: which rows match, their order and
+  their number would tell what the field holds.
+- No group holds a profile, and no import record changes one or takes the
+  kernel's own fields off its type.
+- Made while the account moves to another site, it ends on that site:
+  `create_profiles` holds the account as a reference does, and a change of
+  `users.tenant_id` waits for that.
 - Deleted with the account in the same transaction, with its revisions and
   translations, also when the account's posts are kept under another name. A
   trigger on `users` does the same for a statement that knows no profiles.

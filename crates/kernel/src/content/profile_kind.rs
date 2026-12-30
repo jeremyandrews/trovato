@@ -44,6 +44,89 @@ use crate::tap::UserContext;
 pub(crate) const NO_PROFILE_SQL: &str = "kind <> 4 AND NOT (kind = 8 AND EXISTS \
      (SELECT 1 FROM item original WHERE original.id = item.host_id AND original.kind = 4))";
 
+/// That the row a gather reaches as `alias`, of the table `table`, is neither a
+/// profile nor a translation of one; `None` for a table with no item rows.
+///
+/// A gather decides what a viewer sees of the row it lists, not of a row it
+/// joins or asks about, so for those the rule is that none is a profile, for
+/// every viewer. Literal codes, so a partial index still applies. `alias` is a
+/// relationship's name, which a definition may only write as an identifier.
+pub(crate) fn no_joined_profile_sql(table: &str, alias: &str) -> Option<String> {
+    let original = |host: &str| {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM item original \
+             WHERE original.id = \"{alias}\".\"{host}\" AND original.kind = 4)"
+        )
+    };
+    match table {
+        "item" => Some(format!(
+            "\"{alias}\".\"kind\" <> 4 AND (\"{alias}\".\"kind\" <> 8 OR {})",
+            original("host_id")
+        )),
+        "item_translation" => Some(original("item_id")),
+        _ => None,
+    }
+}
+
+/// The rows of `item` whose fields `viewer` may be shown, as far as profiles go:
+/// no profile of another person, nor a translation of one. `None` when `viewer`
+/// is shown every profile's fields ([`shows_fields_to`]). For a statement whose
+/// rows, their order or their number say something of a field.
+pub(crate) fn shown_fields_sql(viewer: Option<&UserContext>) -> Option<String> {
+    if viewer.is_some_and(|v| shows_fields_to(PROFILE_TYPE, v, false)) {
+        return None;
+    }
+    // The nil account has no profile.
+    let own = viewer
+        .filter(|v| v.authenticated)
+        .map_or(Uuid::nil(), |v| v.id);
+    Some(format!(
+        "(item.kind <> 4 OR item.author_id = '{own}') AND (item.kind <> 8 OR NOT EXISTS \
+         (SELECT 1 FROM item original WHERE original.id = item.host_id \
+          AND original.kind = 4 AND original.author_id <> '{own}'))"
+    ))
+}
+
+/// The fields the kernel made the profile type with: how an account is told of
+/// things.
+const NOTIFICATION_FIELDS: [&str; 6] = [
+    "notify_email",
+    "notify_site",
+    "notify_push",
+    "digest_frequency",
+    "quiet_hours_start",
+    "quiet_hours_end",
+];
+
+/// Refuse to replace the `stored` settings of the profile type with `incoming`,
+/// a config file's, when that drops one of the kernel's own fields, changes what
+/// it holds or lets more people see it. Fields beside them are the site's.
+pub(crate) fn refuse_changing_own_fields(
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Result<()> {
+    let of = |settings: &serde_json::Value, name: &str| {
+        let field = settings["fields"]
+            .as_array()?
+            .iter()
+            .find(|f| f["field_name"] == name)?;
+        Some((
+            field["field_type"].clone(),
+            field["settings"]["visibility"].clone(),
+        ))
+    };
+    for name in NOTIFICATION_FIELDS {
+        let held = of(stored, name);
+        if held.is_some() && held != of(incoming, name) {
+            anyhow::bail!(
+                "field '{name}' of the item type '{PROFILE_TYPE}' is the kernel's own: a file can \
+                 add fields beside it, and cannot drop it, change its type or change who sees it"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Why a write of a profile was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileRefused {

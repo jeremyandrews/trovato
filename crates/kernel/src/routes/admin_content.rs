@@ -2115,11 +2115,11 @@ mod tests {
         uuid::Uuid::parse_str(s).unwrap()
     }
 
-    /// The title sort is the expression idx_item_listed_title indexes, so the
+    /// The title sort is the expression idx_item_no_profile_title indexes, so the
     /// first page of a large site reads from the index in either direction.
     #[test]
     fn the_title_sort_is_the_natural_index_expression() {
-        let index = include_str!("../../migrations/20270101064312_item_listed_title_index.sql");
+        let index = include_str!("../../migrations/20270102075846_item_no_profile_title_index.sql");
         let title_sql = CONTENT_SORTS
             .iter()
             .find(|(k, _)| *k == "title")
@@ -2129,8 +2129,8 @@ mod tests {
         assert!(index.starts_with("-- no-transaction\n"), "{index}");
         assert!(
             index.contains(&format!(
-                "CREATE INDEX CONCURRENTLY idx_item_listed_title\n    \
-                 ON item (({title_sql})) WHERE kind <> 8;"
+                "CREATE INDEX CONCURRENTLY idx_item_no_profile_title\n    \
+                 ON item (({title_sql})) WHERE kind NOT IN (4, 8);"
             )),
             "{index}"
         );

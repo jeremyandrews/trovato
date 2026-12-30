@@ -224,6 +224,13 @@ impl GatherService {
             rows.push_str(&format!(" AND item.status = {status}"));
         }
         rows.push_str(&format!(" AND ({rule})"));
+        // An option is the value of a field: a profile gives its own only to
+        // who is shown its fields, and so do the translations of it.
+        if (lists.profiles || lists.translations)
+            && let Some(shown) = crate::content::profile_kind::shown_fields_sql(Some(viewer))
+        {
+            rows.push_str(&format!(" AND ({shown})"));
+        }
         Ok(FacetAccess { rows, shareable })
     }
 }

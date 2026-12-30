@@ -441,7 +441,13 @@ async fn create_site_inner(
     tx.commit().await?;
 
     crate::menu::invalidate_config_menus();
-    crate::cache::generation::bump(crate::cache::generation::CacheKind::TenantDomains);
+    use crate::cache::generation::CacheKind;
+    crate::cache::generation::bump(CacheKind::TenantDomains);
+    if adopted {
+        // Kept with the site they were on.
+        crate::cache::generation::bump_all(&[CacheKind::Users, CacheKind::Items]);
+        crate::edge_cache::purge([crate::edge_cache::tags::ITEMS]);
+    }
 
     Ok(CreatedSite {
         tenant,

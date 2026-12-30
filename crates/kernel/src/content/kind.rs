@@ -165,7 +165,8 @@ pub const fn listable_predicate_qualified() -> &'static str {
 /// site's items of every other kind, or asks which of them can have a page.
 ///
 /// Write this, never `kind <> 1`: `translation_guard_test` refuses that by hand.
-/// PostgreSQL proves the partial indexes that leave translations out from it.
+/// PostgreSQL proves the partial indexes that leave translations and profiles
+/// out from it.
 pub const fn standalone_predicate() -> &'static str {
     "kind NOT IN (1, 4, 7, 8)"
 }
@@ -270,9 +271,9 @@ pub fn is_kind_name(name: &str) -> bool {
 /// codes come from the registry in the same statement, so a kind added as a
 /// row needs no code; names that are not [`is_kind_name`]-shaped are dropped,
 /// and a list of only such names matches nothing. A list that does not name
-/// [`TRANSLATION_KIND`] says so in a literal too: the indexes that serve
-/// listings hold no translation, and PostgreSQL uses one only where the
-/// statement itself leaves them out.
+/// [`TRANSLATION_KIND`] says so in a literal too, and the same of
+/// [`PROFILE_KIND`]: the indexes that serve listings hold neither, and
+/// PostgreSQL uses one only where the statement itself leaves them out.
 pub fn kinds_predicate(names: &[String]) -> String {
     if names.is_empty() {
         return listable_predicate_qualified().to_string();
@@ -289,10 +290,11 @@ pub fn kinds_predicate(names: &[String]) -> String {
         "item.kind IN (SELECT code FROM item_kind WHERE name IN ({}))",
         quoted.join(", ")
     );
-    if names.iter().any(|n| n == TRANSLATION_KIND) {
-        codes
-    } else {
-        format!("item.kind <> 8 AND {codes}")
+    let names = |kind: &str| names.iter().any(|n| n == kind);
+    match (names(TRANSLATION_KIND), names(PROFILE_KIND)) {
+        (false, false) => format!("item.kind NOT IN (4, 8) AND {codes}"),
+        (false, true) => format!("item.kind <> 8 AND {codes}"),
+        (true, _) => codes,
     }
 }
 
@@ -418,8 +420,12 @@ mod tests {
         assert_eq!(kinds_predicate(&[]), "item.kind = 0");
         assert_eq!(
             kinds_predicate(&names),
-            "item.kind <> 8 AND \
+            "item.kind NOT IN (4, 8) AND \
              item.kind IN (SELECT code FROM item_kind WHERE name IN ('form', 'tag'))"
+        );
+        assert_eq!(
+            kinds_predicate(&["profile".to_string()]),
+            "item.kind <> 8 AND item.kind IN (SELECT code FROM item_kind WHERE name IN ('profile'))"
         );
         assert_eq!(
             kinds_predicate(&["translation".to_string()]),

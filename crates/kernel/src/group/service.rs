@@ -37,6 +37,8 @@ pub enum GroupError {
     NoItem(Uuid),
     #[error("a group cannot hold another group")]
     Nested,
+    #[error("a profile belongs to its account, not to a group")]
+    Profile,
     #[error("groups of type '{group_type}' cannot hold items of type '{item_type}'")]
     ContentTypeNotAllowed {
         group_type: String,
@@ -740,21 +742,27 @@ impl GroupService {
 
     /// Put `item_id` in the group `group_id`. Adding an item already there
     /// does nothing. Refused for a type the group's type does not list, for
-    /// a group item, and past the content type's cardinality.
+    /// a group item, for an account's profile or a translation of one, and past the content type's cardinality.
     pub async fn add_content(&self, group_id: Uuid, item_id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let (group, _, tenant) = self.lock_group_on_site(&mut tx, group_id).await?;
         // Locking the item serializes two additions of it, so cardinality
         // holds under concurrency. Only an item on the group's own site can
         // join it: another site's is refused as a missing one is.
-        let item_type: Option<String> =
-            sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
-                .bind(item_id)
-                .bind(tenant)
-                .fetch_optional(&mut *tx)
-                .await
-                .context("lock item")?;
-        let item_type = item_type.ok_or(GroupError::NoItem(item_id))?;
+        let item: Option<(String, bool)> = sqlx::query_as(
+            "SELECT type, kind = 4 OR EXISTS (SELECT 1 FROM item original \
+                 WHERE original.id = item.host_id AND original.kind = 4) \
+             FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+        )
+        .bind(item_id)
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("lock item")?;
+        let (item_type, profile) = item.ok_or(GroupError::NoItem(item_id))?;
+        if profile {
+            return Err(GroupError::Profile.into());
+        }
         // The group's type as stored, held in share mode until this commits,
         // so `save_type` cannot drop the item's type from it meanwhile; and
         // whether the item is itself a group, from the same table.

@@ -19,8 +19,14 @@
 --      hold for the statements of the release before this too, which is still
 --      serving while these files run and does not know of profiles.
 --
--- Additive: that release keeps working. An account it makes meanwhile has no
--- profile until its person opens their profile to edit it.
+-- Additive in what it stores, and a server of the release before this keeps
+-- working beside it, but for two things it reads as what a person wrote, since a
+-- profile is an item by the account: it makes a site for an existing account with
+-- a copy of the account that has no password, where it would have given the site
+-- the account itself, and its `trovato import` refuses to delete an account.
+-- UPGRADING.md, "Every account has a profile item", says to do neither before
+-- every server runs this release, and how to put it right. An account such a server
+-- makes has no profile until its person opens their profile to edit it.
 
 -- ---------------------------------------------------------------------------
 -- 1. What would be in the way
@@ -115,15 +121,29 @@ CREATE TRIGGER item_type_one_profile
 -- them in the `RETURNING` of the statement that writes it, which sees the row.
 -- Asked twice, also by two sessions at once, it makes one: the second waits for
 -- the first at `idx_item_profile_author`.
+--
+-- A profile is as old as its account, so the ones an upgrade makes are not the
+-- newest items of the site.
+--
+-- The accounts are held until the caller commits, as a reference to them holds
+-- them, by a statement of its own, so what is read after it is what is so: a
+-- deletion of the account waits and takes the profile along, and so does a move
+-- to another site (`users_site_change_waits`); after either this makes none, or
+-- one on the new site. A sign in is not kept waiting. The site is held first, as
+-- its deletion takes it before the accounts.
 CREATE FUNCTION create_profiles(p_accounts UUID[]) RETURNS BIGINT
 LANGUAGE plpgsql AS $$
 DECLARE
     made BIGINT;
 BEGIN
+    PERFORM 1 FROM tenant t
+    WHERE t.id IN (SELECT u.tenant_id FROM users u WHERE u.id = ANY (p_accounts))
+    ORDER BY t.id FOR KEY SHARE OF t;
+    PERFORM 1 FROM users u WHERE u.id = ANY (p_accounts) ORDER BY u.id FOR KEY SHARE;
     WITH wanted AS (
         SELECT u.id AS account, u.tenant_id, translation_new_id() AS item,
                translation_new_id() AS revision,
-               extract(epoch FROM clock_timestamp())::bigint AS at
+               extract(epoch FROM LEAST(u.created, clock_timestamp()))::bigint AS at
         FROM users u
         WHERE u.id = ANY (p_accounts) AND u.service_kind IS NULL
           AND u.id <> '00000000-0000-0000-0000-000000000000'
@@ -152,6 +172,11 @@ $$;
 -- time, each batch committed on its own. A run that was stopped is run again:
 -- what it wrote stays, and it walks past it.
 --
+-- It never waits for an account while it holds another, so nothing that takes
+-- accounts in an order of its own can deadlock with it: a batch passes by those
+-- somebody holds, and each of them is waited for alone, after the batch is
+-- committed.
+--
 -- It stays after the upgrade. A server of the previous release that was still
 -- running can make accounts without a profile, and
 -- `CALL profiles_for_accounts(10000);` finds them (UPGRADING.md).
@@ -160,6 +185,7 @@ DECLARE
     after UUID := '00000000-0000-0000-0000-000000000000';
     last UUID;
     accounts UUID[];
+    one UUID;
 BEGIN
     LOOP
         SELECT b.id INTO last FROM (
@@ -169,19 +195,25 @@ BEGIN
             ORDER BY u.id LIMIT batch
         ) b ORDER BY b.id DESC LIMIT 1;
         EXIT WHEN last IS NULL;
-        -- Locked by a statement of their own: an account deleted meanwhile is
-        -- gone from the next one, and one still here is not deleted before
-        -- this commits.
+        -- As `create_profiles` holds them, which then waits for none.
         SELECT array_agg(l.id) INTO accounts FROM (
-            SELECT u.id FROM users u
+            SELECT u.id FROM users u JOIN tenant t ON t.id = u.tenant_id
             WHERE u.id > after AND u.id <= last AND u.service_kind IS NULL
               AND NOT EXISTS (SELECT 1 FROM item i WHERE i.author_id = u.id AND i.kind = 4)
-            ORDER BY u.id FOR KEY SHARE OF u
+            ORDER BY u.id FOR KEY SHARE OF u, t SKIP LOCKED
         ) l;
         IF accounts IS NOT NULL THEN
             PERFORM create_profiles(accounts);
         END IF;
         COMMIT;
+        -- Those somebody held.
+        SELECT array_agg(u.id ORDER BY u.id) INTO accounts FROM users u
+        WHERE u.id > after AND u.id <= last AND u.service_kind IS NULL
+          AND NOT EXISTS (SELECT 1 FROM item i WHERE i.author_id = u.id AND i.kind = 4);
+        FOREACH one IN ARRAY COALESCE(accounts, '{}') LOOP
+            PERFORM create_profiles(ARRAY[one]);
+            COMMIT;
+        END LOOP;
         after := last;
     END LOOP;
 END;
@@ -234,6 +266,20 @@ $$;
 CREATE TRIGGER tenant_profiles_deleted
     BEFORE DELETE ON tenant
     FOR EACH ROW EXECUTE FUNCTION tenant_profiles_deleted();
+
+-- An account that moves to another site waits for whoever is making its profile
+-- (`create_profiles` holds the account as a reference does, which an update of
+-- `tenant_id` alone does not wait for), so the profile is there to follow it.
+CREATE FUNCTION users_site_change_waits() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM 1 FROM users WHERE id = NEW.id FOR UPDATE;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER users_site_change_waits
+    BEFORE UPDATE OF tenant_id ON users
+    FOR EACH ROW WHEN (OLD.tenant_id IS DISTINCT FROM NEW.tenant_id)
+    EXECUTE FUNCTION users_site_change_waits();
 
 -- An account a new site takes over (it owns nothing else) takes its profile
 -- along, with the same id and what it holds. A version is never changed, its

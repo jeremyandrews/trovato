@@ -419,19 +419,25 @@ pub(crate) async fn import_relationship(
     require_id(r.id, "id")?;
     let t = group_type_of(run, r.group_id).await?;
     require_id(r.item_id, "item_id")?;
-    let item_type: Option<String> =
-        sqlx::query_scalar("SELECT type FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
-            .bind(r.item_id)
-            .bind(run.tenant)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the item")?;
-    let item_type = item_type.ok_or_else(|| {
+    let item: Option<(String, bool)> = sqlx::query_as(
+        "SELECT type, kind = 4 OR EXISTS (SELECT 1 FROM item original \
+             WHERE original.id = item.host_id AND original.kind = 4) \
+         FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+    )
+    .bind(r.item_id)
+    .bind(run.tenant)
+    .fetch_optional(&mut *run.tx)
+    .await
+    .context("failed to look up the item")?;
+    let (item_type, profile) = item.ok_or_else(|| {
         anyhow::anyhow!(
             "item_id {} is not an item (stored, or on an earlier line)",
             r.item_id
         )
     })?;
+    if profile {
+        anyhow::bail!("{}", crate::group::GroupError::Profile);
+    }
     let nested: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_type WHERE machine_name = $1)")
             .bind(&item_type)

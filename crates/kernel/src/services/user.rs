@@ -636,6 +636,12 @@ impl UserService {
         let id = user.id;
         self.inner.cache.insert(id, user.clone());
         bump(CacheKind::Users);
+        // Who may open the account's profile, and what lists it, follow the
+        // account's state.
+        if user.status != before.status {
+            crate::edge_cache::purge([crate::edge_cache::tags::ITEMS]);
+            bump(CacheKind::Gather);
+        }
         self.dispatch_tap("tap_user_update", id, acting_user).await;
         info!(user_id = %id, "user updated");
         let before_fields = AccountFields {
