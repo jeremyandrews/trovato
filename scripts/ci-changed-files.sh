@@ -17,9 +17,9 @@
 #   anything else    `git merge-base HEAD <main>`: a dispatched run on a
 #                    branch, or a machine of one's own.
 #
-# CI checks out one commit, so what is missing is fetched: the one commit of a
-# pull request's base, or for a dispatched run the commits alone, without
-# their files. Bash 3.2 safe.
+# CI checks out one commit, so what is missing is fetched, without files' contents,
+# which the names do not need: a pull request's base alone, or for a dispatched
+# run the commits. Git fetches what a later command reads. Bash 3.2 safe.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -41,7 +41,7 @@ if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
   [ "$(printf '%s\n' "$parents" | awk 'NF' | wc -l | tr -d ' ')" = 2 ] \
     || { say "HEAD is not the merge commit of a pull request"; exit 1; }
   base=$(printf '%s\n' "$parents" | awk 'NR == 1')
-  have "$base" || git fetch --quiet --no-tags --depth=1 origin "$base" >&2 \
+  have "$base" || git fetch --quiet --no-tags --depth=1 --filter=blob:none origin "$base" >&2 \
     || { say "cannot fetch the base $base"; exit 1; }
 elif [ "${GITHUB_REF:-}" = refs/heads/main ]; then
   base=$head
