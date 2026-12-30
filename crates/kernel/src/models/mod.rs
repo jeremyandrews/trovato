@@ -22,6 +22,7 @@ pub mod tenant;
 pub mod tile;
 pub mod tile_conditions;
 pub mod tile_placement;
+pub(crate) mod tile_store;
 pub mod url_alias;
 pub mod user;
 pub mod user_mail_preference;

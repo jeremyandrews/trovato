@@ -14,7 +14,7 @@ mod common;
 
 use std::collections::{BTreeMap, HashMap};
 
-use common::own_site::{OwnSite, host_app, own_site};
+use common::own_site::{OwnSite, host_app};
 use common::{defer_cleanup, run_test};
 use serde_json::{Value, json};
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -247,6 +247,18 @@ async fn names(site: &OwnSite) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// A site with no tile: the ones of the standard menus every site is made with
+/// are taken off it, so a test counts and draws its own alone.
+async fn own_site(label: &str) -> OwnSite {
+    let site = common::own_site::own_site(label).await;
+    sqlx::query(common::tiles::REMOVE_OF_SITE)
+        .bind(site.tenant)
+        .execute(&host_app().db)
+        .await
+        .expect("remove the standard tiles");
+    site
 }
 
 /// One tile item placed in two regions draws in both, each as its own

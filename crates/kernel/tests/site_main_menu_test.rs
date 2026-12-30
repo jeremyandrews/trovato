@@ -48,6 +48,7 @@ const LINK_FORM: &str = "menu_link_form";
 const DELETE_FORM: &str = "menu_link_delete_form";
 
 /// The ends of the migrations' file names; their numbers may change on a merge.
+const TILES_MOVE_MIGRATION: &str = "_incompatible_tiles_into_items.sql";
 const SEED_MIGRATION: &str = "_site_main_menu.sql";
 const GRANT_MIGRATION: &str = "_site_owner_menus.sql";
 
@@ -233,15 +234,12 @@ async fn main_menu(db: &PgPool, tenant: Uuid) -> Vec<(String, String, i32)> {
 
 /// A tenant's live tiles showing the `main` menu: machine name and region.
 async fn main_tiles(db: &PgPool, tenant: Uuid) -> Vec<(String, String)> {
-    sqlx::query_as(
-        "SELECT machine_name, region FROM tile WHERE tenant_id = $1 AND stage_id = $2 \
-         AND tile_type = 'menu' AND config->>'menu_name' = 'main' ORDER BY machine_name",
-    )
-    .bind(tenant)
-    .bind(LIVE_STAGE_ID)
-    .fetch_all(db)
-    .await
-    .expect("read the menu tiles")
+    common::tiles::of_site(db, tenant)
+        .await
+        .into_iter()
+        .filter(|t| t.tile_type == "menu" && t.config["menu_name"] == "main")
+        .map(|t| (t.machine_name, t.region))
+        .collect()
 }
 
 fn home() -> (String, String, i32) {
@@ -560,28 +558,18 @@ fn the_owner_decides_where_the_menu_is_drawn() {
     run_test(async {
         let a = seed_site("bg79tile").await;
         let visitor = Browser::anonymous(app(), &a.host);
-        let set = |sql: &'static str| async move {
-            let done = sqlx::query(sql)
-                .bind(a.tenant)
-                .execute(&app().db)
-                .await
-                .expect("change the tile");
-            assert_eq!(done.rows_affected(), 1, "{sql}");
-        };
-        set("UPDATE tile SET region = 'sidebar' WHERE tenant_id = $1 AND machine_name = 'main_menu'")
-            .await;
+        let db = &app().db;
+        common::tiles::change(db, a.tenant, "main_menu", |tile| {
+            tile.region = "sidebar".to_string();
+        })
+        .await;
         let page = visitor.page("/").await;
         assert_eq!(main_nav(&page), ["/", "/blog"], "moved");
         assert!(!page.contains("region--navigation"), "moved: {page}");
-        set("UPDATE tile SET status = 0 WHERE tenant_id = $1 AND machine_name = 'main_menu'").await;
+        let id = common::tiles::change(db, a.tenant, "main_menu", |tile| tile.status = 0)
+            .await
+            .id;
         assert!(visitor.nav("/").await.is_empty(), "hidden");
-        let id: Uuid = sqlx::query_scalar(
-            "SELECT id FROM tile WHERE tenant_id = $1 AND machine_name = 'main_menu'",
-        )
-        .bind(a.tenant)
-        .fetch_one(&app().db)
-        .await
-        .unwrap();
         let owner = Browser::sign_in(app(), &a.host, "owner").await;
         saved(
             &owner
@@ -603,7 +591,7 @@ fn a_menu_without_a_tile_stays_in_the_header() {
     run_test(async {
         let a = seed_site("bg79older").await;
         for sql in [
-            "DELETE FROM tile WHERE tenant_id = $1",
+            common::tiles::REMOVE_OF_SITE,
             "DELETE FROM site_config WHERE tenant_id = $1 AND key = 'theme_tiles_placed'",
         ] {
             sqlx::query(sql)
@@ -1071,14 +1059,10 @@ fn an_imported_main_menu_replaces_the_seeded_links() {
 fn an_imported_main_menu_is_drawn_where_the_owner_put_the_tile() {
     run_test(async {
         let a = seed_site("bg79moved").await;
-        sqlx::query(
-            "UPDATE tile SET region = 'sidebar' \
-             WHERE tenant_id = $1 AND machine_name = 'main_menu'",
-        )
-        .bind(a.tenant)
-        .execute(&app().db)
-        .await
-        .unwrap();
+        common::tiles::change(&app().db, a.tenant, "main_menu", |tile| {
+            tile.region = "sidebar".to_string();
+        })
+        .await;
         let dir = tempfile::tempdir().unwrap();
         write_link(dir.path(), "/writing", "Writing", 1);
         import_into(&a.machine, dir.path()).await;
@@ -1147,14 +1131,15 @@ fn a_site_restores_its_exported_menu() {
             "{:?}",
             exported.warnings
         );
-        for table in ["tile", "menu_link"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE tenant_id = $1"
-            )))
-            .bind(a.tenant)
-            .execute(&app().db)
-            .await
-            .unwrap();
+        for sql in [
+            common::tiles::REMOVE_OF_SITE,
+            "DELETE FROM menu_link WHERE tenant_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(a.tenant)
+                .execute(&app().db)
+                .await
+                .unwrap();
         }
         import_into(&a.machine, dir.path()).await;
         assert_eq!(a.main().await, [home(), posts()]);
@@ -1292,24 +1277,38 @@ async fn insert_link(pool: &PgPool, tenant: Uuid, menu: &str, path: &str, hidden
     .expect("a link from before");
 }
 
-type Rows = (Vec<Value>, Vec<Value>, Vec<Value>);
+type Rows = Vec<Vec<Value>>;
 
-/// Every menu link, tile and remembered tile name there is.
+const LINKS: &str = "SELECT to_jsonb(m) FROM menu_link m ORDER BY id";
+const PLACED_NAMES: &str = "SELECT to_jsonb(c) FROM site_config c \
+     WHERE key = 'theme_tiles_placed' ORDER BY tenant_id";
+
+/// Every menu link, tile, place of one and remembered tile name there is.
 async fn everything(pool: &PgPool) -> Rows {
-    let mut all = Vec::new();
-    for sql in [
-        "SELECT to_jsonb(m) FROM menu_link m ORDER BY id",
-        "SELECT to_jsonb(t) FROM tile t ORDER BY id",
-        "SELECT to_jsonb(c) FROM site_config c WHERE key = 'theme_tiles_placed' ORDER BY tenant_id",
-    ] {
-        all.push(sqlx::query_scalar(sql).fetch_all(pool).await.unwrap());
-    }
-    let mut all = all.into_iter();
-    (
-        all.next().unwrap(),
-        all.next().unwrap(),
-        all.next().unwrap(),
+    all_of(
+        pool,
+        &[
+            LINKS,
+            "SELECT to_jsonb(i) FROM item i WHERE kind = 6 ORDER BY id",
+            "SELECT to_jsonb(p) FROM tile_placement p ORDER BY id",
+            PLACED_NAMES,
+        ],
     )
+    .await
+}
+
+/// [`everything`] in a database where a tile was a row of `tile`.
+async fn everything_before_the_move(pool: &PgPool) -> Rows {
+    let tiles = "SELECT to_jsonb(t) FROM tile t ORDER BY id";
+    all_of(pool, &[LINKS, tiles, PLACED_NAMES]).await
+}
+
+async fn all_of(pool: &PgPool, reads: &[&'static str]) -> Rows {
+    let mut all = Vec::new();
+    for sql in reads {
+        all.push(sqlx::query_scalar(*sql).fetch_all(pool).await.unwrap());
+    }
+    all
 }
 
 /// The migrations give a site without a `main` menu the links and the tile a
@@ -1386,10 +1385,25 @@ fn existing_sites_are_given_a_main_menu_once() {
                 owners.insert(id);
             }
         }
-        let network_before = (
-            main_menu(pool, DEFAULT_TENANT_ID).await,
-            main_tiles(pool, DEFAULT_TENANT_ID).await,
-        );
+        let network_before = main_menu(pool, DEFAULT_TENANT_ID).await;
+        let tiles_before: i64 = sqlx::query_scalar("SELECT count(*) FROM tile")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+
+        // As far as the release the seed was written for: a later one makes the
+        // tiles items, and runs neither file again.
+        let moved = version_of(&migration_ending(TILES_MOVE_MIGRATION));
+        migrate(pool, Some(moved)).await;
+        let after = everything_before_the_move(pool).await;
+        for file in [&seed, &grant] {
+            let sql = std::fs::read_to_string(file).unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(pool)
+                .await
+                .expect("run the migration again");
+        }
+        assert_eq!(everything_before_the_move(pool).await, after);
 
         migrate(pool, None).await;
 
@@ -1407,13 +1421,13 @@ fn existing_sites_are_given_a_main_menu_once() {
             );
             assert!(main_tiles(pool, site).await.is_empty());
         }
-        assert_eq!(network_before, (Vec::new(), Vec::new()));
+        assert_eq!((network_before, tiles_before), (Vec::new(), 0));
         assert_eq!(
             (
                 main_menu(pool, DEFAULT_TENANT_ID).await,
                 main_tiles(pool, DEFAULT_TENANT_ID).await
             ),
-            network_before,
+            (Vec::new(), Vec::new()),
             "SQL cannot tell the main site from a single site, so it adds nothing"
         );
         let held: Vec<Uuid> =
@@ -1423,16 +1437,6 @@ fn existing_sites_are_given_a_main_menu_once() {
                 .await
                 .unwrap();
         assert_eq!(held.into_iter().collect::<BTreeSet<_>>(), owners);
-
-        let after = everything(pool).await;
-        for file in [&seed, &grant] {
-            let sql = std::fs::read_to_string(file).unwrap();
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(pool)
-                .await
-                .expect("run the migration again");
-        }
-        assert_eq!(everything(pool).await, after);
     });
 }
 
@@ -1538,7 +1542,8 @@ fn the_main_site_is_given_a_menu_once() {
         assert_eq!(main_menu(db.pool(), DEFAULT_TENANT_ID).await, [home()]);
         for sql in [
             "DELETE FROM menu_link WHERE menu_name = 'main'",
-            "DELETE FROM tile WHERE machine_name = 'main_menu'",
+            "DELETE FROM item WHERE id IN \
+             (SELECT tile_id FROM tile_placement WHERE machine_name = 'main_menu')",
         ] {
             let done = sqlx::query(sql).execute(db.pool()).await.unwrap();
             assert_eq!(done.rows_affected(), 1, "{sql}");

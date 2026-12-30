@@ -4,6 +4,9 @@
 {% block page_title %}{{ t(s="Moderated content") }}{% endblock page_title %}
 {% block page_actions %}<a href="/admin/content" class="button button--secondary">{{ t(s="All content") }}</a>{% endblock page_actions %}
 
+{#- A row is an item or, with `language`, its words in that language by name:
+    `review` is then the version that waits, `revisions` the language's
+    versions, and `edit` its form, for who may open it. -#}
 {% block content %}
 <div class="admin-card">
     {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_content::list_moderated); every value is escaped by the form templates #}
@@ -27,7 +30,11 @@
             {% for item in items %}
             <tr>
                 <th scope="row">
-                    {% if item.ahead %}
+                    {% if item.language %}
+                    {# SAFE: escaped here, only its slashes are put back #}
+                    <a id="row-{{ item.id }}" href="{{ item.review | escape | replace(from="&#x2F;", to="/") | safe }}">{{ item.title }}</a>
+                    <span class="badge">{{ item.language }}</span>
+                    {% elif item.ahead %}
                     <a id="row-{{ item.id }}" href="/item/{{ item.id }}/latest">{{ item.title }}</a>
                     {% else %}
                     <a id="row-{{ item.id }}" href="/item/{{ item.id }}">{{ item.title }}</a>
@@ -38,8 +45,13 @@
                 <td>{% if item.ahead %}{{ t(s="{state} (ahead of the published version)", state=t(s=item.state)) }}{% else %}{{ t(s=item.state) }}{% endif %}</td>
                 <td>{{ admin_time(ts=item.changed) }}</td>
                 <td class="operations">
+                    {% if item.language %}
+                    {% if item.edit %}{{ list::row_action(href=item.edit, text=t(s="Edit", ctx="row action"), id="act-edit-" ~ item.id, row_id="row-" ~ item.id) }}{% endif %}
+                    {{ list::row_action(href=item.revisions, text=t(s="Revisions", ctx="row action"), id="act-revisions-" ~ item.id, row_id="row-" ~ item.id) }}
+                    {% else %}
                     {{ list::row_action(href="/admin/content/" ~ item.id ~ "/edit", text=t(s="Edit", ctx="row action"), id="act-edit-" ~ item.id, row_id="row-" ~ item.id) }}
                     {{ list::row_action(href="/item/" ~ item.id ~ "/revisions", text=t(s="Revisions", ctx="row action"), id="act-revisions-" ~ item.id, row_id="row-" ~ item.id) }}
+                    {% endif %}
                 </td>
             </tr>
             {% endfor %}

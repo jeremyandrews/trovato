@@ -281,9 +281,12 @@ impl Menu {
                    JOIN category_tag s ON s.id = i.stage_id \
                    WHERE i.tenant_id = $1 AND i.menu_name = $2 AND i.kind = 7 \
                    ORDER BY 1) AS stages, \
-             ARRAY(SELECT label::text FROM tile WHERE tenant_id = $1 AND tile_type = 'menu' \
-                   AND COALESCE(NULLIF(config->>'menu_name', ''), 'main') = $2 \
-                   ORDER BY label, id) AS tiles",
+             ARRAY(SELECT i.title::text FROM tile_placement p JOIN item i ON i.id = p.tile_id \
+                   JOIN item_type t ON t.type = i.type \
+                   WHERE p.tenant_id = $1 AND t.settings->'tile'->>'renderer' = 'menu' \
+                   AND COALESCE(NULLIF(COALESCE(i.fields->'menu'->>'value', i.fields->>'menu'), ''), \
+                                'main') = $2 \
+                   ORDER BY i.title, p.id) AS tiles",
         )
         .bind(write_tenant())
         .bind(name)

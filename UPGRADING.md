@@ -7,6 +7,157 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Translations of moderated types go through review
+
+**Who this affects:** a site that has a content type with moderation and translates
+its items, by hand or with a plugin. For a type without moderation, read the last point
+of the list if a plugin saves translations on your site.
+
+**What changed:** saving a translation of such an item no longer publishes it at once.
+The words follow the workflow of the item's type: the first save of a language makes a
+draft, and it is on the site when somebody publishes it. The translations you have are
+published ones and stay so. On a type without moderation saving publishes as before.
+
+- A translator needs a transition of the workflow besides `translate content`. Without
+  one every save is refused.
+- **Remove this translation** is there for who may archive.
+- A plugin that calls `save-translation` makes a draft the first time. Later saves stay
+  in the state the words are in; over published words that the user it acts for may not
+  publish, a save makes a draft. `delete-translation` needs the right to archive.
+- On a type without moderation an editor can now leave a translation as a draft, by not
+  ticking **Published**. A plugin that saves the same language while that draft waits goes
+  on with the draft: its words are saved and nothing is published, until somebody saves
+  the language with **Published** ticked. The tool `item_translation_save` publishes when it
+  is told `published: true`. Without a draft a plugin's save publishes, as before.
+
+**Find out before you upgrade.** The types with moderation, and how many translations
+each has:
+
+```sql
+SELECT ty.type, ty.label, COALESCE(ty.settings ->> 'moderation_workflow', 'editorial') AS workflow,
+       count(t.item_id) AS translations
+FROM item_type ty
+LEFT JOIN item i ON i.type = ty.type
+LEFT JOIN item_translation t ON t.item_id = i.id
+WHERE ty.settings ->> 'moderation' = 'true'
+GROUP BY 1, 2, 3 ORDER BY 1;
+```
+
+No row, nothing to do. Otherwise, the roles that may translate items of those types, with
+the transitions of a workflow that each has. Who may edit an item may translate it too,
+with a tool or through a plugin, and is in the list:
+
+```sql
+SELECT r.name AS role,
+       string_agg(p.permission, ', ' ORDER BY p.permission)
+           FILTER (WHERE p.permission LIKE 'use % transition %') AS transitions
+FROM roles r JOIN role_permissions p ON p.role_id = r.id
+GROUP BY r.id, r.name
+HAVING bool_or(p.permission IN ('translate content', 'edit any content', 'edit own content')
+               OR EXISTS (SELECT 1 FROM item_type ty
+                          WHERE ty.settings ->> 'moderation' = 'true'
+                            AND p.permission IN ('edit any ' || ty.type, 'edit own ' || ty.type,
+                                                 'edit ' || ty.type || ' content')))
+ORDER BY 1;
+```
+
+A role of a group type that gives `edit` on the group's content lets its holders translate
+that content as well. It is not in the list, since the transitions are asked of the roles of
+the site.
+
+For each role in it, choose on **Permissions**: `use editorial transition
+create_new_draft` (or that of the type's own workflow) lets it save drafts, and
+`use editorial transition publish` besides that lets it publish. For a plugin, the
+user it acts for needs them; in the background that is the role `system`.
+
+## Tiles are items: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- Every tile is an item of a tile type, and where it shows is a **placement**: a
+  region, a weight, whether it is shown, and its visibility. Both have the id the
+  tile had. Pages look the same, and the tile screens, the tile tools,
+  `trovato import` and `tile.*.yml` files work as before.
+- The table `tile` is gone. A plugin or a script with SQL of its own on `tile`
+  fails until it is changed. The published `ritrovo_importer` is one: it writes
+  the text of its five tiles there.
+- An empty list of paths or roles hid a tile everywhere, and hides it still: the
+  tile is there and not shown. If you turn it on, it has no such rule any more
+  and shows everywhere, so set the rule first.
+- `paths_exclude` beside `paths` was never read and is dropped, so nothing
+  changes on a page.
+- A tile that was on a stage other than Live was on no page. It is a Live tile
+  now, not shown.
+- A site may have 500 tiles. One with more keeps them all, and can add none.
+
+**Before you upgrade,** look for tiles that stop it: a visibility that is not an
+object, a rule of the wrong kind, more than 100 paths, a path over 255 bytes once
+its special characters (`\ * ? { } [ ]`) are escaped, or the id of an item.
+
+```sql
+SELECT t.id, t.machine_name, b.machine_name AS site, t.visibility
+FROM tile t JOIN tenant b ON b.id = t.tenant_id
+WHERE jsonb_typeof(t.visibility) IS DISTINCT FROM 'object'
+   OR EXISTS (SELECT 1 FROM item i WHERE i.id = t.id)
+   OR (t.visibility ? 'audience' AND jsonb_typeof(t.visibility->'audience') <> 'string')
+   OR EXISTS (SELECT 1 FROM unnest(ARRAY['paths', 'paths_exclude', 'roles', 'item_types']) k
+              WHERE t.visibility ? k AND
+                    (jsonb_typeof(t.visibility->k) <> 'array'
+                     OR jsonb_path_exists(t.visibility->k, 'strict $[*] ? (@.type() != "string")')))
+   OR jsonb_path_exists(t.visibility, 'lax $.paths[100]')
+   OR jsonb_path_exists(t.visibility, 'lax $.paths_exclude[100]')
+   OR EXISTS (SELECT 1 FROM unnest(ARRAY['paths', 'paths_exclude']) k,
+                             jsonb_path_query(t.visibility, ('lax $.' || k || '[*]')::jsonpath) p
+              WHERE octet_length(regexp_replace(p #>> '{}', '([\\*?{}[\]])', '\\\1', 'g')) > 255);
+```
+
+The release you run may have the table `tile_placement` already (0.106 and
+later). If it does, ask this too: a placement may have the id or the name of a
+tile.
+
+```sql
+SELECT t.id, t.machine_name, b.machine_name AS site, p.id AS placement
+FROM tile t JOIN tenant b ON b.id = t.tenant_id
+JOIN tile_placement p ON p.id = t.id
+  OR (p.tenant_id = t.tenant_id AND p.machine_name = t.machine_name
+      AND t.stage_id = '0193a5a0-0000-7000-8000-000000000001');
+```
+
+A row here may stop the upgrade, with "tile(s) cannot become items" and each
+tile's name, id, site and reason. Nothing is changed then, and the version you
+run keeps running. Change the tile or delete it, and start the upgrade again. The
+queries count every path as it is written, so a tile with a path twice, or one
+with encoded characters, may still fit.
+
+**What to do:** stop every server of the site, back up the database, and start
+the new version, which migrates before it serves. A database with
+10,000 tiles took about 7 seconds on a busy workstation. Tiles move
+10,000 at a time, and an upgrade that is interrupted goes on where it stopped
+when you start it again.
+
+**What the upgrade may say.** Each is a warning in the log that starts with "the
+tile", its name, its id and its site. None of them changes a page, but where the
+table says so.
+
+| The tile, or its rule or setting | What to do |
+|---|---|
+| "its list of paths let it on no page" (or "of roles") | Nothing, or delete the tile. It is kept and not shown |
+| "its paths_exclude was never read beside its paths" | Nothing. To have it, take out `paths`, or wait for the placement screen, which reads both |
+| "its paths rule … matched no page, since an address has such a character encoded" | Write the path percent encoded (`/caf%C3%A9`) if the tile should show there |
+| "its paths rule … has a character encoded that an address may hold as it is, and now matches both" | Look at the rule: `/a%2Fb` is now `/a/b` too, so a tile may show on one page more |
+| "its audience … was no rule", "its visibility has an unknown rule" | Nothing. It let everybody see the tile |
+| "its setting … is unknown and is dropped" | Nothing. No template of the kernel read it. A template of your own that did reads a field of the tile's type now |
+| "its setting … could not be read and is dropped, which draws it as it was drawn" | Choose the setting again on the tile's form if you want another |
+| "its setting … could not be read, so no page showed it" | Correct the setting on the tile's form and turn the tile on, or delete it |
+| "nothing draws a tile of the type …" | Nothing, or delete it. Its text is kept and not shown |
+| "it was on the stage …" | Turn it on if you want it on the site, or delete it |
+| "another tile of its site has its name: it is … now, and so are its HTML id, its CSS class and its own template" | Change your CSS or rename your template (`elements/tile--…`) if it was about this tile |
+
+A config import says the same of a `tile.*.yml` file from before the upgrade.
+
 ## Translations are items: planned downtime
 
 **Who this affects:** every site. A site with translations needs planned downtime,

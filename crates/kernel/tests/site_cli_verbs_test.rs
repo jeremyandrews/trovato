@@ -465,14 +465,18 @@ fn site_item_list_is_the_site_own_paged_and_filtered() {
             .collect();
         let unique: BTreeSet<Uuid> = ids.iter().copied().collect();
         assert_eq!(unique.len(), ids.len(), "no item repeats across pages");
-        let stored: BTreeSet<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1")
-            .bind(a)
-            .fetch_all(&app.db)
-            .await
-            .expect("site A's items")
-            .into_iter()
-            .collect();
-        assert_eq!(unique, stored, "every item of site A, none missing");
+        let stored: BTreeSet<Uuid> =
+            sqlx::query_scalar("SELECT id FROM item WHERE tenant_id = $1 AND kind <> 6")
+                .bind(a)
+                .fetch_all(&app.db)
+                .await
+                .expect("site A's items")
+                .into_iter()
+                .collect();
+        assert_eq!(
+            unique, stored,
+            "every item of site A but its tiles, none missing"
+        );
         for id in pages.iter().chain(&notes) {
             assert!(unique.contains(id), "{id} listed");
         }
