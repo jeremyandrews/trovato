@@ -28,9 +28,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, r.changed, r.thread, coalesce((select n.value from item_aggregate n where n.name = ? and n.key = $?::uuid::text and n.scope = ?), ?) as total from item r where r.host_id = $? and r.kind = ? and r.thread > $?::text and r.status = ? order by r.thread limit $?"
 
-["media_refs_10.anonymous.cold".statements."select:item_type_of:f0bcfb1d"]
+["media_refs_10.anonymous.cold".statements."select:item_type:272bb8cc"]
 count = 1
-sql = "select own, type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings, kind from item_type_of($?)"
+sql = "select own, not own and exists (select ? from item_type c where c.type = $? and c.template) as template, type as type_name, label, description, has_title, title_label, plugin, coalesce(settings, ?::jsonb) as settings, kind from item_type_of($?)"
 
 ["media_refs_10.anonymous.cold".statements."select:menu_link:d2763d45"]
 count = 1
