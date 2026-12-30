@@ -1,0 +1,1654 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Comments can have their own fields (BG11 part 10): a comment type is an item
+//! type of the kind `comment`, a content type names the one its comments are
+//! of, and what the type's fields hold is written, checked, shown and kept
+//! from who may not see it as the fields of any other item are.
+//!
+//! Requires Postgres and Redis (the shared `TestApp`) and the fixture plugin
+//! `test_comment_taps` (`./scripts/ci-build-plugins.sh`).
+
+mod common;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, defer_cleanup, run_test, shared_app};
+use serde_json::{Value, json};
+use trovato_kernel::models::CreateItem;
+use trovato_kernel::models::item_type::{CreateItemType, ItemType};
+use trovato_kernel::tap::UserContext;
+use uuid::Uuid;
+
+// =============================================================================
+// What a test makes
+// =============================================================================
+
+fn suffix() -> String {
+    Uuid::now_v7().simple().to_string()[20..].to_string()
+}
+
+fn admin() -> UserContext {
+    UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
+}
+
+/// Remove the type `name`, its items and the comments on them when the test
+/// ends, whichever type those comments are of.
+fn forget_type(app: &TestApp, name: &str) {
+    app.cleanup_content_type_on_exit(name);
+    let (pool, name) = (app.db.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item_aggregate WHERE name = 'comments' AND key IN \
+             (SELECT id::text FROM item WHERE type = $1)",
+            "DELETE FROM url_alias WHERE source IN \
+             (SELECT '/item/' || id::text FROM item WHERE type = $1)",
+            "DELETE FROM item WHERE host_id IN (SELECT id FROM item WHERE type = $1)",
+            "DELETE FROM item WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&name).execute(&pool).await;
+        }
+    });
+}
+
+/// A whole number from 1 to 5.
+fn rating(required: bool) -> Value {
+    json!({ "field_name": "rating", "field_type": "Integer", "label": "Rating",
+            "required": required, "cardinality": 1,
+            "settings": { "constraints": { "min": 1, "max": 5 } } })
+}
+
+/// A line of text named `name`.
+fn text(name: &str, label: &str) -> Value {
+    json!({ "field_name": name, "field_type": { "Text": { "max_length": null } }, "label": label,
+            "required": false, "cardinality": 1, "settings": {} })
+}
+
+/// What every comment type is made of, with `extra` fields after it.
+fn comment_settings(extra: &[Value]) -> Value {
+    let mut fields = vec![
+        json!({ "field_name": "body", "field_type": "TextLong", "label": "Comment",
+                "required": false, "cardinality": 1, "settings": {} }),
+        json!({ "field_name": "parent", "field_type": { "RecordReference": "comment" },
+                "label": "In reply to", "required": false, "cardinality": 1,
+                "settings": { "system": true } }),
+        json!({ "field_name": "tombstone", "field_type": "Boolean", "label": "Deleted",
+                "required": false, "cardinality": 1, "settings": { "system": true } }),
+    ];
+    fields.extend_from_slice(extra);
+    json!({ "has_page": false, "title_constraints": { "max_length": 255 },
+            "rules": [{ "at_least_one": ["title", "body"] }], "fields": fields })
+}
+
+/// A comment type with `extra` fields, removed when the test ends.
+async fn comment_type(app: &TestApp, extra: &[Value]) -> String {
+    let name = format!("bg11p10_c{}", suffix());
+    forget_type(app, &name);
+    let settings = comment_settings(extra);
+    ItemType::upsert(
+        &app.db,
+        CreateItemType {
+            type_name: name.clone(),
+            label: name.clone(),
+            description: None,
+            has_title: Some(true),
+            title_label: Some("Subject".to_string()),
+            plugin: "core".to_string(),
+            settings: Some(settings.clone()),
+            kind: "comment".to_string(),
+        },
+    )
+    .await
+    .expect("store the comment type");
+    app.state
+        .content_types()
+        .replace(&name, &name, None, settings)
+        .await
+        .expect("register the comment type");
+    name
+}
+
+/// A content type whose comments are of `comments`, removed with its items
+/// when the test ends.
+async fn host_type(app: &TestApp, comments: Option<&str>) -> String {
+    app.ensure_plugin_enabled("trovato_comments").await;
+    let name = format!("bg11p10_h{}", suffix());
+    forget_type(app, &name);
+    let mut settings = json!({ "fields": [], "comment_mode": "open" });
+    if let Some(comments) = comments {
+        settings["comment_type"] = json!(comments);
+    }
+    app.state
+        .content_types()
+        .replace(&name, &name, None, settings)
+        .await
+        .expect("register the host type");
+    name
+}
+
+/// A published item of `item_type`.
+async fn host_of(app: &TestApp, item_type: &str, title: &str) -> Uuid {
+    app.state
+        .items()
+        .create(
+            CreateItem {
+                item_type: item_type.to_string(),
+                title: title.to_string(),
+                author_id: Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(json!({})),
+                stage_id: None,
+                language: Some("en".to_string()),
+                log: None,
+            },
+            &admin(),
+        )
+        .await
+        .expect("create the host")
+        .id
+}
+
+/// What a commenter needs to post and edit without review, whatever the site's
+/// default status is.
+const COMMENTER: &[&str] = &[
+    "access content",
+    "post comments",
+    "skip comment approval",
+    "edit own comments",
+];
+
+/// A signed in account holding `permissions`, deleted when the test ends.
+async fn account(app: &TestApp, prefix: &str, permissions: &[&str]) -> (Uuid, String) {
+    common::user_holding(app, prefix, permissions).await
+}
+
+/// An administrator's cookies.
+async fn administrator(app: &TestApp) -> String {
+    common::owned_login(app, "bg11p10-admin", true).await.1
+}
+
+// =============================================================================
+// Requests
+// =============================================================================
+
+struct Answer {
+    status: StatusCode,
+    location: String,
+    html: String,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.html).unwrap_or_else(|e| panic!("{e}: {}", self.html))
+    }
+}
+
+async fn send(app: &TestApp, cookies: &str, request: Request<Body>) -> Answer {
+    let response = app.request_with_cookies(request, cookies).await;
+    let status = response.status();
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("read the body");
+    Answer {
+        status,
+        location,
+        html: String::from_utf8_lossy(&bytes).into_owned(),
+    }
+}
+
+async fn get(app: &TestApp, cookies: &str, uri: &str) -> Answer {
+    let request = Request::get(uri)
+        .header("x-forwarded-for", common::test_ip_for(cookies))
+        .body(Body::empty())
+        .unwrap();
+    send(app, cookies, request).await
+}
+
+/// The page at `uri`, which must open.
+async fn page(app: &TestApp, cookies: &str, uri: &str) -> String {
+    let answer = get(app, cookies, uri).await;
+    assert_eq!(answer.status, StatusCode::OK, "GET {uri}: {}", answer.html);
+    answer.html
+}
+
+fn encoded(start: String, pairs: &[(&str, &str)]) -> String {
+    pairs.iter().fold(start, |body, (name, value)| {
+        format!(
+            "{body}&{}={}",
+            urlencoding::encode(name),
+            urlencoding::encode(value)
+        )
+    })
+}
+
+/// Open `uri`, and post its form `form_id` to `to` with `pairs`.
+async fn submit(
+    app: &TestApp,
+    cookies: &str,
+    uri: &str,
+    form_id: &str,
+    to: &str,
+    pairs: &[(&str, &str)],
+) -> Answer {
+    let html = page(app, cookies, uri).await;
+    assert!(
+        common::form_in(&html, form_id).is_some(),
+        "{uri} has no form {form_id}: {html}"
+    );
+    let body = encoded(common::form_fields(&html, form_id), pairs);
+    let request = Request::post(to)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("x-forwarded-for", common::test_ip_for(cookies))
+        .body(Body::from(body))
+        .unwrap();
+    send(app, cookies, request).await
+}
+
+/// Post the comment form of `host` with `pairs`.
+async fn say(app: &TestApp, cookies: &str, host: Uuid, pairs: &[(&str, &str)]) -> Answer {
+    let to = format!("/api/v1/item/{host}/comments");
+    submit(
+        app,
+        cookies,
+        &format!("/item/{host}"),
+        "comment_form",
+        &to,
+        pairs,
+    )
+    .await
+}
+
+/// Answer comment `parent` of `host` from its reply page.
+async fn answer_to(
+    app: &TestApp,
+    cookies: &str,
+    host: Uuid,
+    parent: Uuid,
+    pairs: &[(&str, &str)],
+) -> Answer {
+    let id = parent.to_string();
+    let mut all = vec![("parent_id", id.as_str())];
+    all.extend_from_slice(pairs);
+    let from = format!("/comment/reply/{host}/{parent}");
+    let to = format!("/api/v1/item/{host}/comments");
+    submit(app, cookies, &from, "comment_form", &to, &all).await
+}
+
+/// Send `payload` as JSON
+/// Send `payload` as JSON with the token of the front page.
+async fn send_json(
+    app: &TestApp,
+    cookies: &str,
+    method: &str,
+    uri: &str,
+    payload: &Value,
+) -> Answer {
+    let html = page(app, cookies, "/").await;
+    let marker = "name=\"csrf-token\" content=\"";
+    let start = html.find(marker).expect("csrf meta tag") + marker.len();
+    let token = html[start..].split('"').next().unwrap();
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-CSRF-Token", token)
+        .header("x-forwarded-for", common::test_ip_for(cookies))
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    send(app, cookies, request).await
+}
+
+/// The comments of `host`, oldest first: the id, the type and the fields.
+async fn stored(app: &TestApp, host: Uuid) -> Vec<(Uuid, String, Value)> {
+    sqlx::query_as("SELECT id, type, fields FROM item WHERE host_id = $1 AND kind = 1 ORDER BY id")
+        .bind(host)
+        .fetch_all(&app.db)
+        .await
+        .expect("read the comments")
+}
+
+/// The `<article>` of comment `id` on `html`.
+fn article(html: &str, id: Uuid) -> &str {
+    let start = html
+        .find(&format!("id=\"comment-{id}\""))
+        .unwrap_or_else(|| panic!("comment {id} must be on the page:\n{html}"));
+    let end = html[start..]
+        .find("</article>")
+        .map_or(html.len(), |at| start + at);
+    &html[start..end]
+}
+
+// =============================================================================
+// A comment type without fields of its own
+// =============================================================================
+
+/// `html` from the first `from` to the end of the first `to` after it.
+fn part<'a>(html: &'a str, from: &str, to: &str) -> &'a str {
+    let start = html
+        .find(from)
+        .unwrap_or_else(|| panic!("no {from} in {html}"));
+    let end = html[start..]
+        .find(to)
+        .unwrap_or_else(|| panic!("no {to} after {from}"));
+    &html[start..start + end + to.len()]
+}
+
+/// `html` with what differs from one run to the next written as a word: ids,
+/// tokens, asset versions, times and the names a test makes up.
+fn settled(html: &str, names: &[(&str, &str)]) -> String {
+    let mut out = html.to_string();
+    for (name, word) in names {
+        out = out.replace(name, word);
+    }
+    for (pattern, word) in [
+        (
+            r#"name="_token" value="[^"]*""#,
+            r#"name="_token" value="TOKEN""#,
+        ),
+        (
+            r#"name="_form_build_id" value="[^"]*""#,
+            r#"name="_form_build_id" value="BUILD""#,
+        ),
+        (r"\?v=[0-9A-Za-z._-]+", "?v=VERSION"),
+        (
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            "ID",
+        ),
+        (
+            r#"(?s)<time([^>]*)datetime="[^"]*"([^>]*)>.*?</time>"#,
+            "<time>WHEN</time>",
+        ),
+    ] {
+        out = regex::Regex::new(pattern)
+            .unwrap()
+            .replace_all(&out, word)
+            .into_owned();
+    }
+    out
+}
+
+/// Every page of a comment, for a type with no field of its own, is the HTML it
+/// was before comment types had any, byte for byte: the fixtures under
+/// `tests/fixtures/comment_html/` were written by the release before.
+/// `UPDATE_COMMENT_HTML=1` writes them again, for a change that means to.
+#[test]
+fn a_comment_type_without_fields_gives_the_html_it_gave() {
+    run_test(async {
+        let app = shared_app().await;
+        // The kernel's own type, and one like it that a content type names.
+        let named = comment_type(app, &[]).await;
+        for comments in [None, Some(named.as_str())] {
+            let item_type = host_type(app, comments).await;
+            let title = format!("bg11p10 host {}", suffix());
+            let host = host_of(app, &item_type, &title).await;
+            let (writer, cookies) = account(app, "bg11p10-plain", COMMENTER).await;
+            let boss = administrator(app).await;
+            let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+                .bind(writer)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            for body in ["First remark", "Second remark"] {
+                let answer = say(app, &cookies, host, &[("subject", "Said"), ("body", body)]).await;
+                assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+            }
+            let first = stored(app, host).await[0].0;
+            let reply = format!("/comment/reply/{host}/{first}");
+            let answer = answer_to(app, &cookies, host, first, &[("body", "A reply")]).await;
+            assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+
+            let nothing = [("subject", ""), ("body", "")];
+            let refused = answer_to(app, &cookies, host, first, &nothing).await.html;
+            let shown = [
+                ("subject", "Mine"),
+                ("body", "Before it is posted"),
+                ("preview", "Preview"),
+            ];
+            let preview = answer_to(app, &cookies, host, first, &shown).await.html;
+            let single = ("<div class=\"comment-page ", "</form>");
+            let pages = [
+                (
+                    "thread",
+                    page(app, &cookies, &format!("/item/{host}")).await,
+                    ("<section class=\"comments\"", "comment-post.js"),
+                ),
+                (
+                    "thread_anonymous",
+                    page(app, "", &format!("/item/{host}")).await,
+                    ("<section class=\"comments\"", "comment-post.js"),
+                ),
+                ("reply", page(app, &cookies, &reply).await, single),
+                ("reply_refused", refused, single),
+                ("reply_preview", preview, single),
+                (
+                    "edit",
+                    page(app, &cookies, &format!("/comment/{first}/edit")).await,
+                    single,
+                ),
+                (
+                    "delete",
+                    page(app, &boss, &format!("/comment/{first}/delete")).await,
+                    single,
+                ),
+                (
+                    "moderation",
+                    page(app, &boss, &format!("/admin/content/comments/{first}/edit")).await,
+                    ("<dl class=\"comment-meta\"", "</form>"),
+                ),
+            ];
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/comment_html");
+            for (what, html, (from, to)) in pages {
+                let got = settled(
+                    part(&html, from, to),
+                    &[(&title, "HOST"), (&name, "WRITER")],
+                );
+                let file = dir.join(format!("{what}.html"));
+                if std::env::var_os("UPDATE_COMMENT_HTML").is_some() {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(&file, &got).unwrap();
+                }
+                let before = std::fs::read_to_string(&file)
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                assert_eq!(got, before, "{what}, with comments of {comments:?}");
+            }
+        }
+    });
+}
+
+// =============================================================================
+// Write, check and show
+// =============================================================================
+
+/// The words of `html`, without its tags.
+fn words(html: &str) -> String {
+    let text = regex::Regex::new(r"(?s)<[^>]*>")
+        .unwrap()
+        .replace_all(html, " ")
+        .into_owned();
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether `html` shows `value` right after the label `label`.
+fn shows(html: &str, label: &str, value: &str) -> bool {
+    words(html).contains(&format!("{label} {value}"))
+}
+
+/// Whether `form` marks the control `name` invalid and ties its message to it.
+fn refused_beside(form: &str, name: &str) -> bool {
+    let error = format!("{name}-error");
+    let described = regex::Regex::new(&format!(r#"aria-describedby="[^"]*\b{error}\b[^"]*""#))
+        .unwrap()
+        .is_match(form);
+    form.contains(&format!("id=\"{error}\"")) && described && form.contains("aria-invalid=\"true\"")
+}
+
+/// The details of a 422: each field with its code.
+fn codes(body: &Value) -> Vec<(String, String)> {
+    body["details"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a 422 lists its details: {body}"))
+        .iter()
+        .map(|d| {
+            let of = |key: &str| d[key].as_str().unwrap_or_default().to_string();
+            (of("field"), of("code"))
+        })
+        .collect()
+}
+
+/// An administrator makes a comment type, gives it a required whole number from
+/// 1 to 5 and names it on a content type, all on the screens. The comment form
+/// asks for it, refuses 6 beside it with everything typed kept, and saves 4,
+/// which the thread and the API show.
+#[test]
+fn a_rating_added_in_the_admin_is_asked_checked_and_shown() {
+    run_test(async {
+        let app = shared_app().await;
+        let boss = administrator(app).await;
+        let comments = format!("bg11p10_c{}", suffix());
+        forget_type(app, &comments);
+        let host_name = host_type(app, None).await;
+
+        // The type, made from the screen of the item types.
+        let types = page(app, &boss, "/admin/structure/types").await;
+        let add = "/admin/structure/types/add?kind=comment";
+        assert!(
+            types.contains(add),
+            "a link that adds a comment type: {types}"
+        );
+        let answer = submit(
+            app,
+            &boss,
+            add,
+            "content_type_form",
+            "/admin/structure/types/add",
+            &[
+                ("kind", "comment"),
+                ("label", "Review"),
+                ("machine_name", &comments),
+                ("description", "A review"),
+            ],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let types = page(app, &boss, "/admin/structure/types").await;
+        assert!(types.contains(&format!("/admin/structure/types/{comments}/fields")));
+        assert!(types.contains("Comment type"), "it is marked: {types}");
+        let made = ItemType::find_by_type(&app.db, &comments)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(made.kind, "comment");
+
+        // Its field, which may not be a file.
+        let fields = format!("/admin/structure/types/{comments}/fields");
+        let html = page(app, &boss, &fields).await;
+        let form_id = format!("manage_fields_{comments}");
+        let form = common::form_in(&html, &form_id).expect("the add field form");
+        assert!(form.contains(r#"value="integer""#), "{form}");
+        for kind in ["media", "page_builder"] {
+            assert!(
+                !form.contains(&format!(r#"value="{kind}""#)),
+                "{kind}: {form}"
+            );
+        }
+        let answer = submit(
+            app,
+            &boss,
+            &fields,
+            &form_id,
+            &format!("{fields}/add"),
+            &[
+                ("label", "Rating"),
+                ("name", "rating"),
+                ("field_type", "integer"),
+            ],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let edit = format!("{fields}/rating/edit");
+        let answer = submit(
+            app,
+            &boss,
+            &edit,
+            "field_edit_form",
+            &edit,
+            &[
+                ("label", "Rating"),
+                ("required", "1"),
+                ("cardinality", "1"),
+                ("min", "1"),
+                ("max", "5"),
+            ],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+
+        // The content type that takes comments of it.
+        let settings = format!("/admin/structure/types/{host_name}/edit");
+        let html = page(app, &boss, &settings).await;
+        let form = common::form_in(&html, "content_type_form").expect("the type form");
+        assert!(form.contains(r#"name="comment_type""#), "{form}");
+        assert!(form.contains(&format!(r#"value="{comments}""#)), "{form}");
+        let answer = submit(
+            app,
+            &boss,
+            &settings,
+            "content_type_form",
+            &settings,
+            &[
+                ("label", &host_name),
+                ("title_label", "Title"),
+                ("preview_mode", "optional"),
+                ("comment_mode", "open"),
+                ("comment_threading", "threaded"),
+                ("comment_order", "oldest"),
+                ("comment_per_page", "50"),
+                ("comment_type", &comments),
+                ("has_page", "1"),
+                ("published_default", "1"),
+            ],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let saved = ItemType::find_by_type(&app.db, &host_name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.settings["comment_type"], json!(comments));
+
+        // The form asks for it, after the comment.
+        let host = host_of(app, &host_name, "bg11p10 rated").await;
+        let (_, cookies) = account(app, "bg11p10-rate", COMMENTER).await;
+        let html = page(app, &cookies, &format!("/item/{host}")).await;
+        let form = common::form_in(&html, "comment_form").expect("the comment form");
+        let at = |needle: &str| {
+            form.find(needle)
+                .unwrap_or_else(|| panic!("no {needle} in {form}"))
+        };
+        assert!(at(r#"name="body""#) < at(r#"name="rating""#));
+        assert!(at(r#"name="rating""#) < at(r#"name="op""#));
+        assert!(form.contains(r#"<label for="rating""#), "{form}");
+
+        // 6 is refused, with everything typed kept.
+        let typed = [("subject", "Good"), ("body", "I liked it"), ("rating", "6")];
+        let answer = say(app, &cookies, host, &typed).await;
+        let form = common::form_in(&answer.html, "comment_form")
+            .unwrap_or_else(|| panic!("the form again: {}", answer.html));
+        assert!(refused_beside(form, "rating"), "{form}");
+        for kept in [r#"value="Good""#, "I liked it", r#"value="6""#] {
+            assert!(form.contains(kept), "{kept} is kept: {form}");
+        }
+        assert!(stored(app, host).await.is_empty(), "nothing is saved");
+        // So is none at all, on a form that asks.
+        let answer = say(app, &cookies, host, &[("body", "Unrated"), ("rating", "")]).await;
+        let form = common::form_in(&answer.html, "comment_form").expect("the form again");
+        assert!(refused_beside(form, "rating"), "{form}");
+        // A preview saves nothing, and shows what would be.
+        let shown = [
+            ("body", "I liked it"),
+            ("rating", "5"),
+            ("preview", "Preview"),
+        ];
+        let preview = say(app, &cookies, host, &shown).await.html;
+        let start = preview.find("comment--preview").expect("a preview");
+        assert!(shows(&preview[start..], "Rating", "5"), "{preview}");
+        assert!(stored(app, host).await.is_empty());
+
+        let answer = say(
+            app,
+            &cookies,
+            host,
+            &[("body", "I liked it"), ("rating", "4")],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let comment = &stored(app, host).await[0];
+        assert_eq!((&comment.1, &comment.2["rating"]), (&comments, &json!(4)));
+        let html = page(app, "", &format!("/item/{host}")).await;
+        assert!(shows(article(&html, comment.0), "Rating", "4"), "{html}");
+        let listed = page(app, "", &format!("/api/v1/item/{host}/comments")).await;
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed["data"][0]["fields"], json!({ "rating": 4 }));
+        let one = page(app, "", &format!("/api/v1/comment/{}", comment.0)).await;
+        let one: Value = serde_json::from_str(&one).unwrap();
+        assert_eq!(one["fields"], json!({ "rating": 4 }));
+    });
+}
+
+/// The edit form, the reply page and the moderation form show the field and
+/// save it, and an edit that leaves alone the rating an older comment never had
+/// still saves.
+#[test]
+fn the_other_forms_show_and_save_the_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let comments = comment_type(app, &[]).await;
+        let host_name = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &host_name, "bg11p10 forms").await;
+        let (writer, cookies) = account(app, "bg11p10-forms", COMMENTER).await;
+        let boss = administrator(app).await;
+        let answer = say(app, &cookies, host, &[("body", "Before ratings")]).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        let old = stored(app, host).await[0].0;
+        app.state
+            .content_types()
+            .replace(
+                &comments,
+                &comments,
+                None,
+                comment_settings(&[rating(true)]),
+            )
+            .await
+            .expect("add the rating");
+
+        // An edit of the older comment.
+        let edit = format!("/comment/{old}/edit");
+        let html = page(app, &cookies, &edit).await;
+        assert!(html.contains(r#"name="rating""#), "{html}");
+        let pairs = [("subject", ""), ("body", "Still unrated"), ("rating", "")];
+        let answer = submit(app, &cookies, &edit, "comment_edit", &edit, &pairs).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let fields = &stored(app, host).await[0].2;
+        assert_eq!(fields["body"]["value"], "Still unrated");
+        assert!(fields.get("rating").is_none_or(Value::is_null), "{fields}");
+        // So does the moderator's.
+        let moderate = format!("/admin/content/comments/{old}/edit");
+        let pairs = [
+            ("subject", ""),
+            ("body", "Moderated"),
+            ("rating", ""),
+            ("status", "1"),
+        ];
+        let answer = submit(
+            app,
+            &boss,
+            &moderate,
+            "comment_edit_form",
+            &moderate,
+            &pairs,
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        // And one through the API that says nothing of it.
+        let uri = format!("/api/v1/comment/{old}");
+        let answer = send_json(app, &cookies, "PUT", &uri, &json!({ "body": "By the API" })).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+
+        // A wrong value is refused on each, with what was typed kept.
+        let pairs = [("body", "Typed again"), ("rating", "9")];
+        let answer = submit(app, &cookies, &edit, "comment_edit", &edit, &pairs).await;
+        let form = common::form_in(&answer.html, "comment_edit").expect("the form again");
+        assert!(refused_beside(form, "rating"), "{form}");
+        assert!(
+            form.contains("Typed again") && form.contains(r#"value="9""#),
+            "{form}"
+        );
+        let pairs = [("body", "Typed again"), ("rating", "9"), ("status", "1")];
+        let answer = submit(
+            app,
+            &boss,
+            &moderate,
+            "comment_edit_form",
+            &moderate,
+            &pairs,
+        )
+        .await;
+        let form = common::form_in(&answer.html, "comment_edit_form").expect("the form again");
+        assert!(refused_beside(form, "rating"), "{form}");
+        assert!(
+            form.contains("Typed again") && form.contains(r#"value="9""#),
+            "{form}"
+        );
+
+        // A right one is saved, and shown when the form opens again.
+        let pairs = [("body", "Rated"), ("rating", "2")];
+        let answer = submit(app, &cookies, &edit, "comment_edit", &edit, &pairs).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        assert_eq!(stored(app, host).await[0].2["rating"], json!(2));
+        let html = page(app, &boss, &moderate).await;
+        let form = common::form_in(&html, "comment_edit_form").unwrap();
+        assert_eq!(common::input_value_in(form, "rating").as_deref(), Some("2"));
+        let pairs = [("body", "Rated"), ("rating", "3"), ("status", "1")];
+        let answer = submit(
+            app,
+            &boss,
+            &moderate,
+            "comment_edit_form",
+            &moderate,
+            &pairs,
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        assert_eq!(stored(app, host).await[0].2["rating"], json!(3));
+        // The moderation list says what the comment holds.
+        let list = page(app, &boss, &format!("/admin/content/comments?item={host}")).await;
+        assert!(list.contains("Rated"), "{list}");
+
+        // A reply.
+        let html = page(app, &cookies, &format!("/comment/reply/{host}/{old}")).await;
+        assert!(html.contains(r#"name="rating""#), "{html}");
+        assert!(shows(article(&html, old), "Rating", "3"), "{html}");
+        let answer = answer_to(app, &cookies, host, old, &[("body", "No"), ("rating", "0")]).await;
+        let form = common::form_in(&answer.html, "comment_form").expect("the form again");
+        assert!(refused_beside(form, "rating"), "{form}");
+        assert_eq!(
+            common::input_value_in(form, "parent_id"),
+            Some(old.to_string()),
+            "still a reply"
+        );
+        let answer = answer_to(
+            app,
+            &cookies,
+            host,
+            old,
+            &[("body", "Yes"), ("rating", "1")],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let reply = &stored(app, host).await[1];
+        assert_eq!(reply.2["rating"], json!(1));
+        assert_eq!(reply.2["parent"], json!(old));
+
+        // What a comment leaves behind when its author goes holds nothing said.
+        assert!(
+            Box::pin(trovato_kernel::models::User::delete(&app.db, writer))
+                .await
+                .expect("erase the account")
+        );
+        let left = stored(app, host).await;
+        assert_eq!(
+            left.len(),
+            1,
+            "the reply went, what it answered stays: {left:?}"
+        );
+        assert_eq!(left[0].2["tombstone"], json!(true));
+        assert!(left[0].2.get("rating").is_none(), "{left:?}");
+    });
+}
+
+/// The JSON API takes the fields under `fields`, and refuses what the form
+/// refuses with the same codes an item is refused with.
+#[test]
+fn the_api_takes_and_refuses_the_same_values() {
+    run_test(async {
+        let app = shared_app().await;
+        let comments = comment_type(app, &[rating(true), text("place", "Place")]).await;
+        let host_name = host_type(app, Some(&comments)).await;
+        let host = host_of(app, &host_name, "bg11p10 api").await;
+        let (_, cookies) = account(app, "bg11p10-api", COMMENTER).await;
+        let uri = format!("/api/v1/item/{host}/comments");
+        let post = async |payload: Value| send_json(app, &cookies, "POST", &uri, &payload).await;
+
+        for (payload, code) in [
+            (json!({ "body": "x", "fields": { "rating": 6 } }), "max"),
+            (json!({ "body": "x", "fields": { "rating": 0 } }), "min"),
+            (json!({ "body": "x" }), "required"),
+        ] {
+            let answer = post(payload.clone()).await;
+            assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{payload}");
+            let expected = ("rating".to_string(), code.to_string());
+            assert!(codes(&answer.json()).contains(&expected), "{}", answer.html);
+        }
+        // A name that is no field, and what the kernel keeps for itself.
+        for fields in [
+            json!({ "rating": 3, "nothing": 1 }),
+            json!({ "rating": 3, "tombstone": true }),
+            json!({ "rating": 3, "parent": Uuid::now_v7() }),
+            json!({ "rating": 3, "body": { "value": "other", "format": "full_html" } }),
+        ] {
+            let answer = post(json!({ "body": "kept", "fields": fields })).await;
+            assert!(
+                answer.status.is_client_error(),
+                "{fields}: {} {}",
+                answer.status,
+                answer.html
+            );
+        }
+        assert!(stored(app, host).await.is_empty());
+
+        let answer = post(json!({ "body": "x", "fields": { "rating": 5, "place": "Rome" } })).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        let made = answer.json();
+        let id: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(made["fields"], json!({ "rating": 5, "place": "Rome" }));
+        for key in [
+            "item_id",
+            "parent_id",
+            "author_id",
+            "body",
+            "body_html",
+            "subject",
+            "created",
+            "changed",
+        ] {
+            assert!(made.get(key).is_some(), "{key} stays: {made}");
+        }
+        // An edit names what changes, and nothing else does.
+        let one = format!("/api/v1/comment/{id}");
+        let change = json!({ "body": "y", "fields": { "rating": 2 } });
+        let answer = send_json(app, &cookies, "PUT", &one, &change).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        assert_eq!(
+            answer.json()["fields"],
+            json!({ "rating": 2, "place": "Rome" })
+        );
+        let change = json!({ "body": "y", "fields": { "rating": 7 } });
+        let answer = send_json(app, &cookies, "PUT", &one, &change).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            codes(&answer.json()),
+            [("rating".to_string(), "max".to_string())]
+        );
+        let change = json!({ "body": "y", "fields": { "tombstone": true } });
+        let answer = send_json(app, &cookies, "PUT", &one, &change).await;
+        assert!(answer.status.is_client_error(), "{}", answer.html);
+        assert_eq!(stored(app, host).await[0].2["rating"], json!(2));
+
+        // A comment of a type without fields has no `fields`.
+        let plain = host_of(app, &host_type(app, None).await, "bg11p10 plain").await;
+        let uri = format!("/api/v1/item/{plain}/comments");
+        let answer = send_json(app, &cookies, "POST", &uri, &json!({ "body": "x" })).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        assert!(answer.json().get("fields").is_none(), "{}", answer.html);
+        let uri = format!("/api/v1/item/{plain}/comments");
+        let refused = json!({ "body": "x", "fields": { "rating": 1 } });
+        let answer = send_json(app, &cookies, "POST", &uri, &refused).await;
+        assert!(answer.status.is_client_error(), "{}", answer.html);
+    });
+}
+
+// =============================================================================
+// Plugins
+// =============================================================================
+
+const PLUGIN: &str = "test_comment_taps";
+
+/// An app that runs the fixture plugin alone, which records each comment tap.
+fn recording_app() -> &'static TestApp {
+    static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    APP.get_or_init(|| {
+        let dir = DIR
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let source = common::project_root().join("plugins").join(PLUGIN);
+                let target = dir.path().join(PLUGIN);
+                std::fs::create_dir_all(&target).unwrap();
+                for file in [format!("{PLUGIN}.info.toml"), format!("{PLUGIN}.wasm")] {
+                    std::fs::copy(source.join(&file), target.join(&file)).unwrap_or_else(|e| {
+                        panic!("copy {file}: {e} (build it: ./scripts/ci-build-plugins.sh)")
+                    });
+                }
+                dir
+            })
+            .path()
+            .to_path_buf();
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(common::boot_with_plugins_enabled(
+                &[PLUGIN],
+                move |config| config.plugins_dirs = vec![dir],
+            ))
+        })
+        .join()
+        .expect("app init thread panicked")
+    })
+}
+
+/// The three comment taps carry the fields under `fields`, with every key they
+/// had before unchanged, and the fields of a comment without any are not
+/// spoken of.
+#[test]
+fn the_comment_taps_carry_the_fields() {
+    run_test(async {
+        let app = recording_app();
+        let comments = comment_type(app, &[rating(true)]).await;
+        let (_, cookies) = account(app, "bg11p10-taps", COMMENTER).await;
+        for (comments, rated) in [(Some(comments.as_str()), true), (None, false)] {
+            let host_name = host_type(app, comments).await;
+            let host = host_of(app, &host_name, "bg11p10 taps").await;
+            let uri = format!("/api/v1/item/{host}/comments");
+            let mut payload = json!({ "body": "said" });
+            if rated {
+                payload["fields"] = json!({ "rating": 4 });
+            }
+            let answer = send_json(app, &cookies, "POST", &uri, &payload).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+            let id: Uuid = answer.json()["id"].as_str().unwrap().parse().unwrap();
+            let key = format!("plugin.{PLUGIN}.c.{}", id.simple());
+            let (pool, owned) = (app.db.clone(), key.clone());
+            defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM site_config WHERE key = $1")
+                    .bind(owned)
+                    .execute(&pool)
+                    .await;
+            });
+            if rated {
+                payload["fields"] = json!({ "rating": 1 });
+            }
+            let one = format!("/api/v1/comment/{id}");
+            let answer = send_json(app, &cookies, "PUT", &one, &payload).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+            app.state
+                .items()
+                .delete_comment(id, &admin())
+                .await
+                .unwrap();
+
+            let calls = match trovato_kernel::models::SiteConfig::get(&app.db, &key)
+                .await
+                .unwrap()
+            {
+                Some(Value::String(raw)) => serde_json::from_str(&raw).unwrap(),
+                Some(Value::Array(calls)) => calls,
+                other => panic!("nothing recorded: {other:?}"),
+            };
+            let taps: Vec<&str> = calls.iter().map(|c| c["tap"].as_str().unwrap()).collect();
+            assert_eq!(taps, ["insert", "update", "delete"]);
+            for (call, value) in calls.iter().zip([4, 1, 1]) {
+                let payload = call["payload"].as_object().unwrap();
+                let expected = rated.then(|| json!({ "rating": value }));
+                assert_eq!(payload.get("fields"), expected.as_ref(), "{call}");
+                let mut keys: Vec<&str> = payload
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| *k != "fields")
+                    .collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys,
+                    [
+                        "author_id",
+                        "body",
+                        "body_format",
+                        "changed",
+                        "created",
+                        "depth",
+                        "id",
+                        "item_id",
+                        "parent_id",
+                        "status",
+                        "subject",
+                        "tombstone"
+                    ]
+                );
+                assert_eq!(payload["body"], "said");
+            }
+        }
+    });
+}
+
+// =============================================================================
+// Who may see and write a field
+// =============================================================================
+
+/// The secret a test looks for: no page or answer of a viewer without the
+/// permission may hold it.
+struct Secret {
+    comments: String,
+    host_name: String,
+    host: Uuid,
+    /// The comment holding [`Secret::word`].
+    comment: Uuid,
+    /// The comment holding another word, posted later.
+    other: Uuid,
+    word: String,
+    /// An account that may see the field, and one that may not.
+    reader: (Uuid, String),
+    outsider: (Uuid, String),
+}
+
+/// Two comments with a line of text only a role may see and write, on an item
+/// everybody reads.
+async fn secret(app: &TestApp) -> Secret {
+    use trovato_kernel::content::field_limits::{FieldLimits, permission};
+    let comments = comment_type(app, &[text("mood", "Mood")]).await;
+    app.state
+        .content_types()
+        .set_field_limits(
+            &comments,
+            &[(
+                "mood".to_string(),
+                FieldLimits {
+                    view: true,
+                    edit: true,
+                },
+            )],
+        )
+        .await
+        .expect("limit the field");
+    let host_name = host_type(app, Some(&comments)).await;
+    let host = host_of(app, &host_name, "bg11p10 secret").await;
+    let mut held = COMMENTER.to_vec();
+    let grants = ["view", "edit"].map(|op| permission(op, &comments, "mood"));
+    held.extend(grants.iter().map(String::as_str));
+    let reader = account(app, "bg11p10-see", &held).await;
+    let outsider = account(app, "bg11p10-not", COMMENTER).await;
+    let word = format!("aaa{}", suffix());
+    for value in [word.clone(), format!("zzz{}", suffix())] {
+        let answer = say(
+            app,
+            &reader.1,
+            host,
+            &[("body", "I feel"), ("mood", &value)],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+    }
+    let kept = stored(app, host).await;
+    assert_eq!(kept[0].2["mood"], json!(word), "{kept:?}");
+    Secret {
+        comments,
+        host_name,
+        host,
+        comment: kept[0].0,
+        other: kept[1].0,
+        word,
+        reader,
+        outsider,
+    }
+}
+
+/// A field limited to a role is on no page and in no answer of another viewer,
+/// whoever opened the page before them, and what they post for it is ignored.
+#[test]
+fn a_limited_field_is_kept_from_other_viewers() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let shared = [
+            format!("/item/{}", s.host),
+            format!("/api/v1/item/{}/comments", s.host),
+            format!("/api/v1/comment/{}", s.comment),
+        ];
+        // Who may see it opens each first, so a page kept for them would show.
+        for _ in 0..2 {
+            for uri in &shared {
+                let html = page(app, &s.reader.1, uri).await;
+                assert!(html.contains(&s.word), "{uri}: {html}");
+                for cookies in [&s.outsider.1, ""] {
+                    let html = page(app, cookies, uri).await;
+                    assert!(!html.contains(&s.word), "{uri}: {html}");
+                    assert!(!html.contains("Mood"), "{uri}: {html}");
+                }
+            }
+        }
+        let reply = format!("/comment/reply/{}/{}", s.host, s.comment);
+        assert!(page(app, &s.reader.1, &reply).await.contains(&s.word));
+        let html = page(app, &s.outsider.1, &reply).await;
+        assert!(!html.contains(&s.word) && !html.contains("mood"), "{html}");
+
+        // What an outsider posts for it is ignored, by the form.
+        let answer = say(
+            app,
+            &s.outsider.1,
+            s.host,
+            &[("body", "Me too"), ("mood", "forged")],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let made = stored(app, s.host).await.pop().unwrap();
+        assert_ne!(made.0, s.other);
+        assert!(made.2.get("mood").is_none_or(Value::is_null), "{made:?}");
+        // The value somebody else wrote stays through their edit of the rest.
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(made.0)
+            .bind(json!({ "mood": s.word }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(made.0);
+        let edit = format!("/comment/{}/edit", made.0);
+        let html = page(app, &s.outsider.1, &edit).await;
+        assert!(!html.contains(&s.word) && !html.contains("mood"), "{html}");
+        let pairs = [("body", "Me neither"), ("mood", "forged")];
+        let answer = submit(app, &s.outsider.1, &edit, "comment_edit", &edit, &pairs).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let one = format!("/api/v1/comment/{}", made.0);
+        let change = json!({ "body": "Nor me" });
+        let answer = send_json(app, &s.outsider.1, "PUT", &one, &change).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+        assert!(!answer.html.contains(&s.word), "{}", answer.html);
+        let change = json!({ "body": "Forged", "fields": { "mood": "forged" } });
+        let answer = send_json(app, &s.outsider.1, "PUT", &one, &change).await;
+        assert!(!answer.html.contains(&s.word), "{}", answer.html);
+        let kept = stored(app, s.host).await.pop().unwrap().2;
+        assert_eq!(kept["mood"], json!(s.word), "{kept}");
+    });
+}
+
+/// Register `definition` as a gather, removed with the test; its id.
+async fn gather(app: &'static TestApp, definition: Value) -> String {
+    let id = format!("bg11p10_{}", suffix());
+    let query = serde_json::from_value(json!({
+        "query_id": id, "label": "BG11p10", "definition": definition,
+        "display": { "format": "table", "items_per_page": 10, "pager": { "enabled": true,
+                     "style": "full", "show_count": true } },
+        "plugin": "core"
+    }))
+    .expect("a gather");
+    let owned = id.clone();
+    defer_cleanup(move || async move {
+        let _ = app.state.gather().delete_query(&owned).await;
+    });
+    app.state
+        .gather()
+        .register_query(query)
+        .await
+        .expect("register the gather");
+    id
+}
+
+/// A gather of comments gives no value of a limited field, and neither its
+/// filters, its order, its total nor the values a filter offers say what it
+/// holds, whether or not the gather names the comment type and whether it lists
+/// the comments or joins them.
+#[test]
+fn a_gather_tells_nothing_of_a_limited_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let on_host = json!({ "field": "host_id", "operator": "equals", "value": s.host });
+        let exposed = json!({ "field": "fields.mood", "operator": "contains", "value": null,
+                              "exposed": true });
+        for typed in [true, false] {
+            let mut listed = json!({
+                "base_table": "item", "kinds": ["comment"],
+                "filters": [on_host, exposed],
+                "sorts": [{ "field": "fields.mood", "direction": "desc" }]
+            });
+            if typed {
+                listed["item_type"] = json!(s.comments);
+            }
+            let whole = gather(app, listed.clone()).await;
+            listed["fields"] = json!([{ "field_name": "id" }, { "field_name": "fields.mood",
+                                       "label": "mood" }]);
+            let picked = gather(app, listed.clone()).await;
+            for id in [&whole, &picked] {
+                let run = format!("/api/v1/query/{id}/execute");
+                let asked = format!("{run}?fields.mood={}", s.word);
+                let html = page(app, &s.reader.1, &run).await;
+                assert!(
+                    html.contains(&s.word),
+                    "who may see it does, {typed}: {html}"
+                );
+                let found: Value =
+                    serde_json::from_str(&page(app, &s.reader.1, &asked).await).unwrap();
+                assert_eq!(found["total"], json!(1), "{typed}: {found}");
+                for cookies in [&s.outsider.1, ""] {
+                    let all = page(app, cookies, &run).await;
+                    assert!(!all.contains(&s.word), "{typed}: {all}");
+                    let guess = page(app, cookies, &asked).await;
+                    assert!(!guess.contains(&s.word), "{typed}: {guess}");
+                    let miss = page(app, cookies, &format!("{run}?fields.mood=qqqq")).await;
+                    let total = |answer: &str| {
+                        serde_json::from_str::<Value>(answer).unwrap()["total"].clone()
+                    };
+                    assert_eq!(
+                        total(&guess),
+                        total(&miss),
+                        "a guess tells nothing, {typed}"
+                    );
+                    let html = page(app, cookies, &format!("/gather/{id}")).await;
+                    assert!(!html.contains(&s.word), "{typed}: {html}");
+                }
+            }
+
+            // The values the filter offers.
+            let mut offered = listed.clone();
+            offered["filters"][1] = json!({
+                "field": "fields.mood", "operator": "equals", "value": null, "exposed": true,
+                "widget": { "type": "dynamic_options", "source_field": "fields.mood" }
+            });
+            let id = gather(app, offered).await;
+            for cookies in [&s.outsider.1, ""] {
+                let html = page(app, cookies, &format!("/gather/{id}")).await;
+                assert!(!html.contains(&s.word), "{typed}: {html}");
+            }
+        }
+
+        // The comments joined to the item they are on.
+        let relation = json!([{ "name": "said", "target_table": "item", "join_type": "inner",
+                                "local_field": "id", "foreign_field": "host_id" }]);
+        let mut joined = json!({
+            "base_table": "item", "item_type": s.host_name,
+            "relationships": relation,
+            "fields": [{ "field_name": "id" },
+                       { "field_name": "fields.mood", "table_alias": "said", "label": "mood" }],
+        });
+        let shown = gather(app, joined.clone()).await;
+        joined["fields"] = json!([{ "field_name": "id" },
+            { "field_name": "fields", "table_alias": "said", "label": "everything" }]);
+        let all = gather(app, joined.clone()).await;
+        joined["fields"] = json!([{ "field_name": "id" }]);
+        joined["filters"] = json!([{ "field": "fields.mood", "table_alias": "said",
+                                     "operator": "contains", "value": null, "exposed": true }]);
+        let chosen = gather(app, joined).await;
+        for cookies in [&s.outsider.1, ""] {
+            for id in [&shown, &all] {
+                let html = page(app, cookies, &format!("/api/v1/query/{id}/execute")).await;
+                assert!(!html.contains(&s.word), "{html}");
+            }
+            let total = async |value: &str| {
+                let run = format!("/api/v1/query/{chosen}/execute?fields.mood={value}");
+                let answer = page(app, cookies, &run).await;
+                serde_json::from_str::<Value>(&answer).unwrap()["total"].clone()
+            };
+            assert_eq!(
+                total(&s.word).await,
+                total("qqqq").await,
+                "a guess tells nothing"
+            );
+        }
+    });
+}
+
+/// No tool, item route or translation gives the fields of a comment, limited or
+/// not, past the comment's own pages.
+#[test]
+fn no_other_door_opens_onto_a_comments_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let raw = common::tool_token(app, s.outsider.0).await;
+        for (tool, input) in [
+            ("item_get", json!({ "id": s.comment })),
+            ("item_list", json!({ "type": s.comments })),
+            ("search_query", json!({ "query": s.word })),
+            ("gather_list", json!({})),
+        ] {
+            let (_, body) = common::call_tool(app, &raw, tool, input).await;
+            assert!(!body.to_string().contains(&s.word), "{tool}: {body}");
+        }
+        let id = s.comment;
+        for uri in [
+            format!("/item/{id}"),
+            format!("/api/v1/item/{id}"),
+            format!("/item/{id}/revisions"),
+            format!("/item/{id}/translate"),
+            format!("/item/{id}/translate/fr"),
+            format!("/fr/item/{id}"),
+            format!("/api/v1/item/{id}/translations"),
+            format!("/api/v1/item/{id}/translations/fr"),
+            format!("/search?q={}", s.word),
+        ] {
+            let mut answer = get(app, &s.outsider.1, &uri).await;
+            if answer.status.is_redirection() {
+                let to = answer.location.clone();
+                answer = get(app, &s.outsider.1, &to).await;
+            }
+            let body = answer.html.replace(&format!("q={}", s.word), "");
+            // The search page repeats the words asked for.
+            let said = body.matches(&s.word).count();
+            assert!(said == 0 || uri.starts_with("/search"), "{uri}: {body}");
+            assert!(!body.contains(&format!("Mood {}", s.word)), "{uri}");
+        }
+        // Nobody translates a comment, so no translation holds the value.
+        let refused = app
+            .state
+            .items()
+            .save_translation(
+                s.comment,
+                "fr",
+                "Titre",
+                &json!({ "mood": "traduit" }),
+                &admin(),
+            )
+            .await;
+        assert!(refused.is_err(), "a comment is not translated");
+    });
+}
+
+// =============================================================================
+// One type for each content type
+// =============================================================================
+
+/// Two content types whose comments are of two types show each their own
+/// fields; naming another type changes the comments written from then on, and
+/// the older ones stay as they are, readable and editable, in the same thread.
+#[test]
+fn each_content_type_has_its_own_comment_fields() {
+    run_test(async {
+        let app = shared_app().await;
+        let rated = comment_type(app, &[rating(true)]).await;
+        let placed = comment_type(app, &[text("place", "Place")]).await;
+        let (first, second) = (
+            host_type(app, Some(&rated)).await,
+            host_type(app, Some(&placed)).await,
+        );
+        let one = host_of(app, &first, "bg11p10 one").await;
+        let two = host_of(app, &second, "bg11p10 two").await;
+        let (_, cookies) = account(app, "bg11p10-two", COMMENTER).await;
+        for (host, has, not) in [(one, "rating", "place"), (two, "place", "rating")] {
+            let html = page(app, &cookies, &format!("/item/{host}")).await;
+            let form = common::form_in(&html, "comment_form").expect("the form");
+            assert!(form.contains(&format!(r#"name="{has}""#)), "{form}");
+            assert!(!form.contains(&format!(r#"name="{not}""#)), "{form}");
+        }
+        let answer = say(app, &cookies, one, &[("body", "Rated"), ("rating", "4")]).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let old = stored(app, one).await[0].0;
+
+        let settings = json!({ "fields": [], "comment_mode": "open", "comment_type": placed });
+        app.state
+            .content_types()
+            .replace(&first, &first, None, settings)
+            .await
+            .expect("name the other type");
+        // A reply takes the type of the item now, not of what it answers.
+        let answer = answer_to(
+            app,
+            &cookies,
+            one,
+            old,
+            &[("body", "Placed"), ("place", "Oslo")],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let kept = stored(app, one).await;
+        assert_eq!((&kept[0].1, &kept[0].2["rating"]), (&rated, &json!(4)));
+        assert_eq!((&kept[1].1, &kept[1].2["place"]), (&placed, &json!("Oslo")));
+        let html = page(app, "", &format!("/item/{one}")).await;
+        assert!(shows(article(&html, kept[0].0), "Rating", "4"), "{html}");
+        assert!(shows(article(&html, kept[1].0), "Place", "Oslo"), "{html}");
+        // The older one is edited as the type it is of.
+        let edit = format!("/comment/{old}/edit");
+        let pairs = [("body", "Rated again"), ("rating", "5")];
+        let answer = submit(app, &cookies, &edit, "comment_edit", &edit, &pairs).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+        let kept = &stored(app, one).await[0];
+        assert_eq!((&kept.1, &kept.2["rating"]), (&rated, &json!(5)));
+    });
+}
+
+/// A content type names a comment type there is: a name of nothing, and one of
+/// a type that is not a comment's, is refused where it is saved.
+#[test]
+fn a_name_that_is_no_comment_type_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let host_name = host_type(app, None).await;
+        let other = host_type(app, None).await;
+        let types = app.state.content_types();
+        for wrong in ["bg11p10_nothing", other.as_str(), "", "Not A Name"] {
+            let settings = json!({ "fields": [], "comment_type": wrong });
+            let refused = types.replace(&host_name, &host_name, None, settings).await;
+            if wrong.is_empty() {
+                continue;
+            }
+            let said = format!("{:#}", refused.expect_err(wrong));
+            assert!(
+                said.contains(wrong) && said.contains("comment type"),
+                "{said}"
+            );
+        }
+        types
+            .replace(
+                &host_name,
+                &host_name,
+                None,
+                json!({ "fields": [], "comment_type": "comment" }),
+            )
+            .await
+            .expect("the kernel's own type");
+    });
+}
+
+/// A field of a comment type has no name the comment form uses for itself, and
+/// is not of a kind that holds files.
+#[test]
+fn a_field_a_comment_cannot_have_is_refused() {
+    run_test(async {
+        let app = shared_app().await;
+        let comments = comment_type(app, &[]).await;
+        let types = app.state.content_types();
+        for (name, kind) in [
+            ("parent_id", "text"),
+            ("status", "text"),
+            ("subject", "text"),
+            ("op", "text"),
+            ("preview", "text"),
+            ("body", "text"),
+            ("tombstone", "boolean"),
+            ("picture", "media"),
+            ("attached", "file"),
+        ] {
+            let made = types
+                .add_field_in_category(&comments, name, "A field", kind, None)
+                .await;
+            assert!(made.is_err(), "{name} of {kind} is refused");
+        }
+        types
+            .add_field_in_category(&comments, "place", "Place", "text", None)
+            .await
+            .expect("another one is not");
+    });
+}
+
+// =============================================================================
+// Configuration, and the cost of a page
+// =============================================================================
+
+/// A comment type, its fields and the content type that names it go out in a
+/// config export and into a clean site, and come out of that one the same.
+#[test]
+fn a_comment_type_survives_an_export_and_an_import() {
+    run_test(async {
+        use trovato_kernel::config_storage::DirectConfigStorage;
+        use trovato_kernel::config_storage::yaml::{export_config, import_config};
+        let from = common::migrated_db::migrated_scratch_file_copy("bg11p10_from").await;
+        let to = common::migrated_db::migrated_scratch_file_copy("bg11p10_to").await;
+        let (first, second) = (from.pool().clone(), to.pool().clone());
+        for (name, kind, settings) in [
+            ("review", "comment", comment_settings(&[rating(true)])),
+            (
+                "book",
+                "content",
+                json!({ "fields": [], "comment_type": "review" }),
+            ),
+        ] {
+            ItemType::upsert(
+                &first,
+                CreateItemType {
+                    type_name: name.to_string(),
+                    label: name.to_string(),
+                    description: None,
+                    has_title: Some(true),
+                    title_label: Some("Subject".to_string()),
+                    plugin: "core".to_string(),
+                    settings: Some(settings),
+                    kind: kind.to_string(),
+                },
+            )
+            .await
+            .expect("store the type");
+        }
+        // The kernel's own comment type has a field too.
+        let own = comment_settings(&[text("place", "Place")]);
+        sqlx::query("UPDATE item_type SET settings = $1 WHERE type = 'comment'")
+            .bind(&own)
+            .execute(&first)
+            .await
+            .unwrap();
+        let (out, again) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let storage = DirectConfigStorage::new(first.clone());
+        export_config(&storage, &first, out.path(), false)
+            .await
+            .expect("export");
+        let storage = DirectConfigStorage::new(second.clone());
+        import_config(&storage, &second, out.path(), false)
+            .await
+            .expect("import into a clean site");
+        export_config(&storage, &second, again.path(), false)
+            .await
+            .expect("export again");
+        let read = async |pool: &sqlx::PgPool, name: &str| -> (String, Value) {
+            sqlx::query_as("SELECT kind, settings FROM item_type WHERE type = $1")
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        let mut told = Vec::new();
+        for name in ["review", "book", "comment"] {
+            let (before, after) = (read(&first, name).await, read(&second, name).await);
+            let file = format!("item_type.{name}.yml");
+            let text = |dir: &tempfile::TempDir| std::fs::read_to_string(dir.path().join(&file));
+            told.push((name, before == after, text(&out).ok() == text(&again).ok()));
+        }
+
+        // A file that names a type nobody has is refused.
+        let wrong = tempfile::tempdir().unwrap();
+        let book = std::fs::read_to_string(out.path().join("item_type.book.yml")).unwrap();
+        std::fs::write(
+            wrong.path().join("item_type.book.yml"),
+            book.replace("comment_type: review", "comment_type: nobody"),
+        )
+        .unwrap();
+        let refused = import_config(&storage, &second, wrong.path(), false).await;
+        let kept = read(&second, "book").await.1["comment_type"].clone();
+        from.drop_at_exit();
+        to.drop_at_exit();
+        assert_eq!(told, ["review", "book", "comment"].map(|n| (n, true, true)));
+        let said = format!("{:#}", refused.expect_err("no such comment type"));
+        assert!(said.contains("nobody"), "{said}");
+        assert_eq!(kept, json!("review"));
+    });
+}
+
+/// Counts the statements sqlx runs.
+struct Statements(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() == "sqlx::query" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// How many statements a second GET of `uri` runs.
+async fn statements_of(app: &TestApp, cookies: &str, uri: &str) -> usize {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+    common::scoped_subscribers_see_every_callsite();
+    common::settle_cache_generations().await;
+    page(app, cookies, uri).await;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Statements(count.clone()));
+    let answer = get(app, cookies, uri).with_subscriber(subscriber).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    count.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A page of 50 comments with fields, one of them a link to another item, runs
+/// no more statements than one of 2, on the page and in the API.
+#[test]
+fn a_page_of_fifty_comments_reads_as_often_as_one_of_two() {
+    run_test(async {
+        let app = shared_app().await;
+        let target_type = host_type(app, None).await;
+        let link = json!({ "field_name": "about", "field_type": { "RecordReference": target_type },
+                           "label": "About", "required": false, "cardinality": 1, "settings": {} });
+        let comments = comment_type(app, &[rating(true), text("mood", "Mood"), link]).await;
+        let host_name = host_type(app, Some(&comments)).await;
+        let (_, cookies) = account(app, "bg11p10-many", COMMENTER).await;
+        let mut hosts = Vec::new();
+        for many in [2, 50] {
+            let host = host_of(app, &host_name, "bg11p10 many").await;
+            for n in 0..many {
+                let about = host_of(app, &target_type, &format!("bg11p10 about {n}")).await;
+                let id = common::comments::Seed::new(host, Uuid::nil(), "counted")
+                    .store(&app.db)
+                    .await;
+                sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+                    .bind(id)
+                    .bind(&comments)
+                    .bind(json!({ "rating": n % 5 + 1, "mood": format!("m{n}"), "about": about }))
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+            }
+            hosts.push(host);
+        }
+        for uri in ["/item/{id}", "/api/v1/item/{id}/comments"] {
+            for cookies in [cookies.as_str(), ""] {
+                let of = |host: Uuid| uri.replace("{id}", &host.to_string());
+                let html = page(app, cookies, &of(hosts[1])).await;
+                assert!(html.contains("m49") && html.contains("ating"), "{html}");
+                let few = statements_of(app, cookies, &of(hosts[0])).await;
+                let many = statements_of(app, cookies, &of(hosts[1])).await;
+                assert!(few > 0 || cookies.is_empty(), "the counter sees them");
+                assert!(many <= few, "{uri}: {many} statements for 50, {few} for 2");
+            }
+        }
+    });
+}
