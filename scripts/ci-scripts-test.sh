@@ -34,7 +34,7 @@
 # workflows and Dockerfiles, so it needs no database and builds only the
 # image guard's small binary (crates/ci-tools).
 #
-#   ./scripts/ci-scripts-test.sh
+#   ./scripts/ci-scripts-test.sh [<file to add each group's seconds to>]
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,6 +42,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/scripts/case-groups.sh"
 WORK=$(mktemp -d)
 FAILS=0
+TIMES="${1:-}"
 trap finish EXIT
 # bash 3.2 runs no EXIT trap when a signal ends it.
 trap 'exit 130' INT
@@ -422,8 +423,11 @@ offsets_are "offsets: the Test job's split ignores it" "$WORK/offset.txt" "" "t1
 offsets_are "offsets: the Coverage job's gives that shard less, each target once" "$WORK/offset.txt" 1 "t2_test |t1_test t3_test "
 expect "offsets: the committed weights give one to Coverage's shard 1, which runs the library tests" 0 grep -E '^@coverage_shard1 [1-9]' "$ROOT/.config/ci-test-weights.txt"
 
-# ── ci-time-budgets.sh ───────────────────────────────────────────────────────
+}
 
+# What the three groups after it read: made up budgets and weights, and the
+# functions that write a shard's timings.
+time_budget_fixtures() {
 cat > "$WORK/budgets.txt" <<'EOF'
 # made up
 target 60
@@ -452,6 +456,62 @@ tb() { BUDGETS="$WORK/budgets.txt" ALLOW="$WORK/tallow.txt" WEIGHTS="$WORK/tweig
 tb_has() { # tb_has <name> <text>: the last run's output contains the text
   if grep -qF -- "$2" "$WORK/out"; then pass "$1"; else fail "$1"; echo "     wanted: $2"; sed 's/^/     got:    /' "$WORK/out"; fi
 }
+
+# A shard: pass-N.txt, pass-N.time and cache-hit.txt, as the artifact holds them.
+mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test s> <small_test s>
+  mkdir -p "$1"
+  echo "$2" > "$1/pass-1.time"; echo "$3" > "$1/pass-2.time"; echo "$4" > "$1/cache-hit.txt"
+  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test %s\ntrovato-kernel::small_test %s\n' "$5" "$6" "$7" > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+
+# The suite: every shard's test time over both passes, divided by its runner
+# index (the median of measured over weighted time across its targets weighed
+# at index_min or more), against the last baseline line. Six targets weighed
+# at 10 s each, 5 s a pass on the reference runner: 60 s a shard, 240 s in all.
+cat > "$WORK/sbudgets.txt" <<'EOF'
+target 60
+shard 1200
+shard4 1400
+shard_wall 2000
+drift 2
+suite_tolerance 5
+index_min 5
+suite 300 | an older baseline
+suite 240 | the baseline: the last line wins
+EOF
+{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::t${i}_test 10"; done; echo "trovato-kernel::tiny_test 1"; } > "$WORK/sweights.txt"
+sb() { BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+mksuite() { # mksuite <dir> <seconds a pass for t1> <for t2 to t6> [<extra target> <seconds a pass>]
+  mkdir -p "$1"
+  echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
+  { echo "trovato-kernel::t1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::t${i}_test $3"; done
+    if [ -n "${4:-}" ]; then echo "trovato-kernel::$4 $5"; fi; } > "$1/pass-1.txt"
+  cp "$1/pass-1.txt" "$1/pass-2.txt"
+}
+
+# A shard of one pass (B575bx).
+mkone() { # mkone <dir> <pass s> <a_test s> [<again a_test s>]: b_test 10 s, small_test 1 s
+  rm -rf "$1"; mkdir -p "$1"
+  echo 1 > "$1/passes.txt"; echo "$2" > "$1/pass-1.time"; echo true > "$1/cache-hit.txt"
+  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test 10\ntrovato-kernel::small_test 1\n' "$3" > "$1/pass-1.txt"
+  printf 'trovato-kernel::a_test the test %s\ntrovato-kernel::b_test one 10\ntrovato-kernel::small_test one 1\n' "$3" > "$1/pass-1.tests"
+  : > "$1/again.list"
+  if [ -n "${4:-}" ]; then
+    echo "trovato-kernel::a_test" > "$1/again.list"
+    echo "trovato-kernel::a_test $4" > "$1/again.txt"
+    echo "trovato-kernel::a_test the test $4" > "$1/again.tests"
+  fi
+}
+O="$WORK/one"
+tslow() { ALLOW="$WORK/tallow.txt" BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-slow-tests.sh" "$1/pass-1.tests" "$1/pass-2.tests"; }
+ttarget() { tb target "$1/pass-1.tests" "$1/pass-2.tests"; }
+}
+
+time_budgets_cases() {
+# ── ci-time-budgets.sh ───────────────────────────────────────────────────────
+
+time_budget_fixtures
 
 # Per target: its tests' own times, twice those of its faster pass.
 printf 'trovato-kernel::a_test one 15.0\ntrovato-kernel::a_test two 10.0\ntrovato-kernel::big_test one 90.0\n' > "$WORK/p1.tests"
@@ -494,13 +554,6 @@ expect "target: a missing report fails" 1 tb target "$WORK/p1.tests" "$WORK/no-s
 : > "$WORK/empty.tests"
 expect "target: an empty report fails" 1 tb target "$WORK/p1.tests" "$WORK/empty.tests"
 
-# A shard: pass-N.txt, pass-N.time and cache-hit.txt, as the artifact holds them.
-mkshard() { # mkshard <dir> <pass 1 s> <pass 2 s> <cache-hit> <a_test s> <b_test s> <small_test s>
-  mkdir -p "$1"
-  echo "$2" > "$1/pass-1.time"; echo "$3" > "$1/pass-2.time"; echo "$4" > "$1/cache-hit.txt"
-  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test %s\ntrovato-kernel::small_test %s\n' "$5" "$6" "$7" > "$1/pass-1.txt"
-  cp "$1/pass-1.txt" "$1/pass-2.txt"
-}
 mkshard "$WORK/s/under" 700 300 true 20 10 1
 expect "shard: 1000 s of passes inside 1200 passes" 0 tb shard "$WORK/s/under" 1
 tb_has "shard: it lists the shard's targets" "40.0 s  trovato-kernel::a_test"
@@ -596,30 +649,6 @@ tb_has "drift: and is read" "Main refresh candidate: trovato-kernel::a_test 90.0
 mkshard "$WORK/d/junk" 700 300 true 20 10 1; echo "trovato-kernel::a_test soon" >> "$WORK/d/junk/pass-2.txt"
 expect "drift: a line whose time is not a number fails" 1 tb drift "$WORK/d/junk"
 
-# The suite: every shard's test time over both passes, divided by its runner
-# index (the median of measured over weighted time across its targets weighed
-# at index_min or more), against the last baseline line. Six targets weighed
-# at 10 s each, 5 s a pass on the reference runner: 60 s a shard, 240 s in all.
-cat > "$WORK/sbudgets.txt" <<'EOF'
-target 60
-shard 1200
-shard4 1400
-shard_wall 2000
-drift 2
-suite_tolerance 5
-index_min 5
-suite 300 | an older baseline
-suite 240 | the baseline: the last line wins
-EOF
-{ echo "@default 10"; for i in 1 2 3 4 5 6; do echo "trovato-kernel::t${i}_test 10"; done; echo "trovato-kernel::tiny_test 1"; } > "$WORK/sweights.txt"
-sb() { BUDGETS="$WORK/sbudgets.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
-mksuite() { # mksuite <dir> <seconds a pass for t1> <for t2 to t6> [<extra target> <seconds a pass>]
-  mkdir -p "$1"
-  echo 600 > "$1/pass-1.time"; echo 300 > "$1/pass-2.time"; echo true > "$1/cache-hit.txt"
-  { echo "trovato-kernel::t1_test $2"; for i in 2 3 4 5 6; do echo "trovato-kernel::t${i}_test $3"; done
-    if [ -n "${4:-}" ]; then echo "trovato-kernel::$4 $5"; fi; } > "$1/pass-1.txt"
-  cp "$1/pass-1.txt" "$1/pass-2.txt"
-}
 mksuite "$WORK/u/1" 5 5
 expect "suite: 240 s of tests at index 1 against a 240 s baseline passes" 0 sb suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
 tb_has "suite: it prints each shard's index" "shard 1: 60 s of tests, runner index 1.000 (from 6 targets), 60 s normalized"
@@ -654,24 +683,60 @@ expect "suite: a missing shard fails" 1 sb suite "$WORK"/u/1 "$WORK/u/no-such-sh
 mksuite "$WORK/u/9" 5 5; : > "$WORK/u/9/pass-2.time"
 expect "suite: an empty pass time fails" 1 sb suite "$WORK"/u/1 "$WORK/u/9"
 
+mksuite "$WORK/u/10" 5 5; : > "$WORK/u/10/pass-2.txt"
+expect "suite: an empty timings report fails" 1 sb suite "$WORK"/u/1 "$WORK/u/10"
+grep -v '^index_min' "$WORK/sbudgets.txt" > "$WORK/noindex.txt"
+expect "suite: no index_min line fails" 1 env BUDGETS="$WORK/noindex.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\nsuite 4000\n' > "$WORK/noreason.txt"
+expect "suite: a baseline line without a reason fails" 1 env BUDGETS="$WORK/noreason.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5.9.9\nindex_min 5\ndrift 2\nsuite 4000 | made up\n' > "$WORK/badnum.txt"
+expect "budgets: a tolerance that is not a number fails" 1 env BUDGETS="$WORK/badnum.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\n' > "$WORK/nobase.txt"
+expect "suite: no baseline fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+printf 'shard 1200\n' > "$WORK/notarget.txt"
+expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+
+mkshard "$WORK/u/7" 910 300 false 20 10 1
+expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
+tb_has "summary: a shard's row" "| 3 | 900 s | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
+tb_has "summary: a slow runner's row" "| 2 | 882 s | 900 s | 1200 s | 74% | yes | 78 s | 1.300 | 60 s |"
+tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
+tb_has "summary: the suite's row" "| All | | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
+expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
+
+# The repository's budgets file: every gate reads its own number from it.
+real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
+expect "budgets: the repository's file has a target budget" 0 real target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
+expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s/under" 1
+# Since B219 no shard builds anything, so none has a `shard<N>` line of its
+# own (shard 4's 1300 s was for building the kernel library): every shard
+# reads the one `shard` budget.
+expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
+repo_shard=$(awk '{ sub(/#.*/, "") } $1 == "shard" { v = $2 } END { print v }' "$ROOT/.config/ci-budgets.txt")
+if grep -q "against shard 4's ${repo_shard} s budget" "$WORK/out"; then pass "budgets: shard 4 reads the one shard budget"; else fail "budgets: shard 4 reads the one shard budget (${repo_shard} s)"; sed 's/^/     /' "$WORK/out"; fi
+if grep -Eq '^shard[0-9]+[[:space:]]' "$ROOT/.config/ci-budgets.txt"; then fail "budgets: no shard has a budget line of its own"; else pass "budgets: no shard has a budget line of its own"; fi
+expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
+expect "budgets: the repository's file has a suite baseline, tolerance and index_min" 0 real suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
+for key in target shard drift suite_tolerance index_min; do
+  grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
+done
+expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
+expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
+}
+
+one_pass_cases() {
 # ── a shard of one pass (B575bx) ─────────────────────────────────────────────
 # `passes.txt` of 1 and no second pass. Limits as above: a test 30 s, a target
 # 60, a shard 1200, drift 2 (and @default 10 s), the suite 240 and 5%.
-mkone() { # mkone <dir> <pass s> <a_test s> [<again a_test s>]: b_test 10 s, small_test 1 s
-  rm -rf "$1"; mkdir -p "$1"
-  echo 1 > "$1/passes.txt"; echo "$2" > "$1/pass-1.time"; echo true > "$1/cache-hit.txt"
-  printf 'trovato-kernel::a_test %s\ntrovato-kernel::b_test 10\ntrovato-kernel::small_test 1\n' "$3" > "$1/pass-1.txt"
-  printf 'trovato-kernel::a_test the test %s\ntrovato-kernel::b_test one 10\ntrovato-kernel::small_test one 1\n' "$3" > "$1/pass-1.tests"
-  : > "$1/again.list"
-  if [ -n "${4:-}" ]; then
-    echo "trovato-kernel::a_test" > "$1/again.list"
-    echo "trovato-kernel::a_test $4" > "$1/again.txt"
-    echo "trovato-kernel::a_test the test $4" > "$1/again.tests"
-  fi
-}
-O="$WORK/one"
-tslow() { ALLOW="$WORK/tallow.txt" BUDGETS="$WORK/budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-slow-tests.sh" "$1/pass-1.tests" "$1/pass-2.tests"; }
-ttarget() { tb target "$1/pass-1.tests" "$1/pass-2.tests"; }
+
+time_budget_fixtures
+# Two shards that ran both passes, as the groups beside this one have them.
+mkshard "$WORK/d/1" 700 300 true 20 10 1
+mksuite "$WORK/u/1" 5 5
+mksuite "$WORK/u/new" 5 5 new_test 7.5
 # Every gate, in the three states a budget can be in, and with the report
 # missing where nothing says one pass.
 mkone "$O" 500 20
@@ -735,8 +800,11 @@ expect "one pass, suite: a target that ran again counts both its runs" 0 sb suit
 tb_has "one pass, suite: 10 and 1 s" "the suite: 251 s of normalized test time"
 expect "one pass, summary: the table says which shards ran one" 0 sb summary "$WORK"/u/1 "$WORK"/u/one3
 tb_has "one pass, summary: and what ran again" "- Shard 2 ran one pass, counted twice; run again and judged by the faster run: trovato-kernel::new_test"
+}
 
+run_again_cases() {
 # What runs again: the shard script gets the targets over a budget, by name.
+time_budget_fixtures
 cat > "$WORK/shard-stub" <<'STUB'
 #!/usr/bin/env bash
 echo "ONLY=$ONLY"
@@ -835,49 +903,9 @@ passes "no answer is two" 2 pull_request ''
 passes "a failed answer is two" 2 pull_request 'second_pass=false  (why)\n' 2
 passes "an answer that is neither is two" 2 pull_request 'second_pass=falsey  (why)\n'
 passes "two answers are two" 2 pull_request 'second_pass=false  (why)\nsecond_pass=true  (why)\n'
-mksuite "$WORK/u/10" 5 5; : > "$WORK/u/10/pass-2.txt"
-expect "suite: an empty timings report fails" 1 sb suite "$WORK"/u/1 "$WORK/u/10"
-grep -v '^index_min' "$WORK/sbudgets.txt" > "$WORK/noindex.txt"
-expect "suite: no index_min line fails" 1 env BUDGETS="$WORK/noindex.txt" WEIGHTS="$WORK/sweights.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\nsuite 4000\n' > "$WORK/noreason.txt"
-expect "suite: a baseline line without a reason fails" 1 env BUDGETS="$WORK/noreason.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-printf 'target 60\nshard 1200\nsuite_tolerance 5.9.9\nindex_min 5\ndrift 2\nsuite 4000 | made up\n' > "$WORK/badnum.txt"
-expect "budgets: a tolerance that is not a number fails" 1 env BUDGETS="$WORK/badnum.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-printf 'target 60\nshard 1200\nsuite_tolerance 5\nindex_min 5\ndrift 2\n' > "$WORK/nobase.txt"
-expect "suite: no baseline fails" 1 env BUDGETS="$WORK/nobase.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-printf 'shard 1200\n' > "$WORK/notarget.txt"
-expect "target: no target budget fails" 1 env BUDGETS="$WORK/notarget.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
+}
 
-mkshard "$WORK/u/7" 910 300 false 20 10 1
-expect "summary: a table of the shards and the suite" 0 sb summary "$WORK"/u/1 "$WORK"/u/slow "$WORK"/u/1 "$WORK"/u/7
-tb_has "summary: a shard's row" "| 3 | 900 s | 900 s | 1200 s | 75% | yes | 60 s | 1.000 | 60 s |"
-tb_has "summary: a slow runner's row" "| 2 | 882 s | 900 s | 1200 s | 74% | yes | 78 s | 1.300 | 60 s |"
-tb_has "summary: an unindexed shard's row, against shard 4's own line" "| 4 | 1210 s | 1210 s | 1400 s | 86% | no | 62 s | 1.000 | 62 s |"
-tb_has "summary: the suite's row" "| All | | 3910 s | | | | | | 242 s: +0.8% against the 240 s baseline, fails over 252 s |"
-expect "summary: a missing shard fails" 1 sb summary "$WORK"/u/1 "$WORK/u/no-such-shard"
-
-# The repository's budgets file: every gate reads its own number from it.
-real() { BUDGETS="$ROOT/.config/ci-budgets.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" "$@"; }
-expect "budgets: the repository's file has a target budget" 0 real target "$WORK/p1-edge.tests" "$WORK/p2-edge.tests"
-expect "budgets: the repository's file has a shard budget" 0 real shard "$WORK/s/under" 1
-# Since B219 no shard builds anything, so none has a `shard<N>` line of its
-# own (shard 4's 1300 s was for building the kernel library): every shard
-# reads the one `shard` budget.
-expect "budgets: the repository's file has shard 4's budget" 0 real shard "$WORK/s/under" 4
-repo_shard=$(awk '{ sub(/#.*/, "") } $1 == "shard" { v = $2 } END { print v }' "$ROOT/.config/ci-budgets.txt")
-if grep -q "against shard 4's ${repo_shard} s budget" "$WORK/out"; then pass "budgets: shard 4 reads the one shard budget"; else fail "budgets: shard 4 reads the one shard budget (${repo_shard} s)"; sed 's/^/     /' "$WORK/out"; fi
-if grep -Eq '^shard[0-9]+[[:space:]]' "$ROOT/.config/ci-budgets.txt"; then fail "budgets: no shard has a budget line of its own"; else pass "budgets: no shard has a budget line of its own"; fi
-expect "budgets: the repository's file has a drift factor" 0 real drift "$WORK/d/1"
-expect "budgets: the repository's file has a suite baseline, tolerance and index_min" 0 real suite "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
-expect "budgets: the repository's file makes a summary" 0 real summary "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1 "$WORK"/u/1
-for key in target shard drift suite_tolerance index_min; do
-  grep -v "^$key " "$ROOT/.config/ci-budgets.txt" > "$WORK/missing-$key.txt"
-done
-expect "budgets: without its target line the target gate fails" 1 env BUDGETS="$WORK/missing-target.txt" "$ROOT/scripts/ci-time-budgets.sh" target "$WORK/p1.tests"
-expect "budgets: without its drift line the drift gate fails" 1 env BUDGETS="$WORK/missing-drift.txt" WEIGHTS="$WORK/tweights.txt" "$ROOT/scripts/ci-time-budgets.sh" drift "$WORK/d/1"
-expect "budgets: without its suite_tolerance line the suite gate fails" 1 env BUDGETS="$WORK/missing-suite_tolerance.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-expect "budgets: without its index_min line the suite gate fails" 1 env BUDGETS="$WORK/missing-index_min.txt" "$ROOT/scripts/ci-time-budgets.sh" suite "$WORK"/u/1
-
+workflow_cases() {
 # A Test shard's passes compile nothing (B219), so no cache result may
 # excuse its overrun: the shard records `true` itself and takes no other
 # job's cache-hit.txt.
@@ -1010,30 +1038,43 @@ ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/co
 # that succeeded, and the job that tests the cluster never does;
 # that job runs on a pull request alone; and the theme checks' last job reports
 # through scripts/ci-theme-a11y-result.sh.
-job_of() { awk -v key="  $2:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:$/ { exit } on && !/^ *#/' "$1"; }
-# job_has <ci.yml> <job> <grep options>: whether the job's lines match. Through
-# a string, not a pipe: `grep -q` ends at its first match, and what still
-# writes to it then fails the pipeline.
-job_has() { local lines; lines=$(job_of "$1" "$2"); shift 2; grep -q "$@" <<< "$lines"; }
+#
+# split_jobs <ci.yml>: each job's lines, without its comments, in a file of its
+# own under $WORK/jobs, and their names, in order, in $WORK/jobs.list. One read
+# of the workflow for each edit of it, not one for each question about a job
+# (B575ca).
+split_jobs() {
+  rm -rf "$WORK/jobs"; mkdir "$WORK/jobs"
+  awk -v dir="$WORK/jobs/" '
+    /^  [A-Za-z0-9_-]+:$/ {
+      if (out != "") close(out)
+      name = substr($0, 3, length($0) - 3); out = ""
+      if (!(name in seen)) { seen[name] = 1; print name; out = dir name; printf "" > out }
+      next
+    }
+    out != "" && !/^ *#/ { print > out }' "$1" > "$WORK/jobs.list"
+}
+# job_has <job> <grep options>: whether the job is there and its lines match.
+job_has() { local file="$WORK/jobs/$1"; shift; [ -f "$file" ] && grep -q "$@" "$file"; }
 skip_wiring() { # skip_wiring <ci.yml>
-  local ok=0 job readers
-  readers=$(grep -oE '^  [A-Za-z0-9_-]+:$' "$1" | tr -d ' :' | while read -r job; do
-    if job_has "$1" "$job" -E 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$'; then echo "$job"; fi
-  done | tr '\n' ' ')
+  local ok=0 readers
+  split_jobs "$1"
+  # The file names in the workflow's order, which is the order grep lists them in.
+  readers=$(cd "$WORK/jobs" && xargs grep -lE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$' < "$WORK/jobs.list" | tr '\n' ' ')
   if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
-  if ! job_has "$1" changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
-  if ! job_has "$1" coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
-  if ! job_has "$1" theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
-  if ! job_has "$1" theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
-  if ! job_has "$1" theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
+  if ! job_has changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
+  if ! job_has coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
+  if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
+  if ! job_has theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
+  if ! job_has theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
   # The Test shards' passes: the condition of each step in the chain. What
   # lets one run without the second pass is the rule's 1 and the step in the
   # second pass's place, never a second pass that was merely skipped.
   local step want one="(steps.passes.outputs.passes == '1' && steps.again.outcome == 'success')"
   while IFS='|' read -r step want; do
-    if [ "$(job_of "$1" test | awk -v s="$step" '
+    if [ "$(awk -v s="$step" '
       $0 == "        id: " s || index($0, "      - name: " s) == 1 { on = 1 }
-      on && /^        if: / { sub(/^        if: /, ""); print; exit }')" != "\${{ !cancelled() && $want }}" ]; then
+      on && /^        if: / { sub(/^        if: /, ""); print; exit }' "$WORK/jobs/test")" != "\${{ !cancelled() && $want }}" ]; then
       echo "the Test job's step $step has not the expected condition"; ok=1
     fi
   done <<EOF
@@ -1046,10 +1087,10 @@ Slow test budget|steps.guard.outcome == 'success'
 Target time budget|(steps.pass2.outcome == 'success' || $one)
 Shard time budget|(steps.pass2.outcome == 'success' || $one)
 EOF
-  if ! job_has "$1" test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
-  if ! job_has "$1" cluster-image -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}"; then echo "cluster-image's if: is not the expected one"; ok=1; fi
-  if ! job_has "$1" cluster -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' }}"; then echo "cluster's if: is not the expected one"; ok=1; fi
-  if ! job_has "$1" cluster -F 'ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"'; then echo "cluster does not run ci-cluster-source.sh"; ok=1; fi
+  if ! job_has test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
+  if ! job_has cluster-image -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}"; then echo "cluster-image's if: is not the expected one"; ok=1; fi
+  if ! job_has cluster -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' }}"; then echo "cluster's if: is not the expected one"; ok=1; fi
+  if ! job_has cluster -F 'ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"'; then echo "cluster does not run ci-cluster-source.sh"; ok=1; fi
   return "$ok"
 }
 skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy fails
@@ -1278,7 +1319,9 @@ recipe_with() { printf 'FROM chef AS planner\nCOPY . .\nRUN %s\n\nFROM chef AS c
 expect "recipe: a new test file leaves the Dockerfile's dependency layer cached" 0 "$ROOT/scripts/ci-check-docker-recipe.sh"
 expect "recipe: a planner that keeps the test targets fails" 1 recipe_with 'cargo chef prepare --recipe-path recipe.json'
 if grep -q 'adding crates/kernel/tests/zz_recipe_check_test.rs changes the recipe' "$WORK/out"; then pass "recipe: and the test file is named"; else fail "recipe: and the test file is named"; sed 's/^/     /' "$WORK/out"; fi
-expect "recipe: a planner that splits the paths it finds fails" 1 recipe_with 'for m in $(find . -mindepth 2 -name Cargo.toml); do c=$(dirname "$m"); rm -rf "$c/tests" "$c/benches" "$c/examples" "$c/src/bin"; done && cargo chef prepare --recipe-path recipe.json'
+# One rm for all it finds: a dirname and an rm for each of sixty manifests, in
+# each of 26 recipes, was half of what these cases took (B575ca).
+expect "recipe: a planner that splits the paths it finds fails" 1 recipe_with 'set --; for m in $(find . -mindepth 2 -name Cargo.toml); do c=${m%/*}; set -- "$@" "$c/tests" "$c/benches" "$c/examples" "$c/src/bin"; done; rm -rf "$@" && cargo chef prepare --recipe-path recipe.json'
 if grep -q 'deletes a/tests/kept.rs' "$WORK/out"; then pass "recipe: and what it deleted is named"; else fail "recipe: and what it deleted is named"; sed 's/^/     /' "$WORK/out"; fi
 if grep -q 'adding crates/ci-tools/src/main.rs changes the recipe' "$WORK/out"; then pass "recipe: a new main binary the image does not build is named"; else fail "recipe: a new main binary the image does not build is named"; sed 's/^/     /' "$WORK/out"; fi
 # Planners of its own, not edits of the Dockerfile's: the first keeps every
@@ -3566,7 +3609,7 @@ cat > "$WORK/groups/run" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 . "$ROOT/scripts/case-groups.sh"
-WORK="$G/work" FAILS=0
+WORK="$G/work" FAILS=0 TIMES="$G/times"
 mkdir "$WORK"
 trap finish EXIT
 trap 'exit 143' TERM
@@ -3586,7 +3629,13 @@ hang_cases() {
   wait
 }
 hang_stopped() { kill -KILL "$(cat "$G/left.pid")"; }
-for group in $1; do in_background "$group"; done
+# Alike but for the order they end in, which the files they wait for settle.
+first_cases() { while [ ! -e "$G/go" ]; do sleep 0.1; done; echo "ok   first: a case"; }
+second_cases() { : > "$G/second"; echo "ok   second: a case"; }
+for group in $1; do
+  [ -z "${ROOM:-}" ] || room "$ROOM"
+  in_background "$group"
+done
 if [ -n "${REST_FAILS:-}" ]; then while [ ! -e "$G/hangs" ]; do sleep 1; done; false; fi
 collect
 echo "$FAILS failed"
@@ -3640,6 +3689,33 @@ if [ "$rc" = 143 ]; then pass "groups: a run told to stop ends with that status"
 expect "groups: and all that its groups started has ended" 0 groups_wait groups_ended
 groups_clean
 expect "groups: and its directory is gone" 1 test -e "$WORK/groups/state/work"
+expect "groups: a group cut short is in the times as such" 0 grep -qE '^hang [0-9]+ cut short$' "$WORK/groups/state/times"
+
+# room: a group waits for its place, and the times name each that ended.
+rm -rf "$WORK/groups/state" && mkdir "$WORK/groups/state"
+ROOM=1 G="$WORK/groups/state" ROOT="$ROOT" "$WORK/groups/run" "first second" > "$WORK/groups/log" 2>&1 & groups_pid=$!
+sleep 1
+expect "groups: with room for one the second has not started" 1 test -e "$WORK/groups/state/second"
+: > "$WORK/groups/state/go"
+expect "groups: and it runs once the first has ended" 0 wait "$groups_pid"
+expect "groups: with its cases printed after the first's" 0 before "$WORK/groups/log" "ok   first: a case" "ok   second: a case"
+if [ "$(sed 's/ [0-9]*$//' "$WORK/groups/state/times" | tr '\n' ' ')" = "first second " ]; then pass "groups: each group's seconds are written down"
+else fail "groups: each group's seconds are written down"; sed 's/^/     /' "$WORK/groups/state/times"; fi
+
+# slow_warning (B575ca), on durations made up here: no real time is read.
+printf 'budget 12\nci_tools 71\nattribution-check-test.sh 14\nrecipe 40 cut short\nwatchdog 57\n' > "$WORK/times"
+expect "slow warning: at 200 s of 200 nothing is said" 0 slow_warning 200 200 "$WORK/times"
+if [ -s "$WORK/out" ]; then fail "slow warning: nothing at all"; else pass "slow warning: nothing at all"; fi
+expect "slow warning: at 201 s it fails nothing" 0 slow_warning 201 200 "$WORK/times"
+has "slow warning: and names the slowest groups, the slowest first" "$WORK/out" "::warning title=The script tests are slow::They took 201 s, over the 200 s they should stay inside. The slowest: ci_tools 71 s, watchdog 57 s, recipe 40 s (cut short). Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
+expect "slow warning: with no times written it still fails nothing" 0 slow_warning 201 200 "$WORK/no-such-times"
+if grep -q '^::warning .*They took 201 s' "$WORK/out"; then pass "slow warning: and still warns"; else fail "slow warning: and still warns"; sed 's/^/     /' "$WORK/out"; fi
+
+# The macOS job and the Unit tests job run the same test scripts.
+unit_scripts=$(sed -n 's|^          \./scripts/\([a-z0-9-]*-test\.sh\)$|\1|p' "$ROOT/.github/workflows/ci.yml" | sort)
+mac_scripts=$(grep -oE '[a-z0-9-]+-test\.sh' "$ROOT/scripts/ci-bash32-tests.sh" | sort -u)
+if [ -n "$unit_scripts" ] && [ "$unit_scripts" = "$mac_scripts" ]; then pass "macOS bash: the job runs every test script Linux runs"
+else fail "macOS bash: the job runs every test script Linux runs"; printf '     Linux: %s\n     macOS: %s\n' "$(echo $unit_scripts)" "$(echo $mac_scripts)"; fi
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 
@@ -4265,19 +4341,13 @@ not_logged "pin pr: does not touch merging" "pr merge"
 # On a machine without the pinned toolchain the first cargo command installs
 # it, and rustup cannot do that twice at a time.
 (cd "$ROOT" && cargo --version) > /dev/null
-# Three groups run beside the rest, which is most of what this script takes: the
-# watchdog (nearly all of it waiting), the recipe check and what needs the CI
-# tools built.
-in_background watchdog
-in_background recipe
-in_background ci_tools
-budget_cases
-report_ended
-deploy_cases
-report_ended
-local_script_cases
-report_ended
-last_cases
+# Every group runs beside others, the longest started first, five at a time: a
+# macOS runner has three cores, the watchdog group nearly only waits, and many
+# more at once would stretch the seconds some cases allow a process.
+for group in watchdog ci_tools recipe one_pass run_again last deploy time_budgets workflow budget local_script; do
+  room 5
+  in_background "$group"
+done
 collect
 
 echo

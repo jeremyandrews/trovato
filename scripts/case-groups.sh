@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 #
 # Runs groups of test cases beside each other. Sourced by
-# scripts/ci-scripts-test.sh, which also tests it. The caller has:
+# scripts/ci-scripts-test.sh, which also tests it, and by
+# scripts/ci-bash32-tests.sh. The caller has:
 #
 #   WORK    a temporary directory; finish removes it
 #   FAILS   the count of failed cases so far
+#   TIMES   a file to add each group's name and seconds to, or empty for none
 #   fail    prints a failed case and adds one to FAILS
 #
 #   trap finish EXIT       # as soon as WORK exists
+#   room 5                 # waits until fewer than five groups run
 #   in_background recipe   # runs recipe_cases beside what follows
-#   report_ended           # prints the groups that have ended, waits for none
 #   collect                # waits for the rest, printing each as it ends
 #
 # Bash 3.2 safe.
@@ -23,6 +25,7 @@ BACKGROUND=""
 # group that stopped part way leaves none and fails the run.
 in_background() {
   mkdir "$WORK/$1.group"
+  echo "$SECONDS" > "$WORK/$1.start"
   (
     WORK="$WORK/$1.group" FAILS=0 SECONDS=0
     "$1_cases"
@@ -45,9 +48,22 @@ report_ended() {
       read -r failed took < "$WORK/$name.group.done"
       FAILS=$((FAILS + failed))
       echo "     ($name cases: $took s, beside the others)"
+      [ -z "$TIMES" ] || echo "$name $took" >> "$TIMES"
     else
       fail "$name cases: the group stopped before its last case"
     fi
+  done
+}
+
+# room <n>: waits until fewer than <n> groups run, reporting those that end.
+room() {
+  local entry running
+  while :; do
+    report_ended
+    running=0
+    for entry in $BACKGROUND; do running=$((running + 1)); done
+    [ "$running" -ge "$1" ] || return 0
+    sleep 0.2
   done
 }
 
@@ -105,6 +121,19 @@ finish() {
     if type "${name}_stopped" > /dev/null 2>&1; then "${name}_stopped" "$WORK/$name.group" || true; fi
     echo "stopped before the $name cases ended; their output so far:"
     cat "$WORK/$name.log"
+    [ -z "$TIMES" ] || echo "$name $((SECONDS - $(cat "$WORK/$name.start"))) cut short" >> "$TIMES"
   done
   rm -rf "$WORK" || true
+}
+
+# slow_warning <seconds taken> <seconds wanted> <times file>: past the seconds
+# wanted, a warning annotation with the three slowest groups in the file. It
+# never fails: a job's own limit is what stops it.
+slow_warning() {
+  local slowest=""
+  [ "$1" -gt "$2" ] || return 0
+  if [ -s "$3" ]; then
+    slowest=$(sort -k2,2 -rn "$3" | awk 'NR <= 3 { printf "%s%s %s s%s", s, $1, $2, (NF > 2 ? " (cut short)" : ""); s = ", " }') || true
+  fi
+  echo "::warning title=The script tests are slow::They took $1 s, over the $2 s they should stay inside. The slowest: ${slowest:-no group ended}. Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
 }

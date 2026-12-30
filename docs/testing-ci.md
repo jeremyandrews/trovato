@@ -42,7 +42,8 @@ budget over their times.
 **Scripts under macOS bash 3.2**, one small job on a macOS runner:
 `scripts/ci-check-bash32.sh` requires every tracked shell script to parse
 under the stock `/bin/bash` (3.2) and to use no construct newer than 3.2,
-and the timing scripts' tests run with `/bin/bash` first on `PATH`. Every
+and the timing scripts' tests run with `/bin/bash` first on `PATH`
+(`scripts/ci-bash32-tests.sh`, which also runs on a developer's Mac). Every
 other job runs bash 5 on Linux, where such a construct passes unseen and
 then breaks the local gate on every Mac (B575h). Write scripts for 3.2: no
 `mapfile`, no associative arrays, no `${var,,}`, and a case statement inside
@@ -50,14 +51,22 @@ a `$( )` gives each pattern its leading `(`, as in `("$ROOT"/*)`. The check
 lists every construct it refuses; a line that only names one, in a string,
 ends in `# bash32: ok`.
 
-Most of what `scripts/ci-scripts-test.sh` takes is three groups of cases: the
-Dockerfile recipe check, the watchdog, which is nearly all waiting, and the cases
-that need the CI tools built. It runs those beside the rest, on every system,
-each group in a directory of its own (`scripts/case-groups.sh`, B575bc). A group's
-output is printed whole once it has ended, whichever group ends first, so a
-failed case is shown even while another group hangs. A group that stops before
+`scripts/ci-scripts-test.sh` runs its cases in groups, on every system, five at a
+time and each in a directory of its own (`scripts/case-groups.sh`, B575bc and
+B575ca). A group's output is printed whole once it has ended, whichever ends first,
+so a failed case is shown even while another group hangs. A group that stops before
 its last case fails the run, and a run cut short ends every process its groups
-started. A new case goes in the function of its group.
+started. A new case goes in the function of its group and reads only what that
+group wrote; a new group is a function `<name>_cases` and its name in the loop at
+the end of the script. No group may be so long that the others wait for it alone:
+split one that is.
+
+On macOS the other four test scripts run beside that one, and the step ends with
+the seconds each group took. When it takes over 200 s, the job shows a warning
+that names the three slowest groups and what they took, also when it is cancelled
+at its limit. The warning fails nothing. Find what was added to those groups
+before raising the limit. Most of what these cases take is starting processes, so
+a case that starts a hundred is what to look for.
 
 **Test time budgets**, one small job after the Test shards: the weights
 drift and suite gates, which need every shard's timings, and a job summary
