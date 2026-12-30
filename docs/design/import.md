@@ -145,7 +145,8 @@ own language are the `item` record's.
 | `source_revision_id` | no | The item's version that the words were made from, stored or on an earlier line. The translate screen says that the original changed since when a later version differs. Default: the item's current version. |
 
 The past versions of the language are `revision` records whose `item_id` is the
-translation's `id`, on lines after it.
+translation's `id`, on lines after it. One of `status` 0 reads as the language taken off
+the site, and going back to it does that.
 
 **An id keeps its item and its language**, and an item has one translation into
 a language: a second record for the same pair under another `id` is refused,

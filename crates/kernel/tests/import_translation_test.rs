@@ -995,30 +995,27 @@ fn an_import_holds_an_item_before_its_translation() {
                     .await
                     .unwrap();
             let lines = [line];
-            let importing = run(app, &lines);
-            let writing = async {
-                loop {
-                    let waiting: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                         WHERE $1 = ANY(pg_blocking_pids(pid)))",
-                    )
-                    .bind(holder)
-                    .fetch_one(&app.db)
-                    .await
-                    .unwrap();
-                    if waiting {
-                        break;
+            let mut importing = std::pin::pin!(run(app, &lines));
+            loop {
+                let waiting = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder)
+                .fetch_one(&app.db);
+                tokio::select! {
+                    done = &mut importing => {
+                        panic!("{}: did not wait for the item: {done:?}", lines[0])
                     }
-                    tokio::task::yield_now().await;
+                    waits = waiting => if waits.unwrap() { break },
                 }
-                let free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE NOWAIT")
-                    .bind(it)
-                    .execute(&mut *other)
-                    .await;
-                let _ = other.rollback().await;
-                free.map(|_| ())
-            };
-            let (report, free) = tokio::join!(importing, writing);
+            }
+            let free = sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(it)
+                .execute(&mut *other)
+                .await;
+            other.rollback().await.unwrap();
+            let report = importing.await;
             free.unwrap_or_else(|e| panic!("{}: the translation is held: {e}", lines[0]));
             assert_eq!(report.expect("imports").changes(), 1);
         }
