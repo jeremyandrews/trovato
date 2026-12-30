@@ -1137,6 +1137,9 @@ async fn add_content_submit(
         // The item's own comment override (B239), applied by the tool as its
         // own write once the create has succeeded.
         "comment_mode": super::item_form::requested_comment_mode(&posted),
+        // The address, written with the item; an empty box leaves the
+        // automatic one.
+        "url_alias": posted.get("url_alias"),
     });
     match super::web_tool::run(&state, user.id, "item_create", created)
         .await
@@ -1144,8 +1147,6 @@ async fn add_content_submit(
     {
         Ok(item) => {
             super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
-            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true, false)
-                .await;
 
             state
                 .forms()
@@ -1389,7 +1390,6 @@ async fn edit_content_submit(
         Ok(gate) => gate,
         Err(refusal) => return refusal,
     };
-    let row_stage = item.stage_id;
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
@@ -1474,7 +1474,6 @@ async fn edit_content_submit(
         return response;
     }
 
-    let moves = stage_id.is_some_and(|to| to != row_stage);
     // The retention window is on the item row, so a stage's own edit of a Live
     // item leaves it, and a different one posted from a stage is refused (by
     // the tool, beside the field) rather than dropped. An empty box clears it,
@@ -1502,6 +1501,9 @@ async fn edit_content_submit(
         // own write; a stage edit of a Live item leaves it as it is.
         "comment_mode": super::item_form::requested_comment_mode(&posted),
         "retention_days": publishing.retention.map(|days| days.unwrap_or(0)),
+        // The address, on the stage only for a save in one; an empty box
+        // removes it.
+        "url_alias": posted.get("url_alias"),
     });
     match super::web_tool::run(&state, user_ctx.id, "item_update", updated)
         .await
@@ -1509,17 +1511,7 @@ async fn edit_content_submit(
     {
         Ok(updated) => {
             super::item::release_edit_lock(&state, &user_ctx, item_id).await;
-            let staged_revision =
-                crate::tools::is_staged_revision(stage, moves, row_stage, updated.stage_id);
             super::item_form::apply_menu(&state, &session, &user_ctx, &updated, &posted).await;
-            super::item_form::apply_url_alias(
-                &state,
-                &updated,
-                posted.get("url_alias"),
-                false,
-                staged_revision,
-            )
-            .await;
 
             state
                 .forms()

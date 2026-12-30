@@ -1000,6 +1000,16 @@ fn a_moderated_tile_waits_in_the_list_with_its_form() {
             )
             .await;
         assert_eq!(shown(app, tile).await, None, "readers have no draft");
+        // A translation has no address of its own, and its version says none.
+        let addresses: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT v.alias FROM item_revision v JOIN item i ON i.id = v.item_id \
+             WHERE i.host_id = $1 AND i.kind = 8",
+        )
+        .bind(tile)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert_eq!(addresses, [None]);
         let list = builder.page("/admin/content/moderated").await;
         let found = list.find(&title).expect("what waits is listed");
         let row = &list[list[..found].rfind("<tr").unwrap()..];
