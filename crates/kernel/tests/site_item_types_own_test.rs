@@ -1320,7 +1320,10 @@ async fn gathered(site: &Site, name: &str, filter: Value, sort: &str) -> Vec<Str
                 1,
                 Default::default(),
                 LIVE_STAGE_ID,
-                &QueryContext::default(),
+                &QueryContext {
+                    viewer: Some(admin()),
+                    ..QueryContext::default()
+                },
             )
             .await
             .unwrap_or_else(|e| panic!("{} gathers {name}: {e:#}", site.machine))
@@ -1369,20 +1372,25 @@ fn a_gather_reads_a_field_as_the_items_own_site_has_it() {
                 .unwrap();
         }
         let gather = app().state.gather();
-        trovato_kernel::gather::field_index::reconcile_and_drain(
-            &app().db,
-            app().state.content_types(),
-            gather,
-        )
-        .await
-        .expect("index the fields");
         let served = async |site: &Site| {
             tenant_scope::scope(scope_of(site.tenant), async { gather.served(&name).0 }).await
         };
-        assert!(
-            served(&other).await.contains("rank"),
-            "the main site's field has no index, so this shows nothing"
-        );
+        // One build runs at a time: another test's may have this one's turn.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !served(&other).await.contains("rank") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the main site's field has no index, so this shows nothing"
+            );
+            trovato_kernel::gather::field_index::reconcile_and_drain(
+                &app().db,
+                app().state.content_types(),
+                gather,
+            )
+            .await
+            .expect("index the fields");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         assert!(served(&site).await.is_empty(), "read from the text's copy");
 
         let is = |field: &str, operator: &str, value: Value| json!({ "field": field, "operator": operator, "value": value });
@@ -1723,6 +1731,10 @@ fn first_copies_at_once_wait_for_their_own_site_alone() {
         shipped_content(&name, "Ledger").await;
         let soon = std::time::Duration::from_secs(20);
         let mut first = app().db.begin().await.unwrap();
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *first)
+            .await
+            .unwrap();
         let opened = tenant_scope::scope(
             scope_of(a.tenant),
             ItemType::open_for_write(&mut first, &name),
@@ -1763,10 +1775,10 @@ fn first_copies_at_once_wait_for_their_own_site_alone() {
             let deadline = std::time::Instant::now() + soon;
             loop {
                 let waiting: i64 = sqlx::query_scalar(
-                    "SELECT count(*) FROM pg_stat_activity \
-                     WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                       AND query LIKE '%site_item_type%'",
+                    "SELECT count(*) FROM pg_locks \
+                     WHERE NOT granted AND $1 = ANY (pg_blocking_pids(pid))",
                 )
+                .bind(holder)
                 .fetch_one(&app().db)
                 .await
                 .unwrap();
@@ -1788,25 +1800,35 @@ fn first_copies_at_once_wait_for_their_own_site_alone() {
             ))
         );
 
-        // Then two whole changes at once: both are there after.
+        // Then two changes at once with nothing held, each making the copy when
+        // it is first: there is one copy, and both changes are in it.
         let other = type_name("ledger2");
         shipped_content(&other, "Ledger").await;
-        let field = |field: &'static str| {
-            let (name, tenant) = (other.clone(), a.tenant);
-            tokio::spawn(tenant_scope::scope(scope_of(tenant), async move {
+        let (one, two) = tokio::join!(
+            tenant_scope::scope(
+                scope_of(a.tenant),
                 app()
                     .state
                     .content_types()
-                    .add_field(&name, field, field, "text")
-                    .await
-            }))
-        };
-        let (one, two) = (field("one"), field("two"));
-        one.await.unwrap().expect("one field");
-        two.await.unwrap().expect("the other field");
-        let mut fields = reads(&a, &other).await.unwrap().1;
-        fields.sort();
-        assert_eq!(fields, ["body_words", "one", "two"]);
+                    .add_field(&other, "one", "One", "text"),
+            ),
+            tenant_scope::scope(
+                scope_of(a.tenant),
+                app()
+                    .state
+                    .content_types()
+                    .update(&other, "Other ledger", None, json!({})),
+            ),
+        );
+        one.expect("the field");
+        two.expect("the label");
+        assert_eq!(
+            reads(&a, &other).await,
+            Some((
+                "Other ledger".to_string(),
+                vec!["body_words".to_string(), "one".to_string()]
+            ))
+        );
         // Nobody else's reading changed.
         assert_eq!(reads(&b, &name).await.unwrap().0, "Ledger of B");
         assert_eq!(reads(&c, &name).await.unwrap().0, "Ledger");
@@ -1946,51 +1968,52 @@ fn the_main_site_deletes_no_shipped_type() {
 }
 
 /// The search weights of a type stay while any site has a type of the name, and
-/// go with the last.
+/// go with the last. In a database of its own: a site another test makes is given
+/// a copy of the template too.
 #[test]
 fn the_search_weights_go_with_the_last_type() {
     run_test(async {
-        let site = seed_site("s5weights").await;
-        let name = type_name("almanac");
-        app()
-            .state
-            .content_types()
-            .create(
-                &name,
-                "Almanac",
-                None,
-                json!({ "fields": [text_field("body_words", "Words")] }),
+        let db = common::migrated_db::migrated_scratch_file_copy("bg57s5_weights").await;
+        let pool = db.pool().clone();
+        let site = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO tenant (id, name, machine_name, created) VALUES ($1, 'a', 'a', 1)",
+        )
+        .bind(site)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for sql in [
+            "INSERT INTO item_type (type, label, plugin, settings, template) \
+             VALUES ('almanac', 'Almanac', 'core', '{\"fields\": []}', TRUE)",
+            "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings) \
+             SELECT id, 'almanac', 'Almanac', 'core', '{\"fields\": []}' FROM tenant \
+             WHERE machine_name = 'a'",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let weigh = async || {
+            sqlx::query(
+                "INSERT INTO search_field_config (id, bundle, field_name, weight) \
+                 VALUES ($1, 'almanac', 'body_words', 'B')",
             )
+            .bind(Uuid::now_v7())
+            .execute(&pool)
             .await
-            .unwrap();
-        site_templates::adopt(&app().db, &site.machine, "item_type", &name, false)
-            .await
-            .unwrap();
-        let search = app().state.search();
-        search
-            .configure_field(&name, "body_words", 'B')
-            .await
-            .expect("a weight");
+        };
+        weigh().await.expect("a weight");
         let weights = async || -> i64 {
-            sqlx::query_scalar("SELECT count(*) FROM search_field_config WHERE bundle = $1")
-                .bind(&name)
-                .fetch_one(&app().db)
+            sqlx::query_scalar("SELECT count(*) FROM search_field_config WHERE bundle = 'almanac'")
+                .fetch_one(&pool)
                 .await
                 .unwrap()
         };
-        assert!(ItemType::delete(&app().db, &name).await.unwrap());
+        assert!(ItemType::delete(&pool, "almanac").await.unwrap());
         assert_eq!(weights().await, 1, "the site's copy lost its weight");
-        tenant_scope::scope(scope_of(site.tenant), ItemType::delete(&app().db, &name))
-            .await
-            .unwrap();
+        let gone = tenant_scope::scope(scope_of(site), ItemType::delete(&pool, "almanac")).await;
+        assert!(gone.unwrap());
         assert_eq!(weights().await, 0, "a weight of no type is left");
-        assert!(
-            search
-                .configure_field(&name, "body_words", 'B')
-                .await
-                .is_err(),
-            "a weight for a type nobody has"
-        );
+        assert!(weigh().await.is_err(), "a weight for a type nobody has");
     });
 }
 

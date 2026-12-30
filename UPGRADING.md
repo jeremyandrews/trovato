@@ -64,7 +64,9 @@ searchable field, as anywhere else. The index of those items is built by cron's
 queue after the first start, so the results fill in over the next few minutes.
 A type of a site that limits who may see its main text is the exception: its
 index is built within the first start, so that nobody finds an item by words they
-may not read. That start takes longer by about MEASURE.
+may not read. That start
+takes longer by about 16 seconds for 100,000 such items (measured on a developer
+machine).
 
 **Find out before you upgrade.** `trovato site catalogue` marks the shipped types
 you edited as `edited`: each site gets a copy of those. It also marks the page

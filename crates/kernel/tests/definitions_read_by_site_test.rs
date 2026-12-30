@@ -45,12 +45,12 @@ const KINDS: &[Kind] = &[Kind {
     allowed: &[
         (
             "crates/kernel/src/models/item_type.rs",
-            23,
+            26,
             "the model: the rule itself, its writes and its reads of one table by design",
         ),
         (
             "crates/kernel/src/services/catalogue_split.rs",
-            5,
+            8,
             "the first start, which divides the rows between the two tables",
         ),
         (
@@ -100,7 +100,7 @@ const KINDS: &[Kind] = &[Kind {
         ),
         (
             "crates/kernel-test-common/src/lib.rs",
-            8,
+            10,
             "fixtures that put a type and its copies back after a test",
         ),
     ],
