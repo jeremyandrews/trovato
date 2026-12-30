@@ -7,8 +7,8 @@
 // - an action with `aria-labelledby` is named exactly its visible text, one
 //   space, and the text of its row's `row-{key}` element;
 // - on the listings that keep a full sentence for each action (an item's
-//   translations, whose rows are language codes, and its revisions, whose
-//   rows are dates), each action is named exactly its visible text;
+//   translations, whose rows are language codes, and its revisions and those
+//   of one of its languages, whose rows are dates), each action is named exactly its visible text;
 // - on every other listing, every action carries `aria-labelledby`;
 // - an action's row element is in the action's own table row;
 // - every id an `aria-labelledby` names is the id of exactly one element;
@@ -23,7 +23,12 @@ import { test, expect } from '@playwright/test';
 import { routes, addressFor, EXPECTED_UNSEEDED, SEEDED_PLUGINS } from '../routes.mjs';
 
 /** Listings whose row actions keep a full sentence for a name. */
-const FULL_SENTENCE = [/^\/admin\/content\/[^/]+\/translate$/, /^\/item\/[^/]+\/revisions$/];
+const FULL_SENTENCE = [
+  /^\/admin\/content\/[^/]+\/translate$/,
+  /^\/item\/[^/]+\/revisions$/,
+  // The same list, of one language of the item.
+  /^\/admin\/content\/[^/]+\/translate\/[^/]+\/revisions$/,
+];
 
 const collapse = (s) => s.replace(/\s+/g, ' ').trim();
 

@@ -1,0 +1,29 @@
+{% extends "page--admin.html" %}
+
+{#- Asks before one language of an item is deleted with every version of it
+    (routes::admin_translation::delete_for_good_page). Context: item_id,
+    item_title, language (its code), language_name, versions (how many),
+    published (whether readers have it now), stages (the names of those that
+    hold a version), form. -#}
+
+{% block page_title %}{{ t(s="Delete the {language} translation for good: {title}", language=language_name, title=item_title) }}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{{ t(s="Deletes this language's words and their whole history. The item itself and its other languages stay.") }}</p>{% endblock page_intro %}
+{% block page_actions %}<a href="/admin/content/{{ item_id }}/translate/{{ language }}/revisions" class="button">{{ t(s="Back to history") }}</a>{% endblock page_actions %}
+
+{% block content %}
+<div class="admin-card">
+    <p>{{ t(s="Delete the {language} translation of {title}, with its {count} version? This cannot be undone.", plural="Delete the {language} translation of {title}, with all its {count} versions? This cannot be undone.", count=versions, language=language_name, title=item_title) }}</p>
+    {% if stages %}
+    <p>{{ t(s="These stages hold a version, which goes too:") }}</p>
+    <ul>
+        {% for stage in stages %}
+        <li>{{ stage }}</li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+    {% if published %}
+    <p>{{ t(s="Readers have this translation now. They will get the original instead. To take it off the site and keep its words, remove it on the translation screen.") }}</p>
+    {% endif %}
+    {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
+</div>
+{% endblock content %}
