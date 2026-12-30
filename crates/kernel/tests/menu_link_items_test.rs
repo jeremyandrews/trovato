@@ -2259,6 +2259,8 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KeepStatements {
 async fn statements_of<F: std::future::Future>(work: F) -> (F::Output, Vec<String>) {
     // The binary's one global subscriber: a scoped one can miss the first
     // statement of a callsite whose interest was cached before it existed.
+    // Installed through the fixture, so a concurrent test's statement does
+    // not fix `never` on `sqlx::query` while it is being installed.
     static SUBSCRIBER: Once = Once::new();
     SUBSCRIBER.call_once(|| {
         use tracing_subscriber::layer::SubscriberExt;
@@ -2266,7 +2268,7 @@ async fn statements_of<F: std::future::Future>(work: F) -> (F::Output, Vec<Strin
         let counted = dynamic_filter_fn(|meta, _| {
             meta.target() == "sqlx::query" && STATEMENTS.try_with(|_| ()).is_ok()
         });
-        tracing::subscriber::set_global_default(
+        common::set_global_subscriber(
             tracing_subscriber::registry().with(KeepStatements.with_filter(counted)),
         )
         .expect("the only subscriber in this binary");
