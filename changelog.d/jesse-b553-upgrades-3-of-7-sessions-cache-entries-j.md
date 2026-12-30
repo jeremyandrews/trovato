@@ -12,18 +12,18 @@ before this change have no prefix and are read as format 1, so the upgrade
 clears nothing. A plugin's own cache values and the group grant epochs, which
 are signals rather than encodings, are stored as given.
 
-The kernel's batch and gather export jobs and the mail outbox's secret
-references carry `"v"`. A worker that meets a later version gives the job back
-unrun, its attempt not counted, and offers it again a minute later, where it
-used to drop the job as malformed or fail the mail for good. A kernel timer
-this server has no handler for is left the same way instead of failing after
-three attempts.
+The kernel's batch, gather export and comment delete jobs and the mail
+outbox's secret references carry `"v"`. A worker that meets a later version
+gives the job back unrun, its attempt not counted, and offers it again a
+minute later, where it used to drop the job as malformed or fail the mail for
+good. A kernel timer this server has no handler for is left the same way
+instead of failing after three attempts.
 
 Sessions, CSRF tokens, WebAuthn challenges, recovery flows, OAuth codes and the
 device registry were already read tolerantly (unknown fields ignored), and stay
 additive only. A CSRF token in a shape this release does not mint is now kept
-when a form is submitted, where it used to be pruned. Every shared format is listed in
-`docs/design/upgrades-and-probes.md` with a committed sample under
+when a form is submitted, where it used to be pruned. Every shared format is
+listed in `docs/design/upgrades-and-probes.md` with a committed sample under
 `crates/kernel/tests/fixtures/state-formats/`, including a session taken from a
 server of the previous release, and a unit test reads each sample on every
 build.
