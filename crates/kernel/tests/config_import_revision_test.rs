@@ -840,3 +840,84 @@ async fn an_undo_brings_words_without_a_version_back_with_one() {
     assert_eq!(words(&versions), ["First", "Left by an old import"]);
     assert_eq!(current(&versions).title, "Left by an old import");
 }
+
+/// The versions a config import writes, the one it keeps of words no
+/// version held and the one the repair writes record the item's address as
+/// it was then (BG15x), so a revert to one of them restores it; none of them
+/// reads as a revision saved before addresses were recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn imported_and_kept_versions_record_the_address() {
+    let site = Site::new("bg15x_import_alias").await;
+    let state = site.state().await;
+    let item = site.page(&state, ARTICLE, "First").await;
+    sqlx::query(
+        "INSERT INTO url_alias (id, source, alias, language, stage_id, created, changed) \
+         VALUES ($1, $2, '/bg15x-imported', 'en', $3, 1, 1)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(format!("/item/{}", item.id))
+    .bind(LIVE_STAGE_ID)
+    .execute(site.pool())
+    .await
+    .unwrap();
+    let addresses = || async {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT title, alias FROM item_revision WHERE item_id = $1 ORDER BY created, id",
+        )
+        .bind(item.id)
+        .fetch_all(site.pool())
+        .await
+        .unwrap()
+    };
+
+    site.overwrite(item.id, "Left by an old import").await;
+    site.import(&article(item.id, "Imported")).await.unwrap();
+    let recorded = addresses().await;
+    assert_eq!(
+        recorded,
+        vec![
+            ("First".to_string(), Some(String::new())),
+            (
+                "Left by an old import".to_string(),
+                Some("/bg15x-imported".to_string())
+            ),
+            ("Imported".to_string(), Some("/bg15x-imported".to_string())),
+        ]
+    );
+
+    // The repair's version records it too.
+    site.overwrite(item.id, "Left again").await;
+    site.repair().await;
+    assert_eq!(
+        addresses().await.last(),
+        Some(&(
+            "Left again".to_string(),
+            Some("/bg15x-imported".to_string())
+        ))
+    );
+
+    // A revert to the imported version restores its address.
+    let imported: Uuid = sqlx::query_scalar(
+        "SELECT id FROM item_revision WHERE item_id = $1 AND title = 'Imported'",
+    )
+    .bind(item.id)
+    .fetch_one(site.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE url_alias SET alias = '/bg15x-moved' WHERE item_id = $1")
+        .bind(item.id)
+        .execute(site.pool())
+        .await
+        .unwrap();
+    state
+        .items()
+        .revert_to_revision(item.id, imported, &site.admin())
+        .await
+        .expect("revert");
+    let now: Vec<String> = sqlx::query_scalar("SELECT alias FROM url_alias WHERE item_id = $1")
+        .bind(item.id)
+        .fetch_all(site.pool())
+        .await
+        .unwrap();
+    assert_eq!(now, vec!["/bg15x-imported".to_string()]);
+}

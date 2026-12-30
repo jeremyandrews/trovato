@@ -7,6 +7,49 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## An item's web address belongs to its revision
+
+**Who this affects:** every site. The upgrade needs downtime: stop every
+server of the previous release before the new one migrates the database, and
+start none of them again. The previous release would edit an item's Live
+address from a stage and would remove the new address claims of every item it
+saves.
+
+**What changed:**
+
+- An address changed in a stage answers only in that stage until the stage is
+  published; Live keeps the old one meanwhile, and the old one no longer
+  answers in the stage. Publishing replaces Live's address, discarding leaves
+  it as it was, and undoing a publish brings the old one back.
+- A revision records its item's address, so a revert to a revision saved from
+  now on restores the address it had. A revert to an older revision keeps the
+  current address.
+- An address taken by another item, on Live or in any open stage, is refused:
+  the item form shows the error on the URL Alias field, the JSON API answers
+  its field error with the code `unique`, an import or a config import of it
+  fails, and nothing is saved. Before, the item was saved without it. An
+  automatic address (pathauto) still takes the next free suffix.
+- A translation's address can be changed on Live only, not inside a stage.
+- Every address that answered before the upgrade answers after it, an item's
+  extra addresses included.
+
+**How to find out whether that is you:** this lists the addresses a stage gave
+one item while Live gives them to another. The upgrade keeps both rows, gives
+Live the claim, and logs a warning for each; the stage's publish review reports
+the conflict as it does today.
+
+```sql
+SELECT s.alias, s.language, s.stage_id, s.source AS staged, l.source AS live
+FROM url_alias s
+JOIN url_alias l ON l.alias = s.alias AND l.language = s.language
+                AND l.tenant_id = s.tenant_id
+                AND l.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+WHERE s.stage_id <> l.stage_id AND s.source <> l.source;
+```
+
+**What to do:** plan the downtime. Resolve any conflict listed above in its
+stage before or after the upgrade.
+
 ## Sites get their own copies of the network's roles
 
 **Who this affects:** a hosted network (`TENANT_RESOLUTION_METHOD=host` or
@@ -1119,6 +1162,7 @@ the three did nothing before, and the migration deletes it.
 SELECT format FROM text_format WHERE format IN ('ai', 'stages')
 UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
 ```
+
 ## Every item's words have a version
 
 **Who this affects:** a site that imported items with `trovato config import`
