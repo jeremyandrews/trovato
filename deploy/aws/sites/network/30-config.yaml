@@ -30,3 +30,7 @@ data:
   TENANT_RESOLUTION_METHOD: "host"
   NETWORK_HOST: "trovato.site"
   BASE_DOMAIN: "trovato.site"
+  # travel's layer of the image brings trovato_groups, which the kernel image does
+  # not ship: a trovato_ name outside /app/plugins loads only when it is named here.
+  # Written by hand: render-site.sh does not know it, so keep it after a render.
+  PLUGIN_OVERRIDES: "trovato_groups"
