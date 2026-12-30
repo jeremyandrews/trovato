@@ -77,6 +77,13 @@ another, on runners every pull request shares
 
 ## Adding a route or an admin screen
 
+CI opens every admin page in two modes, light and right to left, on a pull request
+that changes no stylesheet, none of `tests/admin-a11y/` and nothing else those
+checks run on; `main` adds dark and 320 px wide. Before pushing a change to an
+admin page, run the mode it could break, with the site and the variables of
+[docs/admin/accessibility.md](docs/admin/accessibility.md#what-checks-it):
+`npx playwright test --project=narrow axe` in `tests/admin-a11y/`.
+
 A handler that changes site data (any `post`, `put`, `patch` or `delete`
 route outside `/api/`) makes its change through `tools::invoke`, even when the
 rest of its domain is not on the invoker yet. Before writing the handler,
@@ -87,6 +94,11 @@ declare a tool for just that action in the domain's file under
 [docs/design/tools-coverage.md](docs/design/tools-coverage.md#adding-an-admin-write);
 the worked example is `admin_field_access::save` and its tool
 `field_access_set` in `crates/kernel/src/tools/content_type_ops.rs`.
+
+Import `get`, `post` and `Erase` from `crate::routes::routing`, not axum, and erase a
+chained handler: `get(list).post(save.erased())`. It is what keeps the kernel
+quick to compile
+([docs/testing-ci.md](docs/testing-ci.md#what-the-kernel-library-costs-to-compile)).
 
 `tools_coverage_test` fails on a state changing handler that is neither on the
 invoker nor on the reviewed allowlist (`ROUTES_ALLOWED`, only for handlers that

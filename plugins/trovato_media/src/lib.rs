@@ -40,14 +40,14 @@ pub fn tap_perm() -> Vec<PermissionDefinition> {
     ]
 }
 
-/// The kernel's file list, under the permission its route asks for. `/media`
-/// is not listed: the public grid went with the files move, and the media
-/// library takes the path later.
+/// The kernel's media library, under the permission its route asks for. The
+/// same list at `/media`, in the site's theme, is no menu entry: it is for
+/// editors, and a site's menu is for its readers.
 #[plugin_tap]
 pub fn tap_menu() -> Vec<MenuDefinition> {
     vec![
-        MenuDefinition::new("/admin/media", "Media")
-            .permission("access files")
+        MenuDefinition::new("/admin/content/media", "Media")
+            .permission("access media overview")
             .parent("/admin"),
     ]
 }
@@ -78,10 +78,10 @@ mod tests {
     }
 
     #[test]
-    fn menu_returns_the_file_list_only() {
+    fn menu_returns_the_media_library_only() {
         let menus = __inner_tap_menu();
         assert_eq!(menus.len(), 1);
-        assert_eq!(menus[0].path, "/admin/media");
-        assert_eq!(menus[0].permission, "access files");
+        assert_eq!(menus[0].path, "/admin/content/media");
+        assert_eq!(menus[0].permission, "access media overview");
     }
 }

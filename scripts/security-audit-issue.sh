@@ -86,7 +86,9 @@ findings() {
     count="$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
     echo "**The audit reports $count vulnerable dependency finding(s) on \`main\`:**"
     echo
-    printf '%s\n' "$out" | head -n "$max_findings" | cut -c "1-$max_line"
+    # Not `head`: it leaves before the list is written, which `pipefail` makes an
+    # error of (a broken pipe) whenever the list is long or the writer slow.
+    printf '%s\n' "$out" | sed -n "1,${max_findings}p" | cut -c "1-$max_line"
     if [ "$count" -gt "$max_findings" ]; then
         echo "- and $((count - max_findings)) more; the audit output lists them all."
     fi

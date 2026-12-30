@@ -24,9 +24,9 @@
 //! ones. The form's job is to say what happened in a sentence rather than a
 //! constraint violation.
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
@@ -763,14 +763,14 @@ pub fn router() -> Router<AppState> {
         .route(BASE, get(list_stages))
         .route(
             "/admin/structure/stages/add",
-            get(add_stage_form).post(add_stage_submit),
+            get(add_stage_form).post(add_stage_submit.erased()),
         )
         .route(
             "/admin/structure/stages/{id}/edit",
-            get(edit_stage_form).post(edit_stage_submit),
+            get(edit_stage_form).post(edit_stage_submit.erased()),
         )
         .route(
             "/admin/structure/stages/{id}/delete",
-            get(delete_stage_form).post(delete_stage),
+            get(delete_stage_form).post(delete_stage.erased()),
         )
 }

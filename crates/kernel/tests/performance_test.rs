@@ -29,6 +29,10 @@ use common::run_test;
 /// alone is enough: the rows are the performance site's, on a scratch
 /// database each process makes for itself, so another process (the flake
 /// gate's other lane) never writes them.
+///
+/// Taken before the site is held alone, with `common::hold_until_cleanup`: a
+/// guard dropped with the test's body is gone before its cleanups run, which then
+/// deleted a type or rows the next test had just made under the same name.
 static COMMENT_ROWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const BOTH: [Caches; 2] = [Caches::Cold, Caches::Warm];
@@ -76,10 +80,90 @@ fn front_page() {
             "front",
             &[Visitor::Anonymous, Visitor::User],
             "/",
-            &["Post 1:"],
+            // With the site's own menu links in its navigation.
+            &[&["Post 1:"][..], &common::perf::MENU_TITLES].concat(),
             &[],
         )
         .await;
+    });
+}
+
+/// The front page in a second language, with a menu whose links lead to a
+/// translated post, a page of the site and a page elsewhere: cold, the menu
+/// costs a third statement, the one that reads the linked posts' titles in the
+/// language, and warm it costs none.
+///
+/// Holds the site alone while the post is translated, as
+/// [`page_with_media_references`] does, and the revisions
+/// [`the_generated_site_is_what_was_asked_for`] counts.
+#[test]
+fn front_page_in_a_second_language() {
+    run_test(async {
+        const PLUGIN: &str = "trovato_content_translation";
+        // Held until the cleanups have run, so nothing counts rows they still delete.
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
+        let site = shared_site();
+        let app = &site.app;
+        let post: uuid::Uuid = sqlx::query_scalar(common::perf::LINKED_POST)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let alone = site.alone().await;
+        // Undone below, and again when the test ends, for one that failed on the way:
+        // in a turn of its own, or it would turn the plugin off in another test's visit.
+        let undo = move || async move {
+            sqlx::query("DELETE FROM item WHERE host_id = $1 AND kind = 8")
+                .bind(post)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.set_plugin_enabled(PLUGIN, false);
+            app.state.clear_local_caches().await;
+        };
+        common::perf::defer_cleanup_alone(undo);
+        common::ensure_translation_table(app);
+        app.ensure_plugin_enabled(PLUGIN).await;
+        // The site has Italian: every site of these tests does.
+        app.state
+            .items()
+            .translate(
+                post,
+                "it",
+                "Articolo collegato",
+                &serde_json::json!({}),
+                &admin,
+            )
+            .await
+            .unwrap();
+
+        let mut visits = Vec::new();
+        for caches in BOTH {
+            let visit = alone.visit("front_italian", Visitor::Anonymous, caches, "/it");
+            visits.push(visit.await);
+        }
+        undo().await;
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        // The menu is drawn, its translated post at its Italian address.
+        let address = format!("/it{}", common::perf::LINKED_ADDRESS);
+        for visit in &visits {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            let body = visit.body.replace("&#x2F;", "/");
+            for wanted in [&common::perf::MENU_TITLES[..], &[address.as_str()]].concat() {
+                assert!(body.contains(wanted), "{}: {wanted}: {body}", visit.key);
+            }
+            check(visit);
+        }
     });
 }
 
@@ -88,7 +172,7 @@ fn front_page() {
 #[test]
 fn admin_dashboard() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         measure(
             site,
@@ -106,7 +190,7 @@ fn admin_dashboard() {
 #[test]
 fn admin_content_landing() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         measure(
             site,
@@ -197,7 +281,7 @@ fn small_png() -> Vec<u8> {
 #[test]
 fn page_with_media_references() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -618,7 +702,7 @@ fn pages_with_media_fields() {
         use trovato_kernel::display::store;
         use trovato_sdk::types::{FieldDefinition, FieldType};
 
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -840,8 +924,9 @@ fn pages_with_media_fields() {
 /// a `File` field and a tile, and a gather of such items with the tile beside it,
 /// each with everything translated, run in Italian what they run in English, and
 /// besides only what any page in another language ran before: the lookup of the
-/// address behind `/it`, and on an item page the item's own words. No count is
-/// recorded: the two languages are held to each other.
+/// address behind `/it`, on an item page the item's own words, and on a cold page
+/// the titles of the items its menu links to. No count is recorded: the two
+/// languages are held to each other.
 ///
 /// Holds the site alone while it translates, as
 /// [`page_with_media_references`] does.
@@ -858,7 +943,10 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
         const OWN_WORDS: &str = "select host_id as item_id, language, title";
         /// The statement that looks up the address after the language.
         const ADDRESS: &str = "from url_alias";
-        let _rows = COMMENT_ROWS.lock().await;
+        /// The statement that reads the titles of the menu's linked items in one
+        /// language, when the menus are not in the cache.
+        const MENU_WORDS: &str = "select i.id, t.title, i.title from item t";
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -866,7 +954,8 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
             vec!["administer site".to_string()],
         );
         let alone = site.alone().await;
-        // Undone below, and here should the setup itself fail.
+        // Undone below, and again when the test ends, for one that failed on the way:
+        // in a turn of its own, or it would turn the plugin off in another test's visit.
         let undo = move || async move {
             let _ = app.state.gather().delete_query(LISTING).await;
             let _ = store::delete(&app.db, "perf_farm", "summary").await;
@@ -882,7 +971,7 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
             app.state.content_types().reload_from_db().await.unwrap();
             app.state.clear_local_caches().await;
         };
-        common::defer_cleanup(undo);
+        common::perf::defer_cleanup_alone(undo);
         for name in ["perf_farm", "perf_view"] {
             app.cleanup_content_type_on_exit(name);
         }
@@ -1084,12 +1173,14 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
                 let of = counts.statements.values().filter(|s| s.sql.contains(part));
                 of.map(|s| s.count).sum()
             };
-            let known: &[&str] = if path.starts_with("/item/") {
-                &[OWN_WORDS, ADDRESS]
-            } else {
-                &[ADDRESS]
-            };
-            for part in known {
+            let mut known = vec![ADDRESS];
+            if path.starts_with("/item/") {
+                known.push(OWN_WORDS);
+            }
+            if both[1].key.ends_with(".cold") {
+                known.push(MENU_WORDS);
+            }
+            for part in &known {
                 assert_eq!(
                     times(italian, part),
                     times(english, part) + 1,
@@ -1249,12 +1340,94 @@ fn admin_files_list() {
     });
 }
 
+/// The media library as the administrator (BG15 part 7): twelve media items
+/// of one type, each with an image of its own, by four generated accounts.
+/// One statement finds the page; the items, their files and their authors
+/// take one more each, however many rows there are. The perf site does not
+/// enable `trovato_image_styles`, so the pictures are the files themselves.
+///
+/// The site has no media type, and adding one empties the type caches, so the
+/// test holds the site alone while the type and the items exist and removes
+/// them before it lets go; the counts are checked after that.
+#[test]
+fn admin_media_library() {
+    run_test(async {
+        const MEDIA_TYPE: &str = "perf_library";
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
+        let site = shared_site();
+        let db = &site.app.db;
+        let types = site.app.state.content_types();
+        let alone = site.alone().await;
+        let clear = || async {
+            for sql in [
+                "UPDATE item SET current_revision_id = NULL WHERE type = $1",
+                "DELETE FROM item_revision WHERE item_id IN (SELECT id FROM item WHERE type = $1)",
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM file_managed WHERE uri LIKE 'local://' || $1 || '/%'",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                sqlx::query(sql).bind(MEDIA_TYPE).execute(db).await.unwrap();
+            }
+            types.invalidate(MEDIA_TYPE);
+        };
+        clear().await;
+        for sql in [
+            "INSERT INTO item_type (type, label, plugin, kind, settings) \
+             VALUES ($1, 'Perf picture', 'core', 'media', \
+                     '{\"fields\": [{\"field_name\": \"file\", \"label\": \"File\", \
+                                     \"field_type\": \"File\"}], \
+                       \"media\": {\"source\": \"image\", \"source_field\": \"file\"}}')",
+            "INSERT INTO file_managed (id, owner_id, filename, uri, filemime, filesize, \
+                                       status, created, changed) \
+             SELECT md5($1 || ':file:' || n)::uuid, md5('1:user:' || (1 + n % 4))::uuid, \
+                    n || '.jpg', 'local://' || $1 || '/' || n || '.jpg', 'image/jpeg', 1000, 1, \
+                    1700000000 + n, 1700000000 + n \
+             FROM generate_series(1, 12) n",
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields) \
+             SELECT md5($1 || ':' || n)::uuid, $1, 'Perf picture ' || n, \
+                    md5('1:user:' || (1 + n % 4))::uuid, n % 2, 1700000000 + n, 1700000000 + n, \
+                    jsonb_build_object('file', md5($1 || ':file:' || n)::uuid) \
+             FROM generate_series(1, 12) n",
+        ] {
+            sqlx::query(sql).bind(MEDIA_TYPE).execute(db).await.unwrap();
+        }
+        types.reload_from_db().await.unwrap();
+
+        let mut visits = Vec::new();
+        for caches in BOTH {
+            visits.push(
+                alone
+                    .visit(
+                        "admin_media",
+                        Visitor::Admin,
+                        caches,
+                        "/admin/content/media",
+                    )
+                    .await,
+            );
+        }
+        // Remove everything before any other test may visit.
+        clear().await;
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        for visit in &visits {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            for wanted in ["Perf picture 12", "Perf picture 1<", "perf_library/12.jpg"] {
+                let page = visit.body.replace("&#x2F;", "/");
+                assert!(page.contains(wanted), "{} shows {wanted:?}", visit.key);
+            }
+            check(visit);
+        }
+    });
+}
+
 /// The comments listing as the administrator. Another test adds a comment for
 /// a while, so this holds the comment rows still for the whole measure.
 #[test]
 fn admin_comments_list() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         measure(
             site,
@@ -1365,7 +1538,7 @@ fn a_settings_write_just_before_does_not_reach_a_warm_visit() {
 #[test]
 fn the_generated_site_is_what_was_asked_for() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let db = &site.app.db;
         let options = common::perf::site_options();
@@ -1653,7 +1826,7 @@ fn comment() {
     run_test(async {
         // Its comment exists between the measured post and the delete below;
         // the generated-site check counts every comment, so it waits.
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         // The second newest post: the item page test measures the newest, and
         // must not find a fourth comment on it.
@@ -2332,7 +2505,7 @@ fn a_grid_and_a_table_cost_the_same_at_5_and_20_rows() {
 #[test]
 fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -2564,7 +2737,7 @@ const CHAIN_TOPICS: &str = "perf_chain_topics";
 #[test]
 fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -3030,7 +3203,7 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
     use trovato_kernel::models::tile::{CreateTile, Tile};
     use trovato_sdk::types::{FieldDefinition, FieldType};
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -3318,7 +3491,7 @@ const B627_PLACE: &str = "perf_b627_place";
 fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
     use trovato_sdk::types::{FieldDefinition, FieldType};
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -3519,7 +3692,7 @@ fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], route
     run_test(async move {
         let kind = format!("{prefix}_place");
         let kind = kind.as_str();
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(

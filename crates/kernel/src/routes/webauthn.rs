@@ -16,11 +16,11 @@
 //! the existing `routes::sign_in::sign_in`, so `session.cycle_id()` fires
 //! after the auth-state change with no new code on that seam (AC-2).
 
+use crate::routes::routing::post;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::post;
 use serde::Deserialize;
 use tower_sessions::Session;
 use tracing::{info, warn};
@@ -1197,7 +1197,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/passkeys",
         param: super::account::Param::Any,
-        methods: || axum::routing::get(passkeys_page),
+        methods: || crate::routes::routing::get(passkeys_page),
     },
     super::account::AccountRoute {
         path: "/user/webauthn/register/start",

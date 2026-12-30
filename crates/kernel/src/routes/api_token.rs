@@ -11,13 +11,13 @@
 //! only in the create response: the JSON answer, or the page answering that
 //! post, which shows it once and is never cached.
 
+use crate::routes::routing::{Erase as _, get};
 use axum::http::header;
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::get,
 };
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -536,7 +536,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] =
     &[super::account::AccountRoute {
         path: "/user/tokens",
         param: super::account::Param::Any,
-        methods: || get(tokens_page).post(create_token_form),
+        methods: || get(tokens_page).post(create_token_form.erased()),
     }];
 
 pub fn router() -> Router<AppState> {

@@ -6,7 +6,9 @@
 # shard, drift and suite budgets, on a shard of one pass too) with what runs a
 # target again (scripts/ci-rerun-over-budget.sh) and what decides the passes
 # (scripts/ci-test-passes.sh), which themes a run checks and how they are
-# reported (scripts/ci-theme-a11y-themes.sh and -result.sh), and the plugin build parity guard
+# reported (scripts/ci-theme-a11y-themes.sh and -result.sh), the same for the modes of the
+# administration's checks (scripts/ci-admin-a11y-modes.sh and -result.sh), and
+# the plugin build parity guard
 # (scripts/ci-check-plugin-build-parity.sh), and BG16's two supply chain
 # checks (scripts/ci-check-no-static-aws-keys.sh and
 # scripts/ci-check-pinned-images.sh), the image build's dependency recipe check
@@ -335,6 +337,7 @@ M="$WORK/prebuilt/manifest.txt"
 mkdir -p "$WORK/prebuilt"
 expect "prebuild: every target builds, and nothing runs" 0 pshard PREBUILD="$M" SHARD= TOTAL_SHARDS=
 logs "prebuild: one bundle of every shard's kernel targets" "--test ci_shard_bundle_all"
+logs "prebuild: with cargo's timing report, for ci-slow-build.sh" "--timings"
 logs "prebuild: and the other targets in the same cargo invocation" "--test dashed-test --test mcp_test --test ci_shard_bundle_all"
 if grep -qE "^bundle |cargo test --no-fail-fast" "$WORK/bundle.log"; then fail "prebuild: runs no test"; sed 's/^/     log:    /' "$WORK/bundle.log"; else pass "prebuild: runs no test"; fi
 B="$WORK/btarget/ci-bundle/all/ci_shard_bundle_all.rs"
@@ -925,7 +928,7 @@ if [ "$(grep -cE "^        if: .*needs\.test\.result == 'success'" "$WORK/budget
 
 # The last Admin accessibility job runs whatever became of its parts, a
 # cancelled run included, and its own check is run here on each outcome: only
-# a kernel and parts that all succeeded pass.
+# modes, a kernel and parts that all succeeded pass.
 a11y_verdict_always() {
   awk '
     /^  admin-a11y-all:/ { on = 1; next }
@@ -943,8 +946,8 @@ awk '/^  admin-a11y-all:/ { on = 1; next } on && /^  [a-z]/ { exit }
   on && /^      - / { step = /- name: Every part passed$/; run = 0 }
   step && run { sub(/^          /, ""); print }
   step && /^        run: \|$/ { run = 1 }' "$ROOT/.github/workflows/ci.yml" > "$WORK/a11y-verdict.sh"
-expect "admin a11y: the kernel and every part passed" 0 env RESULTS="success success" bash -e "$WORK/a11y-verdict.sh"
-for results in "success failure" "success cancelled" "success skipped" "failure skipped" "cancelled skipped"; do
+expect "admin a11y: the modes, the kernel and every part passed" 0 env RESULTS="success success success" bash -e "$WORK/a11y-verdict.sh"
+for results in "success success failure" "success success cancelled" "success success skipped" "success failure skipped" "success cancelled skipped" "failure success skipped" "cancelled success skipped" "skipped success skipped" "success success " ""; do
   expect "admin a11y: '$results' fails" 1 env RESULTS="$results" bash -e "$WORK/a11y-verdict.sh"
 done
 
@@ -1062,12 +1065,17 @@ skip_wiring() { # skip_wiring <ci.yml>
   split_jobs "$1"
   # The file names in the workflow's order, which is the order grep lists them in.
   readers=$(cd "$WORK/jobs" && xargs grep -lE 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$' < "$WORK/jobs.list" | tr '\n' ' ')
-  if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
+  if [ "$readers" != "coverage admin-a11y-modes admin-a11y-all theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
   if ! job_has changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
   if ! job_has coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
   if ! job_has theme-a11y-all -F 'ci-theme-a11y-result.sh "$RULE" "$CHANGES" "$THEMES" "$KERNEL" "$PARTS" "$CHECKED"'; then echo "theme-a11y-all does not run ci-theme-a11y-result.sh"; ok=1; fi
   if ! job_has theme-a11y-themes -F './scripts/ci-theme-a11y-themes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "theme-a11y-themes does not run ci-theme-a11y-themes.sh"; ok=1; fi
+  if ! job_has admin-a11y-modes -xF "    if: \${{ !cancelled() }}"; then echo "admin-a11y-modes' if: is not the expected one"; ok=1; fi
+  if ! job_has admin-a11y-modes -F './scripts/ci-admin-a11y-modes.sh "$RULE" "$CHANGES" | tee -a "$GITHUB_OUTPUT"'; then echo "admin-a11y-modes does not run ci-admin-a11y-modes.sh"; ok=1; fi
+  if ! job_has admin-a11y -xF '      MODES: ${{ needs.admin-a11y-modes.outputs.modes }}'; then echo "the administration's parts are not told the modes"; ok=1; fi
+  if ! job_has admin-a11y-all -F './scripts/ci-admin-a11y-result.sh "$RULE" "$CHANGES" "$CHECKED"'; then echo "admin-a11y-all does not run ci-admin-a11y-result.sh"; ok=1; fi
+  if ! job_has admin-a11y-all -xF '          MODES: ${{ steps.modes.outputs.modes }}'; then echo "admin-a11y-all does not hold the reports to the modes it worked out itself"; ok=1; fi
   # The Test shards' passes: the condition of each step in the chain. What
   # lets one run without the second pass is the rule's 1 and the step in the
   # second pass's place, never a second pass that was merely skipped.
@@ -1108,6 +1116,10 @@ skip_wiring_edit "a Cluster job that does not check the results fails" 's/ci-clu
 skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
 skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
     needs: changes/'
+skip_wiring_edit "the administration's modes skipped when the changes job is fail" "/^  admin-a11y-modes:\$/,/^  admin-a11y:\$/s/if: .*/if: needs.changes.result == 'success'/"
+skip_wiring_edit "parts of the administration that are not told the modes fail" '/^      MODES: /d'
+skip_wiring_edit "a last job that takes the administration's modes from the parts' job fails" 's/steps.modes.outputs.modes/needs.admin-a11y-modes.outputs.modes/'
+skip_wiring_edit "a last job that does not work the administration's modes out fails" 's/ci-admin-a11y-result.sh/true/'
 skip_wiring_edit "the Test shards waiting for the changes job fails" 's/^  test:$/&\
     needs: [changes]/'
 skip_wiring_edit "budgets that run after a second pass skipped for any reason fail" "s/steps.pass2.outcome == 'success' || (steps.passes.outputs.passes == '1' \&\& steps.again.outcome == 'success')/steps.pass2.outcome != 'failure'/"
@@ -1115,6 +1127,66 @@ skip_wiring_edit "a guard that runs without either fails" "s/(steps.grow.outcome
 skip_wiring_edit "a second pass skipped when the shard has no answer fails" "s/steps.passes.outputs.passes != '1'/steps.passes.outputs.passes == '2'/"
 skip_wiring_edit "a shard that is one pass unless told two fails" 's/PASSES:-2/PASSES:-1/'
 skip_wiring_edit "a last job that does not check the results fails" 's/ci-theme-a11y-result.sh/true/'
+
+# The modes of the administration's checks, and the last job's own word on them
+# (B575ce): the answer of a changes job that succeeded, or every mode.
+MODES4='["light","dark","narrow","rtl"]' PAIR='["light","rtl"]'
+admin_modes() { # admin_modes <name> <modes> <left> <count> <parts> <rule> <changes>
+  if [ "$("$ROOT/scripts/ci-admin-a11y-modes.sh" "$6" "$7" 2> /dev/null)" = "modes=$2
+left=$3
+count=$4
+parts=$5" ]; then pass "admin modes: $1"; else fail "admin modes: $1"; fi
+}
+admin_modes "a list is those modes in one part, and the rest are left" "$PAIR" '["dark","narrow"]' 1 '[1]' "$PAIR" success
+admin_modes "in the order of the checks, each once" "$PAIR" '["dark","narrow"]' 1 '[1]' '["rtl","light","light"]' success
+admin_modes "three modes take two parts" '["light","dark","rtl"]' '["narrow"]' 2 '[1,2]' '["light","dark","rtl"]' success
+admin_modes "all is every mode in two parts" "$MODES4" '[]' 2 '[1,2]' all success
+admin_modes "a list from a changes job that failed is every mode" "$MODES4" '[]' 2 '[1,2]' "$PAIR" failure
+admin_modes "a list from a changes job that was cancelled is every mode" "$MODES4" '[]' 2 '[1,2]' "$PAIR" cancelled
+admin_modes "no changes job, as on main, is every mode" "$MODES4" '[]' 2 '[1,2]' "" skipped
+for odd in "" none true light '[]' '{}' '"light"' '["light"' '["light",1]' '["light","sepia"]' '["light","webkit"]' '["light"] ["narrow"]' '["light"] junk' '["light"]' '["rtl"]' '["light","narrow"]' '["dark","narrow","rtl"]'; do
+  admin_modes "an answer of '$odd' is every mode" "$MODES4" '[]' 2 '[1,2]' "$odd" success
+done
+
+# A checkout whose rule names no standing modes leaves none out.
+mkdir -p "$WORK/no-pair/scripts" "$WORK/no-pair/tests/admin-a11y" "$WORK/no-pair/crates/ci-tools/src"
+cp "$ROOT/scripts/ci-admin-a11y-modes.sh" "$WORK/no-pair/scripts/"
+cp "$ROOT/tests/admin-a11y/package.json" "$WORK/no-pair/tests/admin-a11y/"
+: > "$WORK/no-pair/crates/ci-tools/src/changed_jobs.rs"
+expect "admin modes: a rule with no standing modes answers" 0 "$WORK/no-pair/scripts/ci-admin-a11y-modes.sh" "$PAIR" success
+has "admin modes: and it is every mode" "$WORK/out" "modes=$MODES4"
+
+# admin_result <RULE> <CHANGES> <CHECKED>
+admin_result() { : > "$WORK/admin.md"; : > "$WORK/admin.out"; GITHUB_OUTPUT="$WORK/admin.out" GITHUB_STEP_SUMMARY="$WORK/admin.md" "$ROOT/scripts/ci-admin-a11y-result.sh" "$@"; }
+expect "admin result: the modes of the answer pass" 0 admin_result "$PAIR" success "$PAIR"
+has "admin result: and the job summary names them and the rest" "$WORK/admin.md" 'Modes to check: light, rtl. Left to `main`, which checks every mode: dark, narrow.'
+has "admin result: and what to say once their tests are counted" "$WORK/admin.out" "checked=The administration was checked in these modes, and passed: light, rtl."
+if grep -q "was checked" "$WORK/admin.md"; then fail "admin result: and claims no check that has not been counted"; else pass "admin result: and claims no check that has not been counted"; fi
+has "admin result: and the reports are held to them" "$WORK/admin.out" "modes=$PAIR"
+expect "admin result: every mode passes" 0 admin_result all success "$MODES4"
+has "admin result: and the job summary says every mode" "$WORK/admin.md" "Modes to check: light, dark, narrow, rtl, which is every mode."
+# The claim that the modes were checked is the last job's last step, with no
+# condition of its own, so it runs only when the parts passed and their reports
+# were counted.
+last_step() { # last_step <ci.yml>
+  split_jobs "$1"
+  awk '/^      - / { step = "" } { step = step $0 "\n" } END { printf "%s", step }' "$WORK/jobs/admin-a11y-all" > "$WORK/last-step"
+  grep -qxF '          LINE: ${{ steps.modes.outputs.checked }}' "$WORK/last-step" && ! grep -q '^        if:' "$WORK/last-step"
+}
+expect "admin a11y: the modes are said to be checked last, and only then" 0 last_step "$ROOT/.github/workflows/ci.yml"
+sed 's/^      - name: Say which modes were checked$/&\
+        if: ${{ !cancelled() }}/' "$ROOT/.github/workflows/ci.yml" > "$WORK/said.yml"
+expect "admin a11y: saying so after a failed part fails" 1 last_step "$WORK/said.yml"
+expect "admin result: every mode on main passes" 0 admin_result "" skipped "$MODES4"
+expect "admin result: every mode after a failed changes job passes" 0 admin_result "$PAIR" failure "$MODES4"
+expect "admin result: two modes after a failed changes job fail" 1 admin_result "$PAIR" failure "$PAIR"
+expect "admin result: two modes where every mode was wanted fail" 1 admin_result all success "$PAIR"
+has "admin result: and the reports are held to every mode" "$WORK/admin.out" "modes=$MODES4"
+if [ -s "$WORK/admin.md" ]; then fail "admin result: and the job summary claims nothing"; else pass "admin result: and the job summary claims nothing"; fi
+expect "admin result: two modes on an unknown mode fail" 1 admin_result '["light","sepia"]' success "$PAIR"
+expect "admin result: one mode of the two fails" 1 admin_result "$PAIR" success '["light"]'
+expect "admin result: every mode where two were wanted fails" 1 admin_result "$PAIR" success "$MODES4"
+expect "admin result: no modes named fail" 1 admin_result "$PAIR" success ""
 
 # A checkout of four themes, one with a name that would write to a log.
 for t in cronaca foglio pietra trovato_rs; do mkdir -p "$WORK/repo/themes/$t"; : > "$WORK/repo/themes/$t/theme.toml"; done
@@ -2283,6 +2355,99 @@ expect "pack: a manifest's programs and an extra file are packed" 0 pack t/a.jso
 has "pack: the extra file is in it" "$WORK/packed" t/a.json
 has "pack: and the program" "$WORK/packed" t/exe
 expect "pack: a missing extra file fails" 1 pack t/no.json
+
+# ── the hand over and ci-slow-build.sh (B575cc) ──────────────────────────────
+# Build tests packs with a 2 GB window, and zstd refuses to unpack without the
+# same one: every job that downloads the artifact must unpack it with
+# ci-unpack-prebuilt.sh, and no line may touch the tarball in another way.
+hand_over() { # hand_over <workflows directory>
+  local n
+  n=$(awk '
+    function bad(what) { print FILENAME ":" FNR ": " what; wrong = 1 }
+    function job_ends() { if (waiting) { print waiting ": downloads the tests and does not unpack them with ci-unpack-prebuilt.sh"; wrong = 1 } waiting = "" }
+    FNR == 1 { job_ends(); download = 0 }
+    /^ *#/ { next }
+    /^  [A-Za-z0-9_-]+:/ { job_ends() }
+    /^ *- / { download = 0 }
+    /uses: *actions\/download-artifact@/ { download = 1 }
+    download && /pattern:/ && /prebuilt/ { bad("downloads the tests by a pattern"); next }
+    !/prebuilt-tests([^-A-Za-z0-9]|$)/ { next }
+    /^ *name: prebuilt-tests$/ { if (download) { job_ends(); waiting = FILENAME ":" FNR; downloads++ } next }
+    /^( *(- )?run:)? *\.\/scripts\/ci-unpack-prebuilt\.sh "\$RUNNER_TEMP\/prebuilt-tests\.tar\.zst"$/ { waiting = ""; next }
+    /^ *tar -cf - .*\| zstd .* --long=31 .* -o "\$RUNNER_TEMP\/prebuilt-tests\.tar\.zst"$/ { packs++; next }
+    /^ *echo "packed .*prebuilt-tests\.tar\.zst/ { next }
+    /^ *path: \$\{\{ runner\.temp \}\}\/prebuilt-tests\.tar\.zst$/ { next }
+    /artifacts\?name=prebuilt-tests/ { next }
+    { bad("touches the tests in a way this check does not know: " $0) }
+    END { job_ends(); if (!wrong) print downloads + 0, packs + 0; exit wrong }' "$1"/*.yml) || { printf '%s\n' "$n"; return 1; }
+  echo "$n"
+  # Test, Rollback and the Flake gate read what Build tests packs.
+  [ "${n% *}" -ge 3 ] && [ "${n#* }" -eq 1 ]
+}
+expect "hand over: every job unpacks the tests as they were packed" 0 hand_over "$ROOT/.github/workflows"
+hand_over_with() { # hand_over_with <a job's steps>: the workflows and one more
+  rm -rf "$WORK/wf"; mkdir "$WORK/wf"; cp "$ROOT"/.github/workflows/*.yml "$WORK/wf/"
+  printf 'jobs:\n  new:\n    steps:\n%s\n' "$1" > "$WORK/wf/new.yml"
+  hand_over "$WORK/wf"
+}
+DOWNLOAD='      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-tests
+          path: ${{ runner.temp }}'
+expect "hand over: a new job that unpacks with the script passes" 0 hand_over_with "$DOWNLOAD
+      - run: ./scripts/ci-unpack-prebuilt.sh \"\$RUNNER_TEMP/prebuilt-tests.tar.zst\""
+expect "hand over: one that never unpacks fails" 1 hand_over_with "$DOWNLOAD"
+expect "hand over: one with tar --zstd fails" 1 hand_over_with "$DOWNLOAD
+      - run: tar --zstd -xf \"\$RUNNER_TEMP/prebuilt-tests.tar.zst\""
+expect "hand over: one with the path in a variable fails" 1 hand_over_with "$DOWNLOAD
+      - run: |
+          t=\$RUNNER_TEMP/prebuilt-tests.tar.zst
+          zstd -d -c \"\$t\" | tar -xf -"
+expect "hand over: one that finds the file by a glob fails" 1 hand_over_with "$DOWNLOAD
+      - run: zstd -dc \"\$RUNNER_TEMP\"/*.tar.zst | tar -xf -"
+expect "hand over: one that downloads by a pattern fails" 1 hand_over_with "      - uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilt-*"
+
+# And the script unpacks what the workflow's own zstd settings pack.
+mkdir -p "$WORK/hand/in/target" "$WORK/hand/out"
+echo binary > "$WORK/hand/in/target/exe"; chmod +x "$WORK/hand/in/target/exe"
+SETTINGS=$(sed -n 's/.*| zstd \(.*\) -o "$RUNNER_TEMP\/prebuilt-tests\.tar\.zst"$/\1/p' "$ROOT/.github/workflows/ci.yml")
+# shellcheck disable=SC2086 # the settings are several words
+tar -C "$WORK/hand/in" -cf - target | zstd $SETTINGS -f -o "$WORK/hand/t.tar.zst"
+unpack() { (cd "$WORK/hand/out" && "$ROOT/scripts/ci-unpack-prebuilt.sh" "$1"); }
+expect "unpack: the workflow's tarball" 0 unpack "$WORK/hand/t.tar.zst"
+if [ -x "$WORK/hand/out/target/exe" ] && [ -d "$WORK/hand/out/target/tmp" ] && [ ! -e "$WORK/hand/t.tar.zst" ]; then pass "unpack: programs keep their mode, target/tmp is there, the tarball is gone"; else fail "unpack: programs keep their mode, target/tmp is there, the tarball is gone"; fi
+echo "no tarball" > "$WORK/hand/bad.tar.zst"
+expect "unpack: a broken tarball fails" 1 unpack "$WORK/hand/bad.tar.zst"
+
+cat > "$WORK/timing.html" <<'HTML'
+<script>
+const UNIT_DATA = [
+  {"i": 0, "name": "small", "target": "", "start": 0.1, "duration": 2.4, "sections": [["frontend", {"start": 0.0, "end": 1.0}], ["codegen", {"start": 1.0, "end": 2.4}]]},
+  {"i": 1, "name": "kernel", "target": "", "start": 3.0, "duration": 410.2, "sections": [["frontend", {"start": 0.0, "end": 300.6}], ["codegen", {"start": 300.6, "end": 410.2}]]},
+  {"i": 2, "name": "kernel", "target": " bundle \"test\" (test)", "start": 303.6, "duration": 250.0, "sections": null}
+];
+const CONCURRENCY_DATA = [];
+</script>
+HTML
+expect "slow build: over the limit is not a failure" 0 "$ROOT/scripts/ci-slow-build.sh" 700 600 "$WORK/timing.html"
+if grep -qF "Slowest parts: kernel 410 s from second 3 (301 s before its dependents start); kernel bundle" "$WORK/out"; then pass "slow build: it is a warning that names the slowest part first"; else fail "slow build: it is a warning that names the slowest part first"; cat "$WORK/out"; fi
+expect "slow build: inside the limit" 0 "$ROOT/scripts/ci-slow-build.sh" 600 600 "$WORK/timing.html"
+if grep -q '::warning' "$WORK/out"; then fail "slow build: warns of nothing"; else pass "slow build: warns of nothing"; fi
+expect "slow build: a report that cannot be read is not a failure" 0 "$ROOT/scripts/ci-slow-build.sh" 700 600 "$WORK/no-such.html"
+if grep -qF "could not be read" "$WORK/out"; then pass "slow build: and still a warning"; else fail "slow build: and still a warning"; cat "$WORK/out"; fi
+# The report as the pinned Cargo writes it, of a library and a program on it:
+# what a toolchain bump may change under the script.
+mkdir -p "$WORK/timed/src"
+cp "$ROOT/rust-toolchain.toml" "$WORK/timed/"
+printf '[package]\nname = "timed"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n' > "$WORK/timed/Cargo.toml"
+echo 'pub fn one() -> u8 { 1 }' > "$WORK/timed/src/lib.rs"
+echo 'fn main() { println!("{}", timed::one()); }' > "$WORK/timed/src/main.rs"
+timed() { (cd "$WORK/timed" && CARGO_TARGET_DIR="$WORK/timed/target" cargo build --offline --timings); }
+expect "slow build: the pinned Cargo writes a report" 0 timed
+expect "slow build: and the script takes it" 0 "$ROOT/scripts/ci-slow-build.sh" 700 600 "$WORK/timed/target/cargo-timings/cargo-timing.html"
+if grep -qE 'Slowest parts: .*timed [0-9]+ s from second [0-9]+ \([0-9]+ s before its dependents start\)' "$WORK/out" && grep -qF 'timed timed "bin"' "$WORK/out"; then pass "slow build: it reads the library, its front end and the program from it"; else fail "slow build: it reads the library, its front end and the program from it"; cat "$WORK/out"; fi
 
 # ── the Rollback job (B575by) ────────────────────────────────────────────────
 # ci-rollback-test.sh against a stand-in for the bundle: it must be run on the
@@ -4283,6 +4448,16 @@ expect "issue: findings of 60 vulnerabilities" 0 sai findings "$WORK/audit-many.
 if [ "$(grep -c '^- \*\*RUSTSEC' "$WORK/out")" = 50 ]; then pass "issue: names at most 50"; else fail "issue: names at most 50 ($(grep -c '^- \*\*RUSTSEC' "$WORK/out"))"; fi
 has "issue: and says how many more" "$WORK/out" "- and 10 more; the audit output lists them all."
 if [ "$(awk '{ if (length($0) > m) m = length($0) } END { print m }' "$WORK/out")" -le 300 ]; then pass "issue: no line longer than 300"; else fail "issue: no line longer than 300"; fi
+
+# More than a pipe holds: a reader that leaves at the fiftieth breaks the pipe
+# every time, and not only when the writer is slow.
+: > "$WORK/audit-hundreds.log"
+long="$(printf 'x%.0s' $(seq 1 400))"
+for i in $(seq 1 400); do
+  printf 'Crate:     c%s\nID:        RUSTSEC-2026-%04d\nSolution:  %s\n\n' "$i" "$i" "$long" >> "$WORK/audit-hundreds.log"
+done
+expect "issue: findings of 400 vulnerabilities" 0 sai findings "$WORK/audit-hundreds.log"
+has "issue: and says how many of the 400 it leaves out" "$WORK/out" "- and 350 more; the audit output lists them all."
 
 echo "body" > "$WORK/issue-body.md"
 gh_state open-none

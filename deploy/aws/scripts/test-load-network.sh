@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2015,SC2016 # `A && ok || bad`: ok never fails; single quotes hold literal placeholders
-# Test load-network.sh against a fake kubectl: `exec` runs the command here,
-# in a directory holding a stand in for the server's ./trovato, and the
+# Test load-network.sh against a fake kubectl: it keeps the pods it is given,
+# lists a server pod to whoever asks (load-network.sh must never ask), and
+# `exec` runs the command here, in a directory holding a stand in for the
+# image's ./trovato, and the
 # trovato-rs setup is a recording stand in (its own test is
 # deploy/hosted/sites/trovato-rs/test-setup.sh), except in the last check,
 # which runs the real one. No cluster. Run by scripts/ci-infra-check.sh.
@@ -16,21 +18,37 @@ FAILS=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; FAILS=$((FAILS + 1)); [[ ! -f "$WORK/log" ]] || sed 's/^/     /' "$WORK/log"; }
 
-mkdir -p "$WORK/bin" "$WORK/server" "$WORK/state/users" "$WORK/checkout"
+mkdir -p "$WORK/bin" "$WORK/server" "$WORK/state/users" "$WORK/state/pods" "$WORK/checkout"
 export STATE="$WORK/state" FAKE_ROOT="$WORK/server" TMPDIR="$WORK"
+: >"$STATE/imports"
+: >"$STATE/kubectl.log"
 
-# The fake kubectl: `get` succeeds (or is NotFound), `exec` runs what follows `--`.
+# The fake kubectl: a Deployment (or NotFound), the work pods work-pod.sh
+# makes and removes, a server pod for a listing, and `exec` runs what follows
+# `--` in a pod that exists, with a /tmp of its own.
 cat >"$WORK/bin/kubectl" <<'SH'
 #!/usr/bin/env bash
 echo "kubectl $*" >>"$STATE/kubectl.log"
 [[ "$1" == --context ]] && shift 2
-[[ "$1" == -n ]] && { NS="$2"; shift 2; }
-case "$1" in
-get)
-    [[ "$*" != *pods* ]] || { echo trovato-abc; exit 0; }
+[[ "$1" == -n ]] && shift 2
+case "$1 $2" in
+"get deployment")
     [[ -z "${FAKE_NO_DEPLOYMENT:-}" ]] || { echo 'Error from server (NotFound): deployments.apps "trovato" not found' >&2; exit 1; }
-    echo deployment.apps/trovato ;;
-exec)
+    if [[ "$*" == *"-o json"* ]]; then
+        echo '{"spec": {"template": {"metadata": {"labels": {"app.kubernetes.io/name": "trovato", "app.kubernetes.io/component": "server"}}, "spec": {"serviceAccountName": "trovato", "containers": [{"name": "trovato", "image": "repo@sha256:1", "ports": [{"containerPort": 3000}]}]}}}}'
+    else echo deployment.apps/trovato; fi ;;
+"get pods") echo trovato-abc ;;
+"create -f") jq . >"$STATE/created.json"; cp "$STATE/created.json" "$STATE/pods/$(jq -r .metadata.name "$STATE/created.json").json" ;;
+wait\ *) ;;
+"get pod")
+    [[ -f "$STATE/pods/$3.json" ]] || { echo "Error from server (NotFound): pods \"$3\" not found" >&2; exit 1; }
+    cat "$STATE/pods/$3.json" ;;
+"delete pod") rm -rf "$STATE/pods/$3.json" "$STATE/tmp-$3" ;;
+exec\ *)
+    [[ -f "$STATE/pods/${3#pod/}.json" ]] || { echo "fake kubectl: no pod $3" >&2; exit 1; }
+    # The pod's own /tmp, an emptyDir: gone with the pod.
+    export TMPDIR="$STATE/tmp-${3#pod/}"
+    mkdir -p "$TMPDIR"
     while [[ "$1" != -- ]]; do shift; done
     shift
     cd "$FAKE_ROOT"
@@ -66,7 +84,27 @@ SH
 chmod +x "$WORK"/bin/kubectl "$WORK"/bin/tee "$WORK"/server/trovato "$WORK"/setup.sh
 export PATH="$WORK/bin:$PATH" SETUP_SCRIPT="$WORK/setup.sh"
 
-run() { bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1; }
+# one_pod <first line of kubectl.log>: the invocation whose calls start there
+# made at most one work pod, ran every exec in it and removed it; a line in
+# $STATE/one-pod for each that did not.
+one_pod() {
+    local calls creates names deletes
+    calls="$(sed -n "$1,\$p" "$STATE/kubectl.log")"
+    creates="$(grep -c ' create -f -' <<<"$calls" || true)"
+    names="$(grep -oE '(exec -i pod/|delete pod )trovato-work-[^ ]+' <<<"$calls" | sed -E 's/.*(trovato-work-)/\1/' | sort -u | wc -l | tr -d ' ')"
+    deletes="$(grep -c ' delete pod trovato-work-' <<<"$calls" || true)"
+    if ! [[ ("$creates" == 0 && "$names" == 0) || ("$creates" == 1 && "$names" == 1 && "$deletes" == 1) ]]; then
+        echo "$creates creates, $names pods, $deletes deletes" >>"$STATE/one-pod"
+    fi
+}
+: >"$STATE/one-pod"
+run() { # run <arguments>: load-network.sh, checked by one_pod
+    local from status=0
+    from=$(($(wc -l <"$STATE/kubectl.log") + 1))
+    bash "$HERE/load-network.sh" "$@" >"$WORK/log" 2>&1 || status=$?
+    one_pod "$from"
+    return "$status"
+}
 
 # 1. The network's front page alone: its config, what is stored already left
 # alone, then its pictures, every file the repository's directory holds.
@@ -89,26 +127,30 @@ else bad "the old front page"; cat "$STATE/imports"; fi
 # command that sets its password reads it unechoed.
 : >"$STATE/imports"
 if run network --trovato-rs "$WORK/checkout" alice &&
-    grep -q 'user reset-password alice --site trovato-rs' "$WORK/log" &&
+    grep -qF '  read -rs -p "Password: " PW; echo; printf "%s\n" "$PW" | deploy/aws/scripts/work-pod.sh network run user reset-password alice --site trovato-rs; unset PW' "$WORK/log" &&
+    ! grep -q 'exec -i deploy/trovato' "$WORK/log" &&
     grep -q "read -rs" "$WORK/log" && grep -q 'rollout restart' "$WORK/log"; then
-    ok "the site owner's password command is printed, with no network user needed"
+    ok "the site owner's password command is printed, through work-pod.sh, with no network user needed"
 else bad "the owner's password command"; fi
 
-# 3. With the owner: import first, then setup with the exec prefix.
+# 3. With the owner: import first, then setup with the work pod's prefix.
 : >"$STATE/imports"
 if run network --trovato-rs "$WORK/checkout" alice &&
     sed -n 1p "$STATE/imports" | grep -q "^import item\." &&
-    sed -n 3p "$STATE/imports" | grep -q "^setup EXEC=\[kubectl --context trovato -n network exec -i pod/trovato-abc --\] BIN=\[./trovato\] ARGS=\[$WORK/checkout alice\]$"; then
+    sed -n 3p "$STATE/imports" | grep -qE "^setup EXEC=\\[kubectl --context trovato -n network exec -i pod/trovato-work-[0-9]{14}-[0-9a-f]{8} --\\] BIN=\[./trovato\] ARGS=\[$WORK/checkout alice\]$"; then
     ok "the network import runs first, then setup.sh with the exec prefix"
 else bad "import before setup, with the exec prefix"; cat "$STATE/imports"; fi
 
 # 4. A rerun is clean and does the same.
 cp "$STATE/imports" "$WORK/first"
 : >"$STATE/imports"
-if run network --trovato-rs "$WORK/checkout" alice && diff -q "$WORK/first" "$STATE/imports" >/dev/null; then
+pods() { sed -E 's/trovato-work-[0-9]{14}-[0-9a-f]{8}/trovato-work-POD/' "$1"; }
+if run network --trovato-rs "$WORK/checkout" alice && diff -q <(pods "$WORK/first") <(pods "$STATE/imports") >/dev/null; then
     ok "a rerun is clean and does the same"
 else bad "a rerun"; fi
-ls "$WORK"/tmp.* >/dev/null 2>&1 && bad "a staging directory was left behind" || ok "the staging directory is removed"
+for g in "$STATE/tmp-*" "$WORK/tmp.*"; do
+    compgen -G "$g" >/dev/null && bad "a staging directory was left behind: $g" || ok "no staging directory is left behind (${g##*/})"
+done
 
 # 5. A plugin the image lacks: setup finished all it could, the script says so
 # and fails; an early stop is not described as completion.
@@ -123,10 +165,19 @@ elif grep -q 'stopped early' "$WORK/log" && ! grep -q 'finished all it could' "$
     ok "an early stop of setup is reported as one"
 else bad "an early stop's message"; fi
 
-# Every exec went to the one pod, and no local private directory is left.
-if ! grep -E 'kubectl.* exec ' "$STATE/kubectl.log" | grep -qv 'pod/trovato-abc'; then
-    ok "every exec ran in the one pod"
-else bad "an exec did not name the pod"; fi
+# Every exec went to a work pod, one a run; no server pod was ever listed or
+# named; every work pod was removed, after the failures too; and no local
+# private directory is left.
+if ! grep -E 'kubectl.* exec ' "$STATE/kubectl.log" | grep -qvE ' exec -i pod/trovato-work-[0-9]{14}-[0-9a-f]{8} -- '; then
+    ok "every exec ran in a work pod"
+else bad "an exec did not name a work pod"; fi
+if ! grep -qE 'get pods|trovato-abc|deploy/trovato' "$STATE/kubectl.log"; then
+    ok "no server pod is listed or named"
+else bad "a server pod was used: $(grep -E 'get pods|trovato-abc|deploy/trovato' "$STATE/kubectl.log" | head -1)"; fi
+runs="$(grep -c ' create -f -' "$STATE/kubectl.log" || true)"
+if [[ "$runs" -gt 0 && -z "$(ls "$STATE/pods")" && ! -s "$STATE/one-pod" ]]; then
+    ok "each load made one work pod, ran every call in it and removed it, on a failure too ($runs loads)"
+else bad "a load used more or less than one work pod: $(ls "$STATE/pods") $(cat "$STATE/one-pod")"; fi
 ls -d "$WORK"/trovato.* >/dev/null 2>&1 && bad "a private directory was left behind" || ok "no private directory is left behind"
 
 # 6. A site with no servers, a bad site name, a bad usage.
@@ -176,7 +227,7 @@ git -C "$stock" init -q
 git -C "$stock" add .
 git -C "$stock" -c user.name=t -c user.email=t@example.invalid commit -qm site
 : >"$STATE/imports"
-if env -u SETUP_SCRIPT TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" bash "$HERE/load-network.sh" network --trovato-rs "$stock" alice >"$WORK/log" 2>&1 &&
+if (unset SETUP_SCRIPT; TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" run network --trovato-rs "$stock" alice) &&
     [[ "$(sed -n 1p "$STATE/imports")" == *"item.0193a5a0"* ]] &&
     [[ "$(sed -n 3p "$STATE/imports")" == "network network: language.it.yml " ]] &&
     [[ "$(sed -n 4p "$STATE/imports")" == "site trovato-rs: "*gather_query.site.front_listing.yml*"item_type.docs.yml item_type.front_page.yml item_type.news.yml"*variable.llms_txt.yml* ]] &&
@@ -186,6 +237,8 @@ if env -u SETUP_SCRIPT TROVATO_SITE_REV="$(git -C "$stock" rev-parse HEAD)" bash
     ! grep -q 'plugin install' "$STATE/calls"; then
     ok "the stock site loads through the pod: the network, the language it lacks, the site's config, its docs, its theme, then its static files"
 else bad "the stock site through the real setup.sh"; cat "$STATE/imports"; fi
+
+[[ ! -s "$STATE/one-pod" ]] && ok "the stock site's load used one work pod too" || bad "a load used more than one work pod: $(cat "$STATE/one-pod")"
 
 echo
 if [[ "$FAILS" -ne 0 ]]; then echo "$FAILS check(s) failed"; exit 1; fi

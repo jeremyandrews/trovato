@@ -25,12 +25,12 @@
 //! Reference: <https://documentation.mailgun.com/docs/mailgun/user-manual/webhooks/securing-webhooks/>.
 
 use crate::redis_conn::BoundedRedis;
+use crate::routes::routing::post;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;

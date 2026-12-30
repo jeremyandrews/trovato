@@ -1,9 +1,9 @@
 //! Authentication routes (login, logout, registration, email verification).
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use tower_sessions::Session;
@@ -2599,7 +2599,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/login",
         param: super::account::Param::Any,
-        methods: || get(login_form).post(login_form_submit),
+        methods: || get(login_form).post(login_form_submit.erased()),
     },
     super::account::AccountRoute {
         path: "/user/login/json",
@@ -2609,12 +2609,12 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/logout",
         param: super::account::Param::Any,
-        methods: || get(logout_redirect).post(logout),
+        methods: || get(logout_redirect).post(logout.erased()),
     },
     super::account::AccountRoute {
         path: "/user/register",
         param: super::account::Param::Any,
-        methods: || get(register_form).post(register_form_submit),
+        methods: || get(register_form).post(register_form_submit.erased()),
     },
     super::account::AccountRoute {
         path: "/user/register/json",
@@ -2634,7 +2634,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/profile",
         param: super::account::Param::Any,
-        methods: || get(profile_form).post(profile_update),
+        methods: || get(profile_form).post(profile_update.erased()),
     },
     super::account::AccountRoute {
         path: "/user/password",
@@ -2644,7 +2644,9 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/data-export",
         param: super::account::Param::Any,
-        methods: || get(super::user_data_export::page).post(super::user_data_export::request),
+        methods: || {
+            get(super::user_data_export::page).post(super::user_data_export::request.erased())
+        },
     },
     super::account::AccountRoute {
         path: "/user/data-export.json",

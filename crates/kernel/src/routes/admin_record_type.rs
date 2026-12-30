@@ -20,10 +20,10 @@
 //! column: both compare it as text, so a record type keyed by a uuid, a bigint,
 //! or any other scalar lists and opens through the same route.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use axum::routing::get;
 use sqlx::AssertSqlSafe;
 use tower_sessions::Session;
 

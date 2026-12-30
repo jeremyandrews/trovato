@@ -127,6 +127,17 @@ impl FormService {
     /// writes those inputs and nothing else.
     pub async fn build(
         &self,
+        form: Form,
+        session: &Session,
+        state: &RequestState,
+        form_state: FormState,
+    ) -> Result<Form> {
+        crate::shallow::shallow(self.build_boxed(form, session, state, form_state)).await
+    }
+
+    /// `build`'s body, boxed by it (`crate::shallow`).
+    async fn build_boxed(
+        &self,
         mut form: Form,
         session: &Session,
         state: &RequestState,

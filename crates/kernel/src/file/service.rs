@@ -1417,6 +1417,23 @@ impl FileService {
         Ok(count)
     }
 
+    /// The files `ids` of the current site, in no order; one it does not hold
+    /// is left out.
+    pub async fn find_many(&self, ids: &[Uuid]) -> Result<Vec<FileInfo>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query_as::<_, FileRow>(AssertSqlSafe(tenant_scoped(
+            "SELECT id, owner_id, filename, uri, filemime, filesize, status, created, changed FROM file_managed WHERE id = ANY($1) /*TENANT*/"
+        )))
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to fetch files")?;
+
+        Ok(rows.into_iter().map(FileInfo::from).collect())
+    }
+
     /// Get file info by ID.
     pub async fn get(&self, id: Uuid) -> Result<Option<FileInfo>> {
         let row = sqlx::query_as::<_, FileRow>(AssertSqlSafe(tenant_scoped(

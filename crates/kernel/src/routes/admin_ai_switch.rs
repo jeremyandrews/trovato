@@ -15,10 +15,10 @@
 //! each a plain form post, so it works without JavaScript. A feature turns
 //! off with a reason in one step and any change turns back on in one.
 
+use crate::routes::routing::{get, post};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
