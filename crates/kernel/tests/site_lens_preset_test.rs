@@ -39,25 +39,12 @@ async fn the_main_sites_copy_decides_no_preset() {
     .unwrap();
     let state = install.start().await;
     assert!(plugin_defs::preset(TYPE, "card").is_some(), "no preset");
-    // The main site makes the type its own, with a field of another kind.
-    trovato_kernel::models::ItemType::import_replace(
-        install.db.pool(),
-        trovato_kernel::models::CreateItemType {
-            type_name: TYPE.to_string(),
-            label: "Our recipe".to_string(),
-            description: None,
-            has_title: Some(true),
-            title_label: None,
-            plugin: "core".to_string(),
-            settings: Some(json!({ "fields": [{
-                "field_name": "steps", "field_type": "Integer",
-                "label": "Steps", "required": false, "cardinality": 1, "settings": {},
-            }] })),
-            kind: "content".to_string(),
-        },
-    )
-    .await
-    .expect("the main site changes the type");
+    // The main site takes the field off its own copy; the others still have it.
+    state
+        .content_types()
+        .delete_field(TYPE, "steps")
+        .await
+        .expect("the main site changes the type");
     drop(state);
     drop(install.start().await);
     assert!(
