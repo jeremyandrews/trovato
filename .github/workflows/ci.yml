@@ -436,8 +436,8 @@ jobs:
     # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes on
     # GitHub's runners with a warm cache, and a cold one adds about six: 14 plus
     # half is 21. On the self hosted runner 11 to 14 while it shares its machine
-    # with another run's job, which plus half is 21 too (B575cc). Rounded up.
-    timeout-minutes: 25
+    # with another run's job, which plus half is 21 too (B575cc).
+    timeout-minutes: 21
     env:
       # The same as the shards had when they built, so the build, and the
       # cache key rust-cache hashes from the CARGO_ and RUST variables, are
@@ -624,9 +624,9 @@ jobs:
       # working directory, so `$PWD` strips them to the same relative paths.
       #
       # `--long=31`: each bundle links its own copy of the kernel, and only a
-      # window of 2 GB sees the copies as copies. Every job that unpacks this
-      # needs the same flag. The two `ldm` settings keep the table of what was
-      # seen at 8 MB: with zstd's own 128 MB the self hosted runner packed for
+      # window of 2 GB sees the copies as copies. Every job unpacks this with
+      # scripts/ci-unpack-prebuilt.sh, which allows it. The two `ldm` settings keep
+      # the table of what was seen at 8 MB: with zstd's own 128 MB the self hosted runner packed for
       # 55 s, not 9 (docs/testing-ci.md, "The hand over").
       - name: Pack the tests
         working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
@@ -968,8 +968,8 @@ jobs:
       packages: read
     # BUDGET: expected time plus half, to catch a hang, not to time a run,
     # in two parts since B219. The wait for Build tests' artifact has its
-    # own 40 minutes (its step below): Build tests' 25 minute cancel and
-    # 15 of queueing; it takes about eight and was queued up to eight more
+    # own 40 minutes (its step below): Build tests' 21 minute cancel and
+    # 19 of queueing; it takes about eight and was queued up to eight more
     # behind other runs' jobs (runs 48730882859, 48754170191). The 30
     # after it are the cancel the shard budgets were always set against:
     # setup, download and unpacking (about three minutes) and the
@@ -1123,7 +1123,7 @@ jobs:
       # tests' upload finishes) and a failed API call are asked again on the
       # next poll, never read as expired (B575y).
       #
-      # The step's 40 minutes are Build tests' own 25 minute cancel and 15
+      # The step's 40 minutes are Build tests' own 21 minute cancel and 19
       # of queueing behind other runs' jobs (it waited up to eight in B219's
       # runs). Once Build tests has started, its cancel ends the wait first.
       #
@@ -1150,10 +1150,8 @@ jobs:
         env:
           PASSES: ${{ steps.passes.outputs.passes }}
         run: |
-          set -o pipefail
-          zstd -d --long=31 -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
-          rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
-          mkdir -p target/tmp target/ci-timings
+          ./scripts/ci-unpack-prebuilt.sh "$RUNNER_TEMP/prebuilt-tests.tar.zst"
+          mkdir -p target/ci-timings
           # What every time budget reads a missing second pass by: only a 1
           # here makes it anything but a failure (scripts/ci-time-budgets.sh).
           echo "${PASSES:-2}" > target/ci-timings/passes.txt
@@ -3172,11 +3170,7 @@ jobs:
           name: prebuilt-tests
           path: ${{ runner.temp }}
       - name: Unpack the tests
-        run: |
-          set -o pipefail
-          zstd -d --long=31 -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
-          rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
-          mkdir -p target/tmp
+        run: ./scripts/ci-unpack-prebuilt.sh "$RUNNER_TEMP/prebuilt-tests.tar.zst"
       # One test, by its exact name, and its evidence: the script fails when
       # the log does not show that the previous kernel ran.
       - name: Previous binary on this branch's schema

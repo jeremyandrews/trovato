@@ -23,12 +23,14 @@ if [ "$seconds" -le "$limit" ]; then
   exit 0
 fi
 # The report holds its data as `const UNIT_DATA = [...]`, one JSON array of the
-# units built, ending in a line of its own.
+# units built, ending in a line of its own. A library whose dependents started
+# before it was done has `sections`, its "frontend" ending when they could.
 parts=$(awk '/^const UNIT_DATA = \[/ { on = 1; sub(/^const UNIT_DATA = /, "") }
              on { line = $0; end = sub(/\];$/, "]", line); print line; if (end) exit }' "$report" 2> /dev/null \
   | jq -r 'sort_by(-.duration) | .[:5] | map(
       "\(.name)\(.target) \(.duration | round) s from second \(.start | round)"
-      + (if .rmeta_time then " (\(.rmeta_time | round) s before its dependents start)" else "" end))
+      + (((.sections // []) | map(select(.[0] == "frontend") | .[1].end) | .[0]) as $front
+         | if $front then " (\($front | round) s before its dependents start)" else "" end))
       | join("; ")' 2> /dev/null)
 echo "::warning title=The integration build is slow::it took $seconds s, over the $limit s it should stay under. Slowest parts: ${parts:-unknown, its timing report could not be read}. docs/testing-ci.md, \"What the kernel library costs to compile\", says how to find the cause."
 exit 0

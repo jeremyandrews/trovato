@@ -335,6 +335,7 @@ M="$WORK/prebuilt/manifest.txt"
 mkdir -p "$WORK/prebuilt"
 expect "prebuild: every target builds, and nothing runs" 0 pshard PREBUILD="$M" SHARD= TOTAL_SHARDS=
 logs "prebuild: one bundle of every shard's kernel targets" "--test ci_shard_bundle_all"
+logs "prebuild: with cargo's timing report, for ci-slow-build.sh" "--timings"
 logs "prebuild: and the other targets in the same cargo invocation" "--test dashed-test --test mcp_test --test ci_shard_bundle_all"
 if grep -qE "^bundle |cargo test --no-fail-fast" "$WORK/bundle.log"; then fail "prebuild: runs no test"; sed 's/^/     log:    /' "$WORK/bundle.log"; else pass "prebuild: runs no test"; fi
 B="$WORK/btarget/ci-bundle/all/ci_shard_bundle_all.rs"
@@ -2286,22 +2287,75 @@ expect "pack: a missing extra file fails" 1 pack t/no.json
 
 # ── the hand over and ci-slow-build.sh (B575cc) ──────────────────────────────
 # Build tests packs with a 2 GB window, and zstd refuses to unpack without the
-# same one: every step that touches the artifact must name it.
-handover=$(grep -hE 'prebuilt-tests\.tar\.zst"( \| tar|$)' "$ROOT"/.github/workflows/*.yml | grep zstd)
-if [ "$(printf '%s\n' "$handover" | grep -c 'tar -cf')" -eq 1 ] && [ "$(printf '%s\n' "$handover" | grep -c 'zstd -d')" -ge 3 ] \
-  && ! printf '%s\n' "$handover" | grep -v -e ' --long=31 ' > /dev/null; then
-  pass "hand over: the tests are packed and unpacked with one window"
-else
-  fail "hand over: the tests are packed and unpacked with one window"
-  printf '%s\n' "$handover"
-fi
+# same one: every job that downloads the artifact must unpack it with
+# ci-unpack-prebuilt.sh, and no line may touch the tarball in another way.
+hand_over() { # hand_over <workflows directory>
+  local n
+  n=$(awk '
+    function bad(what) { print FILENAME ":" FNR ": " what; wrong = 1 }
+    function job_ends() { if (waiting) { print waiting ": downloads the tests and does not unpack them with ci-unpack-prebuilt.sh"; wrong = 1 } waiting = "" }
+    FNR == 1 { job_ends(); download = 0 }
+    /^ *#/ { next }
+    /^  [A-Za-z0-9_-]+:/ { job_ends() }
+    /^ *- / { download = 0 }
+    /uses: *actions\/download-artifact@/ { download = 1 }
+    download && /pattern:/ && /prebuilt/ { bad("downloads the tests by a pattern"); next }
+    !/prebuilt-tests([^-A-Za-z0-9]|$)/ { next }
+    /^ *name: prebuilt-tests$/ { if (download) { job_ends(); waiting = FILENAME ":" FNR; downloads++ } next }
+    /^( *(- )?run:)? *\.\/scripts\/ci-unpack-prebuilt\.sh "\$RUNNER_TEMP\/prebuilt-tests\.tar\.zst"$/ { waiting = ""; next }
+    /^ *tar -cf - .*\| zstd .* --long=31 .* -o "\$RUNNER_TEMP\/prebuilt-tests\.tar\.zst"$/ { packs++; next }
+    /^ *echo "packed .*prebuilt-tests\.tar\.zst/ { next }
+    /^ *path: \$\{\{ runner\.temp \}\}\/prebuilt-tests\.tar\.zst$/ { next }
+    /artifacts\?name=prebuilt-tests/ { next }
+    { bad("touches the tests in a way this check does not know: " $0) }
+    END { job_ends(); if (!wrong) print downloads + 0, packs + 0; exit wrong }' "$1"/*.yml) || { printf '%s\n' "$n"; return 1; }
+  echo "$n"
+  # Test, Rollback and the Flake gate read what Build tests packs.
+  [ "${n% *}" -ge 3 ] && [ "${n#* }" -eq 1 ]
+}
+expect "hand over: every job unpacks the tests as they were packed" 0 hand_over "$ROOT/.github/workflows"
+hand_over_with() { # hand_over_with <a job's steps>: the workflows and one more
+  rm -rf "$WORK/wf"; mkdir "$WORK/wf"; cp "$ROOT"/.github/workflows/*.yml "$WORK/wf/"
+  printf 'jobs:\n  new:\n    steps:\n%s\n' "$1" > "$WORK/wf/new.yml"
+  hand_over "$WORK/wf"
+}
+DOWNLOAD='      - uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-tests
+          path: ${{ runner.temp }}'
+expect "hand over: a new job that unpacks with the script passes" 0 hand_over_with "$DOWNLOAD
+      - run: ./scripts/ci-unpack-prebuilt.sh \"\$RUNNER_TEMP/prebuilt-tests.tar.zst\""
+expect "hand over: one that never unpacks fails" 1 hand_over_with "$DOWNLOAD"
+expect "hand over: one with tar --zstd fails" 1 hand_over_with "$DOWNLOAD
+      - run: tar --zstd -xf \"\$RUNNER_TEMP/prebuilt-tests.tar.zst\""
+expect "hand over: one with the path in a variable fails" 1 hand_over_with "$DOWNLOAD
+      - run: |
+          t=\$RUNNER_TEMP/prebuilt-tests.tar.zst
+          zstd -d -c \"\$t\" | tar -xf -"
+expect "hand over: one that finds the file by a glob fails" 1 hand_over_with "$DOWNLOAD
+      - run: zstd -dc \"\$RUNNER_TEMP\"/*.tar.zst | tar -xf -"
+expect "hand over: one that downloads by a pattern fails" 1 hand_over_with "      - uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilt-*"
+
+# And the script unpacks what the workflow's own zstd settings pack.
+mkdir -p "$WORK/hand/in/target" "$WORK/hand/out"
+echo binary > "$WORK/hand/in/target/exe"; chmod +x "$WORK/hand/in/target/exe"
+SETTINGS=$(sed -n 's/.*| zstd \(.*\) -o "$RUNNER_TEMP\/prebuilt-tests\.tar\.zst"$/\1/p' "$ROOT/.github/workflows/ci.yml")
+# shellcheck disable=SC2086 # the settings are several words
+tar -C "$WORK/hand/in" -cf - target | zstd $SETTINGS -f -o "$WORK/hand/t.tar.zst"
+unpack() { (cd "$WORK/hand/out" && "$ROOT/scripts/ci-unpack-prebuilt.sh" "$1"); }
+expect "unpack: the workflow's tarball" 0 unpack "$WORK/hand/t.tar.zst"
+if [ -x "$WORK/hand/out/target/exe" ] && [ -d "$WORK/hand/out/target/tmp" ] && [ ! -e "$WORK/hand/t.tar.zst" ]; then pass "unpack: programs keep their mode, target/tmp is there, the tarball is gone"; else fail "unpack: programs keep their mode, target/tmp is there, the tarball is gone"; fi
+echo "no tarball" > "$WORK/hand/bad.tar.zst"
+expect "unpack: a broken tarball fails" 1 unpack "$WORK/hand/bad.tar.zst"
 
 cat > "$WORK/timing.html" <<'HTML'
 <script>
 const UNIT_DATA = [
-  {"i": 0, "name": "small", "target": "", "start": 0.1, "duration": 2.4, "rmeta_time": 1.0},
-  {"i": 1, "name": "kernel", "target": "", "start": 3.0, "duration": 410.2, "rmeta_time": 300.6},
-  {"i": 2, "name": "kernel", "target": " bundle \"test\" (test)", "start": 303.6, "duration": 250.0, "rmeta_time": null}
+  {"i": 0, "name": "small", "target": "", "start": 0.1, "duration": 2.4, "sections": [["frontend", {"start": 0.0, "end": 1.0}], ["codegen", {"start": 1.0, "end": 2.4}]]},
+  {"i": 1, "name": "kernel", "target": "", "start": 3.0, "duration": 410.2, "sections": [["frontend", {"start": 0.0, "end": 300.6}], ["codegen", {"start": 300.6, "end": 410.2}]]},
+  {"i": 2, "name": "kernel", "target": " bundle \"test\" (test)", "start": 303.6, "duration": 250.0, "sections": null}
 ];
 const CONCURRENCY_DATA = [];
 </script>
@@ -2312,7 +2366,17 @@ expect "slow build: inside the limit" 0 "$ROOT/scripts/ci-slow-build.sh" 600 600
 if grep -q '::warning' "$WORK/out"; then fail "slow build: warns of nothing"; else pass "slow build: warns of nothing"; fi
 expect "slow build: a report that cannot be read is not a failure" 0 "$ROOT/scripts/ci-slow-build.sh" 700 600 "$WORK/no-such.html"
 if grep -qF "could not be read" "$WORK/out"; then pass "slow build: and still a warning"; else fail "slow build: and still a warning"; cat "$WORK/out"; fi
-expect "slow build: a time that is no number is not a failure" 0 "$ROOT/scripts/ci-slow-build.sh" "" 600 "$WORK/timing.html"
+# The report as the pinned Cargo writes it, of a library and a program on it:
+# what a toolchain bump may change under the script.
+mkdir -p "$WORK/timed/src"
+cp "$ROOT/rust-toolchain.toml" "$WORK/timed/"
+printf '[package]\nname = "timed"\nversion = "0.0.0"\nedition = "2024"\n[workspace]\n' > "$WORK/timed/Cargo.toml"
+echo 'pub fn one() -> u8 { 1 }' > "$WORK/timed/src/lib.rs"
+echo 'fn main() { println!("{}", timed::one()); }' > "$WORK/timed/src/main.rs"
+timed() { (cd "$WORK/timed" && CARGO_TARGET_DIR="$WORK/timed/target" cargo build --offline --timings); }
+expect "slow build: the pinned Cargo writes a report" 0 timed
+expect "slow build: and the script takes it" 0 "$ROOT/scripts/ci-slow-build.sh" 700 600 "$WORK/timed/target/cargo-timings/cargo-timing.html"
+if grep -qE 'Slowest parts: .*timed [0-9]+ s from second [0-9]+ \([0-9]+ s before its dependents start\)' "$WORK/out" && grep -qF 'timed timed "bin"' "$WORK/out"; then pass "slow build: it reads the library, its front end and the program from it"; else fail "slow build: it reads the library, its front end and the program from it"; cat "$WORK/out"; fi
 
 # ── the Rollback job (B575by) ────────────────────────────────────────────────
 # ci-rollback-test.sh against a stand-in for the bundle: it must be run on the

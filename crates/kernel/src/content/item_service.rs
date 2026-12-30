@@ -6446,7 +6446,7 @@ impl ItemService {
                 uses.push(used);
             }
             // A source is content, so these checks never come back here.
-            let allowed = Box::pin(self.access_batch(&sources, "view", user)).await;
+            let allowed = self.access_batch(&sources, "view", user).await;
             for (source, allowed) in sources.iter().zip(allowed) {
                 if allowed && let Some(uses) = of_source.get(&source.id) {
                     found.extend(uses);
@@ -6625,6 +6625,17 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<Vec<crate::access::AccessFacts>> {
+        crate::shallow::shallow(self.access_facts_batch_boxed(items, operation, user)).await
+    }
+
+    /// `access_facts_batch`'s body, boxed by it (`crate::shallow`): once for the
+    /// batch, and no item boxes again.
+    async fn access_facts_batch_boxed(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<Vec<crate::access::AccessFacts>> {
         let stages = self.stage_view().await?;
         let refs: Vec<&Item> = items.iter().collect();
         let mut conn = self.inner.pool.acquire().await?;
@@ -6636,7 +6647,7 @@ impl ItemService {
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
-                self.gather_access_facts(
+                self.gather_access_facts_boxed(
                     item,
                     operation,
                     user,
@@ -8403,7 +8414,18 @@ impl ItemService {
     /// and which media items are used by an item `user` may view a page of uses
     /// at a time for all of them.
     /// A decision that cannot be made denies, as `check_access`'s callers do.
-    pub async fn access_batch(
+    pub fn access_batch<'a>(
+        &'a self,
+        items: &'a [Item],
+        operation: &'a str,
+        user: &'a UserContext,
+    ) -> crate::shallow::Shallow<'a, Vec<bool>> {
+        crate::shallow::shallow(self.access_batch_boxed(items, operation, user))
+    }
+
+    /// `access_batch`'s body, boxed by it (`crate::shallow`): once for the batch,
+    /// and no item boxes again.
+    async fn access_batch_boxed(
         &self,
         items: &[Item],
         operation: &str,
@@ -8443,7 +8465,7 @@ impl ItemService {
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
-                .gather_access_facts(
+                .gather_access_facts_boxed(
                     item,
                     operation,
                     user,

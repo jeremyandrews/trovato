@@ -5,7 +5,7 @@
 //! first, so the layers are compiled once: with about 550 routes that is time
 //! the whole build waits for (docs/testing-ci.md, "What the kernel library
 //! costs to compile"). They serve requests as axum's do, through one more
-//! pointer. A method chained on the result (`get(a).post(b)`) is axum's own, and
+//! pointer and one small allocation. A method chained on the result (`get(a).post(b)`) is axum's own, and
 //! works as always.
 
 use std::sync::Arc;
@@ -15,9 +15,9 @@ use axum::handler::Handler;
 use axum::response::Response;
 use axum::routing::MethodRouter;
 
-use crate::shallow::Shallow;
+use crate::shallow::{Shallow, shallow};
 
-/// What axum's own handlers, every `async fn` and closure, answer with.
+/// What an erased handler answers with.
 type Answer = Shallow<'static, Response>;
 
 /// A handler whose type no longer names the function behind it.
@@ -42,19 +42,21 @@ impl<S: Send + Sync + 'static> Handler<ByErasure, S> for Erased<S> {
 
 fn erase<H, T, S>(handler: H) -> Erased<S>
 where
-    H: Handler<T, S, Future = Answer>,
+    H: Handler<T, S>,
     T: 'static,
     S: Clone + Send + Sync + 'static,
 {
+    // Boxed whatever it is, for a handler with a future type of its own. That of
+    // a function is a box already, so this one holds a pointer.
     Erased(Arc::new(move |request, state| {
-        handler.clone().call(request, state)
+        shallow(handler.clone().call(request, state))
     }))
 }
 
 /// [`axum::routing::get`].
 pub fn get<H, T, S>(handler: H) -> MethodRouter<S>
 where
-    H: Handler<T, S, Future = Answer>,
+    H: Handler<T, S>,
     T: 'static,
     S: Clone + Send + Sync + 'static,
 {
@@ -64,7 +66,7 @@ where
 /// [`axum::routing::post`].
 pub fn post<H, T, S>(handler: H) -> MethodRouter<S>
 where
-    H: Handler<T, S, Future = Answer>,
+    H: Handler<T, S>,
     T: 'static,
     S: Clone + Send + Sync + 'static,
 {
@@ -74,14 +76,14 @@ where
 /// What [`get`] and [`post`] do to their handler, for one that is chained:
 /// `get(list).post(save.erased())`. The chained methods are axum's own, and
 /// compile their layers for each handler's type unless it is erased first.
-pub trait Erase<T, S>: Handler<T, S, Future = Answer> {
+pub trait Erase<T, S>: Handler<T, S> {
     /// This handler with its type erased.
     fn erased(self) -> impl Handler<ByErasure, S>;
 }
 
 impl<H, T, S> Erase<T, S> for H
 where
-    H: Handler<T, S, Future = Answer>,
+    H: Handler<T, S>,
     T: 'static,
     S: Clone + Send + Sync + 'static,
 {

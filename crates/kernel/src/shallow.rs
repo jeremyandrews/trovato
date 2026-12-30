@@ -12,8 +12,9 @@
 //!
 //! A `dyn Future + Send` states the answer in its type, so the walk ends there.
 //! The functions that go through [`shallow`] are the ones that many routes reach
-//! and that reach far themselves: each is a short `async fn` that awaits its
-//! own body, `<name>_boxed`. One call costs one allocation.
+//! and that reach far themselves: each is a short function around its own
+//! body, `<name>_boxed`. One call costs one allocation, so a loop over many items
+//! calls the `_boxed` one and its batch is boxed once.
 //!
 //! A method of an `#[async_trait]` impl has it worst. Its lifetimes carry bounds,
 //! so rustc keeps no answer from outside the method and walks all that `self`

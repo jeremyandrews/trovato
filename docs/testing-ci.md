@@ -554,8 +554,8 @@ borrow checking, which grow with the source alone, were 70.
   without it the route works too, and costs more.
 - `crate::shallow::shallow` boxes the future of a function that many routes
   reach and that reaches far itself (rendering an admin page, checking a
-  permission, saving an item). Each is a short `async fn` around
-  `<name>_boxed`.
+  permission, saving an item). Each is a short function around
+  `<name>_boxed`. A batch is boxed once, not for each of its items.
 - A method of an `#[async_trait]` impl whose `self` holds the services has the
   form the macro would give it, with no `async` block of its own
   (`DirectConfigStorage::save`). The lifetimes of such a method carry bounds, and
@@ -571,6 +571,22 @@ borrow checking, which grow with the source alone, were 70.
 | the routes erased | 180 s |
 | both | 142 s |
 | and the chained handlers and the trait methods | 116 s |
+
+**What a request pays.** One small allocation for each boxed call, counted on
+2026-12-30 with a counting allocator, debug build, before and after:
+
+| | Allocations before | After |
+|---|---|---|
+| `GET /health` | 664 | 665 |
+| `GET /user/login` | 4,408 | 4,412 |
+| `GET /` | 3,198 | 3,201 |
+| `GET /admin/content` | 10,760 | 10,780 |
+| `GET /admin` | 13,403 | 13,412 |
+| one call of a plugin's tap | 46 | 47 |
+| an access check of 1,000 items | 12,008 | 12,009 |
+
+The bytes went down on every page (1.55 to 1.54 MB on `/admin`), and the times
+differ by less than two runs of one version do.
 
 **When it is slow again.** Build the integration tests over
 `WARN_OVER_SECONDS` (ci.yml) and the step warns and names its slowest parts,
@@ -615,14 +631,16 @@ the kernel, some 900 MB apart, which the usual window of a few MB never sees.
 Finding the copies takes a table of what was seen, and the self hosted runner's
 memory is slow at 128 MB of it, zstd's own choice; with 8 MB
 (`ldmHashLog=20,ldmHashRateLog=11`) the smaller file is free. Whoever unpacks must
-allow the same window (`zstd -d --long=31`) and may use that much memory while it
-does; `scripts/ci-scripts-test.sh` fails when a workflow forgets it.
+allow the same window and may use that much memory while it does, so every job
+unpacks with `scripts/ci-unpack-prebuilt.sh`; `scripts/ci-scripts-test.sh` fails
+a workflow that downloads the artifact and does not, or that touches the tarball
+in another way.
 
 **What it all came to** (2026-12-30, the self hosted runner, each build after a
 one line edit in the kernel library, before and after by turns on one slot;
 other runs' jobs shared the machine during all six):
 
-| | Build | CPU | Pack | Upload | Artifact | Together |
+| | Build | CPU | Pack | Upload | Artifact | The three steps |
 |---|---|---|---|---|---|---|
 | before | 987, 1053, 1063 s | 2310, 2604, 2474 s | 10, 10, 19 s | 139, 174, 120 s | 816 MB | 1136, 1237, 1202 s |
 | after | 579, 520, 636 s | 1830, 1638, 1680 s | 12, 12, 16 s | 120, 113, 119 s | 665 MB | 711, 645, 771 s |
@@ -630,13 +648,25 @@ other runs' jobs shared the machine during all six):
 On GitHub's runner, one build of each at the same time: build, pack and upload
 625, 10 and 12 s before, 359, 7 and 7 s after.
 
+Those are three steps of the job, not all a shard waits for. Before the build
+the job claims its slot and builds the plugins (a median of 28 s from the job's
+start to the build, 65 s at worst in nine of ten), so on the self hosted runner
+the artifact was ready a median 987 s after the job started (192 jobs, 2026-12-27
+to 2026-12-30; one in ten over 1196 s). The first run of the new build on a pull
+request had it ready after 865 s, on a machine shared throughout. Then each shard
+downloads and unpacks it, on GitHub's runners whichever one built it: 7 to 45 s
+and 9 to 16 s in that run, 8 to 57 s and 8 to 22 s in three runs of the old
+artifact. The smaller file saves a shard a second or two there; what it waits
+for is the build.
+
 Not used: **stripping the symbol tables**, another tenth off the size. With line
 tables only, the symbol table is what names most functions, and a failed test's
 backtrace on a shard would print `<unknown>` for them.
 
-Nor **one artifact for each bundle**, or uploading a bundle as it finishes. Every shard has targets in every bundle, so each would fetch all
-four, and the four finish within seconds of each other. Tying bundles to
-shards would make what is built depend on how the tests are shared out.
+Nor **one artifact for each bundle**, or uploading a bundle as it finishes. Every
+shard has targets in every bundle, so each would fetch all four, and the four
+finish within seconds of each other. Tying bundles to shards would make what is
+built depend on how the tests are shared out.
 
 ### Build tests on the self hosted runner
 
@@ -1429,9 +1459,9 @@ issues=true`. A pull request's gate ignores these inputs.
 | One target's test time, twice its faster pass, calibrated | 150 s, else an `@target` line with its time and reason | `scripts/ci-time-budgets.sh`, `.config/ci-budgets.txt` (see "Keeping tests short") |
 | A shard's integration passes, its targets calibrated | 1100 s, set on four shards and kept on six since B619a (the busiest measured 740 s replayed, a third under it), and 1500 s of wall time, as measured (`shard_wall`) | the same |
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
-| A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
+| A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 21 and 19 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
-| Build tests | 25 minutes: expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine, plus half | `timeout-minutes` on the Build tests job |
+| Build tests | 21 minutes: expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine, plus half | `timeout-minutes` on the Build tests job |
 | The integration build | 12 minutes, expected 9 to 11 on a shared machine: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests, `scripts/ci-slow-build.sh` |
 | Cluster image | 40 minutes: expected up to 30 (a change to a dependency; under 20 when none changed) | `timeout-minutes` on the Cluster image job |
 | Cluster | 40 minutes: expected under 10 | `timeout-minutes` on the Cluster job |
