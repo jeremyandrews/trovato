@@ -48,9 +48,9 @@ sql = "select id, current_revision_id, type, title, author_id, status, created, 
 count = 1
 sql = "select thread from item where host_id = $? and thread is not null order by thread desc limit ?"
 
-["comment.admin.post".statements."select:item_type_of:071fb36e"]
+["comment.admin.post".statements."select:item_type_of:4c7d4abc"]
 count = 1
-sql = "select settings -> ?, settings -> ?, settings -> ?, title_label, case when kind = $? then coalesce(settings -> ?::jsonb) end, kind from item_type_of($?)"
+sql = "select settings -> ?, settings -> ?, settings -> ?, title_label, case when kind = $? then coalesce(settings -> ?::jsonb) end, kind from item_type_of(coalesce((select tenant_id from item where id = $?), $?), $?)"
 
 ["comment.admin.post".statements."select:item_type_of:f0bcfb1d"]
 count = 2
