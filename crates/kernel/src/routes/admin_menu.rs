@@ -21,9 +21,9 @@
 //! with `administer site menus`), and the network's or the single site's with
 //! `administer menus`. A link or a menu of anywhere else is not found.
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
@@ -1406,28 +1406,28 @@ pub fn router() -> Router<AppState> {
         .route("/admin/structure/menus", get(list_menus))
         .route(
             "/admin/structure/menus/add",
-            get(add_menu_form).post(add_menu_submit),
+            get(add_menu_form).post(add_menu_submit.erased()),
         )
         .route("/admin/structure/menus/{menu}", get(show_menu))
         .route(
             "/admin/structure/menus/{menu}/edit",
-            get(edit_menu_form).post(edit_menu_submit),
+            get(edit_menu_form).post(edit_menu_submit.erased()),
         )
         .route(
             "/admin/structure/menus/{menu}/delete",
-            get(delete_menu_form).post(delete_menu),
+            get(delete_menu_form).post(delete_menu.erased()),
         )
         .route(
             "/admin/structure/menus/{menu}/add",
-            get(add_link_form).post(add_link_submit),
+            get(add_link_form).post(add_link_submit.erased()),
         )
         .route(
             "/admin/structure/menus/{menu}/{id}/edit",
-            get(edit_link_form).post(edit_link_submit),
+            get(edit_link_form).post(edit_link_submit.erased()),
         )
         .route(
             "/admin/structure/menus/{menu}/{id}/delete",
-            get(delete_link_form).post(delete_link),
+            get(delete_link_form).post(delete_link.erased()),
         )
 }
 

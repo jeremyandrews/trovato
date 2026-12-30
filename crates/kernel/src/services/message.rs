@@ -214,11 +214,16 @@ impl PluginMessageTransport {
         tracing::warn!(plugin = %self.plugin, "message provider plugin {what}");
         TransportError::temporary(format!("plugin {} {what}", self.plugin))
     }
-}
 
-#[async_trait]
-impl MessageTransport for PluginMessageTransport {
-    async fn deliver(&self, message: &OutgoingMessage) -> Result<Delivered, TransportError> {
+    /// What `deliver` does.
+    fn deliver_shallow<'a>(
+        &'a self,
+        message: &'a OutgoingMessage,
+    ) -> crate::shallow::Shallow<'a, Result<Delivered, TransportError>> {
+        crate::shallow::shallow(self.deliver_boxed(message))
+    }
+
+    async fn deliver_boxed(&self, message: &OutgoingMessage) -> Result<Delivered, TransportError> {
         let input = serde_json::to_string(&slot_request(message))
             .map_err(|e| TransportError::permanent(format!("cannot encode the message: {e}")))?;
         // A permanent answer says nothing about whether the plugin is up, so
@@ -251,6 +256,22 @@ impl MessageTransport for PluginMessageTransport {
             ))),
             Err(CircuitBreakerError::ServiceError(e)) => Err(e),
         }
+    }
+}
+
+#[async_trait]
+impl MessageTransport for PluginMessageTransport {
+    // Not an `async fn`: see `crate::shallow`.
+    fn deliver<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        message: &'life1 OutgoingMessage,
+    ) -> crate::shallow::Shallow<'async_trait, Result<Delivered, TransportError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.deliver_shallow(message)
     }
 
     fn breaker_state(&self) -> Option<&'static str> {

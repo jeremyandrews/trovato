@@ -10,6 +10,7 @@ use crate::middleware::language::ResolvedLanguage;
 use crate::models::TagWithDepth;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::pagination::{Page, PageParams};
+use crate::routes::routing::get;
 use crate::state::AppState;
 use crate::tap::UserContext;
 use axum::{
@@ -17,7 +18,6 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json, Response},
-    routing::get,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

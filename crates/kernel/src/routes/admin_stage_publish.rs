@@ -17,9 +17,9 @@
 //! every entry by its key, so none of them, and no template, names a kind
 //! of entry.
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
@@ -1342,7 +1342,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/admin/content/stages/{stage}/publishes/{id}/undo",
-            get(undo_page).post(undo_submit),
+            get(undo_page).post(undo_submit.erased()),
         )
         .route(
             "/admin/content/stages/{stage}/compare/{key}",
@@ -1350,6 +1350,6 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/admin/content/stages/{stage}/discard/{key}",
-            get(discard_form).post(discard_submit),
+            get(discard_form).post(discard_submit.erased()),
         )
 }

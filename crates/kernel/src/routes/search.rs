@@ -1,11 +1,11 @@
 //! Search route handlers.
 
+use crate::routes::routing::get;
 use axum::{
     Json, Router,
     extract::{Query, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::get,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

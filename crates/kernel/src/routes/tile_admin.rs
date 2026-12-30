@@ -10,9 +10,9 @@
 //! Every form here (add, edit, delete) is built and checked through
 //! `FormService` (`routes::admin_form`).
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use tower_sessions::Session;
 use uuid::Uuid;
@@ -1230,15 +1230,15 @@ pub fn router() -> Router<AppState> {
         .route(BASE, get(list_tiles))
         .route(
             "/admin/structure/tiles/add",
-            get(add_tile_form).post(add_tile_submit),
+            get(add_tile_form).post(add_tile_submit.erased()),
         )
         .route(
             "/admin/structure/tiles/{id}/edit",
-            get(edit_tile_form).post(edit_tile_submit),
+            get(edit_tile_form).post(edit_tile_submit.erased()),
         )
         .route(
             "/admin/structure/tiles/{id}/delete",
-            get(delete_tile_form).post(delete_tile),
+            get(delete_tile_form).post(delete_tile.erased()),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }

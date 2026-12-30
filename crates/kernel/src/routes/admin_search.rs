@@ -12,9 +12,9 @@
 use super::flash;
 use std::collections::BTreeMap;
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use tower_sessions::Session;
 
@@ -60,7 +60,7 @@ const WHOLE_NUMBERS: [&str; 7] = [
 
 /// Build the router.
 pub fn router() -> Router<AppState> {
-    Router::new().route(PATH, get(show_form).post(save_form))
+    Router::new().route(PATH, get(show_form).post(save_form.erased()))
 }
 
 /// What the form shows: the saved settings, or what was just submitted.
