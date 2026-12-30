@@ -1348,13 +1348,18 @@ fn a_deleted_type_leaves_no_grant_for_the_next_of_its_name() {
         assert!(deleted.unwrap(), "the type was deleted");
         assert_eq!(held(desk).await, keep);
         assert!(held(role).await.is_empty());
-        let left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM role_permissions WHERE permission = $1")
-                .bind(&permission)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-        assert_eq!(left, 0);
+        // A site another test made meanwhile has its own copy, with its grants.
+        let left: Vec<String> = sqlx::query_scalar(
+            "SELECT r.machine_name FROM role_permissions p JOIN roles r ON r.id = p.role_id \
+             WHERE p.permission = $1 AND NOT EXISTS ( \
+                 SELECT 1 FROM site_item_type s WHERE s.type = $2 AND s.tenant_id = r.tenant_id)",
+        )
+        .bind(&permission)
+        .bind(&network)
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        assert!(left.is_empty(), "{left:?} may create a type they have not");
     });
 }
 

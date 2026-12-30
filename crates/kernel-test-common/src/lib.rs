@@ -142,6 +142,10 @@ pub fn run_test<F: std::future::Future<Output = ()> + Send>(f: F) {
     // Every test client reaches for the process default TLS provider; a test that
     // builds one before any app has started would panic with "No provider set".
     trovato_kernel::tls::install_crypto_provider();
+    // On the heap: in a debug build each frame between here and the first poll
+    // holds a copy of the body, which for a long test took a quarter of a
+    // megabyte of the 2 MiB a test's thread has, and a page needs the rest.
+    let f = Box::pin(f);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SHARED_RT.block_on(f)));
     run_deferred_cleanups();
     if let Err(payload) = outcome {
