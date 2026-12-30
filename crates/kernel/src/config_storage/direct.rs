@@ -2385,9 +2385,7 @@ impl DirectConfigStorage {
         let (row, more) = TileRow::of(&mut tx, &tile, tenant, stored.as_ref()).await?;
         match &stored {
             Some(stored) => row.store(&mut tx, stored).await?,
-            None => {
-                row.insert(&mut tx).await?;
-            }
+            None => row.insert(&mut tx).await?,
         }
         tx.commit().await.context("failed to save tile")?;
         row.keep_patterns();

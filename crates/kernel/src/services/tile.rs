@@ -193,8 +193,9 @@ impl TileService {
         Ok(tile)
     }
 
-    /// [`Self::create`], unless another tile here has the machine name: `None`
-    /// then, and nothing is stored or recorded.
+    /// [`Self::create`], unless another tile here has the machine name or the
+    /// site has as many as it may: `None` then, and nothing is stored or
+    /// recorded.
     pub async fn create_named(&self, input: CreateTile) -> Result<Option<Tile>> {
         let tile = Tile::create_named(&self.db, input).await?;
         if let Some(tile) = &tile {

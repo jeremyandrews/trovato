@@ -292,6 +292,9 @@ CROSS JOIN LATERAL (SELECT t.stage_id = '0193a5a0-0000-7000-8000-000000000001' A
 CROSS JOIN LATERAL tile_move_fields(t.tile_type, t.config) f
 CROSS JOIN LATERAL tile_move_conditions(t.visibility) c;
 
+-- The names are looked up one by one below.
+CREATE INDEX ON tile_move (tenant_id, machine_name);
+
 DO $$
 DECLARE
     n BIGINT;

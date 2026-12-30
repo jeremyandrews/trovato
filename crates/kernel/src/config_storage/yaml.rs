@@ -54,6 +54,7 @@ use super::{
 use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
+use crate::models::tile_store;
 use crate::models::{Category, ItemType, Language, Menu, MenuLink, Role, Stage, Tag, UrlAlias};
 use trovato_sdk::types::FieldDefinition;
 
@@ -932,6 +933,7 @@ async fn import_set(
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     validate_removed_fields(pool, &parsed, &mut failures).await;
+    validate_tiles(pool, &parsed, &mut failures).await;
     // An `env:` value is the operator's, never resolved into a site's row.
     let no_env = |_: &str| None;
     let env: &SecretLookup = if site.is_some() { &no_env } else { env };
@@ -1855,7 +1857,7 @@ async fn same_as_stored(
     if let (ConfigEntity::Tile(stored), ConfigEntity::Tile(incoming)) = (stored, &pe.entity) {
         // A file from before tiles were items may say it in other words.
         let mut conn = pool.acquire().await?;
-        return crate::models::tile_store::stored_as_said(&mut conn, incoming, stored).await;
+        return tile_store::stored_as_said(&mut conn, incoming, stored).await;
     }
     let written = entity_yaml(stored);
     Ok(written.is_some()
@@ -2405,6 +2407,44 @@ fn validate_item_comment_modes(
                 ),
             });
         }
+    }
+}
+
+/// Fail every tile file that could not be stored ([`tile_store::refusals`]):
+/// found only at its save, the menu tile it replaces would be gone already.
+async fn validate_tiles(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let files: Vec<(&str, &Tile)> = parsed
+        .get(entity_types::TILE)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Tile(tile) => Some((pe.filename.as_str(), tile)),
+            _ => None,
+        })
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let tiles: Vec<&Tile> = files.iter().map(|(_, tile)| *tile).collect();
+    match tile_store::refusals(pool, &tiles).await {
+        Ok(refused) => {
+            for (id, error) in refused {
+                for (filename, _) in files.iter().filter(|(_, tile)| tile.id == id) {
+                    failures.push(ConfigImportFailure {
+                        filename: (*filename).to_string(),
+                        error: error.clone(),
+                    });
+                }
+            }
+        }
+        Err(e) => failures.push(ConfigImportFailure {
+            filename: "(tiles)".to_string(),
+            error: format!("{e:#}"),
+        }),
     }
 }
 

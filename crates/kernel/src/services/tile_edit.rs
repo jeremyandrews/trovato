@@ -901,10 +901,15 @@ pub async fn create(
         plugin: None,
         stage_id: None,
     };
-    as_user(user, state.tiles().create_named(input))
-        .await?
-        // Taken between the check and the write.
-        .ok_or_else(|| SaveError::Invalid(vec![name_taken(machine_name)]))
+    if let Some(tile) = as_user(user, state.tiles().create_named(input)).await? {
+        return Ok(tile);
+    }
+    // The name, or the last place, was taken between the check and the write.
+    let (_, mut problems) = check_new(state, user, machine_name, fields).await?;
+    if problems.is_empty() {
+        problems.push(name_taken(machine_name));
+    }
+    Err(SaveError::Invalid(problems))
 }
 
 /// How often [`update`] starts again when the tile changed under it.

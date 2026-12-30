@@ -865,9 +865,7 @@ async fn write_index(pool: &sqlx::PgPool, site: &Site, tenant: Uuid, label: &str
     let (row, _) = TileRow::of(&mut tx, &tile, tenant, None)
         .await
         .with_context(writing)?;
-    if !row.insert(&mut tx).await.with_context(writing)? {
-        bail!("another tile is named {}", tile.machine_name);
-    }
+    row.insert(&mut tx).await.with_context(writing)?;
     tx.commit().await.with_context(writing)?;
     Ok(())
 }

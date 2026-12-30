@@ -168,7 +168,7 @@ stored pages.
 
 | Stored text | Rewritten as |
 | --- | --- |
-| `item.fields`, every field value of an item; tiles are items and are counted apart, as `tile` | a new revision, log message `Domain move: <old> to <new>`; the item's current fields change with it |
+| `item.fields`, every field value of an item, tiles among them | a new revision, log message `Domain move: <old> to <new>`; the item's current fields change with it |
 | `comment.body` | in place |
 | `menu_link.path` | in place |
 | `site_config.value` | in place |

@@ -194,7 +194,9 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
                 .find(|x| x.table == t)
                 .map_or(0, |x| x.rows)
         };
-        for table in ["item", "comment", "menu_link", "tile", "site_config"] {
+        // The tile is an item too.
+        assert_eq!(rows(&dry, "item"), 2);
+        for table in ["comment", "menu_link", "site_config"] {
             assert_eq!(rows(&dry, table), 1, "{table}");
         }
         assert!(

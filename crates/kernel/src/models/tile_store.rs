@@ -18,7 +18,7 @@
 //! Every write names its site. The item is locked before the placement, the
 //! order an item's deletion takes the two in.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
@@ -468,7 +468,10 @@ async fn own_type(
     conn: &mut PgConnection,
     tile_type: &str,
 ) -> Result<Option<(String, TileRenderer)>> {
-    if TileRenderer::of_tile_type(tile_type).is_some() {
+    // A seeded type goes by its `tile_type` alone: no tile was ever a `basic`.
+    if TileRenderer::of_tile_type(tile_type).is_some()
+        || tile_kind::seeded_renderer(tile_type).is_some()
+    {
         return Ok(None);
     }
     let settings: Option<Value> =
@@ -494,6 +497,9 @@ pub(crate) enum StoreError {
     /// Its rules cannot be read or are more than a placement holds.
     #[error("the tile {name}: {why}")]
     Refused { name: String, why: String },
+    /// A placement of its site has its name already.
+    #[error("another tile here is named {name}")]
+    Taken { name: String },
     /// The database failed.
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
@@ -629,11 +635,20 @@ impl TileRow {
         })
     }
 
-    /// Store a new tile and its placement. `false`, and nothing is stored, when
-    /// a placement of its site has its name already.
-    pub(crate) async fn insert(&self, conn: &mut PgConnection) -> Result<bool> {
+    /// Store a new tile and its placement.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Taken`], with nothing stored, when a placement of its site
+    /// has its name already.
+    pub(crate) async fn insert(
+        &self,
+        conn: &mut PgConnection,
+    ) -> std::result::Result<(), StoreError> {
         if name_is_taken(&mut *conn, self.tenant, &self.machine_name, None).await? {
-            return Ok(false);
+            return Err(StoreError::Taken {
+                name: self.machine_name.clone(),
+            });
         }
         let held: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE id = $1)")
             .bind(self.id)
@@ -641,7 +656,7 @@ impl TileRow {
             .await
             .context("failed to look for the tile's id")?;
         if held {
-            anyhow::bail!("the id {} is already an item's", self.id);
+            return Err(anyhow::anyhow!(id_is_an_items(self.id)).into());
         }
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
@@ -679,11 +694,11 @@ impl TileRow {
         .execute(conn)
         .await
         .context("failed to place a tile")?;
-        Ok(true)
+        Ok(())
     }
 
     /// Store this over `before`, a tile held by [`lock`]. A tile whose words,
-    /// type or settings change gets a revision.
+    /// type or settings change, or that is published by it, gets a revision.
     pub(crate) async fn store(&self, conn: &mut PgConnection, before: &Tile) -> Result<()> {
         let (Some(was), Some(placed)) = (Self::stored(before, self.tenant), &before.placed) else {
             anyhow::bail!("a tile that is not stored cannot be changed");
@@ -694,10 +709,11 @@ impl TileRow {
         // Shown means placed and published, and a tile that is to be shown is
         // both. One that stays as it was keeps which of the two it was not.
         let switched = was.shown != self.shown;
-        sqlx::query(
-            "UPDATE item SET type = $3, title = $4, fields = $5, created = $6, changed = $7, \
-                    status = CASE WHEN $8 THEN 1 ELSE status END \
-             WHERE id = $1 AND tenant_id = $2",
+        let published: Option<bool> = sqlx::query_scalar(
+            "UPDATE item i SET type = $3, title = $4, fields = $5, created = $6, changed = $7, \
+                    status = CASE WHEN $8 THEN 1 ELSE i.status END \
+             FROM item was WHERE i.id = $1 AND i.tenant_id = $2 AND was.id = i.id \
+             RETURNING i.status <> was.status",
         )
         .bind(tile)
         .bind(self.tenant)
@@ -707,11 +723,13 @@ impl TileRow {
         .bind(self.created)
         .bind(self.changed)
         .bind(switched && self.shown)
-        .execute(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
         .context("failed to change a tile")?;
-        if revised {
+        if revised || published == Some(true) {
             self.revise(&mut *conn, tile, None).await?;
+        }
+        if revised {
             self.apply_fields(&mut *conn, tile, Some(&was)).await?;
         }
         sqlx::query(
@@ -785,6 +803,47 @@ impl TileRow {
             conditions.keep_patterns();
         }
     }
+}
+
+fn id_is_an_items(id: Uuid) -> String {
+    format!("the id {id} is already an item's")
+}
+
+/// Why each of `tiles`, those of a set of files, could not be stored, by its id:
+/// its rules are refused, or its id is an item's. For an import that changes
+/// something else before it stores them.
+pub(crate) async fn refusals(db: &sqlx::PgPool, tiles: &[&Tile]) -> Result<Vec<(Uuid, String)>> {
+    let ids: Vec<Uuid> = tiles.iter().map(|tile| tile.id).collect();
+    let stored: Vec<Tile> = sqlx::query_as(tiles_sql!("SELECT *", "WHERE id = ANY($1)"))
+        .bind(&ids)
+        .fetch_all(db)
+        .await
+        .context("failed to read the stored tiles")?;
+    let stored: HashMap<Uuid, Tile> = stored.into_iter().map(|tile| (tile.id, tile)).collect();
+    let items: HashSet<Uuid> = sqlx::query_scalar("SELECT id FROM item WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(db)
+        .await
+        .context("failed to look for the tiles' ids")?
+        .into_iter()
+        .collect();
+    Ok(tiles
+        .iter()
+        .filter_map(|tile| {
+            let stored = stored.get(&tile.id);
+            if stored.is_none() && items.contains(&tile.id) {
+                return Some((tile.id, id_is_an_items(tile.id)));
+            }
+            if stored.is_some_and(|stored| stored.visibility == tile.visibility) {
+                return None;
+            }
+            let before = stored
+                .and_then(|stored| stored.placed.as_deref())
+                .and_then(|placed| placed.conditions.as_ref());
+            let why = rules_of(&tile.visibility, before).err()?;
+            Some((tile.id, why))
+        })
+        .collect())
 }
 
 /// Whether storing `said`, a config file's tile, over `stored`, the same one,

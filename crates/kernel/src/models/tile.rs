@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use super::stage::LIVE_STAGE_ID;
 use super::tile_conditions::PageFacts;
-use super::tile_store::{self, Placed, TileRow, tiles_sql};
+use super::tile_placement::{MAX_PER_THEME, Placement};
+use super::tile_store::{self, Placed, StoreError, TileRow, tiles_sql};
 
 /// [`scoped`] for a statement that lists tiles, which outside a scope leaves
 /// out what other sites were seeded with.
@@ -115,32 +116,50 @@ impl Tile {
     /// Create a new tile: a tile item and the placement that draws it, both
     /// with one id.
     pub async fn create(pool: &PgPool, input: CreateTile) -> Result<Self> {
-        let machine_name = input.machine_name.clone();
-        Self::create_named(pool, input)
-            .await?
-            .with_context(|| format!("another tile here is named {machine_name}"))
+        Ok(Self::create_within(pool, input, i64::MAX).await??)
     }
 
     /// [`Self::create`], unless a tile of the request's site already has the
-    /// machine name: `None` then, and nothing is stored. Two calls at once
-    /// store one tile.
+    /// machine name, or the site draws as many tiles as it may
+    /// ([`MAX_PER_THEME`]): `None` then, and nothing is stored. Two calls at
+    /// once store one tile, and never one too many.
     ///
     /// Takes the lock a theme takes to place its tiles
     /// (`crate::theme::default_tiles::lock_names`).
     pub async fn create_named(pool: &PgPool, input: CreateTile) -> Result<Option<Self>> {
+        Ok(Self::create_within(pool, input, MAX_PER_THEME).await?.ok())
+    }
+
+    /// Store a new tile where the site has fewer than `most`, or say why not.
+    async fn create_within(
+        pool: &PgPool,
+        input: CreateTile,
+        most: i64,
+    ) -> Result<std::result::Result<Self, StoreError>> {
         let tenant = crate::tenant_scope::write_tenant();
         let tile = input.into_tile();
         let mut tx = pool.begin().await.context("failed to begin")?;
         crate::theme::default_tiles::lock_names(&mut tx, tenant).await?;
-        let (row, notes) = TileRow::of(&mut tx, &tile, tenant, None).await?;
-        if !row.insert(&mut tx).await? {
-            return Ok(None);
+        // Counted under the lock: before it, two at once both find a place.
+        if most < i64::MAX && Placement::count_for(&mut tx, "").await? >= most {
+            return Ok(Err(StoreError::Refused {
+                name: tile.machine_name,
+                why: format!("its site has {most} tiles already"),
+            }));
         }
-        let made = Self::read(&mut *tx, tile.id).await?;
+        let (row, notes) = TileRow::of(&mut tx, &tile, tenant, None).await?;
+        match row.insert(&mut tx).await {
+            Ok(()) => {}
+            Err(StoreError::Failed(error)) => return Err(error),
+            Err(refused) => return Ok(Err(refused)),
+        }
+        let made = Self::read(&mut *tx, tile.id)
+            .await?
+            .context("the tile just stored is not there")?;
         tx.commit().await.context("failed to commit the tile")?;
         row.keep_patterns();
         say(&tile, &notes);
-        Ok(made)
+        Ok(Ok(made))
     }
 
     /// Whether a tile of the request's site has this machine name.
@@ -157,7 +176,7 @@ impl Tile {
     /// How many places the request's site draws tiles in, for every theme.
     pub(crate) async fn count_here(pool: &PgPool) -> Result<i64> {
         let mut conn = pool.acquire().await?;
-        super::tile_placement::Placement::count_for(&mut conn, "").await
+        Placement::count_for(&mut conn, "").await
     }
 
     /// Find a tile by ID.

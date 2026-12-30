@@ -124,6 +124,25 @@ async fn refused(pool: &PgPool) -> String {
     refusal
 }
 
+/// The tiles that UPGRADING.md's queries find before the upgrade, by id.
+async fn asked(pool: &PgPool) -> Vec<Uuid> {
+    let guide = std::fs::read_to_string(common::project_root().join("UPGRADING.md")).unwrap();
+    let entry = guide
+        .split("\n## ")
+        .find(|entry| entry.starts_with("Tiles are items"))
+        .expect("the entry of the move");
+    let mut found = BTreeSet::new();
+    let queries = entry.split("```sql\n").skip(1);
+    for query in queries.map(|rest| rest.split("```").next().unwrap().to_string()) {
+        let rows: Vec<(Uuid,)> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        found.extend(rows.into_iter().map(|(id,)| id));
+    }
+    found.into_iter().collect()
+}
+
 /// A hosted site, as its row.
 async fn site(pool: &PgPool, name: &str) -> Uuid {
     let id = Uuid::now_v7();
@@ -1095,6 +1114,12 @@ async fn a_tile_that_cannot_move_stops_the_upgrade_by_name() {
             json!({ "paths_exclude": [long] }),
             "longer than 255 bytes",
         ),
+        // Each of these takes two bytes in a pattern.
+        (
+            "escaped",
+            json!({ "paths": [format!("/{}", "[".repeat(128))] }),
+            "longer than 255 bytes",
+        ),
     ] {
         let row = Row {
             tenant: elsewhere,
@@ -1102,6 +1127,7 @@ async fn a_tile_that_cannot_move_stops_the_upgrade_by_name() {
         }
         .store(pool)
         .await;
+        assert_eq!(asked(pool).await, [row.id], "{name}");
         let refusal = refused(pool).await;
         for part in [name, row.id.to_string().as_str(), "elsewhere", why] {
             assert!(refusal.contains(part), "{name}: no {part:?} in {refusal}");
@@ -1125,6 +1151,7 @@ async fn a_tile_that_cannot_move_stops_the_upgrade_by_name() {
     .execute(pool)
     .await
     .unwrap();
+    assert_eq!(asked(pool).await, [taken.id]);
     let refusal = refused(pool).await;
     for part in [
         "taken",
@@ -1140,6 +1167,50 @@ async fn a_tile_that_cannot_move_stops_the_upgrade_by_name() {
         .await
         .unwrap();
 
+    // A placement that was there before has the id of one tile and the name of
+    // another.
+    let (id, name) = (
+        tile("its_id").store(pool).await,
+        tile("its_name").store(pool).await,
+    );
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                           tenant_id, item_group_id) \
+         VALUES ($1, 'basic', 'A tile', $2, 1, 1, 1, '{}', $3, $1)",
+    )
+    .bind(other)
+    .bind(Uuid::nil())
+    .bind(NETWORK)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tile_placement (id, tenant_id, machine_name, tile_id, region) \
+         VALUES ($1, $2, 'its_name', $3, 'sidebar')",
+    )
+    .bind(id.id)
+    .bind(NETWORK)
+    .bind(other)
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut both = [id.id, name.id];
+    both.sort_unstable();
+    assert_eq!(asked(pool).await, both);
+    let refusal = refused(pool).await;
+    for part in [
+        "a placement has the id of the tile",
+        "a placement of its site has its name",
+    ] {
+        assert!(refusal.contains(part), "no {part:?} in {refusal}");
+    }
+    sqlx::query("DELETE FROM item WHERE id = $1")
+        .bind(other)
+        .execute(pool)
+        .await
+        .unwrap();
+
     // Exactly the most a placement holds is no reason to stop.
     let most = tile("most")
         .seen(
@@ -1148,6 +1219,7 @@ async fn a_tile_that_cannot_move_stops_the_upgrade_by_name() {
         )
         .store(pool)
         .await;
+    assert_eq!(asked(pool).await, Vec::<Uuid>::new());
     upgrade(pool).await;
     assert_eq!(
         moved(pool, most.id).await.unwrap().conditions["paths"]
@@ -1778,6 +1850,204 @@ async fn after_the_move_tiles_are_managed_as_before() {
     assert_eq!(made.visibility, json!({ "paths_exclude": ["/a*"] }));
 }
 
+/// A tile item nobody published is published when one of its places is turned
+/// on, and that is a version of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_a_place_on_publishes_its_tile_as_a_version() {
+    let db = before_the_move("bg15p_publish").await;
+    let pool = db.pool();
+    let row = tile("draft").store(pool).await;
+    upgrade(pool).await;
+    // A version that is not published.
+    sqlx::query(
+        "WITH draft AS (INSERT INTO item_revision \
+             (id, item_id, author_id, title, status, fields, created, tenant_id) \
+             SELECT gen_random_uuid(), id, author_id, title, 0, fields, changed, tenant_id \
+             FROM item WHERE id = $1 RETURNING id) \
+         UPDATE item SET status = 0, current_revision_id = draft.id FROM draft WHERE item.id = $1",
+    )
+    .bind(row.id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        Tile::find_by_id(pool, row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        0
+    );
+    let on = || UpdateTile {
+        status: Some(1),
+        ..serde_json::from_value(json!({})).unwrap()
+    };
+    for _ in 0..2 {
+        let shown = Tile::update(pool, row.id, on()).await.unwrap().unwrap();
+        assert_eq!(shown.status, 1);
+        let current: (i16, i16, i64) = sqlx::query_as(
+            "SELECT i.status, r.status, \
+                    (SELECT count(*) FROM item_revision v WHERE v.item_id = i.id) \
+             FROM item i JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $1",
+        )
+        .bind(row.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(current, (1, 1, 3), "published once, in one version");
+    }
+}
+
+/// Of two tiles added at once to a site with one place left, one is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_place_of_a_site_is_given_once() {
+    let db = before_the_move("bg15p_last").await;
+    let pool = db.pool();
+    let row = tile("first").store(pool).await;
+    upgrade(pool).await;
+    let plugins = tempfile::tempdir().unwrap();
+    let state = state_on(&db, &plugins).await;
+    let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
+    let place = "INSERT INTO tile_placement (id, tenant_id, machine_name, tile_id, region) \
+                 SELECT gen_random_uuid(), $1, 'fill_' || n, $2, 'sidebar' \
+                 FROM generate_series($3::int, $4::int) n";
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tile_placement WHERE tenant_id = $1")
+            .bind(NETWORK)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let filled = i32::try_from(count().await).unwrap();
+    sqlx::query(place)
+        .bind(NETWORK)
+        .bind(row.id)
+        .bind(filled)
+        .bind(498)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(count().await, 499);
+
+    // Somebody else holds the site's names and takes the last place.
+    let mut other = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('theme_tiles_placed:' || $1::text))")
+        .bind(NETWORK)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    sqlx::query(place)
+        .bind(NETWORK)
+        .bind(row.id)
+        .bind(499)
+        .bind(499)
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let fields: TileFields = serde_json::from_value(json!({
+        "label": "Late", "region": "sidebar", "tile_type": "custom_html", "body": "x",
+    }))
+    .unwrap();
+    let late = Box::pin(tile_edit::create(&state, &admin, "late", &fields));
+    let taken = async {
+        // Once the other has found a place free, and waits for the names.
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+             WHERE d.datname = current_database() AND l.locktype = 'advisory' AND NOT l.granted)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        other.commit().await.unwrap();
+    };
+    let (late, ()) = tokio::join!(late, taken);
+    match late {
+        Err(tile_edit::SaveError::Invalid(problems)) => {
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            assert!(format!("{problems:?}").contains("at most"), "{problems:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(count().await, 500);
+}
+
+/// An import whose own menu tile cannot be stored changes nothing: the site
+/// keeps the one it was made with.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_that_cannot_store_its_menu_tile_takes_none_away() {
+    let db = before_the_move("bg15p_menu_kept").await;
+    let pool = db.pool();
+    upgrade(pool).await;
+    let seeded: Uuid = sqlx::query_scalar(
+        "INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'kept', 'kept') \
+         RETURNING md5(id::text || ':main_menu')::uuid",
+    )
+    .bind(Uuid::now_v7())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let site: Uuid = sqlx::query_scalar("SELECT id FROM tenant WHERE machine_name = 'kept'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT seed_site_main_menu($1)")
+        .bind(site)
+        .execute(pool)
+        .await
+        .unwrap();
+    let before = moved(pool, seeded).await.expect("the seeded menu tile");
+    let page = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                           tenant_id, item_group_id) \
+         VALUES ($1, 'page', 'A page', $2, 1, 1, 1, '{}', $3, $1)",
+    )
+    .bind(page)
+    .bind(Uuid::nil())
+    .bind(site)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let scope = Scope {
+        tenant: site,
+        network_host: false,
+    };
+    for (id, visibility, why) in [
+        (page, json!({}), "already an item"),
+        (
+            Uuid::now_v7(),
+            json!({ "paths": "/news" }),
+            "paths are not a list",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            &format!("tile.{id}.yml"),
+            &json!({
+                "id": id, "machine_name": "own_nav", "label": "Ours", "region": "header",
+                "tile_type": "menu", "config": { "menu_name": "main" }, "visibility": visibility,
+                "weight": 0, "status": 1, "plugin": "core", "stage_id": LIVE, "created": 0,
+                "changed": 0,
+            }),
+        );
+        let storage = DirectConfigStorage::new(pool.clone());
+        let refusal = tenant_scope::scope(
+            scope,
+            Box::pin(import_config(&storage, pool, dir.path(), false)),
+        )
+        .await
+        .expect_err("a tile that cannot be stored");
+        let refusal = format!("{refusal:#}");
+        assert!(refusal.contains(why), "{refusal}");
+        assert_eq!(moved(pool, seeded).await.as_ref(), Some(&before), "{why}");
+    }
+}
+
 /// A new site gets its main menu's tile, its theme's tiles once, and an
 /// imported main menu of its own in the place of the seeded one.
 #[tokio::test(flavor = "multi_thread")]
@@ -1977,19 +2247,12 @@ async fn import(pool: &PgPool, dir: &Path) -> ConfigOpResult {
         .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// The placements and items `ids` name, dates aside: an import sets its own.
+/// The placements and items `ids` name.
 async fn made(pool: &PgPool, ids: &[Uuid]) -> Vec<Moved> {
     let mut all = Vec::new();
     for id in ids {
-        let one = moved(pool, *id)
-            .await
-            .unwrap_or_else(|| panic!("no tile {id}"));
-        all.push(Moved {
-            created: 0,
-            changed: 0,
-            revisions: 1,
-            ..one
-        });
+        let one = moved(pool, *id).await;
+        all.push(one.unwrap_or_else(|| panic!("no tile {id}")));
     }
     all
 }
@@ -2027,6 +2290,13 @@ async fn a_tile_file_from_before_the_move_imports_after_it() {
     stored.push(
         tile("slideshow")
             .of("slideshow", json!({ "body": "x", "speed": 3 }))
+            .store(pool)
+            .await,
+    );
+    // The name of a tile type now, and of nothing a page drew then.
+    stored.push(
+        tile("basic")
+            .of("basic", json!({ "body": "x" }))
             .store(pool)
             .await,
     );

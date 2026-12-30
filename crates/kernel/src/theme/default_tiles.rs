@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::models::tile::Tile;
-use crate::models::tile_store::{TileRow, tiles_sql};
+use crate::models::tile_store::{StoreError, TileRow, tiles_sql};
 
 /// The `site_config` key listing every default tile a site has been given.
 pub const PLACED_KEY: &str = "theme_tiles_placed";
@@ -213,8 +213,11 @@ pub(crate) async fn place_in(
         for note in notes {
             tracing::warn!(tile = %tile.machine_name, site = %tenant, "a theme's tile: {note}");
         }
-        // One the site made itself has the name already: nothing is stored.
-        row.insert(tx).await?;
+        match row.insert(tx).await {
+            // One the site made itself has the name already: nothing is stored.
+            Ok(()) | Err(StoreError::Taken { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
         placed.push(tile.machine_name.clone());
     }
     crate::models::SiteConfig::set_in(&mut **tx, PLACED_KEY, serde_json::json!(placed), tenant)

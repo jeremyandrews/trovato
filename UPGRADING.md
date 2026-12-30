@@ -32,7 +32,7 @@ cannot be undone by putting the old version back.
 
 **Before you upgrade,** look for tiles that stop it: a visibility that is not an
 object, a rule of the wrong kind, more than 100 paths, a path over 255 bytes once
-its special characters are escaped, or the id of an item.
+its special characters (`\ * ? { } [ ]`) are escaped, or the id of an item.
 
 ```sql
 SELECT t.id, t.machine_name, b.machine_name AS site, t.visibility
@@ -46,13 +46,28 @@ WHERE jsonb_typeof(t.visibility) IS DISTINCT FROM 'object'
                      OR jsonb_path_exists(t.visibility->k, 'strict $[*] ? (@.type() != "string")')))
    OR jsonb_path_exists(t.visibility, 'lax $.paths[100]')
    OR jsonb_path_exists(t.visibility, 'lax $.paths_exclude[100]')
-   OR jsonb_path_exists(t.visibility, 'lax $.*[*] ? (@ like_regex "^.{200,}$")');
+   OR EXISTS (SELECT 1 FROM unnest(ARRAY['paths', 'paths_exclude']) k,
+                             jsonb_path_query(t.visibility, ('lax $.' || k || '[*]')::jsonpath) p
+              WHERE octet_length(regexp_replace(p #>> '{}', '([\\*?{}[\]])', '\\\1', 'g')) > 255);
+```
+
+The release you run may have the table `tile_placement` already (0.106 and
+later). If it does, ask this too: a placement may have the id or the name of a
+tile.
+
+```sql
+SELECT t.id, t.machine_name, b.machine_name AS site, p.id AS placement
+FROM tile t JOIN tenant b ON b.id = t.tenant_id
+JOIN tile_placement p ON p.id = t.id
+  OR (p.tenant_id = t.tenant_id AND p.machine_name = t.machine_name
+      AND t.stage_id = '0193a5a0-0000-7000-8000-000000000001');
 ```
 
 A row here may stop the upgrade, with "tile(s) cannot become items" and each
 tile's name, id, site and reason. Nothing is changed then, and the version you
 run keeps running. Change the tile or delete it, and start the upgrade again. The
-last line finds paths that are merely long, which may still fit.
+queries count every path as it is written, so a tile with a path twice, or one
+with encoded characters, may still fit.
 
 **What to do:** stop every server of the site, back up the database, and start
 the new version, which migrates before it serves. A database with
