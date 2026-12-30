@@ -24,10 +24,32 @@ There are no settings. The languages you can translate into are the ones at
   left empty is not translated, so the page keeps the original there. **Save
   translation** saves it, and keeps what was saved before as a version. **Remove
   this translation** takes the language off the site and keeps its words: the form
-  still shows them, and saving it brings the translation back. When the site can reach a
+  still shows them, and saving it brings the translation back. **Delete for good**
+  is another page: it says how many versions go, and which stages hold one, and
+  deletes the words with their whole history. When the site can reach a
   machine translation provider (the AI provider, for someone with `use ai`, or
   a plugin that fills the text translation slot), the screen also offers
   **Prefill with machine translation**. Nothing is saved until you save.
+
+- `/admin/content/<id>/translate/<lang>/revisions` (the tab **Revisions**): every
+  saved version of that language. Compare two, look at one, or go back to one with
+  **Revert**. Going back makes a new version with the old words and changes no other
+  language, and it brings a removed language back. Words of a field that is gone, or
+  that is the same in every language now, stay in the old version, and the list
+  names those fields.
+
+When the words of the original change after a translation was saved, the screens of
+that language say so and name what changed. Bring the translation up to date, or, if
+it still fits, save it as it is: the note goes away. A change that needs no
+translation, such as a price, is not mentioned. A field that you may not view is not
+in the form, and saving keeps its translation. When such a field changed too, the
+note stays until someone who may view it has saved the translation. When the version
+of the original that a translation was written from is no longer kept, the note says
+that it is not known whether the original changed since.
+
+Going back on the original (its own **Revisions**) can change other languages too,
+since a price or a photo is the same in all of them. Each version in that list says
+which languages it would change, and in which fields.
 
 On a site with more than one language, **Content** (`/admin/content`) also
 shows a row per translation.
@@ -80,7 +102,10 @@ when the account of its translator is erased.
 ## Permissions
 
 - `translate content`: open the translate screens, and save or remove a
-  translation of any item you may view.
+  translation of any item you may view, read the versions of its translations, and go
+  back to one.
+- Who may edit an item may read and go back in its translations too.
+- Who may delete an item may delete a translation of it for good.
 
 ## With nothing configured
 

@@ -14,6 +14,7 @@ use tower_sessions::Session;
 use uuid::Uuid;
 
 use crate::content::submission::PostedForm;
+use crate::content::translation_history::told_together;
 use crate::content::{FieldMode, ItemRevisions, RevisionAccess, RevisionSelection};
 use crate::error::AppError;
 use crate::form::FormElement;
@@ -29,7 +30,7 @@ use super::helpers::{PageId, html_escape};
 /// The revision list's one revert form. Each row's Revert button joins it
 /// through its `form` attribute and posts to its own revision's address with
 /// `formaction`, so the list builds one form however long the history is.
-const REVERT_FORM_ID: &str = "revision_revert_form";
+pub(super) const REVERT_FORM_ID: &str = "revision_revert_form";
 
 /// The revision list's compare form, a GET form. The rows' From and To radio
 /// buttons and the Compare button join it through their `form` attribute.
@@ -2737,6 +2738,93 @@ async fn delete_item_confirmed(
     }
 }
 
+/// Whose versions a revision page shows: an item's own, or one language's of it
+/// (`routes::admin_translation`). The pages are the same; the addresses and some
+/// of the words are not.
+pub(super) struct History {
+    /// The item, or the one that is translated.
+    pub item: crate::models::Item,
+    /// The versions the page asked for, cut to the fields the viewer may see.
+    pub revisions: Vec<crate::models::ItemRevision>,
+    /// The version that is current.
+    pub current: Option<Uuid>,
+    /// Where the pages are: the list is at `{base}/revisions`.
+    pub base: String,
+    /// The language whose versions they are, by its code and its name.
+    pub language: Option<(String, String)>,
+}
+
+impl From<ItemRevisions> for History {
+    fn from(ItemRevisions { item, revisions }: ItemRevisions) -> Self {
+        Self {
+            current: item.current_revision_id,
+            base: format!("/item/{}", item.id),
+            item,
+            revisions,
+            language: None,
+        }
+    }
+}
+
+impl History {
+    /// What every revision template needs, for the page at `path`.
+    fn context(&self, path: &str) -> tera::Context {
+        let mut context = tera::Context::new();
+        context.insert("path", path);
+        context.insert("base", &self.base);
+        context.insert("item_id", &self.item.id);
+        context.insert("item_title", &self.item.title);
+        context.insert(
+            "item_has_page",
+            &(self.item.kind == crate::content::kind::CONTENT_CODE),
+        );
+        if let Some((_, name)) = &self.language {
+            context.insert("language_name", name);
+        }
+        context
+    }
+
+    /// The item's type's moderation workflow; `None` on a type that is not
+    /// moderated, and for a translation, which has no state of its own.
+    async fn workflow(
+        &self,
+        state: &AppState,
+    ) -> Option<crate::content::moderation::ModerationWorkflow> {
+        if self.language.is_some() {
+            return None;
+        }
+        state
+            .items()
+            .moderation_workflow(&self.item.item_type)
+            .await
+    }
+
+    /// Revision `revision` as the templates show it. One of a language that is
+    /// not published was made by taking the language off the site.
+    fn summary(
+        &self,
+        revision: &crate::models::ItemRevision,
+        authors: &std::collections::HashMap<Uuid, String>,
+        workflow: Option<&crate::content::moderation::ModerationWorkflow>,
+    ) -> serde_json::Value {
+        let mut summary = revision_summary(revision, authors, self.current, workflow);
+        summary["off_site"] = serde_json::json!(self.language.is_some() && revision.status != 1);
+        summary
+    }
+}
+
+/// What a revision list offers and says beside the versions.
+#[derive(Default)]
+pub(super) struct Offers {
+    /// Whether the viewer may go back to a version.
+    pub revert: bool,
+    /// Whether the viewer may delete one.
+    pub delete: bool,
+    /// What a row says of going back to its version, by version: keys of the
+    /// row in the template.
+    pub notes: std::collections::HashMap<Uuid, serde_json::Value>,
+}
+
 /// Load an item and the revisions a revision page asks for, as the session's
 /// user, or the response that refuses them.
 ///
@@ -2846,61 +2934,115 @@ async fn list_revisions(
     session: Session,
     PageId(id): PageId<Uuid>,
 ) -> Response {
-    let ItemRevisions { item, revisions } =
-        match revisions_for_session(&state, &session, id, RevisionSelection::All).await {
-            Ok(loaded) => loaded,
-            Err(refusal) => return refusal,
-        };
-
-    let authors = revision_authors(&state, &revisions).await;
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
-    let mut rev_data: Vec<serde_json::Value> = revisions
-        .iter()
-        .map(|rev| revision_summary(rev, &authors, item.current_revision_id, workflow.as_ref()))
-        .collect();
-    for (row, (n, of)) in rev_data.iter_mut().zip(same_second_places(&revisions)) {
-        if of > 1 {
-            row["same_second"] = serde_json::json!({ "n": n.to_string(), "of": of.to_string() });
-        }
-    }
+    let loaded = match revisions_for_session(&state, &session, id, RevisionSelection::All).await {
+        Ok(loaded) => loaded,
+        Err(refusal) => return refusal,
+    };
 
     // What each row offers. A revert is an edit of the item; a delete needs
     // `delete revisions` and delete access. The submit decides both again.
     let viewer = get_user_context(&session, &state).await;
-    let may_revert = state
-        .items()
-        .check_access(&item, "edit", &viewer)
-        .await
-        .unwrap_or(false);
-    let may_delete = state
-        .items()
-        .may_delete_revisions(&item, &viewer)
-        .await
-        .unwrap_or(false);
+    let mut offers = Offers {
+        revert: state
+            .items()
+            .check_access(&loaded.item, "edit", &viewer)
+            .await
+            .unwrap_or(false),
+        delete: state
+            .items()
+            .may_delete_revisions(&loaded.item, &viewer)
+            .await
+            .unwrap_or(false),
+        ..Default::default()
+    };
+    // Going back changes what is the same in every language, so a row says
+    // which other languages it would change.
+    if offers.revert {
+        let changes = state
+            .items()
+            .languages_changed_by_revert(&loaded.item, &loaded.revisions, &viewer)
+            .await;
+        match changes {
+            Ok(changes) if changes.is_empty() => {}
+            Ok(changes) => {
+                let names = crate::models::Language::names(state.db()).await;
+                let definitions = state.items().field_definitions(&loaded.item.item_type);
+                offers.notes = changes
+                    .into_iter()
+                    .map(|(id, of)| {
+                        let also: Vec<_> = told_together(&of, &definitions, &names)
+                            .into_iter()
+                            .map(|(languages, fields)| {
+                                serde_json::json!({ "languages": languages, "fields": fields })
+                            })
+                            .collect();
+                        (id, serde_json::json!({ "also_changes": also }))
+                    })
+                    .collect();
+            }
+            Err(e) => {
+                tracing::error!(error = %e, item_id = %id, "failed to compare the item's languages");
+                return super::helpers::render_server_error("Failed to load revisions");
+            }
+        }
+    }
+    history_page(&state, &session, &viewer, &loaded.into(), &offers, None).await
+}
+
+/// The list of the versions of `history`: pick two to compare, view one, and
+/// what `offers` has. `more` is for a page that shows more than the versions.
+pub(super) async fn history_page(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    history: &History,
+    offers: &Offers,
+    more: Option<tera::Context>,
+) -> Response {
+    let base = &history.base;
+    let revisions = &history.revisions;
+    let authors = revision_authors(state, revisions).await;
+    let workflow = history.workflow(state).await;
+    let mut rev_data: Vec<serde_json::Value> = revisions
+        .iter()
+        .map(|rev| history.summary(rev, &authors, workflow.as_ref()))
+        .collect();
+    for ((row, rev), (n, of)) in rev_data
+        .iter_mut()
+        .zip(revisions)
+        .zip(same_second_places(revisions))
+    {
+        if of > 1 {
+            row["same_second"] = serde_json::json!({ "n": n.to_string(), "of": of.to_string() });
+        }
+        if let Some(notes) = offers.notes.get(&rev.id).and_then(|n| n.as_object()) {
+            for (name, note) in notes {
+                row[name] = note.clone();
+            }
+        }
+    }
 
     // The revert form, when some row offers a Revert.
-    let revertible = revisions
-        .iter()
-        .any(|r| Some(r.id) != item.current_revision_id);
+    let revertible = revisions.iter().any(|r| Some(r.id) != history.current);
     // Only a signed-in viewer reaches the list; its forms are built for them.
-    let account = match super::helpers::require_login(&state, &session).await {
+    let account = match super::helpers::require_login(state, session).await {
         Ok(account) => account,
         Err(refusal) => return refusal,
     };
     let compare = crate::form::Form::new(COMPARE_FORM_ID)
         .method("get")
-        .action(format!("/item/{id}/revisions/compare"))
+        .action(format!("{base}/revisions/compare"))
         .attribute("hidden", "hidden");
-    let compare_form =
-        match super::admin_form::render(&state, &session, &account, compare, &[]).await {
-            Ok(html) => html,
-            Err(response) => return response,
-        };
-    let revert_form = if may_revert && revertible {
+    let compare_form = match super::admin_form::render(state, session, &account, compare, &[]).await
+    {
+        Ok(html) => html,
+        Err(response) => return response,
+    };
+    let revert_form = if offers.revert && revertible {
         let form = crate::form::Form::new(REVERT_FORM_ID)
-            .action(format!("/item/{id}/revisions"))
+            .action(format!("{base}/revisions"))
             .attribute("hidden", "hidden");
-        match super::admin_form::render(&state, &session, &account, form, &[]).await {
+        match super::admin_form::render(state, session, &account, form, &[]).await {
             Ok(html) => Some(html),
             Err(response) => return response,
         }
@@ -2908,29 +3050,19 @@ async fn list_revisions(
         None
     };
 
-    let mut context = tera::Context::new();
-    context.insert("may_revert", &may_revert);
-    context.insert("may_delete", &may_delete);
-    context.insert("path", &format!("/item/{id}/revisions"));
-    context.insert("item_id", &id);
-    context.insert("item_title", &item.title);
-    context.insert(
-        "item_has_page",
-        &(item.kind == crate::content::kind::CONTENT_CODE),
-    );
+    let mut context = history.context(&format!("{base}/revisions"));
+    context.insert("may_revert", &offers.revert);
+    context.insert("may_delete", &offers.delete);
     context.insert("revisions", &rev_data);
     context.insert("revert_form", &revert_form);
     context.insert("revert_form_id", REVERT_FORM_ID);
     context.insert("compare_form", &compare_form);
     context.insert("compare_form_id", COMPARE_FORM_ID);
+    if let Some(more) = more {
+        context.extend(more);
+    }
 
-    super::helpers::render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/revisions.html",
-        context,
-    )
-    .await
+    super::helpers::render_admin_template(state, viewer, "admin/revisions.html", context).await
 }
 
 /// Preview one past revision: its title and fields, rendered as the item page
@@ -2940,18 +3072,27 @@ async fn preview_revision(
     session: Session,
     PageId((id, rev_id)): PageId<(Uuid, Uuid)>,
 ) -> Response {
-    let ItemRevisions { item, revisions } = match revisions_for_session(
-        &state,
-        &session,
-        id,
-        RevisionSelection::Ids(&[rev_id]),
-    )
-    .await
-    {
-        Ok(loaded) => loaded,
+    let which = RevisionSelection::Ids(&[rev_id]);
+    let history: History = match revisions_for_session(&state, &session, id, which).await {
+        Ok(loaded) => loaded.into(),
         Err(refusal) => return refusal,
     };
-    let Some(revision) = revisions.first() else {
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    version_page(&state, &viewer, &history, None, None).await
+}
+
+/// One version of `history`, the first it holds, as the item page would show it.
+/// `fields` are those of the page when they are not the version's alone, and
+/// `left_behind` names what going back to it would not bring back.
+pub(super) async fn version_page(
+    state: &AppState,
+    viewer: &UserContext,
+    history: &History,
+    fields: Option<&serde_json::Value>,
+    left_behind: Option<String>,
+) -> Response {
+    let item = &history.item;
+    let Some(revision) = history.revisions.first() else {
         return super::helpers::render_not_found();
     };
 
@@ -2960,23 +3101,25 @@ async fn preview_revision(
         .get(&item.item_type)
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
-    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
     let crate::display::load::Rendered {
         tree,
         stylesheets: page_stylesheets,
         scripts: page_scripts,
         page_root,
     } = render_item_fields(
-        &state,
-        &viewer,
+        state,
+        viewer,
         crate::display::load::Request {
             id: Some(item.id),
             item_type: &item.item_type,
             title: &revision.title,
-            fields: &revision.fields,
+            fields: fields.unwrap_or(&revision.fields),
             definitions: &content_type_fields,
             lens: crate::display::lens::FULL,
-            language: &item.language,
+            language: history
+                .language
+                .as_ref()
+                .map_or(&item.language, |(code, _)| code),
             stage: None,
             created: Some(item.created),
             changed: Some(revision.created),
@@ -2984,27 +3127,16 @@ async fn preview_revision(
     )
     .await;
     let fields_html = tree.lens.html();
-    let authors = revision_authors(&state, &revisions).await;
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let authors = revision_authors(state, &history.revisions).await;
+    let workflow = history.workflow(state).await;
 
-    let mut context = tera::Context::new();
-    context.insert("path", &format!("/item/{id}/revisions/{rev_id}"));
-    context.insert("item_id", &id);
-    context.insert("item_title", &item.title);
-    context.insert(
-        "item_has_page",
-        &(item.kind == crate::content::kind::CONTENT_CODE),
-    );
+    let mut context = history.context(&format!("{}/revisions/{}", history.base, revision.id));
     context.insert(
         "revision",
-        &revision_summary(
-            revision,
-            &authors,
-            item.current_revision_id,
-            workflow.as_ref(),
-        ),
+        &history.summary(revision, &authors, workflow.as_ref()),
     );
-    context.insert("current_revision_id", &item.current_revision_id);
+    context.insert("current_revision_id", &history.current);
+    context.insert("left_behind", &left_behind);
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),
@@ -3017,7 +3149,7 @@ async fn preview_revision(
         context.insert("page_root", page_root);
     }
 
-    super::helpers::render_admin_template(&state, &viewer, "admin/revision-preview.html", context)
+    super::helpers::render_admin_template(state, viewer, "admin/revision-preview.html", context)
         .await
 }
 
@@ -3127,6 +3259,7 @@ async fn latest_version(
 
     let mut context = tera::Context::new();
     context.insert("path", &format!("/item/{id}/latest"));
+    context.insert("base", &format!("/item/{id}"));
     context.insert("item_id", &id);
     context.insert("item_title", &item.title);
     context.insert(
@@ -3171,34 +3304,38 @@ async fn latest_version(
 
 /// The two revisions a compare is asked for.
 #[derive(Debug, Deserialize)]
-struct CompareQuery {
-    from: Uuid,
-    to: Uuid,
+pub(super) struct CompareQuery {
+    pub from: Uuid,
+    pub to: Uuid,
 }
 
 /// Compare two revisions of an item, field by field.
-///
-/// Computed from the two filtered `fields` snapshots by
-/// [`crate::content::revision_compare::compare_revisions`]; the older of the two
-/// is always the left side, whichever order they were picked in.
 async fn compare_revisions(
     State(state): State<AppState>,
     session: Session,
     PageId(id): PageId<Uuid>,
     Query(query): Query<CompareQuery>,
 ) -> Response {
-    let ItemRevisions { item, revisions } = match revisions_for_session(
-        &state,
-        &session,
-        id,
-        RevisionSelection::Ids(&[query.from, query.to]),
-    )
-    .await
-    {
-        Ok(loaded) => loaded,
+    let which = RevisionSelection::Ids(&[query.from, query.to]);
+    let history: History = match revisions_for_session(&state, &session, id, which).await {
+        Ok(loaded) => loaded.into(),
         Err(refusal) => return refusal,
     };
-    let [first, second] = revisions.as_slice() else {
+    let viewer = crate::routes::helpers::get_user_context(&session, &state).await;
+    comparison_page(&state, &viewer, &history).await
+}
+
+/// The comparison of the two versions `history` holds.
+///
+/// Computed from the two filtered `fields` snapshots by
+/// [`crate::content::revision_compare::compare_revisions`]; the older of the two
+/// is always the left side, whichever order they were picked in.
+pub(super) async fn comparison_page(
+    state: &AppState,
+    viewer: &UserContext,
+    history: &History,
+) -> Response {
+    let [first, second] = history.revisions.as_slice() else {
         return super::helpers::render_not_found();
     };
     let (from, to) = if (second.created, second.id) < (first.created, first.id) {
@@ -3209,7 +3346,7 @@ async fn compare_revisions(
 
     let content_type_fields = state
         .content_types()
-        .get(&item.item_type)
+        .get(&history.item.item_type)
         .map(|ct| ct.fields.clone())
         .unwrap_or_default();
     let comparison = crate::content::revision_compare::compare_revisions(
@@ -3219,40 +3356,22 @@ async fn compare_revisions(
         &to.fields,
         &content_type_fields,
     );
-    let authors = revision_authors(&state, &revisions).await;
-    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let authors = revision_authors(state, &history.revisions).await;
+    let workflow = history.workflow(state).await;
 
-    let mut context = tera::Context::new();
-    context.insert("path", &format!("/item/{id}/revisions/compare"));
-    context.insert("item_id", &id);
-    context.insert("item_title", &item.title);
-    context.insert(
-        "item_has_page",
-        &(item.kind == crate::content::kind::CONTENT_CODE),
-    );
-    context.insert(
-        "from",
-        &revision_summary(from, &authors, item.current_revision_id, workflow.as_ref()),
-    );
-    context.insert(
-        "to",
-        &revision_summary(to, &authors, item.current_revision_id, workflow.as_ref()),
-    );
+    let mut context = history.context(&format!("{}/revisions/compare", history.base));
+    context.insert("from", &history.summary(from, &authors, workflow.as_ref()));
+    context.insert("to", &history.summary(to, &authors, workflow.as_ref()));
     context.insert("comparison", &comparison);
 
-    super::helpers::render_admin_template(
-        &state,
-        &crate::routes::helpers::get_user_context(&session, &state).await,
-        "admin/revision-compare.html",
-        context,
-    )
-    .await
+    super::helpers::render_admin_template(state, viewer, "admin/revision-compare.html", context)
+        .await
 }
 
 /// Check a submission of the revision form `form_id` from the session's
 /// user: the form pipeline's token and saved state. `Err` is the response
 /// that refuses it.
-async fn check_revision_form(
+pub(super) async fn check_revision_form(
     state: &AppState,
     session: &Session,
     user: &UserContext,
@@ -3267,7 +3386,7 @@ async fn check_revision_form(
 }
 
 /// Tell plugins a revision form's submission was saved (`tap_form_submit`).
-async fn revision_form_submitted(
+pub(super) async fn revision_form_submitted(
     state: &AppState,
     user: &UserContext,
     form_state: &crate::form::FormState,

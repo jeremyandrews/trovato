@@ -14,23 +14,9 @@ use super::record::TileRecord;
 use super::{Outcome, Run, SiteTable, refuse_other_site, require_flag, require_id, require_order};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tile::{Tile, switcher_languages};
+use crate::models::tile_store::{self, TileRow};
 use crate::routes::helpers::is_valid_machine_name;
 use crate::services::tile_edit::{AUDIENCE_VALUES, TILE_TYPES};
-
-/// A stored tile, as a record would describe it.
-#[derive(Debug, PartialEq, sqlx::FromRow)]
-struct StoredTile {
-    machine_name: String,
-    label: String,
-    region: String,
-    tile_type: String,
-    config: Value,
-    visibility: Value,
-    weight: i32,
-    status: i32,
-    created: i64,
-    changed: i64,
-}
 
 /// Import one `tile` record.
 pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outcome> {
@@ -98,7 +84,8 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
     let status = r.status.unwrap_or(1);
     require_flag(status, "status")?;
 
-    let wanted = StoredTile {
+    let wanted = Tile {
+        id: r.id,
         machine_name: r.machine_name.clone(),
         label: r.label.clone(),
         region: r.region.clone(),
@@ -107,22 +94,24 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
         visibility,
         weight: r.weight.unwrap_or(0),
         status: i32::from(status),
+        plugin: crate::plugin::names::CORE.to_string(),
+        stage_id: LIVE_STAGE_ID,
         created: r.created,
         changed: r.changed,
+        fields: None,
+        placed: None,
     };
-    let stored: Option<StoredTile> = sqlx::query_as(
-        "SELECT machine_name, label, region, tile_type, config, visibility, weight, status, \
-         created, changed FROM tile WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
-    )
-    .bind(r.id)
-    .bind(run.tenant)
-    .fetch_optional(&mut *run.tx)
-    .await
-    .context("failed to look up the tile")?;
+    let stored = tile_store::lock(&mut run.tx, r.id, Some(run.tenant))
+        .await?
+        .map(|(stored, _)| stored);
     if stored.is_none() {
         refuse_other_site(run, SiteTable::Tile, r.id).await?;
     }
-    if stored.as_ref() == Some(&wanted) {
+    let (row, notes) = TileRow::of(&mut run.tx, &wanted, run.tenant, stored.as_ref()).await?;
+    if stored
+        .as_ref()
+        .is_some_and(|stored| TileRow::stored(stored, run.tenant).as_ref() == Some(&row))
+    {
         return Ok(Outcome::Unchanged);
     }
     // A new name is one no site's tile has; one another site holds is refused
@@ -132,11 +121,10 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
         .as_ref()
         .is_some_and(|tile| tile.machine_name == wanted.machine_name);
     let holder: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT id, tenant_id FROM tile WHERE machine_name = $1 AND stage_id = $2 AND id <> $3 \
-         AND (tenant_id = $4 OR NOT $5) LIMIT 1",
+        "SELECT id, tenant_id FROM tile_placement WHERE machine_name = $1 AND id <> $2 \
+         AND (tenant_id = $3 OR NOT $4) LIMIT 1",
     )
     .bind(&wanted.machine_name)
-    .bind(LIVE_STAGE_ID)
     .bind(r.id)
     .bind(run.tenant)
     .bind(keeps_name)
@@ -155,69 +143,33 @@ pub(crate) async fn import_tile(run: &mut Run<'_>, r: TileRecord) -> Result<Outc
         None => {}
     }
 
-    if stored.is_some() {
-        sqlx::query(
-            "UPDATE tile SET machine_name = $2, label = $3, region = $4, tile_type = $5, \
-             config = $6, visibility = $7, weight = $8, status = $9, created = $10, \
-             changed = $11 WHERE id = $1",
-        )
-        .bind(r.id)
-        .bind(&wanted.machine_name)
-        .bind(&wanted.label)
-        .bind(&wanted.region)
-        .bind(&wanted.tile_type)
-        .bind(&wanted.config)
-        .bind(&wanted.visibility)
-        .bind(wanted.weight)
-        .bind(wanted.status)
-        .bind(wanted.created)
-        .bind(wanted.changed)
-        .execute(&mut *run.tx)
-        .await
-        .context("failed to update the tile")?;
-        return Ok(Outcome::Updated);
-    }
-    sqlx::query(
-        "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
-         weight, status, plugin, stage_id, created, changed, tenant_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'core', $10, $11, $12, $13)",
-    )
-    .bind(r.id)
-    .bind(&wanted.machine_name)
-    .bind(&wanted.label)
-    .bind(&wanted.region)
-    .bind(&wanted.tile_type)
-    .bind(&wanted.config)
-    .bind(&wanted.visibility)
-    .bind(wanted.weight)
-    .bind(wanted.status)
-    .bind(LIVE_STAGE_ID)
-    .bind(wanted.created)
-    .bind(wanted.changed)
-    .bind(run.tenant)
-    .execute(&mut *run.tx)
-    .await
-    .context("failed to insert the tile")?;
-    Ok(Outcome::Created)
+    let outcome = match &stored {
+        Some(stored) => {
+            row.store(&mut run.tx, stored).await?;
+            Outcome::Updated
+        }
+        None => {
+            row.insert(&mut run.tx).await?;
+            Outcome::Created
+        }
+    };
+    run.warnings.extend(
+        notes
+            .iter()
+            .map(|note| format!("tile {} ({}): {note}", row.machine_name, row.id)),
+    );
+    Ok(outcome)
 }
 
-/// Import one `delete` record naming a tile: remove it, through
-/// [`Tile::delete_in`], the same path `TileService::delete` (the admin
-/// delete link) takes. An id that is not a stored tile is unchanged, so a
-/// rerun is idempotent.
+/// Import one `delete` record naming a tile: remove it, as
+/// `TileService::delete` (the admin delete link) does. An id that is not a
+/// stored tile is unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_tile(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    let stored: Option<i32> =
-        sqlx::query_scalar("SELECT 1 FROM tile WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
-            .bind(id)
-            .bind(run.tenant)
-            .fetch_optional(&mut *run.tx)
-            .await
-            .context("failed to look up the tile")?;
-    if stored.is_none() {
+    let gone = tile_store::delete(&mut run.tx, &[id], Some(run.tenant)).await?;
+    if gone.is_empty() {
         refuse_other_site(run, SiteTable::Tile, id).await?;
         return Ok(Outcome::Unchanged);
     }
-    Tile::delete_in(&mut run.tx, id).await?;
     Ok(Outcome::Deleted)
 }

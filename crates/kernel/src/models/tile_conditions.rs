@@ -23,8 +23,15 @@
 //!
 //! `[!a]` and `[^a]` are refused, not read as a class that holds `!`: elsewhere
 //! they mean every other character, and here nothing does.
+//!
+//! A pattern is compiled once in the process and kept by its text
+//! ([`crate::pattern_store`]), so no write clears anything and the sites share
+//! what they have in common. The store is bounded (`PATTERNS_WEIGHT`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -33,6 +40,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::i18n::UiMessage;
+use crate::pattern_store::{Outcome, PatternStore};
 use crate::services::tile_edit::Problem;
 
 /// The most patterns `paths` or `paths_exclude` may hold.
@@ -45,6 +53,21 @@ pub const MAX_PATTERN_BYTES: usize = 255;
 /// on every page, so what is small to write must be small to run. One a person
 /// writes takes less than 16 KiB.
 const MAX_COMPILED_BYTES: usize = 128 * 1024;
+
+/// The most memory the kept patterns may take together, in bytes, as
+/// [`Glob::weight`] counts it: some 4,000 patterns with a `*` in the middle, or
+/// more than 100,000 that are one path or everything under one.
+const PATTERNS_WEIGHT: usize = 64 * 1024 * 1024;
+
+/// Every path pattern the process has judged or saved, by its text.
+static PATTERNS: LazyLock<PatternStore<Glob, GlobError>> =
+    LazyLock::new(|| PatternStore::new(PATTERNS_WEIGHT, Glob::weight));
+
+/// How long the patterns of one page may take to compile before the log says so.
+const SLOW_COMPILING: Duration = Duration::from_millis(50);
+
+/// How long a site's next [`SLOW_COMPILING`] warning waits.
+const SLOW_WARNING_EVERY: Duration = Duration::from_secs(600);
 
 /// Who sees the tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -97,6 +120,7 @@ pub struct PageFacts<'a> {
     authenticated: bool,
     roles: &'a [String],
     item_type: Option<&'a str>,
+    judging: Arc<Judging>,
 }
 
 impl<'a> PageFacts<'a> {
@@ -117,8 +141,78 @@ impl<'a> PageFacts<'a> {
             authenticated,
             roles,
             item_type,
+            judging: Arc::default(),
         }
     }
+
+    /// The same page, whose compiling is counted in `judging`.
+    pub fn counted_in(mut self, judging: &Arc<Judging>) -> Self {
+        self.judging = Arc::clone(judging);
+        self
+    }
+
+    /// Whether the page's path matches `pattern`, compiled now if the process
+    /// does not have it yet.
+    fn matches(&self, pattern: &str) -> std::result::Result<bool, GlobError> {
+        let compiled = PATTERNS.get(pattern).unwrap_or_else(|| {
+            let started = Instant::now();
+            let compiled = Glob::compile(pattern).map(Arc::new);
+            self.judging.add(started.elapsed());
+            PATTERNS.keep(pattern, compiled)
+        });
+        compiled.map(|glob| glob.matches(&self.path))
+    }
+}
+
+/// The patterns judging one page has compiled, and how long that took.
+#[derive(Debug, Default)]
+pub struct Judging {
+    patterns: AtomicUsize,
+    nanos: AtomicU64,
+}
+
+impl Judging {
+    fn add(&self, took: Duration) {
+        self.patterns.fetch_add(1, Ordering::Relaxed);
+        let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        self.nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// How many patterns were compiled.
+    pub fn patterns(&self) -> usize {
+        self.patterns.load(Ordering::Relaxed)
+    }
+
+    /// Say in the log when the page of `site` spent too long compiling.
+    pub fn report(&self, site: Uuid) {
+        static WARNED: LazyLock<parking_lot::Mutex<HashMap<Uuid, Instant>>> =
+            LazyLock::new(Default::default);
+        let took = Duration::from_nanos(self.nanos.load(Ordering::Relaxed));
+        // Asked first without the lock: nearly every page compiles nothing.
+        if took > SLOW_COMPILING && due(&mut WARNED.lock(), site, took, Instant::now()) {
+            tracing::warn!(
+                %site,
+                patterns = self.patterns(),
+                milliseconds = took.as_millis(),
+                "the path patterns of the site's tiles took long to compile for one page"
+            );
+        }
+    }
+}
+
+/// Whether a page of `site` that spent `took` compiling at `now` is worth a
+/// warning: more than [`SLOW_COMPILING`], and the site's first in
+/// [`SLOW_WARNING_EVERY`]. `warned` holds when each site last had one.
+fn due(warned: &mut HashMap<Uuid, Instant>, site: Uuid, took: Duration, now: Instant) -> bool {
+    if took <= SLOW_COMPILING {
+        return false;
+    }
+    warned.retain(|_, at| now.saturating_duration_since(*at) < SLOW_WARNING_EVERY);
+    if warned.contains_key(&site) {
+        return false;
+    }
+    warned.insert(site, now);
+    true
 }
 
 impl TileConditions {
@@ -139,14 +233,34 @@ impl TileConditions {
                 || page.item_type.is_some_and(|t| one_of(&self.item_types, t)))
             && (self.languages.is_empty() || one_of(&self.languages, page.language))
             && (self.paths.is_empty()
-                || self
-                    .paths
-                    .iter()
-                    .any(|p| Glob::compile(p).is_ok_and(|glob| glob.matches(&page.path))))
+                || self.paths.iter().any(|p| page.matches(p).unwrap_or(false)))
             && !self
                 .paths_exclude
                 .iter()
-                .any(|p| Glob::compile(p).map_or(true, |glob| glob.matches(&page.path)))
+                .any(|p| page.matches(p).unwrap_or(true))
+    }
+
+    /// Compile and keep the patterns of conditions just stored, so the next
+    /// page compiles none of them.
+    pub(crate) fn keep_patterns(&self) {
+        for pattern in self.paths.iter().chain(&self.paths_exclude) {
+            // One that does not compile is kept as one that does not.
+            let _ = PATTERNS.get_or_compile(pattern, Glob::compile);
+        }
+    }
+}
+
+/// The compiled patterns of conditions that may not be stored yet.
+#[derive(Debug, Default)]
+pub struct GivenPatterns(HashMap<String, Outcome<Glob, GlobError>>);
+
+impl GivenPatterns {
+    /// Keep them for the pages to come: called once the save they were
+    /// compiled for has committed.
+    pub fn keep(&self) {
+        for (pattern, compiled) in &self.0 {
+            let _ = PATTERNS.keep(pattern, compiled.clone());
+        }
     }
 }
 
@@ -158,8 +272,8 @@ pub struct GivenConditions {
     conditions: TileConditions,
     /// What is not of its shape.
     problems: Vec<Problem>,
-    /// The patterns that do not compile, with why.
-    unreadable: HashMap<String, GlobError>,
+    /// What each pattern compiled to, or why it does not.
+    patterns: Arc<GivenPatterns>,
 }
 
 impl GivenConditions {
@@ -168,17 +282,27 @@ impl GivenConditions {
     pub fn read(given: &Value) -> Self {
         let mut problems = Vec::new();
         let conditions = Self::shape(given, &mut problems);
-        let unreadable = [&conditions.paths, &conditions.paths_exclude]
+        let patterns = [&conditions.paths, &conditions.paths_exclude]
             .into_iter()
             .filter(|patterns| patterns.len() <= MAX_PATTERNS)
             .flatten()
-            .filter_map(|p| Glob::compile(p).err().map(|why| (p.clone(), why)))
+            .map(|p| {
+                let compiled = PATTERNS
+                    .get(p)
+                    .unwrap_or_else(|| Glob::compile(p).map(Arc::new));
+                (p.clone(), compiled)
+            })
             .collect();
         Self {
             conditions,
             problems,
-            unreadable,
+            patterns: Arc::new(GivenPatterns(patterns)),
         }
+    }
+
+    /// The patterns as they compiled, to keep once these conditions are stored.
+    pub fn patterns(&self) -> Arc<GivenPatterns> {
+        Arc::clone(&self.patterns)
     }
 
     /// The conditions for a placement on `site` (`None` for the network's),
@@ -283,7 +407,10 @@ impl GivenConditions {
                     .arg("max", MAX_PATTERNS.to_string())
             });
         }
-        new.find_map(|p| self.unreadable.get(p).map(|why| why.message(p)))
+        new.find_map(|p| {
+            let why = self.patterns.0.get(p)?.as_ref().err()?;
+            Some(why.message(p))
+        })
     }
 
     /// `given` as conditions, one condition at a time so that each that is not
@@ -403,11 +530,20 @@ impl GlobError {
     }
 }
 
-/// A compiled path pattern: one regular expression, anchored at both ends. The
-/// engine never goes back over what it read, so a match takes time in
-/// proportion to the path, whatever the pattern.
+/// A compiled path pattern.
 #[derive(Debug, Clone)]
-pub struct Glob(regex::Regex);
+pub struct Glob(Matcher);
+
+#[derive(Debug, Clone)]
+enum Matcher {
+    /// One path, or when `open` everything that starts as it does: a pattern
+    /// with nothing in it but a `**` at its end, as most are.
+    Plain { text: String, open: bool },
+    /// Any other: one regular expression, anchored at both ends. The engine
+    /// never goes back over what it read, so a match takes time in proportion
+    /// to the path, whatever the pattern.
+    Expression(regex::Regex),
+}
 
 impl Glob {
     /// Compile `pattern` (the grammar is in the [module docs](self)).
@@ -422,19 +558,57 @@ impl Glob {
         if pattern.len() > MAX_PATTERN_BYTES {
             return Err(GlobError::TooLong);
         }
+        if let Some((text, open)) = plain(pattern) {
+            return Ok(Self(Matcher::Plain { text, open }));
+        }
         regex::RegexBuilder::new(&expression(pattern)?)
             .size_limit(MAX_COMPILED_BYTES)
             // One brace is one level, so a pattern of nothing else is read.
             .nest_limit(MAX_PATTERN_BYTES as u32 * 2)
             .build()
-            .map(Self)
+            .map(|expression| Self(Matcher::Expression(expression)))
             .map_err(|_| GlobError::TooLarge)
     }
 
     /// Whether the whole of `path`, percent decoded, matches.
     pub fn matches(&self, path: &str) -> bool {
-        self.0.is_match(path)
+        match &self.0 {
+            Matcher::Plain { text, open: true } => path.starts_with(text.as_str()),
+            Matcher::Plain { text, open: false } => path == text,
+            Matcher::Expression(expression) => expression.is_match(path),
+        }
     }
+
+    /// The memory `pattern` takes once compiled and used, in bytes, and rather
+    /// more than less: as measured, an expression takes 6 KiB, up to 350 bytes
+    /// for a character and up to 2 KiB for a `*` or a `?`.
+    fn weight(pattern: &str) -> usize {
+        if plain(pattern).is_some() {
+            return 256 + 2 * pattern.len();
+        }
+        let wild = pattern.bytes().filter(|b| matches!(b, b'*' | b'?')).count();
+        8 * 1024 + 400 * pattern.len() + 2200 * wild
+    }
+}
+
+/// The text `pattern` stands for, and whether a `**` ends it, when it holds no
+/// other syntax.
+pub(crate) fn plain(pattern: &str) -> Option<(String, bool)> {
+    let mut text = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => text.push(chars.next()?),
+            '*' => {
+                let rest = chars.as_str();
+                let deep = !rest.is_empty() && rest.chars().all(|c| c == '*');
+                return deep.then_some((text, true));
+            }
+            '?' | '{' | '}' | '[' | ']' => return None,
+            c => text.push(c),
+        }
+    }
+    Some((text, false))
 }
 
 /// The regular expression of `pattern`.
@@ -648,6 +822,69 @@ mod tests {
         assert!(!holds("/A", "/%2541"));
         // Not text at all: still a path, that a pattern can keep a tile off.
         assert!(holds("/x*", "/x%FF"));
+    }
+
+    #[test]
+    fn a_page_drawn_again_compiles_nothing() {
+        let roles = Vec::new();
+        let own = Uuid::now_v7().simple().to_string();
+        let conditions = TileConditions {
+            paths: vec![format!("/{own}/*/x"), format!("/{own}/{{")],
+            paths_exclude: vec![format!("/{own}/b/**")],
+            ..Default::default()
+        };
+        let draw = |conditions: &TileConditions| {
+            let judging = Arc::default();
+            let path = format!("/{own}/a/x");
+            let page = PageFacts::new(&path, "en", false, &roles, None).counted_in(&judging);
+            (conditions.hold(&page), judging.patterns())
+        };
+        // The second pattern of `paths` is not reached.
+        assert_eq!(draw(&conditions), (true, 2));
+        assert_eq!(draw(&conditions), (true, 0));
+        // Another placement, of any site, with a pattern of the first.
+        let other = TileConditions {
+            paths: conditions.paths[..1].to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(draw(&other), (true, 0));
+        // One that does not compile is tried once.
+        let broken = TileConditions {
+            paths: conditions.paths[1..].to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(draw(&broken), (false, 1));
+        assert_eq!(draw(&broken), (false, 0));
+        assert!(PATTERNS.weight() <= PATTERNS_WEIGHT);
+    }
+
+    #[test]
+    fn what_a_save_compiled_is_kept_once_it_is_stored() {
+        let roles = Vec::new();
+        let own = Uuid::now_v7().simple().to_string();
+        let given = GivenConditions::read(&json!({ "paths": [format!("/{own}/?")] }));
+        assert!(PATTERNS.get(&format!("/{own}/?")).is_none());
+        given.patterns().keep();
+        let judging = Arc::default();
+        let path = format!("/{own}/x");
+        let page = PageFacts::new(&path, "en", false, &roles, None).counted_in(&judging);
+        assert!(given.conditions.hold(&page));
+        assert_eq!(judging.patterns(), 0);
+    }
+
+    #[test]
+    fn a_site_is_warned_of_slow_compiling_once_in_a_while() {
+        let mut warned = HashMap::new();
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let (long, now) = (SLOW_COMPILING + Duration::from_nanos(1), Instant::now());
+        assert!(!due(&mut warned, one, SLOW_COMPILING, now));
+        assert!(due(&mut warned, one, long, now));
+        assert!(!due(&mut warned, one, long, now + SLOW_WARNING_EVERY / 2));
+        assert!(due(&mut warned, other, long, now + SLOW_WARNING_EVERY / 2));
+        assert!(due(&mut warned, one, long, now + SLOW_WARNING_EVERY));
+        // A site that has been quiet since is not remembered.
+        assert!(due(&mut warned, one, long, now + SLOW_WARNING_EVERY * 9));
+        assert_eq!(warned.len(), 1);
     }
 
     #[test]

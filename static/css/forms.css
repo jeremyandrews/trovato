@@ -119,6 +119,14 @@
     background: var(--primary-darker, var(--gray-900));
 }
 
+/* One that destroys looks like it: this sheet comes after, or outranks, the
+   button styles of the page it is on. */
+.form-submit.button--danger,
+.form-submit.button--danger:hover {
+    background: var(--danger);
+    color: var(--danger-text, var(--on-danger, white));
+}
+
 .fieldset {
     border: 1px solid var(--gray-200);
     border-radius: 0.5rem;

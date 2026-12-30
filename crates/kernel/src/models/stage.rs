@@ -564,10 +564,10 @@ impl Stage {
     /// original, which is counted.
     pub async fn reference_counts(pool: &PgPool, id: Uuid) -> Result<StageReferences> {
         let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
-            "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind <> 8), \
+            "SELECT (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind NOT IN (6, 8)), \
                     (SELECT COUNT(*) FROM url_alias WHERE stage_id = $1), \
                     (SELECT COUNT(*) FROM menu_link WHERE stage_id = $1), \
-                    (SELECT COUNT(*) FROM tile WHERE stage_id = $1), \
+                    (SELECT COUNT(*) FROM item WHERE stage_id = $1 AND kind = 6), \
                     (SELECT COUNT(*) FROM stage_item_revision WHERE stage_id = $1)",
         )
         .bind(id)

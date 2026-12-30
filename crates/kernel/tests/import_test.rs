@@ -1117,14 +1117,9 @@ fn an_imported_tile_keeps_its_id_and_dates_and_reruns_unchanged() {
 
         let report = run(app, &lines, false).await.expect("imports");
         assert_eq!(report.of("tile").created, 1);
-        let (created, changed, body): (i64, i64, serde_json::Value) =
-            sqlx::query_as("SELECT created, changed, config FROM tile WHERE id = $1")
-                .bind(tile)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
-        assert_eq!((created, changed), (Y2014, Y2015));
-        assert_eq!(body["body"], "<p>Imported tile</p>");
+        let stored = common::tiles::by_id(&app.db, tile).await.unwrap();
+        assert_eq!((stored.created, stored.changed), (Y2014, Y2015));
+        assert_eq!(stored.config["body"], "<p>Imported tile</p>");
         assert_eq!(run(app, &lines, false).await.unwrap().changes(), 0);
 
         lines[0]["label"] = json!("B167 tile, renamed");
@@ -1192,12 +1187,8 @@ fn an_imported_language_switcher_keeps_its_languages() {
         let lines = [line(json!(["en", "it"]))];
         let report = run(app, &lines, false).await.expect("imports");
         assert_eq!(report.of("tile").created, 1);
-        let config: serde_json::Value = sqlx::query_scalar("SELECT config FROM tile WHERE id = $1")
-            .bind(tile)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
-        assert_eq!(config, json!({"languages": ["en", "it"]}));
+        let stored = common::tiles::by_id(&app.db, tile).await.unwrap();
+        assert_eq!(stored.config, json!({"languages": ["en", "it"]}));
         assert_eq!(run(app, &lines, false).await.unwrap().changes(), 0);
     });
 }
