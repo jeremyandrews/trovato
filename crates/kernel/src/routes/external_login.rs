@@ -2,12 +2,12 @@
 use super::linked_accounts;
 use crate::external_identity as protocol;
 
+use crate::routes::routing::get;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Router,
     extract::{Path, Query, State},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use protocol::{Endpoints, Identity, Provider};

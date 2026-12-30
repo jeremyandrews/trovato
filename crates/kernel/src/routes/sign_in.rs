@@ -29,11 +29,11 @@
 //! `tap_user_login`) and `auth.login_succeeded` sent only once the session
 //! exists.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Form as Posted, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::get;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

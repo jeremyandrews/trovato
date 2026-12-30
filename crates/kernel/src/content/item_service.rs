@@ -1503,6 +1503,20 @@ impl ItemService {
         + Sync,
         user: &UserContext,
     ) -> Vec<TapResult> {
+        crate::shallow::shallow(self.dispatch_write_tap_for_boxed(written, tap, input_for, user))
+            .await
+    }
+
+    /// `dispatch_write_tap_for`'s body, boxed by it (`crate::shallow`).
+    async fn dispatch_write_tap_for_boxed<'a>(
+        &self,
+        written: Option<Uuid>,
+        tap: &str,
+        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
+        + Send
+        + Sync,
+        user: &UserContext,
+    ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
         if dispatcher.registry().get_handlers(tap).is_empty() {
             return Vec::new();
@@ -6185,7 +6199,22 @@ impl ItemService {
         Ok(())
     }
 
-    async fn gather_access_facts(
+    fn gather_access_facts<'a>(
+        &'a self,
+        item: &'a Item,
+        operation: &'a str,
+        user: &'a UserContext,
+        groups: Option<&'a GroupPrefetch>,
+        stages: Option<&'a StageView>,
+        through: Option<&'a ViewedThrough>,
+    ) -> crate::shallow::Shallow<'a, Result<crate::access::AccessFacts>> {
+        crate::shallow::shallow(
+            self.gather_access_facts_boxed(item, operation, user, groups, stages, through),
+        )
+    }
+
+    /// `gather_access_facts`'s body, boxed by it (`crate::shallow`).
+    async fn gather_access_facts_boxed(
         &self,
         item: &Item,
         operation: &str,

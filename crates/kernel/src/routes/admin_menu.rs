@@ -21,9 +21,9 @@
 //! with `administer site menus`), and the network's or the single site's with
 //! `administer menus`. A link or a menu of anywhere else is not found.
 
+use crate::routes::routing::get;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;

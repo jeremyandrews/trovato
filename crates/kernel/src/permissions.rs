@@ -212,6 +212,11 @@ impl PermissionService {
     }
 
     async fn load_access(&self, account: Option<Uuid>) -> Result<UserAccess> {
+        crate::shallow::shallow(self.load_access_boxed(account)).await
+    }
+
+    /// `load_access`'s body, boxed by it (`crate::shallow`).
+    async fn load_access_boxed(&self, account: Option<Uuid>) -> Result<UserAccess> {
         let key = (crate::tenant_scope::tenant(), account);
         let on_site = self.site_assignments(account).await?;
         let mut permissions = self.load_permissions(account).await?;

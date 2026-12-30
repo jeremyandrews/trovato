@@ -11,13 +11,13 @@
 //! only in the create response: the JSON answer, or the page answering that
 //! post, which shows it once and is never cached.
 
+use crate::routes::routing::get;
 use axum::http::header;
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::get,
 };
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};

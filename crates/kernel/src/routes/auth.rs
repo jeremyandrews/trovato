@@ -1,9 +1,9 @@
 //! Authentication routes (login, logout, registration, email verification).
 
+use crate::routes::routing::{get, post};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use tower_sessions::Session;

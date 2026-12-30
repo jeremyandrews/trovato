@@ -1,0 +1,72 @@
+//! `get` and `post` as in [`axum::routing`], for every handler type at once.
+//!
+//! axum makes a handler a service through several generic layers, and compiles
+//! all of them again for each handler's own type. These two erase the type
+//! first, so the layers are compiled once: with about 550 routes that is time
+//! the whole build waits for (docs/testing-ci.md, "What the kernel library
+//! costs to compile"). They serve requests as axum's do, through one more
+//! pointer. A method chained on the result (`get(a).post(b)`) is axum's own, and
+//! works as always.
+
+use std::sync::Arc;
+
+use axum::extract::Request;
+use axum::handler::Handler;
+use axum::response::Response;
+use axum::routing::MethodRouter;
+
+use crate::shallow::Shallow;
+
+/// What axum's own handlers, every `async fn` and closure, answer with.
+type Answer = Shallow<'static, Response>;
+
+/// A handler whose type no longer names the function behind it.
+struct Erased<S>(Arc<dyn Fn(Request, S) -> Answer + Send + Sync>);
+
+impl<S> Clone for Erased<S> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+/// Marks [`Erased`]'s implementation apart from axum's, which are for functions.
+struct ByErasure;
+
+impl<S: Send + Sync + 'static> Handler<ByErasure, S> for Erased<S> {
+    type Future = Answer;
+
+    fn call(self, request: Request, state: S) -> Answer {
+        (self.0)(request, state)
+    }
+}
+
+fn erase<H, T, S>(handler: H) -> Erased<S>
+where
+    H: Handler<T, S, Future = Answer>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    Erased(Arc::new(move |request, state| {
+        handler.clone().call(request, state)
+    }))
+}
+
+/// [`axum::routing::get`].
+pub fn get<H, T, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S, Future = Answer>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    axum::routing::get(erase(handler))
+}
+
+/// [`axum::routing::post`].
+pub fn post<H, T, S>(handler: H) -> MethodRouter<S>
+where
+    H: Handler<T, S, Future = Answer>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    axum::routing::post(erase(handler))
+}

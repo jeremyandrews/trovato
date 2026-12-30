@@ -17,9 +17,9 @@
 //! every entry by its key, so none of them, and no template, names a kind
 //! of entry.
 
+use crate::routes::routing::{get, post};
 use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;

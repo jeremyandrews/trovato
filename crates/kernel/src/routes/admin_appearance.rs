@@ -7,11 +7,11 @@
 //! Every route takes `administer themes`; the form goes through `FormService`.
 
 use super::flash;
+use crate::routes::routing::get;
 use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;

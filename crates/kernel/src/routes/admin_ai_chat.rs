@@ -3,9 +3,9 @@
 //! The configuration form goes through `FormService` (B83c).
 
 use super::flash;
+use crate::routes::routing::get;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use tower_sessions::Session;
 

@@ -8,10 +8,10 @@
 //! `admin_theme_images`' form, drawn here and posted to its own route.
 
 use crate::content::submission::PostedForm;
+use crate::routes::routing::{get, post};
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

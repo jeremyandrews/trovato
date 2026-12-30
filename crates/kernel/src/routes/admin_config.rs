@@ -7,9 +7,9 @@
 //! Every form on the page is built and checked through `FormService`.
 
 use super::flash;
+use crate::routes::routing::{get, post};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 

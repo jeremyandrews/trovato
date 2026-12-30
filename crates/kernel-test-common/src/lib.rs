@@ -138,7 +138,10 @@ pub fn shared_runtime_handle() -> tokio::runtime::Handle {
 /// awaited, including while a failing assert unwinds — which is the point:
 /// teardown written at the bottom of a test body is teardown that is skipped on
 /// exactly the run where it mattered.
-pub fn run_test<F: std::future::Future<Output = ()> + Send>(f: F) {
+///
+/// `f` need not be `Send`: it is polled on the calling thread alone, and asking
+/// made rustc check the whole future of every test for nothing (B575cc).
+pub fn run_test<F: std::future::Future<Output = ()>>(f: F) {
     // Every test client reaches for the process default TLS provider; a test that
     // builds one before any app has started would panic with "No provider set".
     trovato_kernel::tls::install_crypto_provider();

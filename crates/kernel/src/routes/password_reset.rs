@@ -16,10 +16,10 @@
 //! `user_password_reset_request` and `user_password_reset`, are built and
 //! checked through the forms pipeline.
 
+use crate::routes::routing::get;
 use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use tower_sessions::Session;

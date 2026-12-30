@@ -16,11 +16,11 @@
 //! the existing `routes::sign_in::sign_in`, so `session.cycle_id()` fires
 //! after the auth-state change with no new code on that seam (AC-2).
 
+use crate::routes::routing::post;
 use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::post;
 use serde::Deserialize;
 use tower_sessions::Session;
 use tracing::{info, warn};

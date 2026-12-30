@@ -24,9 +24,9 @@
 //! ones. The form's job is to say what happened in a sentence rather than a
 //! constraint violation.
 
+use crate::routes::routing::get;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;

@@ -16,9 +16,9 @@
 use super::flash;
 use std::collections::HashMap;
 
+use crate::routes::routing::get;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Serialize;

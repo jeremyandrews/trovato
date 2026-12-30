@@ -14,10 +14,10 @@
 //! - `GET /admin/search?q=`: the registry pages matching the query.
 
 use super::flash;
+use crate::routes::routing::{get, post};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;

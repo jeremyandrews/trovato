@@ -2,12 +2,12 @@
 //!
 //! Provides endpoints for viewing, creating, editing, and deleting content items.
 
+use crate::routes::routing::{get, post};
 use axum::{
     Extension, Form, Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;

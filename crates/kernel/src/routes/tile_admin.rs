@@ -10,9 +10,9 @@
 //! Every form here (add, edit, delete) is built and checked through
 //! `FormService` (`routes::admin_form`).
 
+use crate::routes::routing::get;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use tower_sessions::Session;
 use uuid::Uuid;

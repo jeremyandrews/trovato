@@ -6,9 +6,9 @@
 //! confirmation, and the search settings page's forms.
 
 use super::flash;
+use crate::routes::routing::{get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use tower_sessions::Session;
 use uuid::Uuid;

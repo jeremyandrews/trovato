@@ -12,12 +12,12 @@
 //! address names the new version and a page cached with the old one is
 //! redirected to it.
 
+use crate::routes::routing::get;
 use axum::Form as PostedBody;
 use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use serde::Serialize;
 use tower_sessions::Session;
 use uuid::Uuid;

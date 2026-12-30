@@ -4,9 +4,9 @@
 //! (`routes::admin_form`): the category form, the tag form, and the
 //! confirmations that delete a category or a tag.
 
+use crate::routes::routing::get;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form as PostedBody, Router};
 use tower_sessions::Session;
 

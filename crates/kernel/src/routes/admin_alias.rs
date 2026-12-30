@@ -4,9 +4,9 @@
 //! (`routes::admin_form`): the add and edit form, and the confirmation that
 //! deletes an alias.
 
+use crate::routes::routing::get;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form as PostedBody, Router};
 use serde::Serialize;
 use tower_sessions::Session;

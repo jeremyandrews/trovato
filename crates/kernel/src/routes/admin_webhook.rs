@@ -16,9 +16,9 @@
 //! and shown once, on the page after an add or a rotation, through the
 //! session. It is never rendered again, logged or audited.
 
+use crate::routes::routing::get;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form as PostedBody, Router};
 use rand::RngCore;
 use serde::Serialize;

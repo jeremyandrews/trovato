@@ -21,9 +21,9 @@
 //! a path nothing serves does. Every form goes through the forms pipeline,
 //! which checks its token.
 
+use crate::routes::routing::{get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;

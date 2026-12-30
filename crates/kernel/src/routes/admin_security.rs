@@ -7,9 +7,9 @@
 //! (`audit::SecurityEventKind::PasswordPolicyChanged`) with the policy
 //! either side.
 
+use crate::routes::routing::get;
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use tower_sessions::Session;
 

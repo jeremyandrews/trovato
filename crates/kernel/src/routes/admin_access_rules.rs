@@ -5,9 +5,9 @@
 //! `administer access rules`; every form goes through `FormService`.
 
 use super::flash;
+use crate::routes::routing::get;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;

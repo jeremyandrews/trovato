@@ -61,10 +61,10 @@
 //! A site with no active administrator cannot be administered back into having one.
 //! The refusal is explicit, and audited.
 
+use crate::routes::routing::{get, post};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde::Deserialize;
 use tower_sessions::Session;

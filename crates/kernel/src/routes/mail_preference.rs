@@ -22,10 +22,10 @@
 //! Resubscribing is the opposite: a signed-in member's choice on their
 //! profile page, a CSRF-protected form like every other account change.
 
+use crate::routes::routing::{get, post};
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 
