@@ -1632,3 +1632,112 @@ mod tap_log {
             .collect()
     }
 }
+
+/// Run the kernel's migrations, those before `limit` alone when given one, as
+/// `trovato migrate` does: on a connection of its own.
+async fn migrate(db: &PgPool, limit: Option<i64>) -> Result<(), sqlx::migrate::MigrateError> {
+    let dir = common::project_root().join("crates/kernel/migrations");
+    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path()).await?;
+    if let Some(limit) = limit {
+        let before = migrator.migrations.iter().filter(|m| m.version < limit);
+        migrator.migrations = before.cloned().collect();
+    }
+    let own = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.connect_options()).clone())
+        .await?;
+    let done = migrator.run(&own).await;
+    own.close().await;
+    done
+}
+
+/// The upgrade itself: it stops at a type of the name `profile`, the network's
+/// or a site's, and says so; the script `UPGRADING.md` names renames it, with its
+/// items; and then the upgrade goes on and makes a profile for the accounts there
+/// are.
+#[test]
+fn the_upgrade_makes_the_profiles_once_the_name_is_free() {
+    run_test(async {
+        let version: i64 =
+            std::fs::read_dir(common::project_root().join("crates/kernel/migrations"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .find(|name| name.ends_with("_profile_items_type_and_rules.sql"))
+                .and_then(|name| name.split_once('_')?.0.parse().ok())
+                .expect("the migration");
+        for (label, taken) in [
+            (
+                "bg11p14_net",
+                "INSERT INTO item_type (type, label, plugin, settings, kind) \
+                 VALUES ('profile', 'Our people', 'core', '{\"fields\": []}', 'content')",
+            ),
+            (
+                "bg11p14_site",
+                "INSERT INTO site_item_type (tenant_id, type, label, settings) \
+                 SELECT id, 'profile', 'Our people', '{\"fields\": []}' FROM tenant LIMIT 1",
+            ),
+        ] {
+            let scratch = trovato_test_utils::ScratchDb::create(label).await;
+            let db = scratch.pool();
+            migrate(db, Some(version)).await.expect("the kernel before");
+            let (account, item) = (Uuid::now_v7(), Uuid::now_v7());
+            sqlx::query(
+                "INSERT INTO users (id, name, pass, mail, status) \
+                 VALUES ($1, 'before', '', 'before@example.com', 1)",
+            )
+            .bind(account)
+            .execute(db)
+            .await
+            .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(taken))
+                .execute(db)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO item (id, type, title, status, author_id, created, changed, \
+                 stage_id, fields) VALUES ($1, 'profile', 'Kept', 1, $2, 1, 1, $3, '{}')",
+            )
+            .bind(item)
+            .bind(account)
+            .bind(LIVE_STAGE_ID)
+            .execute(db)
+            .await
+            .unwrap();
+            let e = migrate(db, None).await.expect_err("the upgrade stops");
+            let told = format!("{:#}", anyhow::Error::from(e));
+            assert!(told.contains("UPGRADING.md"), "{label}: {told}");
+            assert!(told.contains("`profile`"), "{label}: {told}");
+
+            let script = "scripts/upgrade/rename-translation-type.sql";
+            let mut cure = std::fs::read_to_string(common::project_root().join(script)).unwrap();
+            let site: String = sqlx::query_scalar("SELECT machine_name FROM tenant LIMIT 1")
+                .fetch_one(db)
+                .await
+                .unwrap();
+            let of = if label == "bg11p14_site" { &*site } else { "" };
+            for (line, now) in [
+                ("rename.old = 'translation';", "rename.old = 'profile';"),
+                (
+                    "rename.new = 'article_translation';",
+                    "rename.new = 'people';",
+                ),
+                ("rename.site = '';", &format!("rename.site = '{of}';")),
+            ] {
+                assert!(cure.contains(line), "{line}");
+                cure = cure.replace(line, now);
+            }
+            sqlx::raw_sql(sqlx::AssertSqlSafe(cure))
+                .execute(db)
+                .await
+                .expect("rename the type");
+            migrate(db, None).await.expect("the upgrade goes on");
+            let kept: (String, i16) = sqlx::query_as("SELECT type, kind FROM item WHERE id = $1")
+                .bind(item)
+                .fetch_one(db)
+                .await
+                .unwrap();
+            assert_eq!(kept, ("people".to_string(), 0), "{label}: its items");
+            one_profile(db, account, label).await;
+        }
+    });
+}

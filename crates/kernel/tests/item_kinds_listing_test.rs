@@ -1934,8 +1934,9 @@ fn the_autocomplete_suggests_content_unless_a_field_targets_another_kind() {
                     // `access media overview` browses media, as the
                     // administrator does; seeing one used is not browsing.
                     ("media", "an author" | "an administrator") => live(kind),
-                    // A translation is suggested to nobody: its original is.
-                    ("translation", _) => Vec::new(),
+                    // A translation is suggested to nobody: its original is. Nor is
+                    // a profile, which no field refers to: its account is one.
+                    ("translation" | "profile", _) => Vec::new(),
                     // The Kind step opens the rest to the administrator alone.
                     (_, "an administrator") => live(kind),
                     _ => Vec::new(),
@@ -2303,6 +2304,15 @@ fn a_profiles_and_a_tags_item_address_redirect_to_their_pages() {
             );
             for (who, cookies) in [("a visitor", ""), ("its author", author_cookies.as_str())] {
                 let (status, location, _) = answer(app, cookies, &from).await;
+                if who == "its author" && *to == profile_page {
+                    // Their own profile is at their own page.
+                    assert_eq!(
+                        (status, location.as_str()),
+                        (StatusCode::MOVED_PERMANENTLY, to.as_str()),
+                        "{who}"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     (status, location.as_str()),
                     (StatusCode::NOT_FOUND, ""),

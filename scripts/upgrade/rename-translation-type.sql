@@ -2,15 +2,20 @@
 -- to the release that adds the kernel's own type of that name, or where that
 -- upgrade has stopped. UPGRADING.md, "Translations get an item type named
 -- `translation`", says when and what to do after. Works on 0.107.0 and later.
+-- It does the same for a type `profile`, the kernel's own from the release after:
+-- UPGRADING.md, "Every account has a profile item".
 --
--- Put the new name, and the site, in the two SET LOCAL lines of a copy, and run
--- the copy once for each type to rename:
+-- Put the old name, the new one and the site in the three SET LOCAL lines of a
+-- copy, and run the copy once for each type to rename:
 --
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql
 --
 -- It is one transaction: it does all of it or nothing. `translation_items_test`
--- runs it.
+-- and
+-- `profile_items_test` run it.
 BEGIN;
+-- The name the type has: `translation` or `profile`.
+SET LOCAL rename.old = 'translation';
 -- The type's new machine name: lower case letters, digits and underscores, at
 -- most 32 characters, not in use. And whose type it is: '' for the network's,
 -- or the machine name of the site.
@@ -19,13 +24,16 @@ SET LOCAL rename.site = '';
 
 DO $$
 DECLARE
-    old  CONSTANT TEXT := 'translation';
+    old  CONSTANT TEXT := current_setting('rename.old');
     new  CONSTANT TEXT := current_setting('rename.new');
     of   CONSTANT TEXT := current_setting('rename.site');
     site UUID;  -- NULL: the network's type, so every site's rows
     n    BIGINT;
 BEGIN
-    IF new !~ '^[a-z][a-z0-9_]{0,31}$' OR new IN ('any', 'own', 'content', 'comment', 'menu_link', old) THEN
+    IF old NOT IN ('translation', 'profile') THEN
+        RAISE EXCEPTION 'this renames a type named "translation" or "profile", not "%"', old;
+    END IF;
+    IF new !~ '^[a-z][a-z0-9_]{0,31}$' OR new IN ('any', 'own', 'content', 'comment', 'menu_link', 'translation', 'profile', old) THEN
         RAISE EXCEPTION 'choose another name than "%"', new;
     END IF;
     IF of <> '' THEN

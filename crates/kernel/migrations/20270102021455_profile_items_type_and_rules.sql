@@ -8,8 +8,8 @@
 --
 -- What this file does:
 --
---   1. Stops the upgrade when the site has a type that would be in the way.
---      Nothing is changed then, and the release before this still runs.
+--   1. Stops the upgrade when the site has a type that would be in the way,
+--      with nothing of this file done.
 --   2. Makes the one type of the kind, `profile`, and keeps it the only one.
 --   3. `create_profiles`, the one function that writes a profile, and
 --      `profiles_for_accounts`, which calls it for the accounts there are. The
@@ -33,14 +33,12 @@ BEGIN
     SELECT string_agg(format('%s (kind %s)', type, kind), ', ' ORDER BY type) INTO taken
     FROM item_type WHERE type = 'profile' OR kind = 'profile';
     IF taken IS NOT NULL THEN
-        RAISE EXCEPTION 'the item type `profile` and the kind of that name are the kernel''s own from this release, and this site has: %', taken
-            USING HINT = 'UPGRADING.md, "Every account has a profile item", says how to rename such a type. Nothing was changed.';
+        RAISE EXCEPTION 'the item type `profile` and the kind of that name are the kernel''s own from this release, and this site has: %. UPGRADING.md, "Every account has a profile item", says how to rename it', taken;
     END IF;
     SELECT string_agg(tenant_id::text, ', ' ORDER BY tenant_id) INTO taken
     FROM site_item_type WHERE type = 'profile';
     IF taken IS NOT NULL THEN
-        RAISE EXCEPTION 'the item type `profile` is the kernel''s own from this release, and these sites have a type of that name: %', taken
-            USING HINT = 'UPGRADING.md, "Every account has a profile item", says how to rename such a type. Nothing was changed.';
+        RAISE EXCEPTION 'the item type `profile` is the kernel''s own from this release, and these sites have a type of that name: %. UPGRADING.md, "Every account has a profile item", says how to rename it', taken;
     END IF;
 END;
 $$;

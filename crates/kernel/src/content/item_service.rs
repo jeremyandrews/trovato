@@ -9090,7 +9090,13 @@ impl ItemService {
             .map_err(RevisionAccess::Failed)?
             // A translation's history is its original's to open
             // (`Self::load_translation_history`).
-            .filter(|item| item.kind != crate::content::kind::TRANSLATION_CODE)
+            // And a profile has no screen of items.
+            .filter(|item| {
+                !matches!(
+                    item.kind,
+                    PROFILE_CODE | crate::content::kind::TRANSLATION_CODE
+                )
+            })
             .ok_or(RevisionAccess::NotFound)?;
         if !self
             .check_access(&item, "view", user)

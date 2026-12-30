@@ -9,40 +9,44 @@ is you **before** you upgrade.
 
 ## Every account has a profile item
 
-**Who this affects:** every site. No downtime is needed: servers of the previous
-release keep working while the new one migrates the database.
+**Who this affects:** every site. This change needs no downtime of its own: servers of
+the previous release keep working while the new one migrates the database.
 
 **What changed:** each person's account has one profile, an item that holds what they
 say about themselves and how they want to be told of things. The upgrade makes one for
 every account there is, 10,000 at a time, and the kernel makes and deletes it with the
 account from then on. No page shows its fields yet.
 
-**The name `profile` is taken from this release on.** An item type of a site's own with
-that name, or of the kind `profile`, stops the upgrade before anything is changed, and
-the previous release keeps running. This finds one, and no row means there is nothing
-to do:
+**Check before you upgrade, on the release you run now.** The name `profile` is taken
+from this release on, and the upgrade stops at an item type of a site's own with that
+name. The migrations before it are already in the database then, and the new release
+does not start until the rest have run. This finds such a type:
 
 ```sql
-SELECT type, kind, NULL::uuid AS site FROM item_type
-WHERE type = 'profile' OR kind = 'profile'
+SELECT 'network' AS owner, type, label FROM item_type WHERE type = 'profile'
 UNION ALL
-SELECT type, NULL, tenant_id FROM site_item_type WHERE type = 'profile';
+SELECT t.machine_name, s.type, s.label FROM site_item_type s
+JOIN tenant t ON t.id = s.tenant_id WHERE s.type = 'profile';
 ```
 
-A plugin that declares the type has to give it another name in a release of its own. For
-a type made in the admin, make a type with another name and the same fields, move
-its items there with a config export and import, and delete the old one.
+When this prints nothing, you have nothing to do. Otherwise rename the type with the
+script that renames a type `translation`, as [below](#renaming-the-type) in every step,
+with `profile` for `translation`: put `profile` in the first `SET LOCAL` line of
+[`rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql), and look
+for `"profile"` in what still names the type. If the upgrade has already stopped, do it
+then and run `trovato migrate` again.
 
-**After the last server of the previous release has stopped**, run this once. An
-account such a server made during the upgrade has no profile until its person opens
-their profile page, and this makes it at once. Running it again does nothing:
+**Nothing is left for you to do after it.** An account that a server of the previous
+release made during the upgrade gets its profile when its person opens their profile
+page. To have them all at once, after the last such server has stopped, this makes the
+missing ones and may be run again at any time:
 
 ```sql
 CALL profiles_for_accounts(10000);
 ```
 
-**If the upgrade stops while it builds the index** `idx_item_profile_author`, run
-`DROP INDEX CONCURRENTLY IF EXISTS idx_item_profile_author;` and start it again.
+**If the upgrade is stopped while it builds the index** `idx_item_profile_author`, do
+as for any index of an upgrade: [Upgrades](docs/deployment/upgrades.md) says how.
 
 ## Stored translations of media items and tiles show on the site
 
@@ -788,7 +792,7 @@ their translations and their addresses are kept.
 1. Back up the database. Where the site has many items of the type, choose a quiet
    hour: each of them is written once, and searched anew.
 2. Take [`scripts/upgrade/rename-translation-type.sql`](scripts/upgrade/rename-translation-type.sql)
-   from the new release, put the new name and the site in its two `SET LOCAL`
+   from the new release, put the new name and the site in its `SET LOCAL`
    lines, and run it, once for each line the query above printed:
    `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f rename-translation-type.sql`. It is
    one transaction, and also renames what else holds the type's name: its unique
