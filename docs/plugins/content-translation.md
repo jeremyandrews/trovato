@@ -38,6 +38,31 @@ There are no settings. The languages you can translate into are the ones at
   that is the same in every language now, stay in the old version, and the list
   names those fields.
 
+### Drafts and review
+
+**A type without moderation.** The form has a box, **Published**. Leave it ticked and
+saving publishes, as ever. Without it the words are saved as a draft: visitors keep
+what is on the site, which is the original while the language was never published. The
+form shows the draft the next time, and says that it waits.
+
+**A type with moderation.** The form has the states of the type's workflow in place of
+the box, as the item's own form has. A translator who may not publish saves a draft,
+and an editor publishes it. Each language goes by itself: a draft in Italian waits
+beside the published Italian words, and touches neither the original nor another
+language. **Moderated content** (`/admin/content/moderated`) lists the translations
+that wait beside the items, with the language, and leads to the words. **Remove this
+translation** is there for who may archive.
+
+A translator needs `use editorial transition create_new_draft` (or the like of your
+own workflow) besides `translate content`.
+
+When somebody saved a draft while your form was open, a first one too, saving says so
+and shows your words again. Compare them with the draft first: saving once more goes
+over it, and the draft stays in the versions. It says so too when somebody took the
+translation off the site meanwhile.
+
+### When the original changes
+
 When the words of the original change after a translation was saved, the screens of
 that language say so and name what changed. Bring the translation up to date, or, if
 it still fits, save it as it is: the note goes away. A change that needs no
@@ -69,7 +94,9 @@ to the plugins (`tap_item_update`), as a save on the screen is; one it leaves as
 it was is not.
 
 A translation that was removed is exported too, with `status: 0`, and imported as
-one that is not shown. A file without a `status` is shown.
+one that is not shown. A file without a `status` is shown. A draft that waits beside
+published words is not exported. An import on a type with moderation is refused while
+such a draft waits; on another type it leaves the draft waiting.
 
 ## What a translation holds
 
@@ -102,7 +129,8 @@ when the account of its translator is erased.
 ## Permissions
 
 - `translate content`: open the translate screens, and save or remove a
-  translation of any item you may view, read the versions of its translations, and go
+  translation of any item you may view (on a type with moderation, by the
+  transitions of its workflow that you may use), read the versions of its translations, and go
   back to one.
 - Who may edit an item may read and go back in its translations too.
 - Who may delete an item may delete a translation of it for good.

@@ -1,6 +1,6 @@
-//! The operations on the history of one language of an item: going back to a
-//! version of it, and deleting the language for good. Both name the item that is
-//! translated and the language, never the translation's own id
+//! The operations on one language of an item: saving its words, taking it off
+//! the site, going back to a version of it, and deleting it for good. Each names
+//! the item that is translated and the language, never the translation's own id
 //! (`docs/design/translations-as-items.md`).
 
 use schemars::JsonSchema;
@@ -11,14 +11,20 @@ use super::builtin::{internal, item_error};
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
+use crate::content::moderation::Request;
 use crate::content::revision_compare::field_labels;
+use crate::content::translation_drafts::{DraftUnseen, Seen};
 use crate::content::translation_history::{
     TranslationDeleted, TranslationDeletion, TranslationHistory,
 };
-use crate::content::{ACCESS_CONTENT, RevisionAccess, RevisionSelection, TranslationRefused};
-use crate::models::Language;
+use crate::content::{
+    ACCESS_CONTENT, RevisionAccess, RevisionSelection, TranslationRefused, TranslationSave,
+};
+use crate::models::{Item, Language};
 
 pub(super) fn register(registry: &mut Registry) -> Result<(), RegistryError> {
+    registry.register(item_translation_save())?;
+    registry.register(item_translation_remove())?;
     registry.register(item_translation_revert())?;
     registry.register(item_translation_delete())
 }
@@ -44,6 +50,225 @@ async fn name_of(ctx: &ToolContext, language: &str) -> String {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TranslationSaveInput {
+    /// The UUID of the item that is translated.
+    id: Uuid,
+    /// The language of the words, as a code: `it`. One of the site's, and not the
+    /// item's own.
+    language: String,
+    /// The translated title.
+    title: String,
+    /// The translated values, by field name. They replace what the language has:
+    /// send every field that is to stay. A field that is the same in every
+    /// language is left out.
+    #[serde(default)]
+    fields: serde_json::Map<String, serde_json::Value>,
+    /// On a type with a moderation workflow, the state to save the words in:
+    /// `draft`. Without one they stay in the state they are in, and a first
+    /// translation starts where new content does.
+    #[serde(default)]
+    moderation_state: Option<String>,
+    /// On any other type, whether readers get the words. `false` keeps them as a
+    /// draft, beside published ones. Without it they are published, unless a
+    /// draft waits, which the save then goes on with.
+    #[serde(default)]
+    published: Option<bool>,
+    /// The version of the original the words were made from; its current one
+    /// without this.
+    #[serde(default)]
+    source_revision_id: Option<Uuid>,
+    /// The version of the translation you were shown. When its latest words are
+    /// not on the site and are another version by now, nothing is saved.
+    #[serde(default)]
+    seen_revision_id: Option<Uuid>,
+    /// Whether you were shown that there was no translation. When there is a
+    /// draft by now, nothing is saved. Not read beside `seen_revision_id`.
+    #[serde(default)]
+    seen_nothing: bool,
+    /// Whether the words started from a machine translation. Without it the mark
+    /// stays as it is.
+    #[serde(default)]
+    machine_draft: Option<bool>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct TranslationSaveOutput {
+    /// The item that is translated.
+    id: Uuid,
+    /// The language.
+    language: String,
+    /// The title as saved.
+    title: String,
+    /// Whether the words are a draft, which readers are not shown.
+    draft: bool,
+}
+
+/// The item `id`, for who may translate it; anybody else is told of no item.
+async fn translated_by(ctx: &ToolContext, id: Uuid) -> Result<Item, ToolError> {
+    let missing = || ToolError::not_found(format!("item not found: {id}"));
+    let items = ctx.state.items();
+    let item = items.load_shown(id).await.map_err(internal)?;
+    let item = item.ok_or_else(missing)?;
+    if items.may_translate(&item, &ctx.user).await {
+        Ok(item)
+    } else {
+        Err(missing())
+    }
+}
+
+fn item_translation_save() -> Tool {
+    Tool::new(
+        "item_translation_save",
+        "Save a translation",
+        "Write an item's title and texts in one language, as a new version. On a type with a \
+         moderation workflow the words go through it, by themselves: without the right to \
+         publish, save a draft, and readers keep the published words meanwhile. No other \
+         language changes. Needs the right to translate the item.",
+        Effect::Write,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: TranslationSaveInput| async move {
+            let asked = match (&input.moderation_state, input.published) {
+                (Some(state), _) => Request::State(state),
+                (None, Some(published)) => Request::Status(i16::from(published)),
+                (None, None) => Request::Unnamed,
+            };
+            let fields = serde_json::Value::Object(input.fields);
+            let save = TranslationSave {
+                title: input.title.trim(),
+                fields: &fields,
+                asked,
+                machine_draft: input.machine_draft,
+                source: input.source_revision_id,
+                seen: match input.seen_revision_id {
+                    Some(version) => Seen::Version(version),
+                    None if input.seen_nothing => Seen::Nothing,
+                    None => Seen::Unsaid,
+                },
+            };
+            let (saved, draft) = ctx
+                .state
+                .items()
+                .translate_with(input.id, &input.language, save, &ctx.user)
+                .await
+                .map_err(|e| save_error(e, input.id))?;
+            Ok(TranslationSaveOutput {
+                id: input.id,
+                language: input.language,
+                title: saved.title,
+                draft,
+            })
+        },
+    )
+    .with_describe(|ctx: ToolContext, input: TranslationSaveInput| async move {
+        let item = translated_by(&ctx, input.id).await?;
+        let language = name_of(&ctx, &input.language).await;
+        let becomes = match (&input.moderation_state, input.published) {
+            (Some(state), _) => format!(" in the state {state}"),
+            (None, Some(true)) => " and publish it".to_string(),
+            (None, Some(false)) => " as a draft".to_string(),
+            (None, None) => String::new(),
+        };
+        Ok(Description {
+            summary: format!(
+                "Save the {language} translation of \"{}\"{becomes}: \"{}\".",
+                item.title, input.title
+            ),
+            details: serde_json::json!({
+                "id": input.id, "language": input.language, "title": input.title,
+                "fields": input.fields, "moderation_state": input.moderation_state,
+                "published": input.published
+            }),
+        })
+    })
+}
+
+/// A save the write refused.
+fn save_error(e: anyhow::Error, id: Uuid) -> ToolError {
+    match e.downcast_ref::<TranslationRefused>() {
+        Some(TranslationRefused::Denied | TranslationRefused::NoItem) => {
+            ToolError::not_found(format!("item not found: {id}"))
+        }
+        Some(refused @ (TranslationRefused::Title | TranslationRefused::LongTitle)) => {
+            ToolError::invalid("/title", refused.to_string())
+        }
+        Some(refused @ (TranslationRefused::Language | TranslationRefused::OwnLanguage)) => {
+            ToolError::invalid("/language", refused.to_string())
+        }
+        Some(refused @ TranslationRefused::Fields) => {
+            ToolError::invalid("/fields", refused.to_string())
+        }
+        Some(refused) => ToolError::invalid("/id", refused.to_string()),
+        None => match e.downcast_ref::<DraftUnseen>() {
+            Some(unseen) => {
+                // The version it is told of, for the save that follows.
+                let told = serde_json::json!({ "seen_revision_id": unseen.version });
+                ToolError::conflict(unseen.to_string(), Some(told))
+            }
+            None => item_error(e, id),
+        },
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct TranslationRemoveInput {
+    /// The UUID of the item that is translated.
+    id: Uuid,
+    /// The language to take off the site, as a code: `it`.
+    language: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct TranslationRemoveOutput {
+    /// The item that is translated.
+    id: Uuid,
+    /// The language.
+    language: String,
+    /// Whether readers had it: false when there was nothing to remove.
+    removed: bool,
+}
+
+fn item_translation_remove() -> Tool {
+    Tool::new(
+        "item_translation_remove",
+        "Take a translation off the site",
+        "Take an item's words in one language away from readers, who get the original instead. \
+         The words are kept, with every version, and a draft that waits goes on waiting. On a \
+         type with a moderation workflow this is its move from published to archived. Needs \
+         the right to translate the item.",
+        Effect::Write,
+        ACCESS_CONTENT,
+        |ctx: ToolContext, input: TranslationRemoveInput| async move {
+            let removed = ctx
+                .state
+                .items()
+                .withdraw_translation(input.id, &input.language, &ctx.user)
+                .await
+                .map_err(|e| save_error(e, input.id))?;
+            Ok(TranslationRemoveOutput {
+                id: input.id,
+                language: input.language,
+                removed,
+            })
+        },
+    )
+    .idempotent(true)
+    .with_describe(
+        |ctx: ToolContext, input: TranslationRemoveInput| async move {
+            let item = translated_by(&ctx, input.id).await?;
+            Ok(Description {
+                summary: format!(
+                    "Take the {} translation of \"{}\" off the site.",
+                    name_of(&ctx, &input.language).await,
+                    item.title
+                ),
+                details: serde_json::json!({ "id": input.id, "language": input.language }),
+            })
+        },
+    )
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct TranslationRevertInput {
     /// The UUID of the item that is translated.
     id: Uuid,
@@ -63,6 +288,8 @@ struct TranslationRevertOutput {
     title: String,
     /// Whether that made a version.
     changed: bool,
+    /// Whether that version is a draft, which readers are not shown.
+    draft: bool,
     /// Whether the words are those of the version now: false when some of them
     /// stayed there, or when it has none of a field you may not change.
     same: bool,
@@ -105,6 +332,7 @@ fn item_translation_revert() -> Tool {
                 language: input.language,
                 title: done.translation.title,
                 changed: done.changed,
+                draft: done.draft,
                 same: done.same,
                 left_behind: done.left_behind,
             })
