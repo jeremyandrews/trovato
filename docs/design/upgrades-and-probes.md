@@ -264,8 +264,9 @@ plus a later contract migration once the backfill is done. `lock_timeout`
 
 ### 4. Proof of rollback in CI
 
-A CI job, `rollback`, builds two debug binaries: this branch's and the
-**previous** one. It runs the branch's `trovato migrate` on a fresh database,
+A CI job, `rollback`, takes two debug binaries: this branch's, which Build tests
+built, and the **previous** one, from the Actions cache or built on a miss
+([testing-ci.md](../testing-ci.md#the-rollback-jobs-programs)). It runs the branch's `trovato migrate` on a fresh database,
 installs the site with the branch binary, then starts the previous binary on
 that schema and passes a smoke test: ready, an anonymous page answers 200, and
 a login succeeds. The driver is a test in `zero_downtime_test.rs`

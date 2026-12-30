@@ -17,7 +17,7 @@ name: Flake gate
 # It compiles no test: it runs from the binaries the CI run of the same
 # commit built (scripts/ci-wait-prebuilt.sh --sha), Build tests' integration
 # targets as a Test shard does, and, only when the selection needs them, the
-# unit tests from the Unit tests job, cluster_test from the Cluster job and
+# unit tests from the Unit tests job, cluster_test from the Build tests job and
 # the Pagefind harness from its job (each its own artifact; the gate says
 # which, `prebuilt-groups` in crates/ci-tools). Until they were handed over
 # the gate rebuilt those here, 10 to 21 minutes a run (runs 50740777214 and
@@ -47,7 +47,7 @@ name: Flake gate
 # the estimate, the budget and how it was derived, and each group. With a
 # budget it waits for the prebuilt binaries the tests the pull request
 # adds or changes need, and the unit tests' (their job ends before Build
-# tests), not Cluster's or the Pagefind harness's (they would spend the
+# tests), not cluster_test's or the Pagefind harness's (they would spend the
 # budget waiting); a target selected only through a helper whose binary is
 # missing is left to the daily run, which the gate notes. The budget's
 # clock starts when Build tests' artifact was made. It is a
@@ -356,7 +356,7 @@ jobs:
 
       # The other binaries the selection needs, from the jobs of the same CI
       # run that build them, a line `<artifact> <job>` each in the selection's
-      # `prebuilt` output: the unit tests (Unit tests), cluster_test (Cluster),
+      # `prebuilt` output: the unit tests (Unit tests), cluster_test (Build tests),
       # the Pagefind harness (Pagefind Harness). Each is waited for in turn
       # (--or-build), unpacked where it was built and its manifest lines
       # appended to Build tests'. One the run cannot give (expired, or its job

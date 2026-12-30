@@ -16,7 +16,10 @@
 # (scripts/ci-check-no-gha-cache-to.sh), the self hosted trigger check
 # (scripts/ci-check-self-hosted-triggers.sh) and its actor check (crates/ci-tools,
 # run as its binary), the image contents check
-# (scripts/ci-check-image-contents.sh), the Docker Hub image guard
+# (scripts/ci-check-image-contents.sh), the Cluster job's choice of image and
+# the image it assembles (scripts/ci-cluster-source.sh, ci-cluster-image.sh,
+# ci-image-plugins.sh), the Rollback job's scripts (scripts/ci-build-previous.sh,
+# ci-rollback-test.sh), the Docker Hub image guard
 # (crates/ci-tools, run as its binary), the site manifests trigger
 # check and the Flake gate's cache key check (likewise), the shared files
 # warning (likewise, through scripts/changelog-check.sh), the Coverage shard script
@@ -1002,8 +1005,9 @@ ci_concurrency_edit "a called workflow with a block fails" lean.yml 's/^jobs:/co
 &/'
 
 # ── the jobs a pull request may skip (B575bv) ────────────────────────────────
-# Coverage and the theme checks, and no other job, read the `changes` job's
-# answers; each skips only on the `false` of a `changes` job that succeeded;
+# Coverage, the theme checks and the two cluster jobs, and no other job, read
+# the `changes` job's answers; each skips only on the `false` of a `changes` job
+# that succeeded, and the job that tests the cluster never does;
 # that job runs on a pull request alone; and the theme checks' last job reports
 # through scripts/ci-theme-a11y-result.sh.
 job_of() { awk -v key="  $2:" '$0 == key { on = 1; next } on && /^  [A-Za-z0-9_-]+:$/ { exit } on && !/^ *#/' "$1"; }
@@ -1016,7 +1020,7 @@ skip_wiring() { # skip_wiring <ci.yml>
   readers=$(grep -oE '^  [A-Za-z0-9_-]+:$' "$1" | tr -d ' :' | while read -r job; do
     if job_has "$1" "$job" -E 'needs\.changes|^    needs:.*[^a-z-]changes([^a-z-]|$)|^      - changes$'; then echo "$job"; fi
   done | tr '\n' ' ')
-  if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
+  if [ "$readers" != "coverage theme-a11y-themes theme-a11y-all cluster cluster-image " ]; then echo "these jobs read the changes job: $readers"; ok=1; fi
   if ! job_has "$1" changes -xF "    if: github.event_name == 'pull_request'"; then echo "changes' if: is not the expected one"; ok=1; fi
   if ! job_has "$1" coverage -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}"; then echo "coverage's if: is not the expected one"; ok=1; fi
   if ! job_has "$1" theme-a11y-themes -xF "    if: \${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.themes != 'none') }}"; then echo "theme-a11y-themes' if: is not the expected one"; ok=1; fi
@@ -1043,6 +1047,9 @@ Target time budget|(steps.pass2.outcome == 'success' || $one)
 Shard time budget|(steps.pass2.outcome == 'success' || $one)
 EOF
   if ! job_has "$1" test -xF '          echo "${PASSES:-2}" > target/ci-timings/passes.txt'; then echo "the Test job does not write its passes down, two unless told one"; ok=1; fi
+  if ! job_has "$1" cluster-image -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' && (needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false') }}"; then echo "cluster-image's if: is not the expected one"; ok=1; fi
+  if ! job_has "$1" cluster -xF "    if: \${{ !cancelled() && github.event_name != 'schedule' }}"; then echo "cluster's if: is not the expected one"; ok=1; fi
+  if ! job_has "$1" cluster -F 'ci-cluster-source.sh "$EVENT" "$CHANGES" "$WANTED" "$IMAGE" "$KERNEL" "$TESTS"'; then echo "cluster does not run ci-cluster-source.sh"; ok=1; fi
   return "$ok"
 }
 skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy fails
@@ -1053,6 +1060,9 @@ skip_wiring_edit() { # skip_wiring_edit <name> <sed expression>: the edited copy
 expect "skip: the workflow as committed passes" 0 skip_wiring "$ROOT/.github/workflows/ci.yml"
 skip_wiring_edit "coverage skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false')/needs.changes.outputs.coverage != 'false'/"
 skip_wiring_edit "the theme checks skipped on what a failed changes job had written fail" "s/(needs.changes.result != 'success' || needs.changes.outputs.themes != 'none')/needs.changes.outputs.themes != 'none'/"
+skip_wiring_edit "the release image skipped on what a failed changes job had written fails" "s/(needs.changes.result != 'success' || needs.changes.outputs.release_image != 'false')/needs.changes.outputs.release_image != 'false'/"
+skip_wiring_edit "a Cluster job that is skipped with its image fails" "/^  cluster:\$/,/^  cluster-image:\$/s/if: .*schedule.*/if: needs.cluster-image.result == 'success'/"
+skip_wiring_edit "a Cluster job that does not check the results fails" 's/ci-cluster-source.sh/true/'
 skip_wiring_edit "a changes job that also runs on main fails" "/^  changes:\$/,/^  fmt:\$/s/if: github.event_name == 'pull_request'/if: github.event_name != 'schedule'/"
 skip_wiring_edit "the administration's kernel waiting for the changes job fails" 's/^    name: Accessibility kernel$/&\
     needs: changes/'
@@ -2076,6 +2086,223 @@ has "image: and names it" "$WORK/out" "missing: $WORK/img/with space/app/plugins
 img_tree; rm "$WORK/img/with space/app/plugins/trovato_mail_postmark/trovato_mail_postmark.info.toml"
 expect "image: no Postmark manifest fails" 1 img x:local
 
+# ── the Cluster job's image (B575by) ─────────────────────────────────────────
+# ci-cluster-source.sh: `prebuilt` only when everything says so, and an error
+# that names the job when what it takes from was not built.
+
+# source_is <name> <release|prebuilt> <event> <changes> <wanted> <image> <kernel> <tests>
+source_is() {
+  local name=$1 want=$2; shift 2
+  : > "$WORK/source"
+  if GITHUB_OUTPUT="$WORK/source" "$ROOT/scripts/ci-cluster-source.sh" "$@" > "$WORK/out" 2>&1 && [ "$(cat "$WORK/source")" = "source=$want" ]; then
+    pass "cluster source: $name"
+  else
+    fail "cluster source: $name"; sed 's/^/     /' "$WORK/out"
+  fi
+}
+# source_fails <name> <text of the error> <the six arguments>
+source_fails() {
+  local name=$1 text=$2 got=0; shift 2
+  : > "$WORK/source"
+  GITHUB_OUTPUT="$WORK/source" "$ROOT/scripts/ci-cluster-source.sh" "$@" > "$WORK/out" 2>&1 || got=$?
+  if [ "$got" = 1 ] && grep -q "^::error::.*$text" "$WORK/out" && [ ! -s "$WORK/source" ]; then
+    pass "cluster source: $name"
+  else
+    fail "cluster source: $name (exit $got)"; sed 's/^/     /' "$WORK/out"
+  fi
+}
+source_is "an ordinary pull request tests what the run built" prebuilt pull_request success false skipped success success
+source_is "a pull request the image build reads tests the release image" release pull_request success true success success success
+source_is "a changes job that failed tests the release image" release pull_request failure "" success success success
+source_is "main tests the release image" release push skipped "" success success success
+source_is "a dispatched run tests the release image" release workflow_dispatch skipped "" success success success
+source_is "the release image needs no other kernel" release push skipped "" success failure success
+source_fails "a kernel that failed to build fails, naming its job" "Accessibility kernel.* ended failure" pull_request success false skipped failure success
+source_fails "a kernel job that was cancelled fails" "Accessibility kernel.* ended cancelled" pull_request success false skipped cancelled success
+source_fails "a failed Build tests fails, naming it" "Build tests.* ended failure" pull_request success false skipped success failure
+source_fails "a failed Build tests fails the release image too" "Build tests.* ended failure" push skipped "" success success failure
+source_fails "a release image that failed to build fails, naming its job" "Cluster image.* ended failure" pull_request success true failure success success
+source_fails "main never tests another image" "the release image was not built" push skipped "" skipped success success
+source_fails "main never does, whatever the answer" "the release image was not built" push success false skipped success success
+source_fails "a skip nothing asked for fails" "the release image was not built" pull_request success true skipped success success
+source_fails "a skip after a failed changes job fails" "the release image was not built" pull_request failure false skipped success success
+source_fails "a missing result fails" "Cluster image.* ended with no result" pull_request success false "" success success
+expect "cluster source: a missing argument fails" 1 "$ROOT/scripts/ci-cluster-source.sh" pull_request success false skipped success
+
+# ci-image-plugins.sh reads the Dockerfile's own list.
+"$ROOT/scripts/ci-image-plugins.sh" --list > "$WORK/image-plugins"
+has "image plugins: the Dockerfile's list is read" "$WORK/image-plugins" trovato_mail_postmark
+has "image plugins: to its last line" "$WORK/image-plugins" trovato_field_access_ref
+missing=$(while read -r p; do [ -f "$ROOT/plugins/$p/Cargo.toml" ] || echo "$p"; done < "$WORK/image-plugins")
+if [ -z "$missing" ]; then pass "image plugins: each is a crate under plugins/"; else fail "image plugins: each is a crate under plugins/: $missing"; fi
+printf 'FROM x AS builder\nRUN cargo build --release --bin trovato\n' > "$WORK/no-plugins"
+# Any other spelling of the build fails: a plugin passed over would be missing
+# from the test image alone.
+sed 's/-p goose /--package goose /' "$ROOT/Dockerfile" > "$WORK/plugins-long"
+sed 's/-p goose /-pgoose /' "$ROOT/Dockerfile" > "$WORK/plugins-joined"
+sed 's/-p goose /--package=goose /' "$ROOT/Dockerfile" > "$WORK/plugins-equals"
+sed 's/^RUN cargo build --target wasm32-wasip1/RUN cd . \&\& cargo build --target wasm32-wasip1/' "$ROOT/Dockerfile" > "$WORK/plugins-shell"
+{ cat "$ROOT/Dockerfile"; echo 'RUN cargo build --target=wasm32-wasip1 --release --workspace'; } > "$WORK/plugins-second"
+for f in long joined equals shell second; do
+  if cmp -s "$ROOT/Dockerfile" "$WORK/plugins-$f"; then fail "image plugins: the $f case changes the Dockerfile"; fi
+  expect "image plugins: a build spelled another way fails ($f)" 1 env DOCKERFILE="$WORK/plugins-$f" "$ROOT/scripts/ci-image-plugins.sh" --list
+done
+expect "image plugins: a Dockerfile with no such build fails" 1 env DOCKERFILE="$WORK/no-plugins" "$ROOT/scripts/ci-image-plugins.sh" --list
+
+# ci-cluster-image.sh, in a small repository of its own, with a stub docker
+# that keeps the directory given as the `builder` stage.
+CI="$WORK/cluster image"
+mkdir -p "$CI/repo/scripts" "$CI/repo/tests/theme-a11y/scripts" "$CI/repo/plugins/one/migrations" "$CI/repo/plugins/two" "$CI/bin" "$CI/made/debug"
+cp "$ROOT/scripts/ci-cluster-image.sh" "$ROOT/scripts/ci-image-plugins.sh" "$CI/repo/scripts/"
+cp "$ROOT/tests/theme-a11y/scripts/unpack-kernel.sh" "$CI/repo/tests/theme-a11y/scripts/"
+cat > "$CI/repo/Dockerfile" <<'DOCKER'
+FROM rust@sha256:1 AS builder
+RUN cargo build --target wasm32-wasip1 --release \
+    -p one \
+    -p two
+FROM debian@sha256:2 AS runtime-base
+FROM runtime-base
+DOCKER
+echo m > "$CI/repo/plugins/one/one.info.toml"; echo s > "$CI/repo/plugins/one/migrations/1.sql"; echo m > "$CI/repo/plugins/two/two.info.toml"
+printf 'target/\n*.wasm\n' > "$CI/repo/.gitignore"
+ci_git() { git -C "$CI/repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+ci_git init -q; ci_git add .; ci_git commit -q -m one
+cat > "$CI/bin/docker" <<'STUB'
+#!/usr/bin/env bash
+echo "docker $*" >> "$STUB_LOG"
+[ "$1" = run ] && exit "${KERNEL_EXIT:-0}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in builder=*) cp -R "${1#builder=}/." "$STUB_KEPT" ;; esac
+  shift
+done
+STUB
+chmod +x "$CI/bin/docker"
+# handed_over <commit the kernel says> <plugin>...: the two archives.
+handed_over() {
+  local commit=$1 p; shift
+  rm -rf "$CI/kept" "$CI/log" "$CI/made/w" "$CI/repo/target"; mkdir -p "$CI/kept" "$CI/made/w"
+  : > "$CI/log"
+  printf '#!/bin/sh\n' > "$CI/made/debug/trovato"; chmod +x "$CI/made/debug/trovato"
+  echo "$commit" > "$CI/made/debug/trovato.commit"
+  tar -C "$CI/made/debug" -cf - trovato trovato.commit | zstd -q -f -o "$CI/kernel.tar.zst"
+  for p in "$@"; do echo "$p" > "$CI/made/w/$p.wasm"; done
+  (cd "$CI/made/w" && tar -cf "$CI/plugins.tar" -- *)
+}
+cluster_image() {
+  STUB_LOG="$CI/log" STUB_KEPT="$CI/kept" DOCKER="$CI/bin/docker" BASE_REGISTRY=mirror RUNTIME_BASE="${BASE:-ubuntu@sha256:3}" \
+    "$CI/repo/scripts/ci-cluster-image.sh" "$CI/kernel.tar.zst" "$CI/plugins.tar" x:local
+}
+# not_built: the case before stopped, saying `$1`, before it built an image.
+not_built() {
+  if grep -q "^::error::.*$1" "$WORK/out" && [ ! -s "$CI/log" ]; then pass "cluster image: and says so, building nothing"; else fail "cluster image: and says so, building nothing"; sed 's/^/     /' "$WORK/out" "$CI/log"; fi
+}
+here=$(ci_git rev-parse HEAD)
+handed_over "$here" one two
+expect "cluster image: this commit's kernel and plugins are assembled" 0 cluster_image
+kept="$CI/kept/usr/src/trovato"
+if [ -x "$kept/target/release/trovato" ] && [ -f "$kept/target/wasm32-wasip1/release/one.wasm" ] && [ -f "$kept/target/wasm32-wasip1/release/two.wasm" ] \
+  && [ -f "$kept/plugins/one/migrations/1.sql" ] && [ -f "$kept/plugins/two/two.info.toml" ]; then
+  pass "cluster image: laid out as the builder stage leaves them"
+else
+  fail "cluster image: laid out as the builder stage leaves them"; find "$CI/kept" | sed 's/^/     /'
+fi
+if grep -q -- "--build-context runtime-base=docker-image://ubuntu@sha256:3 " "$CI/log"; then pass "cluster image: on the base it is given"; else fail "cluster image: on the base it is given"; cat "$CI/log"; fi
+handed_over "$here" one two
+KERNEL_EXIT=1 expect "cluster image: a kernel that does not start fails" 1 cluster_image
+if grep -q '^::error::.*does not start' "$WORK/out"; then pass "cluster image: and says what to move"; else fail "cluster image: and says what to move"; fi
+handed_over 0123456789012345678901234567890123456789 one two
+expect "cluster image: a kernel from another commit fails" 1 cluster_image
+not_built "was built from 0123456789012345678901234567890123456789, not $here"
+handed_over "$here" one two; rm "$CI/kernel.tar.zst"
+expect "cluster image: a missing kernel fails" 1 cluster_image
+not_built "kernel.tar.zst is missing"
+handed_over "$here" one two; rm "$CI/plugins.tar"
+expect "cluster image: missing plugins fail" 1 cluster_image
+not_built "plugins.tar is missing"
+handed_over "$here" one
+expect "cluster image: a plugin the Dockerfile builds and the run did not fails" 1 cluster_image
+not_built "not the ones the Dockerfile builds"
+handed_over "$here" one two three
+expect "cluster image: a plugin the Dockerfile does not build fails" 1 cluster_image
+not_built "not the ones the Dockerfile builds"
+handed_over "$here" one two
+BASE=ubuntu:26.04 expect "cluster image: a base with no digest fails" 1 cluster_image
+not_built "not pinned by digest"
+sed 's/ AS builder$/ AS build/' "$CI/repo/Dockerfile" > "$CI/renamed"; cp "$CI/renamed" "$CI/repo/Dockerfile"
+expect "cluster image: a Dockerfile whose builder stage was renamed fails" 1 cluster_image
+not_built "no stage named builder"
+
+# ── ci-pack-prebuilt.sh's extra files (B575by) ───────────────────────────────
+mkdir -p "$WORK/pack/t"; echo x > "$WORK/pack/t/exe"; echo j > "$WORK/pack/t/a.json"
+pack() { (cd "$WORK/pack" && echo "test p t $PWD/t/exe $PWD" > t/m.txt && "$ROOT/scripts/ci-pack-prebuilt.sh" t/m.txt "$WORK/pack/out.tar.zst" "$@" && zstd -d -q -c out.tar.zst | tar -tf - > "$WORK/packed"); }
+expect "pack: a manifest's programs and an extra file are packed" 0 pack t/a.json
+has "pack: the extra file is in it" "$WORK/packed" t/a.json
+has "pack: and the program" "$WORK/packed" t/exe
+expect "pack: a missing extra file fails" 1 pack t/no.json
+
+# ── the Rollback job (B575by) ────────────────────────────────────────────────
+# ci-rollback-test.sh against a stand-in for the bundle: it must be run on the
+# one test by its exact name, and pass only with the evidence in its output.
+RB="$WORK/rollback"
+mkdir -p "$RB/kernel"
+cat > "$RB/bundle" <<'STUB'
+#!/usr/bin/env bash
+echo "$* in $PWD" > "$RB_ARGS"
+cat "$RB_SAYS"
+exit "${RB_EXIT:-0}"
+STUB
+chmod +x "$RB/bundle"
+printf 'bundle %s\nmodule other_test /no/such\nmodule zero_downtime_test %s\n' "$RB/bundle" "$RB/bundle" > "$RB/manifest"
+rollback() { # rollback <what the test prints>
+  printf '%s\n' "$1" > "$RB/says"
+  RB_ARGS="$RB/args" RB_SAYS="$RB/says" KERNEL_DIR="$RB/kernel" TROVATO_PREVIOUS_BIN="${PREVIOUS:-$RB/bundle}" \
+    "$ROOT/scripts/ci-rollback-test.sh" "${MANIFEST:-$RB/manifest}" "$RB/log"
+}
+expect "rollback: the previous kernel serving and logging in passes" 0 rollback "previous binary: POST /user/login/json -> 200"
+has "rollback: the one test ran, by its exact name, in the kernel's directory" "$RB/args" "--exact zero_downtime_test::previous_release_serves_on_this_schema --nocapture in $(cd "$RB/kernel" && pwd)"
+expect "rollback: its refusal of a newer incompatible schema passes" 0 rollback "previous binary: refused the newer incompatible schema"
+expect "rollback: a log with no evidence line fails" 1 rollback "TROVATO_PREVIOUS_BIN not set; skipping the rollback smoke test
+test result: ok. 1 passed; 0 failed"
+if grep -q '^::error::.*without its evidence' "$WORK/out"; then pass "rollback: and says the evidence is missing"; else fail "rollback: and says the evidence is missing"; fi
+expect "rollback: a renamed test, which matches nothing, fails" 1 rollback "running 0 tests"
+expect "rollback: another answer to the login fails" 1 rollback "previous binary: POST /user/login/json -> 500"
+RB_EXIT=101 expect "rollback: a failed test fails, evidence or not" 1 rollback "previous binary: POST /user/login/json -> 200"
+PREVIOUS="$RB/none" expect "rollback: no previous kernel fails" 1 rollback "previous binary: POST /user/login/json -> 200"
+MANIFEST="$RB/none" expect "rollback: no manifest fails" 1 rollback "previous binary: POST /user/login/json -> 200"
+echo "module other_test $RB/bundle" > "$RB/manifest-without"
+MANIFEST="$RB/manifest-without" expect "rollback: a manifest without the target fails" 1 rollback "previous binary: POST /user/login/json -> 200"
+
+# ci-build-previous.sh: a cached kernel of the tree's commit is used as it is,
+# and anything else is built again.
+mkdir -p "$RB/bin" "$RB/tree"
+git -C "$RB/tree" init -q
+printf '[workspace.package]\nversion = "0.1.0"\n' > "$RB/tree/Cargo.toml"
+git -C "$RB/tree" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --allow-empty -m one
+cat > "$RB/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$RB_LOG"
+[ -z "${CARGO_FAILS:-}" ] || exit 101
+mkdir -p "$CARGO_TARGET_DIR/debug"; printf '#!/bin/sh\necho trovato 0.1.0\n' > "$CARGO_TARGET_DIR/debug/trovato"; chmod +x "$CARGO_TARGET_DIR/debug/trovato"
+STUB
+printf '#!/bin/sh\necho "strip $*" >> "$RB_LOG"\n' > "$RB/bin/strip"
+chmod +x "$RB/bin/cargo" "$RB/bin/strip"
+previous() { : > "$RB/calls"; RB_LOG="$RB/calls" PATH="$RB/bin:$PATH" "$ROOT/scripts/ci-build-previous.sh" "$RB/tree" "$RB/out"; }
+expect "previous kernel: with nothing cached it is built" 0 previous
+has "previous kernel: by the job's own command" "$RB/calls" "cargo build -p trovato-kernel --bin trovato"
+has "previous kernel: and names its commit" "$RB/out/commit" "$(git -C "$RB/tree" rev-parse HEAD)"
+expect "previous kernel: a cached one is used" 0 previous
+if [ -s "$RB/calls" ]; then fail "previous kernel: and nothing is built"; else pass "previous kernel: and nothing is built"; fi
+printf '#!/bin/sh\necho trovato 0.2.0\n' > "$RB/out/trovato"
+expect "previous kernel: a cached program of another release, under the right commit, is not used" 0 previous
+has "previous kernel: it is built again" "$RB/calls" "cargo build -p trovato-kernel --bin trovato"
+expect "previous kernel: and what was built is" 0 "$RB/out/trovato"
+has "previous kernel: the release" "$WORK/out" "trovato 0.1.0"
+echo 0123 > "$RB/out/commit"
+expect "previous kernel: a cached one of another commit is built again" 0 previous
+has "previous kernel: from the tree" "$RB/calls" "cargo build -p trovato-kernel --bin trovato"
+rm "$RB/out/commit"
+CARGO_FAILS=1 expect "previous kernel: a failed build fails" 1 previous
+
 # ── ci-coverage-shard.sh (B371) ─────────────────────────────────────────────
 # A failing unit part must not keep the shard's integration targets from
 # running, and either part failing fails the shard.
@@ -2966,9 +3193,17 @@ expect "registries: a comment passes" 0 reg '        # image: postgres:16 was he
 expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
 expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
 
+# ── flake-gate --manifest-from with no git repository (B575by) ───────────────
+# As in the self hosted Build tests job, whose tree is a copy without .git.
+echo '{"reason":"compiler-artifact","manifest_path":"'"$ROOT"'/crates/kernel/Cargo.toml","package_id":"path+file://'"$ROOT"'/crates/kernel#trovato-kernel@0.1.0","target":{"kind":["test"],"name":"cluster_test"},"profile":{"test":true},"executable":"/t/cluster_test-1"}' > "$WORK/cargo.json"
+no_git_manifest() { (cd "${1:-$ROOT}" && GIT_DIR="$WORK/no-such-repository" "$FLAKE_GATE" --manifest-from "$WORK/cargo.json"); }
+expect "manifest: written from the checkout's root with no git repository" 0 no_git_manifest
+has "manifest: and names the test and its package's directory" "$WORK/out" "test trovato-kernel cluster_test /t/cluster_test-1 $ROOT/crates/kernel"
+expect "manifest: from a directory that is no checkout it fails" 1 no_git_manifest "$WORK"
+
 # ── ci-check-cache-env (B575an, B575az) ─────────────────────────────────────
-# The Flake gate's and Cluster's rust-cache steps see the CARGO and RUST
-# variables Build tests' does, or their key is one nothing saves. Each case
+# The Flake gate's rust-cache step sees the CARGO and RUST
+# variables Build tests' does, or its key is one nothing saves. Each case
 # edits a copy of the real workflows with sed; one that changed nothing fails,
 # and so does one that fails for any reason but the finding it is for.
 
@@ -2998,10 +3233,6 @@ cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *tool
   "job flake-gate installs the toolchain \`1.0.0\`"
 cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
   CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for job flake-gate"
-cache_env "Cluster with another variable fails" .github/workflows/ci.yml "/^  cluster:/,/^  rollback:/s/^      RUST_LOG: warn$/      RUST_LOG: info/" \
-  "variable RUST_LOG is \`info\` for job cluster"
-cache_env "Cluster asking for a cache of its own fails" .github/workflows/ci.yml "/^  cluster:/,/^  rollback:/s/^          shared-key:/          key:/" \
-  "input shared-key is not set for job cluster"
 cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
   "rust-toolchain.toml's channel is \`1.0.0\`"
 expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"

@@ -91,6 +91,11 @@ static CACHE_TURN: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 static CACHE_READERS: SharedAcrossProcesses =
     SharedAcrossProcesses::new("tenant_isolation_test:cache_turn");
 
+/// The way into [`CACHE_READERS`] across processes. A watching test keeps it
+/// from the moment it asks, and a reader passes it, so readers of another copy
+/// that never all pause at once cannot keep the watching test out.
+const CACHE_GATE: &str = "tenant_isolation_test:cache_gate";
+
 /// The tests of this file that use the fixture type, in every copy of this
 /// binary on the database: the last one to finish removes it, so the suite
 /// leaves no type behind, and never while another copy's test still uses it.
@@ -106,6 +111,9 @@ async fn lock_session() -> sqlx::PgConnection {
         .await
         .expect("a connection to hold an advisory lock on")
 }
+
+const TRY_SHARED: &str = "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))";
+const TRY_ALONE: &str = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))";
 
 /// Take the advisory lock `key` on `session` with `try_lock`, asking again until
 /// it is free.
@@ -147,12 +155,7 @@ impl SharedAcrossProcesses {
         let mut held = self.held.lock().await;
         if held.0 == 0 {
             let mut session = lock_session().await;
-            wait_for_lock(
-                &mut session,
-                "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))",
-                self.key,
-            )
-            .await;
+            wait_for_lock(&mut session, TRY_SHARED, self.key).await;
             held.1 = Some(session);
         }
         held.0 += 1;
@@ -181,7 +184,7 @@ impl SharedAcrossProcesses {
 struct CacheTurn {
     _read: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
     _write: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
-    /// The writer's session holding the key exclusively.
+    /// The writer's session, holding [`CACHE_GATE`] and the key exclusively.
     exclusive: Option<sqlx::PgConnection>,
 }
 
@@ -194,10 +197,12 @@ impl Drop for CacheTurn {
                 CACHE_READERS.leave().await;
             }
             if let Some(mut session) = exclusive {
-                let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-                    .bind(CACHE_READERS.key)
-                    .execute(&mut session)
-                    .await;
+                for key in [CACHE_READERS.key, CACHE_GATE] {
+                    let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
+                        .bind(key)
+                        .execute(&mut session)
+                        .await;
+                }
                 let _ = sqlx::Connection::close(session).await;
             }
         });
@@ -205,10 +210,16 @@ impl Drop for CacheTurn {
 }
 
 /// [`CACHE_TURN`] shared: here first (a writer waiting here goes before),
-/// then across processes.
+/// then across processes, where a writer waiting at [`CACHE_GATE`] goes before
+/// too. The gate is asked for outside [`CACHE_READERS`]' own mutex, which a
+/// reader that finishes needs.
 async fn cache_turn_read() -> CacheTurn {
     let read = CACHE_TURN.read().await;
+    let mut gate = lock_session().await;
+    wait_for_lock(&mut gate, TRY_SHARED, CACHE_GATE).await;
     CACHE_READERS.join().await;
+    // Closing the session gives the gate back.
+    let _ = sqlx::Connection::close(gate).await;
     CacheTurn {
         _read: Some(read),
         _write: None,
@@ -221,12 +232,9 @@ async fn cache_turn_read() -> CacheTurn {
 async fn cache_turn_write() -> CacheTurn {
     let write = CACHE_TURN.write().await;
     let mut session = lock_session().await;
-    wait_for_lock(
-        &mut session,
-        "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
-        CACHE_READERS.key,
-    )
-    .await;
+    for key in [CACHE_GATE, CACHE_READERS.key] {
+        wait_for_lock(&mut session, TRY_ALONE, key).await;
+    }
     CacheTurn {
         _read: None,
         _write: Some(write),
