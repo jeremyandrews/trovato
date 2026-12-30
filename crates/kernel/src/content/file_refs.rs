@@ -183,7 +183,7 @@ pub(crate) async fn load_field_definitions_on(
     site: Option<Uuid>,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT settings -> 'fields' FROM (\
+        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') FROM (\
                 SELECT type, settings, 0 AS rank FROM site_item_type WHERE tenant_id = $2 \
                 UNION ALL SELECT type, settings, 1 FROM item_type) t \
              WHERE type = $1 ORDER BY rank LIMIT 1",
@@ -206,7 +206,7 @@ pub(crate) async fn load_item_field_definitions(
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT settings -> 'fields' FROM (\
+        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') FROM (\
                 SELECT type, settings, 0 AS rank FROM site_item_type \
                 WHERE tenant_id = (SELECT NULLIF(tenant_id, $3) FROM item WHERE id = $2) \
                 UNION ALL SELECT type, settings, 1 FROM item_type) t \
@@ -234,7 +234,8 @@ pub(crate) async fn load_item_field_definitions_and_kind(
     let (raw, kind): (Option<serde_json::Value>, Option<i16>) = sqlx::query_as(
         "WITH it AS MATERIALIZED (SELECT kind, NULLIF(tenant_id, $3) AS site FROM item \
                                   WHERE id = $2) \
-         SELECT (SELECT settings -> 'fields' FROM (\
+         SELECT (SELECT jsonb_build_object('fields', settings -> 'fields', \
+                                           'tile', settings -> 'tile') FROM (\
                      SELECT type, settings, 0 AS rank FROM site_item_type \
                      WHERE tenant_id = (SELECT site FROM it) \
                      UNION ALL SELECT type, settings, 1 FROM item_type) t \
@@ -253,16 +254,13 @@ pub(crate) async fn load_item_field_definitions_and_kind(
     ))
 }
 
-/// The definitions a type's stored `fields` list holds; none when it is no
-/// list, and an entry that does not parse is skipped.
-fn parse_definitions(raw: Option<serde_json::Value>) -> Vec<FieldDefinition> {
-    match raw {
-        Some(serde_json::Value::Array(defs)) => defs
-            .into_iter()
-            .filter_map(|d| serde_json::from_value(d).ok())
-            .collect(),
-        _ => Vec::new(),
-    }
+/// The definitions the `fields` list of a type's stored `settings` holds; none
+/// when it is no list, and an entry that does not parse is skipped.
+fn parse_definitions(settings: Option<serde_json::Value>) -> Vec<FieldDefinition> {
+    settings
+        .as_ref()
+        .map(super::type_registry::definitions_of)
+        .unwrap_or_default()
 }
 
 /// The field definitions of `item_type` with its rules across fields (field

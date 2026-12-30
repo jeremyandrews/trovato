@@ -1001,6 +1001,7 @@ impl ItemService {
             &mut tx,
             id,
             input,
+            &crate::content::item_alias::AliasWrite::Keep,
             Some(&refs),
             None,
             None,
@@ -1222,12 +1223,14 @@ impl ItemService {
             item.id,
             Uuid::nil(),
             input,
+            &crate::content::item_alias::AliasWrite::Keep,
             Some(&refs),
             None,
             None,
             Some(&check),
             None,
             expected,
+            None,
         )
         .await
         .map_err(slug_refusal)?;

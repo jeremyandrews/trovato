@@ -2,6 +2,7 @@ import Trovato.Access
 import Trovato.Json
 import Trovato.Schema
 import Trovato.EdgeCacheJson
+import Trovato.PageCacheJson
 import Trovato.GatherPagingJson
 import Trovato.PermissionsJson
 import Trovato.StagePublishJson
@@ -20,6 +21,10 @@ at once, so a caller may write a case and read its answer in turn.
 `trovato_spec --edge-cache` reads one edge cache `Input` per line instead
 and writes the `Output` of `Trovato.EdgeCache.layer`
 (`Trovato.EdgeCacheJson`, B400h).
+
+`trovato_spec --page-cache` reads one page cache run per line (the settings
+and a list of steps) and writes the answer of every step of
+`Trovato.PageCache.step` (`Trovato.PageCacheJson`, B400s).
 
 `trovato_spec --paging` reads one Gather paging case per line and writes the
 page `Trovato.GatherPaging.plan` returns; `trovato_spec --fields` reads one field
@@ -85,9 +90,12 @@ def main (args : List String) : IO UInt32 := do
   | ["--edge-cache"] =>
     loop Trovato.EdgeCacheJson.answer (← IO.getStdin) (← IO.getStdout)
     return 0
+  | ["--page-cache"] =>
+    loop Trovato.PageCacheJson.answer (← IO.getStdin) (← IO.getStdout)
+    return 0
   | ["--publish"] =>
     loop Trovato.StagePublishJson.answer (← IO.getStdin) (← IO.getStdout)
     return 0
   | _ =>
-    IO.eprintln "usage: trovato_spec [--schema | --echo | --edge-cache | --paging | --fields | --permissions | --access-principal | --publish]  (facts on stdin, one JSON object a line)"
+    IO.eprintln "usage: trovato_spec [--schema | --echo | --edge-cache | --page-cache | --paging | --fields | --permissions | --access-principal | --publish]  (facts on stdin, one JSON object a line)"
     return 2

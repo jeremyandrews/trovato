@@ -90,6 +90,10 @@ pub struct ItemRow<'a> {
     pub item_type: &'a str,
     /// Its field map.
     pub fields: &'a Value,
+    /// The menu it is in, for a menu link (`item.menu_name`); `None` for any
+    /// other item. A write that names one is checked under the menu's lock
+    /// ([`crate::content::menu_tree`]).
+    pub menu: Option<&'a str>,
 }
 
 /// Where a write's values are held.
@@ -196,6 +200,18 @@ pub async fn apply_row_effects_listed(
         }
         return Ok(());
     };
+    // A menu link moved, or new: checked under its menu's lock first. No
+    // statement for any other item, or for a link whose place stays.
+    if let Some(menu) = new.menu {
+        let link = crate::content::menu_tree::LinkWrite {
+            id: new.id,
+            old: old.and_then(|o| o.menu.map(|m| (m, o.fields))),
+            new: (menu, new.fields),
+        };
+        if crate::content::menu_tree::needs_check(&link) {
+            crate::content::menu_tree::check_link_write(conn, link).await?;
+        }
+    }
     // Whether the row's listing under its tags may have moved: a write of
     // the row whose writer did not say it stayed.
     let relisted =
@@ -578,6 +594,10 @@ async fn release_unheld(conn: &mut PgConnection, id: Uuid) -> Result<()> {
 }
 
 /// [`release_unheld`] with the item's type and its unique fields known.
+///
+/// The item's address claims (item type `*`) are never released here: they
+/// go when no `url_alias` row of the item holds the address (the
+/// `url_alias_claim` trigger), whatever the item's fields hold.
 async fn release_unheld_with(
     conn: &mut PgConnection,
     id: Uuid,
@@ -597,7 +617,8 @@ async fn release_unheld_with(
     let held: Vec<(String, String)> = held.into_iter().collect();
     let (names, keys) = split(&held);
     sqlx::query(
-        "DELETE FROM item_unique u WHERE u.item_id = $1 AND NOT (u.item_type = $2 \
+        "DELETE FROM item_unique u WHERE u.item_id = $1 AND u.item_type <> '*' \
+         AND NOT (u.item_type = $2 \
          AND (u.field, u.value_key) IN \
              (SELECT field, value_key FROM unnest($3::text[], $4::text[]) AS h(field, value_key)))",
     )

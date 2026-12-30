@@ -1891,6 +1891,29 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
+        crate::shallow::shallow(self.run_definition_boxed(
+            definition,
+            display,
+            page,
+            exposed_filters,
+            stage_ids,
+            context,
+            scope,
+        ))
+        .await
+    }
+
+    /// `run_definition`'s body, boxed by it (`crate::shallow`).
+    async fn run_definition_boxed(
+        &self,
+        definition: &QueryDefinition,
+        display: &QueryDisplay,
+        page: u32,
+        exposed_filters: HashMap<String, FilterValue>,
+        stage_ids: &[Uuid],
+        context: &QueryContext,
+        scope: &RunScope<'_>,
+    ) -> Result<GatherResult> {
         // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();
@@ -2368,8 +2391,14 @@ impl GatherService {
                         .await;
                     self.resolve_row_authors(&mut rows, &row_items, &viewer)
                         .await;
-                    self.resolve_row_files(&mut rows, &row_items, &viewer, stage_ids)
-                        .await;
+                    self.resolve_row_files(
+                        &mut rows,
+                        &row_items,
+                        &viewer,
+                        stage_ids,
+                        context.language.as_deref(),
+                    )
+                    .await;
                     self.drop_hidden_links(&mut rows, &row_items, &viewer).await;
                 }
                 Some(rc) if rc.name == CATEGORY_TERM_RECORD_TYPE => {
@@ -2529,6 +2558,8 @@ impl GatherService {
     /// the uploader of an orphan), never a way round it. A row with no such file gets no `files` key, and a gather's
     /// own `files` (a column or an include of that name) is never replaced.
     ///
+    /// In a `language`, their texts are those of their translations.
+    ///
     /// A failed lookup is not fatal: the row keeps its bare file ids, which is
     /// what it carried before.
     async fn resolve_row_files(
@@ -2537,6 +2568,7 @@ impl GatherService {
         row_items: &[access::RowItem],
         viewer: &UserContext,
         stage_ids: &[Uuid],
+        language: Option<&str>,
     ) {
         let (Some(items), Some(files), Some(types)) = (
             self.item_access.get(),
@@ -2610,7 +2642,7 @@ impl GatherService {
         // Every row's media in one statement, under the rule their files are
         // served by (`content::media_load`), none when no row names one.
         let media = items
-            .media_for_rows(&ids_of(true), &shown, stage_ids, viewer, |uri| {
+            .media_for_rows(&ids_of(true), &shown, stage_ids, viewer, language, |uri| {
                 storage.public_url(uri)
             })
             .await
@@ -2619,7 +2651,7 @@ impl GatherService {
                 HashMap::new()
             });
         let found = match items
-            .files_for_rows(&ids, &shown, |uri| storage.public_url(uri))
+            .files_for_rows(&ids, &shown, language, |uri| storage.public_url(uri))
             .await
         {
             Ok(found) => found,

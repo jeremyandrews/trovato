@@ -4,9 +4,9 @@
 //! (`routes::admin_form`): the add and edit form, and the confirmation that
 //! deletes an alias.
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form as PostedBody, Router};
 use serde::Serialize;
 use tower_sessions::Session;
@@ -162,6 +162,74 @@ fn read_alias(posted: &PostedForm) -> (AliasValues, Vec<ValidationError>) {
         errors.push(ValidationError::field("alias", "Alias path is required."));
     }
     (values, errors)
+}
+
+/// The refusal of an alias write made with the session in a stage that would
+/// change an item's address on Live (BG15x): this screen writes Live rows.
+/// A translation's address (a language other than the item's own) can be
+/// changed on Live only until translations' addresses are staged; the item's
+/// own is changed in the stage on its edit form. `sources` are the paths the
+/// write touches (the posted one and, on an edit or a delete, the stored
+/// one). A session stage that cannot be told, or an item that cannot be
+/// read, refuses the write rather than writing Live.
+async fn stage_refusal(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    sources: &[&str],
+    languages: &[&str],
+) -> Option<ValidationError> {
+    let items: Vec<uuid::Uuid> = sources
+        .iter()
+        .filter_map(|source| {
+            crate::services::url_alias::normalize_path(source)
+                .strip_prefix("/item/")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let viewer = super::helpers::user_context_for(state, user).await;
+    match super::helpers::write_stage(state, &viewer, session).await {
+        Ok(None) => return None,
+        Ok(Some(_)) => {}
+        Err(e) => {
+            let message = e
+                .downcast_ref::<super::helpers::StageWriteRefused>()
+                .map_or(
+                    "The session's stage could not be read: switch to Live, then try again.",
+                    |r| r.0,
+                );
+            return Some(ValidationError::field("alias", message));
+        }
+    }
+    for id in items {
+        let item = match state.items().load(id).await {
+            Ok(Some(item)) => item,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, item_id = %id, "alias write refused: the item could not be read");
+                return Some(ValidationError::field(
+                    "alias",
+                    "The item this address points at could not be read. Nothing was changed.",
+                ));
+            }
+        };
+        let translation = languages
+            .iter()
+            .any(|language| !language.is_empty() && *language != item.language);
+        return Some(ValidationError::field(
+            "alias",
+            if translation {
+                "A translation's address can be changed on Live only: switch to Live to change it."
+            } else {
+                "An item's address in a stage is changed on the item's edit form in the stage, \
+                 or here on Live."
+            },
+        ));
+    }
+    None
 }
 
 /// Render the add form, or the edit form of the alias `editing`.
@@ -324,6 +392,17 @@ async fn add_alias_submit(
         &mut errors,
     )
     .await;
+    if let Some(refusal) = stage_refusal(
+        &state,
+        &session,
+        &user,
+        &[&values.source],
+        &[&values.language],
+    )
+    .await
+    {
+        errors.push(refusal);
+    }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -398,6 +477,26 @@ async fn edit_alias_submit(
         &mut errors,
     )
     .await;
+    let stored = match UrlAlias::find_by_id(state.db(), alias_id).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load url alias");
+            return render_server_error("Failed to load URL alias.");
+        }
+    };
+    let (stored_source, stored_language) =
+        stored.map(|a| (a.source, a.language)).unwrap_or_default();
+    if let Some(refusal) = stage_refusal(
+        &state,
+        &session,
+        &user,
+        &[&values.source, &stored_source],
+        &[&values.language, &stored_language],
+    )
+    .await
+    {
+        errors.push(refusal);
+    }
     let form_state =
         match admin_form::check(&state, &session, &user, &posted, ALIAS_FORM_ID, errors).await {
             Ok(form_state) => form_state,
@@ -487,9 +586,28 @@ async fn delete_alias(
         Ok(user) => user,
         Err(refusal) => return refusal,
     };
+    let stored = match UrlAlias::find_by_id(state.db(), alias_id).await {
+        Ok(stored) => stored,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load url alias");
+            return render_server_error("Failed to load URL alias.");
+        }
+    };
+    let mut errors = Vec::new();
+    if let Some(stored) = &stored
+        && let Some(refusal) = stage_refusal(
+            &state,
+            &session,
+            &user,
+            &[&stored.source],
+            &[&stored.language],
+        )
+        .await
+    {
+        errors.push(refusal);
+    }
     let form_state =
-        match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, Vec::new()).await
-        {
+        match admin_form::check(&state, &session, &user, &posted, DELETE_FORM_ID, errors).await {
             Ok(form_state) => form_state,
             Err(Ok(errors)) => return super::admin_form::refused(&errors),
             Err(Err(response)) => return response,
@@ -518,14 +636,14 @@ pub fn router() -> Router<AppState> {
         .route("/admin/structure/aliases", get(list_aliases))
         .route(
             "/admin/structure/aliases/add",
-            get(add_alias_form).post(add_alias_submit),
+            get(add_alias_form).post(add_alias_submit.erased()),
         )
         .route(
             "/admin/structure/aliases/{id}/edit",
-            get(edit_alias_form).post(edit_alias_submit),
+            get(edit_alias_form).post(edit_alias_submit.erased()),
         )
         .route(
             "/admin/structure/aliases/{id}/delete",
-            get(delete_alias_form).post(delete_alias),
+            get(delete_alias_form).post(delete_alias.erased()),
         )
 }

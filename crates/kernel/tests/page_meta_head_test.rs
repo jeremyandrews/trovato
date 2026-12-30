@@ -305,7 +305,10 @@ fn an_article_item_gets_article_og_type_and_timestamps() {
         let app = shared_app().await;
         // `blog` belongs to the trovato_blog plugin and other files assert its
         // declared fields; seeding it with this file's fixture fields must not
-        // outlive the test.
+        // outlive the test. Where there was no `blog`, putting it back removes
+        // it, so the test takes the turn every test that changes `blog` takes.
+        static BLOG_TYPE: common::SiteLock = common::SiteLock::new("type:blog");
+        BLOG_TYPE.hold().await;
         app.restore_content_type_on_exit(ARTICLE_TYPE).await;
         ensure_item_type(app, ARTICLE_TYPE, "Blog").await;
 

@@ -656,7 +656,19 @@ impl Item {
 
     /// Create a new item with initial revision.
     pub async fn create(pool: &PgPool, input: CreateItem) -> Result<Self> {
-        Self::create_with_file_refs(pool, input, None, None, None, None, None, None, None).await
+        Self::create_with_file_refs(
+            pool,
+            input,
+            &crate::content::item_alias::AliasWrite::Keep,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::create`], also writing the item's file references (and promoting
@@ -677,6 +689,7 @@ impl Item {
     pub(crate) async fn create_with_file_refs(
         pool: &PgPool,
         input: CreateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
@@ -694,6 +707,7 @@ impl Item {
             &mut tx,
             item_id,
             input,
+            alias,
             refs,
             created,
             moderation_state,
@@ -722,6 +736,7 @@ impl Item {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         item_id: Uuid,
         input: CreateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         created: Option<i64>,
         moderation_state: Option<&str>,
@@ -740,7 +755,7 @@ impl Item {
         };
 
         // Insert item (without current_revision_id first)
-        sqlx::query(
+        let row_stage: Uuid = sqlx::query_scalar(
             r#"
             INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, changed, promote, sticky, fields, stage_id, language, item_group_id, tenant_id, retention_days, host_id, thread, menu_name, category_id)
             VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10,
@@ -749,6 +764,7 @@ impl Item {
                     CASE WHEN $17::uuid IS NULL AND $19::text IS NULL AND $20::text IS NULL THEN
                         COALESCE($16, (SELECT data_retention_days FROM users WHERE id = $4))
                     END, $17, $18, $19, $20)
+            RETURNING stage_id
             "#,
         )
         .bind(item_id)
@@ -784,16 +800,32 @@ impl Item {
         // A tag's category (BG11 part 12). A tag is the site's too, so it has no
         // retention either.
         .bind(category)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await
         .context("failed to insert item")?;
+
+        // The new item's address, which its first revision records.
+        let recorded = crate::content::item_alias::write(
+            tx,
+            crate::content::item_alias::Holder {
+                id: item_id,
+                language: input.language.as_deref().unwrap_or("en"),
+                row_stage,
+                pending: None,
+                revision: revision_id,
+                by: Some(input.author_id),
+            },
+            alias,
+        )
+        .await?;
 
         // Insert initial revision
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
-                    (SELECT retention_days FROM item WHERE id = $2))
+                    (SELECT retention_days FROM item WHERE id = $2),
+                    COALESCE($10, item_alias_value($2, NULL)))
             "#,
         )
         .bind(revision_id)
@@ -805,6 +837,7 @@ impl Item {
         .bind(now)
         .bind(input.log.as_deref().unwrap_or("Initial revision"))
         .bind(moderation_state)
+        .bind(recorded)
         .execute(&mut **tx)
         .await
         .context("failed to insert initial revision")?;
@@ -825,6 +858,7 @@ impl Item {
             id: item_id,
             item_type: &input.item_type,
             fields: &fields,
+            menu,
         };
         if let (Some(adoption), Some(refs)) = (adoption, refs) {
             adoption.run(tx, row, refs).await?;
@@ -848,7 +882,18 @@ impl Item {
         input: UpdateItem,
     ) -> Result<Option<Self>> {
         Self::update_with_file_refs(
-            pool, id, author_id, input, None, None, None, None, None, None,
+            pool,
+            id,
+            author_id,
+            input,
+            &crate::content::item_alias::AliasWrite::Keep,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
         )
         .await
     }
@@ -884,33 +929,67 @@ impl Item {
     /// the write is judged again over the locked row's title and fields
     /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
     /// a refusal.
+    ///
+    /// With `link`, the item is a menu link, and its menu is locked before its
+    /// row ([`crate::content::menu_tree`]). Without, a menu link whose menu
+    /// another write holds is written again from the start with it.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
         id: Uuid,
         author_id: Uuid,
         input: UpdateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
+        mut link: bool,
     ) -> Result<Option<Self>> {
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-        let found = Self::update_in(
-            &mut tx,
-            id,
-            author_id,
-            input,
-            refs,
-            moderation_state,
-            decided_on,
-            check,
-            adoption,
-            expected,
-        )
-        .await?;
+        let mut input = input;
+        let (tx, found) = loop {
+            let mut tx = pool.begin().await.context("failed to start transaction")?;
+            let menu = if link {
+                crate::content::menu_tree::lock_menu_of_link(&mut tx, id, false)
+                    .await?
+                    .unwrap_or_default()
+            } else {
+                None
+            };
+            let written = Self::update_in(
+                &mut tx,
+                id,
+                author_id,
+                input,
+                alias,
+                refs,
+                moderation_state,
+                decided_on,
+                check,
+                adoption,
+                expected,
+                menu.as_deref(),
+            )
+            .await;
+            match written {
+                Ok(found) => break (tx, found),
+                // A menu link, whose menu another write holds: again, the menu
+                // first. The rollback frees the row it waits for.
+                Err(e) if !link => {
+                    match e.downcast::<crate::content::menu_tree::MenuNotHeld<UpdateItem>>() {
+                        Ok(crate::content::menu_tree::MenuNotHeld(again)) => {
+                            tx.rollback().await.context("failed to roll back")?;
+                            input = again;
+                            link = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if !found {
             return Ok(None);
         }
@@ -926,24 +1005,28 @@ impl Item {
     /// [`Self::update_with_file_refs`] in the caller's transaction; `false`
     /// when the request's site has no such item. The caller invalidates the
     /// navigation cache once the transaction commits. With `expected`, the
-    /// locked row's current revision must be that one.
+    /// locked row's current revision must be that one. `menu` is a menu link's
+    /// menu, which the caller has locked ([`crate::content::menu_tree`]).
     ///
     /// # Errors
     ///
     /// As [`Self::update_with_file_refs`], and [`RevisionChanged`]; the caller
-    /// rolls back.
+    /// rolls back. Without `menu`, a menu link whose menu another write holds
+    /// is `MenuNotHeld` (`content::menu_tree`), carrying `input` back.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
         author_id: Uuid,
         input: UpdateItem,
+        alias: &crate::content::item_alias::AliasWrite,
         refs: Option<&crate::content::file_refs::FileReferences>,
         moderation_state: Option<&str>,
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
+        menu: Option<&str>,
     ) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
@@ -951,6 +1034,22 @@ impl Item {
         let Some(current) = Self::lock_row(tx, id).await? else {
             return Ok(false);
         };
+        // A menu link whose writer did not lock its menu first is checked
+        // under the lock all the same, taken now without waiting: a write that
+        // holds it may wait for this row (`content::menu_tree`). When one
+        // does, the writer starts again with the menu locked first.
+        let unlocked_menu = match menu {
+            None if current.kind == crate::content::kind::MENU_LINK_CODE => {
+                match crate::content::menu_tree::lock_menu_of_link(tx, id, true).await? {
+                    Ok(menu) => menu,
+                    Err(()) => {
+                        return Err(crate::content::menu_tree::MenuNotHeld(input).into());
+                    }
+                }
+            }
+            _ => None,
+        };
+        let menu = menu.or(unlocked_menu.as_deref());
         Self::unmoved(tx, id, decided_on).await?;
         Self::still_at(expected, current.current_revision_id, decided_on)?;
         if let Some(check) = check {
@@ -987,12 +1086,28 @@ impl Item {
         let item_author = input.author_id.unwrap_or(current.author_id);
         let created = input.created.unwrap_or(current.created);
 
+        // The item's address on its own stage, which the revision records.
+        let recorded = crate::content::item_alias::write(
+            tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &current.language,
+                row_stage: current.stage_id,
+                pending: None,
+                revision: revision_id,
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
+
         // Create new revision FIRST (before updating item to point to it)
         sqlx::query(
             r#"
-            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days)
+            INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, (SELECT tenant_id FROM item WHERE id = $2),
-                    (SELECT retention_days FROM item WHERE id = $2))
+                    (SELECT retention_days FROM item WHERE id = $2),
+                    COALESCE($10, item_alias_value($2, NULL)))
             "#,
         )
         .bind(revision_id)
@@ -1004,6 +1119,7 @@ impl Item {
         .bind(now)
         .bind(log)
         .bind(moderation_state)
+        .bind(recorded)
         .execute(&mut **tx)
         .await
         .context("failed to insert revision")?;
@@ -1068,6 +1184,7 @@ impl Item {
             id,
             item_type: &item_type,
             fields: &fields,
+            menu,
         };
         if let (Some(adoption), Some(refs)) = (adoption, refs) {
             adoption.run(tx, row, refs).await?;
@@ -1078,6 +1195,7 @@ impl Item {
                 id,
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
+                menu,
             }),
             Some(row),
             crate::content::item_write::WriteStage::Row,
@@ -1201,8 +1319,10 @@ impl Item {
         Ok(Self::delete_with_translations(pool, id).await?.is_some())
     }
 
-    /// [`Self::delete`], saying which translations went with the item: `None`
-    /// when there was no item.
+    /// [`Self::delete`], saying which items it changed besides: the translations
+    /// that went with it and, for a menu link, the links moved from under it to
+    /// its parent ([`crate::content::menu_tree::move_children`]). `None` when
+    /// there was no item.
     pub(crate) async fn delete_with_translations(
         pool: &PgPool,
         id: Uuid,
@@ -1228,6 +1348,11 @@ impl Item {
     /// references and the item's translations, with their revisions, go by
     /// `ON DELETE CASCADE`. The caller invalidates the
     /// navigation cache once the transaction commits.
+    ///
+    /// A menu link's menu is locked by its first statement, before any item
+    /// row, and the links under it move to its parent
+    /// ([`crate::content::menu_tree`]): every writer that deletes one by id
+    /// (`ItemService`, `trovato import`, config import) does so here.
     pub async fn delete_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
@@ -1235,7 +1360,9 @@ impl Item {
         Ok(Self::delete_taking_in(tx, id).await?.is_some())
     }
 
-    /// [`Self::delete_in`], saying which translations went with the item:
+    /// [`Self::delete_in`], saying which items it changed besides, as
+    /// [`Self::delete_with_translations`] does: the translations that went
+    /// with the item and, for a menu link, the links moved from under it.
     /// `None` when the request's site has no such item.
     pub(crate) async fn delete_taking_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1244,12 +1371,18 @@ impl Item {
         let source = format!("/item/{id}");
         // This site's aliases only: another site's alias naming this item's
         // path must not take this site's menu links at its own path with it.
-        let mut paths: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT alias FROM url_alias WHERE source = $1{}",
+        // In the same statement, before any item row, a menu link's menu is
+        // locked (`content::menu_tree`): the links under it move to its parent
+        // below.
+        let (mut paths, _): (Vec<String>, i64) = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH {} SELECT ARRAY(SELECT alias FROM url_alias WHERE source = $1{}), \
+             (SELECT count(*) FROM held)",
+            crate::content::menu_tree::hold_menu_of_deleted_cte(None),
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(&source)
-        .fetch_all(&mut **tx)
+        .bind(id)
+        .fetch_one(&mut **tx)
         .await
         .context("failed to load item aliases")?;
         paths.push(source.clone());
@@ -1259,15 +1392,19 @@ impl Item {
 
         // Its translations go by the cascade. Read once the item is locked:
         // none is added after that.
-        sqlx::query(AssertSqlSafe(format!(
-            "SELECT 1 FROM item WHERE id = $1{} FOR UPDATE",
+        let menu: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT menu_name FROM item WHERE id = $1{} FOR UPDATE",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .context("failed to lock the item to delete")?;
-        let translations = Self::ids(crate::stage::hosted::of(tx, id, true).await?);
+        let mut translations = Self::ids(crate::stage::hosted::of(tx, id, true).await?);
+        // A menu link's links move to its parent.
+        if let Some(Some(menu)) = menu {
+            translations.extend(crate::content::menu_tree::move_children(tx, id, &menu).await?);
+        }
 
         // It leaves the counts first, in this transaction.
         let freed = crate::aggregate::release(tx, &[id]).await?;
@@ -1412,6 +1549,7 @@ impl Item {
             None,
             None,
             None,
+            &crate::content::item_alias::AliasWrite::Keep,
         )
         .await
     }
@@ -1636,6 +1774,9 @@ impl Item {
     /// history (the item row when it has none). `title` and `fields` the write
     /// leaves `None` are that revision's; with `check`, the write is judged
     /// again over its title and fields, and nothing is written on a refusal.
+    /// `alias` is written on the item's row in the same transaction, after
+    /// those checks: the draft's address is the item's at once, as before
+    /// addresses were revision values, and a refusal writes neither.
     /// Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
@@ -1649,6 +1790,7 @@ impl Item {
         decided_on: Option<&DecidedOn>,
         check: Option<&crate::content::item_checks::LockedCheck>,
         expected: Option<Uuid>,
+        alias: &crate::content::item_alias::AliasWrite,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut tx = pool
@@ -1656,9 +1798,9 @@ impl Item {
             .await
             .context("failed to start a forward revision")?;
         // Only an item the request's site can see takes a revision.
-        if !Self::lock_item_row(&mut tx, id).await? {
+        let Some(row) = Self::lock_row(&mut tx, id).await? else {
             anyhow::bail!("item not found: {id}");
-        }
+        };
         Self::unmoved(&mut tx, id, decided_on).await?;
         Self::still_at(expected, decided_on.and_then(|d| d.current), decided_on)?;
         let continued = if check.is_some() || title.is_none() || fields.is_none() {
@@ -1704,9 +1846,22 @@ impl Item {
                 fields.unwrap_or_default(),
             ),
         };
+        crate::content::item_alias::write(
+            &mut tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &row.language,
+                row_stage: row.stage_id,
+                pending: None,
+                revision: row.current_revision_id.unwrap_or(id),
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
         let inserted = sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days) \
-             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days FROM item WHERE id = $2{}",
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, alias) \
+             SELECT $1, $2, $3, $4, 0, $5, $6, $7, $8, tenant_id, retention_days, item_alias_value($2, NULL) FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1761,6 +1916,7 @@ impl Item {
             None,
             None,
             None,
+            &crate::content::item_alias::AliasWrite::Keep,
         )
         .await
         .map(|(revision_id, _, _)| revision_id)
@@ -1794,6 +1950,7 @@ impl Item {
             crate::content::media::Adoption<'_>,
             &crate::content::file_refs::FileReferences,
         )>,
+        alias: &crate::content::item_alias::AliasWrite,
     ) -> Result<(Uuid, String, serde_json::Value)> {
         let revision_id = Uuid::now_v7();
         let now = chrono::Utc::now().timestamp();
@@ -1805,14 +1962,16 @@ impl Item {
         Self::unmoved(&mut tx, id, decided_on).await?;
         // Always read: the version continued is also what the stage held
         // before, whose unique claims the save may release.
-        let (item_type, pending_title, previous, pending_status): (
+        let (item_type, pending_title, previous, pending_status, language, row_stage): (
             String,
             String,
             serde_json::Value,
             i16,
+            String,
+            Uuid,
         ) = sqlx::query_as(
             "SELECT i.type, COALESCE(r.title, i.title), COALESCE(r.fields, i.fields), \
-                 COALESCE(r.status, i.status) \
+                 COALESCE(r.status, i.status), i.language, i.stage_id \
                  FROM item i \
                  LEFT JOIN stage_item_revision p ON p.item_id = i.id AND p.stage_id = $2 \
                  LEFT JOIN item_revision r ON r.id = p.revision_id \
@@ -1842,10 +2001,25 @@ impl Item {
             Some(fields) => (fields, Some(previous)),
             None => (previous, None),
         };
+        // The stage's address of the item, which its revision records.
+        let recorded = crate::content::item_alias::write(
+            &mut tx,
+            crate::content::item_alias::Holder {
+                id,
+                language: &language,
+                row_stage,
+                pending: Some(stage),
+                revision: revision_id,
+                by: Some(author_id),
+            },
+            alias,
+        )
+        .await?;
         let inserted = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
-             log, moderation_state, tenant_id, stage_id, retention_days) \
-             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days FROM item WHERE id = $2{}",
+             log, moderation_state, tenant_id, stage_id, retention_days, alias) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, tenant_id, $10, retention_days, \
+                    COALESCE($11, item_alias_value($2, $10)) FROM item WHERE id = $2{}",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(revision_id)
@@ -1858,6 +2032,7 @@ impl Item {
         .bind(log)
         .bind(moderation_state)
         .bind(stage)
+        .bind(recorded)
         .execute(&mut *tx)
         .await
         .context("failed to insert the stage's revision")?;
@@ -1869,6 +2044,7 @@ impl Item {
             id,
             item_type: &item_type,
             fields: &fields,
+            menu: None,
         };
         if let Some((adoption, refs)) = adoption {
             adoption.run(&mut tx, row, refs).await?;
@@ -1879,6 +2055,7 @@ impl Item {
                 id,
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
+                menu: None,
             }),
             Some(row),
             crate::content::item_write::WriteStage::Pending(stage),

@@ -1828,6 +1828,7 @@ impl ItemService {
             &mut tx,
             id,
             input,
+            &crate::content::item_alias::AliasWrite::Keep,
             Some(&refs),
             None,
             None,
@@ -2150,12 +2151,14 @@ impl ItemService {
             item.id,
             user.id,
             input,
+            &crate::content::item_alias::AliasWrite::Keep,
             refs,
             None,
             None,
             Some(&check),
             None,
             expected,
+            None,
         )
         .await?;
         if !found {

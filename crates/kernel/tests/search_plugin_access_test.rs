@@ -414,6 +414,7 @@ fn the_media_listing_takes_the_plugins_answers_in() {
                         id: item,
                         item_type: &item_type,
                         fields: &fields,
+                        menu: None,
                     },
                     &[up.id],
                     &[],

@@ -3,9 +3,10 @@
 Status: design and part plan (BG15a). Part 1, the item reference index
 (BG15b), part 2, the media kind and the published image rule (BG15ca and
 BG15cb), part 13, the tile kind and its types (BG15n), part 14, tile
-placements and their conditions (BG15o), and part 18, the menu
-link kind (BG15s), are built, and so is every
-other part marked **Built** below; the rest is not yet. Each part in
+placements and their conditions (BG15o), part 18, the menu link kind (BG15s),
+part 19, serialized parent changes (BG15t), and part 23, an item's address as
+a value of its revision (BG15x), are built, and so is every other part marked
+**Built** below; the rest is not yet. Each part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (BG11a), whose kinds,
 generic field validation, row effects, aggregate store and Kind access step it
@@ -230,9 +231,11 @@ changed or were wrong are marked **changed**.
 - **Changed**: nothing creates a redirect when an alias changes. The
   `trovato_redirects` manifest describes "automatic alias-change tracking",
   but the plugin implements only `tap_menu` and `tap_perm`.
-- Inside a stage (true): `UrlAliasService::set_for_item` and
-  `pathauto` write on `item.stage_id`, which for a Live item edited in a
-  stage is Live, so the stage edit changes the Live alias at once. Menu links
+- Inside a stage: **changed by BG15x** (part 23). Before it, a form or API
+  edit of a Live item in a stage wrote a stage row, but the old address kept
+  answering in the stage, a publish left it beside the new one, and the alias
+  screens changed Live from a stage. The address is now a value of the
+  revision ([Aliases](#aliases)). Menu links
   made in a stage are rows with that stage's id, moved to Live at publish by
   `UPDATE menu_link SET stage_id` (`stage/execute.rs`); a Live link edited from
   a stage's item form is edited in place.
@@ -842,8 +845,10 @@ needs it.
   (default 9), `link_types` (the link types its links may be), `settings`,
   exported as `menu.<name>.yml`. Every distinct `menu_name` has a row, a
   trigger on `menu_link` makes a missing one, and the item form offers the
-  menus its type names in `settings.menus`. Nothing reads `max_depth` or
-  `link_types` yet.
+  menus its type names in `settings.menus`. The checks of part 19 read
+  `max_depth` (a menu is never deeper than the 16 levels the renderer draws),
+  and a config import that lowers it below the menu's links is refused.
+  Nothing reads `link_types` yet.
 - **An editor made link is an item** of a type of kind `menu_link` (kind 7).
   The default link type `menu_link` has: title (the link text), `link` (a
   `Link` field: an item target, an internal path or an external URL),
@@ -884,16 +889,41 @@ needs it.
 
 ### Parent changes are serialized
 
-- Every write that sets or changes a link's `parent`, creates a link or
-  deletes one takes `SELECT ... FROM menu WHERE tenant_id = $1 AND name = $2
-  FOR UPDATE` in the item write transaction before it reads the tree, and only
-  then checks. The lock and the check live in BG11a's `apply_row_effects`,
-  which every writer calls (`ItemService`, `trovato import`, config import,
-  stage publish, `trovato generate`), not in `ItemService` alone, so no writer
-  can skip them. The checks: the parent is a link of the same menu; the new parent is not
-  the link itself or one of its descendants (one recursive read of the new
-  parent's ancestors, at most `max_depth` rows); the resulting depth is at
-  most `max_depth`. A move between two menus locks both rows in name order.
+- Every writer of a link item locks the `menu` row of each menu the write
+  touches (`SELECT ... FROM menu WHERE tenant_id = $1 AND name = ANY($2)
+  ORDER BY name FOR NO KEY UPDATE`, two rows in name order for a move between
+  menus) as the first statement of its transaction, before any item row:
+  `ItemService`'s create, update and delete, the deletes of `trovato import`
+  and config import, and `trovato generate`. A lock taken after the item row
+  would let two writers wait on each other, since deleting a link also
+  updates its children. The checks live in BG11a's `apply_row_effects`, which
+  every writer calls, and take the same lock again first: one more statement,
+  which waits for nothing when the lock is held. A writer that took the item
+  row first takes the menu without waiting (`NOWAIT`); the model's update then
+  starts again with the menu first, and any other such writer fails, storing
+  nothing. `trovato import` writes a whole file in one transaction, locking
+  each record's rows as it reaches them, so two imports that delete links of
+  two menus in opposite orders can wait on each other, as two that write the
+  same items in opposite orders can; the database then ends one, which stores
+  nothing. The checks: the parent is a link of the same menu, its id written
+  as a hyphenated lower case UUID string, the one form the checks' SQL reads;
+  the new parent is not the link itself or one of its descendants (one
+  recursive read up from the new parent, one row a level, at most
+  `max_depth + 1` rows); the new parent's depth plus the height of the moved
+  link with the links under it (one recursive read down) is at most
+  `max_depth`, a top level link being at depth 1. A menu that already holds a
+  loop or links nested too deep is never stuck: a write that makes neither
+  worse is allowed. A link in a loop may stay in one only of links that were
+  in its loop already, and a link already too deep may move to where it is no
+  deeper; only then are the chains up read to their ends (at most 10,000 rows
+  each), and every read stops at a link it has seen or at a bound. A link naming
+  a menu that has no `menu` row is refused; no writer makes a menu by naming
+  it (a standard menu, which every site has, keeps the record part 18 gives it
+  on its first link). Each refusal is a field error on the parent field: `cycle`,
+  `max_depth`, or `cardinality` for the 10,001st link.
+- Deleting a link moves the links under it to its parent (to the top when it
+  has none), each with a revision, in the delete's transaction and under the
+  lock.
 - Two concurrent writes to one menu therefore run their checks one after the
   other, each against the other's committed result, so no sequence of
   concurrent edits from the menu admin, the item form, config import or the
@@ -1000,6 +1030,9 @@ setting come after this plan, on the storage BG15w leaves.
   language) on its Live branch, so an item whose alias the stage changed
   answers at the new alias in the stage and no longer at the old one. Index:
   `(item_id, language, stage_id)`. Live lookups are unchanged.
+  **As built** (part 23), the Live branch skips a Live row the stage holds a
+  deletion record of, which a stage save writes for the item's row when it
+  changes or removes the address; see part 23 for why.
 - **Publish makes it current**: in the publish transaction the stage's
   `url_alias` rows replace the items' Live rows (delete the Live row, move the
   stage row's `stage_id` to Live), and the old Live alias gets an automatic
@@ -1197,7 +1230,7 @@ on `kind` and built concurrently in `-- no-transaction` migrations.
 | Menu load, cold | `(tenant_id, menu_name, id) WHERE kind = 7` | Index Scan over the rendered menus' links, at most 10,000 per menu | BG15u |
 | Menu admin of one menu | the same | Index Scan | BG15v |
 | Links to a deleted item | `item_reference` primary key on `target_id` | Index Scan | BG15v |
-| Parent cycle check | primary key of `item` | Recursive CTE, at most `max_depth` probes | BG15t |
+| Parent cycle and depth check | `(tenant_id, menu_name, id) WHERE kind = 7` | Recursive CTE up, at most `max_depth + 1` probes; one Index Scan of the menu's links for the height below; an Index Only Scan count that stops at 10,001 | BG15t |
 | Menu cycle check (stage save, Live save, publish) | the menu index, `stage_item_revision (item_id)` | Index Scans over one view of one menu, at most 10,000 links, independent of the number of open stages | BG15zb |
 | Alias lookup | unique `(tenant_id, alias, language, stage_id)` and `lower(alias)` | as today: Index Scan, cached | BG15x |
 | Stage shadow of a Live alias | `url_alias (item_id, language, stage_id)` | Index Scan inside the same statement | BG15x |
@@ -1866,8 +1899,10 @@ store), BG11u (stages for non content kinds).
       and `name_2`.
     - **One statement for a page's tiles**, as before the move: the placements
       drawn under the page's theme joined to their items, in the tile's own
-      words. `render_placed_regions` (part 14) stays for part 17, which brings
-      the translations.
+      words. In another language than the site's own the same statement brings each
+      tile's published translation (T11 of
+      [translations-as-items.md](translations-as-items.md)), and the order stays that
+      of the tiles' own titles. `render_placed_regions` (part 14) stays for part 17.
     - **Compiled patterns are kept between pages**, in the process
       (`pattern_store::PatternStore`), keyed by the pattern's own text, so no
       write has to clear them and two sites with one pattern share it. The store
@@ -1951,7 +1986,7 @@ store), BG11u (stages for non content kinds).
       does not cache what it read. Part 20 caches it as `config_menus` does.
     Waits on: BG15b, BG11b, BG11f, BG11g. Unblocks: BG15t.
 
-19. **Serialized parent changes (BG15t).**
+19. **Serialized parent changes (BG15t).** **Built.**
     The cycle check exists, unlocked, in `services::menu_edit`, for the menu
     screens and the tools.
     Scope: the menu row lock, the cycle and depth checks and the 10,000 bound
@@ -1965,6 +2000,31 @@ store), BG11u (stages for non content kinds).
     switch) stores a cycle, so the test bites; depth beyond
     `max_depth` refused; the 10,001st link refused. Fails on `main`, where the
     first case stores a cycle.
+    As built:
+    - The lock is the first statement of every writer of a link item, before
+      any item row (`content::menu_tree`), not inside `apply_row_effects`
+      alone, which takes it again before it checks. A lock taken after the
+      item row would let a delete, which also updates the deleted link's
+      children, and an edit of a child wait on each other.
+    - Depth counts the moved link's own subtree: the new parent's depth plus
+      the height of the link with the links under it, at most `max_depth`.
+    - A stored loop, or a menu already deeper than it allows, never blocks a
+      repair: a write that makes neither worse passes. A loop takes in no link
+      that was not in it, and a link already too deep goes no deeper.
+    - A menu is never deeper than 16 levels, the most the renderer draws,
+      whatever its `max_depth`, so every read is bounded; a config import that
+      lowers `max_depth` below the menu's links is refused.
+    - A parent is written as a hyphenated lower case UUID string, the one form
+      the checks' SQL reads; any other is refused.
+    - `trovato generate --menu-links` refuses a menu too shallow or too full
+      for the links, before it writes any and again under the lock for each
+      batch.
+    - Deleting a link moves the links under it to its parent (to the top for a
+      link stored as its own parent).
+    - No form, API, tool or import creates or moves a link item yet, so the refusals are
+      proven through `ItemService` and plugin `save-item`; the form, the JSON
+      API, MCP and both imports inherit the checks from `apply_row_effects`
+      when parts 20 and 21 open them, and must test them then.
     Waits on: BG15s. Unblocks: BG15u.
 
 20. **Menu links move (BG15u).**
@@ -2047,6 +2107,53 @@ store), BG11u (stages for non content kinds).
     stage saves, the shadow, publish and discard second.
     Waits on: BG11e. Unblocks: BG15y, BG15z, per language aliases on the
     stage overlay.
+    **Built.** Migrations:
+    `20270102015808_incompatible_item_revision_alias.sql` and the index
+    `20270102020946_url_alias_item_index.sql` (concurrent). Tests:
+    `crates/kernel/tests/stage_alias_test.rs` and, for the upgrade,
+    `url_alias_revision_migration_test.rs`. As built:
+    - The address is written by `content::item_alias::write` in the save's
+      transaction, beside `apply_row_effects` and before the revision insert,
+      since the revision records it and revisions are immutable. A save that
+      keeps the address records it through `item_alias_value()` inside the
+      insert, so it adds no statement. The forms, the JSON API and the item
+      tools pass `url_alias` to the save instead of writing it afterwards.
+    - The claims are kept by triggers on `url_alias` (and on an item's
+      insert, for an alias written before its item), so every writer claims:
+      the forms, import, config import, the alias screens, `generate`, the
+      plugins' seed migrations and the stage code's moves alike. The claim
+      of an address goes when no row of its item holds it;
+      `release_unheld_with` leaves claims of item type `*` alone.
+    - The stage shadow is a deletion record of the item's Live row in the
+      stage (`stage_deletion`, `url_alias`), not a `NOT EXISTS` over the
+      stage's rows: one record says both "changed" (beside the stage's row)
+      and "removed" (alone), and the publish, discard, review and undo of
+      deletion records carry it out, drop it, list it and reverse it as they
+      do any other. The stage lookup is one statement over the stage's rows
+      and Live's, without the Live rows the stage removes; Live's lookup is
+      unchanged. An item's extra addresses are not recorded for removal, so
+      they keep answering in the stage and after the publish, except the one
+      the stage makes the item's address, which is hidden in the stage so the
+      publish makes way for the stage's row (and answers there again when the
+      stage moves off it). The stage's row and the record are the pending
+      revision's: a discard takes them with the revision and refuses either
+      alone, and a publish that skips the revision or the stage's address
+      keeps the Live row.
+    - A new item's automatic address is chosen in its own transaction, the
+      next free suffix taken in a savepoint. A Live update that keeps the
+      address follows the pattern in its own transaction too, so its
+      revision records the address it ends at; a revert to a revision that
+      recorded none keeps the current address, the pattern not applied. A
+      draft ahead of the published revision writes its address in the
+      draft's transaction, after the draft's checks.
+    - The alias screens, in a stage, refuse a change or a delete of an
+      item's address: a translation's is changed on Live, the item's own on
+      its form. A session stage that cannot be told, or an item that cannot
+      be read, refuses rather than writing Live.
+    - Where the upgrade left a stage row of one item at an address Live
+      gives another, the Live holder moving off it hands the claim to the
+      stage's row. The versions `keep_item_words` writes (a config import's,
+      the words repair's) record the address too.
 
 24. **Automatic redirects and pathauto on revisions (BG15y).**
     Scope: a redirect of `origin` 1 when a Live alias changes and at publish;

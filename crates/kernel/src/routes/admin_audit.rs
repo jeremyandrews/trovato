@@ -9,10 +9,10 @@
 
 use std::collections::HashMap;
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::Response;
-use axum::routing::get;
 use serde::Serialize;
 use sqlx::AssertSqlSafe;
 use tower_sessions::Session;

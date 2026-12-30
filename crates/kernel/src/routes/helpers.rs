@@ -46,6 +46,11 @@ pub struct CsrfOnlyForm {
 /// on this signs a blocked account out the same way. A session naming a user
 /// who no longer exists is simply nobody.
 pub async fn session_user(state: &AppState, session: &Session) -> Option<User> {
+    crate::shallow::shallow(session_user_boxed(state, session)).await
+}
+
+/// `session_user`'s body, boxed by it (`crate::shallow`).
+async fn session_user_boxed(state: &AppState, session: &Session) -> Option<User> {
     let id: Uuid = crate::routes::auth::session_user_id_in_scope(session).await?;
     let user = state.users().find_by_id(id).await.ok().flatten()?;
     if !user.is_active() {
@@ -85,6 +90,11 @@ async fn attach_credential_grant(session: &Session, user: &mut User) -> Option<(
 /// because `flush` clears it, and the index entry would otherwise outlive the
 /// session. Runs only for a blocked account, never on an ordinary request.
 async fn end_blocked_session(state: &AppState, session: &Session, user_id: Uuid) {
+    crate::shallow::shallow(end_blocked_session_boxed(state, session, user_id)).await;
+}
+
+/// `end_blocked_session`'s body, boxed by it (`crate::shallow`).
+async fn end_blocked_session_boxed(state: &AppState, session: &Session, user_id: Uuid) {
     let device_id: Option<Uuid> = session
         .get(crate::services::session_registry::SESSION_DEVICE_ID)
         .await
@@ -177,6 +187,15 @@ pub async fn require_admin(state: &AppState, session: &Session) -> Result<User, 
 /// permissions. [`render_login_required`] if unauthenticated or blocked.
 /// Returns 403 if the user exists but lacks the permission.
 pub async fn require_permission(
+    state: &AppState,
+    session: &Session,
+    permission: &str,
+) -> Result<User, Response> {
+    crate::shallow::shallow(require_permission_boxed(state, session, permission)).await
+}
+
+/// `require_permission`'s body, boxed by it (`crate::shallow`).
+async fn require_permission_boxed(
     state: &AppState,
     session: &Session,
     permission: &str,
@@ -341,6 +360,22 @@ pub async fn inject_site_context_with_sections(
     sections: Option<&crate::content::headings::PageSections>,
     tiles: Option<crate::services::tile::PageTiles>,
 ) {
+    crate::shallow::shallow(inject_site_context_with_sections_boxed(
+        state, session, viewer, context, path, sections, tiles,
+    ))
+    .await;
+}
+
+/// `inject_site_context_with_sections`'s body, boxed by it (`crate::shallow`).
+async fn inject_site_context_with_sections_boxed(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    context: &mut tera::Context,
+    path: &str,
+    sections: Option<&crate::content::headings::PageSections>,
+    tiles: Option<crate::services::tile::PageTiles>,
+) {
     // Load site name and slogan in a single query: on a site's own host,
     // the site's own name and slogan.
     let all_config = SiteConfig::all_shown_here(state.db()).await;
@@ -464,7 +499,7 @@ pub async fn inject_site_context_with_sections(
         None => crate::services::tile::PageTiles {
             active: state
                 .tiles()
-                .active_under(&state.theme().current_theme_name())
+                .of_page(state, &state.theme().current_theme_name(), &active_language)
                 .await
                 .unwrap_or_default(),
             ..Default::default()
@@ -860,6 +895,19 @@ fn merge_assets_with(
 /// sorted for deterministic template output. The active sidebar link is read
 /// from the context's `path`.
 pub async fn render_admin_template(
+    state: &AppState,
+    viewer: &UserContext,
+    template: &str,
+    context: tera::Context,
+) -> Response {
+    crate::shallow::shallow(render_admin_template_boxed(
+        state, viewer, template, context,
+    ))
+    .await
+}
+
+/// `render_admin_template`'s body, boxed by it (`crate::shallow`).
+async fn render_admin_template_boxed(
     state: &AppState,
     viewer: &UserContext,
     template: &str,
@@ -1442,6 +1490,11 @@ pub async fn admin_user_context(state: &AppState, user: &User) -> UserContext {
 /// [`PermissionService::user_context`](crate::permissions::PermissionService::user_context)
 /// and applies the web failure policy from [`permissions_or_deny_all`].
 pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
+    crate::shallow::shallow(user_context_for_boxed(state, user)).await
+}
+
+/// `user_context_for`'s body, boxed by it (`crate::shallow`).
+async fn user_context_for_boxed(state: &AppState, user: &User) -> UserContext {
     // A token request reads its roles from the database, not the process local
     // cache, so a role removed elsewhere takes effect on the next call.
     let access = if user.credential_grant.is_some() {
@@ -1483,6 +1536,11 @@ pub async fn user_context_for(state: &AppState, user: &User) -> UserContext {
 /// A session naming a user who no longer exists yields the anonymous context,
 /// carrying the anonymous role's permissions, exactly as no session does.
 pub async fn get_user_context(session: &Session, state: &AppState) -> UserContext {
+    crate::shallow::shallow(get_user_context_boxed(session, state)).await
+}
+
+/// `get_user_context`'s body, boxed by it (`crate::shallow`).
+async fn get_user_context_boxed(session: &Session, state: &AppState) -> UserContext {
     let user_id: Option<Uuid> = session.get(SESSION_USER_ID).await.ok().flatten();
 
     // Both branches load a real user and go through the same builder: the

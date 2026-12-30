@@ -1099,6 +1099,88 @@ fn a_tile_placement_write_purges_the_site() {
     });
 }
 
+/// A tile can be on any page, so a page a CDN holds in Italian is cleared when
+/// the tile's Italian words are saved, saved again and taken off the site.
+#[test]
+fn a_translation_of_a_tile_purges_the_site() {
+    run_test(async {
+        TEST_SERIAL.hold().await;
+        let (dispatcher, app, cron, bodies) = recording_purge_plugin().await;
+        common::ensure_translation_table(&app);
+        sqlx::query(
+            "INSERT INTO language (id, label) VALUES ('it', 'Italian') ON CONFLICT DO NOTHING",
+        )
+        .execute(&app.db)
+        .await
+        .expect("have Italian");
+        app.state
+            .reload_languages()
+            .await
+            .expect("read the languages");
+        let items = app.state.items();
+        let tile = items
+            .create(
+                CreateItem {
+                    item_type: "basic".to_string(),
+                    title: "Hours".to_string(),
+                    author_id: Uuid::nil(),
+                    status: Some(1),
+                    promote: Some(0),
+                    sticky: Some(0),
+                    fields: Some(serde_json::json!({})),
+                    stage_id: None,
+                    language: Some("en".to_string()),
+                    log: None,
+                },
+                &admin(),
+            )
+            .await
+            .expect("create a tile item")
+            .id;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM item WHERE id = $1")
+                .bind(tile)
+                .execute(&pool)
+                .await;
+        });
+        for (write, words) in [
+            ("a first save", Some("Orari")),
+            ("other words", Some("Orario")),
+            ("off the site", None),
+        ] {
+            trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+            cron.drain_plugin_queues()
+                .await
+                .expect("drain the plugin queue");
+            bodies.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            match words {
+                Some(title) => {
+                    items
+                        .translate(tile, "it", title, &serde_json::json!({}), &admin())
+                        .await
+                        .expect("translate the tile");
+                }
+                None => assert!(
+                    items
+                        .delete_translation(tile, "it")
+                        .await
+                        .expect("remove it")
+                ),
+            }
+            trovato_kernel::edge_cache::drain_now_with(&dispatcher, &app.db).await;
+            cron.drain_plugin_queues()
+                .await
+                .expect("drain the plugin queue");
+            let bodies = bodies.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(bodies.len(), 1, "one purge for {write}");
+            let sent: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+            let tags = sent["tags"].as_array().expect("the tags");
+            assert!(tags.contains(&serde_json::json!("site")), "{write}: {sent}");
+        }
+    });
+}
+
 /// The value of a named `<input>` inside `scoped`, the same lookup
 /// `site_operations_test.rs`'s `input_value` uses.
 fn input_value(html: &str, name: &str) -> Option<String> {

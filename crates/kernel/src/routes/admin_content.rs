@@ -1,9 +1,9 @@
 //! Admin routes for content item management.
 
 use super::flash;
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Extension, Form, Router};
 use tower_sessions::Session;
 
@@ -622,6 +622,8 @@ async fn list_moderated(
     let mut visible = std::collections::HashSet::new();
     // A draft of a language is for who may translate the item.
     let mut translatable = std::collections::HashSet::new();
+    // Of those, the ones whose form opens for the viewer.
+    let mut openable = std::collections::HashSet::new();
     for item in &items {
         if !allowed(&state, item, "view", &viewer).await {
             continue;
@@ -629,6 +631,9 @@ async fn list_moderated(
         visible.insert(item.id);
         if originals.contains(&item.id) && state.items().may_translate(item, &viewer).await {
             translatable.insert(item.id);
+            if super::translation_home::may_open(&state, &viewer, item).await {
+                openable.insert(item.id);
+            }
         }
     }
     let language_names = crate::models::Language::names(state.db()).await;
@@ -697,8 +702,7 @@ async fn list_moderated(
                     "language": language_names.get(&t.language).unwrap_or(&t.language),
                     "review": format!("{screens}/revisions/{}", t.version),
                     "revisions": format!("{screens}/revisions"),
-                    // The form asks for the permission by name.
-                    "edit": viewer.can(crate::content::TRANSLATE_CONTENT).then_some(screens),
+                    "edit": openable.contains(&t.item_id).then_some(screens),
                 });
                 (t.changed, row(&t.item_type, t.author_id, &t.state, more))
             }),
@@ -975,7 +979,15 @@ async fn render_content_form_page(
     if let Some(preview_html) = &preview_html {
         context.insert("preview_html", preview_html);
     }
-    context.insert("path", &path);
+    // A media item is changed under its own page of the admin.
+    let place = match item {
+        Some(item) => {
+            let home = super::translation_home::Home::of(state, user_ctx, item).await;
+            home.place(&path)
+        }
+        None => path.clone(),
+    };
+    context.insert("path", &place);
     // Where else the item is changed (B431): notices, never a refusal.
     if let Some(item) = item {
         let working = super::helpers::viewer_stage(state, user_ctx, session).await;
@@ -995,6 +1007,7 @@ async fn render_content_form_page(
     }
     if let Some(item) = item {
         let item_id = item.id;
+        let translations = super::translation_home::link(state, user_ctx, item).await;
         // Local task tabs for item edit pages (hardcoded + plugin-registered)
         context.insert(
             "local_tasks",
@@ -1008,6 +1021,9 @@ async fn render_content_form_page(
                         serde_json::json!({"title": "Edit", "path": &path, "active": true}),
                         serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
                     ];
+                    if let Some(translations) = translations {
+                        tabs.insert(1, serde_json::json!({"title": "Translate", "path": translations, "active": false}));
+                    }
                     // Only content has a page to view.
                     if item.kind == crate::content::kind::CONTENT_CODE {
                         tabs.insert(0, serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}));
@@ -1121,6 +1137,9 @@ async fn add_content_submit(
         // The item's own comment override (B239), applied by the tool as its
         // own write once the create has succeeded.
         "comment_mode": super::item_form::requested_comment_mode(&posted),
+        // The address, written with the item; an empty box leaves the
+        // automatic one.
+        "url_alias": posted.get("url_alias"),
     });
     match super::web_tool::run(&state, user.id, "item_create", created)
         .await
@@ -1128,8 +1147,6 @@ async fn add_content_submit(
     {
         Ok(item) => {
             super::item_form::apply_menu(&state, &session, &user_ctx, &item, &posted).await;
-            super::item_form::apply_url_alias(&state, &item, posted.get("url_alias"), true, false)
-                .await;
 
             state
                 .forms()
@@ -1373,7 +1390,6 @@ async fn edit_content_submit(
         Ok(gate) => gate,
         Err(refusal) => return refusal,
     };
-    let row_stage = item.stage_id;
 
     let Some(content_type) = state.content_types().get(&item.item_type) else {
         return render_server_error("Content type not found.");
@@ -1458,7 +1474,6 @@ async fn edit_content_submit(
         return response;
     }
 
-    let moves = stage_id.is_some_and(|to| to != row_stage);
     // The retention window is on the item row, so a stage's own edit of a Live
     // item leaves it, and a different one posted from a stage is refused (by
     // the tool, beside the field) rather than dropped. An empty box clears it,
@@ -1486,6 +1501,9 @@ async fn edit_content_submit(
         // own write; a stage edit of a Live item leaves it as it is.
         "comment_mode": super::item_form::requested_comment_mode(&posted),
         "retention_days": publishing.retention.map(|days| days.unwrap_or(0)),
+        // The address, on the stage only for a save in one; an empty box
+        // removes it.
+        "url_alias": posted.get("url_alias"),
     });
     match super::web_tool::run(&state, user_ctx.id, "item_update", updated)
         .await
@@ -1493,17 +1511,7 @@ async fn edit_content_submit(
     {
         Ok(updated) => {
             super::item::release_edit_lock(&state, &user_ctx, item_id).await;
-            let staged_revision =
-                crate::tools::is_staged_revision(stage, moves, row_stage, updated.stage_id);
             super::item_form::apply_menu(&state, &session, &user_ctx, &updated, &posted).await;
-            super::item_form::apply_url_alias(
-                &state,
-                &updated,
-                posted.get("url_alias"),
-                false,
-                staged_revision,
-            )
-            .await;
 
             state
                 .forms()
@@ -2072,19 +2080,19 @@ pub fn router() -> Router<AppState> {
         .route("/admin/content/add", get(select_content_type))
         .route(
             "/admin/content/add/{type}",
-            get(add_content_form).post(add_content_submit),
+            get(add_content_form).post(add_content_submit.erased()),
         )
         .route(
             "/admin/content/{id}/edit",
-            get(edit_content_form).post(edit_content_submit),
+            get(edit_content_form).post(edit_content_submit.erased()),
         )
         .route(
             "/admin/content/{id}/delete",
-            get(delete_content_form).post(delete_content),
+            get(delete_content_form).post(delete_content.erased()),
         )
         .route(
             "/admin/content/{id}/clone",
-            get(clone_content_form).post(clone_content_submit),
+            get(clone_content_form).post(clone_content_submit.erased()),
         )
         .route("/admin/content/bulk", post(bulk_content_action))
 }

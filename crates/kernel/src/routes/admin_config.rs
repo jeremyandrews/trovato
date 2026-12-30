@@ -7,9 +7,9 @@
 //! Every form on the page is built and checked through `FormService`.
 
 use super::flash;
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 
@@ -1094,11 +1094,11 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/admin/config/site",
-            get(site_config_form).post(site_config_submit),
+            get(site_config_form).post(site_config_submit.erased()),
         )
         .route(
             "/admin/config/media",
-            get(media_config_form).post(media_config_submit),
+            get(media_config_form).post(media_config_submit.erased()),
         )
         .route("/admin/config/site/test-email", post(test_email))
         .route("/admin/config/site/maintenance", post(maintenance_submit))

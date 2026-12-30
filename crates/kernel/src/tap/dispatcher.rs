@@ -291,6 +291,18 @@ impl TapDispatcher {
         handler: &TapHandler,
         state: RequestState,
     ) -> std::result::Result<String, ExportCallError> {
+        crate::shallow::shallow(self.invoke_handler_boxed(tap_name, input_json, handler, state))
+            .await
+    }
+
+    /// `invoke_handler`'s body, boxed by it (`crate::shallow`).
+    async fn invoke_handler_boxed(
+        &self,
+        tap_name: &str,
+        input_json: &str,
+        handler: &TapHandler,
+        state: RequestState,
+    ) -> std::result::Result<String, ExportCallError> {
         // Background taps may make many network/DB calls and need a longer epoch
         // deadline than request-scoped taps.  Add new long-running background taps
         // to BACKGROUND_TAPS so they receive the extended limit automatically.

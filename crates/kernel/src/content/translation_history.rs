@@ -211,7 +211,7 @@ impl ItemService {
         item_id: Uuid,
         user: &UserContext,
     ) -> std::result::Result<Item, RevisionAccess> {
-        let original = self.load_shown(item_id).await;
+        let original = self.load_original(item_id).await;
         let original = original
             .map_err(RevisionAccess::Failed)?
             .ok_or(RevisionAccess::NotFound)?;

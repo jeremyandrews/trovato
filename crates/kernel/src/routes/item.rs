@@ -2,12 +2,12 @@
 //!
 //! Provides endpoints for viewing, creating, editing, and deleting content items.
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::{
     Extension, Form, Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
@@ -437,7 +437,7 @@ pub fn router() -> Router<AppState> {
         .route("/item/{id}/edit", get(edit_item_form))
         .route("/item/{id}/edit", post(update_item))
         // Delete item: a confirmation page, then the POST it sends
-        .route("/item/{id}/delete", get(delete_item_page).post(delete_item))
+        .route("/item/{id}/delete", get(delete_item_page).post(delete_item.erased()))
         // Revision history
         .route("/item/{id}/revisions", get(list_revisions))
         .route("/item/{id}/revisions/compare", get(compare_revisions))
@@ -446,7 +446,7 @@ pub fn router() -> Router<AppState> {
         .route("/item/{id}/revert/{rev_id}", post(revert_revision))
         .route(
             "/item/{id}/revisions/{rev_id}/delete",
-            get(confirm_delete_revision).post(delete_revision),
+            get(confirm_delete_revision).post(delete_revision.erased()),
         )
 }
 
@@ -820,6 +820,7 @@ async fn view_item(
         &item.fields,
         &content_type_fields,
         stage.as_slice(),
+        &active_language,
     ))
     .await;
 
@@ -1266,6 +1267,7 @@ pub(crate) async fn render_item_fields(
         request.fields,
         request.definitions,
         request.stage.as_slice(),
+        request.language,
     )
     .await;
     crate::display::load::render(state, viewer, request, &page).await
@@ -1320,7 +1322,8 @@ pub(crate) struct PageResolution {
 ///   together in one statement ([`crate::content::ItemService::media_for_rows`]).
 ///
 /// `id` is the page's own item, `None` when it is not saved; `stages` the stages
-/// the page reads its media from, none for Live alone.
+/// the page reads its media from, none for Live alone; `language` the one it is
+/// drawn in, whose translations of the files' and media's texts it shows.
 ///
 /// No query is made when no such field has a value. A failed lookup is
 /// logged and resolves nothing, so the page renders without it rather than
@@ -1332,7 +1335,9 @@ pub(crate) async fn resolve_page(
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
     stages: &[Uuid],
+    language: &str,
 ) -> PageResolution {
+    let words = super::gather::query_language(state, language);
     // The stored ids of each RecordReference field, in field order.
     let reference_fields: Vec<(String, Vec<Uuid>)> = content_type_fields
         .iter()
@@ -1411,7 +1416,12 @@ pub(crate) async fn resolve_page(
         let storage = state.files().storage();
         state
             .items()
-            .servable_files_by_id(&file_ids, |uri| storage.public_url(uri), viewer)
+            .servable_files_by_id(
+                &file_ids,
+                |uri| storage.public_url(uri),
+                viewer,
+                words.as_deref(),
+            )
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "failed to resolve file fields");
@@ -1429,7 +1439,7 @@ pub(crate) async fn resolve_page(
         ));
     }
     let shown_on: Vec<Uuid> = id.into_iter().chain(referenced.keys().copied()).collect();
-    let mut media = crate::content::media_load::PageMedia::on(stages);
+    let mut media = crate::content::media_load::PageMedia::on(stages, words);
     media
         .read(state, viewer, media_ids, &shown_on, &mut files)
         .await;
@@ -1738,6 +1748,13 @@ async fn item_form_page(
     {
         context.insert("content_lock", &lock);
     }
+    // What has no page of its own has its bar on its form.
+    if let Some(item) = item
+        && item.kind != crate::content::kind::CONTENT_CODE
+    {
+        let tasks = super::item_tasks::form_tasks(state, user, item).await;
+        context.insert(super::item_tasks::ITEM_TASKS_KEY, &tasks);
+    }
     // Where else the item is changed (B431): notices, never a refusal.
     if let Some(item) = item {
         let working = super::helpers::viewer_stage(state, user, session).await;
@@ -2008,8 +2025,11 @@ async fn create_item(
         "moderation_state": request.moderation_state,
         "comment_mode": request.comment_mode,
         "retention_days": retention,
+        // The address, written with the item; none (or an empty box) leaves
+        // the type's automatic one.
+        "url_alias": request.url_alias,
     });
-    let item = super::web_tool::run_for(
+    let saved = super::web_tool::run_for(
         &state,
         user.id,
         token.as_ref().map(|t| &t.0),
@@ -2017,16 +2037,37 @@ async fn create_item(
         created,
     )
     .await
-    .map_err(|e| super::web_tool::app_error(&e))
-    .and_then(|output| {
-        super::web_tool::item_of(output).map_err(|e| super::web_tool::app_error(&e))
-    })?;
+    .and_then(super::web_tool::item_of);
+    let item = match saved {
+        Ok(item) => item,
+        // A value refused (an address another item holds, a field's check)
+        // comes back on the form, beside the field it names; a write gate
+        // stays the 403 it is on every write.
+        Err(e) => {
+            if let (Some(posted), true, Some(errors)) = (
+                request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
+                super::web_tool::form_errors(&e),
+            ) {
+                return item_form_page(
+                    &state,
+                    &session,
+                    &user,
+                    &content_type,
+                    None,
+                    Some(posted),
+                    &errors,
+                    None,
+                )
+                .await;
+            }
+            return Err(super::web_tool::app_error(&e));
+        }
+    };
 
     if let Some(posted) = request.posted.as_ref() {
         super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
     }
-    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true, false)
-        .await;
 
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
@@ -2318,7 +2359,6 @@ async fn update_item(
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
-    let row_stage = stored.stage_id;
 
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is. The edit decision comes before the form
@@ -2380,9 +2420,6 @@ async fn update_item(
         return Err(refusal);
     }
 
-    // Naming the stage the item is already on is no move (the service clears
-    // it), so it does not make a stage save a Live one here either.
-    let moves = stage_id.is_some_and(|to| to != row_stage);
     // The retention window is on the item row, so a stage's own edit of a Live
     // item leaves it: the tool refuses a different one from a stage. An empty
     // box clears it, which the tool spells 0.
@@ -2402,6 +2439,9 @@ async fn update_item(
         "moderation_state": request.moderation_state,
         "comment_mode": request.comment_mode,
         "retention_days": requested_retention.map(|days| days.unwrap_or(0)),
+        // The address, on the stage only for a save in one: an empty box
+        // removes it there, and Live's stays until the stage is published.
+        "url_alias": request.url_alias,
     });
     match super::web_tool::run_for(
         &state,
@@ -2415,21 +2455,6 @@ async fn update_item(
     {
         Ok(item) => {
             release_edit_lock(&state, &user, id).await;
-            // A stage revision's item carries the stage, so the alias and a
-            // new menu link are written on the stage, never on Live.
-            let staged_revision = stage.is_some()
-                && !moves
-                && Some(row_stage) != stage
-                && Some(item.stage_id) == stage;
-            super::item_form::apply_url_alias(
-                &state,
-                &item,
-                request.url_alias.as_deref(),
-                false,
-                staged_revision,
-            )
-            .await;
-
             if let Some(posted) = request.posted.as_ref() {
                 super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
             }
@@ -2487,7 +2512,30 @@ async fn update_item(
                 Err(AppError::not_found_id("item", id))
             }
         }
-        Err(e) => Err(super::web_tool::app_error(&e)),
+        Err(e) => {
+            // A value refused (an address another item holds, a field's
+            // check) comes back on the form, beside the field it names; a
+            // write gate stays the 403 it is on every write.
+            if let (Some(posted), true, Some(errors), Some(content_type)) = (
+                request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
+                super::web_tool::form_errors(&e),
+                state.content_types().get(&stored.item_type),
+            ) {
+                return item_form_page(
+                    &state,
+                    &session,
+                    &user,
+                    &content_type,
+                    Some(&stored),
+                    Some(posted),
+                    &errors,
+                    None,
+                )
+                .await;
+            }
+            Err(super::web_tool::app_error(&e))
+        }
     }
 }
 
@@ -2752,6 +2800,11 @@ pub(super) struct History {
     pub waiting: Option<Uuid>,
     /// Where the pages are: the list is at `{base}/revisions`.
     pub base: String,
+    /// What the admin shell places them by, `base` where they have their place
+    /// by address.
+    pub nav: String,
+    /// Whether the viewer may open the form of the language.
+    pub may_open: bool,
     /// The language whose versions they are, by its code and its name.
     pub language: Option<(String, String)>,
 }
@@ -2762,6 +2815,8 @@ impl From<ItemRevisions> for History {
             current: item.current_revision_id,
             waiting: None,
             base: format!("/item/{}", item.id),
+            nav: format!("/item/{}", item.id),
+            may_open: false,
             item,
             revisions,
             language: None,
@@ -2770,10 +2825,10 @@ impl From<ItemRevisions> for History {
 }
 
 impl History {
-    /// What every revision template needs, for the page at `path`.
-    fn context(&self, path: &str) -> tera::Context {
+    /// What every revision template needs, for the page `page` of these.
+    fn context(&self, page: &str) -> tera::Context {
         let mut context = tera::Context::new();
-        context.insert("path", path);
+        context.insert("path", &format!("{}/{page}", self.nav));
         context.insert("base", &self.base);
         context.insert("item_id", &self.item.id);
         context.insert("item_title", &self.item.title);
@@ -3063,7 +3118,7 @@ pub(super) async fn history_page(
         None
     };
 
-    let mut context = history.context(&format!("{base}/revisions"));
+    let mut context = history.context("revisions");
     context.insert("may_revert", &offers.revert);
     context.insert("may_delete", &offers.delete);
     context.insert("revisions", &rev_data);
@@ -3143,18 +3198,14 @@ pub(super) async fn version_page(
     let authors = revision_authors(state, &history.revisions).await;
     let workflow = history.workflow(state).await;
 
-    let mut context = history.context(&format!("{}/revisions/{}", history.base, revision.id));
+    let mut context = history.context(&format!("revisions/{}", revision.id));
     context.insert(
         "revision",
         &history.summary(revision, &authors, workflow.as_ref()),
     );
     context.insert("current_revision_id", &history.current);
     context.insert("left_behind", &left_behind);
-    // The translation form asks for the permission by name.
-    context.insert(
-        "may_open",
-        &(history.language.is_some() && viewer.can(crate::content::TRANSLATE_CONTENT)),
-    );
+    context.insert("may_open", &history.may_open);
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),
@@ -3377,7 +3428,7 @@ pub(super) async fn comparison_page(
     let authors = revision_authors(state, &history.revisions).await;
     let workflow = history.workflow(state).await;
 
-    let mut context = history.context(&format!("{}/revisions/compare", history.base));
+    let mut context = history.context("revisions/compare");
     context.insert("from", &history.summary(from, &authors, workflow.as_ref()));
     context.insert("to", &history.summary(to, &authors, workflow.as_ref()));
     context.insert("comparison", &comparison);

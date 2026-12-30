@@ -7,6 +7,79 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Stored translations of media items and tiles show on the site
+
+**Who this affects:** a site that translates (the content translation plugin is on)
+and has a translation of a media item or a tile, made on the translate screen, by a
+tool, by an import or by a plugin.
+
+**What changed:** those words were stored, and at most the media item's own page showed
+them. Every page that uses the media item or draws the tile shows them now, from the
+first page after the upgrade, and nobody is asked first: the name, the alternative text
+and the transcript of a media item, and the title and the text of a tile. A draft is not
+shown, and a page in the site's own language is as before.
+
+**Look them over before you upgrade.** This lists every such translation, with the
+address of its screen. It reads only:
+
+```sql
+SELECT i.type, i.title, t.language, t.title AS translated,
+       '/admin/content/' || i.id || '/translate/' || t.language AS screen
+FROM item_translation t
+JOIN item i ON i.id = t.item_id
+JOIN item_type ty ON ty.type = i.type
+WHERE ty.plugin = 'trovato_media' OR ty.settings ? 'media' OR ty.settings ? 'tile'
+ORDER BY 1, 2, 3;
+```
+
+No row, nothing to do. Otherwise open each screen in the release you run, correct the
+words, or remove the translation if it should not be seen (release 0.107 deletes the
+words then, so keep a copy). An alternative text matters
+most: a visitor who cannot see the picture has nothing else.
+
+## An item's web address belongs to its revision
+
+**Who this affects:** every site. The upgrade needs downtime: stop every
+server of the previous release before the new one migrates the database, and
+start none of them again. The previous release would edit an item's Live
+address from a stage and would remove the new address claims of every item it
+saves.
+
+**What changed:**
+
+- An address changed in a stage answers only in that stage until the stage is
+  published; Live keeps the old one meanwhile, and the old one no longer
+  answers in the stage. Publishing replaces Live's address, discarding leaves
+  it as it was, and undoing a publish brings the old one back.
+- A revision records its item's address, so a revert to a revision saved from
+  now on restores the address it had. A revert to an older revision keeps the
+  current address.
+- An address taken by another item, on Live or in any open stage, is refused:
+  the item form shows the error on the URL Alias field, the JSON API answers
+  its field error with the code `unique`, an import or a config import of it
+  fails, and nothing is saved. Before, the item was saved without it. An
+  automatic address (pathauto) still takes the next free suffix.
+- A translation's address can be changed on Live only, not inside a stage.
+- Every address that answered before the upgrade answers after it, an item's
+  extra addresses included.
+
+**How to find out whether that is you:** this lists the addresses a stage gave
+one item while Live gives them to another. The upgrade keeps both rows, gives
+Live the claim, and logs a warning for each; the stage's publish review reports
+the conflict as it does today.
+
+```sql
+SELECT s.alias, s.language, s.stage_id, s.source AS staged, l.source AS live
+FROM url_alias s
+JOIN url_alias l ON l.alias = s.alias AND l.language = s.language
+                AND l.tenant_id = s.tenant_id
+                AND l.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+WHERE s.stage_id <> l.stage_id AND s.source <> l.source;
+```
+
+**What to do:** plan the downtime. Resolve any conflict listed above in its
+stage before or after the upgrade.
+
 ## Sites get their own copies of the network's roles
 
 **Who this affects:** a hosted network (`TENANT_RESOLUTION_METHOD=host` or
@@ -251,33 +324,33 @@ the migrations before it have run, and the new release does not start until this
 repaired.
 
 ```sql
-SELECT 'translation' AS what, t.item_id::text AS item, t.language, left(t.title, 60) AS title, i.kind,
+SELECT 'translation' AS what, t.item_id::text AS item, t.language, left(t.title, 60) AS title, (to_jsonb(i) ->> 'kind')::int AS kind,
        length(t.title) AS title_length, i.language AS item_language, NULL AS publish
 FROM item_translation t JOIN item i ON i.id = t.item_id
-WHERE i.kind IN (1, 3) OR length(t.title) > 255 OR t.language = i.language
+WHERE (to_jsonb(i) ->> 'kind')::int IN (1, 3) OR length(t.title) > 255 OR t.language = i.language
    OR t.language NOT IN (SELECT id FROM language)
 UNION ALL
-SELECT 'retired stage copy', c.original_id::text, c.language, left(c.title, 60), i.kind, length(c.title), i.language, NULL
+SELECT 'retired stage copy', c.original_id::text, c.language, left(c.title, 60), (to_jsonb(i) ->> 'kind')::int, length(c.title), i.language, NULL
 FROM stage_retired_copy_translation c JOIN item i ON i.id = c.original_id
-WHERE i.kind IN (1, 3) OR length(c.title) > 255 OR c.language = i.language
+WHERE (to_jsonb(i) ->> 'kind')::int IN (1, 3) OR length(c.title) > 255 OR c.language = i.language
    OR c.language NOT IN (SELECT id FROM language)
 UNION ALL
 SELECT 'undo record', d.kept -> 'row' ->> 'id', t.word ->> 'language', left(t.word ->> 'title', 60),
        (d.kept -> 'row' ->> 'kind')::int, length(t.word ->> 'title'), d.kept -> 'row' ->> 'language', p.id::text
 FROM stage_publish p
-CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL jsonb_array_elements(COALESCE(to_jsonb(p) -> 'undo', '[]')) e(entry)
 CROSS JOIN LATERAL (SELECT e.entry -> 'before') d(kept)
 CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(d.kept -> 'translations')
     WHEN 'array' THEN d.kept -> 'translations' ELSE '[]' END) t(word)
-WHERE p.undone_by IS NULL AND d.kept ->> 'entity' = 'item'
+WHERE (to_jsonb(p) ->> 'undone_by') IS NULL AND d.kept ->> 'entity' = 'item'
   AND ((d.kept -> 'row' ->> 'kind')::int IN (1, 3) OR length(t.word ->> 'title') > 255
        OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
        OR t.word ->> 'language' NOT IN (SELECT id FROM language));
 ```
 
-A site that never had the translation plugin, or no stages, has not got every one of
-these tables, and 0.107 keeps no undo records (`stage_publish.undo`); leave out the
-part the database does not know. No row, nothing to do.
+It runs on 0.107 and on a database that is past it; `kind` is empty on 0.107, whose
+items have none. A site that never had the translation plugin has no table
+`item_translation`; leave out the first part there. No row, nothing to do.
 Otherwise, by what the row says:
 
 | The row | Do this |
@@ -297,7 +370,8 @@ copies each row it touches, with every column, to a table of its own,
 too, until you drop that table. After it, or at once when the upgrade had already stopped, start the
 upgrade again.
 
-The words in the undo records, all of them, with the publish each belongs to:
+The words in the undo records, all of them, with the publish each belongs to (0.107
+keeps none, and does not know the columns):
 
 ```sql
 SELECT p.id AS publish, p.stage_label AS stage, e.entry -> 'before' ->> 'title' AS item,
@@ -1119,6 +1193,7 @@ the three did nothing before, and the migration deletes it.
 SELECT format FROM text_format WHERE format IN ('ai', 'stages')
 UNION ALL SELECT format FROM site_text_format WHERE format IN ('ai', 'stages');
 ```
+
 ## Every item's words have a version
 
 **Who this affects:** a site that imported items with `trovato config import`

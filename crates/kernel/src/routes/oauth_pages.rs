@@ -14,10 +14,10 @@
 
 use std::collections::HashMap;
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form as PostedBody, Router};
 use serde::Serialize;
 use serde_json::json;
@@ -53,7 +53,7 @@ const DISCONNECT_FORM_ID: &str = "oauth_consent_revoke";
 pub(crate) const ACCOUNT_ROUTES: &[AccountRoute] = &[AccountRoute {
     path: "/user/connected-apps",
     param: Param::Any,
-    methods: || get(connected).post(disconnect),
+    methods: || get(connected).post(disconnect.erased()),
 }];
 
 /// The routes of both pages.
@@ -63,7 +63,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/config/oauth/registration", post(set_registration))
         .route(
             "/admin/config/oauth/{id}/revoke",
-            get(revoke_confirm).post(revoke_submit),
+            get(revoke_confirm).post(revoke_submit.erased()),
         )
         // Not found where the page does not exist (BG102, `admin_nav::At`).
         .layer(axum::middleware::from_fn(

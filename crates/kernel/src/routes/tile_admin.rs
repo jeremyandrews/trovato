@@ -10,9 +10,9 @@
 //! Every form here (add, edit, delete) is built and checked through
 //! `FormService` (`routes::admin_form`).
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use tower_sessions::Session;
 use uuid::Uuid;
@@ -883,6 +883,14 @@ async fn tile_form(
         )
 }
 
+/// Where the translations of `tile` are, on a site that translates. Whoever is
+/// on these screens may translate it: the rule of a tile item is the permission
+/// that opens them ([`crate::access::tile`]).
+fn translations_of(state: &AppState, tile: &Tile) -> Option<String> {
+    let item = tile.placed.as_ref()?.tile_id;
+    super::translation_home::offered(state).then(|| super::translation_home::languages_path(item))
+}
+
 /// Show the tile form with `values` and `errors`.
 async fn render_tile_form(
     state: &AppState,
@@ -903,6 +911,13 @@ async fn render_tile_form(
     context.insert("form", &form_html);
     context.insert("editing", &editing.is_some());
     context.insert("label", &values.label);
+    if let Some(translations) = editing.and_then(|tile| translations_of(state, tile)) {
+        let tabs = serde_json::json!([
+            { "title": "Edit", "path": &path, "active": true },
+            { "title": "Translate", "path": translations, "active": false },
+        ]);
+        context.insert("local_tasks", &tabs);
+    }
     context.insert("path", &path);
     render_admin_template(state, &viewer, "admin/tile-form.html", context).await
 }
@@ -964,6 +979,11 @@ async fn list_tiles(
     context.insert("list", &list);
     context.insert("tiles", &tiles);
     context.insert("by_region", &by_region);
+    let translations: std::collections::BTreeMap<String, String> = tiles
+        .iter()
+        .filter_map(|tile| Some((tile.id.to_string(), translations_of(&state, tile)?)))
+        .collect();
+    context.insert("translations", &translations);
     // Regions the active theme does not declare: their tiles are kept and
     // drawn again under a theme that does.
     let declared = state.theme().front_regions(tile_edit::tenant_here());
@@ -1210,15 +1230,15 @@ pub fn router() -> Router<AppState> {
         .route(BASE, get(list_tiles))
         .route(
             "/admin/structure/tiles/add",
-            get(add_tile_form).post(add_tile_submit),
+            get(add_tile_form).post(add_tile_submit.erased()),
         )
         .route(
             "/admin/structure/tiles/{id}/edit",
-            get(edit_tile_form).post(edit_tile_submit),
+            get(edit_tile_form).post(edit_tile_submit.erased()),
         )
         .route(
             "/admin/structure/tiles/{id}/delete",
-            get(delete_tile_form).post(delete_tile),
+            get(delete_tile_form).post(delete_tile.erased()),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }

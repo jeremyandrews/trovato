@@ -441,9 +441,17 @@ for b in $BUNDLES; do BUILD_FLAGS="$BUILD_FLAGS --test $b"; done
 # the bundle's executable. With PREBUILT, nothing is built: the manifest
 # names the binaries.
 if [ -z "$PREBUILT" ]; then
+  # PREBUILD: cargo's own report of where the time went, for
+  # scripts/ci-slow-build.sh, in <target dir>/cargo-timings/cargo-timing.html.
+  # Its dated copies are not kept: a self hosted slot's target/ outlives the job.
+  TIMINGS_FLAG=""
+  if [ -n "$PREBUILD" ]; then
+    TIMINGS_FLAG=--timings
+    find "${CARGO_TARGET_DIR:-$ROOT/target}/cargo-timings" -name 'cargo-timing-*.html' -exec rm -f {} + 2> /dev/null || true
+  fi
   echo "::group::cargo test --no-run --workspace$BUILD_FLAGS"
   # shellcheck disable=SC2086 # BUILD_FLAGS is a built-up argument list
-  if ! cargo test --no-run --workspace $BUILD_FLAGS --message-format json-render-diagnostics > "$STASH_DIR/artifacts.json"; then
+  if ! cargo test --no-run $TIMINGS_FLAG --workspace $BUILD_FLAGS --message-format json-render-diagnostics > "$STASH_DIR/artifacts.json"; then
     echo "::error::building shard $SHARD's test binaries failed (above)"
     exit 1
   fi

@@ -10,6 +10,7 @@ use crate::middleware::language::ResolvedLanguage;
 use crate::models::TagWithDepth;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::pagination::{Page, PageParams};
+use crate::routes::routing::get;
 use crate::state::AppState;
 use crate::tap::UserContext;
 use axum::{
@@ -17,7 +18,6 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Json, Response},
-    routing::get,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1271,7 +1271,7 @@ async fn content_region(
     }
     // Tiles that cannot be read are the page's to report when it draws them.
     let theme = state.theme().current_theme_name();
-    let Ok(active) = state.tiles().active_under(&theme).await else {
+    let Ok(active) = state.tiles().of_page(state, &theme, page.language).await else {
         return layout.main_column(sidebar, &|_| false);
     };
     let roles = crate::services::tile::viewer_roles(page.viewer);

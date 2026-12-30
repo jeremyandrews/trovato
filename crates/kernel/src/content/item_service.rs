@@ -91,10 +91,16 @@ struct SearchPluginJudge {
 
 #[async_trait::async_trait]
 impl crate::search::PluginJudge for SearchPluginJudge {
-    async fn judge(&self, rows: Vec<crate::search::RegionRow>) -> crate::search::PluginCorrection {
-        self.items
-            .search_plugin_correction(rows, &self.viewer)
-            .await
+    // Not an `async fn`: see `crate::shallow`.
+    fn judge<'life0, 'async_trait>(
+        &'life0 self,
+        rows: Vec<crate::search::RegionRow>,
+    ) -> crate::shallow::Shallow<'async_trait, crate::search::PluginCorrection>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.items.search_plugin_correction(rows, &self.viewer)
     }
 }
 
@@ -880,7 +886,17 @@ struct ManagedFile {
     /// Whether the item being saved is the media item that owns it. `false`
     /// outside a save.
     held: bool,
+    /// The type of the media item that owns it, and the words of its published
+    /// translation, where the read was in a language ([`FILE_WORDS`]).
+    #[sqlx(default)]
+    media_type: Option<String>,
+    #[sqlx(default)]
+    words: Option<serde_json::Value>,
 }
+
+/// What a read of managed files in a language selects beside each, from the
+/// media item `m` and its translation `w`.
+const FILE_WORDS: &str = ", m.type AS media_type, w.fields AS words";
 
 /// A managed file as [`ItemService::files_for_rows`] gives it.
 #[derive(Debug, Clone)]
@@ -922,7 +938,25 @@ impl ManagedFile {
 /// may name the media item alone), so what a save already holds is also read
 /// from the item's stored values
 /// ([`ItemService::authorize_new_file_references`]).
-static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+static MANAGED_FILES_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| managed_files_sql(false));
+
+/// [`MANAGED_FILES_SQL`] with the alternative text of the media items in the
+/// language `$6` ([`FILE_WORDS`]).
+static MANAGED_FILES_TRANSLATED_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| managed_files_sql(true));
+
+/// The text of [`MANAGED_FILES_SQL`] and [`MANAGED_FILES_TRANSLATED_SQL`].
+/// Constant SQL.
+fn managed_files_sql(translated: bool) -> String {
+    let (words, translation) = if translated {
+        (
+            FILE_WORDS,
+            " LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = $6",
+        )
+    } else {
+        ("", "")
+    };
     let public = crate::aggregate::media_uses::has_public_use("f.media_id");
     let live = crate::models::stage::LIVE_STAGE_ID;
     let alt = crate::content::media::alt_sql("m");
@@ -937,12 +971,12 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
          AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
-          THEN {public} END, FALSE) AS public \
-     FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+          THEN {public} END, FALSE) AS public{words} \
+     FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id{translation} \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) \
         OR (f.public_path = ANY($4) AND f.tenant_id = $5)"
     )
-});
+}
 
 /// A row of the statement that decides files ([`crate::access::files::decide_sql`]):
 /// a file, whether it is open, and, where plugins vote, an item a plugin's
@@ -1416,7 +1450,7 @@ impl ItemService {
         self.dispatch_write_tap_for(
             Self::written(input),
             tap,
-            |_| Some(std::borrow::Cow::Borrowed(input)),
+            &|_| Some(std::borrow::Cow::Borrowed(input)),
             user,
         )
         .await
@@ -1468,7 +1502,7 @@ impl ItemService {
         self.dispatch_write_tap_for(
             written,
             tap,
-            |plugin| super::item_taps::payload_for(plugin, &kind, json),
+            &|plugin| super::item_taps::payload_for(plugin, &kind, json),
             user,
         )
         .await
@@ -1518,9 +1552,23 @@ impl ItemService {
         &self,
         written: Option<Uuid>,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
-        + Send
-        + Sync,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
+        user: &UserContext,
+    ) -> Vec<TapResult> {
+        crate::shallow::shallow(self.dispatch_write_tap_for_boxed(written, tap, input_for, user))
+            .await
+    }
+
+    /// `dispatch_write_tap_for`'s body, boxed by it (`crate::shallow`).
+    async fn dispatch_write_tap_for_boxed<'a>(
+        &self,
+        written: Option<Uuid>,
+        tap: &str,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1561,9 +1609,9 @@ impl ItemService {
     async fn run_write_tap<'a>(
         &self,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
-        + Send
-        + Sync,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1620,8 +1668,17 @@ impl ItemService {
         moderation_state: Option<&str>,
         user: &UserContext,
     ) -> Result<Item> {
-        self.create_inner(input, created, moderation_state, user, None, None, None)
-            .await
+        self.create_inner(
+            input,
+            created,
+            moderation_state,
+            user,
+            None,
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+            None,
+        )
+        .await
     }
 
     /// [`Self::create`] with a seed the caller made: a new group's
@@ -1633,8 +1690,17 @@ impl ItemService {
         user: &UserContext,
         group: &crate::group::GroupSeed,
     ) -> Result<Item> {
-        self.create_inner(input, None, None, user, Some(group), None, None)
-            .await
+        self.create_inner(
+            input,
+            None,
+            None,
+            user,
+            Some(group),
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+            None,
+        )
+        .await
     }
 
     /// Create the menu link `input` in `menu`
@@ -1645,8 +1711,17 @@ impl ItemService {
         user: &UserContext,
         menu: &str,
     ) -> Result<Item> {
-        self.create_inner(input, None, None, user, None, None, Some(menu))
-            .await
+        self.create_inner(
+            input,
+            None,
+            None,
+            user,
+            None,
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+            Some(menu),
+        )
+        .await
     }
 
     /// The one create every route ends in. An item whose type is a group type
@@ -1667,6 +1742,7 @@ impl ItemService {
         user: &UserContext,
         group: Option<&crate::group::GroupSeed>,
         retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
         menu: Option<&str>,
     ) -> Result<Item> {
         Self::refuse_if_too_deep()?;
@@ -1750,7 +1826,7 @@ impl ItemService {
             self.dispatch_write_tap_for(
                 None,
                 "tap_item_presave",
-                |plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
+                &|plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
                 user,
             )
             .await
@@ -1826,6 +1902,8 @@ impl ItemService {
                     None,
                 )
                 .await?;
+                // Its parent read, and its menu not yet locked.
+                crate::content::item_checks::test_hooks::after_first_check().await;
             }
         }
         Self::gate_status(input.status)?;
@@ -1907,10 +1985,19 @@ impl ItemService {
         };
         let group = group.or(new_group.as_ref());
 
+        // The address: the one asked for, or the type's automatic one. A menu
+        // link takes no automatic address.
+        let alias = if menu.is_some() {
+            alias
+        } else {
+            self.address_of_new(&input, created, alias).await?
+        };
+
         // Create the item in the database
         let item = Item::create_with_file_refs(
             &self.inner.pool,
             input,
+            &alias,
             Some(&refs),
             created,
             moderated_state.as_deref(),
@@ -1921,13 +2008,14 @@ impl ItemService {
         )
         .await?;
 
+        // The address it was written at: menus and the alias lookups read it.
+        if alias != crate::content::item_alias::AliasWrite::Keep {
+            crate::menu::invalidate_config_menus();
+        }
+
         // Before any tap below reads the new group as its creator.
         if let Some(group) = group {
             group.forget_creator(&self.inner.groups).await;
-        }
-
-        if menu.is_none() {
-            self.write_alias(&item, true).await;
         }
 
         // The CDN purge: a new item is a page a visitor had never asked for,
@@ -2685,29 +2773,112 @@ impl ItemService {
         (flag("promote_default"), flag("sticky_default"))
     }
 
-    /// Give `item` the alias its type's pathauto pattern asks for, on its
-    /// stage and in its language: a new one after a create, a regenerated one
-    /// after an update whose title or date moved it. Every item write runs
-    /// this, so an item gets its alias whichever route, plugin, bulk action or
-    /// revert made it. A failure is logged and does not fail the write, which
-    /// has already committed.
-    async fn write_alias(&self, item: &Item, created: bool) {
-        // A menu link has no page, so an address of its own would lead nowhere; a
-        // translation is shown at its original's.
-        if matches!(
-            item.kind,
-            MENU_LINK_CODE | crate::content::kind::TRANSLATION_CODE
-        ) {
-            return;
-        }
-        let result = if created {
-            crate::services::pathauto::auto_alias_item(&self.inner.pool, item).await
-        } else {
-            crate::services::pathauto::update_alias_item(&self.inner.pool, item).await
+    /// Refuse an address that is a kernel path (`/user/login` and the like,
+    /// [`crate::services::reserved_path`]) before anything is written: the
+    /// `invalid` refusal of `url_alias`.
+    async fn refuse_reserved_address(
+        &self,
+        alias: &crate::content::item_alias::AliasWrite,
+    ) -> Result<()> {
+        let crate::content::item_alias::AliasWrite::Set(path) = alias else {
+            return Ok(());
         };
-        if let Err(e) = result {
-            warn!(error = %e, item_id = %item.id, "pathauto alias generation failed");
+        if crate::services::reserved_path::is_reserved_alias(&self.inner.pool, path).await? {
+            return Err(crate::content::InvalidFieldValues(vec![
+                crate::content::field_values::FieldValueError::coded(
+                    crate::content::item_alias::FIELD,
+                    "invalid",
+                    format!("{path} is a kernel path and cannot be an address."),
+                ),
+            ])
+            .into());
         }
+        Ok(())
+    }
+
+    /// The address a new item is written at: the one asked for, or, when the
+    /// create asks for none (or for none on the add form, which leaves the
+    /// automatic one), its type's pathauto pattern expanded, which takes the
+    /// next free suffix rather than refuse.
+    async fn address_of_new(
+        &self,
+        input: &CreateItem,
+        created: Option<i64>,
+        alias: crate::content::item_alias::AliasWrite,
+    ) -> Result<crate::content::item_alias::AliasWrite> {
+        use crate::content::item_alias::AliasWrite;
+        match alias {
+            AliasWrite::Set(_) => {
+                self.refuse_reserved_address(&alias).await?;
+                Ok(alias)
+            }
+            AliasWrite::Auto(_) => Ok(alias),
+            AliasWrite::Keep | AliasWrite::Retain | AliasWrite::Clear => {
+                let Some(pattern) =
+                    crate::services::pathauto::get_pattern(&self.inner.pool, &input.item_type)
+                        .await?
+                else {
+                    return Ok(AliasWrite::Keep);
+                };
+                let created = created.unwrap_or_else(|| chrono::Utc::now().timestamp());
+                Ok(crate::services::pathauto::base_alias_for(
+                    &pattern,
+                    &input.title,
+                    &input.item_type,
+                    created,
+                )
+                .map_or(AliasWrite::Keep, AliasWrite::Auto))
+            }
+        }
+    }
+
+    /// The address a Live update of `existing` with `input` is written at:
+    /// `alias`, or, when it keeps the address and the item's type has a
+    /// pathauto pattern that no address of the item follows yet (the base
+    /// or a suffixed form, on any stage), the pattern expanded over the
+    /// updated title and date, which takes the next free suffix rather than
+    /// refuse. Decided before the save so the update writes it in its own
+    /// transaction and its revision records it.
+    async fn address_of_update(
+        &self,
+        existing: &Item,
+        input: &UpdateItem,
+        alias: &crate::content::item_alias::AliasWrite,
+    ) -> Result<crate::content::item_alias::AliasWrite> {
+        use crate::content::item_alias::AliasWrite;
+        if *alias != AliasWrite::Keep {
+            return Ok(alias.clone());
+        }
+        // A menu link has no page, so an address of its own would lead nowhere.
+        if existing.kind == crate::content::kind::MENU_LINK_CODE {
+            return Ok(AliasWrite::Keep);
+        }
+        let Some(pattern) =
+            crate::services::pathauto::get_pattern(&self.inner.pool, &existing.item_type).await?
+        else {
+            return Ok(AliasWrite::Keep);
+        };
+        let title = input.title.as_deref().unwrap_or(&existing.title);
+        let created = input.created.unwrap_or(existing.created);
+        let Some(base) = crate::services::pathauto::base_alias_for(
+            &pattern,
+            title,
+            &existing.item_type,
+            created,
+        ) else {
+            return Ok(AliasWrite::Keep);
+        };
+        let source = format!("/item/{}", existing.id);
+        let suffixed = format!("{base}-");
+        let follows = crate::models::UrlAlias::find_all_by_source(&self.inner.pool, &source)
+            .await?
+            .iter()
+            .any(|a| a.alias == base || a.alias.starts_with(&suffixed));
+        Ok(if follows {
+            AliasWrite::Keep
+        } else {
+            AliasWrite::Auto(base)
+        })
     }
 
     /// The cached copy of item `id`, counted as an item cache hit or miss.
@@ -2912,6 +3083,17 @@ impl ItemService {
                 MENU_LINK_CODE | crate::content::kind::TRANSLATION_CODE
             )
         }))
+    }
+
+    /// Load an item for something that shows or changes its translations: any
+    /// item of a kind that is translated.
+    ///
+    /// A menu link is found here, unlike in [`Self::load_shown`]: a translation
+    /// holds its words and never its place, so it needs none of the checks named
+    /// in [`super::menu_link_kind`].
+    pub async fn load_original(&self, id: Uuid) -> Result<Option<Item>> {
+        let item = self.load(id).await?;
+        Ok(item.filter(|item| crate::content::kind::translatable(item.kind)))
     }
 
     /// Load an item by ID with stage hierarchy overlay.
@@ -3453,6 +3635,7 @@ impl ItemService {
                 id,
                 item_type: &held.item_type,
                 fields: &fields,
+                menu: None,
             };
             super::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None).await?;
         }
@@ -4352,7 +4535,38 @@ impl ItemService {
         stage: Option<Uuid>,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        self.update_checked(id, input, moderation_state, stage, None, user)
+        self.update_checked(
+            id,
+            input,
+            moderation_state,
+            stage,
+            None,
+            crate::content::item_alias::AliasWrite::Keep,
+            user,
+        )
+        .await
+    }
+
+    /// [`Self::update_moderated_in`] at the address `alias` asks for, written in
+    /// the save's own transaction ([`crate::content::item_alias`]): on the
+    /// item's own stage for a save of its row, on the stage only for a
+    /// revision pending there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::update_moderated_in`], and the `unique` refusal of
+    /// `url_alias` when another item holds the address on Live or in an open
+    /// stage.
+    pub async fn update_addressed(
+        &self,
+        id: Uuid,
+        input: UpdateItem,
+        moderation_state: Option<&str>,
+        stage: Option<Uuid>,
+        alias: crate::content::item_alias::AliasWrite,
+        user: &UserContext,
+    ) -> Result<Option<Item>> {
+        self.update_checked(id, input, moderation_state, stage, None, alias, user)
             .await
     }
 
@@ -4373,8 +4587,16 @@ impl ItemService {
         expected: Uuid,
         user: &UserContext,
     ) -> Result<Option<Item>> {
-        self.update_checked(id, input, None, None, Some(expected), user)
-            .await
+        self.update_checked(
+            id,
+            input,
+            None,
+            None,
+            Some(expected),
+            crate::content::item_alias::AliasWrite::Keep,
+            user,
+        )
+        .await
     }
 
     /// Refuse a save of `item` in `stage`, or a move to `to`, when it is not
@@ -4421,8 +4643,9 @@ impl ItemService {
         self.refuse_stage(item, stage, to).await
     }
 
-    /// Every update: [`Self::update_moderated_in`] and
-    /// [`Self::update_expecting`].
+    /// Every update: [`Self::update_moderated_in`], [`Self::update_addressed`]
+    /// and [`Self::update_expecting`].
+    #[allow(clippy::too_many_arguments)] // One update's every input; a struct would only rename them.
     async fn update_checked(
         &self,
         id: Uuid,
@@ -4430,8 +4653,10 @@ impl ItemService {
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
         expected: Option<Uuid>,
+        alias: crate::content::item_alias::AliasWrite,
         user: &UserContext,
     ) -> Result<Option<Item>> {
+        self.refuse_reserved_address(&alias).await?;
         // A comment is saved by its own rule, with its own taps, and so is a
         // tag.
         match self.load_ordinary(id).await?.map(|item| item.kind) {
@@ -4453,6 +4678,7 @@ impl ItemService {
                 moderation_state,
                 stage,
                 expected,
+                &alias,
                 user,
                 &mut presaved,
             ))
@@ -4485,6 +4711,7 @@ impl ItemService {
         moderation_state: Option<&str>,
         stage: Option<Uuid>,
         expected: Option<Uuid>,
+        alias: &crate::content::item_alias::AliasWrite,
         user: &UserContext,
         presaved: &mut Option<(String, Vec<TapResult>)>,
     ) -> Result<Option<Item>> {
@@ -4835,8 +5062,12 @@ impl ItemService {
                 locked.as_ref(),
                 refs.as_ref()
                     .map(|refs| (self.adoption(media.as_ref()), refs)),
+                alias,
             )
             .await?;
+            if *alias != crate::content::item_alias::AliasWrite::Keep {
+                crate::menu::invalidate_config_menus();
+            }
             let mut staged = existing;
             staged.title = title;
             staged.fields = fields;
@@ -4853,10 +5084,14 @@ impl ItemService {
             return Ok(Some(staged));
         }
 
-        // A draft over a published item: a revision, and nothing else. The
-        // item row, its alias, its file references and the search index keep
-        // the published revision; the taps that announce a change to the item
-        // do not fire, because visitors see none.
+        // A draft over a published item: a revision, and nothing else of the
+        // item's. The item row, its file references and the search index keep
+        // the published revision, and the taps that announce a change to the
+        // item do not fire. An address given with the draft is the exception:
+        // it is written on the item's row in the draft's own transaction, after
+        // the draft's checks, and answers at once, as before addresses were
+        // revision values; a refusal of either saves neither, and the draft
+        // records it.
         if forward {
             // `forward` is only set inside the moderated branch above, which
             // always assigns `moderated_state` before setting it.
@@ -4872,8 +5107,12 @@ impl ItemService {
                 decided_on.as_ref(),
                 locked.as_ref(),
                 expected,
+                alias,
             )
             .await?;
+            if *alias != crate::content::item_alias::AliasWrite::Keep {
+                crate::menu::invalidate_config_menus();
+            }
             info!(item_id = %id, revision_id = %revision_id, "a forward revision was saved ahead of the published revision");
             let mut details = Self::audit_details(&existing);
             details["moderation_state"] = serde_json::Value::from(state);
@@ -4882,19 +5121,23 @@ impl ItemService {
             return Ok(Some(existing));
         }
 
-        // Update the item
+        // Update the item, at the address its type's pattern gives when the
+        // save keeps the address.
+        let alias = &self.address_of_update(&existing, &input, alias).await?;
         let moves = input.stage_id.is_some();
         let item = Item::update_with_file_refs(
             &self.inner.pool,
             id,
             user.id,
             input,
+            alias,
             refs.as_ref(),
             moderated_state.as_deref(),
             decided_on.as_ref(),
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
             expected,
+            link,
         )
         .await?;
 
@@ -4909,8 +5152,6 @@ impl ItemService {
                     }
                 }
             }
-            self.write_alias(i, false).await;
-
             // tap_item_update is a notification, as tap_item_insert is.
             let item_json = serde_json::to_string(i).context("serialize item")?;
             self.dispatch_item_tap("tap_item_update", i.kind, &item_json, user)
@@ -5283,7 +5524,13 @@ impl ItemService {
                     .is_some_and(|p| stored_addresses.as_ref().is_some_and(|a| a.contains(p)))
         };
         let new: Vec<ManagedFile> = self
-            .managed_files(&refs.uris, &refs.ids, &addresses, stored.map(|(id, _)| id))
+            .managed_files(
+                &refs.uris,
+                &refs.ids,
+                &addresses,
+                stored.map(|(id, _)| id),
+                None,
+            )
             .await?
             .into_iter()
             .filter(|f| crate::tenant_scope::admits(f.tenant_id) && !has(f))
@@ -5309,15 +5556,36 @@ impl ItemService {
         ids: &[Uuid],
         addresses: &[String],
         saving: Option<Uuid>,
+        language: Option<&str>,
     ) -> Result<Vec<ManagedFile>> {
-        Ok(sqlx::query_as(AssertSqlSafe(MANAGED_FILES_SQL.as_str()))
+        let sql = match language {
+            Some(_) => &MANAGED_FILES_TRANSLATED_SQL,
+            None => &MANAGED_FILES_SQL,
+        };
+        let query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
             .bind(uris)
             .bind(ids)
             .bind(saving)
             .bind(addresses)
-            .bind(crate::tenant_scope::tenant())
-            .fetch_all(&self.inner.pool)
-            .await?)
+            .bind(crate::tenant_scope::tenant());
+        let query = match language {
+            Some(language) => query.bind(language),
+            None => query,
+        };
+        let mut files: Vec<ManagedFile> = query.fetch_all(&self.inner.pool).await?;
+        for file in &mut files {
+            self.translate_alt(file);
+        }
+        Ok(files)
+    }
+
+    /// Put the alternative text of the translation read beside `file` over the
+    /// media item's own.
+    fn translate_alt(&self, file: &mut ManagedFile) {
+        if let (Some(words), Some(item_type)) = (file.words.take(), file.media_type.take()) {
+            let definitions = self.field_definitions(&item_type);
+            crate::content::media::overlay_alt(&mut file.alt, &words, &definitions);
+        }
     }
 
     /// Which of `files` may be streamed to `viewer`: the view rule of the
@@ -5465,7 +5733,7 @@ impl ItemService {
     /// other file as `servable_files` decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
         let managed = self
-            .managed_files(&[uri.to_string()], &[], &[], None)
+            .managed_files(&[uri.to_string()], &[], &[], None, None)
             .await?;
         self.access_to(managed.into_iter().next(), viewer).await
     }
@@ -5482,6 +5750,7 @@ impl ItemService {
                 &[format!("local://{path}")],
                 &[],
                 std::slice::from_ref(&address),
+                None,
                 None,
             )
             .await?;
@@ -5542,21 +5811,25 @@ impl ItemService {
     /// empty. A uuid naming no file, or a file the viewer may not fetch, is
     /// left out. The item page resolves every File field it shows through
     /// this, once, and both its `referenced_files` and its rendered fields
-    /// read the result.
+    /// read the result. With a `language`, `alt` is what the published
+    /// translation of the file's media item says.
     pub async fn servable_files_by_id(
         &self,
         ids: &[Uuid],
         public_url: impl Fn(&str) -> String,
         viewer: &UserContext,
+        language: Option<&str>,
     ) -> Result<HashMap<Uuid, serde_json::Value>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_files(&[], ids, &[], None).await?;
+        let files = self.managed_files(&[], ids, &[], None, language).await?;
         let servable = self.servable_files(&files, viewer).await?;
         Ok(files
             .iter()
             .filter(|f| servable.contains(&f.id))
+            // The page shows what the media item of the file says of it.
+            .inspect(|f| f.media_id.into_iter().for_each(crate::edge_cache::tags::record_item))
             .map(|f| (f.id, f.entry(&public_url)))
             .collect())
     }
@@ -5566,11 +5839,14 @@ impl ItemService {
     /// published translation. One query, however many
     /// rows and files. Which rows may show which file is the caller's to
     /// decide, from the items each row already passed access for. A file that
-    /// waits on a stage is left out: a row shows what is Live.
+    /// waits on a stage is left out: a row shows what is Live. With a
+    /// `language`, `alt` is what the published translation of the file's media
+    /// item says.
     pub async fn files_for_rows(
         &self,
         ids: &[Uuid],
         rows: &[Uuid],
+        language: Option<&str>,
         public_url: impl Fn(&str) -> String,
     ) -> Result<HashMap<Uuid, RowFile>> {
         if ids.is_empty() {
@@ -5582,16 +5858,23 @@ impl ItemService {
             file: ManagedFile,
             referenced_by: Vec<Uuid>,
         }
-        let found: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        let (words, translation) = match language {
+            Some(_) => (
+                FILE_WORDS,
+                "LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = $3 ",
+            ),
+            None => ("", ""),
+        };
+        let query = sqlx::query_as(AssertSqlSafe(format!(
             // The rows' references are read once and matched to the files, not
             // looked for again under each file.
             "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, \
              {alt} AS alt, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
              NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS public, \
              FALSE AS held, \
-             COALESCE(o.items, '{{}}') AS referenced_by \
+             COALESCE(o.items, '{{}}') AS referenced_by{words} \
              FROM file_managed f \
-             LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+             LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id {translation}\
              LEFT JOIN (SELECT u.media_id, array_agg(DISTINCT u.item_id) AS items FROM ( \
                      SELECT r.target_id AS media_id, r.source_id AS item_id \
                      FROM item_reference r JOIN item s ON s.id = r.source_id \
@@ -5608,9 +5891,15 @@ impl ItemService {
             alt = crate::content::media::alt_sql("m"),
         )))
         .bind(ids)
-        .bind(rows)
-        .fetch_all(&self.inner.pool)
-        .await?;
+        .bind(rows);
+        let query = match language {
+            Some(language) => query.bind(language),
+            None => query,
+        };
+        let mut found: Vec<Row> = query.fetch_all(&self.inner.pool).await?;
+        for row in &mut found {
+            self.translate_alt(&mut row.file);
+        }
         Ok(found
             .into_iter()
             .filter(|r| crate::tenant_scope::admits(r.file.tenant_id))
@@ -6248,7 +6537,7 @@ impl ItemService {
                 uses.push(used);
             }
             // A source is content, so these checks never come back here.
-            let allowed = Box::pin(self.access_batch(&sources, "view", user)).await;
+            let allowed = self.access_batch(&sources, "view", user).await;
             for (source, allowed) in sources.iter().zip(allowed) {
                 if allowed && let Some(uses) = of_source.get(&source.id) {
                     found.extend(uses);
@@ -6427,6 +6716,17 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<Vec<crate::access::AccessFacts>> {
+        crate::shallow::shallow(self.access_facts_batch_boxed(items, operation, user)).await
+    }
+
+    /// `access_facts_batch`'s body, boxed by it (`crate::shallow`): once for the
+    /// batch, and no item boxes again.
+    async fn access_facts_batch_boxed(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<Vec<crate::access::AccessFacts>> {
         let stages = self.stage_view().await?;
         let refs: Vec<&Item> = items.iter().collect();
         let mut conn = self.inner.pool.acquire().await?;
@@ -6438,7 +6738,7 @@ impl ItemService {
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
-                self.gather_access_facts(
+                self.gather_access_facts_boxed(
                     item,
                     operation,
                     user,
@@ -6505,7 +6805,22 @@ impl ItemService {
         Ok(())
     }
 
-    async fn gather_access_facts(
+    fn gather_access_facts<'a>(
+        &'a self,
+        item: &'a Item,
+        operation: &'a str,
+        user: &'a UserContext,
+        groups: Option<&'a GroupPrefetch>,
+        stages: Option<&'a StageView>,
+        through: Option<&'a ViewedThrough>,
+    ) -> crate::shallow::Shallow<'a, Result<crate::access::AccessFacts>> {
+        crate::shallow::shallow(
+            self.gather_access_facts_boxed(item, operation, user, groups, stages, through),
+        )
+    }
+
+    /// `gather_access_facts`'s body, boxed by it (`crate::shallow`).
+    async fn gather_access_facts_boxed(
         &self,
         item: &Item,
         operation: &str,
@@ -6845,7 +7160,16 @@ impl ItemService {
     /// once with the plugins' answers and once without (B401). A row that
     /// cannot be decided counts as denied: a list of filter options drawn
     /// from these rows (B436) has no later check of its own.
-    async fn search_plugin_correction(
+    fn search_plugin_correction<'a>(
+        &'a self,
+        rows: Vec<crate::search::RegionRow>,
+        viewer: &'a UserContext,
+    ) -> crate::shallow::Shallow<'a, crate::search::PluginCorrection> {
+        crate::shallow::shallow(self.search_plugin_correction_boxed(rows, viewer))
+    }
+
+    /// `search_plugin_correction`'s body, boxed by it (`crate::shallow`).
+    async fn search_plugin_correction_boxed(
         &self,
         rows: Vec<crate::search::RegionRow>,
         viewer: &UserContext,
@@ -7718,6 +8042,37 @@ impl ItemService {
             user,
             None,
             retention_days,
+            crate::content::item_alias::AliasWrite::Keep,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_retained`] at the address `alias` asks for, written in
+    /// the item's own transaction ([`crate::content::item_alias`]). Keeping or
+    /// clearing it gives a type with a pathauto pattern its automatic address.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_retained`], and the `unique` refusal of `url_alias`
+    /// when another item holds the address on Live or in an open stage.
+    pub async fn create_addressed(
+        &self,
+        input: CreateItem,
+        created: Option<i64>,
+        moderation_state: Option<&str>,
+        retention_days: Option<i32>,
+        alias: crate::content::item_alias::AliasWrite,
+        user: &UserContext,
+    ) -> Result<Item> {
+        self.create_inner(
+            input,
+            created,
+            moderation_state,
+            user,
+            None,
+            retention_days,
+            alias,
             None,
         )
         .await
@@ -8150,7 +8505,18 @@ impl ItemService {
     /// and which media items are used by an item `user` may view a page of uses
     /// at a time for all of them.
     /// A decision that cannot be made denies, as `check_access`'s callers do.
-    pub async fn access_batch(
+    pub fn access_batch<'a>(
+        &'a self,
+        items: &'a [Item],
+        operation: &'a str,
+        user: &'a UserContext,
+    ) -> crate::shallow::Shallow<'a, Vec<bool>> {
+        crate::shallow::shallow(self.access_batch_boxed(items, operation, user))
+    }
+
+    /// `access_batch`'s body, boxed by it (`crate::shallow`): once for the batch,
+    /// and no item boxes again.
+    async fn access_batch_boxed(
         &self,
         items: &[Item],
         operation: &str,
@@ -8190,7 +8556,7 @@ impl ItemService {
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
-                .gather_access_facts(
+                .gather_access_facts_boxed(
                     item,
                     operation,
                     user,
@@ -8701,6 +9067,23 @@ impl ItemService {
         if revision.item_id != item_id {
             anyhow::bail!("revision does not belong to this item");
         }
+        // The address the revision recorded, when it recorded one (BG15x): a
+        // revision saved before addresses were recorded keeps the current one,
+        // which its type's pattern does not rewrite either.
+        let recorded: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT alias FROM item_revision WHERE id = $1 AND item_id = $2{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(revision_id)
+        .bind(item_id)
+        .fetch_optional(&self.inner.pool)
+        .await
+        .context("failed to read the revision's address")?;
+        let alias = match recorded.flatten() {
+            None => crate::content::item_alias::AliasWrite::Retain,
+            Some(alias) if alias.is_empty() => crate::content::item_alias::AliasWrite::Clear,
+            Some(alias) => crate::content::item_alias::AliasWrite::Set(alias),
+        };
 
         // A revert is an update whose values are the revision's, so it is one:
         // the same gates (a published state that differs needs `publish
@@ -8708,7 +9091,7 @@ impl ItemService {
         // rather than reverted), the same presave tap, file references, alias,
         // index and taps as any other edit.
         let updated = self
-            .update(
+            .update_addressed(
                 item_id,
                 UpdateItem {
                     author_id: None,
@@ -8724,6 +9107,9 @@ impl ItemService {
                     fields: Some(revision.fields),
                     log: Some(format!("Reverted to revision {revision_id}")),
                 },
+                None,
+                None,
+                alias,
                 user,
             )
             .await?
