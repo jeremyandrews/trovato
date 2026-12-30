@@ -584,7 +584,7 @@ impl ItemType {
     /// on write). A template of the main site's is changed in place.
     ///
     /// The row of `item_type` is locked before the site's own
-    /// ([`Self::hold_shared`]), a template on the main site for the change and any
+    /// (`hold_shared`), a template on the main site for the change and any
     /// other `FOR SHARE`: a plugin's declaration waits, and no other site's item
     /// save or change does. Of two first changes on one site the second waits at
     /// the copy, for the row the first wrote.
