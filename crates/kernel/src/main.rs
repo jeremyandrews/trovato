@@ -439,6 +439,36 @@ enum SiteAction {
         #[command(subcommand)]
         action: SiteStaticAction,
     },
+    /// Give an existing site its own copy of one of the network's templates.
+    /// A new site gets a copy of each when it is created; a site made before a
+    /// template existed gets it here. The only kind is `role`: an ordinary
+    /// network role, copied with the permissions a site role may hold and
+    /// given to nobody (the site's owner gives it). A site that already has a
+    /// role of the name keeps it as it is, unless `--replace`.
+    AdoptTemplate {
+        /// The site's machine name.
+        machine_name: String,
+        /// The template's kind: `role`.
+        kind: String,
+        /// The template's id: a network role's machine name.
+        id: String,
+        /// Give the site's copy the template's permissions as they are now,
+        /// adding what it lacks and taking away what the template does not
+        /// hold, and print both. The site's own AI permissions (`use ai`,
+        /// `configure ai`, `view ai usage`) are never copied nor taken away:
+        /// only the site's owner gives them.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// The catalogue: every item type, gather and text format the kernel and
+    /// the enabled plugins ship, one per line as owner, kind, id and state:
+    /// `shipped` (stored as the code shipped it), `edited` (changed since, an
+    /// operator's edit, which is kept) or `missing` (not stored).
+    Catalogue {
+        /// Print JSON, with both hashes of each definition.
+        #[arg(long)]
+        json: bool,
+    },
     /// A site's domains.
     Domain {
         #[command(subcommand)]
@@ -3294,6 +3324,15 @@ fn plain_field(value: &str) -> String {
     value.replace(char::is_control, " ")
 }
 
+/// `items` joined by commas, or `none`.
+fn listed(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
 /// Run a hosted site command using the same services as the admin screens.
 async fn run_site_command(action: SiteAction) -> Result<()> {
     let config = Config::from_env().context("failed to load configuration")?;
@@ -3309,11 +3348,80 @@ async fn run_site_command(action: SiteAction) -> Result<()> {
         }
         | SiteAction::Static {
             action: SiteStaticAction::List { .. },
-        } => check_schema_for_cli(&config).await?,
+        }
+        | SiteAction::Catalogue { .. } => check_schema_for_cli(&config).await?,
         _ => prepare_schema_for_cli(&pool, &config).await?,
     }
 
     match action {
+        SiteAction::AdoptTemplate {
+            machine_name,
+            kind,
+            id,
+            replace,
+        } => {
+            // Which formats a site owns decides which `use` permissions it may hold.
+            content::text_format::reload(&pool)
+                .await
+                .context("failed to load the text formats")?;
+            use services::site_templates::Adopted;
+            match services::site_templates::adopt(&pool, &machine_name, &kind, &id, replace).await?
+            {
+                Adopted::Copied { permissions } => {
+                    println!(
+                        "{machine_name} now has its own copy of the network's {kind} {id:?}, \
+                         given to nobody until its owner gives it."
+                    );
+                    println!("permissions: {}", listed(&permissions));
+                    println!(
+                        "{}",
+                        bump_from_cli(&config, &[CacheKind::Permissions]).await
+                    );
+                }
+                Adopted::Unchanged => {
+                    println!(
+                        "{machine_name} already has its own {kind} {id:?}; nothing changed.{}",
+                        if replace {
+                            ""
+                        } else {
+                            " With --replace it is given the template's permissions."
+                        }
+                    );
+                }
+                Adopted::Replaced { added, removed } => {
+                    println!(
+                        "{machine_name}'s {kind} {id:?} now holds the template's permissions."
+                    );
+                    println!("added: {}", listed(&added));
+                    println!("removed: {}", listed(&removed));
+                    println!(
+                        "{}",
+                        bump_from_cli(&config, &[CacheKind::Permissions]).await
+                    );
+                    purge_edge_from_cli(&config).await?;
+                }
+            }
+        }
+        SiteAction::Catalogue { json } => {
+            let entries = trovato_kernel::catalogue::report(&pool).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&entries)
+                        .context("failed to write the catalogue")?
+                );
+            } else {
+                for e in &entries {
+                    println!(
+                        "{}\t{}\t{}\t{}",
+                        plain_field(&e.owner),
+                        plain_field(&e.kind),
+                        plain_field(&e.id),
+                        e.state.as_str()
+                    );
+                }
+            }
+        }
         SiteAction::Create {
             machine_name,
             name,

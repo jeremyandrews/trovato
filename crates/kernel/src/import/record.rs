@@ -11,6 +11,7 @@ pub const RECORD_TYPES: &[&str] = &[
     "grouptype",
     "item",
     "revision",
+    "translation",
     "comment",
     "alias",
     "redirect",
@@ -24,9 +25,11 @@ pub const RECORD_TYPES: &[&str] = &[
 
 /// The kinds a `delete` record may name: every kind with an id of its own
 /// that an import can also create or change. Not `revision` (immutable, never
-/// deleted on its own) and not `redirect` (out of scope for this record).
+/// deleted on its own) and not `redirect` (out of scope for this record). A
+/// `translation` goes off the site and keeps its words.
 const DELETE_KINDS: &[&str] = &[
     "item",
+    "translation",
     "comment",
     "alias",
     "tile",
@@ -57,6 +60,7 @@ pub(crate) fn delete_kind(kind: &str) -> Result<&'static str> {
 pub(crate) enum Record {
     Item(ItemRecord),
     Revision(RevisionRecord),
+    Translation(TranslationRecord),
     Comment(CommentRecord),
     Alias(AliasRecord),
     Redirect(RedirectRecord),
@@ -78,6 +82,7 @@ impl Record {
         match self {
             Self::Item(_) => "item",
             Self::Revision(_) => "revision",
+            Self::Translation(_) => "translation",
             Self::Comment(_) => "comment",
             Self::Alias(_) => "alias",
             Self::Redirect(_) => "redirect",
@@ -99,6 +104,7 @@ impl Record {
         match self {
             Self::Item(r) => r.id,
             Self::Revision(r) => r.id,
+            Self::Translation(r) => r.id,
             Self::Comment(r) => r.id,
             Self::Alias(r) => r.id,
             Self::Redirect(r) => r.id,
@@ -176,7 +182,41 @@ pub(crate) struct ItemRecord {
     pub comment_mode: Option<String>,
 }
 
-/// A past revision of an item.
+/// An item's words in one language as they are now: the translation and its
+/// current version.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TranslationRecord {
+    pub id: Uuid,
+    /// The item that is translated.
+    pub item_id: Uuid,
+    pub language: String,
+    pub title: String,
+    pub author_id: Uuid,
+    #[serde(deserialize_with = "timestamp")]
+    pub created: i64,
+    #[serde(deserialize_with = "timestamp")]
+    pub changed: i64,
+    #[serde(default)]
+    pub status: Option<i16>,
+    #[serde(default)]
+    pub fields: Option<serde_json::Value>,
+    /// The id of the version a create or a change writes.
+    #[serde(default)]
+    pub revision_id: Option<Uuid>,
+    /// Who saved that version; the translation's author when absent.
+    #[serde(default)]
+    pub revision_author_id: Option<Uuid>,
+    /// That version's log message.
+    #[serde(default)]
+    pub log: Option<String>,
+    /// The version of the item its words were made from; the current one when
+    /// absent.
+    #[serde(default)]
+    pub source_revision_id: Option<Uuid>,
+}
+
+/// A past revision of an item or of a translation.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RevisionRecord {
@@ -192,6 +232,10 @@ pub(crate) struct RevisionRecord {
     pub fields: Option<serde_json::Value>,
     #[serde(default)]
     pub log: Option<String>,
+    /// Of a translation's revision: the version of the item its words were made
+    /// from.
+    #[serde(default)]
+    pub source_revision_id: Option<Uuid>,
 }
 
 /// A comment on an item.
