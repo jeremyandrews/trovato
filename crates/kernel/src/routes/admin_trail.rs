@@ -95,20 +95,31 @@ impl Reader {
     }
 
     /// ` FROM {table} r`, what it is joined to, and the rows this reader has.
-    /// Ends in a condition, so another one follows with ` AND `.
-    pub(super) fn push_from(&self, sql: &mut QueryBuilder<Postgres>, table: &'static str) {
+    /// Ends in a condition, so another one follows with ` AND `. A count that
+    /// no filter on who acted narrows needs no join (`joined`), and is read
+    /// from an index alone without them.
+    pub(super) fn push_from(
+        &self,
+        sql: &mut QueryBuilder<Postgres>,
+        table: &'static str,
+        joined: bool,
+    ) {
         sql.push(" FROM ").push(table).push(" r");
         match self {
             Self::Site(site) => {
-                sql.push(" LEFT JOIN users u ON u.id = r.user_id WHERE r.tenant_id = ")
-                    .push_bind(*site);
+                if joined {
+                    sql.push(" LEFT JOIN users u ON u.id = r.user_id");
+                }
+                sql.push(" WHERE r.tenant_id = ").push_bind(*site);
             }
             Self::Operator { wanted, .. } => {
-                sql.push(
-                    " LEFT JOIN audit_network_actor n ON n.row_id = r.id \
-                     LEFT JOIN users u ON u.id = COALESCE(n.user_id, r.user_id)",
-                );
-                if self.names_sites() {
+                if joined {
+                    sql.push(
+                        " LEFT JOIN audit_network_actor n ON n.row_id = r.id \
+                         LEFT JOIN users u ON u.id = COALESCE(n.user_id, r.user_id)",
+                    );
+                }
+                if joined && self.names_sites() {
                     sql.push(" LEFT JOIN tenant s ON s.id = r.tenant_id");
                 }
                 match wanted.as_deref() {
@@ -265,7 +276,7 @@ mod tests {
                 offset: 0,
             }
             .push(&mut sql, &[("a", true), ("b", false)]);
-            sql.sql().to_string()
+            sql.sql().as_str().to_string()
         };
         assert_eq!(text(false), " ORDER BY a DESC, b ASC LIMIT $1 OFFSET $2");
         assert_eq!(text(true), " ORDER BY a ASC, b DESC LIMIT $1 OFFSET $2");

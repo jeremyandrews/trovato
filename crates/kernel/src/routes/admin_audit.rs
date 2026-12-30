@@ -69,7 +69,7 @@ struct AuditRow {
 /// The statement that counts what `reader` has under the text filter `like`.
 fn count_sql(reader: &Reader, like: Option<&str>) -> QueryBuilder<Postgres> {
     let mut sql = QueryBuilder::new("SELECT COUNT(*)");
-    reader.push_from(&mut sql, "audit_log");
+    reader.push_from(&mut sql, "audit_log", like.is_some());
     push_filter(&mut sql, reader, like);
     sql
 }
@@ -86,17 +86,16 @@ fn page_sql(
         "SELECT r.created, r.action, r.entity_type, {entity_id} AS entity_id, \
                 {user_id} AS user_id, {name} AS user_name, {ip} AS ip_address, \
                 {details} AS details, {site}, \
-                (r.entity_type = 'item' AND EXISTS (SELECT 1 FROM item i \
+                COALESCE(r.entity_type = 'item' AND (SELECT i.kind = 0 FROM item i \
                  WHERE i.id = CASE WHEN r.entity_id ~ '{UUID_TEXT}' \
-                                   THEN r.entity_id::uuid END \
-                   AND i.kind = 0)) AS has_page",
+                                   THEN r.entity_id::uuid END), false) AS has_page",
         entity_id = reader.column("entity_id"),
         user_id = reader.column("user_id"),
         ip = reader.column("ip_address"),
         details = reader.column("details"),
         site = reader.site_columns(),
     ));
-    reader.push_from(&mut sql, "audit_log");
+    reader.push_from(&mut sql, "audit_log", true);
     push_filter(&mut sql, reader, like);
     let by_name = format!("lower({name}) COLLATE trovato_natural");
     // Ties: newest first, then the id; a sort by time needs only the id.

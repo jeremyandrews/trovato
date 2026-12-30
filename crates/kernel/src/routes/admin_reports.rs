@@ -1498,7 +1498,7 @@ impl ToolFilter {
 /// The statement that counts what `reader` has under `filter`.
 fn tools_count_sql(reader: &Reader, filter: &ToolFilter) -> QueryBuilder<Postgres> {
     let mut sql = QueryBuilder::new("SELECT COUNT(*)");
-    reader.push_from(&mut sql, "tool_invocation");
+    reader.push_from(&mut sql, "tool_invocation", filter.user.is_some());
     filter.push(&mut sql, reader);
     sql
 }
@@ -1515,7 +1515,7 @@ fn tools_page_sql(reader: &Reader, filter: &ToolFilter, window: Window) -> Query
         },
         reader.site_columns(),
     ));
-    reader.push_from(&mut sql, "tool_invocation");
+    reader.push_from(&mut sql, "tool_invocation", true);
     filter.push(&mut sql, reader);
     window.push(&mut sql, &[("r.created", true), ("r.id", true)]);
     sql

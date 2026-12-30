@@ -3592,10 +3592,7 @@ mod tests {
             for (network_host, opens, closed) in [(true, site, own), (false, own, site)] {
                 assert!(on_host(network_host, || offered_to(opens)).await);
                 assert!(!on_host(network_host, || offered_to(closed)).await);
-                let who = on_host(network_host, || {
-                    placement_here(href, &[AUDIT_LOG.to_string()], &[])
-                })
-                .await;
+                let who = on_host(network_host, || placement_here(href, &[], &[])).await;
                 assert_eq!(who.permissions, [opens]);
             }
             assert!(offered_to(site), "a single site");
