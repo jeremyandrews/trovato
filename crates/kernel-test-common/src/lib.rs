@@ -2496,16 +2496,6 @@ pub async fn deleted_user_id(pool: &PgPool) -> Uuid {
     .expect("the deleted user account")
 }
 
-#[cfg(test)]
-mod pagefind_dir_tests {
-    /// A process id that is handed out a second time never finds the first
-    /// process's index.
-    #[test]
-    fn an_index_directory_is_never_an_earlier_runs() {
-        assert_ne!(super::new_pagefind_dir(), super::new_pagefind_dir());
-    }
-}
-
 /// Make the item type `name`, which a test wrote on the main site, one the
 /// kernel ships: every site reads it, where one the main site writes is a
 /// template that no other site reads.
@@ -2530,5 +2520,15 @@ async fn delete_main_sites_type(pool: &sqlx::PgPool, machine_name: &str) {
         "DELETE FROM item_type WHERE type = $1",
     ] {
         let _ = sqlx::query(sql).bind(machine_name).execute(pool).await;
+    }
+}
+
+#[cfg(test)]
+mod pagefind_dir_tests {
+    /// A process id that is handed out a second time never finds the first
+    /// process's index.
+    #[test]
+    fn an_index_directory_is_never_an_earlier_runs() {
+        assert_ne!(super::new_pagefind_dir(), super::new_pagefind_dir());
     }
 }

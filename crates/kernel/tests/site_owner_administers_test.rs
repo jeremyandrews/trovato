@@ -2790,7 +2790,7 @@ fn a_network_administrator_sets_field_access_as_before() {
         );
         assert_eq!(
             held(desk).await,
-            [view.clone()],
+            std::slice::from_ref(&view),
             "not the screen's to change"
         );
 
