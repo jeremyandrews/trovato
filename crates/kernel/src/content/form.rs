@@ -301,35 +301,7 @@ impl FormBuilder {
         }
         let mut form = Form::new(form_id).action(action).element("title", title);
 
-        // A field this viewer may not see is not rendered, value included.
-        let stored = item.and_then(|i| i.fields.as_object());
-        for (index, field) in self.content_type.fields.iter().enumerate() {
-            let mode = self.mode_of(&field.field_name);
-            // A system field (a media source's metadata) is the kernel's to
-            // write, never on a form.
-            if mode == FieldMode::Hidden || crate::content::media::is_system_field(field) {
-                continue;
-            }
-            let value = item.and_then(|i| i.fields.get(&field.field_name));
-            let weight = i32::try_from(index).unwrap_or(i32::MAX - 1000);
-            let elements = self.field_elements(field, value, mode, weight);
-            form = match field.visible_when_condition() {
-                None => form.elements(elements),
-                Some(when) => {
-                    let shown = crate::content::submission::is_visible(
-                        field,
-                        &self.content_type,
-                        stored,
-                        &[],
-                        None,
-                    );
-                    form.element(
-                        format!("{}--when", field.field_name),
-                        visible_when_wrapper(&when, shown, weight, elements),
-                    )
-                }
-            };
-        }
+        form = form.elements(self.build_fields(item.map(|i| &i.fields)));
 
         // The published checkbox and the marker that says it was rendered:
         // an unchecked box posts nothing, so without the marker "unchecked"
@@ -364,6 +336,41 @@ impl FormBuilder {
         }
 
         form.element("op", FormElement::submit("Save").weight(SUBMIT_WEIGHT))
+    }
+
+    /// The elements of the type's fields, each weighted by its place in the
+    /// type, showing the values of `stored`, an item's fields.
+    pub fn build_fields(&self, stored: Option<&serde_json::Value>) -> Vec<(String, FormElement)> {
+        let mut built = Vec::new();
+        // A field this viewer may not see is not rendered, value included.
+        for (index, field) in self.content_type.fields.iter().enumerate() {
+            let mode = self.mode_of(&field.field_name);
+            // A system field (a media source's metadata) is the kernel's to
+            // write, never on a form.
+            if mode == FieldMode::Hidden || crate::content::media::is_system_field(field) {
+                continue;
+            }
+            let value = stored.and_then(|s| s.get(&field.field_name));
+            let weight = i32::try_from(index).unwrap_or(i32::MAX - 1000);
+            let elements = self.field_elements(field, value, mode, weight);
+            match field.visible_when_condition() {
+                None => built.extend(elements),
+                Some(when) => {
+                    let shown = crate::content::submission::is_visible(
+                        field,
+                        &self.content_type,
+                        stored.and_then(serde_json::Value::as_object),
+                        &[],
+                        None,
+                    );
+                    built.push((
+                        format!("{}--when", field.field_name),
+                        visible_when_wrapper(&when, shown, weight, elements),
+                    ));
+                }
+            }
+        }
+        built
     }
 
     /// The element(s) one field renders as, under its own name.

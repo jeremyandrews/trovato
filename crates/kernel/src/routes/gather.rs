@@ -1707,7 +1707,9 @@ async fn preload_widget_data(
                 .collect()
         };
         if item_type.is_empty() {
-            for t in state.content_types().list() {
+            // Comment types too, which are in no list of content types.
+            let types = state.content_types();
+            for t in types.list().into_iter().chain(types.comment_types()) {
                 let names: Vec<String> = asked
                     .iter()
                     .filter(|name| t.fields.iter().any(|f| &f.field_name == *name))

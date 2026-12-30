@@ -725,11 +725,15 @@ impl DirectConfigStorage {
             ItemType::list(&self.pool).await?
         };
 
-        // The comment, tag, menu link and translation types are the kernel's
-        // own, seeded on every site.
+        // The tag, menu link and translation types are the kernel's own, seeded
+        // on every site. Comment types are the site's too: it gives them fields,
+        // the seeded one included.
         let mut entities: Vec<ConfigEntity> = types
             .into_iter()
-            .filter(|t| !crate::content::kind::is_kernels_own(&t.kind))
+            .filter(|t| {
+                t.kind == crate::content::kind::COMMENT_KIND
+                    || !crate::content::kind::is_kernels_own(&t.kind)
+            })
             .map(config_item_type)
             .map(ConfigEntity::ItemType)
             .collect();

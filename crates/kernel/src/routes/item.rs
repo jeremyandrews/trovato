@@ -1226,7 +1226,7 @@ async fn view_item(
     let item_html = format!("{launchers}{item_html}");
 
     // The comment thread, under the item. Empty when comments are disabled.
-    let comments_html = Box::pin(super::comment::render_thread(
+    let comments = Box::pin(super::comment::render_thread(
         &state,
         &session,
         &item,
@@ -1236,7 +1236,14 @@ async fn view_item(
         thread_place,
     ))
     .await;
-    let item_html = format!("{item_html}{comments_html}");
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &comments.stylesheets,
+        &comments.scripts,
+        state.runtime().map_tiles.as_ref(),
+    );
+    let item_html = format!("{item_html}{}", comments.html);
 
     let page_html = state
         .theme()

@@ -1,0 +1,427 @@
+//! The fields a comment type adds, on the comment forms, pages and API (BG11
+//! part 10).
+//!
+//! Every comment form asks here for the elements of its comment type's own
+//! fields and for what a submission says of them ([`FieldForm`]); every page
+//! and answer that shows comments asks for their values and their markup
+//! ([`shown`]). Which fields those are is `content::comment_fields`; the
+//! widgets, the checks and the looks are those of any item's fields. A comment
+//! type with no field of its own costs none of them a statement.
+
+use std::collections::{BTreeSet, HashMap};
+
+use serde_json::{Map, Value};
+use tower_sessions::Session;
+use trovato_sdk::types::ContentTypeDefinition;
+use uuid::Uuid;
+
+use crate::content::FieldMode;
+use crate::content::comment_fields;
+use crate::content::comment_kind::{CommentFields, CommentItem};
+use crate::content::submission::{
+    PostedForm, build_item_fields_with_kinds, permitted_text_formats,
+};
+use crate::display::{lens, link_targets, listing};
+use crate::form::{Form, FormElement, FormState, ValidationError};
+use crate::state::AppState;
+use crate::tap::UserContext;
+
+/// The attribute of a comment form that asks for more than a subject and a
+/// body: `comment-post.js` leaves its submission to the browser.
+const HAS_FIELDS: &str = "data-comment-fields";
+
+/// The weight of the last field a comment type may add: before the buttons.
+const LAST_WEIGHT: i32 = 98;
+
+/// `item_type`'s definition with the fields it adds alone; `None` when it adds
+/// none. A type that cannot be read adds none, and says so in the log.
+async fn definition_of(state: &AppState, item_type: &str) -> Option<ContentTypeDefinition> {
+    match state.content_types().get_or_load(item_type).await {
+        Ok(found) => found.and_then(comment_fields::extra_definition),
+        Err(e) => {
+            tracing::error!(error = %e, item_type, "failed to read a comment type");
+            None
+        }
+    }
+}
+
+/// The fields a comment type adds, for one viewer's form: a new comment's or
+/// an edit's.
+pub(crate) struct FieldForm {
+    item_type: String,
+    /// The fields, `None` when the type adds none.
+    definition: Option<ContentTypeDefinition>,
+    modes: HashMap<String, FieldMode>,
+    /// What the comment edited holds.
+    stored: Option<Map<String, Value>>,
+}
+
+impl FieldForm {
+    /// The fields a new comment of `item_type` asks `viewer` for.
+    pub(crate) async fn of_new(state: &AppState, viewer: &UserContext, item_type: &str) -> Self {
+        Self::open(state, viewer, item_type, None).await
+    }
+
+    /// The fields the edit form of `comment` shows `viewer`.
+    pub(crate) async fn of_edit(
+        state: &AppState,
+        viewer: &UserContext,
+        comment: &CommentItem,
+    ) -> Self {
+        Self::open(
+            state,
+            viewer,
+            &comment.item_type,
+            Some(comment.fields.clone()),
+        )
+        .await
+    }
+
+    async fn open(
+        state: &AppState,
+        viewer: &UserContext,
+        item_type: &str,
+        stored: Option<Map<String, Value>>,
+    ) -> Self {
+        let mut definition = definition_of(state, item_type).await;
+        let mut modes = HashMap::new();
+        if let Some(definition) = &mut definition {
+            let names: Vec<String> = definition
+                .fields
+                .iter()
+                .map(|f| f.field_name.clone())
+                .collect();
+            let items = state.items();
+            let may_view = items
+                .field_access_decisions(viewer, item_type, &names, "view")
+                .await;
+            let may_edit = items
+                .field_access_decisions(viewer, item_type, &names, "edit")
+                .await;
+            modes = names
+                .into_iter()
+                .map(|name| {
+                    let mode = FieldMode::from_decisions(
+                        may_view.get(&name).copied().unwrap_or(true),
+                        may_edit.get(&name).copied().unwrap_or(true),
+                        stored.is_none(),
+                    );
+                    (name, mode)
+                })
+                .collect();
+            // A comment from before a field was required can be edited without
+            // it: a value it never had is not asked for now.
+            if let Some(stored) = &stored {
+                for field in &mut definition.fields {
+                    field.required &= stored.contains_key(&field.field_name);
+                }
+            }
+        }
+        Self {
+            item_type: item_type.to_string(),
+            definition,
+            modes,
+            stored,
+        }
+    }
+
+    /// The comment type the form is of.
+    pub(crate) fn item_type(&self) -> &str {
+        &self.item_type
+    }
+
+    /// `form` with the fields after its body, showing what is stored or, on a
+    /// form shown again, what was `posted`.
+    pub(crate) async fn add_to(
+        &self,
+        state: &AppState,
+        session: &Session,
+        viewer: &UserContext,
+        form: Form,
+        posted: Option<&PostedForm>,
+    ) -> Form {
+        let Some(definition) = &self.definition else {
+            return form;
+        };
+        let stored = self.stored.clone().map(Value::Object);
+        let mut fields = Form::new("comment_fields").elements(
+            super::item_form::field_elements(
+                state,
+                session,
+                viewer,
+                definition,
+                self.modes.clone(),
+                stored.as_ref(),
+            )
+            .await,
+        );
+        if let Some(posted) = posted {
+            super::item_form::redisplay(&mut fields, posted);
+        }
+        let elements: Vec<(String, FormElement)> = fields
+            .elements
+            .into_iter()
+            .map(|(name, element)| {
+                // Past the subject (0) and the body (1), in the type's order.
+                let weight = element.weight.saturating_add(2).min(LAST_WEIGHT);
+                (name, element.weight(weight))
+            })
+            .collect();
+        if elements.is_empty() {
+            return form;
+        }
+        form.attribute(HAS_FIELDS, "").elements(elements)
+    }
+
+    /// Whether `element` of the form is of one of the fields.
+    pub(crate) fn holds(&self, element: &str) -> bool {
+        self.definition.iter().flat_map(|d| &d.fields).any(|field| {
+            element
+                .strip_prefix(field.field_name.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['[', '_']))
+        })
+    }
+
+    /// What the form's saved state says of it, for the "Add another" of a field
+    /// that holds several values.
+    pub(crate) fn state(&self) -> HashMap<String, Value> {
+        self.definition
+            .iter()
+            .map(|_| {
+                (
+                    comment_fields::COMMENT_TYPE_SETTING.to_string(),
+                    Value::String(self.item_type.clone()),
+                )
+            })
+            .collect()
+    }
+
+    /// The value `posted` gives each field the form offered to be filled in, a
+    /// null for one left empty. A value for any other field is not read, as on
+    /// an item's form.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with each value, beside its field.
+    pub(crate) async fn read(
+        &self,
+        state: &AppState,
+        viewer: &UserContext,
+        posted: &PostedForm,
+    ) -> Result<CommentFields, Vec<ValidationError>> {
+        let Some(definition) = &self.definition else {
+            return Ok(None);
+        };
+        // The fields as the form was built: one that is on the type since then
+        // was not asked for, and is not read as left empty. A form that is not
+        // this viewer's is refused as a whole after this.
+        let build_id = posted.get("_form_build_id").unwrap_or_default();
+        let rendered = state
+            .forms()
+            .recall(build_id, viewer.id)
+            .await
+            .map(
+                |FormState {
+                     rendered_fields, ..
+                 }| rendered_fields,
+            )
+            .unwrap_or_default();
+        let offered: Vec<String> = definition
+            .fields
+            .iter()
+            .map(|f| f.field_name.clone())
+            .filter(|name| rendered.contains(name))
+            .filter(|name| self.modes.get(name) == Some(&FieldMode::Editable))
+            .collect();
+        let mut built = build_item_fields_with_kinds(
+            self.stored.as_ref(),
+            definition,
+            &offered,
+            posted,
+            &permitted_text_formats(viewer),
+            state.field_kinds(),
+        )?;
+        Ok(Some(
+            offered
+                .into_iter()
+                .map(|name| {
+                    let value = built.remove(&name).unwrap_or(Value::Null);
+                    (name, value)
+                })
+                .collect(),
+        ))
+    }
+
+    /// `values`, a JSON request's, as `tap_form_validate` is sent a form's: with
+    /// those of `sent` for the fields the form would offer.
+    pub(crate) fn as_posted(&self, sent: &CommentFields, values: &mut Value) {
+        let Some(values) = values.as_object_mut() else {
+            return;
+        };
+        let offered = |name: &str| self.modes.get(name) == Some(&FieldMode::Editable);
+        let stored = self.stored.iter().flatten();
+        for (name, value) in stored.chain(sent.iter().flatten()) {
+            if offered(name) {
+                values.insert(name.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// What a page shows of the fields a comment's type adds.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Shown {
+    /// The values the viewer may see, by field name.
+    pub(crate) fields: Map<String, Value>,
+    /// Them, through the display settings of the comment's type; empty for none.
+    pub(crate) html: String,
+}
+
+/// The comments of a page, in order, with what drawing them needs.
+#[derive(Debug, Default)]
+pub(crate) struct ShownPage {
+    /// One for each comment.
+    pub(crate) comments: Vec<Shown>,
+    /// The stylesheets their looks need.
+    pub(crate) stylesheets: Vec<String>,
+    /// The scripts their looks need.
+    pub(crate) scripts: Vec<String>,
+}
+
+/// The values `viewer` may see of the fields the types of `comments` add, one
+/// map for each: field access decided once for the page, and a link to an item
+/// they may not see left out.
+pub(crate) async fn values(
+    state: &AppState,
+    viewer: &UserContext,
+    comments: &[CommentItem],
+) -> Vec<Map<String, Value>> {
+    let mut shown = vec![Map::new(); comments.len()];
+    let mut definitions: HashMap<&str, Option<ContentTypeDefinition>> = HashMap::new();
+    let mut asked: Vec<(Uuid, String, Vec<String>)> = Vec::new();
+    let mut rows: Vec<usize> = Vec::new();
+    for (at, comment) in comments.iter().enumerate() {
+        if comment.fields.is_empty() || comment.comment.tombstone {
+            continue;
+        }
+        let item_type = comment.item_type.as_str();
+        if !definitions.contains_key(item_type) {
+            definitions.insert(item_type, definition_of(state, item_type).await);
+        }
+        let Some(Some(definition)) = definitions.get(item_type) else {
+            continue;
+        };
+        let names: Vec<String> = definition
+            .fields
+            .iter()
+            .map(|f| f.field_name.clone())
+            .filter(|name| comment.fields.contains_key(name))
+            .collect();
+        if !names.is_empty() {
+            asked.push((comment.comment.id, item_type.to_string(), names));
+            rows.push(at);
+        }
+    }
+    if asked.is_empty() {
+        return shown;
+    }
+    let decided = state
+        .items()
+        .field_access_decisions_page(viewer, &asked, "view")
+        .await;
+    let mut named = BTreeSet::new();
+    let fields_of = |comment: &CommentItem| {
+        definitions
+            .get(comment.item_type.as_str())
+            .and_then(Option::as_ref)
+            .map(|d| d.fields.as_slice())
+            .unwrap_or_default()
+    };
+    let mut seen: Vec<(usize, Value)> = Vec::with_capacity(rows.len());
+    for ((at, (_, _, names)), may) in rows.into_iter().zip(asked).zip(decided) {
+        let comment = &comments[at];
+        let fields: Map<String, Value> = names
+            .into_iter()
+            .filter(|name| may.get(name).copied().unwrap_or(true))
+            .filter_map(|name| comment.fields.get(&name).cloned().map(|v| (name, v)))
+            .collect();
+        let fields = Value::Object(fields);
+        link_targets::named(&fields, fields_of(comment), &mut named);
+        seen.push((at, fields));
+    }
+    let targets = if named.is_empty() {
+        Default::default()
+    } else {
+        link_targets::viewable(state.items(), viewer, &named).await
+    };
+    for (at, mut fields) in seen {
+        if !named.is_empty() {
+            link_targets::drop_hidden(&mut fields, fields_of(&comments[at]), &targets);
+        }
+        if let Value::Object(fields) = fields {
+            shown[at] = fields;
+        }
+    }
+    shown
+}
+
+/// `comments` as a page shows the fields their types add: [`values`], drawn
+/// through each type's `full` lens with every lookup made once for the page.
+pub(crate) async fn shown(
+    state: &AppState,
+    viewer: &UserContext,
+    comments: &[CommentItem],
+) -> ShownPage {
+    let values = values(state, viewer, comments).await;
+    let rows: Vec<listing::Row> = comments
+        .iter()
+        .zip(&values)
+        .filter(|(_, fields)| !fields.is_empty())
+        .map(|(comment, fields)| listing::Row {
+            id: Some(comment.comment.id),
+            item_type: comment.item_type.clone(),
+            title: comment.comment.subject.clone().unwrap_or_default(),
+            fields: Value::Object(fields.clone()),
+            meta: Default::default(),
+            files: HashMap::new(),
+            media_read: false,
+            comments: None,
+            comment_mode: None,
+        })
+        .collect();
+    let mut page = ShownPage {
+        comments: values
+            .into_iter()
+            .map(|fields| Shown {
+                fields,
+                html: String::new(),
+            })
+            .collect(),
+        ..ShownPage::default()
+    };
+    if rows.is_empty() {
+        return page;
+    }
+    let language = crate::i18n::request_language().unwrap_or_else(|| state.default_language());
+    let mut options = listing::Options::new(
+        lens::FULL,
+        &language,
+        &[crate::models::stage::LIVE_STAGE_ID],
+    );
+    options.templates = false;
+    options.heading_level = 3;
+    let drawn = listing::render(state, viewer, rows, options).await;
+    page.stylesheets = drawn.stylesheets();
+    page.scripts = drawn.scripts();
+    let mut html: HashMap<Uuid, String> = drawn
+        .rows
+        .into_iter()
+        .filter_map(|row| Some((row.id?, row.tree.lens.html())))
+        .collect();
+    for (comment, shown) in comments.iter().zip(&mut page.comments) {
+        if let Some(drawn) = html.remove(&comment.comment.id) {
+            shown.html = drawn;
+        }
+    }
+    page
+}

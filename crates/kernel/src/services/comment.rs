@@ -14,7 +14,8 @@ use uuid::Uuid;
 use crate::aggregate::{self, COMMENTS, PUBLIC};
 use crate::content::ItemService;
 use crate::content::comment_kind::{
-    self, CommentNotice, CommentPage, NewComment, ThreadCursor, ThreadOrder, ThreadPage,
+    self, CommentFields, CommentItem, CommentNotice, CommentPage, NewComment, ThreadCursor,
+    ThreadOrder, ThreadPage,
 };
 use crate::models::{Comment, CommentStatus, CreateComment, UpdateComment};
 use crate::tap::{RequestServices, UserContext};
@@ -53,6 +54,15 @@ impl CommentService {
         Comment::find_by_id(&self.pool, id).await
     }
 
+    /// Load a comment by ID with its type and the fields that adds.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    pub async fn load_whole(&self, id: Uuid) -> Result<Option<CommentItem>> {
+        self.items()?.comment(id).await
+    }
+
     /// The status a comment `user` posts gets
     /// ([`ItemService::status_of_new_comment`]).
     ///
@@ -64,8 +74,8 @@ impl CommentService {
     }
 
     /// Post `user`'s comment, by every rule of
-    /// [`ItemService::create_comment`], with `status` and the notice to queue
-    /// with it.
+    /// [`ItemService::create_comment`], with `fields` for those its type adds,
+    /// `status` and the notice to queue with it.
     ///
     /// # Errors
     ///
@@ -73,15 +83,14 @@ impl CommentService {
     pub async fn post(
         &self,
         new: NewComment,
+        fields: CommentFields,
         status: CommentStatus,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
-    ) -> Result<Comment> {
-        let made = self
-            .items()?
-            .post_comment(new, Some(status), notice, user)
-            .await?;
-        Ok(made.comment)
+    ) -> Result<CommentItem> {
+        self.items()?
+            .post_comment(new, fields, Some(status), notice, user)
+            .await
     }
 
     /// Create a comment for `input.author_id` with `input.status`, published
@@ -122,10 +131,12 @@ impl CommentService {
         input: UpdateComment,
         user: &UserContext,
     ) -> Result<Option<Comment>> {
-        self.update_with(id, input, None, user).await
+        let saved = self.update_with(id, input, None, None, user).await?;
+        Ok(saved.map(|c| c.comment))
     }
 
-    /// [`Self::update`], queueing `notice` in the update's transaction.
+    /// [`Self::update`], with `fields` for those its type adds, queueing
+    /// `notice` in the update's transaction.
     ///
     /// # Errors
     ///
@@ -134,14 +145,13 @@ impl CommentService {
         &self,
         id: Uuid,
         input: UpdateComment,
+        fields: CommentFields,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
-    ) -> Result<Option<Comment>> {
-        let saved = self
-            .items()?
-            .change_comment(id, input, false, notice, user)
-            .await?;
-        Ok(saved.map(|c| c.comment))
+    ) -> Result<Option<CommentItem>> {
+        self.items()?
+            .change_comment(id, input, fields, false, notice, user)
+            .await
     }
 
     /// Delete a comment and its replies; `false` when there is none.
@@ -241,7 +251,7 @@ impl CommentService {
         order_by: &str,
         limit: usize,
         page: usize,
-    ) -> Result<(Vec<Comment>, i64)> {
+    ) -> Result<(Vec<CommentItem>, i64)> {
         Comment::admin_page(&self.pool, status, like, order_by, limit, page).await
     }
 

@@ -1,7 +1,7 @@
 {% extends "page--admin.html" %}
 
-{% block page_title %}{% if editing %}{{ t(s="Edit content type {name}", name=values.label | default(value="")) }}{% else %}{{ t(s="Add content type") }}{% endif %}{% endblock page_title %}
-{% block page_intro %}<p class="page-intro">{{ t(s="A content type is a kind of content the site holds, such as a blog post or a page. Its fields are managed separately, once it is saved.") }}</p>{% endblock page_intro %}
+{% block page_title %}{% if of_comments and editing %}{{ t(s="Edit comment type {name}", name=values.label | default(value="")) }}{% elif of_comments %}{{ t(s="Add comment type") }}{% elif editing %}{{ t(s="Edit content type {name}", name=values.label | default(value="")) }}{% else %}{{ t(s="Add content type") }}{% endif %}{% endblock page_title %}
+{% block page_intro %}<p class="page-intro">{% if of_comments %}{{ t(s="A comment type says what a comment holds besides its subject and text, such as a rating. Its fields are managed separately, once it is saved. A content type names the comment type of its items in its comment settings.") }}{% else %}{{ t(s="A content type is a kind of content the site holds, such as a blog post or a page. Its fields are managed separately, once it is saved.") }}{% endif %}</p>{% endblock page_intro %}
 
 {% block content %}
 <div class="admin-card">

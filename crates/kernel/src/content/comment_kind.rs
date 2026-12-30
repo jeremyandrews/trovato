@@ -53,11 +53,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use tracing::{debug, info};
 use uuid::Uuid;
 
+use super::comment_fields;
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
 use super::item_checks::{LinkTargets, Titles};
 use super::item_service::ItemService;
@@ -145,6 +146,15 @@ pub struct CommentNotice<'a> {
     >,
 }
 
+/// What the values of a comment form are judged as.
+#[derive(Debug, Clone, Copy)]
+pub enum JudgedAs<'a> {
+    /// A new comment of this type.
+    New(&'a str),
+    /// An edit of this comment.
+    Edit(Uuid),
+}
+
 /// An edit of a comment: what is `None` stays as it is.
 pub use crate::models::UpdateComment as CommentChange;
 
@@ -157,6 +167,13 @@ pub struct CommentItem {
     pub comment: Comment,
     /// Its thread key.
     pub thread: String,
+    /// The comment type it is of.
+    #[serde(skip)]
+    pub item_type: String,
+    /// The fields its type adds ([`comment_fields`]), as stored: no field
+    /// access is decided. Absent when it holds none.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
 }
 
 /// Why a comment write was refused.
@@ -183,8 +200,12 @@ pub enum CommentRefused {
     Fixed,
     /// Not one of the four comment statuses.
     UnknownStatus,
-    /// The type `comment` is not the kernel's: this site named a type of its
-    /// own so.
+    /// A value for something that is no field its type adds to a comment.
+    UnknownField,
+    /// A text in a format the writer may not use.
+    Format,
+    /// The type the host's comments are of is not there, or is no comment
+    /// type: this site named a type of its own `comment`.
     NoCommentType,
 }
 
@@ -201,6 +222,8 @@ impl std::fmt::Display for CommentRefused {
             Self::NoHost => "A comment is posted on an item",
             Self::Fixed => "A comment's author and date cannot be changed",
             Self::UnknownStatus => "Not a comment status",
+            Self::UnknownField => "A comment has no such field",
+            Self::Format => "You may not use that text format",
             Self::NoCommentType => "This site has no comment type",
         })
     }
@@ -313,6 +336,7 @@ pub struct ThreadPage {
 pub(crate) struct Row {
     id: Uuid,
     host_id: Uuid,
+    item_type: String,
     author_id: Uuid,
     title: String,
     fields: Value,
@@ -326,8 +350,61 @@ pub(crate) struct Row {
 }
 
 /// The columns of [`Row`], of the row named `r`.
-pub(crate) const COLUMNS: &str = "r.id, r.host_id, r.author_id, r.title, r.fields, r.status, r.created, \
-     r.changed, r.thread";
+pub(crate) const COLUMNS: &str = "r.id, r.host_id, r.type AS item_type, r.author_id, r.title, r.fields, \
+     r.status, r.created, r.changed, r.thread";
+
+/// A comment item is read as its comment.
+impl std::ops::Deref for CommentItem {
+    type Target = Comment;
+
+    fn deref(&self) -> &Comment {
+        &self.comment
+    }
+}
+
+impl CommentItem {
+    /// A comment of `item_type` with `fields` that is stored nowhere: what a
+    /// preview draws.
+    pub(crate) fn preview(item_type: String, fields: CommentFields) -> Self {
+        let mut fields = fields.unwrap_or_default();
+        fields.retain(|_, value| !value.is_null());
+        Self {
+            comment: Comment {
+                id: Uuid::now_v7(),
+                item_id: Uuid::nil(),
+                parent_id: None,
+                author_id: Uuid::nil(),
+                subject: None,
+                body: String::new(),
+                body_format: DEFAULT_FORMAT.to_string(),
+                status: CommentStatus::Published.as_i16(),
+                created: 0,
+                changed: 0,
+                tombstone: false,
+                depth: 0,
+            },
+            thread: String::new(),
+            item_type,
+            fields,
+        }
+    }
+
+    /// The JSON the comment taps are sent: the comment, and the fields its type
+    /// adds under `fields` when it holds any.
+    fn payload(&self) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Payload<'a> {
+            #[serde(flatten)]
+            comment: &'a Comment,
+            #[serde(skip_serializing_if = "Map::is_empty")]
+            fields: &'a Map<String, Value>,
+        }
+        serde_json::to_string(&Payload {
+            comment: &self.comment,
+            fields: &self.fields,
+        })
+    }
+}
 
 impl From<Row> for CommentItem {
     fn from(row: Row) -> Self {
@@ -351,15 +428,36 @@ impl From<Row> for CommentItem {
                 depth: i16::try_from(row.thread.matches('.').count()).unwrap_or(i16::MAX),
             },
             thread: row.thread,
+            item_type: row.item_type,
+            fields: comment_fields::extras_of(&row.fields),
         }
     }
 }
 
 /// A new comment's title and fields, checked by the rules of its type.
 struct CheckedComment {
+    item_type: String,
     title: String,
     fields: Value,
     refs: super::file_refs::FileReferences,
+}
+
+/// Values for the fields a comment type adds, by name, a null taking one away;
+/// `None` says nothing of any.
+pub type CommentFields = Option<Map<String, Value>>;
+
+/// Put `extra` over `fields`, a comment's.
+fn put_fields(fields: &mut Value, extra: Option<&Map<String, Value>>) {
+    let Some(fields) = fields.as_object_mut() else {
+        return;
+    };
+    for (name, value) in extra.into_iter().flatten() {
+        if value.is_null() {
+            fields.remove(name);
+        } else {
+            fields.insert(name.clone(), value.clone());
+        }
+    }
 }
 
 /// The `body` field of a comment.
@@ -811,6 +909,8 @@ pub(crate) async fn remove_in(
 pub struct ImportedComment<'a> {
     pub id: Uuid,
     pub host_id: Uuid,
+    /// Its type; one that is stored keeps its own.
+    pub item_type: &'a str,
     pub parent_id: Option<Uuid>,
     pub author_id: Uuid,
     pub title: &'a str,
@@ -863,7 +963,7 @@ pub async fn place_import(conn: &mut PgConnection, comment: &ImportedComment<'_>
          h.id, $11 FROM item h WHERE h.id = $10",
     )
     .bind(comment.id)
-    .bind(COMMENT_TYPE)
+    .bind(comment.item_type)
     .bind(comment.title)
     .bind(comment.author_id)
     .bind(comment.status)
@@ -1299,7 +1399,7 @@ const KEYS_AT_ONCE: usize = 1_000;
 
 /// The columns of [`Row`] a walk reads: where a comment is and whether it is
 /// seen, without its words.
-const PLACES: &str = "r.id, r.host_id, r.author_id, ''::text AS title, '{}'::jsonb AS fields, \
+const PLACES: &str = "r.id, r.host_id, r.type AS item_type, r.author_id, ''::text AS title, '{}'::jsonb AS fields, \
      r.status, r.created, r.changed, r.thread";
 
 /// Where the page after the first `skip` comments of the thread starts, for a
@@ -1558,7 +1658,7 @@ impl ItemService {
     /// [`CommentRefused`] or [`super::InvalidFieldValues`], with nothing
     /// written; or a statement's failure.
     pub async fn create_comment(&self, new: NewComment, user: &UserContext) -> Result<CommentItem> {
-        self.post_comment(new, None, None, user).await
+        self.post_comment(new, None, None, None, user).await
     }
 
     /// [`Self::create_comment`], with the status the caller has already asked
@@ -1571,6 +1671,7 @@ impl ItemService {
     pub async fn post_comment(
         &self,
         new: NewComment,
+        fields: CommentFields,
         status: Option<CommentStatus>,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -1588,7 +1689,8 @@ impl ItemService {
         if host.stage_id != LIVE_STAGE_ID {
             return Err(CommentRefused::LiveOnly.into());
         }
-        if self.comment_mode(&host).await? != CommentMode::Open {
+        let (mode, item_type) = self.comment_rules(&host).await?;
+        if mode != CommentMode::Open {
             return Err(CommentRefused::Closed.into());
         }
         if let Some(parent) = new.parent_id {
@@ -1601,7 +1703,10 @@ impl ItemService {
                 Some(_) => {}
             }
         }
-        let checked = self.check_new_comment(&new).await?;
+        let fields = self
+            .gate_comment_fields(&item_type, fields, None, user)
+            .await?;
+        let checked = self.check_new_comment(&new, item_type, fields).await?;
         self.authorize_new_file_references(None, &checked.refs, user)
             .await?;
         // Signed in, as the comment routes ask: a visitor's comments would all be
@@ -1641,14 +1746,16 @@ impl ItemService {
         else {
             return Err(CommentRefused::HostNotFound.into());
         };
-        let checked = self.check_new_comment(&new).await?;
+        let (_, item_type) = self.comment_rules(&host).await?;
+        let checked = self.check_new_comment(&new, item_type, None).await?;
         self.store_comment(new, checked, author, status, &host.language, None, user)
             .await
     }
 
-    /// What the rules of the comment type refuse of a subject and a body, or
-    /// `None`: what a form is told before it is saved, and what a save of the
-    /// same values is refused with. `stored` is the comment an edit is of.
+    /// What the rules of the comment type refuse of a subject, a body and the
+    /// fields the type adds, or `None`: what a form is told before it is saved,
+    /// and what a save of the same values is refused with. `judged` says of
+    /// which type, or of which comment an edit is.
     ///
     /// # Errors
     ///
@@ -1657,12 +1764,17 @@ impl ItemService {
         &self,
         subject: Option<&str>,
         body: &str,
-        stored: Option<Uuid>,
+        extra: CommentFields,
+        judged: JudgedAs<'_>,
     ) -> Result<Option<super::InvalidFieldValues>> {
-        let stored = match stored {
-            Some(id) => self.load(id).await?.filter(|i| i.kind == COMMENT_CODE),
-            None => None,
+        let (stored, of_type) = match judged {
+            JudgedAs::Edit(id) => (
+                self.load(id).await?.filter(|i| i.kind == COMMENT_CODE),
+                COMMENT_TYPE,
+            ),
+            JudgedAs::New(item_type) => (None, item_type),
         };
+        let item_type = stored.as_ref().map_or(of_type, |i| i.item_type.as_str());
         let title = normalize_subject(subject).unwrap_or_default();
         let mut fields = stored
             .as_ref()
@@ -1672,9 +1784,10 @@ impl ItemService {
             .unwrap_or(DEFAULT_FORMAT)
             .to_string();
         fields[BODY] = body_value(body, &format);
+        put_fields(&mut fields, extra.as_ref());
         let checked = self
             .checked_file_references(
-                COMMENT_TYPE,
+                item_type,
                 Some(&mut fields),
                 stored.as_ref().map(|i| &i.fields),
                 Titles {
@@ -1692,8 +1805,9 @@ impl ItemService {
         }
     }
 
-    /// The title and fields an import writes for a comment, by the rules of its
-    /// type; `stored` is the comment it changes.
+    /// The title and fields an import writes for a comment, by the rules of
+    /// `item_type`, whose own fields get the values `extra` names; `stored` is
+    /// the comment it changes.
     ///
     /// # Errors
     ///
@@ -1701,8 +1815,13 @@ impl ItemService {
     pub(crate) async fn check_imported_comment(
         &self,
         new: &NewComment,
+        item_type: &str,
+        extra: CommentFields,
         stored: Option<(&str, &Value)>,
     ) -> Result<(String, Value, super::file_refs::FileReferences)> {
+        if let Some(extra) = extra.as_ref().filter(|e| !e.is_empty()) {
+            self.refuse_unknown_fields(item_type, extra).await?;
+        }
         let title = normalize_subject(new.subject.as_deref()).unwrap_or_default();
         let mut fields = stored.map_or_else(|| json!({}), |(_, fields)| fields.clone());
         fields[BODY] = body_value(
@@ -1712,9 +1831,10 @@ impl ItemService {
         if let Some(parent) = new.parent_id {
             fields[PARENT] = json!(parent);
         }
+        put_fields(&mut fields, extra.as_ref());
         let (refs, _, _, kind) = self
             .checked_file_references(
-                COMMENT_TYPE,
+                item_type,
                 Some(&mut fields),
                 stored.map(|(_, fields)| fields),
                 Titles {
@@ -1732,8 +1852,14 @@ impl ItemService {
         Ok((title, fields, refs))
     }
 
-    /// The title and fields of a new comment, by the rules of its type.
-    async fn check_new_comment(&self, new: &NewComment) -> Result<CheckedComment> {
+    /// The title and fields of a new comment, by the rules of `item_type`, its
+    /// type, whose own fields are `extra`.
+    async fn check_new_comment(
+        &self,
+        new: &NewComment,
+        item_type: String,
+        extra: CommentFields,
+    ) -> Result<CheckedComment> {
         let title = normalize_subject(new.subject.as_deref()).unwrap_or_default();
         let mut fields = json!({
             BODY: body_value(
@@ -1744,9 +1870,10 @@ impl ItemService {
         if let Some(parent) = new.parent_id {
             fields[PARENT] = json!(parent);
         }
+        put_fields(&mut fields, extra.as_ref());
         let (refs, _, _, kind) = self
             .checked_file_references(
-                COMMENT_TYPE,
+                &item_type,
                 Some(&mut fields),
                 None,
                 Titles {
@@ -1762,6 +1889,7 @@ impl ItemService {
             return Err(CommentRefused::NoCommentType.into());
         }
         Ok(CheckedComment {
+            item_type,
             title,
             fields,
             refs,
@@ -1781,13 +1909,14 @@ impl ItemService {
         user: &UserContext,
     ) -> Result<CommentItem> {
         let CheckedComment {
+            item_type,
             title,
             fields,
             refs,
         } = checked;
         let host = new.host_id;
         let input = CreateItem {
-            item_type: COMMENT_TYPE.to_string(),
+            item_type,
             title,
             author_id: author,
             status: Some(status.as_i16()),
@@ -1857,7 +1986,7 @@ impl ItemService {
             "a comment held its host's count"
         );
 
-        self.comment_written("create", "tap_comment_insert", &made.comment, user)
+        self.comment_written("create", "tap_comment_insert", &made, user)
             .await?;
         Ok(made)
     }
@@ -1886,11 +2015,91 @@ impl ItemService {
         ))
     }
 
-    /// Whether `host` takes comments: its own setting, else its type's.
-    async fn comment_mode(&self, host: &Item) -> Result<CommentMode> {
+    /// Whether `host` takes comments, by its own setting, else its type's, and
+    /// the type a new comment on it is of.
+    async fn comment_rules(&self, host: &Item) -> Result<(CommentMode, String)> {
         let row = ItemType::find_by_type(&self.inner.pool, &host.item_type).await?;
-        let of_type = CommentSettings::of(row.as_ref().map(|t| &t.settings)).mode;
-        Ok(effective_mode(host.comment_mode.as_deref(), of_type))
+        let settings = row.as_ref().map(|t| &t.settings);
+        let mode = effective_mode(
+            host.comment_mode.as_deref(),
+            CommentSettings::of(settings).mode,
+        );
+        Ok((mode, comment_fields::type_of(settings).to_string()))
+    }
+
+    /// The values `submitted` gives the fields the type `item_type` adds, a null
+    /// taking one away, once `user` may write each: refused for a name the type
+    /// adds no field by, for a field they may not write
+    /// ([`ItemService::gate_field_writes_for`]) and for a text in a format they
+    /// may not use. `stored` is what an edited comment holds: a value sent as it
+    /// is stored is no change.
+    async fn gate_comment_fields(
+        &self,
+        item_type: &str,
+        submitted: CommentFields,
+        stored: Option<&Value>,
+        user: &UserContext,
+    ) -> Result<CommentFields> {
+        let Some(submitted) = submitted.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        self.refuse_unknown_fields(item_type, &submitted).await?;
+        let stored: Map<String, Value> = submitted
+            .keys()
+            .filter_map(|name| Some((name.clone(), stored?.get(name)?.clone())))
+            .collect();
+        let formats = super::submission::permitted_text_formats(user);
+        let allowed = |value: &Value| {
+            value["format"]
+                .as_str()
+                .is_none_or(|format| formats.iter().any(|f| f == format))
+        };
+        for (name, value) in &submitted {
+            let written = match value {
+                Value::Array(values) => values.iter().all(allowed),
+                value => allowed(value),
+            };
+            if !written && stored.get(name) != Some(value) {
+                return Err(CommentRefused::Format.into());
+            }
+        }
+        // A null for what is not there changes nothing, whoever sends it.
+        let submitted: Map<String, Value> = submitted
+            .into_iter()
+            .filter(|(name, value)| !value.is_null() || stored.contains_key(name))
+            .collect();
+        let gated = self
+            .gate_field_writes_for(
+                user,
+                item_type,
+                Some(&Value::Object(submitted)),
+                Some(&Value::Object(stored)),
+                None,
+            )
+            .await?;
+        Ok(match gated {
+            Some(Value::Object(fields)) => Some(fields),
+            _ => None,
+        })
+    }
+
+    /// Refuse a value for what is no field the comment type `item_type` adds.
+    async fn refuse_unknown_fields(
+        &self,
+        item_type: &str,
+        submitted: &Map<String, Value>,
+    ) -> Result<()> {
+        let mut conn = self.inner.pool.acquire().await?;
+        let (definitions, ..) = super::file_refs::load_type_checks(&mut conn, item_type).await?;
+        let known = |name: &String| {
+            definitions
+                .iter()
+                .any(|d| d.field_name == *name && comment_fields::is_extra(d))
+        };
+        if submitted.keys().all(known) {
+            return Ok(());
+        }
+        Err(CommentRefused::UnknownField.into())
     }
 
     /// The comment item `id`, whatever its status; `None` for anything else.
@@ -1921,7 +2130,8 @@ impl ItemService {
         change: CommentChange,
         user: &UserContext,
     ) -> Result<Option<CommentItem>> {
-        self.change_comment(id, change, true, None, user).await
+        self.change_comment(id, change, None, true, None, user)
+            .await
     }
 
     /// [`Self::update_comment`], queueing `notice` with it. With `ask` false it
@@ -1934,6 +2144,7 @@ impl ItemService {
         &self,
         id: Uuid,
         change: CommentChange,
+        extra: CommentFields,
         ask: bool,
         notice: Option<CommentNotice<'_>>,
         user: &UserContext,
@@ -1944,12 +2155,20 @@ impl ItemService {
         else {
             return Ok(None);
         };
-        let edited = |fields: &Value| {
-            if change.body.is_none() && change.body_format.is_none() {
+        let extra = self
+            .gate_comment_fields(&item.item_type, extra, Some(&item.fields), user)
+            .await?;
+        let edited = |stored: &Value| {
+            let rewritten = change.body.is_some() || change.body_format.is_some();
+            if !rewritten && extra.is_none() {
                 return None;
             }
-            let stored = &fields[BODY];
-            let mut fields = fields.clone();
+            let mut fields = stored.clone();
+            put_fields(&mut fields, extra.as_ref());
+            if !rewritten {
+                return Some(fields);
+            }
+            let stored = &stored[BODY];
             fields[BODY] = body_value(
                 change
                     .body
@@ -2181,7 +2400,7 @@ impl ItemService {
         if let Some(email) = woken {
             email.wake();
         }
-        self.comment_written("update", "tap_comment_update", &saved.comment, user)
+        self.comment_written("update", "tap_comment_update", &saved, user)
             .await?;
         Ok(Some(saved))
     }
@@ -2223,7 +2442,7 @@ impl ItemService {
         let Some(existing) = self.comment(id).await? else {
             return Ok(false);
         };
-        self.dispatch_comment_tap("tap_comment_delete", &existing.comment, user)
+        self.dispatch_comment_tap("tap_comment_delete", &existing, user)
             .await?;
 
         let host = existing.comment.item_id;
@@ -2333,7 +2552,7 @@ impl ItemService {
             return Ok(ThreadPage::default());
         };
         if !self.check_access(&host, "view", user).await?
-            || self.comment_mode(&host).await? == CommentMode::Hidden
+            || self.comment_rules(&host).await?.0 == CommentMode::Hidden
         {
             return Ok(ThreadPage::default());
         }
@@ -2443,16 +2662,17 @@ impl ItemService {
     }
 
     /// Send a comment to one of the comment taps, as a comment of the
-    /// `comment` table is sent, and to the item tap of the same moment for
+    /// `comment` table was sent, with the fields its type adds under `fields`, and to the item tap of the same moment for
     /// the plugins that hear of comment items ([`super::item_taps`]), as the
     /// item it is.
     async fn dispatch_comment_tap(
         &self,
         tap: &str,
-        comment: &Comment,
+        comment: &CommentItem,
         user: &UserContext,
     ) -> Result<()> {
-        let json = serde_json::to_string(comment).context("serialize comment")?;
+        let json = comment.payload().context("serialize comment")?;
+        let comment = &comment.comment;
         self.dispatch_write_tap(tap, &json, user).await;
         let item_tap = match tap {
             "tap_comment_insert" => "tap_item_insert",
@@ -2477,11 +2697,12 @@ impl ItemService {
         &self,
         action: &str,
         tap: &str,
-        comment: &Comment,
+        written: &CommentItem,
         user: &UserContext,
     ) -> Result<()> {
+        let comment = &written.comment;
         self.purge_host(comment.item_id);
-        self.dispatch_comment_tap(tap, comment, user).await?;
+        self.dispatch_comment_tap(tap, written, user).await?;
         info!(comment_id = %comment.id, item_id = %comment.item_id, action, "comment written");
         self.audit_comment(action, comment.id, comment.item_id, user)
             .await;

@@ -2093,6 +2093,34 @@ impl GatherService {
                 resolved_definition.sorts.retain(|s| !denied(&s.field));
             }
         }
+        // A listing of comments need not name their type: a field one comment type
+        // keeps from the viewer steers the rows of none.
+        if record_ctx.is_none()
+            && !plain_rows
+            && resolved_definition.item_type.is_none()
+            && resolved_definition
+                .kinds
+                .iter()
+                .any(|k| k == crate::content::kind::COMMENT_KIND)
+        {
+            let hidden: HashSet<String> = self
+                .hidden_comment_fields(&viewer)
+                .await
+                .into_values()
+                .flatten()
+                .collect();
+            let denied = |field: &str| {
+                field
+                    .strip_prefix("fields.")
+                    .is_some_and(|path| hidden.contains(access::governing_field(path)))
+            };
+            if !hidden.is_empty() {
+                resolved_definition
+                    .filters
+                    .retain(|f| !(f.exposed && denied(&f.field)));
+                resolved_definition.sorts.retain(|s| !denied(&s.field));
+            }
+        }
         // An owned vocabulary's terms are not for a viewer who may not read it
         // (B189): no rows and no total, the same answer as a missing one.
         if let Some(category) = &term_category
@@ -3062,6 +3090,19 @@ impl GatherService {
         // lead to another site's tag or item.
         let join_filter = crate::tenant_scope::current()
             .filter(|scope| !(builder_def.network_wide && scope.network_host));
+        // The fields of a joined item are decided by no pass over the rows.
+        let joins_items = builder_def
+            .relationships
+            .iter()
+            .any(|rel| rel.target_table.eq_ignore_ascii_case("item"));
+        let hidden_comment_types = match &context.viewer {
+            Some(viewer) if joins_items => self
+                .hidden_comment_fields(viewer)
+                .await
+                .into_keys()
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
             builder = builder.with_tenant(scope.tenant);
@@ -3074,6 +3115,7 @@ impl GatherService {
             .with_language(context.language.clone())
             .with_translated_parts(parts)
             .with_viewer(context.viewer.clone())
+            .with_hidden_comment_types(hidden_comment_types)
             .with_record_published(record_ctx.and_then(|c| c.published_column.clone()))
             .with_field_kinds(field_kinds)
             .with_served(served, type_gin)
@@ -3578,6 +3620,36 @@ impl GatherService {
             planner.end_window(window.limit, got);
         }
         Ok(visible)
+    }
+
+    /// The fields of each comment type that `viewer` may not see; a comment type
+    /// with none is not in it.
+    async fn hidden_comment_fields(
+        &self,
+        viewer: &UserContext,
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut hidden = std::collections::BTreeMap::new();
+        let (Some(items), Some(types)) = (self.item_access.get(), self.content_types.get()) else {
+            return hidden;
+        };
+        for comment_type in types.comment_types() {
+            let names: Vec<String> = comment_type
+                .fields
+                .into_iter()
+                .map(|f| f.field_name)
+                .collect();
+            let of_type: Vec<String> = items
+                .field_access_decisions(viewer, &comment_type.machine_name, &names, "view")
+                .await
+                .into_iter()
+                .filter(|(_, seen)| !seen)
+                .map(|(name, _)| name)
+                .collect();
+            if !of_type.is_empty() {
+                hidden.insert(comment_type.machine_name, of_type);
+            }
+        }
+        hidden
     }
 
     /// Tier-2 field-level filtering over the visible page (Story 3.4 AC-2).

@@ -170,6 +170,14 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
         }
         .store(&db)
         .await;
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('source', $2::text) WHERE id=$1",
+        )
+        .bind(comment)
+        .bind(format!("{from}/source"))
+        .execute(&db)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO menu_link (id,menu_name,path,title,weight,hidden,plugin,stage_id,created,changed) VALUES ($1,'b392',$2,'B392',0,false,'core',$3,0,0)")
             .bind(menu).bind(format!("{from}/menu")).bind(LIVE_STAGE_ID).execute(&db).await.unwrap();
         let site = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -252,6 +260,14 @@ fn rewrite_links_dry_run_then_apply_then_idempotent() {
             .await
             .unwrap();
         assert_eq!(comment_body, format!("see {to}/x and {to} done"));
+        // The fields a comment type adds hold links too.
+        let source: String =
+            sqlx::query_scalar("SELECT fields->>'source' FROM item WHERE id=$1 AND kind=1")
+                .bind(comment)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(source, format!("{to}/source"));
         let path: String = sqlx::query_scalar("SELECT path FROM menu_link WHERE id=$1")
             .bind(menu)
             .fetch_one(&db)

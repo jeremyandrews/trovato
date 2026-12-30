@@ -817,17 +817,25 @@ struct CommentEditValues {
     status: String,
 }
 
+impl CommentEditValues {
+    /// What a submission of the form holds.
+    fn posted(posted: &PostedForm) -> Self {
+        let value = |name: &str| posted.get(name).unwrap_or_default().to_string();
+        Self {
+            subject: value("subject"),
+            body: value("body"),
+            status: value("status"),
+        }
+    }
+}
+
 /// The comment edit form for comment `id`, showing `values`, with a Cancel
 /// link beside Save in the viewer's admin language.
-async fn comment_edit_form(
-    state: &AppState,
-    user: &crate::models::User,
+fn comment_edit_form(
+    text: &super::admin_nav::AdminText,
     id: uuid::Uuid,
     values: &CommentEditValues,
 ) -> crate::form::Form {
-    let viewer = super::helpers::user_context_for(state, user).await;
-    let text =
-        super::admin_nav::AdminText::for_page(state, &viewer, "/admin/content/comments").await;
     // Options come from CommentStatus, so this form offers every status the
     // model stores and labels each one the way the moderation list does.
     let statuses = COMMENT_STATUS_FILTERS
@@ -857,7 +865,8 @@ async fn comment_edit_form(
                 .title("Status")
                 .default_value(values.status.clone())
                 .required()
-                .weight(2),
+                // After the fields the comment's type adds.
+                .weight(200),
         )
         .element(
             "op",
@@ -866,7 +875,7 @@ async fn comment_edit_form(
                     r#"<a href="/admin/content/comments" class="button button--secondary">{}</a>"#,
                     text.html("Cancel", &[])
                 ))
-                .weight(10),
+                .weight(210),
         )
 }
 
@@ -880,6 +889,8 @@ async fn comment_edit_form(
 struct CommentRow<'a> {
     #[serde(flatten)]
     comment: &'a Comment,
+    /// The fields its type adds that the viewer may see, drawn; empty for none.
+    fields_html: &'a str,
     /// The comment's state, as every listing shows one (`ListState`).
     state: super::admin_list::StateView,
     /// Whether the approve action applies.
@@ -891,12 +902,13 @@ struct CommentRow<'a> {
 }
 
 impl<'a> CommentRow<'a> {
-    fn new(comment: &'a Comment) -> Self {
+    fn new(comment: &'a Comment, fields_html: &'a str) -> Self {
         // An unrecognised stored value is shown as unpublished, matching how the
         // read paths treat it: not visible.
         let status = CommentStatus::from_i16(comment.status).unwrap_or(CommentStatus::Unpublished);
         Self {
             comment,
+            fields_html,
             state: super::admin_list::ListState::of_comment(status).view(),
             can_approve: !status.is_visible(),
             can_unpublish: status.is_visible(),
@@ -1002,7 +1014,14 @@ async fn render_comments(
         }
     }
 
-    let rows: Vec<CommentRow<'_>> = comments.iter().map(CommentRow::new).collect();
+    // The fields their types add, read and decided once for the page.
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let drawn = super::comment_fields::shown(state, &viewer, &comments).await;
+    let rows: Vec<CommentRow<'_>> = comments
+        .iter()
+        .zip(&drawn.comments)
+        .map(|(comment, extra)| CommentRow::new(comment, &extra.html))
+        .collect();
 
     // The row buttons' one form, built only when there are rows to act on.
     let actions_form = if rows.is_empty() {
@@ -1071,6 +1090,13 @@ async fn render_comments(
     let mut context = tera::Context::new();
     forms.insert_into(&mut context);
     context.insert("comments", &rows);
+    super::helpers::merge_page_assets(
+        state.theme(),
+        &mut context,
+        &drawn.stylesheets,
+        &drawn.scripts,
+        state.runtime().map_tiles.as_ref(),
+    );
     context.insert("actions_form", &actions_form);
     context.insert("settings_form", &settings_form);
     context.insert("authors", &authors);
@@ -1078,13 +1104,7 @@ async fn render_comments(
     context.insert("list", &list);
     context.insert("path", "/admin/content/comments");
 
-    render_admin_template(
-        state,
-        &super::helpers::user_context_for(state, user).await,
-        "admin/comments.html",
-        context,
-    )
-    .await
+    render_admin_template(state, &viewer, "admin/comments.html", context).await
 }
 
 /// Edit a comment form.
@@ -1102,17 +1122,17 @@ async fn edit_comment_form(
     render_comment_edit(&state, &session, &user, id, None, &[]).await
 }
 
-/// The comment edit page for comment `id`, its form showing `values` (the
-/// stored comment when `None`) and `errors`.
+/// The comment edit page for comment `id`, its form showing what was `posted`
+/// (the stored comment when `None`) and `errors`.
 async fn render_comment_edit(
     state: &AppState,
     session: &Session,
     user: &crate::models::User,
     id: uuid::Uuid,
-    values: Option<CommentEditValues>,
+    posted: Option<&PostedForm>,
     errors: &[ValidationError],
 ) -> Response {
-    let comment = match state.comments().load(id).await {
+    let comment = match state.comments().load_whole(id).await {
         Ok(Some(c)) => c,
         Ok(None) => return render_not_found(),
         Err(e) => {
@@ -1137,31 +1157,36 @@ async fn render_comment_edit(
         .flatten()
         .map(|i| i.title);
 
-    let values = values.unwrap_or_else(|| CommentEditValues {
-        subject: comment.subject.clone().unwrap_or_default(),
-        body: comment.body.clone(),
-        status: comment.status.to_string(),
-    });
-    let form = comment_edit_form(state, user, id, &values).await;
-    let form_html = match admin_form::render(state, session, user, form, errors).await {
-        Ok(html) => html,
-        Err(response) => return response,
+    let values = match posted {
+        Some(posted) => CommentEditValues::posted(posted),
+        None => CommentEditValues {
+            subject: comment.subject.clone().unwrap_or_default(),
+            body: comment.body.clone(),
+            status: comment.status.to_string(),
+        },
     };
+    let viewer = super::helpers::user_context_for(state, user).await;
+    let text =
+        super::admin_nav::AdminText::for_page(state, &viewer, "/admin/content/comments").await;
+    let form = comment_edit_form(&text, id, &values);
+    let fields = super::comment_fields::FieldForm::of_edit(state, &viewer, &comment).await;
+    let form = fields.add_to(state, session, &viewer, form, posted).await;
+    let saved = fields.state();
+    let form_html =
+        match admin_form::render_in_with(state, session, &viewer, &text, form, errors, saved).await
+        {
+            Ok(html) => html,
+            Err(response) => return response,
+        };
 
     let mut context = tera::Context::new();
-    context.insert("comment", &comment);
+    context.insert("comment", &comment.comment);
     context.insert("author_name", &author_name);
     context.insert("item_title", &item_title);
     context.insert("form", &form_html);
     context.insert("path", "/admin/content/comments");
 
-    render_admin_template(
-        state,
-        &super::helpers::user_context_for(state, user).await,
-        "admin/comment-form.html",
-        context,
-    )
-    .await
+    render_admin_template(state, &viewer, "admin/comment-form.html", context).await
 }
 
 /// Edit a comment submit.
@@ -1179,18 +1204,19 @@ async fn edit_comment_submit(
         Err(redirect) => return redirect,
     };
 
-    let values = CommentEditValues {
-        subject: posted.get("subject").unwrap_or_default().to_string(),
-        body: posted.get("body").unwrap_or_default().to_string(),
-        status: posted.get("status").unwrap_or_default().to_string(),
+    let comment = match state.comments().load_whole(id).await {
+        Ok(Some(comment)) => comment,
+        Ok(None) => return render_not_found(),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load comment");
+            return render_server_error("Failed to load comment");
+        }
     };
-    let mut errors = crate::routes::comment::form_problems(
-        &state,
-        Some(&values.subject),
-        &values.body,
-        Some(id),
-    )
-    .await;
+    let user_ctx = admin_user_context(&state, &user).await;
+    let values = CommentEditValues::posted(&posted);
+    let fields = super::comment_fields::FieldForm::of_edit(&state, &user_ctx, &comment).await;
+    let (extra, mut errors) =
+        crate::routes::comment::form_problems(&state, &user_ctx, &fields, &posted, Some(id)).await;
     // A status the model does not recognise is a malformed submission, not a new
     // state to store.
     let status = values
@@ -1214,7 +1240,7 @@ async fn edit_comment_submit(
     {
         Ok(form_state) => form_state,
         Err(Ok(errors)) => {
-            return render_comment_edit(&state, &session, &user, id, Some(values), &errors).await;
+            return render_comment_edit(&state, &session, &user, id, Some(&posted), &errors).await;
         }
         Err(Err(response)) => return response,
     };
@@ -1222,7 +1248,6 @@ async fn edit_comment_submit(
         return render_not_found();
     };
 
-    let user_ctx = admin_user_context(&state, &user).await;
     let input = UpdateComment {
         body: Some(values.body.clone()),
         body_format: None,
@@ -1236,7 +1261,7 @@ async fn edit_comment_submit(
 
     // Approving out of the queue notifies the content author; re-saving an
     // already published comment does not.
-    match update_comment_notifying(&state, id, input, &user_ctx).await {
+    match update_comment_notifying(&state, id, input, extra, &user_ctx).await {
         Ok(Some(_)) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             Redirect::to("/admin/content/comments").into_response()
@@ -1244,7 +1269,7 @@ async fn edit_comment_submit(
         Ok(None) => render_not_found(),
         // Refused by the save: a file, or the comment changed since the check.
         Err(e) if let Some(errors) = crate::routes::comment::form_refusal(&e) => {
-            render_comment_edit(&state, &session, &user, id, Some(values), &errors).await
+            render_comment_edit(&state, &session, &user, id, Some(&posted), &errors).await
         }
         Err(e) => {
             tracing::error!(error = %e, "failed to update comment");
@@ -1266,6 +1291,7 @@ async fn update_comment_notifying(
     state: &AppState,
     id: uuid::Uuid,
     input: UpdateComment,
+    fields: crate::content::comment_kind::CommentFields,
     user_ctx: &crate::tap::UserContext,
 ) -> anyhow::Result<Option<Comment>> {
     use crate::routes::comment::{
@@ -1300,10 +1326,11 @@ async fn update_comment_notifying(
         }),
         _ => None,
     };
-    state
+    let saved = state
         .comments()
-        .update_with(id, input, notice, user_ctx)
-        .await
+        .update_with(id, input, fields, notice, user_ctx)
+        .await?;
+    Ok(saved.map(|c| c.comment))
 }
 
 /// Set a comment's publication status (shared by approve, unpublish and
@@ -1344,7 +1371,7 @@ async fn set_comment_status(
         subject: None,
     };
 
-    match update_comment_notifying(state, id, input, &user_ctx).await {
+    match update_comment_notifying(state, id, input, None, &user_ctx).await {
         Ok(Some(_)) => {
             admin_form::submitted(state, &user, &form_state, posted).await;
             Redirect::to("/admin/content/comments").into_response()

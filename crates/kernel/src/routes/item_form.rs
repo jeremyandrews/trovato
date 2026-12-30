@@ -60,7 +60,7 @@ pub(crate) async fn build(
     let item = working.or(item);
     let modes = super::item::field_modes_for(state, user, type_name, content_type, item).await;
     let titles = match item {
-        Some(item) => reference_titles(state, user, content_type, item, &modes).await,
+        Some(item) => reference_titles(state, user, content_type, &item.fields, &modes).await,
         None => HashMap::new(),
     };
     let language = active_language(state, session).await;
@@ -147,6 +147,33 @@ pub(crate) async fn build(
         .forms()
         .build(form, session, &tap_state(state, user), form_state)
         .await
+}
+
+/// The elements of `definition`'s fields alone, for a form that is not an
+/// item's own (a comment's), showing the values of `stored`: the widgets
+/// [`build`] gives the same fields. No media field is listed.
+pub(crate) async fn field_elements(
+    state: &AppState,
+    session: &Session,
+    user: &UserContext,
+    definition: &ContentTypeDefinition,
+    modes: HashMap<String, FieldMode>,
+    stored: Option<&Value>,
+) -> Vec<(String, FormElement)> {
+    let titles = match stored {
+        Some(stored) => reference_titles(state, user, definition, stored, &modes).await,
+        None => HashMap::new(),
+    };
+    let language = active_language(state, session).await;
+    FormBuilder::new(definition.clone())
+        .with_field_kinds(state.field_kinds().clone())
+        .with_permitted_formats(permitted_text_formats(user))
+        .with_reference_titles(titles)
+        .with_placeholders(record_reference_placeholders(state, definition, &language))
+        .with_default_placeholder(translate(state, "Search...", &language))
+        .with_owner_hint(translate(state, "Choose the owner first", &language))
+        .with_field_modes(modes)
+        .build_fields(stored)
 }
 
 /// The preview mode of `type_name`: its `preview_mode` setting, or the
@@ -251,7 +278,7 @@ async fn reference_titles(
     state: &AppState,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
-    item: &Item,
+    fields: &Value,
     modes: &HashMap<String, FieldMode>,
 ) -> HashMap<String, String> {
     let mut ids: Vec<Uuid> = Vec::new();
@@ -265,7 +292,7 @@ async fn reference_titles(
             FieldType::CategoryReference(_) => "category_term",
             _ => continue,
         };
-        let values: Vec<&Value> = match item.fields.get(&field.field_name) {
+        let values: Vec<&Value> = match fields.get(&field.field_name) {
             Some(Value::Array(values)) => values.iter().collect(),
             Some(value) => vec![value],
             None => Vec::new(),
@@ -893,9 +920,15 @@ fn add_another(
 ) -> crate::form::AjaxResponse {
     use crate::form::AjaxResponse;
 
+    // A comment form names its comment type apart: it opens no item's form.
+    let of_comment = form_state
+        .extra
+        .get(crate::content::comment_fields::COMMENT_TYPE_SETTING)
+        .and_then(Value::as_str);
     let Some(definition) = form_state
         .item_type
         .as_deref()
+        .or(of_comment)
         .and_then(|t| state.content_types().get(t))
         .and_then(|ct| {
             ct.fields

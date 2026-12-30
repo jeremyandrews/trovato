@@ -75,7 +75,7 @@ fn comment_settings(extra: &[Value]) -> Value {
                 "required": false, "cardinality": 1, "settings": { "system": true } }),
     ];
     fields.extend_from_slice(extra);
-    json!({ "has_page": false, "title_constraints": { "max_length": 255 },
+    json!({ "has_page": false, "title_label": "Subject", "title_constraints": { "max_length": 255 },
             "rules": [{ "at_least_one": ["title", "body"] }], "fields": fields })
 }
 
@@ -478,16 +478,22 @@ fn words(html: &str) -> String {
 
 /// Whether `html` shows `value` right after the label `label`.
 fn shows(html: &str, label: &str, value: &str) -> bool {
-    words(html).contains(&format!("{label} {value}"))
+    // The stock look puts a colon after the label.
+    let words = words(html);
+    words.contains(&format!("{label} {value}")) || words.contains(&format!("{label}: {value}"))
 }
 
 /// Whether `form` marks the control `name` invalid and ties its message to it.
 fn refused_beside(form: &str, name: &str) -> bool {
-    let error = format!("{name}-error");
-    let described = regex::Regex::new(&format!(r#"aria-describedby="[^"]*\b{error}\b[^"]*""#))
-        .unwrap()
-        .is_match(form);
-    form.contains(&format!("id=\"{error}\"")) && described && form.contains("aria-invalid=\"true\"")
+    // The public form and the admin form name the message's element differently.
+    let tied = [format!("error-{name}"), format!("{name}-error")]
+        .iter()
+        .any(|error| {
+            let described = format!(r#"aria-describedby="([^"]* )?{error}[ "]"#);
+            let described = regex::Regex::new(&described).unwrap().is_match(form);
+            described && form.contains(&format!("id=\"{error}\""))
+        });
+    tied && form.contains("aria-invalid=\"true\"")
 }
 
 /// The details of a 422: each field with its code.
@@ -520,7 +526,7 @@ fn a_rating_added_in_the_admin_is_asked_checked_and_shown() {
         let types = page(app, &boss, "/admin/structure/types").await;
         let add = "/admin/structure/types/add?kind=comment";
         assert!(
-            types.contains(add),
+            types.replace("&#x2F;", "/").contains(add),
             "a link that adds a comment type: {types}"
         );
         let answer = submit(
@@ -885,7 +891,6 @@ fn the_api_takes_and_refuses_the_same_values() {
             "author_id",
             "body",
             "body_html",
-            "subject",
             "created",
             "changed",
         ] {

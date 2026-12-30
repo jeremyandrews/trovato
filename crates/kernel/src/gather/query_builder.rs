@@ -47,6 +47,32 @@ pub(crate) const KEYED_PAGE_MAX: u64 = 1000;
 /// The alias of the keys subquery in a keyed page; a name no base table takes.
 const KEYS_ALIAS: &str = "gather_keys";
 
+/// The columns of an item everybody who may open it is shown: a listing chosen or
+/// ordered by one of these tells nothing of a field.
+const PLAIN_ITEM_COLUMNS: [&str; 21] = [
+    "id",
+    "type",
+    "kind",
+    "title",
+    "author_id",
+    "status",
+    "created",
+    "changed",
+    "promote",
+    "sticky",
+    "stage_id",
+    "language",
+    "tenant_id",
+    "host_id",
+    "item_group_id",
+    "category_id",
+    "current_revision_id",
+    "retention_days",
+    "comment_mode",
+    COMMENT_COUNT,
+    LAST_ACTIVITY,
+];
+
 /// An item's number of comments a visitor sees: a column of every item gather
 /// that `item` does not have ([`GatherQueryBuilder::column_expr`]).
 const COMMENT_COUNT: &str = "comment_count";
@@ -115,6 +141,10 @@ pub struct GatherQueryBuilder {
     /// The viewer's site rule, when the predicate must be exact
     /// ([`Self::with_site_rule`]).
     site_rule: Option<crate::access::sql::SiteRule>,
+
+    /// The comment types with a field the viewer may not see
+    /// ([`Self::with_hidden_comment_types`]).
+    hidden_comment_types: Vec<String>,
 }
 
 impl GatherQueryBuilder {
@@ -141,6 +171,7 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
+            hidden_comment_types: Vec::new(),
         }
     }
 
@@ -165,7 +196,18 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
+            hidden_comment_types: Vec::new(),
         }
+    }
+
+    /// Name the comment types with a field the viewer may not see: a comment
+    /// of one is not reached through a relationship the gather reads fields
+    /// by. The fields of a joined row are not decided one by one, as a base
+    /// row's are, so what is in them, and which rows a filter on them finds,
+    /// is not told at all.
+    pub(crate) fn with_hidden_comment_types(mut self, types: Vec<String>) -> Self {
+        self.hidden_comment_types = types;
+        self
     }
 
     /// Set the lightweight-record published-flag column (P11g / D-55).
@@ -1110,6 +1152,14 @@ impl GatherQueryBuilder {
                     Alias::new(&rel.name),
                     on,
                 );
+                // A RIGHT join keeps the rows its ON refuses, beside no base
+                // row. (No id: a later RIGHT join found no row of this one.)
+                if matches!(rel.join_type, JoinType::Right)
+                    && let Some(rule) = self.no_hidden_comment(rel)
+                {
+                    let id = Expr::col((Alias::new(&rel.name), Alias::new("id")));
+                    query.and_where(id.is_null().or(rule));
+                }
             }
         }
     }
@@ -1142,10 +1192,58 @@ impl GatherQueryBuilder {
         self.viewer.as_ref().and_then(|v| v.actor().account_id())
     }
 
+    /// That `rel` reaches no comment with a field the viewer may not see
+    /// ([`Self::with_hidden_comment_types`]), when the gather reads more of it
+    /// than the columns every reader of an item is shown.
+    fn no_hidden_comment(&self, rel: &QueryRelationship) -> Option<SimpleExpr> {
+        if self.hidden_comment_types.is_empty()
+            || !rel.target_table.eq_ignore_ascii_case("item")
+            || !self.reads_fields_through(rel)
+        {
+            return None;
+        }
+        let column = |name: &str| Expr::col((Alias::new(&rel.name), Alias::new(name)));
+        Some(
+            column("kind")
+                .ne(crate::content::kind::COMMENT_CODE)
+                .or(column("type").is_not_in(self.hidden_comment_types.iter().cloned())),
+        )
+    }
+
+    /// Whether the gather names anything of `rel`'s rows but the columns every
+    /// reader of an item is shown ([`PLAIN_ITEM_COLUMNS`]). A name that is not
+    /// known counts.
+    fn reads_fields_through(&self, rel: &QueryRelationship) -> bool {
+        let def = &self.definition;
+        let reads = |name: &str| !PLAIN_ITEM_COLUMNS.contains(&name);
+        let of_rel = |alias: Option<&str>| alias == Some(rel.name.as_str());
+        reads(&rel.foreign_field)
+            || def
+                .fields
+                .iter()
+                .any(|f| of_rel(f.table_alias.as_deref()) && reads(&f.field_name))
+            || def
+                .all_filters()
+                .into_iter()
+                .any(|f| of_rel(f.table_alias.as_deref()) && reads(&f.field))
+            || def
+                .sorts
+                .iter()
+                .any(|s| of_rel(s.table_alias.as_deref()) && reads(&s.field))
+            || def.relationships.iter().any(|other| {
+                (of_rel(other.local_table.as_deref()) && reads(&other.local_field))
+                    || other.conditions.iter().any(|c| {
+                        let alias = c.table_alias.as_deref().unwrap_or(&other.name);
+                        of_rel(Some(alias)) && reads(&c.field)
+                    })
+            })
+    }
+
     /// The registered row scope and the `conditions` of `rel`, as predicates
     /// on its alias.
     fn relationship_predicates(&self, rel: &QueryRelationship) -> Vec<SimpleExpr> {
         let mut out = Vec::new();
+        out.extend(self.no_hidden_comment(rel));
         if let Some(table) = super::joinable::joinable_table(&rel.target_table)
             && let Some(scope) = &table.row_scope
         {
