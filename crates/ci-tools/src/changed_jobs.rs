@@ -1077,6 +1077,10 @@ mod tests {
                     _ => parts.push(part),
                 }
             }
+            // What a build wrote is there on one machine and not on the next.
+            if parts.first() == Some(&"target") {
+                return None;
+            }
             let path = parts.join("/");
             // By the name the directory holds: a Mac opens a file by its name
             // in any case, so `$DOCKERFILE` would be `Dockerfile`.
@@ -1144,9 +1148,10 @@ mod tests {
         write("lib/b", "echo \"run c first\"\n");
         write("lib/c", "");
         write("notes.txt", "");
+        write("target/ci/junit.xml", "");
         let run = |text: &str| files_run(dir.path(), text, &["notes.txt"]);
         assert_eq!(
-            run("        run: ./tools/check-image.sh notes.txt\n"),
+            run("        run: ./tools/check-image.sh notes.txt target/ci/junit.xml\n"),
             ["lib/a.sh", "lib/b", "tools/check-image.sh"]
         );
         assert_eq!(
