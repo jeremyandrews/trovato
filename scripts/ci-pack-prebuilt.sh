@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Packs a prebuilt manifest and the test executables it names into one zstd
 # tarball, for a CI job that builds test binaries to hand them to the Flake
-# gate (.github/workflows/ci.yml: Unit tests, Cluster, Pagefind Harness).
+# gate (.github/workflows/ci.yml: Unit tests, Build tests, Pagefind Harness).
 #
-#   ci-pack-prebuilt.sh MANIFEST OUT.tar.zst
+#   ci-pack-prebuilt.sh MANIFEST OUT.tar.zst [FILE...]
+#
+# Each FILE, a path under the working directory, is packed too: what another
+# reader of the tarball needs beside the executables (the Cluster job).
 #
 # MANIFEST holds `unit <pkg> <exe>` and `test <pkg> <target> <exe> <dir>`
 # lines (`flake-gate --manifest-from`, from cargo's own messages), every path
@@ -38,6 +41,11 @@ while read -r kind _ f3 f4 _; do
   n=$((n + 1))
 done < "$manifest"
 [ "$n" -gt 0 ] || { echo "::error::$manifest names no executable"; exit 1; }
+shift 2
+for f in "$@"; do
+  [ -s "$f" ] || { echo "::error::$f, to be packed too, is missing or empty"; exit 1; }
+  echo "${f#"$here"/}" >> "$list"
+done
 
 tar -cf - -T "$list" | zstd -T0 -3 -q -f -o "$out"
 echo "packed $n executable(s) of $manifest: $(du -sh "$out" | cut -f1) compressed"

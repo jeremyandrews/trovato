@@ -14,11 +14,17 @@
 # Cargo.lock or a library or main binary target changes, or the base image
 # moves.
 #
-# Measured on the CI Cluster job, which builds this file on every pull request:
-# the dependencies take 9 to 20 minutes and the kernel after them 11 to 16
-# (December 2026). The `cook` stage below is cached on each push to main
-# and read on pull requests, so a branch that does not change dependencies
-# starts from the cooked layer.
+# CI's Cluster image job builds this file on every push to main, and on a pull
+# request that changes something the build reads specially (this file, a
+# manifest, the toolchain, a script it runs; crates/ci-tools/src/changed_jobs.rs has
+# the list). The dependencies take 9 to 20 minutes there and the kernel after
+# them 11 to 16 (December 2026). The `cook` stage below is cached on each push
+# to main and read by every run, so a branch that does not change dependencies
+# starts from the cooked layer. Any other pull request compiles nothing here:
+# scripts/ci-cluster-image.sh builds the runtime stage alone, with the `builder`
+# and `runtime-base` stages replaced by the programs that run built and a base
+# they start in. So keep those two names, and have the runtime stage take what is
+# compiled from the `builder` stage alone.
 # Base images are pinned by digest (BG16, decision 9) and moved only by a pull
 # request; CI refuses an unpinned FROM (scripts/ci-check-pinned-images.sh).
 # BASE_REGISTRY changes where they come from, never what they are: Docker
@@ -127,7 +133,11 @@ RUN cargo build --target wasm32-wasip1 --release \
     -p trovato_field_access_ref
 
 # ---- Runtime stage ----
-FROM ${BASE_REGISTRY}/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+# The base has a name of its own so that CI can put another in its place (see
+# the top of this file).
+FROM ${BASE_REGISTRY}/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
+
+FROM runtime-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libssl3 curl \
