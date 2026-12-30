@@ -102,9 +102,21 @@ const ITEM_REVISION: &str = "INSERT INTO item_revision \
      (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, \
       ai_generated, source_revision_id) \
      SELECT $3, i.id, COALESCE(r.author_id, i.author_id), i.title, i.status, \
-            regexp_replace(i.fields::text, $1, $2, 'gi')::jsonb, $4, $5, r.moderation_state, i.tenant_id, i.retention_days, \
+            regexp_replace(i.fields::text, $1, $2, 'gi')::jsonb, GREATEST($4, r.created + 1), $5, \
+            r.moderation_state, i.tenant_id, i.retention_days, \
             r.ai_generated, COALESCE($7, r.source_revision_id) \
      FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id WHERE i.id = $6";
+/// A draft that waits beside the item's current version, written again after it
+/// with its links rewritten: it goes on waiting. Both are dated after the version
+/// they are made of, since the newest is the one that waits.
+const DRAFT_REVISION: &str = "INSERT INTO item_revision \
+     (id, item_id, author_id, title, status, fields, created, log, moderation_state, tenant_id, retention_days, \
+      ai_generated, source_revision_id) \
+     SELECT $3, item_id, author_id, title, status, \
+            regexp_replace(fields::text, $1, $2, 'gi')::jsonb, GREATEST($4, created + 1), $5, \
+            moderation_state, tenant_id, retention_days, \
+            ai_generated, source_revision_id \
+     FROM item_revision WHERE id = $6";
 const ITEM_UPDATE: &str = "UPDATE item SET fields = regexp_replace(fields::text, $1, $2, 'gi')::jsonb, \
      current_revision_id = $3, changed = COALESCE($4, changed) WHERE id = $5 RETURNING fields";
 
@@ -129,7 +141,8 @@ struct Rewrite<'a> {
 impl Rewrite<'_> {
     /// Give item `id` a version with its links rewritten; the version, and its
     /// fields. A translation's says it was made from `source`, or from what the
-    /// one before it says. Words without the address are as old as they were.
+    /// one before it says. Words without the address are as old as they were. A
+    /// draft that waits beside them is rewritten too, and still waits.
     async fn item(
         &self,
         tx: &mut sqlx::PgConnection,
@@ -137,6 +150,15 @@ impl Rewrite<'_> {
         source: Option<Uuid>,
         holds: bool,
     ) -> Result<(Uuid, Value)> {
+        let draft: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT r.id FROM item i JOIN item_revision r ON r.id = {} \
+             WHERE i.id = $1 AND r.id <> i.current_revision_id",
+            crate::models::item::latest_version_sql("i.id")
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to look for a draft of item {id}"))?;
         let revision = Uuid::now_v7();
         sqlx::query(ITEM_REVISION)
             .bind(self.pattern)
@@ -155,9 +177,21 @@ impl Rewrite<'_> {
             .bind(revision)
             .bind(holds.then_some(self.now))
             .bind(id)
-            .fetch_one(tx)
+            .fetch_one(&mut *tx)
             .await
             .with_context(|| format!("failed to rewrite item {id}"))?;
+        if let Some(draft) = draft {
+            sqlx::query(DRAFT_REVISION)
+                .bind(self.pattern)
+                .bind(self.replacement)
+                .bind(Uuid::now_v7())
+                .bind(self.now)
+                .bind(self.log)
+                .bind(draft)
+                .execute(tx)
+                .await
+                .with_context(|| format!("failed to keep the draft of item {id}"))?;
+        }
         Ok((revision, fields))
     }
 

@@ -1210,6 +1210,43 @@ fn config_import_refuses_the_same_state_id_with_different_flags_in_two_workflows
     });
 }
 
+/// The refusal of an import that replaces workflow `wf` with a version that has
+/// dropped the `approved` state, every other stored workflow as it is.
+async fn import_without_approved(app: &TestApp, wf: &str) -> String {
+    let dir = TempConfigDir::new("orphan");
+    with_workflows_lock(&app.db, async {
+        let mut workflows = current_workflows(&app.db).await;
+        for w in &mut workflows {
+            if w.get("id").and_then(|v| v.as_str()) == Some(wf)
+                && let Some(states) = w.get_mut("states").and_then(|s| s.as_array_mut())
+            {
+                states.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some("approved"));
+            }
+            if w.get("id").and_then(|v| v.as_str()) == Some(wf)
+                && let Some(transitions) = w.get_mut("transitions").and_then(|t| t.as_array_mut())
+            {
+                transitions.retain(|t| {
+                    t.get("to").and_then(|v| v.as_str()) != Some("approved")
+                        && !t
+                            .get("from")
+                            .and_then(|f| f.as_array())
+                            .is_some_and(|f| f.iter().any(|v| v.as_str() == Some("approved")))
+                });
+            }
+        }
+        dir.write(
+            "variable.orphan.yml",
+            &serde_yml::to_string(&json!({
+                "key": moderation::WORKFLOWS_KEY,
+                "value": { "workflows": workflows },
+            }))
+            .unwrap(),
+        );
+        import_fails(app, &dir).await
+    })
+    .await
+}
+
 #[test]
 fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
     run_test(async {
@@ -1228,41 +1265,53 @@ fn config_import_refuses_a_workflow_change_that_orphans_a_stored_revision() {
             .expect("approve");
         assert_eq!(latest(app, item.id).await.1.as_deref(), Some("approved"));
 
-        // Replace the workflow, keeping every other stored workflow intact,
-        // with a version that has dropped the `approved` state.
-        let dir = TempConfigDir::new("orphan");
-        let message = with_workflows_lock(&app.db, async {
-            let mut workflows = current_workflows(&app.db).await;
-            for w in &mut workflows {
-                if w.get("id").and_then(|v| v.as_str()) == Some(wf.as_str())
-                    && let Some(states) = w.get_mut("states").and_then(|s| s.as_array_mut())
-                {
-                    states.retain(|s| s.get("id").and_then(|v| v.as_str()) != Some("approved"));
-                }
-                if w.get("id").and_then(|v| v.as_str()) == Some(wf.as_str())
-                    && let Some(transitions) =
-                        w.get_mut("transitions").and_then(|t| t.as_array_mut())
-                {
-                    transitions.retain(|t| {
-                        t.get("to").and_then(|v| v.as_str()) != Some("approved")
-                            && !t
-                                .get("from")
-                                .and_then(|f| f.as_array())
-                                .is_some_and(|f| f.iter().any(|v| v.as_str() == Some("approved")))
-                    });
-                }
-            }
-            dir.write(
-                "variable.orphan.yml",
-                &serde_yml::to_string(&json!({
-                    "key": moderation::WORKFLOWS_KEY,
-                    "value": { "workflows": workflows },
-                }))
-                .unwrap(),
-            );
-            import_fails(app, &dir).await
-        })
-        .await;
+        let message = import_without_approved(app, &wf).await;
+        assert!(
+            message.contains("approved") && message.contains("stored revision"),
+            "{message}"
+        );
+    });
+}
+
+/// The words of an item in another language are in its type's workflow, so a
+/// state that only they hold is not dropped either.
+#[test]
+fn config_import_refuses_to_drop_a_state_that_only_a_translation_holds() {
+    run_test(async {
+        let app = shared_app().await;
+        site_wide(app).await;
+        common::ensure_translation_table(app);
+        app.ensure_plugin_enabled("trovato_content_translation")
+            .await;
+        sqlx::query(
+            "INSERT INTO language (id, label) VALUES ('it', 'Italian') ON CONFLICT DO NOTHING",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.reload_languages().await.unwrap();
+        let (ty, wf) = setup(app, "orphan_it").await;
+        let item = create(app, &ty, "Orphan probe", &admin(), None)
+            .await
+            .expect("create");
+        for state in ["draft", "in_review", "approved"] {
+            let save = trovato_kernel::content::TranslationSave {
+                title: "Sonda",
+                fields: &json!({}),
+                asked: moderation::Request::State(state),
+                machine_draft: None,
+                source: None,
+                seen: None,
+            };
+            let items = app.state.items();
+            let (_, draft) = items
+                .translate_with(item.id, "it", save, &admin())
+                .await
+                .expect(state);
+            assert!(draft, "{state}");
+        }
+        assert_eq!(latest(app, item.id).await.1.as_deref(), Some("draft"));
+        let message = import_without_approved(app, &wf).await;
         assert!(
             message.contains("approved") && message.contains("stored revision"),
             "{message}"

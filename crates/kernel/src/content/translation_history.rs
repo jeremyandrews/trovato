@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use super::item_service::{ItemService, RevisionAccess, RevisionSelection};
 use super::translation::{self, Part, Source, TranslationChange, TranslationWrite};
+use super::translation_drafts::Asked;
 use super::{ItemTranslation, kind, moderation, revision_compare};
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::{Item, ItemRevision};
@@ -38,6 +39,8 @@ pub struct TranslationHistory {
     pub original: Item,
     /// The version that is the translation now.
     pub current: Option<Uuid>,
+    /// The draft that waits beside it, when one does.
+    pub waiting: Option<Uuid>,
     /// The versions, in the order the selection gives.
     pub versions: Vec<TranslationVersion>,
 }
@@ -62,6 +65,8 @@ pub struct TranslationReverted {
     pub translation: ItemTranslation,
     /// Whether that made a version: not when the words were these already.
     pub changed: bool,
+    /// Whether that is a draft, which readers are not shown.
+    pub draft: bool,
     /// Whether the words are those of the old version now. Not when some of them
     /// stay there, or when it has none of a field the user may not change.
     pub same: bool,
@@ -170,12 +175,16 @@ struct Stored {
     status: i16,
     stage_id: Uuid,
     fields: Value,
+    /// The draft that waits beside the current version.
+    #[sqlx(skip)]
+    waiting: Option<Uuid>,
 }
 
 impl ItemService {
-    /// The translation of `item_id` into `language`, published or not.
+    /// The translation of `item_id` into `language`, published or not. Its fields
+    /// are the latest words, which a save goes on from: a waiting draft's.
     async fn stored_translation(&self, item_id: Uuid, language: &str) -> Result<Option<Stored>> {
-        sqlx::query_as(
+        let stored: Option<Stored> = sqlx::query_as(
             "SELECT id, current_revision_id, status, stage_id, fields FROM item \
              WHERE host_id = $1 AND language = $2 AND kind = 8",
         )
@@ -183,7 +192,17 @@ impl ItemService {
         .bind(language)
         .fetch_optional(self.pool())
         .await
-        .context("failed to load a translation")
+        .context("failed to load a translation")?;
+        let Some(mut stored) = stored else {
+            return Ok(None);
+        };
+        if let Some(latest) = Item::latest_revision(self.pool(), stored.id).await?
+            && Some(latest.id) != stored.current_revision_id
+        {
+            stored.fields = latest.fields;
+            stored.waiting = Some(latest.id);
+        }
+        Ok(Some(stored))
     }
 
     /// The original of a history, when `user` may view it.
@@ -282,6 +301,7 @@ impl ItemService {
         Ok(TranslationHistory {
             original,
             current: stored.current_revision_id,
+            waiting: stored.waiting,
             versions,
         })
     }
@@ -371,9 +391,9 @@ impl ItemService {
                 title: &version.title,
                 fields: &words,
                 machine_draft: Some(version.ai_generated.unwrap_or(false)),
-                published: version.status == 1,
             },
-            copied: false,
+            asked: Asked::Back(version.status, version.moderation_state.as_deref(), user),
+            seen: None,
             at: None,
             author: Some(user.id),
             source: Source::Version {
@@ -381,7 +401,7 @@ impl ItemService {
                 source,
             },
         };
-        let (translation, made) = self.store_translation(write, user).await?;
+        let (translation, written) = self.store_translation(write, user).await?;
         let said = |words: &Value| {
             let words = translation::declared_words(&definitions, words);
             let mut title = json!({});
@@ -399,13 +419,16 @@ impl ItemService {
         let same = translation.title == version.title
             && left_behind.is_empty()
             && said(&translation.fields) == said(&version.fields);
-        if made {
-            self.translation_written(&item, user).await?;
+        if written.made {
+            if !written.draft {
+                self.translation_written(&item, user).await?;
+            }
             info!(item_id = %item_id, language, revision_id = %revision_id, "translation reverted");
         }
         Ok(TranslationReverted {
             translation,
-            changed: made,
+            changed: written.made,
+            draft: written.draft,
             same,
             left_behind: left_behind
                 .into_iter()
@@ -414,10 +437,11 @@ impl ItemService {
         })
     }
 
-    /// What of `original`, the stored item, changed since each of its translations
-    /// was written, by language, for a translator who is `user`: only what they
-    /// would translate, so a new price is nothing. A language whose version does
-    /// not say what it was written from is not here.
+    /// What of `original`, the stored item as readers have it, changed since the
+    /// latest words of each of its translations, a draft's too, were written, by
+    /// language, for a translator who is `user`: only what they would translate,
+    /// so a new price is nothing. A language whose version does not say what it
+    /// was written from is not here.
     ///
     /// # Errors
     ///
@@ -427,11 +451,12 @@ impl ItemService {
         original: &Item,
         user: &UserContext,
     ) -> Result<HashMap<String, OriginalChange>> {
-        let behind: Vec<(String, Uuid)> = sqlx::query_as(
+        let behind: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT t.language::text, r.source_revision_id FROM item t \
-             JOIN item_revision r ON r.id = t.current_revision_id \
+             JOIN item_revision r ON r.id = {latest} \
              WHERE t.host_id = $1 AND t.kind = 8 AND r.source_revision_id <> $2",
-        )
+            latest = crate::models::item::latest_version_sql("t.id")
+        )))
         .bind(original.id)
         .bind(original.current_revision_id)
         .fetch_all(self.pool())

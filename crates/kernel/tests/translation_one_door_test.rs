@@ -21,6 +21,8 @@ use trovato_kernel::config_storage::yaml::{import_changed_config, import_config}
 use trovato_kernel::config_storage::{
     ConfigEntity, ConfigStorage, DirectConfigStorage, PluginConfigSet,
 };
+use trovato_kernel::content::TranslationSave;
+use trovato_kernel::content::moderation::Request;
 use trovato_kernel::models::Item;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::state::AppState;
@@ -706,6 +708,18 @@ async fn a_clone_copies_translations_as_they_are() {
     assert_eq!(site.updates(copy.id).await.len(), 1, "told once");
 }
 
+/// A save that says whether its words started from a machine draft.
+fn marked<'a>(title: &'a str, fields: &'a Value, machine: bool) -> TranslationSave<'a> {
+    TranslationSave {
+        title,
+        fields,
+        asked: Request::Unnamed,
+        machine_draft: Some(machine),
+        source: None,
+        seen: None,
+    }
+}
+
 /// The mark of a machine draft is written with the words, and a write that
 /// says nothing of it leaves it.
 #[tokio::test]
@@ -722,8 +736,9 @@ async fn a_machine_draft_is_marked_with_its_words() {
     let items = state.items();
     let admin = UserContext::administrator(Uuid::nil(), vec![]);
     assert!(!items.is_machine_draft(item, "it").await);
+    let none = json!({});
     items
-        .translate_marked(item, "it", "Casale", &json!({}), true, None, &admin)
+        .translate_with(item, "it", marked("Casale", &none, true), &admin)
         .await
         .unwrap();
     assert!(items.is_machine_draft(item, "it").await);
@@ -736,7 +751,7 @@ async fn a_machine_draft_is_marked_with_its_words() {
         "said nothing of it"
     );
     items
-        .translate_marked(item, "it", "Il casale", &json!({}), false, None, &admin)
+        .translate_with(item, "it", marked("Il casale", &none, false), &admin)
         .await
         .unwrap();
     assert!(!items.is_machine_draft(item, "it").await);

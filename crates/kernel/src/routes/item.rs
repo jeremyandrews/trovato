@@ -2748,6 +2748,8 @@ pub(super) struct History {
     pub revisions: Vec<crate::models::ItemRevision>,
     /// The version that is current.
     pub current: Option<Uuid>,
+    /// The draft of a language that waits beside it.
+    pub waiting: Option<Uuid>,
     /// Where the pages are: the list is at `{base}/revisions`.
     pub base: String,
     /// The language whose versions they are, by its code and its name.
@@ -2758,6 +2760,7 @@ impl From<ItemRevisions> for History {
     fn from(ItemRevisions { item, revisions }: ItemRevisions) -> Self {
         Self {
             current: item.current_revision_id,
+            waiting: None,
             base: format!("/item/{}", item.id),
             item,
             revisions,
@@ -2784,15 +2787,12 @@ impl History {
         context
     }
 
-    /// The item's type's moderation workflow; `None` on a type that is not
-    /// moderated, and for a translation, which has no state of its own.
+    /// The item's type's moderation workflow, which is its translations' too;
+    /// `None` on a type that is not moderated.
     async fn workflow(
         &self,
         state: &AppState,
     ) -> Option<crate::content::moderation::ModerationWorkflow> {
-        if self.language.is_some() {
-            return None;
-        }
         state
             .items()
             .moderation_workflow(&self.item.item_type)
@@ -2800,7 +2800,8 @@ impl History {
     }
 
     /// Revision `revision` as the templates show it. One of a language that is
-    /// not published was made by taking the language off the site.
+    /// not published and has no state was made by taking the language off the
+    /// site; one that has a state on a type without a workflow is a draft.
     fn summary(
         &self,
         revision: &crate::models::ItemRevision,
@@ -2808,7 +2809,14 @@ impl History {
         workflow: Option<&crate::content::moderation::ModerationWorkflow>,
     ) -> serde_json::Value {
         let mut summary = revision_summary(revision, authors, self.current, workflow);
-        summary["off_site"] = serde_json::json!(self.language.is_some() && revision.status != 1);
+        if self.language.is_some() && revision.status != 1 {
+            let state = revision.moderation_state.as_deref();
+            summary["off_site"] = serde_json::json!(state.is_none());
+            if workflow.is_none() && state.is_some() {
+                summary["state"] = "Draft".into();
+            }
+        }
+        summary["waits"] = serde_json::json!(self.waiting == Some(revision.id));
         summary
     }
 }
@@ -3137,6 +3145,11 @@ pub(super) async fn version_page(
     );
     context.insert("current_revision_id", &history.current);
     context.insert("left_behind", &left_behind);
+    // The translation form asks for the permission by name.
+    context.insert(
+        "may_open",
+        &(history.language.is_some() && viewer.can(crate::content::TRANSLATE_CONTENT)),
+    );
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),

@@ -491,8 +491,14 @@ fn stage_cells_of(
         .collect()
 }
 
+/// How many rows the moderated content list has at most.
+const MODERATED_ROWS: i64 = 200;
+
 /// The moderated content list: every item of a moderated type whose latest
-/// revision is not published, newest change first.
+/// revision is not published, and every translation of one whose latest words
+/// are not, newest change first. The only listing where a translation has a row
+/// of its own; it leads to the screens of its language, for who may translate
+/// the item.
 ///
 /// GET /admin/content/moderated, `?state=<id>` to narrow it to one state. For
 /// a holder of `view latest version` or `edit any content`.
@@ -577,7 +583,7 @@ async fn list_moderated(
         &published_states,
         only_state.as_ref().map(std::slice::from_ref),
         only_workflow.as_deref(),
-        200,
+        MODERATED_ROWS,
     )
     .await
     {
@@ -587,7 +593,26 @@ async fn list_moderated(
             return render_server_error("Failed to load moderated content.");
         }
     };
+    let translations = match crate::models::Item::list_moderated_translations(
+        state.db(),
+        &type_workflows,
+        &published_states,
+        only_state.as_ref().map(std::slice::from_ref),
+        only_workflow.as_deref(),
+        MODERATED_ROWS,
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to list moderated translations");
+            return render_server_error("Failed to load moderated content.");
+        }
+    };
+    let originals: std::collections::HashSet<uuid::Uuid> =
+        translations.iter().map(|t| t.item_id).collect();
     let mut ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
+    ids.extend(&originals);
     ids.sort_unstable();
     ids.dedup();
     // An item this viewer may not see is not listed.
@@ -595,17 +620,20 @@ async fn list_moderated(
         .await
         .unwrap_or_default();
     let mut visible = std::collections::HashSet::new();
+    // A draft of a language is for who may translate the item.
+    let mut translatable = std::collections::HashSet::new();
     for item in &items {
-        if state
-            .items()
-            .check_access(item, "view", &viewer)
-            .await
-            .unwrap_or(false)
-        {
-            visible.insert(item.id);
+        if !allowed(&state, item, "view", &viewer).await {
+            continue;
+        }
+        visible.insert(item.id);
+        if originals.contains(&item.id) && state.items().may_translate(item, &viewer).await {
+            translatable.insert(item.id);
         }
     }
+    let language_names = crate::models::Language::names(state.db()).await;
     let mut author_ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.author_id).collect();
+    author_ids.extend(translations.iter().map(|t| t.author_id));
     author_ids.sort_unstable();
     author_ids.dedup();
     let authors = state
@@ -629,27 +657,56 @@ async fn list_moderated(
         .iter()
         .map(|(t, w)| (t.as_str(), w))
         .collect();
-    let listed: Vec<serde_json::Value> = rows
+    let row = |item_type: &str, author: uuid::Uuid, row_state: &str, more: serde_json::Value| {
+        let state_label = workflow_of_type
+            .get(item_type)
+            .map(|w| w.label(row_state))
+            .unwrap_or_else(|| row_state.to_string());
+        let mut row = serde_json::json!({
+            "type": labels.get(item_type).map_or(item_type, String::as_str),
+            "author": authors.get(&author).cloned().unwrap_or_else(|| {
+                crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
+            }),
+            "state": state_label,
+        });
+        if let (Some(row), Some(more)) = (row.as_object_mut(), more.as_object()) {
+            row.extend(more.clone());
+        }
+        row
+    };
+    let mut listed: Vec<(i64, serde_json::Value)> = rows
         .iter()
         .filter(|r| visible.contains(&r.id))
         .map(|r| {
-            let state_label = workflow_of_type
-                .get(r.item_type.as_str())
-                .map(|w| w.label(&r.state))
-                .unwrap_or_else(|| r.state.clone());
-            serde_json::json!({
-                "id": r.id,
-                "title": r.title,
-                "type": labels.get(&r.item_type).unwrap_or(&r.item_type),
-                "author": authors.get(&r.author_id).cloned().unwrap_or_else(|| {
-                    crate::models::user::ANONYMOUS_DISPLAY_NAME.to_string()
-                }),
-                "state": state_label,
-                "ahead": r.ahead,
-                "changed": r.changed,
-            })
+            let more = serde_json::json!({
+                "id": r.id, "title": r.title, "ahead": r.ahead, "changed": r.changed,
+            });
+            (r.changed, row(&r.item_type, r.author_id, &r.state, more))
         })
         .collect();
+    listed.extend(
+        translations
+            .iter()
+            .filter(|t| translatable.contains(&t.item_id))
+            .map(|t| {
+                let screens = format!("/admin/content/{}/translate/{}", t.item_id, t.language);
+                let more = serde_json::json!({
+                    // Its row's id on the page, not an item's.
+                    "id": format!("{}-{}", t.item_id, t.language),
+                    "title": t.title, "ahead": t.ahead, "changed": t.changed,
+                    "language": language_names.get(&t.language).unwrap_or(&t.language),
+                    "review": format!("{screens}/revisions/{}", t.version),
+                    "revisions": format!("{screens}/revisions"),
+                    // The form asks for the permission by name.
+                    "edit": viewer.can(crate::content::TRANSLATE_CONTENT).then_some(screens),
+                });
+                (t.changed, row(&t.item_type, t.author_id, &t.state, more))
+            }),
+    );
+    // Both came newest first, each cut at the same number.
+    listed.sort_by_key(|(changed, _)| std::cmp::Reverse(*changed));
+    listed.truncate(usize::try_from(MODERATED_ROWS).unwrap_or(usize::MAX));
+    let listed: Vec<serde_json::Value> = listed.into_iter().map(|(_, row)| row).collect();
 
     // The filter: one select, its empty choice every non-published state.
     let filter = crate::form::Form::new(MODERATED_FILTER_FORM_ID)

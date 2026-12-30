@@ -7,6 +7,53 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## Translations of moderated types go through review
+
+**Who this affects:** a site that has a content type with moderation and translates
+its items, by hand or with a plugin.
+
+**What changed:** saving a translation of such an item no longer publishes it at once.
+The words follow the workflow of the item's type: the first save of a language makes a
+draft, and it is on the site when somebody publishes it. The translations you have are
+published ones and stay so. On a type without moderation saving publishes as before.
+
+- A translator needs a transition of the workflow besides `translate content`. Without
+  one every save is refused.
+- **Remove this translation** is there for who may archive.
+- A plugin that calls `save-translation` makes a draft the first time. Later saves stay
+  in the state the words are in; over published words that the user it acts for may not
+  publish, a save makes a draft. `delete-translation` needs the right to archive.
+
+**Find out before you upgrade.** The types with moderation, and how many translations
+each has:
+
+```sql
+SELECT ty.type, ty.label, COALESCE(ty.settings ->> 'moderation_workflow', 'editorial') AS workflow,
+       count(t.item_id) AS translations
+FROM item_type ty
+LEFT JOIN item i ON i.type = ty.type
+LEFT JOIN item_translation t ON t.item_id = i.id
+WHERE ty.settings ->> 'moderation' = 'true'
+GROUP BY 1, 2, 3 ORDER BY 1;
+```
+
+No row, nothing to do. Otherwise, the roles that may translate, with the transitions of a
+workflow that each has:
+
+```sql
+SELECT r.name AS role,
+       string_agg(p.permission, ', ' ORDER BY p.permission)
+           FILTER (WHERE p.permission LIKE 'use % transition %') AS transitions
+FROM roles r JOIN role_permissions p ON p.role_id = r.id
+GROUP BY r.id, r.name
+HAVING bool_or(p.permission = 'translate content') ORDER BY 1;
+```
+
+For each role in it, choose on **Permissions**: `use editorial transition
+create_new_draft` (or that of the type's own workflow) lets it save drafts, and
+`use editorial transition publish` besides that lets it publish. For a plugin, the
+user it acts for needs them; in the background that is the role `system`.
+
 ## Translations are items: planned downtime
 
 **Who this affects:** every site. A site with translations needs planned downtime,
