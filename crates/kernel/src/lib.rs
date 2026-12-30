@@ -14,6 +14,8 @@ pub mod auth_scope;
 pub mod background_fair;
 pub mod batch;
 pub mod cache;
+pub mod canonical;
+pub mod catalogue;
 pub mod circuit_breaker;
 pub mod client_addr;
 pub mod config;
