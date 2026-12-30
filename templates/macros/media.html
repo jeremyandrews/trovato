@@ -1,0 +1,113 @@
+{% import "admin/macros/list.html" as list %}
+{#- The media library (routes::media_library). -#}
+
+{#- One of a set of choices, each a link: the one in use says so. `label`
+    arrives translated. -#}
+{% macro choice(url, label, current) %}<li><a href="{{ url }}"{% if current %} aria-current="true"{% endif %}>{{ label }}</a></li>{% endmacro choice %}
+
+{#- A media item's name: the link to its form for a viewer who may edit it. -#}
+{% macro name(row) %}{% if row.edit is defined %}<a id="row-{{ row.id }}" href="{{ row.edit }}">{{ row.title }}</a>{% else %}<span id="row-{{ row.id }}">{{ row.title }}</span>{% endif %}{% endmacro name %}
+
+{#- What stands for a media item with no picture, by its type's source
+    (content::media::SOURCES): the type is written beside it, so the icon is
+    decorative. -#}
+{% macro icon(source) %}<svg class="media-icon" viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+{%- if source == "image" %}<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.75"/><path d="m4 18 5-4 3 2 4-5 4 5"/>
+{%- elif source == "video_file" %}<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>
+{%- elif source == "audio_file" %}<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>
+{%- elif source == "oembed" %}<path d="M10 14a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5"/><path d="M14 10a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5"/>
+{%- else %}<path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/>
+{%- endif %}</svg>{% endmacro icon %}
+
+{#- The list itself, the same in both its places: `/admin/content/media`
+    (admin/media-library.html) and `/media` (media-library.html). `library` is
+    routes::media_library::Library. -#}
+{% macro library(library) %}
+<div class="media-library__choices">
+    <nav class="media-library__choice" aria-label="{{ t(s="Sort media") }}">
+        <ul>
+            {{ self::choice(url=library.sorts["newest"], label=t(s="Newest"), current=library.sort == "newest") }}
+            {{ self::choice(url=library.sorts["oldest"], label=t(s="Oldest"), current=library.sort == "oldest") }}
+            {{ self::choice(url=library.sorts["name"], label=t(s="Name, A to Z"), current=library.sort == "name") }}
+            {{ self::choice(url=library.sorts["name-desc"], label=t(s="Name, Z to A"), current=library.sort == "name-desc") }}
+            {{ self::choice(url=library.sorts["changed"], label=t(s="Recently changed"), current=library.sort == "changed") }}
+        </ul>
+    </nav>
+    <nav class="media-library__choice" aria-label="{{ t(s="Show media as") }}">
+        <ul>
+            {{ self::choice(url=library.displays["grid"], label=t(s="Grid"), current=library.display == "grid") }}
+            {{ self::choice(url=library.displays["table"], label=t(s="Table"), current=library.display == "table") }}
+        </ul>
+    </nav>
+</div>
+
+{% if library.rows and library.display == "grid" %}
+<ul class="media-grid">
+    {% for row in library.rows %}
+    <li class="media-card">
+        {% if row.picture %}
+        {#- The name below says what this is, and the alternative text is
+            written out under it, so the picture itself is decorative. -#}
+        <div class="media-card__preview"><img src="{{ row.picture }}" alt="" loading="lazy"></div>
+        {% else %}
+        <div class="media-card__preview media-card__preview--icon">{{ self::icon(source=row.source) }}</div>
+        {% endif %}
+        <div class="media-card__info">
+            <div class="media-card__name">{{ self::name(row=row) }}</div>
+            <div class="media-card__meta">{{ row.type_label }}</div>
+            {% if row.picture and row.alt_shown %}
+            {% if row.alt is undefined %}
+            <div class="media-card__alt media-card__alt--missing">{{ t(s="No alt text") }}</div>
+            {% elif row.alt == "" %}
+            <div class="media-card__alt">{{ t(s="Decorative") }}</div>
+            {% else %}
+            <div class="media-card__alt">{{ row.alt | truncate(length=120) }}</div>
+            {% endif %}
+            {% endif %}
+            <div class="media-card__state">{{ list::status(label=t(s=row.state.label), kind=row.state.kind) }}</div>
+            {% if row.translations is defined %}<a href="{{ row.translations }}" class="media-card__edit">{{ t(s="Translate {title}", title=row.title) }}</a>{% endif %}
+        </div>
+    </li>
+    {% endfor %}
+</ul>
+{% elif library.rows %}
+<div class="table-scroll" role="region" aria-labelledby="media-caption" tabindex="0">
+    <table class="table table--stack">
+        <caption id="media-caption">{{ t(s="Media") }}</caption>
+        <thead>
+            <tr>
+                <th scope="col">{{ t(s="Name") }}</th>
+                <th scope="col">{{ t(s="Type") }}</th>
+                <th scope="col">{{ t(s="Author") }}</th>
+                <th scope="col">{{ t(s="Status") }}</th>
+                <th scope="col">{{ t(s="Updated") }}</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in library.rows %}
+            <tr>
+                <th scope="row">{{ self::name(row=row) }}{% if row.translations is defined %} <a href="{{ row.translations }}" class="media-card__edit">{{ t(s="Translate {title}", title=row.title) }}</a>{% endif %}</th>
+                <td>{{ row.type_label }}</td>
+                <td>{% if row.author is defined %}{{ row.author }}{% else %}{{ t(s="Unknown") }}{% endif %}</td>
+                <td>{{ list::status(label=t(s=row.state.label), kind=row.state.kind) }}</td>
+                <td>{% if library.in_admin %}{{ admin_time(ts=row.changed) }}{% else %}{{ row.changed | format_date(time=true) }}{% endif %}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% elif library.filtered %}
+{{ list::empty(message=t(s="No media matches this filter."), add_url=library.clear_url, add_label=t(s="Clear filter")) }}
+{% else %}
+{{ list::empty(message=t(s="No media files found.")) }}
+{% endif %}
+
+{% if library.previous_url or library.next_url %}
+<nav class="pagination" aria-label="{{ t(s="Pages of media") }}">
+    <ul class="pagination__list">
+        {% if library.previous_url %}<li><a class="pagination__link" href="{{ library.previous_url }}" rel="prev">{{ t(s="Previous page") }}</a></li>{% endif %}
+        {% if library.next_url %}<li><a class="pagination__link" href="{{ library.next_url }}" rel="next">{{ t(s="Next page") }}</a></li>{% endif %}
+    </ul>
+</nav>
+{% endif %}
+{% endmacro library %}

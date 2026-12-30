@@ -1,0 +1,145 @@
+/* The media library in the site's theme (`/media`, templates/media-library.html).
+   Attached by routes::media_library to that page alone; the admin pages have
+   their own rules for the same markup in admin.css. Colours come from the
+   theme's own properties (base.css). */
+
+.media-library--page .filter-form.form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-block: 1rem;
+}
+
+.media-library--page .filter-form.form > .form-item,
+.media-library--page .filter-form.form .form-actions {
+    margin-block: 0;
+}
+
+.media-library--page .filter-form.form .form-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.media-library__choices {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5rem 2rem;
+    margin-block-end: 1.25rem;
+}
+
+.media-library__choice ul,
+.media-library--page .pagination__list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.25rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.media-library__choice a,
+.media-library--page .pagination__link {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 1.75rem;
+}
+
+.media-library__choice a[aria-current] {
+    border-block-end: 3px solid currentcolor;
+    color: inherit;
+    font-weight: 700;
+    text-decoration: none;
+}
+
+.media-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 9rem), 1fr));
+    gap: 1rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.media-card {
+    overflow: hidden;
+    border: 1px solid var(--rule-strong);
+    border-radius: var(--radius);
+}
+
+.media-card__preview {
+    display: grid;
+    place-items: center;
+    aspect-ratio: 1;
+    border-block-end: 1px solid var(--rule-strong);
+}
+
+.media-card__preview img {
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+}
+
+.media-card__info {
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+}
+
+.media-card__name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.media-card__state {
+    margin-block-start: 0.25rem;
+}
+
+.media-library--page .list-status {
+    display: inline-block;
+    padding-inline: 0.5rem;
+    border: 1px solid currentcolor;
+    border-radius: var(--radius-full);
+    font-size: 0.8125rem;
+}
+
+.media-library--page .list-status--attention {
+    font-weight: 700;
+}
+
+.media-library--page .table-scroll {
+    overflow-x: auto;
+}
+
+.media-library--page .table {
+    inline-size: 100%;
+    border-collapse: collapse;
+}
+
+.media-library--page .table caption {
+    text-align: start;
+    font-weight: 600;
+}
+
+.media-library--page .table th,
+.media-library--page .table td {
+    padding: 0.5rem 0.75rem 0.5rem 0;
+    border-block-end: 1px solid var(--rule-strong);
+    text-align: start;
+}
+
+/* A row is named by its media item, not by a column's small capitals. */
+.media-library--page .table tbody th {
+    background: none;
+    color: inherit;
+    font-size: inherit;
+    font-weight: 600;
+    letter-spacing: normal;
+    text-transform: none;
+}
+
+.media-library--page .pagination {
+    margin-block-start: 1.5rem;
+}

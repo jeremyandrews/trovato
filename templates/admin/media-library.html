@@ -1,71 +1,16 @@
 {% extends "page--admin.html" %}
-{% import "admin/macros/list.html" as list %}
+{% import "macros/media.html" as media %}
 
-{#- The media library, a grid. `list` is its filter and page
-    (routes::admin_list); the text filter matches the file name. `media` holds
-    each file's media item by the file's id: its title, its alternative text
-    (absent when nobody has said, empty when decorative) whether the viewer
-    may edit it, and where its translations are (absent for who may not
-    translate it). -#}
+{#- The media library in the admin pages (routes::media_library); its list is
+    the `library` macro of macros/media.html, which `/media` shows in the site's theme. -#}
 
 {% block page_title %}{{ t(s="Media Library") }}{% endblock page_title %}
 
 {% block content %}
 <div class="admin-card">
-    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::admin_list::render_forms); every value is escaped by the form templates #}
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::media_library::filter_form); every value is escaped by the form templates #}
 </div>
-
-{% if files | length > 0 %}
-{{ list::count(list=list) }}
-<ul class="media-grid">
-    {% for file in files %}
-    {% set item = media[file.id] | default(value=false) %}
-    <li class="media-card">
-        <a href="/admin/content/files/{{ file.id }}" class="media-card__link">
-            {% if file.filemime is starting_with("image/") %}
-            <div class="media-card__preview">
-                {# SAFE: file_urls values are generated server-side by FileStorage::public_url — no user content #}
-                {# The card's own link text is the filename, so a preview with no
-                   recorded alt text is decorative here and takes an empty alt
-                   rather than repeating the filename. #}
-                <img src="{{ file_urls[file.id] }}" alt="{{ item.alt | default(value='') }}" loading="lazy">
-            </div>
-            {% else %}
-            <div class="media-card__preview media-card__preview--icon">
-                <span class="media-card__icon">{{ file.filemime | split(pat="/") | last | upper | truncate(length=4, end="") }}</span>
-            </div>
-            {% endif %}
-            <div class="media-card__info">
-                <div class="media-card__name">{{ file.filename }}</div>
-                {% set size_kb = (file.filesize / 1024) | round(precision=1) %}
-                <div class="media-card__meta">{{ t(s="{size} KB", size=size_kb) }}</div>
-                {# Which images still need alt text is the thing a library view can
-                   tell you at a glance; the link below is to where it is edited. #}
-                {% if item and file.filemime is starting_with("image/") %}
-                {% if item.alt is undefined %}
-                <div class="media-card__alt media-card__alt--missing">{{ t(s="No alt text") }}</div>
-                {% elif item.alt == "" %}
-                <div class="media-card__alt">{{ t(s="Decorative") }}</div>
-                {% else %}
-                <div class="media-card__alt">{{ item.alt | truncate(length=120) }}</div>
-                {% endif %}
-                {% endif %}
-            </div>
-        </a>
-        {% if item and item.editable %}
-        <a href="/item/{{ item.id }}/edit" class="media-card__edit">{{ t(s="Edit {title}", title=item.title) }}</a>
-        {% if item.translations %}<a href="{{ item.translations }}" class="media-card__edit">{{ t(s="Translate {title}", title=item.title) }}</a>{% endif %}
-        {% elif item %}
-        <span class="media-card__edit">{{ item.title }}</span>
-        {% endif %}
-    </li>
-    {% endfor %}
-</ul>
-
-{{ list::pager(list=list, action="/admin/media", label=t(s="Pages of media")) }}
-{% elif list.filtered %}
-{{ list::empty(message=t(s="No media matches this filter."), add_url="/admin/media", add_label=t(s="Clear filter")) }}
-{% else %}
-{{ list::empty(message=t(s="No media files found.")) }}
-{% endif %}
+<div class="media-library">
+{{ media::library(library=library) }}
+</div>
 {% endblock content %}
