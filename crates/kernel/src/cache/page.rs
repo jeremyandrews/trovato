@@ -337,6 +337,9 @@ impl PageCache {
 }
 
 /// What [`PageCache::read`] found.
+// Returned once per lookup and moved straight into `check`; boxing the found
+// entry would add an allocation to every lookup that finds one.
+#[allow(clippy::large_enum_variant)]
 pub enum Read<'a> {
     /// No usable entry, as [`Lookup::Miss`].
     Miss {
