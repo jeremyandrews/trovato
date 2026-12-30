@@ -21,13 +21,13 @@
 //! does not verify is passed straight to the handler, which refuses it as it
 //! always did, so the page only ever repeats words this site's own form wrote.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 

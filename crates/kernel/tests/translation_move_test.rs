@@ -708,6 +708,76 @@ fn what_cannot_be_an_item_stops_the_move() {
     });
 }
 
+/// The query and the script of `UPGRADING.md` run on the tables of 0.107, the
+/// release they are for: its items have no kind, and its publishes keep no undo
+/// record.
+#[test]
+fn the_check_and_the_repair_run_on_the_last_release() {
+    run_test(async {
+        let db = ScratchDb::create("bg167_last_release").await;
+        let pool = db.pool();
+        migrate_to_before(pool, "item_kinds").await;
+        let later: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' \
+             AND (table_name, column_name) IN (('item', 'kind'), ('stage_publish', 'undo'))",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(later, 0, "the tables of 0.107");
+        seed(pool).await;
+        let listed = async || -> Vec<String> {
+            let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(the_query()))
+                .fetch_all(pool)
+                .await
+                .expect("the query of UPGRADING.md");
+            rows.sort();
+            rows
+        };
+        assert_eq!(listed().await, Vec::<String>::new(), "nothing is wrong yet");
+        sqlx::raw_sql(
+            "UPDATE item_translation SET title = repeat('à', 256) WHERE title = 'Casa 1'; \
+             UPDATE item SET language = 'fr' WHERE title = 'House 3'; \
+             INSERT INTO stage_retired_copy_translation \
+                 (copy_id, original_id, stage_id, language, title, fields, created, changed) \
+             SELECT '03000000-0000-0000-0000-000000000002', id, stage_id, 'it', repeat('x', 300), \
+                    '{}', 1, 1 FROM item WHERE title = 'House 1'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let wrong = [
+            format!("retired stage copy {} it", item(1)),
+            format!("translation {} it", item(1)),
+            format!("translation {} fr", item(3)),
+        ];
+        assert_eq!(listed().await, wrong);
+
+        let script = std::fs::read_to_string(common::project_root().join(SCRIPT)).unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+            .execute(pool)
+            .await
+            .expect(SCRIPT);
+        assert_eq!(listed().await, Vec::<String>::new(), "repaired");
+        let aside: Vec<(String, i32)> = sqlx::query_as(
+            "SELECT why, length(title) FROM translation_set_aside ORDER BY why, length(title)",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let aside: Vec<_> = aside.iter().map(|(why, n)| (why.as_str(), *n)).collect();
+        assert_eq!(
+            aside,
+            [
+                ("in the language of the item", 8),
+                ("its title was cut", 256),
+                ("its title was cut", 300),
+            ],
+            "every word is kept"
+        );
+    });
+}
+
 /// The words of undo records, by the query `UPGRADING.md` gives to save them
 /// before a record is pruned.
 async fn kept_words(pool: &PgPool) -> Vec<String> {

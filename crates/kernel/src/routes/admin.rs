@@ -1,10 +1,10 @@
 //! Core admin routes: dashboard, stage management, file management,
 //! comment moderation, and AJAX callbacks.
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
@@ -1637,7 +1637,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/content/files/{id}", get(file_details))
         .route(
             "/admin/content/files/{id}/delete",
-            get(delete_file_form).post(delete_file),
+            get(delete_file_form).post(delete_file.erased()),
         )
         // Content type and search configuration management
         .merge(super::admin_content_type::router())
@@ -1727,11 +1727,11 @@ pub fn comment_admin_router() -> Router<AppState> {
         .route("/admin/content/comments/{id}/spam", post(mark_comment_spam))
         .route(
             "/admin/content/comments/settings",
-            get(comment_settings_page).post(save_comment_settings),
+            get(comment_settings_page).post(save_comment_settings.erased()),
         )
         .route(
             "/admin/content/comments/{id}/delete",
-            get(delete_comment_form).post(delete_comment_admin),
+            get(delete_comment_form).post(delete_comment_admin.erased()),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }

@@ -183,17 +183,20 @@ fn the_add_content_chooser_lists_the_types_one_may_create() {
     run_test(async {
         let app = shared_app().await;
         // A second type, so the chooser has one to leave out whatever ran
-        // before this test.
+        // before this test. Its own, so no other process removes it.
+        let other = format!("b156o_{}", &Uuid::now_v7().simple().to_string()[20..]);
         sqlx::query(
             "INSERT INTO item_type (type, label, description, plugin) \
-             VALUES ('b156_other', 'Other', '', 'core') ON CONFLICT (type) DO NOTHING",
+             VALUES ($1, 'Other', '', 'core')",
         )
+        .bind(&other)
         .execute(&app.db)
         .await
         .expect("seed a second content type");
         let (db, state) = (app.db.clone(), app.state.clone());
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = 'b156_other'")
+            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(&other)
                 .execute(&db)
                 .await;
             let _ = state.content_types().reload_from_db().await;

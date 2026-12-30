@@ -61,6 +61,17 @@ pub async fn render(
     form: Form,
     errors: &[ValidationError],
 ) -> Result<String, Response> {
+    crate::shallow::shallow(render_boxed(state, session, user, form, errors)).await
+}
+
+/// `render`'s body, boxed by it (`crate::shallow`).
+async fn render_boxed(
+    state: &AppState,
+    session: &Session,
+    user: &User,
+    form: Form,
+    errors: &[ValidationError],
+) -> Result<String, Response> {
     let viewer = super::helpers::user_context_for(state, user).await;
     // The form templates' own words (a select's "- Select -", "Add
     // another") in the viewer's admin language: every form here is an
@@ -229,6 +240,21 @@ pub fn refused(errors: &[ValidationError]) -> Response {
 /// [`render_as`] built it. On success it returns the saved form state, which
 /// the caller hands to `FormService::submitted` once the submission is saved.
 pub async fn check_as(
+    state: &AppState,
+    session: &Session,
+    viewer: &UserContext,
+    posted: &PostedForm,
+    form_id: &str,
+    extra: Vec<ValidationError>,
+) -> Result<FormState, Result<Vec<ValidationError>, Response>> {
+    crate::shallow::shallow(check_as_boxed(
+        state, session, viewer, posted, form_id, extra,
+    ))
+    .await
+}
+
+/// `check_as`'s body, boxed by it (`crate::shallow`).
+async fn check_as_boxed(
     state: &AppState,
     session: &Session,
     viewer: &UserContext,

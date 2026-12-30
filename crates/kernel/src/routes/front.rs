@@ -22,13 +22,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::routes::routing::get;
 use axum::{
     Extension, Router,
     body::Body,
     extract::{Request, State},
     http::{Method, StatusCode, Uri},
     response::{Html, IntoResponse, Response},
-    routing::get,
 };
 use serde::Deserialize;
 use tower::ServiceExt;

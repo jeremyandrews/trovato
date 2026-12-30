@@ -57,9 +57,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Build the Scolta search API router.
 pub fn api() -> super::api::ApiRoutes {
     use super::api::doc;
+    use crate::routes::routing::post;
     use axum::extract::DefaultBodyLimit;
     use axum::http::Method;
-    use axum::routing::post;
 
     super::api::ApiRoutes::new("search")
         .route(

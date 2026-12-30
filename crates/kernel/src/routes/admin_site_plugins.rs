@@ -16,9 +16,9 @@
 //! network host and on a single site every route answers the not found page.
 //! See `docs/design/hosted-tenancy.md`, "Plugins per site".
 
+use crate::routes::routing::{get, post};
 use axum::extract::State;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;

@@ -101,6 +101,7 @@ pub mod plugin_admin;
 pub mod plugin_api;
 pub mod recovery;
 pub mod route_metadata;
+pub(crate) mod routing;
 pub mod search;
 pub mod sessions;
 pub mod sign_in;

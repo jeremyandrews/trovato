@@ -8,10 +8,10 @@
 use std::collections::HashSet;
 
 use super::flash;
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 use uuid::Uuid;
@@ -98,7 +98,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/content/{id}/translate", get(translation_list))
         .route(
             "/admin/content/{id}/translate/{lang}",
-            get(translation_edit).post(translation_save),
+            get(translation_edit).post(translation_save.erased()),
         )
         .route(
             "/admin/content/{id}/translate/{lang}/delete",
@@ -122,7 +122,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/admin/content/{id}/translate/{lang}/delete-for-good",
-            get(delete_for_good_page).post(delete_for_good),
+            get(delete_for_good_page).post(delete_for_good.erased()),
         )
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))
 }

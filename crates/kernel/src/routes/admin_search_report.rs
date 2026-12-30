@@ -5,10 +5,10 @@
 //! sentiment counts, read from the two daily analytics tables. Each list is one
 //! aggregate query, over the request's site's rows only in `host` mode.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::Response;
-use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use sqlx::AssertSqlSafe;
 use tower_sessions::Session;
