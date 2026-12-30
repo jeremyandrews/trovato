@@ -2416,6 +2416,37 @@
     }
 
     /* Media. */
+    .media-library__choices {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: var(--space-2) var(--space-5);
+        margin-block-end: var(--space-4);
+    }
+
+    .media-library__choice ul {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-1) var(--space-4);
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    .media-library__choice a {
+        display: inline-flex;
+        align-items: center;
+        min-block-size: var(--target);
+        border-block-end: 3px solid transparent;
+        color: var(--text);
+    }
+
+    .media-library__choice a[aria-current] {
+        border-block-end-color: var(--current-marker);
+        font-weight: 700;
+        text-decoration: none;
+    }
+
     .media-grid {
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(min(100%, 12rem), 1fr));
@@ -2462,6 +2493,10 @@
 
     .media-card__alt--missing {
         color: var(--danger);
+    }
+
+    .media-card__state {
+        margin-block-start: var(--space-1);
     }
 
     /* Revisions and diffs: added and removed are words and marks, not only
@@ -2565,7 +2600,8 @@
     @media (forced-colors: active) {
         .admin-nav__link[aria-current="page"],
         .admin-tabs__link[aria-current="page"],
-        .local-tasks__link[aria-current="page"] {
+        .local-tasks__link[aria-current="page"],
+        .media-library__choice a[aria-current] {
             outline: 2px solid CanvasText;
             outline-offset: -2px;
         }
@@ -2709,26 +2745,6 @@
         max-inline-size: 100%;
         max-block-size: 25rem;
         border-radius: var(--radius);
-    }
-
-    /* Media library: the file is one link, its media item's form the other. */
-    .media-card__link {
-        display: block;
-        color: inherit;
-        text-decoration: none;
-    }
-
-    .media-card__link:hover .media-card__name,
-    .media-card__link:focus-visible .media-card__name {
-        text-decoration: underline;
-    }
-
-    .media-card__edit {
-        display: block;
-        padding: var(--space-2) var(--space-3);
-        border-block-start: 1px solid var(--border);
-        font-size: var(--step--1);
-        overflow-wrap: anywhere;
     }
 
     .media-card__preview--icon {
