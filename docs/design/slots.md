@@ -156,7 +156,23 @@ them would put untrusted code on the security path or on every request.
 6. Name the host interfaces a provider must not declare.
 7. Document the setting in `.env.example`, `INSTALL.md` and the deployment page.
 8. Ship one example plugin and a page for it, and add it to
-   `scripts/ci-build-plugins.sh`.
+   `scripts/ci-build-plugins.sh`. When the vendor plugin comes in a later
+   change, ship a `plugins/test_*` fixture provider now (with
+   `default_enabled = false`, added to the workspace members and to
+   `scripts/ci-build-plugins.sh`), so the contract suite has a plugin to run
+   against.
+9. A provider that reads its own settings (a site key, an endpoint) does so
+   through the `variables` host interface, so dispatch it with a
+   `RequestState` that carries the tap services
+   (`RequestState::new(user, state.tap_services().clone())`); one built with no
+   services cannot read them. A slot that caches what a provider answers drops
+   the cache where `site_config` is written (`site_config::bump_for_key`).
+10. A slot whose provider loads anything into the page (a script, a frame)
+    never writes markup the plugin gave it: the provider describes the element
+    as data, the kernel validates it and renders it from its own template. Its
+    origins join the policy once at startup through
+    `SecurityHeaders::with_sources`, and only bare `https` origins; the human
+    check slot is the model.
 
 ## The mail slot, as the worked example
 
@@ -392,13 +408,96 @@ operator's alone and the default sends nothing. Bytes are not logged. A `hash`
 provider receives the hash, the size, the type and the name. There is no
 rescanning of stored files and no quarantine.
 
+## The human check slot
+
+`form.human_check`, mode `one`, setting `SLOT_FORM_HUMAN_CHECK` (`builtin` by
+default), tap `tap_slot_form_human_check`. The built in provider describes
+nothing and passes everything: with it no form changes, and the policy is byte
+for byte what it was.
+
+**Which forms.** A form is marked when its id is in
+`services::human_check::DEFAULT_FORMS` (`comment_form`, `user_register`,
+`user_password_reset_request`, `trovato_contact_message`), or, when the
+operator sets `HUMAN_CHECK_FORMS` (comma separated form ids), in that list
+instead. Only an anonymous viewer is challenged; a signed in viewer never is.
+Sign in (`user_login`) is left out by default: its lockout already limits
+guessing, and a check there would stand in front of everyone signing in. An
+operator who wants it adds it to `HUMAN_CHECK_FORMS`. Anonymous visitors cannot
+comment on this kernel today, so `comment_form` is on the list for the day they
+can, and is never challenged now.
+
+**The contract.** One tap, a JSON request with `"v": 1` and an `op`; the SDK
+types are `HumanCheckRequest`, `HumanCheckDescription` and `HumanCheckVerdict`.
+
+- `{"v":1,"op":"describe"}` answers `{"script", "element": {"tag",
+  "attributes"}, "token_field", "csp": {"script_src", "frame_src",
+  "connect_src"}}`.
+- `{"v":1,"op":"verify","token","client_address","form_id"}` answers
+  `{"result": "pass" | "fail" | "error", "message"}`.
+
+**The description rules** (`services::human_check::validate`). `script` is one
+`https` URL with a host and no user. `element.tag` is `div`, and its attributes
+are `class` and `data-*` (lowercase letters, digits and dashes) only, at most
+16, each value at most 512 bytes with no control character. `token_field` is 1
+to 64 of `[A-Za-z0-9_-]` and does not start with `_`, the kernel's own fields.
+Every CSP source is a bare `https://host[:port]` origin: never
+`'unsafe-inline'`, a wildcard, a scheme alone or a path; at most 8 a directive.
+A description that breaks any rule is refused whole, logged, and the form fails
+closed: it shows "The human check is not available right now" where the widget
+would be, and refuses every anonymous submission.
+
+**Rendering.** `FormService::build` adds the widget after every
+`tap_form_alter` has run, so no alteration can remove or change it, and takes
+out first any human check element a plugin put on a form. It is a kernel
+element (`ElementType::HumanCheck`), weighted just above the form's first
+button, rendered by `templates/form/human_check.html`: the validated `div` and
+one `<script src=... async defer>`. The script is not one of the pinned
+libraries of `form::assets`, and carries no integrity hash, because a challenge
+vendor changes it without notice. No inline script, style or handler. The
+description is cached per site for 60 seconds; saving a plugin variable drops
+the cache on that server at once (`site_config::bump_for_key`, the one place
+every `site_config` write passes), and another server sees it when its copy
+expires.
+
+**Verification and the failure rule** (`HumanCheck::verify`). For a marked
+form and an anonymous viewer, `FormService::process` reads the token by
+`token_field` from the raw posted form (the provider's script adds that field
+in the browser, so it is never a rendered input) and asks `verify` once per
+submission, after the CSRF token and the saved form state and before
+`tap_form_validate` and any submit handler. Every route that takes such a form
+goes through `process`, directly or through `admin_form::check_as`. The JSON
+requests that stand for a marked form (`/user/register/json`, the JSON
+password reset request, `/user/login/json` when `user_login` is marked) ask the
+same check through `FormService::human_check_values`, with the token in the
+body under `token_field`. Only `pass` lets the submission go on. A missing or
+empty token is refused with "Complete the human check before sending the
+form."; `fail` with the provider's message, at most 200 characters, control
+characters dropped and escaped by the template; everything else (`error`, a
+refused description, a trap, a timeout, an unreadable answer) with "The human
+check could not be completed. Please try again." The refusal is shown beside
+the widget and no plugin hears of the submission. The slot is `one`, so nothing
+falls over.
+
+**The policy.** At startup, after the plugins load and the choice is resolved,
+the kernel asks the provider to `describe` once and adds its validated sources
+to `script-src`, `frame-src` (created as `'self'` plus them, since the default
+policy has none) and `connect-src` of the resolved `SecurityHeaders`, through
+`SecurityHeaders::with_sources`, the one function any later kernel feature that
+adds sources calls too. A provider whose sources change needs a restart. A
+description refused at startup adds nothing.
+
+**Forbidden host interfaces:** `db` and `mail`. A provider is handed a token
+and answers a verdict; it reaches its vendor over `http`.
+
+The fixture provider is `plugins/test_human_check`, which verifies against a
+mock on `127.0.0.1`; the suite is `crates/kernel/tests/human_check_slot_test.rs`.
+
 ## Planned slots
 
 Next:
 
 - `comment.verdict` (`all`): every listed provider scores a comment and the slot
   folds the verdicts.
-- `form.human_check` (`one`): the check a form shows and verifies.
 
 Candidates, none built yet:
 
