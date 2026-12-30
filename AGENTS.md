@@ -210,7 +210,7 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   - `trovato references`: `rebuild`
   - `trovato search`: `rebuild`
   - `trovato serve`
-  - `trovato site`: `create`, `disable`, `domain`, `enable`, `item`, `limits`, `member`, `plugin`, `role`, `static`
+  - `trovato site`: `adopt-template`, `catalogue`, `create`, `disable`, `domain`, `enable`, `item`, `limits`, `member`, `plugin`, `role`, `static`
   - `trovato stage`: `discard`, `list`, `prune-publishes`, `publish`, `publishes`, `review`, `undo`
   - `trovato theme`: `offer`, `set`
   - `trovato user`: `create`, `replay-erasures`, `reset-password`, `reset-second-factor`, `role-add`, `role-remove`, `roles`, `unlock`

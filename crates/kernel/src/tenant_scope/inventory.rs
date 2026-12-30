@@ -245,6 +245,14 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // What the kernel and the plugins ship, by owner, kind, id and hash (S4).
+    TableEntry {
+        name: "catalogue_definition",
+        kind: TableKind::Operator,
+        export: ExportKey::None,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "category",
         kind: TableKind::Both,
@@ -1021,6 +1029,14 @@ pub const TABLES: &[TableEntry] = &[
         violation: None,
         lists: Lists::NONE,
     },
+    // Where a site's copy of a network template came from (S4).
+    TableEntry {
+        name: "template_origin",
+        kind: TableKind::Site,
+        export: ExportKey::OwnTenantId,
+        violation: None,
+        lists: Lists::NONE,
+    },
     TableEntry {
         name: "tenant",
         kind: TableKind::Site,
@@ -1308,6 +1324,7 @@ pub const EXPORT_ORDER: &[&str] = &[
     "redirect",
     "roles",
     "role_permissions",
+    "template_origin",
     "scheduled_timer",
     "search_chunk",
     "search_daily",
@@ -1758,10 +1775,11 @@ mod tests {
         // went with BG15 part 6b, and `comment`, a view since, with BG11 part 9;
         // `tile_placement` (BG15 part 14) is a site table, `tile` went with
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
-        // `item_translation` is a view since BG167.
-        assert_eq!(count(TableKind::Site), 90);
+        // `item_translation` is a view since BG167. S4 added `template_origin`
+        // (site) and `catalogue_definition` (operator).
+        assert_eq!(count(TableKind::Site), 91);
         assert_eq!(count(TableKind::Both), 22);
-        assert_eq!(count(TableKind::Operator), 20);
+        assert_eq!(count(TableKind::Operator), 21);
         assert_eq!(count(TableKind::Fixture), 10);
     }
 }
