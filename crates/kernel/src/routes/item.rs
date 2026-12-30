@@ -2008,8 +2008,11 @@ async fn create_item(
         "moderation_state": request.moderation_state,
         "comment_mode": request.comment_mode,
         "retention_days": retention,
+        // The address, written with the item; none (or an empty box) leaves
+        // the type's automatic one.
+        "url_alias": request.url_alias,
     });
-    let item = super::web_tool::run_for(
+    let saved = super::web_tool::run_for(
         &state,
         user.id,
         token.as_ref().map(|t| &t.0),
@@ -2017,16 +2020,37 @@ async fn create_item(
         created,
     )
     .await
-    .map_err(|e| super::web_tool::app_error(&e))
-    .and_then(|output| {
-        super::web_tool::item_of(output).map_err(|e| super::web_tool::app_error(&e))
-    })?;
+    .and_then(super::web_tool::item_of);
+    let item = match saved {
+        Ok(item) => item,
+        // A value refused (an address another item holds, a field's check)
+        // comes back on the form, beside the field it names; a write gate
+        // stays the 403 it is on every write.
+        Err(e) => {
+            if let (Some(posted), true, Some(errors)) = (
+                request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
+                super::web_tool::form_errors(&e),
+            ) {
+                return item_form_page(
+                    &state,
+                    &session,
+                    &user,
+                    &content_type,
+                    None,
+                    Some(posted),
+                    &errors,
+                    None,
+                )
+                .await;
+            }
+            return Err(super::web_tool::app_error(&e));
+        }
+    };
 
     if let Some(posted) = request.posted.as_ref() {
         super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
     }
-    super::item_form::apply_url_alias(&state, &item, request.url_alias.as_deref(), true, false)
-        .await;
 
     if let (Some(form_state), Some(posted)) = (form_state, request.posted.as_ref()) {
         state
@@ -2318,7 +2342,6 @@ async fn update_item(
         .await
         .map_err(|e| AppError::internal_ctx(e, "load item"))?
         .ok_or_else(|| AppError::not_found_id("item", id))?;
-    let row_stage = stored.stage_id;
 
     // A form body is built over the stored fields, so it needs the item and its
     // type; a JSON body is sent as is. The edit decision comes before the form
@@ -2380,9 +2403,6 @@ async fn update_item(
         return Err(refusal);
     }
 
-    // Naming the stage the item is already on is no move (the service clears
-    // it), so it does not make a stage save a Live one here either.
-    let moves = stage_id.is_some_and(|to| to != row_stage);
     // The retention window is on the item row, so a stage's own edit of a Live
     // item leaves it: the tool refuses a different one from a stage. An empty
     // box clears it, which the tool spells 0.
@@ -2402,6 +2422,9 @@ async fn update_item(
         "moderation_state": request.moderation_state,
         "comment_mode": request.comment_mode,
         "retention_days": requested_retention.map(|days| days.unwrap_or(0)),
+        // The address, on the stage only for a save in one: an empty box
+        // removes it there, and Live's stays until the stage is published.
+        "url_alias": request.url_alias,
     });
     match super::web_tool::run_for(
         &state,
@@ -2415,21 +2438,6 @@ async fn update_item(
     {
         Ok(item) => {
             release_edit_lock(&state, &user, id).await;
-            // A stage revision's item carries the stage, so the alias and a
-            // new menu link are written on the stage, never on Live.
-            let staged_revision = stage.is_some()
-                && !moves
-                && Some(row_stage) != stage
-                && Some(item.stage_id) == stage;
-            super::item_form::apply_url_alias(
-                &state,
-                &item,
-                request.url_alias.as_deref(),
-                false,
-                staged_revision,
-            )
-            .await;
-
             if let Some(posted) = request.posted.as_ref() {
                 super::item_form::apply_menu(&state, &session, &user, &item, posted).await;
             }
@@ -2487,7 +2495,30 @@ async fn update_item(
                 Err(AppError::not_found_id("item", id))
             }
         }
-        Err(e) => Err(super::web_tool::app_error(&e)),
+        Err(e) => {
+            // A value refused (an address another item holds, a field's
+            // check) comes back on the form, beside the field it names; a
+            // write gate stays the 403 it is on every write.
+            if let (Some(posted), true, Some(errors), Some(content_type)) = (
+                request.posted.as_ref(),
+                matches!(e, crate::tools::ToolError::InvalidInput { .. }),
+                super::web_tool::form_errors(&e),
+                state.content_types().get(&stored.item_type),
+            ) {
+                return item_form_page(
+                    &state,
+                    &session,
+                    &user,
+                    &content_type,
+                    Some(&stored),
+                    Some(posted),
+                    &errors,
+                    None,
+                )
+                .await;
+            }
+            Err(super::web_tool::app_error(&e))
+        }
     }
 }
 
