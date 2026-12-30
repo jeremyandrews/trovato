@@ -41,7 +41,7 @@ const KINDS: &[Kind] = &[Kind {
               for every type a site reads select from `item_types_of(tenant)`. In Rust use \
               `ItemType::find_by_type`, `ItemType::list` or the registry (`content_types()`), \
               and change a type through `ItemType::open_for_write`.",
-    since: "20270102014455",
+    since: "20270102030608",
     allowed: &[
         (
             "crates/kernel/src/models/item_type.rs",
