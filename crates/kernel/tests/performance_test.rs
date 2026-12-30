@@ -76,10 +76,88 @@ fn front_page() {
             "front",
             &[Visitor::Anonymous, Visitor::User],
             "/",
-            &["Post 1:"],
+            // With the site's own menu links in its navigation.
+            &[&["Post 1:"][..], &common::perf::MENU_TITLES].concat(),
             &[],
         )
         .await;
+    });
+}
+
+/// The front page in a second language, with a menu whose links lead to a
+/// translated post, a page of the site and a page elsewhere: cold, the menu
+/// costs a third statement, the one that reads the linked posts' titles in the
+/// language, and warm it costs none.
+///
+/// Holds the site alone while the post is translated, as
+/// [`page_with_media_references`] does, and the revisions
+/// [`the_generated_site_is_what_was_asked_for`] counts.
+#[test]
+fn front_page_in_a_second_language() {
+    run_test(async {
+        const PLUGIN: &str = "trovato_content_translation";
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let post: uuid::Uuid = sqlx::query_scalar(common::perf::LINKED_POST)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let alone = site.alone().await;
+        // Undone below, and here should the setup itself fail.
+        let undo = move || async move {
+            sqlx::query("DELETE FROM item WHERE host_id = $1 AND kind = 8")
+                .bind(post)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(PLUGIN)
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.set_plugin_enabled(PLUGIN, false);
+            app.state.clear_local_caches().await;
+        };
+        common::defer_cleanup(undo);
+        common::ensure_translation_table(app);
+        app.ensure_plugin_enabled(PLUGIN).await;
+        // The site has Italian: every site of these tests does.
+        app.state
+            .items()
+            .translate(
+                post,
+                "it",
+                "Articolo collegato",
+                &serde_json::json!({}),
+                &admin,
+            )
+            .await
+            .unwrap();
+
+        let mut visits = Vec::new();
+        for caches in BOTH {
+            let visit = alone.visit("front_italian", Visitor::Anonymous, caches, "/it");
+            visits.push(visit.await);
+        }
+        undo().await;
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        // The menu is drawn, its translated post at its Italian address.
+        let address = format!("/it{}", common::perf::LINKED_ADDRESS);
+        for visit in &visits {
+            assert_eq!(visit.status, 200, "{}", visit.key);
+            let body = visit.body.replace("&#x2F;", "/");
+            for wanted in [&common::perf::MENU_TITLES[..], &[address.as_str()]].concat() {
+                assert!(body.contains(wanted), "{}: {wanted}: {body}", visit.key);
+            }
+            check(visit);
+        }
     });
 }
 
@@ -606,8 +684,9 @@ fn pages_with_media_fields() {
 /// a `File` field and a tile, and a gather of such items with the tile beside it,
 /// each with everything translated, run in Italian what they run in English, and
 /// besides only what any page in another language ran before: the lookup of the
-/// address behind `/it`, and on an item page the item's own words. No count is
-/// recorded: the two languages are held to each other.
+/// address behind `/it`, on an item page the item's own words, and on a cold page
+/// the titles of the items its menu links to. No count is recorded: the two
+/// languages are held to each other.
 ///
 /// Holds the site alone while it translates, as
 /// [`page_with_media_references`] does.
@@ -624,6 +703,9 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
         const OWN_WORDS: &str = "select host_id as item_id, language, title";
         /// The statement that looks up the address after the language.
         const ADDRESS: &str = "from url_alias";
+        /// The statement that reads the titles of the menu's linked items in one
+        /// language, when the menus are not in the cache.
+        const MENU_WORDS: &str = "select i.id, t.title, i.title from item t";
         let _rows = COMMENT_ROWS.lock().await;
         let site = shared_site();
         let app = &site.app;
@@ -850,12 +932,14 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
                 let of = counts.statements.values().filter(|s| s.sql.contains(part));
                 of.map(|s| s.count).sum()
             };
-            let known: &[&str] = if path.starts_with("/item/") {
-                &[OWN_WORDS, ADDRESS]
-            } else {
-                &[ADDRESS]
-            };
-            for part in known {
+            let mut known = vec![ADDRESS];
+            if path.starts_with("/item/") {
+                known.push(OWN_WORDS);
+            }
+            if both[1].key.ends_with(".cold") {
+                known.push(MENU_WORDS);
+            }
+            for part in &known {
                 assert_eq!(
                     times(italian, part),
                     times(english, part) + 1,

@@ -367,6 +367,63 @@ pub fn site_options() -> trovato_kernel::generate::GenerateOptions {
     }
 }
 
+/// The post the site's menu links to, the oldest: no page the tests measure is
+/// its own, and its address is [`LINKED_ADDRESS`].
+pub const LINKED_POST: &str = "SELECT md5('1:item:40')::uuid";
+
+/// The address of [`LINKED_POST`].
+pub const LINKED_ADDRESS: &str = "/perf-linked-post";
+
+/// The titles of the site's menu links: a post by its address, a page of the
+/// site under it, and a page elsewhere.
+pub const MENU_TITLES: [&str; 3] = ["Perf linked post", "Perf search", "Perf elsewhere"];
+
+/// Put three links in the `main` menu, which every page draws: without one a
+/// cold page never resolves a link's address, and that statement was in no
+/// recorded count.
+///
+/// Written here and not by `trovato generate`, whose `--menu-links` go to a
+/// store no page reads yet.
+async fn seed_menu(db: &sqlx::PgPool) {
+    use trovato_kernel::models::{CreateMenuLink, CreateUrlAlias, MenuLink, UrlAlias};
+
+    let post: uuid::Uuid = sqlx::query_scalar(LINKED_POST)
+        .fetch_one(db)
+        .await
+        .expect("the oldest post's id");
+    UrlAlias::create(
+        db,
+        CreateUrlAlias {
+            source: format!("/item/{post}"),
+            alias: LINKED_ADDRESS.to_string(),
+            language: Some("en".to_string()),
+            stage_id: None,
+        },
+    )
+    .await
+    .expect("give the oldest post an address");
+    let [linked, search, elsewhere] = MENU_TITLES;
+    let link = async |title: &str, path: &str, parent_id, weight| {
+        let input = CreateMenuLink {
+            menu_name: Some("main".to_string()),
+            path: path.to_string(),
+            title: title.to_string(),
+            parent_id,
+            weight: Some(weight),
+            hidden: None,
+            plugin: None,
+            stage_id: None,
+        };
+        MenuLink::create(db, input)
+            .await
+            .expect("seed a menu link")
+            .id
+    };
+    let top = link(linked, LINKED_ADDRESS, None, 0).await;
+    link(search, "/search", Some(top), 0).await;
+    link(elsewhere, "https://example.org/", None, 1).await;
+}
+
 /// A directory holding links to the [`SITE_PLUGINS`] directories only.
 fn site_plugins_dir() -> std::path::PathBuf {
     // A place under `target/`, one per process and replaced each run:
@@ -458,6 +515,7 @@ impl PerfSite {
             .save(&app.db)
             .await
             .expect("open registration");
+        seed_menu(&app.db).await;
         // The generator wrote site settings the app had already read.
         app.state.clear_local_caches().await;
 
