@@ -1,0 +1,1357 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Each site has its own audit trail (BG57s26).
+//!
+//! What is done on a site, whether by a person, a tool, the assistant or a
+//! job, is on that site's `/admin/reports/audit` and `/admin/reports/tools`,
+//! on the operator's, and on no other site's, whichever way it is asked for.
+//! A row that names no site is the operator's alone, and a row a network
+//! administrator left on a site names nobody there.
+//!
+//! Requires Postgres + Redis. Each test makes its own sites and removes them
+//! with everything on them.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, defer_cleanup, extract_cookies, form_fields, run_test};
+use serde_json::{Value, json};
+use trovato_kernel::middleware::TenantResolution;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::models::{CreateUser, User};
+use trovato_kernel::plugin::{DbPolicy, PluginInfo};
+use trovato_kernel::services::audit::AuditActor;
+use trovato_kernel::services::{site_roles, tenant_service};
+use trovato_kernel::tenant_scope::{self, Scope};
+use trovato_kernel::tools::{self, Channel, Invoked, Mode, Principal, ToolError};
+use uuid::Uuid;
+
+const NETWORK_HOST: &str = "network.bg57s26-audit.invalid";
+const BASE_DOMAIN: &str = "bg57s26-audit.invalid";
+const PASSWORD: &str = "test-password-123";
+
+const PLUGIN: &str = "trovato_audit_log";
+const AUDIT: &str = "/admin/reports/audit";
+const TOOLS: &str = "/admin/reports/tools";
+/// The stock gather over the audit log, as the JSON API runs it.
+const API: &str = "/api/v1/query/audit_log_admin/execute";
+const PERMISSION: &str = "view site audit trail";
+/// What a site shows in place of a network administrator.
+const NETWORK_ADMIN: &str = "Network administrator";
+/// The end of the migration's file name; its number may change on a merge.
+const MIGRATION: &str = "_site_owner_audit_trail.sql";
+
+static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+/// A `host` mode app.
+fn app() -> &'static TestApp {
+    APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                TestApp::with_config(|config| {
+                    config.database_max_connections = 8;
+                    config.runtime.tenant_resolution = TenantResolution::Host;
+                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                    config.site_url = format!("https://{NETWORK_HOST}");
+                    config.runtime.site_url = format!("https://{NETWORK_HOST}");
+                })
+                .await
+            })
+        })
+        .join()
+        .expect("host mode test app init thread panicked")
+    })
+}
+
+/// The app with the audit log on.
+async fn ready() -> &'static TestApp {
+    common::ensure_plugin_tables(app(), PLUGIN);
+    app().ensure_plugin_enabled(PLUGIN).await;
+    app()
+}
+
+fn suffix() -> String {
+    Uuid::now_v7().simple().to_string()[16..].to_string()
+}
+
+fn scope_of(tenant: Uuid) -> Scope {
+    Scope {
+        tenant,
+        network_host: tenant == DEFAULT_TENANT_ID,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sites and accounts
+// ---------------------------------------------------------------------------
+
+struct Site {
+    host: String,
+    tenant: Uuid,
+    machine: String,
+    owner: Uuid,
+    /// The name of its owner's account, which no other site has.
+    owner_name: String,
+}
+
+/// Remove `tenant` with everything these tests leave on it when the test ends.
+fn removed_at_the_end(tenant: Uuid) {
+    let db = app().db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "DELETE FROM audit_log WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            "DELETE FROM tool_proposal WHERE tenant_id = $1",
+            "DELETE FROM security_audit_log WHERE actor_id IN (SELECT id FROM users WHERE tenant_id = $1)",
+            common::tiles::REMOVE_OF_SITE,
+            "DELETE FROM item WHERE tenant_id = $1",
+            "DELETE FROM user_tenant_role WHERE tenant_id = $1",
+            "DELETE FROM user_tenant WHERE tenant_id = $1",
+            "DELETE FROM users WHERE tenant_id = $1",
+            "DELETE FROM site_config WHERE tenant_id = $1",
+            "DELETE FROM roles WHERE tenant_id = $1",
+            "DELETE FROM tenant WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(tenant).execute(&db).await;
+        }
+        trovato_kernel::cache::generation::bump(
+            trovato_kernel::cache::generation::CacheKind::TenantDomains,
+        );
+    });
+}
+
+async fn seed_site(label: &str) -> Site {
+    let app = ready().await;
+    let machine = format!("{label}-{}", suffix());
+    let owner_name = format!("owner-{machine}");
+    let created = tenant_service::create_site_with_new_owner(
+        &app.db,
+        label,
+        &machine,
+        &owner_name,
+        &format!("{owner_name}@{BASE_DOMAIN}"),
+        Some(BASE_DOMAIN),
+        Some(NETWORK_HOST),
+        None,
+    )
+    .await
+    .expect("create site");
+    let tenant = created.tenant.id;
+    removed_at_the_end(tenant);
+    app.state
+        .tenant_domains()
+        .reload_from_db(&app.db)
+        .await
+        .expect("route the new site");
+    User::update_password(&app.db, created.owner_id, PASSWORD)
+        .await
+        .expect("set the owner's password");
+    Site {
+        host: created.primary_domain.expect("a primary domain"),
+        tenant,
+        machine,
+        owner: created.owner_id,
+        owner_name,
+    }
+}
+
+impl Site {
+    /// An account of this site holding `role`, with [`PASSWORD`]: its name and
+    /// id.
+    async fn person(&self, label: &str, role: &str) -> (String, Uuid) {
+        let name = format!("{label}-{}", self.machine);
+        let user = tenant_scope::scope(
+            scope_of(self.tenant),
+            User::create(
+                &app().db,
+                CreateUser {
+                    name: name.clone(),
+                    password: PASSWORD.to_string(),
+                    mail: format!("{name}@{BASE_DOMAIN}"),
+                    display_name: String::new(),
+                },
+            ),
+        )
+        .await
+        .expect("create the account");
+        site_roles::add_member(&app().db, &self.machine, &name, &[role])
+            .await
+            .expect("give the role");
+        (name, user.id)
+    }
+
+    async fn sign_in(&self) -> Browser {
+        Browser::sign_in(&self.host, &self.owner_name).await
+    }
+
+    /// `name` called here by `user` through `channel`.
+    async fn tool(
+        &self,
+        user: Uuid,
+        channel: Channel,
+        name: &str,
+        input: Value,
+    ) -> Result<Value, ToolError> {
+        tenant_scope::scope(
+            scope_of(self.tenant),
+            tools::invoke(
+                &app().state,
+                &Principal::session(user),
+                channel,
+                name,
+                input,
+                Mode::Execute,
+            ),
+        )
+        .await
+        .map(Invoked::into_value)
+    }
+
+    /// One audit row recorded here, as a write service records it in a
+    /// request of `user` from `ip`.
+    async fn record(&self, user: Option<Uuid>, ip: &str, entity_id: &str, details: Value) {
+        let actor = AuditActor {
+            user_id: user,
+            ip: ip.to_string(),
+            user_agent: String::new(),
+        };
+        tenant_scope::scope(
+            scope_of(self.tenant),
+            actor.scope(
+                app()
+                    .state
+                    .audit_trail()
+                    .record("update", "bg57s26", entity_id, None, details),
+            ),
+        )
+        .await;
+    }
+}
+
+/// An administrator of the network: its name, its address and its id.
+struct Admin {
+    name: String,
+    mail: String,
+    id: Uuid,
+}
+
+async fn network_admin() -> Admin {
+    let app = ready().await;
+    let name = common::username("bg57s26boss");
+    let mail = format!("{name}@{BASE_DOMAIN}");
+    app.create_test_admin(&name, PASSWORD, &mail).await;
+    let id = common::user_id_of(app, &name).await;
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM tool_invocation WHERE user_id = $1",
+            "DELETE FROM audit_log WHERE user_id = $1",
+            "DELETE FROM users WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&db).await;
+        }
+    });
+    Admin { name, mail, id }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+/// Somebody at a browser on one host.
+struct Browser {
+    host: String,
+    cookies: String,
+}
+
+impl Browser {
+    async fn sign_in(host: &str, name: &str) -> Self {
+        let ip = common::test_ip_for(name);
+        app().state.rate_limiter().reset("login", &ip).await.ok();
+        let response = app()
+            .request(
+                Request::post("/user/login/json")
+                    .header(header::HOST, host)
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", &ip)
+                    .body(Body::from(
+                        json!({ "username": name, "password": PASSWORD }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "sign {name} in on {host}"
+        );
+        Self {
+            host: host.to_string(),
+            cookies: extract_cookies(&response),
+        }
+    }
+
+    async fn send(
+        &self,
+        request: axum::http::request::Builder,
+        body: String,
+    ) -> (StatusCode, String) {
+        let response = app()
+            .request_with_cookies(
+                request
+                    .header(header::HOST, &self.host)
+                    .header("accept", "text/html")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &self.cookies,
+            )
+            .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("read body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, String) {
+        self.send(Request::get(path), String::new()).await
+    }
+
+    async fn page(&self, path: &str) -> String {
+        let (status, body) = self.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{} {path}: {body}", self.host);
+        body
+    }
+
+    /// The table of the report at `path`: its rows, without the filter form
+    /// above them, which repeats what was searched for. Empty when it says
+    /// that nothing was found.
+    async fn rows(&self, path: &str) -> String {
+        let html = self.page(path).await;
+        html.split_once("<tbody>")
+            .and_then(|(_, rest)| rest.split_once("</tbody>"))
+            .map(|(rows, _)| rows.to_string())
+            .unwrap_or_default()
+    }
+
+    /// How many rows the report at `path` lists.
+    async fn count(&self, path: &str) -> usize {
+        self.rows(path).await.matches("<tr>").count()
+    }
+}
+
+async fn cell<T>(sql: &'static str, bind: &str) -> Vec<T>
+where
+    T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + Unpin,
+    (T,): for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow>,
+{
+    sqlx::query_scalar(sql)
+        .bind(bind)
+        .fetch_all(&app().db)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// An audit row as the previous release writes one: no site named. Removed
+/// when the test ends.
+async fn older_audit(entity: (&str, &str), user: Option<Uuid>, ago: i64) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_log (id, action, entity_type, entity_id, user_id, ip_address, details, created) \
+         VALUES ($1, 'update', $2, $3, $4, '192.0.2.77', '{}', $5)",
+    )
+    .bind(id)
+    .bind(entity.0)
+    .bind(entity.1)
+    .bind(user)
+    .bind(chrono::Utc::now().timestamp() - ago)
+    .execute(&app().db)
+    .await
+    .expect("the previous release writes its row");
+    let db = app().db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM audit_log WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    id
+}
+
+/// A tool row as the previous release writes one. Removed when the test ends.
+async fn older_tool(user: Option<Uuid>, input: Value, outcome: &str, ago: i64) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO tool_invocation (id, created, tool, effect, channel, user_id, \
+         credential_kind, input, outcome, duration_ms) \
+         VALUES ($1, $2, 'item_update', 'write', 'api', $3, 'session', $4, $5, 1)",
+    )
+    .bind(id)
+    .bind(chrono::Utc::now().timestamp() - ago)
+    .bind(user)
+    .bind(input)
+    .bind(outcome)
+    .execute(&app().db)
+    .await
+    .expect("the previous release writes its row");
+    let db = app().db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM tool_invocation WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await;
+    });
+    id
+}
+
+// ---------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------
+
+/// What is done on a site is on its own two reports and the operator's, and
+/// on no other site's: by page, filter, search, API and direct address.
+#[test]
+fn what_is_done_on_a_site_shows_there_and_on_no_other_site() {
+    run_test(async {
+        let sites = [seed_site("bg57s26a").await, seed_site("bg57s26b").await];
+        let boss = network_admin().await;
+        let operator = Browser::sign_in(NETWORK_HOST, &boss.name).await;
+
+        // On each site: an item saved and deleted, a role added, a call that
+        // fails, one that is refused, one of the assistant's and a job's.
+        let mut marks = Vec::new();
+        for site in &sites {
+            let title = format!("Title of {}", site.machine);
+            let made = site
+                .tool(
+                    site.owner,
+                    Channel::Form,
+                    "item_create",
+                    json!({ "content_type": "page", "title": title, "fields": {} }),
+                )
+                .await
+                .expect("the owner creates an item");
+            let item = made["id"].as_str().expect("the item's id").to_string();
+            site.tool(
+                site.owner,
+                Channel::Form,
+                "item_delete",
+                json!({ "id": item }),
+            )
+            .await
+            .expect("the owner deletes it");
+            let role = format!("r{}", suffix());
+            let made = site
+                .tool(
+                    site.owner,
+                    Channel::Form,
+                    "role_create",
+                    json!({ "label": role, "machine_name": role }),
+                )
+                .await
+                .expect("the owner adds a role");
+            let role_id = made["id"].as_str().expect("the role's id").to_string();
+            let missing = Uuid::now_v7().to_string();
+            site.tool(
+                site.owner,
+                Channel::Form,
+                "item_delete",
+                json!({ "id": missing }),
+            )
+            .await
+            .expect_err("there is no such item");
+            let (author, author_id) = site.person("author", site_roles::AUTHOR).await;
+            site.tool(
+                author_id,
+                Channel::Api,
+                "role_create",
+                json!({ "label": "No", "machine_name": "no" }),
+            )
+            .await
+            .expect_err("an author adds no role");
+            site.tool(site.owner, Channel::Assistant, "role_list", json!({}))
+                .await
+                .expect("the assistant lists the roles");
+            let principal = Principal::session(site.owner);
+            tenant_scope::for_job(
+                Some(site.tenant),
+                tools::invoke(
+                    &app().state,
+                    &principal,
+                    Channel::SiteAi,
+                    "role_list",
+                    json!({}),
+                    Mode::Execute,
+                ),
+            )
+            .await
+            .expect("a job lists the roles");
+            marks.push((item, role_id, author));
+        }
+
+        for (n, site) in sites.iter().enumerate() {
+            let (item, role, author) = &marks[n];
+            let (other_item, other_role, other_author) = &marks[1 - n];
+            let other = &sites[1 - n];
+            let browser = site.sign_in().await;
+
+            // Its own rows, on the page and by every filter.
+            let audit = browser.rows(AUDIT).await;
+            for own in [item, role] {
+                assert!(audit.contains(own.as_str()), "{own} on its own site");
+                assert!(
+                    browser
+                        .rows(&format!("{AUDIT}?q={own}"))
+                        .await
+                        .contains(own.as_str())
+                );
+            }
+            assert!(audit.contains(&site.owner_name), "who did it: {audit}");
+            assert!(
+                browser
+                    .count(&format!("{AUDIT}?q={}", site.owner_name))
+                    .await
+                    >= 3,
+                "the item's two rows and the role's"
+            );
+            let api = browser.page(API).await;
+            assert!(api.contains(item.as_str()), "{api}");
+
+            let tools_page = browser.rows(TOOLS).await;
+            assert!(tools_page.contains(&site.owner_name) && tools_page.contains(author.as_str()));
+            for (filter, wanted) in [
+                ("tool=item_create", item.as_str()),
+                ("outcome=not_found", site.owner_name.as_str()),
+                ("outcome=forbidden", author.as_str()),
+                ("channel=assistant", site.owner_name.as_str()),
+                ("channel=site_ai", site.owner_name.as_str()),
+            ] {
+                let rows = browser.rows(&format!("{TOOLS}?{filter}")).await;
+                let wanted = if filter == "tool=item_create" {
+                    // Its input names the title: the id is made by the call.
+                    site.machine.as_str()
+                } else {
+                    wanted
+                };
+                assert!(rows.contains(wanted), "{filter}: {rows}");
+            }
+            assert_eq!(browser.count(&format!("{TOOLS}?q={author}")).await, 1);
+
+            // Nothing of the other's, whichever way it is asked for.
+            for path in [
+                AUDIT.to_string(),
+                format!("{AUDIT}?sort=user"),
+                format!("{AUDIT}?page=2"),
+                format!("{AUDIT}?q={other_item}"),
+                format!("{AUDIT}?q={other_role}"),
+                format!("{AUDIT}?q={}", other.owner_name),
+                format!("{AUDIT}?site={}", other.machine),
+                format!("{AUDIT}?site={}", other.tenant),
+                TOOLS.to_string(),
+                format!("{TOOLS}?q={other_author}"),
+                format!("{TOOLS}?q={}", other.owner_name),
+                format!("{TOOLS}?site={}", other.machine),
+                format!("{TOOLS}?outcome=forbidden"),
+                format!("{TOOLS}?page=2"),
+            ] {
+                let rows = browser.rows(&path).await;
+                for foreign in [
+                    other_item,
+                    other_role,
+                    other_author,
+                    &other.owner_name,
+                    &other.machine,
+                ] {
+                    assert!(!rows.contains(foreign.as_str()), "{path} shows {foreign}");
+                }
+            }
+            for foreign in [other_item, other_role] {
+                assert_eq!(browser.count(&format!("{AUDIT}?q={foreign}")).await, 0);
+                for path in [
+                    API.to_string(),
+                    format!("{API}?entity_type=item"),
+                    format!("{API}?page=2"),
+                    "/gather/audit_log_admin".to_string(),
+                ] {
+                    let (_, body) = browser.get(&path).await;
+                    assert!(!body.contains(foreign.as_str()), "{path} shows {foreign}");
+                }
+            }
+
+            // The operator has them too.
+            for own in [item, role] {
+                assert!(
+                    operator
+                        .rows(&format!("{AUDIT}?q={own}"))
+                        .await
+                        .contains(own.as_str())
+                );
+            }
+            assert_eq!(operator.count(&format!("{TOOLS}?q={author}")).await, 1);
+        }
+    });
+}
+
+/// The permission opens both reports on a site and nothing else does; every
+/// owner has it, of a new site and of one there already was.
+#[test]
+fn the_reports_ask_for_the_sites_own_permission() {
+    run_test(async {
+        let site = seed_site("bg57s26perm").await;
+        site.record(Some(site.owner), "192.0.2.1", "kept-entity", json!({}))
+            .await;
+        let (author, _) = site.person("author", site_roles::AUTHOR).await;
+        let author = Browser::sign_in(&site.host, &author).await;
+        site_roles::add_role(&app().db, &site.machine, "auditor", &[PERMISSION])
+            .await
+            .expect("a site role can hold it");
+        let (auditor, _) = site.person("auditor", "auditor").await;
+        let auditor = Browser::sign_in(&site.host, &auditor).await;
+        let owner = site.sign_in().await;
+        for path in [AUDIT, TOOLS, API] {
+            let (status, body) = author.get(path).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "an author at {path}");
+            assert!(!body.contains("kept-entity"));
+            let nobody = Browser {
+                host: site.host.clone(),
+                cookies: String::new(),
+            };
+            let (status, body) = nobody.get(path).await;
+            assert!(!status.is_success(), "a visitor at {path}: {status}");
+            assert!(!body.contains("kept-entity"));
+            for browser in [&auditor, &owner] {
+                browser.page(path).await;
+            }
+        }
+        assert!(auditor.rows(AUDIT).await.contains("kept-entity"));
+
+        // Both are in the owner's menu and not in the author's.
+        for (browser, listed) in [(&owner, true), (&author, false)] {
+            let (_, home) = browser.get("/admin/reports/overview").await;
+            for path in [AUDIT, TOOLS] {
+                assert_eq!(home.contains(&format!("href=\"{path}\"")), listed, "{path}");
+            }
+        }
+
+        // No site role holds the operator's own permission.
+        assert!(
+            site_roles::add_role(&app().db, &site.machine, "spy", &["view audit log"])
+                .await
+                .is_err()
+        );
+        let holders: Vec<String> = sqlx::query_scalar(
+            "SELECT r.machine_name FROM roles r JOIN role_permissions p ON p.role_id = r.id \
+             WHERE r.tenant_id = $1 AND p.permission = $2 ORDER BY 1",
+        )
+        .bind(site.tenant)
+        .bind(PERMISSION)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(holders, ["auditor", "owner"]);
+    });
+}
+
+/// The migration gives the permission to every site's owner and to nobody
+/// else, twice as well as once.
+#[test]
+fn the_migration_reaches_every_sites_owner() {
+    run_test(async {
+        ready().await;
+        let dir = common::project_root().join("crates/kernel/migrations");
+        let file = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with(MIGRATION))
+            .expect("the migration exists");
+        let sql = std::fs::read_to_string(file).unwrap();
+        // On one transaction, rolled back, over this test's own roles alone.
+        let mut tx = app().db.begin().await.expect("begin");
+        let site = Uuid::now_v7();
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(site)
+            .bind(format!("bg57s26-upgrade-{}", site.simple()))
+            .execute(&mut *tx)
+            .await
+            .expect("a site made before the upgrade");
+        let mut made = Vec::new();
+        for (tenant, local) in [
+            (site, "owner"),
+            (site, "author"),
+            (DEFAULT_TENANT_ID, "owner"),
+        ] {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO roles (id, name, tenant_id, local_name) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(format!("bg57s26-{local}-{}", id.simple()))
+            .bind(tenant)
+            .bind(local)
+            .execute(&mut *tx)
+            .await
+            .expect("a role");
+            made.push(id);
+        }
+        sqlx::query(
+            "CREATE TEMPORARY TABLE roles ON COMMIT DROP AS \
+             SELECT * FROM public.roles WHERE id = ANY($1)",
+        )
+        .bind(&made)
+        .execute(&mut *tx)
+        .await
+        .expect("shadow the roles with this test's own");
+        for _ in 0..2 {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.clone()))
+                .execute(&mut *tx)
+                .await
+                .expect("run the migration");
+        }
+        let held: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT role_id FROM role_permissions WHERE permission = $1 AND role_id = ANY($2)",
+        )
+        .bind(PERMISSION)
+        .bind(&made)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("read the grants");
+        tx.rollback().await.expect("roll back");
+        assert_eq!(held, [made[0]]);
+    });
+}
+
+/// A network administrator's row on a site shows there as "Network
+/// administrator", with no name, address, id or IP by any way of asking, and
+/// the operator still reads who it was.
+#[test]
+fn a_network_administrators_row_names_nobody_on_the_site() {
+    run_test(async {
+        let site = seed_site("bg57s26mask").await;
+        let boss = network_admin().await;
+        let ip = "203.0.113.45";
+        let operator = Browser::sign_in(NETWORK_HOST, &boss.name).await;
+
+        // Through the network's own screen: a domain added to the site.
+        let page = format!("/admin/network/sites/{}", site.machine);
+        let html = operator.page(&page).await;
+        let hostname = format!("{}.example", site.machine);
+        let (status, body) = operator
+            .send(
+                Request::post(format!("{page}/domains"))
+                    .header("content-type", "application/x-www-form-urlencoded"),
+                format!(
+                    "{}&hostname={hostname}",
+                    form_fields(&html, "network_site_domain_form")
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+
+        // And as a write service records one, with everything that could name
+        // the person in it.
+        site.record(
+            Some(boss.id),
+            ip,
+            "masked-entity",
+            json!({
+                "note": format!("done by {}", boss.name),
+                "mail": boss.mail,
+                "by": boss.id,
+                "from": { "address": ip },
+                "kept": "plain words",
+            }),
+        )
+        .await;
+        site.record(Some(boss.id), ip, &boss.id.to_string(), json!({}))
+            .await;
+        // A tool called with the person's own address in its input.
+        let _ = site
+            .tool(
+                boss.id,
+                Channel::Api,
+                "role_create",
+                json!({ "label": boss.mail, "machine_name": "masked_role" }),
+            )
+            .await;
+        // The site's own, to compare with.
+        site.record(Some(site.owner), "192.0.2.9", "own-entity", json!({}))
+            .await;
+
+        let owner = site.sign_in().await;
+        let secrets = [
+            boss.name.clone(),
+            boss.mail.clone(),
+            boss.id.to_string(),
+            ip.to_string(),
+        ];
+        let audit = owner.rows(AUDIT).await;
+        for shown in [hostname.as_str(), "masked-entity", "plain words"] {
+            assert!(audit.contains(shown), "{shown}: {audit}");
+        }
+        assert!(audit.contains(NETWORK_ADMIN), "{audit}");
+        assert!(audit.contains(&site.owner_name) && audit.contains("192.0.2.9"));
+        let calls = owner.rows(TOOLS).await;
+        assert!(
+            calls.contains("role_create") && calls.contains(NETWORK_ADMIN),
+            "{calls}"
+        );
+        for path in [
+            AUDIT.to_string(),
+            format!("{AUDIT}?sort=user"),
+            format!("{AUDIT}?sort=-user"),
+            format!("{AUDIT}?q=masked"),
+            TOOLS.to_string(),
+            API.to_string(),
+            "/gather/audit_log_admin".to_string(),
+        ] {
+            let body = owner.page(&path).await;
+            for secret in &secrets {
+                assert!(!body.contains(secret.as_str()), "{path} shows {secret}");
+            }
+        }
+        // A search for the person finds and counts nothing; one for what the
+        // page shows finds the rows.
+        for secret in &secrets {
+            for path in [AUDIT, TOOLS] {
+                assert_eq!(
+                    owner.count(&format!("{path}?q={secret}")).await,
+                    0,
+                    "{path}?q={secret}"
+                );
+            }
+        }
+        assert_eq!(owner.count(&format!("{AUDIT}?q=network+admin")).await, 3);
+        assert_eq!(owner.count(&format!("{TOOLS}?q=network+admin")).await, 1);
+
+        // The operator loses nothing.
+        let rows = operator
+            .rows(&format!("{AUDIT}?q={}&site={}", boss.name, site.machine))
+            .await;
+        for shown in [&boss.name, &boss.mail, ip, "masked-entity", &hostname] {
+            assert!(rows.contains(shown), "{shown}: {rows}");
+        }
+        let calls = operator.rows(&format!("{TOOLS}?q={}", boss.name)).await;
+        assert!(calls.contains(&boss.name) && calls.contains(&boss.mail));
+    });
+}
+
+/// A row that names no site, as the previous release writes one, is the
+/// operator's to read and nobody else's.
+#[test]
+fn a_row_with_no_site_is_the_operators_alone() {
+    run_test(async {
+        let site = seed_site("bg57s26none").await;
+        let boss = network_admin().await;
+        let entity = format!("e{}", suffix());
+        let id = older_audit(("bg57s26", &entity), Some(site.owner), 0).await;
+        older_tool(Some(site.owner), json!({ "id": entity }), "ok", 0).await;
+        let named: Vec<bool> = cell(
+            "SELECT tenant_id IS NOT NULL FROM audit_log WHERE id = $1::uuid",
+            &id.to_string(),
+        )
+        .await;
+        assert_eq!(named, [false], "nothing is written for it");
+
+        let owner = site.sign_in().await;
+        for path in [
+            AUDIT.to_string(),
+            format!("{AUDIT}?q={entity}"),
+            format!("{AUDIT}?q={}", site.owner_name),
+            format!("{AUDIT}?site=none"),
+            TOOLS.to_string(),
+            format!("{TOOLS}?q={}", site.owner_name),
+            format!("{TOOLS}?site=none"),
+        ] {
+            assert_eq!(owner.count(&path).await, 0, "{path}");
+        }
+        assert!(!owner.page(API).await.contains(&entity));
+
+        let operator = Browser::sign_in(NETWORK_HOST, &boss.name).await;
+        for (path, listed) in [
+            (format!("{AUDIT}?q={entity}"), 1),
+            (format!("{AUDIT}?q={entity}&site=none"), 1),
+            (format!("{AUDIT}?q={entity}&site={}", site.machine), 0),
+            (format!("{AUDIT}?q={entity}&site=default"), 0),
+            (format!("{TOOLS}?q={}", site.owner_name), 1),
+            (format!("{TOOLS}?q={}&site=none", site.owner_name), 1),
+            (
+                format!("{TOOLS}?q={}&site={}", site.owner_name, site.machine),
+                0,
+            ),
+        ] {
+            assert_eq!(operator.count(&path).await, listed, "{path}");
+        }
+    });
+}
+
+/// The operator's reports name each row's site and filter by it; a single
+/// site's reports are as they were.
+#[test]
+fn the_operators_reports_name_the_site() {
+    run_test(async {
+        let (a, b) = (seed_site("bg57s26col").await, seed_site("bg57s26row").await);
+        let boss = network_admin().await;
+        let shared = format!("s{}", suffix());
+        for site in [&a, &b] {
+            site.record(Some(site.owner), "", &shared, json!({})).await;
+            let (_, member) = site.person("m", site_roles::AUTHOR).await;
+            let _ = site
+                .tool(
+                    member,
+                    Channel::Api,
+                    "role_create",
+                    json!({ "label": shared }),
+                )
+                .await;
+        }
+        // The main site's own.
+        let main = Uuid::now_v7().to_string();
+        tenant_scope::scope(
+            scope_of(DEFAULT_TENANT_ID),
+            app().state.audit_trail().record(
+                "update",
+                "bg57s26",
+                &main,
+                Some(boss.id),
+                json!({ "mark": shared }),
+            ),
+        )
+        .await;
+        let stored: Vec<Option<Uuid>> = cell(
+            "SELECT tenant_id FROM audit_log WHERE entity_id = $1",
+            &main,
+        )
+        .await;
+        assert_eq!(stored, [Some(DEFAULT_TENANT_ID)]);
+
+        let operator = Browser::sign_in(NETWORK_HOST, &boss.name).await;
+        let html = operator.page(&format!("{AUDIT}?q={shared}")).await;
+        assert!(html.contains("<th scope=\"col\">Site</th>"), "{html}");
+        assert!(html.contains("name=\"site\""), "a filter by site");
+        assert_eq!(operator.count(&format!("{AUDIT}?q={shared}")).await, 2);
+        for (site, other) in [(&a, &b), (&b, &a)] {
+            for path in [
+                format!("{AUDIT}?q={shared}&site={}", site.machine),
+                format!("{TOOLS}?site={}&outcome=forbidden", site.machine),
+            ] {
+                let rows = operator.rows(&path).await;
+                assert_eq!(rows.matches("<tr>").count(), 1, "{path}: {rows}");
+                assert!(!rows.contains(&other.machine), "{path}: {rows}");
+            }
+        }
+        assert_eq!(
+            operator
+                .count(&format!("{AUDIT}?q={main}&site=default"))
+                .await,
+            1
+        );
+
+        // No site has the column or the filter.
+        let owner = a.sign_in().await;
+        // Nor has a single site.
+        let alone = common::shared_app().await;
+        common::ensure_plugin_tables(alone, PLUGIN);
+        alone.ensure_plugin_enabled(PLUGIN).await;
+        let (_, cookies) = common::owned_login(alone, "bg57s26one", true).await;
+        for path in [AUDIT, TOOLS] {
+            let html = owner.page(path).await;
+            let response = alone
+                .request_with_cookies(
+                    Request::get(path)
+                        .header("accept", "text/html")
+                        .body(Body::empty())
+                        .unwrap(),
+                    &cookies,
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+                .await
+                .unwrap();
+            for html in [html, String::from_utf8_lossy(&bytes).into_owned()] {
+                assert!(!html.contains(">Site</th>"), "{path}");
+                assert!(!html.contains("name=\"site\""), "{path}");
+            }
+        }
+    });
+}
+
+/// Deleting an account handles its rows on its site as it always has, and the
+/// ledger names the site. A replay after a restore erases an account whether
+/// its entry names a site or not.
+#[test]
+fn an_erasure_names_the_site_and_is_replayed_with_and_without_one() {
+    run_test(async {
+        let site = seed_site("bg57s26erase").await;
+        let (_, gone) = site.person("leaver", site_roles::AUTHOR).await;
+        let (_, older) = site.person("older", site_roles::AUTHOR).await;
+        let db = app().db.clone();
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM erased_account WHERE user_id = ANY($1)")
+                .bind(&[gone, older][..])
+                .execute(&db)
+                .await;
+        });
+        let entity = format!("e{}", suffix());
+        site.record(Some(gone), "198.51.100.7", &entity, json!({}))
+            .await;
+        let _ = site
+            .tool(gone, Channel::Api, "role_create", json!({ "label": "No" }))
+            .await;
+        let delete = |id: Uuid| {
+            tenant_scope::scope(scope_of(site.tenant), async move {
+                let actor =
+                    trovato_kernel::services::system_account::context_or_unloaded(&app().db).await;
+                app()
+                    .state
+                    .users()
+                    .delete(id, &actor, app().state.session_registry())
+                    .await
+                    .expect("delete the account")
+            })
+        };
+        assert!(delete(gone).await);
+        let ledger = |id: Uuid| async move {
+            cell::<Option<Uuid>>(
+                "SELECT tenant_id FROM erased_account WHERE user_id = $1::uuid",
+                &id.to_string(),
+            )
+            .await
+        };
+        assert_eq!(ledger(gone).await, [Some(site.tenant)]);
+
+        let owner = site.sign_in().await;
+        let rows = owner.rows(&format!("{AUDIT}?q={entity}")).await;
+        assert!(rows.contains("actor_hash"), "{rows}");
+        assert!(!rows.contains("198.51.100.7") && !rows.contains(&gone.to_string()));
+        assert_eq!(owner.count(&format!("{TOOLS}?outcome=forbidden")).await, 1);
+        // The deletion itself is on the site's trail.
+        let deletions = owner.rows(&format!("{AUDIT}?q=delete")).await;
+        assert!(deletions.contains("<td>user</td>"), "{deletions}");
+
+        // A backup brings both back; the older one's entry names no site.
+        sqlx::query("INSERT INTO erased_account (user_id) VALUES ($1)")
+            .bind(older)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, name, pass, mail, status, tenant_id) \
+             VALUES ($1, $2, '', $2 || '@example.com', 1, $3)",
+        )
+        .bind(gone)
+        .bind(format!("back-{}", suffix()))
+        .bind(site.tenant)
+        .execute(&app().db)
+        .await
+        .expect("restore the account");
+        let mut deleted = BTreeSet::new();
+        trovato_kernel::services::user_erasure::replay_erasures(
+            &app().db,
+            app().state.users(),
+            app().state.session_registry(),
+            |id| {
+                deleted.insert(id);
+            },
+        )
+        .await
+        .expect("replay the erasures");
+        assert!(deleted.contains(&gone) && deleted.contains(&older));
+        for id in [gone, older] {
+            assert_eq!(ledger(id).await, [Some(site.tenant)], "learned on replay");
+        }
+    });
+}
+
+/// A plugin on a site reads the site's rows alone, writes none, and reaches
+/// neither the tool record nor the erasure ledger, by any database call.
+#[test]
+fn a_plugin_on_a_site_reaches_no_other_sites_rows() {
+    run_test(async {
+        use common::db_probe::{call, call_within, execute_raw, query_raw};
+        let (a, b) = (
+            seed_site("bg57s26plug").await,
+            seed_site("bg57s26spy").await,
+        );
+        common::ensure_plugin_tables(common::shared_app().await, PLUGIN);
+        let entity = format!("e{}", suffix());
+        b.record(Some(b.owner), "192.0.2.4", &entity, json!({}))
+            .await;
+        older_audit(("bg57s26", &entity), Some(b.owner), 0).await;
+        a.record(
+            Some(a.owner),
+            "192.0.2.5",
+            &format!("own-{entity}"),
+            json!({}),
+        )
+        .await;
+
+        let dir = common::project_root().join("plugins").join(PLUGIN);
+        let mut info = PluginInfo::parse(&dir.join(format!("{PLUGIN}.info.toml"))).unwrap();
+        let capabilities = info.capabilities.as_mut().expect("it declares some");
+        capabilities.db_tables = ["audit_log", "tool_invocation", "erased_account"]
+            .map(str::to_string)
+            .to_vec();
+        capabilities.raw_sql = true;
+        let policy = DbPolicy::derive(&info, &dir);
+        let services = common::shared_app().await.state.tap_services().clone();
+
+        tenant_scope::scope(scope_of(a.tenant), async {
+            // Reads: the site's own row and no other, raw and structured.
+            for (func, args) in [
+                (
+                    "query-raw",
+                    vec![
+                        format!("SELECT * FROM audit_log WHERE entity_id LIKE '%{entity}'"),
+                        "[]".to_string(),
+                    ],
+                ),
+                (
+                    "query-raw",
+                    vec![
+                        format!(
+                            "SELECT a.* FROM (SELECT * FROM audit_log) a WHERE a.entity_id LIKE '%{entity}'"
+                        ),
+                        "[]".to_string(),
+                    ],
+                ),
+            ] {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let (code, rows) = call_within(
+                    &policy,
+                    trovato_kernel::plugin::limits::ResourceLimits::default(),
+                    services.clone(),
+                    func,
+                    &args,
+                    true,
+                )
+                .await;
+                assert!(code > 0, "{func} {args:?}: {code}");
+                let rows: Vec<Value> = serde_json::from_str(&rows).expect("rows");
+                assert_eq!(rows.len(), 1, "{func}: {rows:?}");
+                assert_eq!(rows[0]["entity_id"], format!("own-{entity}"));
+            }
+            // Writes: none, of any row.
+            for sql in [
+                "DELETE FROM audit_log".to_string(),
+                "UPDATE audit_log SET entity_id = 'x'".to_string(),
+                format!(
+                    "INSERT INTO audit_log (action, entity_type, entity_id) \
+                     VALUES ('forged', 'bg57s26', '{entity}')"
+                ),
+                format!(
+                    "INSERT INTO audit_log (action, entity_type, entity_id, tenant_id) \
+                     VALUES ('forged', 'bg57s26', '{entity}', '{}')",
+                    b.tenant
+                ),
+            ] {
+                assert!(execute_raw(&policy, &sql).await < 0, "{sql}");
+            }
+            let row = json!({
+                "action": "forged", "entity_type": "bg57s26", "entity_id": entity,
+                "tenant_id": b.tenant,
+            })
+            .to_string();
+            assert!(call(&policy, "insert", &["audit_log", &row], true).await < 0);
+            let all = json!({ "entity_id": entity }).to_string();
+            assert!(call(&policy, "delete", &["audit_log", &all], false).await < 0);
+
+            // The network's own two: not read, not written.
+            for table in ["tool_invocation", "erased_account", "audit_network_actor"] {
+                let read = query_raw(&policy, &format!("SELECT * FROM {table}"), &json!([])).await;
+                assert!(read < 0, "{table}: {read}");
+                assert!(execute_raw(&policy, &format!("DELETE FROM {table}")).await < 0);
+                let all = json!({}).to_string();
+                assert!(call(&policy, "delete", &[table, &all], false).await < 0);
+            }
+        })
+        .await;
+
+        let kept: Vec<String> = cell(
+            "SELECT action FROM audit_log WHERE entity_id = $1 ORDER BY 1",
+            &entity,
+        )
+        .await;
+        assert_eq!(
+            kept,
+            ["update", "update"],
+            "B's row and the one with no site"
+        );
+    });
+}
+
+/// A site's rows go with it, with who acted kept for the operator; the ledger
+/// of erased accounts stays.
+#[test]
+fn a_deleted_sites_rows_go_with_it() {
+    run_test(async {
+        ready().await;
+        let boss = network_admin().await;
+        let tenant = Uuid::now_v7();
+        removed_at_the_end(tenant);
+        sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+            .bind(tenant)
+            .bind(format!("bg57s26-gone-{}", tenant.simple()))
+            .execute(&app().db)
+            .await
+            .unwrap();
+        let entity = format!("e{}", suffix());
+        let actor = AuditActor {
+            user_id: Some(boss.id),
+            ip: "192.0.2.3".to_string(),
+            user_agent: String::new(),
+        };
+        tenant_scope::scope(
+            scope_of(tenant),
+            actor.scope(app().state.audit_trail().record(
+                "update",
+                "bg57s26",
+                &entity,
+                None,
+                json!({}),
+            )),
+        )
+        .await;
+        let kept = |sql: &'static str| async move { cell::<i64>(sql, &tenant.to_string()).await };
+        let rows = "SELECT count(*) FROM audit_log WHERE tenant_id = $1::uuid";
+        let people = "SELECT count(*) FROM audit_network_actor WHERE tenant_id = $1::uuid";
+        assert_eq!((kept(rows).await, kept(people).await), (vec![1], vec![1]));
+        sqlx::query("DELETE FROM tenant WHERE id = $1")
+            .bind(tenant)
+            .execute(&app().db)
+            .await
+            .expect("delete the site");
+        assert_eq!((kept(rows).await, kept(people).await), (vec![0], vec![0]));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Placing the older rows
+// ---------------------------------------------------------------------------
+
+/// Run the job that places older rows, from the start, `batches` batches of
+/// `size` rows at most, keeping its place under `name`. Returns how many rows
+/// it placed.
+async fn place(name: &str, size: i64, batches: usize) -> u64 {
+    // The job does not exist yet.
+    let _ = (name, size, batches);
+    0
+}
+
+/// An item stored on `site`, written by its owner.
+async fn item_on(site: &Site) -> String {
+    let made = site
+        .tool(
+            site.owner,
+            Channel::Form,
+            "item_create",
+            json!({ "content_type": "page", "title": "placed", "fields": {} }),
+        )
+        .await
+        .expect("an item");
+    made["id"].as_str().expect("its id").to_string()
+}
+
+/// Each older row gets the site of the item it is about, or else of the
+/// account that acted, and stays without one when the two differ or neither
+/// says. The job stops and goes on, and a second run changes nothing.
+#[test]
+fn an_older_row_is_placed_only_when_its_site_is_certain() {
+    run_test(async {
+        let (a, b) = (seed_site("bg57s26old").await, seed_site("bg57s26two").await);
+        let boss = network_admin().await;
+        let (on_a, on_b) = (item_on(&a).await, item_on(&b).await);
+        let nobody = Uuid::now_v7();
+        let ago = 3_600;
+        let main = Some(DEFAULT_TENANT_ID);
+        let audit = [
+            // The item and the account agree; the item alone; the account alone.
+            (("item", on_a.as_str()), Some(a.owner), Some(a.tenant)),
+            (("item", on_a.as_str()), None, Some(a.tenant)),
+            (("role", "x"), Some(b.owner), Some(b.tenant)),
+            (("role", "x"), Some(boss.id), main),
+            // They differ, or neither says.
+            (("item", on_a.as_str()), Some(b.owner), None),
+            (("item", on_a.as_str()), Some(boss.id), None),
+            (("item", nobody_text()), None, None),
+            (("role", "x"), None, None),
+            // An account that is gone: nobody knows whose it was.
+            (("item", on_a.as_str()), Some(nobody), None),
+        ];
+        let calls = [
+            (json!({ "id": on_b }), Some(b.owner), "ok", Some(b.tenant)),
+            (json!({ "id": on_b }), None, "ok", Some(b.tenant)),
+            (json!({}), Some(a.owner), "ok", Some(a.tenant)),
+            (json!({ "id": on_b }), Some(a.owner), "not_found", None),
+            (json!({ "id": on_b }), None, "not_found", None),
+            (json!({}), None, "ok", None),
+        ];
+        let mut expected = Vec::new();
+        for (entity, user, site) in audit {
+            expected.push((older_audit(entity, user, ago).await, site));
+        }
+        for (input, user, outcome, site) in calls {
+            expected.push((older_tool(user, input, outcome, ago).await, site));
+        }
+        let ids: Vec<Uuid> = expected.iter().map(|(id, _)| *id).collect();
+        let sites = || async {
+            sqlx::query_as::<_, (Uuid, Option<Uuid>)>(
+                "SELECT id, tenant_id FROM audit_log WHERE id = ANY($1) \
+                 UNION ALL SELECT id, tenant_id FROM tool_invocation WHERE id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&app().db)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        // Stopped after a batch or two, and gone on with until nothing is left.
+        let name = common::owned_name("bg57s26");
+        let (db, key) = (app().db.clone(), name.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM audit_placing WHERE name LIKE $1 || '%'")
+                .bind(key)
+                .execute(&db)
+                .await;
+        });
+        place(&name, 3, 1).await;
+        for _ in 0..3 {
+            place(&name, 500, 1_000).await;
+        }
+        let placed = sites().await;
+        for (n, (id, site)) in expected.iter().enumerate() {
+            assert_eq!(placed[id], *site, "row {n}");
+        }
+
+        // A second run from the start changes nothing.
+        let again = common::owned_name("bg57s26");
+        let (db, key) = (app().db.clone(), again.clone());
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM audit_placing WHERE name LIKE $1 || '%'")
+                .bind(key)
+                .execute(&db)
+                .await;
+        });
+        place(&again, 500, 1_000).await;
+        assert_eq!(sites().await, placed);
+
+        // The placed rows are on their site's reports, the others on none.
+        let owner = a.sign_in().await;
+        assert_eq!(
+            owner.count(&format!("{AUDIT}?q={on_a}")).await,
+            3,
+            "the item's own row and the two placed"
+        );
+    });
+}
+
+/// An item id no item has.
+fn nobody_text() -> &'static str {
+    "0193a5a0-ffff-7000-8000-00000000dead"
+}
