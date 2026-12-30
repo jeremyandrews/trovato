@@ -627,6 +627,9 @@ other runs' jobs shared the machine during all six):
 | before | 987, 1053, 1063 s | 2310, 2604, 2474 s | 10, 10, 19 s | 139, 174, 120 s | 816 MB | 1136, 1237, 1202 s |
 | after | 579, 520, 636 s | 1830, 1638, 1680 s | 12, 12, 16 s | 120, 113, 119 s | 665 MB | 711, 645, 771 s |
 
+On GitHub's runner, one build of each at the same time: build, pack and upload
+625, 10 and 12 s before, 359, 7 and 7 s after.
+
 Not used: **stripping the symbol tables**, another tenth off the size. With line
 tables only, the symbol table is what names most functions, and a failed test's
 backtrace on a shard would print `<unknown>` for them.
