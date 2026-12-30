@@ -116,8 +116,9 @@ The published image, `ghcr.io/jeremyandrews/trovato`, holds under `/app`:
 - `plugins/`, one directory per stock plugin, each with its module, its
   `.info.toml` and any migrations and assets. Among them is
   `trovato_field_access_ref`, the reference `tap_field_access` plugin. It ships
-  disabled. `kubectl exec deploy/trovato -- /app/trovato plugin enable
-  trovato_field_access_ref` (or the admin plugins page) records it as enabled,
+  disabled. `trovato plugin enable trovato_field_access_ref`, run in a pod of
+  its own as [a command](#running-a-command) is, or the admin plugins page,
+  records it as enabled,
   and every server loads it on its next restart, so restart them one at a time
   as [the enabled plugin set](#what-stays-per-server-on-purpose) describes. Its
   rules come from its `field_rules` variable
@@ -128,6 +129,21 @@ The published image, `ghcr.io/jeremyandrews/trovato`, holds under `/app`:
 - `templates/` and `static/`.
 
 MCP needs no process of its own: the `trovato` server answers it at `/mcp`, over HTTP, to a client holding an API token (`docs/mcp.md`). Sessions are kept in Redis, so any server answers any request, and a proxy in front must forward `/mcp` unbuffered, with its `Authorization` header.
+
+## Running a command
+
+A `trovato` command (`plugin enable`, `config import`, `user reset-password`)
+is a kernel of its own, so run it in a pod of its own from the same image and
+environment, never with `kubectl exec` in a server: in a server's container it
+takes its memory from that server's limit, and a server that has worked for a
+while has too little left for both. Its changes reach the servers the way a
+write on one server reaches the others (the next section): it writes to
+PostgreSQL, S3 and Redis, and adds to the cache counters, and it needs nothing
+of a server's own disk. On AWS, `deploy/aws/scripts/work-pod.sh SITE run
+ARGUMENTS` makes that pod from the site's Deployment and removes it after
+([deploy/aws/README.md](../../deploy/aws/README.md#running-a-command-on-a-site)).
+Elsewhere, a Job or a pod with the servers' pod spec, without their probes and
+labels, does the same.
 
 ## How a change on one server reaches the others
 

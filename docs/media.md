@@ -7,13 +7,33 @@ file attached to an item through a File field gets its media item when the item
 is saved. Who may see and change media items is in
 [Admin permissions](admin-permissions.md#media-items).
 
+## The media library
+
+`/admin/content/media` (**Content > Media**) lists every media item of the
+site, published or not, for people who hold `access media overview`. `/media`
+is the same list in the site's theme, for editors who work there.
+
+- **Grid** shows a picture of each image, with its alternative text or "No alt
+  text", and an icon for anything else. **Table** shows the name, type, author,
+  status and when it was last changed. The choice is remembered for you, in
+  both places.
+- Sort by newest, oldest, name (A to Z or Z to A) or recently changed, and
+  choose one type with **Type**.
+- A page holds 50, with "Next page" and "Previous page" and no page numbers.
+  An older link to a numbered page opens the first one.
+- The name opens the edit form, for someone who may edit that media item.
+
+`/admin/media`, the address of the older list of files, opens the library. The
+files themselves are at `/admin/content/files`.
+
 ## An image's alternative text
 
 The alternative text of an image is a field of its media item, and is edited
 nowhere else. A published image needs the text or the decorative mark.
 
-- `/admin/media` lists the files with the text of each one's media item. "Edit"
-  there, and on a file's own page, opens the media item's edit form.
+- The grid of [the media library](#the-media-library) shows the text of each
+  image. Its name there, and "Edit" on a file's own page, open the media item's
+  edit form.
 - The accessibility report (`/admin/reports/accessibility`) lists the images
   whose media item has neither, each with a link to that form.
 - A config set's `file` entry may carry an `alt_text`. It becomes the media
