@@ -778,7 +778,10 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
         trovato_kernel::host::allow_loopback_http_for_tests(&mock_url);
         let dispatcher = load_purge_http_dispatcher();
 
-        let app = build_app(small_pool).await;
+        // Comments are on for this boot, whichever test ran first here.
+        let app = common::boot_with_plugins_enabled(&["trovato_comments"], small_pool).await;
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move { pool.close().await });
         trovato_kernel::models::SiteConfig::set(
             &app.db,
             "plugin.trovato_cdn_purge_http.url",
@@ -850,7 +853,7 @@ fn trovato_cdn_purge_http_delivers_item_tile_and_everything_purges() {
         let pool = app.db.clone();
         let tile_id = tile.id;
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tile WHERE id = $1")
+            let _ = sqlx::query(common::tiles::REMOVE)
                 .bind(tile_id)
                 .execute(&pool)
                 .await;

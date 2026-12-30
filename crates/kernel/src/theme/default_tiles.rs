@@ -10,6 +10,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::models::tile::Tile;
+use crate::models::tile_store::{StoreError, TileRow, tiles_sql};
+
 /// The `site_config` key listing every default tile a site has been given.
 pub const PLACED_KEY: &str = "theme_tiles_placed";
 
@@ -127,16 +130,15 @@ pub(crate) async fn place_in(
     }
     let standard =
         |tile: &DefaultTile| crate::services::standard_menus::of_tile(&tile.machine_name);
-    let mut theirs: Vec<(bool, serde_json::Value)> = Vec::new();
+    let mut theirs: Vec<Tile> = Vec::new();
     let mut linked: Vec<String> = Vec::new();
     let mut apart = false;
     if missing.iter().any(|t| standard(t).is_some()) {
-        theirs = sqlx::query_as(
-            "SELECT status = 1, config FROM tile \
-             WHERE tenant_id = $1 AND stage_id = $2 AND tile_type = 'menu'",
-        )
+        theirs = sqlx::query_as(tiles_sql!(
+            "SELECT *",
+            "WHERE tenant_id = $1 AND renderer = 'menu'"
+        ))
         .bind(tenant)
-        .bind(crate::models::stage::LIVE_STAGE_ID)
         .fetch_all(&mut **tx)
         .await?;
         linked =
@@ -160,29 +162,28 @@ pub(crate) async fn place_in(
                 if (menu.menu == "account" && apart)
                     || theirs
                         .iter()
-                        .any(|(on, config)| *on && menu.shown_by("menu", config))
+                        .any(|tile| tile.status == 1 && menu.shown_by("menu", &tile.config))
                 {
                     continue;
                 }
             } else if theirs
                 .iter()
-                .any(|(_, config)| crate::services::standard_menus::menu_of(config) == menu.menu)
+                .any(|tile| crate::services::standard_menus::menu_of(&tile.config) == menu.menu)
             {
                 placed.push(tile.machine_name.clone());
                 continue;
             } else if linked.iter().any(|name| name == menu.menu) {
                 continue;
             }
-            // An id somebody else's row has, or this site's in another stage, is
-            // not this tile's.
+            // An id somebody else's row has is not this tile's.
             let (named, seeded): (bool, Option<Uuid>) = sqlx::query_as(
-                "SELECT EXISTS (SELECT 1 FROM tile WHERE tenant_id = $1 AND stage_id = $2 \
-                                AND machine_name = $3), \
-                        (SELECT s.id FROM (SELECT md5($1::text || ':' || $3)::uuid AS id) s \
-                         WHERE NOT EXISTS (SELECT 1 FROM tile t WHERE t.id = s.id))",
+                "SELECT EXISTS (SELECT 1 FROM tile_placement WHERE tenant_id = $1 \
+                                AND machine_name = $2), \
+                        (SELECT s.id FROM (SELECT md5($1::text || ':' || $2)::uuid AS id) s \
+                         WHERE NOT EXISTS (SELECT 1 FROM tile_placement p WHERE p.id = s.id) \
+                           AND NOT EXISTS (SELECT 1 FROM item i WHERE i.id = s.id))",
             )
             .bind(tenant)
-            .bind(crate::models::stage::LIVE_STAGE_ID)
             .bind(&tile.machine_name)
             .fetch_one(&mut **tx)
             .await?;
@@ -191,26 +192,32 @@ pub(crate) async fn place_in(
             }
             id = seeded.unwrap_or(id);
         }
-        sqlx::query(
-            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, visibility, \
-             weight, status, plugin, stage_id, created, changed, tenant_id) \
-             SELECT $1, $2, $3, $4, $5, $6, '{}', $7, 1, 'core', $8, $9, $9, $10 \
-             WHERE NOT EXISTS (SELECT 1 FROM tile WHERE tenant_id = $10 AND stage_id = $8 \
-                               AND machine_name = $2) \
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(id)
-        .bind(&tile.machine_name)
-        .bind(&tile.label)
-        .bind(&tile.region)
-        .bind(&tile.tile_type)
-        .bind(&tile.config)
-        .bind(tile.weight)
-        .bind(crate::models::stage::LIVE_STAGE_ID)
-        .bind(now)
-        .bind(tenant)
-        .execute(&mut **tx)
-        .await?;
+        let wanted = Tile {
+            id,
+            machine_name: tile.machine_name.clone(),
+            label: tile.label.clone(),
+            region: tile.region.clone(),
+            tile_type: tile.tile_type.clone(),
+            config: tile.config.clone(),
+            visibility: empty_object(),
+            weight: tile.weight,
+            status: 1,
+            plugin: crate::plugin::names::CORE.to_string(),
+            stage_id: crate::models::stage::LIVE_STAGE_ID,
+            created: now,
+            changed: now,
+            fields: None,
+            placed: None,
+        };
+        let (row, notes) = TileRow::of(tx, &wanted, tenant, None).await?;
+        for note in notes {
+            tracing::warn!(tile = %tile.machine_name, site = %tenant, "a theme's tile: {note}");
+        }
+        match row.insert(tx).await {
+            // One the site made itself has the name already: nothing is stored.
+            Ok(()) | Err(StoreError::Taken { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
         placed.push(tile.machine_name.clone());
     }
     crate::models::SiteConfig::set_in(&mut **tx, PLACED_KEY, serde_json::json!(placed), tenant)

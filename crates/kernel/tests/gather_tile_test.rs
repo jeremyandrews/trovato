@@ -897,26 +897,20 @@ async fn submit_tile_form_full(
 }
 
 async fn stored_config(app: &TestApp, machine_name: &str) -> Option<serde_json::Value> {
-    sqlx::query_scalar("SELECT config FROM tile WHERE machine_name = $1")
-        .bind(machine_name)
-        .fetch_optional(&app.db)
-        .await
-        .expect("read tile")
+    let tile = common::tiles::named(&app.db, machine_name).await?;
+    Some(tile.config)
 }
 
 async fn stored_visibility(app: &TestApp, machine_name: &str) -> Option<serde_json::Value> {
-    sqlx::query_scalar("SELECT visibility FROM tile WHERE machine_name = $1")
-        .bind(machine_name)
-        .fetch_optional(&app.db)
-        .await
-        .expect("read tile")
+    let tile = common::tiles::named(&app.db, machine_name).await?;
+    Some(tile.visibility)
 }
 
 fn forget_tile(app: &TestApp, machine_name: &str) {
     let pool = app.db.clone();
     let machine_name = machine_name.to_string();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+        let _ = sqlx::query(common::tiles::REMOVE_NAMED)
             .bind(machine_name)
             .execute(&pool)
             .await;
@@ -947,11 +941,7 @@ fn the_tile_form_stores_an_item_count_from_one_to_fifty() {
         assert_eq!(config["items"], serde_json::json!(5), "{config}");
 
         // The edit form shows the stored count.
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
-            .bind(&machine)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let id = common::tiles::named(&app.db, &machine).await.unwrap().id;
         let edit = app
             .request_with_cookies(
                 Request::get(format!("/admin/structure/tiles/{id}/edit"))
@@ -1032,11 +1022,7 @@ fn the_tile_form_stores_and_redisplays_item_types() {
         assert!(visibility.get("item_types").is_none(), "{visibility}");
 
         // The edit form redisplays the stored types.
-        let id: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
-            .bind(&machine)
-            .fetch_one(&app.db)
-            .await
-            .unwrap();
+        let id = common::tiles::named(&app.db, &machine).await.unwrap().id;
         let edit = app
             .request_with_cookies(
                 Request::get(format!("/admin/structure/tiles/{id}/edit"))
@@ -1197,8 +1183,8 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
                 "query_id": "b478l_form_gather",
                 "items": 5,
                 "spread": { "name": "grid" },
-                "label": "An imported key",
-                "display": "another",
+                "offset": 2,
+                "row": { "lens": "card" },
             }),
         )
         .await;
@@ -1242,8 +1228,12 @@ fn the_tile_form_stores_the_title_settings_and_keeps_imported_keys() {
         assert_eq!(config["title_heading"], "h3", "{config}");
         assert_eq!(config["hide_title_when_empty"], true, "{config}");
         assert_eq!(config["spread"]["name"], "grid", "{config}");
-        assert_eq!(config["label"], "An imported key", "{config}");
-        assert_eq!(config["display"], "another", "{config}");
+        assert_eq!(config["offset"], 2, "{config}");
+        assert_eq!(
+            config["row"],
+            serde_json::json!({ "lens": "card" }),
+            "{config}"
+        );
 
         let response = submit("h1").await;
         assert_ne!(response.status(), StatusCode::SEE_OTHER);

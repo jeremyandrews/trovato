@@ -326,13 +326,14 @@ that block and places it with
   out when empty) and `region_list` (the declared regions in order).
   `header_tiles`, `navigation_tiles`, `sidebar_tiles` and `footer_tiles` are
   still filled for one release and go in the next (UPGRADING.md).
-- One statement, `Tile::list_active`, loads every active tile of the page's
-  stage; the page groups them by region and judges visibility as before.
+- One statement, `Tile::list_active_under`, loads every placement drawn under the
+  page's theme with its tile; the page groups them by region and judges each
+  one's conditions.
 - The tile form's region select lists the active theme's regions with their
   labels. A tile in a region the theme does not declare is kept, listed on the
   tiles page as "Not shown by this theme", and drawn again when a theme that
   declares the region is enabled. Switching themes never rewrites a placement.
-- Hosted: tiles stay per site (`tile.tenant_id`), and the region list is the
+- Hosted: tiles stay per site (`tile_placement.tenant_id`), and the region list is the
   site's own theme's.
 - The stylesheet gives every region a style in light and dark; a test fails a
   theme in the repository that lacks a standard region.

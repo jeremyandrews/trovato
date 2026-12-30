@@ -302,7 +302,7 @@ fn forget_tile(app: &TestApp, machine_name: &str) {
     let pool = app.db.clone();
     let machine_name = machine_name.to_string();
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+        let _ = sqlx::query(common::tiles::REMOVE_NAMED)
             .bind(machine_name)
             .execute(&pool)
             .await;
@@ -325,19 +325,13 @@ fn the_tile_form_stores_and_redisplays_the_chosen_audience() {
                 "audience={audience}"
             );
 
-            let visibility: serde_json::Value =
-                sqlx::query_scalar("SELECT visibility FROM tile WHERE machine_name = $1")
-                    .bind(&machine)
-                    .fetch_one(&app.db)
-                    .await
-                    .expect("tile saved");
+            let visibility: serde_json::Value = common::tiles::named(&app.db, &machine)
+                .await
+                .expect("tile saved")
+                .visibility;
             assert_eq!(visibility["audience"], serde_json::json!(audience));
 
-            let id: Uuid = sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
-                .bind(&machine)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+            let id = common::tiles::named(&app.db, &machine).await.unwrap().id;
             let edit = app
                 .request_with_cookies(
                     Request::get(format!("/admin/structure/tiles/{id}/edit"))
@@ -356,12 +350,10 @@ fn the_tile_form_stores_and_redisplays_the_chosen_audience() {
         forget_tile(app, &machine);
         let response = submit_tile_form(app, &cookies, &machine, "").await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        let visibility: serde_json::Value =
-            sqlx::query_scalar("SELECT visibility FROM tile WHERE machine_name = $1")
-                .bind(&machine)
-                .fetch_one(&app.db)
-                .await
-                .expect("tile saved");
+        let visibility: serde_json::Value = common::tiles::named(&app.db, &machine)
+            .await
+            .expect("tile saved")
+            .visibility;
         assert!(visibility.get("audience").is_none(), "{visibility}");
     });
 }
@@ -385,12 +377,7 @@ fn the_tile_form_refuses_a_blank_label() {
         let html = body_text(response).await;
         let form = common::form_in(&html, TILE_FORM_ID).expect("the tile form again");
         assert!(form.contains("Label is required."), "{form}");
-        let stored: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
-                .bind(&machine)
-                .fetch_optional(&app.db)
-                .await
-                .expect("query");
+        let stored = common::tiles::named(&app.db, &machine).await;
         assert!(stored.is_none(), "a blank label must write nothing");
     });
 }
@@ -419,12 +406,7 @@ fn the_tile_form_refuses_an_unknown_audience_value() {
             "the refusal says why: {form}"
         );
 
-        let stored: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
-                .bind(&machine)
-                .fetch_optional(&app.db)
-                .await
-                .expect("query");
+        let stored = common::tiles::named(&app.db, &machine).await;
         assert!(stored.is_none(), "an invalid audience must write nothing");
     });
 }
@@ -483,12 +465,10 @@ fn editing_the_audience_preserves_an_existing_paths_rule() {
             .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
 
-        let visibility: serde_json::Value =
-            sqlx::query_scalar("SELECT visibility FROM tile WHERE id = $1")
-                .bind(id)
-                .fetch_one(&app.db)
-                .await
-                .expect("tile saved");
+        let visibility: serde_json::Value = common::tiles::by_id(&app.db, id)
+            .await
+            .expect("tile saved")
+            .visibility;
         assert_eq!(visibility["audience"], serde_json::json!("authenticated"));
         assert_eq!(visibility["paths"], serde_json::json!(["/conferences*"]));
     });
@@ -510,12 +490,10 @@ fn updating_a_tiles_audience_preserves_its_other_visibility_rules() {
         )
         .await;
 
-        let mut existing: serde_json::Value =
-            sqlx::query_scalar("SELECT visibility FROM tile WHERE id = $1")
-                .bind(id)
-                .fetch_one(&app.db)
-                .await
-                .expect("read tile");
+        let mut existing: serde_json::Value = common::tiles::by_id(&app.db, id)
+            .await
+            .expect("read tile")
+            .visibility;
         existing["audience"] = serde_json::json!("authenticated");
         Tile::update(
             &app.db,
@@ -536,12 +514,10 @@ fn updating_a_tiles_audience_preserves_its_other_visibility_rules() {
         .expect("update tile")
         .expect("tile exists");
 
-        let stored: serde_json::Value =
-            sqlx::query_scalar("SELECT visibility FROM tile WHERE id = $1")
-                .bind(id)
-                .fetch_one(&app.db)
-                .await
-                .expect("read tile");
+        let stored: serde_json::Value = common::tiles::by_id(&app.db, id)
+            .await
+            .expect("read tile")
+            .visibility;
         assert_eq!(stored["audience"], serde_json::json!("authenticated"));
         assert_eq!(stored["paths"], serde_json::json!(["/conferences*"]));
     });
@@ -613,12 +589,7 @@ fn b83c_the_tile_form_is_a_pipeline_form_and_refuses_a_post_without_its_build_id
         let (status, text) = post_page(app, &cookies, "/admin/structure/tiles/add", body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
         assert!(text.contains("The form has expired"), "{text}");
-        let stored: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM tile WHERE machine_name = $1")
-                .bind(&machine)
-                .fetch_optional(&app.db)
-                .await
-                .unwrap();
+        let stored = common::tiles::named(&app.db, &machine).await;
         assert!(stored.is_none(), "an expired form saves nothing");
     });
 }

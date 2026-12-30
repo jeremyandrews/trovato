@@ -14,7 +14,8 @@ use super::builtin::{ItemOut, as_shown, internal, item_error};
 use super::definition::{Description, Effect, Tool, ToolContext};
 use super::error::ToolError;
 use super::registry::{Registry, RegistryError};
-use crate::content::RevisionDeleted;
+use crate::content::translation_history::told_together;
+use crate::content::{RevisionAccess, RevisionDeleted, RevisionSelection};
 use crate::models::item::UpdateItem;
 
 /// The permission every one of these takes: the services decide the rest.
@@ -182,12 +183,52 @@ fn item_revert() -> Tool {
             .await
             .map_err(internal)?
             .ok_or_else(|| item_not_found(input.id))?;
+        // What the list of revisions says beside the version: a value that is the
+        // same in every language changes in all of them.
+        let ids: Vec<Uuid> = item
+            .current_revision_id
+            .into_iter()
+            .chain([input.revision_id])
+            .collect();
+        let items = ctx.state.items();
+        let loaded = items
+            .load_revisions(input.id, RevisionSelection::Ids(&ids), &ctx.user)
+            .await
+            .map_err(|refusal| match refusal {
+                RevisionAccess::NotFound => ToolError::not_found("revision not found"),
+                RevisionAccess::Forbidden => ToolError::forbidden("edit the item"),
+                RevisionAccess::Failed(e) => internal(e),
+            })?;
+        let mut changes = items
+            .languages_changed_by_revert(&loaded.item, &loaded.revisions, &ctx.user)
+            .await
+            .map_err(internal)?;
+        let also = match changes.remove(&input.revision_id) {
+            Some(changes) => {
+                let names = crate::models::Language::names(ctx.state.db()).await;
+                let definitions = items.field_definitions(&item.item_type);
+                told_together(&changes, &definitions, &names)
+            }
+            None => Vec::new(),
+        };
+        let mut summary = format!(
+            "Revert the {} item \"{}\" to revision {}.",
+            item.item_type, item.title, input.revision_id
+        );
+        for (languages, fields) in &also {
+            summary.push_str(&format!(" Also changes {languages}: {fields}."));
+        }
+        let also: Vec<_> = also
+            .into_iter()
+            .map(
+                |(languages, fields)| serde_json::json!({"languages": languages, "fields": fields}),
+            )
+            .collect();
         Ok(Description {
-            summary: format!(
-                "Revert the {} item \"{}\" to revision {}.",
-                item.item_type, item.title, input.revision_id
-            ),
-            details: serde_json::json!({"id": item.id, "revision_id": input.revision_id}),
+            summary,
+            details: serde_json::json!({
+                "id": item.id, "revision_id": input.revision_id, "also_changes": also
+            }),
         })
     })
 }

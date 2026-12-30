@@ -29,6 +29,18 @@ pub struct Language {
     pub direction: String,
 }
 
+impl Language {
+    /// The site's languages by code: Spanish, not es. None when they cannot be
+    /// read, and a page then says the code.
+    pub async fn names(pool: &PgPool) -> std::collections::BTreeMap<String, String> {
+        let languages = Self::list_all(pool).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "failed to load the languages' names");
+            Vec::new()
+        });
+        languages.into_iter().map(|l| (l.id, l.label)).collect()
+    }
+}
+
 /// Input for creating or updating a language.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateLanguage {

@@ -668,7 +668,7 @@ fn each_footer_mode_saves_and_renders_its_footer() {
 
         // The sitewide tile, shown on these pages and one page with no page
         // builder content at all.
-        sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+        sqlx::query(common::tiles::REMOVE_NAMED)
             .bind(FOOTER_TILE)
             .execute(&app.db)
             .await
@@ -697,7 +697,7 @@ fn each_footer_mode_saves_and_renders_its_footer() {
         let pool = app.db.clone();
         let tile_id = tile.id;
         common::defer_cleanup(move || async move {
-            sqlx::query("DELETE FROM tile WHERE id = $1")
+            sqlx::query(common::tiles::REMOVE)
                 .bind(tile_id)
                 .execute(&pool)
                 .await
