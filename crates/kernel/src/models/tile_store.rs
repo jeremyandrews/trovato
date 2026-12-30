@@ -44,7 +44,7 @@ macro_rules! tiles_sql {
              p.tenant_id, p.tile_id, p.theme, p.conditions, i.type AS item_type, i.fields, \
              t.settings->'tile'->>'renderer' AS renderer \
              FROM tile_placement p JOIN item i ON i.id = p.tile_id \
-             JOIN item_type t ON t.type = i.type) tile ",
+             JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE) tile ",
             $rest
         )
     };
@@ -475,7 +475,8 @@ async fn own_type(
         return Ok(None);
     }
     let settings: Option<Value> =
-        sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1 AND kind = $2")
+        sqlx::query_scalar("SELECT settings FROM item_type_of($1, $2) WHERE kind = $3")
+            .bind(crate::tenant_scope::write_tenant())
             .bind(tile_type)
             .bind(crate::content::kind::TILE_KIND)
             .fetch_optional(conn)

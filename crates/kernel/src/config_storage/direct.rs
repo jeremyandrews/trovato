@@ -1690,7 +1690,8 @@ impl DirectConfigStorage {
             .map(|row| (row.item_type.clone(), row.fields.clone()));
         // A comment is placed on its host and a menu link in its menu, which a
         // config item cannot name.
-        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM item_type WHERE type = $1")
+        let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM item_type_of($1, $2)")
+            .bind(crate::tenant_scope::write_tenant())
             .bind(&item.item_type)
             .fetch_optional(&mut *tx)
             .await
@@ -1704,11 +1705,12 @@ impl DirectConfigStorage {
             && *stored_type != item.item_type
         {
             let differs: bool = sqlx::query_scalar(
-                "SELECT COALESCE((SELECT item_kind_code(kind) FROM item_type WHERE type = $1), 0) \
-                 <> COALESCE((SELECT item_kind_code(kind) FROM item_type WHERE type = $2), 0)",
+                "SELECT COALESCE((SELECT item_kind_code(kind) FROM item_type_of($3, $1)), 0) \
+                 <> COALESCE((SELECT item_kind_code(kind) FROM item_type_of($3, $2)), 0)",
             )
             .bind(stored_type)
             .bind(&item.item_type)
+            .bind(crate::tenant_scope::write_tenant())
             .fetch_one(&mut *tx)
             .await
             .context("failed to compare item kinds")?;

@@ -122,15 +122,96 @@ struct FieldConfigRow {
     weight: String,
 }
 
-/// A content type's declared fields, and its whole `settings` (for its
-/// search switches), as `item_type` stores them.
+/// A content type as one site reads it: its declared fields, and its whole
+/// `settings` (for its search switches).
 #[derive(sqlx::FromRow)]
 struct TypeFieldsRow {
+    tenant_id: Uuid,
     #[sqlx(rename = "type")]
     item_type: String,
     label: String,
     fields: Option<serde_json::Value>,
-    settings: Option<serde_json::Value>,
+    settings: serde_json::Value,
+}
+
+/// An item the index may hold, with its site.
+#[derive(sqlx::FromRow)]
+struct Candidate {
+    tenant_id: Uuid,
+    #[sqlx(flatten)]
+    item: Item,
+}
+
+/// What the index asks of a content type, read once per build.
+struct IndexedType {
+    switches: SearchSwitches,
+    /// A type with no standalone page is left out of search entirely (B306),
+    /// same as `include: false`.
+    has_page: bool,
+    label: String,
+    definitions: Vec<trovato_sdk::types::FieldDefinition>,
+    /// Its `search_result` lens, for the result metadata.
+    result_lens: crate::display::lens::ResolvedLens,
+    /// The fields that hold searchable text.
+    text_fields: Vec<SearchableField>,
+    /// The fields never indexed, so that a config-only entry (an admin can give
+    /// any field name a search weight, not only a text one, the same gap
+    /// `item_search_vector`'s own `field_kinds` closes) never indexes a phone
+    /// number, nor a DateTime field, whose `value` is a wall clock time and not
+    /// text to search.
+    never: std::collections::HashSet<String>,
+    /// The fields with a search weight of their own, and the weight.
+    weights: Vec<(String, f32)>,
+}
+
+impl IndexedType {
+    /// `row`, with the search weights `configured` for its name.
+    fn of(row: TypeFieldsRow, configured: Option<&Vec<(String, f32)>>) -> Self {
+        let definitions: Vec<trovato_sdk::types::FieldDefinition> = match row.fields {
+            Some(serde_json::Value::Array(defs)) => defs
+                .into_iter()
+                .filter_map(|d| serde_json::from_value(d).ok())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let never: std::collections::HashSet<String> = definitions
+            .iter()
+            .filter(|d| {
+                !crate::search::is_text_field(&d.field_type) && never_indexed(&d.field_type)
+            })
+            .map(|d| d.field_name.clone())
+            .collect();
+        Self {
+            switches: SearchSwitches::from_settings(&row.settings),
+            has_page: row
+                .settings
+                .get("has_page")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            result_lens: crate::display::store::resolve(
+                &row.item_type,
+                crate::display::lens::SEARCH_RESULT,
+                &definitions,
+            ),
+            text_fields: definitions
+                .iter()
+                .filter(|d| crate::search::is_text_field(&d.field_type))
+                .map(|d| SearchableField {
+                    name: d.field_name.clone(),
+                    kind: SearchFieldKind::of(&d.field_type, &d.settings),
+                })
+                .collect(),
+            weights: configured
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| !never.contains(name))
+                .cloned()
+                .collect(),
+            label: row.label,
+            never,
+            definitions,
+        }
+    }
 }
 
 /// Ask for a **full** rebuild of the static index at the next cron run.
@@ -283,7 +364,7 @@ fn candidate_sql(group: Option<&str>) -> String {
     let kind = crate::content::kind::listable_predicate();
     format!(
         r#"
-        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
+        SELECT tenant_id, id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
         WHERE status = 1 AND {kind} AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2)){group}
@@ -330,44 +411,6 @@ pub async fn indexable_documents_for(
     items: &ItemService,
     ids: Option<&[Uuid]>,
 ) -> Result<Vec<IndexDocument>> {
-    // Every type's declared fields and search switches, once per build: the
-    // fields so every text field is indexed and not only the configured ones,
-    // the switches so a type switched out of search, or its comments, is left
-    // out (`SearchSwitches`, both on unless set to false).
-    let type_rows = sqlx::query_as::<_, TypeFieldsRow>(
-        "SELECT type, label, settings -> 'fields' AS fields, settings FROM item_type",
-    )
-    .fetch_all(pool)
-    .await
-    .context("failed to read content types for pagefind index")?;
-    let switches: HashMap<String, SearchSwitches> = type_rows
-        .iter()
-        .map(|row| {
-            let switches = row
-                .settings
-                .as_ref()
-                .map(SearchSwitches::from_settings)
-                .unwrap_or_default();
-            (row.item_type.clone(), switches)
-        })
-        .collect();
-    let switches_for = |item_type: &str| switches.get(item_type).copied().unwrap_or_default();
-    // A type with no standalone page is left out of search entirely (B306),
-    // same as `include: false`.
-    let has_page: HashMap<String, bool> = type_rows
-        .iter()
-        .map(|row| {
-            let has_page = row
-                .settings
-                .as_ref()
-                .and_then(|s| s.get("has_page"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true);
-            (row.item_type.clone(), has_page)
-        })
-        .collect();
-    let has_page_for = |item_type: &str| has_page.get(item_type).copied().unwrap_or(true);
-
     // The anonymous visitor, with the anonymous role's real permission set — not
     // a bare `UserContext::anonymous()`, whose empty set would deny everything
     // and quietly publish an empty index.
@@ -385,21 +428,12 @@ pub async fn indexable_documents_for(
         .listing_group_predicate(&anonymous, None)
         .await
         .map(|p| p.to_sql());
-    let candidates = sqlx::query_as::<_, Item>(AssertSqlSafe(candidate_sql(group.as_deref())))
+    let candidates = sqlx::query_as::<_, Candidate>(AssertSqlSafe(candidate_sql(group.as_deref())))
         .bind(LIVE_STAGE_ID)
         .bind(ids)
         .fetch_all(pool)
         .await
         .context("failed to query items for pagefind index")?;
-    let candidates: Vec<Item> = candidates
-        .into_iter()
-        .filter(|item| switches_for(&item.item_type).include && has_page_for(&item.item_type))
-        .collect();
-
-    let page_size = candidates.len();
-    let visible = items
-        .filter_page_for_view(candidates, &anonymous, "view", page_size)
-        .await;
 
     // Every search field config with its weight, once per build, so the export
     // indexes the fields the trigger indexes at the weights it gives them.
@@ -409,7 +443,6 @@ pub async fn indexable_documents_for(
     .fetch_all(pool)
     .await
     .unwrap_or_default();
-
     let mut config_map: HashMap<String, Vec<(String, f32)>> = HashMap::new();
     for row in field_configs {
         let letter = row.weight.chars().next().unwrap_or('D');
@@ -419,73 +452,56 @@ pub async fn indexable_documents_for(
             .push((row.field_name, pagefind_weight(letter)));
     }
 
-    // A DateTime field is kept out the same way: its `value` is a wall clock
-    // time, not text to search.
-    // A Telephone field's name, by type, so a config-only entry below (an
-    // admin can give any field name a search weight, not only a text one,
-    // same gap `item_search_vector`'s own `field_kinds` CTE closes) never
-    // indexes a phone number either: a field this type-agnostic and this
-    // other backend never agree is no better than one backend keeping the
-    // guarantee and the other leaking it.
-    let mut telephone_fields: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-    let mut text_fields: HashMap<String, Vec<SearchableField>> = HashMap::new();
-    // Each type's `search_result` lens and label, for the result metadata.
-    #[allow(clippy::type_complexity)] // the lens, the type's label and its fields, by type
-    let mut result_lenses: HashMap<
-        String,
-        (
-            crate::display::lens::ResolvedLens,
-            String,
-            Vec<trovato_sdk::types::FieldDefinition>,
-        ),
-    > = HashMap::new();
-    for row in &type_rows {
-        let definitions: Vec<trovato_sdk::types::FieldDefinition> = match &row.fields {
-            Some(serde_json::Value::Array(defs)) => defs
-                .iter()
-                .filter_map(|d| serde_json::from_value(d.clone()).ok())
-                .collect(),
-            _ => Vec::new(),
-        };
-        let resolved = crate::display::store::resolve(
-            &row.item_type,
-            crate::display::lens::SEARCH_RESULT,
-            &definitions,
-        );
-        result_lenses.insert(
-            row.item_type.clone(),
-            (resolved, row.label.clone(), definitions),
+    // The types of each candidate's site, as that site reads them, once per
+    // build: the fields so every text field is indexed and not only the
+    // configured ones, the switches so a type switched out of search, or its
+    // comments, is left out (`SearchSwitches`, both on unless set to false).
+    let site_of: HashMap<Uuid, Uuid> = candidates
+        .iter()
+        .map(|c| (c.item.id, c.tenant_id))
+        .collect();
+    let mut sites: Vec<Uuid> = site_of.values().copied().collect();
+    sites.sort_unstable();
+    sites.dedup();
+    let mut types: HashMap<(Uuid, String), IndexedType> = HashMap::new();
+    for row in sqlx::query_as::<_, TypeFieldsRow>(
+        "SELECT s.id AS tenant_id, t.type, t.label, t.settings -> 'fields' AS fields, t.settings \
+         FROM unnest($1::uuid[]) AS s(id) CROSS JOIN LATERAL item_types_of(s.id) t",
+    )
+    .bind(&sites)
+    .fetch_all(pool)
+    .await
+    .context("failed to read content types for pagefind index")?
+    {
+        let configured = config_map.get(&row.item_type);
+        types.insert(
+            (row.tenant_id, row.item_type.clone()),
+            IndexedType::of(row, configured),
         );
     }
-    for row in type_rows {
-        let names = text_fields.entry(row.item_type.clone()).or_default();
-        let telephones = telephone_fields.entry(row.item_type).or_default();
-        if let Some(serde_json::Value::Array(defs)) = row.fields {
-            for def in defs {
-                if let Ok(def) = serde_json::from_value::<trovato_sdk::types::FieldDefinition>(def)
-                {
-                    if crate::search::is_text_field(&def.field_type) {
-                        names.push(SearchableField {
-                            name: def.field_name,
-                            kind: SearchFieldKind::of(&def.field_type, &def.settings),
-                        });
-                    } else if never_indexed(&def.field_type) {
-                        telephones.insert(def.field_name);
-                    }
-                }
-            }
-        }
-    }
-    for (bundle, names) in &mut config_map {
-        let telephones = telephone_fields.get(bundle);
-        names.retain(|(name, _)| !telephones.is_some_and(|t| t.contains(name)));
-    }
+    // Every item has a type on its site; one whose type went meanwhile is left
+    // out, and taken out by the change that made it go.
+    let type_of = |item: &Item| {
+        site_of
+            .get(&item.id)
+            .and_then(|site| types.get(&(*site, item.item_type.clone())))
+    };
+    let candidates: Vec<Item> = candidates
+        .into_iter()
+        .map(|c| c.item)
+        .filter(|item| type_of(item).is_some_and(|t| t.switches.include && t.has_page))
+        .collect();
+
+    let page_size = candidates.len();
+    let visible = items
+        .filter_page_for_view(candidates, &anonymous, "view", page_size)
+        .await;
 
     // Every visible comment on every visible item whose type has comments in
     // search, in one query.
     let visible_ids: Vec<Uuid> = visible
         .iter()
-        .filter(|item| switches_for(&item.item_type).comments)
+        .filter(|item| type_of(item).is_some_and(|t| t.switches.comments))
         .map(|item| item.id)
         .collect();
     let comment_rows = crate::models::Comment::visible_on(pool, &visible_ids).await?;
@@ -549,22 +565,16 @@ pub async fn indexable_documents_for(
         .map(|r| (r.source, r.alias))
         .collect();
 
-    let empty_telephones = std::collections::HashSet::new();
     let mut documents = Vec::with_capacity(visible.len());
     for item in &visible {
+        let Some(of_type) = type_of(item) else {
+            continue;
+        };
         let fields = searchable_fields(
             &item.fields,
-            text_fields
-                .get(&item.item_type)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            config_map
-                .get(&item.item_type)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-            telephone_fields
-                .get(&item.item_type)
-                .unwrap_or(&empty_telephones),
+            &of_type.text_fields,
+            &of_type.weights,
+            &of_type.never,
         );
 
         // Use friendly URL alias if available, otherwise /item/{id}
@@ -576,9 +586,7 @@ pub async fn indexable_documents_for(
         // Telephone field by that name on this type: the metas are shown on
         // the result card, so a phone number has no more business there than
         // it does in the indexed content.
-        let item_telephones = telephone_fields
-            .get(&item.item_type)
-            .unwrap_or(&empty_telephones);
+        let item_telephones = &of_type.never;
         // The long text field under either of its two names (BL-21), so a
         // `page` item's result card is not left with no description.
         let description = meta_field_text(&item.fields, "field_description", item_telephones)
@@ -608,19 +616,14 @@ pub async fn indexable_documents_for(
             location: build_location_meta(&item.fields, item_telephones),
             event_dates: build_date_range_meta(&item.fields, item_telephones),
             created_display: format_unix_date(item.created),
-            lens_meta: result_lenses
-                .get(&item.item_type)
-                .map(|(lens, label, definitions)| {
-                    search_result_meta(
-                        lens,
-                        item,
-                        definitions,
-                        label,
-                        &default_language,
-                        item_telephones,
-                    )
-                })
-                .unwrap_or_default(),
+            lens_meta: search_result_meta(
+                &of_type.result_lens,
+                item,
+                &of_type.definitions,
+                &of_type.label,
+                &default_language,
+                item_telephones,
+            ),
         });
     }
 
@@ -1078,7 +1081,7 @@ mod group_tests {
         assert_eq!(
             candidate_sql(None),
             r#"
-        SELECT id, current_revision_id, type, title, author_id, status, created, changed,
+        SELECT tenant_id, id, current_revision_id, type, title, author_id, status, created, changed,
                promote, sticky, fields, stage_id, language, item_group_id, retention_days, comment_mode, kind
         FROM item
         WHERE status = 1 AND kind = 0 AND stage_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))

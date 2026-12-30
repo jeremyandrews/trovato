@@ -492,8 +492,8 @@ impl Adoption<'_> {
     }
 }
 
-/// The `settings.media` of `item_type` when it is a network type of kind
-/// media; `None` for any other type. One statement.
+/// The `settings.media` of `item_type` when the request's site reads it as a
+/// type of kind media; `None` for any other type. One statement.
 ///
 /// # Errors
 ///
@@ -503,9 +503,10 @@ pub async fn type_settings(
     item_type: &str,
 ) -> Result<Option<MediaTypeSettings>> {
     let media: Option<Value> = sqlx::query_scalar(
-        "SELECT COALESCE(settings -> 'media', '{}'::jsonb) FROM item_type \
-         WHERE type = $1 AND kind = $2",
+        "SELECT COALESCE(settings -> 'media', '{}'::jsonb) FROM item_type_of($1, $2) \
+         WHERE kind = $3",
     )
+    .bind(crate::tenant_scope::write_tenant())
     .bind(item_type)
     .bind(MEDIA_KIND)
     .fetch_optional(&mut *conn)
@@ -540,14 +541,16 @@ fn default_source(mime: &str) -> &'static MediaSource {
         .map_or(&SOURCES[0], |(_, s)| s)
 }
 
-/// The network's media types, by name. One statement.
+/// The media types of the request's site, by name. One statement.
 async fn stored_types(conn: &mut PgConnection) -> Result<Vec<MediaType>> {
-    let rows: Vec<(String, Value)> =
-        sqlx::query_as("SELECT type, settings FROM item_type WHERE kind = $1 ORDER BY type")
-            .bind(MEDIA_KIND)
-            .fetch_all(conn)
-            .await
-            .context("failed to read the media types")?;
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT type, settings FROM item_types_of($1) WHERE kind = $2 ORDER BY type",
+    )
+    .bind(crate::tenant_scope::write_tenant())
+    .bind(MEDIA_KIND)
+    .fetch_all(conn)
+    .await
+    .context("failed to read the media types")?;
     Ok(rows
         .into_iter()
         .filter_map(|(name, settings)| {
@@ -659,7 +662,7 @@ pub(crate) async fn give_alt(conn: &mut PgConnection, file: Uuid, alt: &str) -> 
     let row: Option<(Uuid, Value, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT m.id, m.fields, COALESCE(t.settings -> 'fields', '[]'::jsonb) \
          FROM file_managed f JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
-         JOIN item_type t ON t.type = m.type WHERE f.id = $1 AND {} IS NULL FOR UPDATE OF m",
+         JOIN LATERAL item_type_of(m.tenant_id, m.type) t ON TRUE WHERE f.id = $1 AND {} IS NULL FOR UPDATE OF m",
         alt_sql("m")
     )))
     .bind(file)

@@ -681,26 +681,28 @@ impl Browser {
     }
 }
 
-/// A network content type of this process, there until its last test ends.
+/// A content type as a plugin ships it, which every site reads, there until
+/// this process's last test ends.
 async fn network_type(label: &str) -> String {
     let app = app();
     let name = format!("b656_{label}_{}", suffix());
     app.state
         .content_types()
-        .create(
+        .replace(
             &name,
             &format!("B656 {label}"),
             None,
             json!({ "fields": [] }),
         )
         .await
-        .expect("a network type");
+        .expect("a shipped type");
     // Its items first, which keep a type from going: this runs before the
     // cleanup of the sites they are on.
     let kind = name.clone();
     defer_cleanup(move || async move {
         for sql in [
             "DELETE FROM item WHERE type = $1",
+            "DELETE FROM site_item_type WHERE type = $1",
             "DELETE FROM item_type WHERE type = $1",
         ] {
             sqlx::query(sql)
@@ -711,6 +713,19 @@ async fn network_type(label: &str) -> String {
         }
         app.state.content_types().invalidate(&kind);
     });
+    name
+}
+
+/// A content type the main site writes now, a template: a site made before has
+/// none of the name.
+async fn template(label: &str) -> String {
+    let name = network_type(label).await;
+    sqlx::query("UPDATE item_type SET template = TRUE WHERE type = $1")
+        .bind(&name)
+        .execute(&app().db)
+        .await
+        .expect("the main site's own");
+    app().state.content_types().reload_from_db().await.unwrap();
     name
 }
 
@@ -1706,7 +1721,7 @@ async fn stored_fields(site: Option<&Site>, kind: &str) -> Vec<String> {
             .await
         }
         None => {
-            sqlx::query_scalar("SELECT settings FROM item_type WHERE type = $1")
+            sqlx::query_scalar("SELECT settings FROM item_type_of(NULL, $1)")
                 .bind(kind)
                 .fetch_one(db)
                 .await
@@ -1902,13 +1917,15 @@ fn a_field_form_of_one_site_adds_nothing_from_another() {
     });
 }
 
-/// A network type is no more a site owner's by the button than by the form.
-/// The pages save no form state for one, so it is seeded.
+/// The main site's own type is no more a site owner's by the button than by the
+/// form, and a type every site has is changed on the owner's site alone. The
+/// pages save no form state for the first, so it is seeded.
 #[test]
-fn the_button_adds_no_field_to_a_network_type_from_a_site() {
+fn the_button_adds_a_field_to_the_sites_types_alone() {
     run_test(async {
-        let network = network_type("button").await;
         let a = seed_site("b659f").await;
+        let network = template("button").await;
+        let shipped = network_type("shipped").await;
         let owner = Browser::sign_in(&a.host, "owner").await;
         let own = format!("recipe_{}", suffix());
         owner.add_type(&own).await;
@@ -1916,6 +1933,12 @@ fn the_button_adds_no_field_to_a_network_type_from_a_site() {
             .get(&format!("/admin/structure/types/{network}/fields"))
             .await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND);
+
+        let (token, build_id) = owner.field_form(&shipped).await;
+        let answer = owner.press_add_field(&token, &build_id, "ours").await;
+        added(&answer, &shipped, "ours");
+        assert_eq!(stored_fields(Some(&a), &shipped).await, ["ours"]);
+        assert!(stored_fields(None, &shipped).await.is_empty());
 
         // A type nobody has is answered in the same words.
         let missing = format!("nothing_{}", suffix());
@@ -2435,21 +2458,21 @@ fn a_member_without_the_permission_sets_no_field_access() {
     });
 }
 
-/// A type of the network and one of another site are not found on the site's
-/// host, by the screen, by the tool and by a proposal, in the words a type
+/// A type of the main site's own and one of another site are not found on the
+/// site's host, by the screen, by the tool and by a proposal, in the words a type
 /// nobody has gets.
 #[test]
 fn field_access_finds_only_the_sites_own_types() {
     run_test(async {
-        let network = network_type("access").await;
+        let a = seed_site("b660g").await;
+        let b = seed_site("b660h").await;
+        let network = template("access").await;
         app()
             .state
             .content_types()
             .add_field(&network, "note", "Note", "text_long")
             .await
             .expect("a field");
-        let a = seed_site("b660g").await;
-        let b = seed_site("b660h").await;
         let theirs = format!("event_{}", suffix());
         Browser::sign_in(&b.host, "owner")
             .await
@@ -2715,7 +2738,8 @@ fn a_deleted_field_leaves_the_grants_of_other_sites() {
 
 /// On the network host the screen is the network administrator's, for any
 /// type, over the network's roles. A field deleted there takes its grants
-/// from every role that held them, a site's included.
+/// from the network's roles; a site's type is the site's, and so are the
+/// grants of its fields.
 #[test]
 fn a_network_administrator_sets_field_access_as_before() {
     run_test(async {
@@ -2758,10 +2782,11 @@ fn a_network_administrator_sets_field_access_as_before() {
             held(crew).await,
             ["edit", "view"].map(|op| field_permission(op, &kind, "note"))
         );
-        assert_eq!(held(desk).await, [view], "not the screen's to change");
+        assert_eq!(held(desk).await, [view.clone()], "not the screen's to change");
 
         let path = format!("/admin/structure/types/{kind}/fields/note/delete");
         saved(&admin.submit(&path, "field_delete_form", &path, "").await);
-        assert!(field_grants(&kind).await.is_empty());
+        assert!(held(crew).await.is_empty());
+        assert_eq!(held(desk).await, [view], "the site's own");
     });
 }

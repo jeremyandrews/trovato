@@ -276,7 +276,7 @@ fn translations_from(media: &str, file: &str, reading: Reading) -> String {
 fn other_holders(file: &str, reading: Reading) -> String {
     format!(
         "FROM item_reference hr JOIN {items} ON h.id = hr.source_id \
-         JOIN item_type ht ON ht.type = h.type \
+         JOIN LATERAL item_type_of(h.tenant_id, h.type) ht ON TRUE \
          WHERE hr.target_id = {file}.media_id AND hr.tenant_id = {file}.tenant_id \
          AND h.tenant_id = {file}.tenant_id AND h.kind = {MEDIA_CODE} \
          AND hr.stage_id = COALESCE({file}.media_stage_id, h.stage_id) \
@@ -504,8 +504,8 @@ mod tests {
         assert!(alone.other.contains("article"), "{alone:?}");
         let asked = SourceRule::of(&editor, None, true, "$2", Reading::Live);
         assert!(!asked.other.contains("article"), "{asked:?}");
-        assert!(!decide_sql(&editor, None, false, None, Reading::Live).contains("LATERAL"));
-        assert!(decide_sql(&editor, None, true, None, Reading::Live).contains("LATERAL"));
+        assert!(!decide_sql(&editor, None, false, None, Reading::Live).contains("LEFT JOIN LATERAL"));
+        assert!(decide_sql(&editor, None, true, None, Reading::Live).contains("LEFT JOIN LATERAL"));
     }
 
     /// A viewer nothing is granted sees no source.

@@ -402,7 +402,7 @@ macro_rules! placed_tiles_sql {
              i.item_group_id, i.retention_days, i.comment_mode, i.kind, \
              t.settings->'tile'->>'renderer' AS renderer_name, ",
             $words,
-            " FROM item i JOIN item_type t ON t.type = i.type ",
+            " FROM item i JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE ",
             $join,
             " WHERE i.id = ANY($1) AND i.tenant_id = $2 AND i.kind = $3 AND i.stage_id = $4 \
              AND i.status = 1 ORDER BY i.title, i.id"
@@ -602,8 +602,9 @@ pub async fn render_tile_item_html(
         Some(renderer) => renderer,
         None => {
             let settings: Option<serde_json::Value> = sqlx::query_scalar(
-                "SELECT settings FROM item_type WHERE type = $1 AND kind = $2",
+                "SELECT settings FROM item_type_of($1, $2) WHERE kind = $3",
             )
+            .bind(crate::tenant_scope::write_tenant())
             .bind(&item.item_type)
             .bind(crate::content::kind::TILE_KIND)
             .fetch_optional(render.state.db())

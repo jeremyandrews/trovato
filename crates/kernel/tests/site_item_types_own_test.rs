@@ -25,6 +25,7 @@ use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::content::comment_kind::NewComment;
 use trovato_kernel::content::menu_link_kind::NewMenuLink;
 use trovato_kernel::content::tag_kind::NewTag;
+use trovato_kernel::group::{GroupContentType, GroupType, GroupVisibility};
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
@@ -33,6 +34,7 @@ use trovato_kernel::services::{site_roles, site_templates, tenant_service};
 use trovato_kernel::state::AppState;
 use trovato_kernel::tap::UserContext;
 use trovato_kernel::tenant_scope::{self, Scope};
+use trovato_kernel::tools::{self, Channel, Mode, Principal};
 use uuid::Uuid;
 
 const NETWORK_HOST: &str = "network.bg57s5-test.invalid";
@@ -456,6 +458,28 @@ fn each_site_changes_a_shipped_type_for_itself_alone() {
             assert_eq!(listed, [label.to_string()], "{}", site.machine);
             assert_eq!(stored, [label.to_string()], "{}", site.machine);
 
+            // The tools, which the JSON API, MCP and the assistant call too.
+            if site.tenant != DEFAULT_TENANT_ID {
+                let answer = tenant_scope::scope(
+                    scope_of(site.tenant),
+                    tools::invoke(
+                        &app().state,
+                        &Principal::session(site.owner),
+                        Channel::Form,
+                        "content_type_list",
+                        json!({}),
+                        Mode::Execute,
+                    ),
+                )
+                .await
+                .expect("list the types");
+                let answer = answer.into_value().to_string();
+                assert!(answer.contains(label), "{}: {answer}", site.machine);
+                for (_, other, _) in &expected {
+                    assert_eq!(answer.contains(other), other == label, "{other}: {answer}");
+                }
+            }
+
             // The screens: the owner opens the type and adds content of it.
             let browser = Browser::owner_of(site).await;
             let types = browser.page("/admin/structure/types").await;
@@ -675,7 +699,7 @@ fn a_copy_keeps_its_kind() {
             assert!(items.tag(tag.id).await.unwrap().is_some());
             assert_eq!(
                 common::tiles::by_id(db, tile.id).await.map(|t| t.tile_type),
-                Some("basic".to_string())
+                Some("custom_html".to_string())
             );
             assert!(items.delete_comment(comment.id, &who).await.unwrap());
             assert!(items.delete_tag(tag.id, &who).await.unwrap());
@@ -1264,21 +1288,7 @@ async fn a_plugins_new_field_reaches_each_sites_copy() {
         bare_site(&pool, "plain").await,
         bare_site(&pool, "wrote").await,
     );
-    install.cookbook(&recipe(&["steps"]));
-    let state = install.start().await;
-    tenant_scope::scope(scope_of(changed), async {
-        state
-            .content_types()
-            .update("s5_recipe", "Our recipe", None, json!({}))
-            .await
-            .expect("the site changes the plugin's type");
-        state
-            .content_types()
-            .add_field("s5_recipe", "ours", "Ours", "text")
-            .await
-            .expect("the site adds a field");
-    })
-    .await;
+    // Before the plugin comes.
     tenant_scope::scope(
         scope_of(wrote),
         ItemType::import_replace(
@@ -1297,6 +1307,21 @@ async fn a_plugins_new_field_reaches_each_sites_copy() {
     )
     .await
     .expect("a site writes a type of the plugin's name");
+    install.cookbook(&recipe(&["steps"]));
+    let state = install.start().await;
+    tenant_scope::scope(scope_of(changed), async {
+        state
+            .content_types()
+            .update("s5_recipe", "Our recipe", None, json!({}))
+            .await
+            .expect("the site changes the plugin's type");
+        state
+            .content_types()
+            .add_field("s5_recipe", "ours", "Ours", "text")
+            .await
+            .expect("the site adds a field");
+    })
+    .await;
     drop(state);
 
     install.cookbook(&recipe(&["steps", "minutes"]));
@@ -1497,7 +1522,50 @@ fn an_item_page_shows_its_own_sites_fields() {
                 .page(&format!("/item/{id}"))
                 .await;
             assert!(page.contains("shared words"));
-            assert_eq!(page.contains("only on A"), shows, "{}", site.machine);
+            // B's type has no such field: what the item holds is no field's, and
+            // is shown without a label.
+            assert_eq!(page.contains("a_words"), shows, "{}: {page}", site.machine);
         }
+    });
+}
+
+/// A network group type is seen by every site, so each gets a copy of the item
+/// types it is made of; and it does not take the name of a type a site wrote,
+/// whose items would become groups.
+#[test]
+fn a_network_group_types_item_types_reach_every_site() {
+    run_test(async {
+        let site = seed_site("s5group").await;
+        let (club, post, taken) = (type_name("club"), type_name("post"), type_name("team"));
+        let types = app().state.content_types();
+        for (name, tenant) in [(&post, DEFAULT_TENANT_ID), (&taken, site.tenant)] {
+            tenant_scope::scope(
+                scope_of(tenant),
+                types.create(name, "A type", None, json!({})),
+            )
+            .await
+            .unwrap();
+        }
+        let named = |name: &str| {
+            let mut group_type = GroupType::new(name, "Club", GroupVisibility::Public);
+            group_type.content_types = vec![GroupContentType {
+                item_type: post.clone(),
+                cardinality: 1,
+            }];
+            group_type
+        };
+        let groups = app().state.groups();
+        groups.save_type(&named(&club)).await.expect("a group type");
+        assert!(reads(&site, &club).await.is_some());
+        assert!(reads(&site, &post).await.is_some());
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            groups.create_group(&club, "Rowers", 1, &admin()),
+        )
+        .await
+        .expect("a group on the site");
+        let refused = groups.save_type(&named(&taken)).await.unwrap_err();
+        assert!(refused.to_string().contains("is owned by a site"), "{refused:#}");
+        groups.delete_type(&club).await.unwrap();
     });
 }

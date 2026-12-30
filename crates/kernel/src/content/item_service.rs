@@ -2388,15 +2388,12 @@ impl ItemService {
     ) -> Result<()> {
         // On the transaction's own connection: the item row is locked, and a
         // second connection from the pool could wait on a saturated one.
-        let known: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM item_type WHERE type = $1) \
-                 OR EXISTS(SELECT 1 FROM site_item_type WHERE type = $1 AND tenant_id = $2)",
-        )
-        .bind(to)
-        .bind(crate::tenant_scope::site_host_tenant())
-        .fetch_one(&mut **tx)
-        .await
-        .context("failed to check item type existence")?;
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of($1, $2))")
+            .bind(crate::tenant_scope::write_tenant())
+            .bind(to)
+            .fetch_one(&mut **tx)
+            .await
+            .context("failed to check item type existence")?;
         if !known {
             anyhow::bail!("content type '{to}' does not exist");
         }

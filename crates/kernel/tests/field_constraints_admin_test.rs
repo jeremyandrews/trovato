@@ -1648,6 +1648,7 @@ fn an_import_counts_translated_values_and_judges_empty_as_the_kernel_does() {
 fn a_links_translated_title_and_a_translation_on_a_stage_count() {
     run_test(async {
         use trovato_kernel::content::type_import::count_holding_in;
+        use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
         let db = common::migrated_db::migrated_scratch_file_copy("fca_link").await;
         let pool = db.pool().clone();
         let name = "fca_link_probe";
@@ -1662,7 +1663,7 @@ fn a_links_translated_title_and_a_translation_on_a_stage_count() {
             .expect("store the probe type");
         let held = async || -> Vec<i64> {
             let fields = ["booking".to_string(), "legacy".to_string()];
-            count_holding_in(&pool, None, name, &fields)
+            count_holding_in(&pool, DEFAULT_TENANT_ID, name, &fields)
                 .await
                 .unwrap()
                 .into_values()

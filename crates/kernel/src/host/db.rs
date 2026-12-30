@@ -567,33 +567,37 @@ fn enforce_table(
 /// `table-not-declared`, the code a refused table has always returned (the SDK
 /// is unchanged), and logged with the statement and the reason. It never runs
 /// unscoped. Outside a `host` mode request, and on the network host, the
-/// statement is returned byte for byte.
+/// statement is returned byte for byte, unless it reads the item types: those
+/// are the request's site's everywhere ([`sql_scope::read_types_of`]).
 fn scope_raw(sql: &str) -> std::result::Result<ScopedRaw<'_>, i32> {
+    let refuse = |reason: sql_scope::ScopeRefusal| {
+        warn!(sql = sql, reason = %reason, "plugin raw SQL refused: it cannot be scoped to the site");
+        host_errors::ERR_TABLE_NOT_DECLARED
+    };
+    let sql = sql_scope::read_types_of(sql, crate::tenant_scope::write_tenant())
+        .map_err(refuse)?
+        .map_or(std::borrow::Cow::Borrowed(sql), std::borrow::Cow::Owned);
     let Some(site) = crate::tenant_scope::site_host_tenant() else {
         return Ok(ScopedRaw {
-            sql: std::borrow::Cow::Borrowed(sql),
+            sql,
             stamped: Vec::new(),
             site: None,
         });
     };
-    match sql_scope::scope(sql, site) {
-        Ok(sql_scope::Scoped::Unchanged) => Ok(ScopedRaw {
-            sql: std::borrow::Cow::Borrowed(sql),
+    match sql_scope::scope(&sql, site).map_err(refuse)? {
+        sql_scope::Scoped::Unchanged => Ok(ScopedRaw {
+            sql,
             stamped: Vec::new(),
             site: Some(site),
         }),
-        Ok(sql_scope::Scoped::Rewritten {
+        sql_scope::Scoped::Rewritten {
             sql: scoped,
             stamped,
-        }) => Ok(ScopedRaw {
+        } => Ok(ScopedRaw {
             sql: std::borrow::Cow::Owned(scoped),
             stamped,
             site: Some(site),
         }),
-        Err(reason) => {
-            warn!(sql = sql, reason = %reason, "plugin raw SQL refused on a site host: it cannot be scoped to the site");
-            Err(host_errors::ERR_TABLE_NOT_DECLARED)
-        }
     }
 }
 

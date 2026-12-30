@@ -6,10 +6,10 @@
 //! code puts in the database: the kernel's (`core.*` gathers, the `page` and
 //! `comment` types, the built in text formats) and each plugin's (what its
 //! migrations and taps seed). Each is known by its owner (`kernel` or the
-//! plugin's name), its kind and id, and the SHA-256 of its canonical JSON
-//! ([`crate::canonical`]) as the code shipped it.
+//! plugin's name), its kind and id, its canonical JSON ([`crate::canonical`])
+//! as the code shipped it, and the SHA-256 of that.
 //!
-//! The hashes ship with the code, never read from the database: an operator
+//! The definitions ship with the code, never read from the database: an operator
 //! may have edited a shipped gather, and a hash taken from the edited row
 //! would call the edit shipped. They are generated, one file per owner under
 //! `crates/kernel/catalogue/`, by a test that installs a fresh database with
@@ -18,6 +18,10 @@
 //! command when a file is out of date). Every start writes the kernel's and
 //! the enabled plugins' hashes to `catalogue_definition` in one statement
 //! ([`record_shipped`]); a page request reads none of it.
+//!
+//! [`shipped_definition`] is the definition itself: what the first start after
+//! an upgrade puts a changed row back to
+//! ([`crate::services::catalogue_split`]).
 //!
 //! [`report`] compares each with the definition stored now: the same hash is
 //! [`DefinitionState::Shipped`], another one an operator's edit
@@ -41,8 +45,8 @@ pub const REGENERATE: &str =
     "UPDATE_CATALOGUE=1 cargo test -p trovato-kernel --test catalogue_shipped_test";
 
 /// The first line of every file under `crates/kernel/catalogue/`.
-pub const FILE_HEADER: &str = "# What this owner ships: kind, id and the SHA-256 of its canonical \
-     JSON, one per line. Generated; do not edit.";
+pub const FILE_HEADER: &str = "# What this owner ships: kind, id, the SHA-256 of its canonical JSON \
+     and that JSON, one per line. Generated; do not edit.";
 
 /// The kinds of definition the catalogue records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,14 +124,16 @@ pub struct Shipped {
     pub id: String,
     /// SHA-256 of its canonical JSON, lowercase hex.
     pub sha256: String,
+    /// Its canonical JSON: every column of its row but the timestamps.
+    pub json: String,
 }
 
 /// The definitions the file `text` of `owner` lists.
 ///
 /// # Errors
 ///
-/// When a line is not `kind<TAB>id<TAB>sha256` with a known kind and a hash
-/// of 64 lowercase hex digits.
+/// When a line is not `kind<TAB>id<TAB>sha256<TAB>json` with a known kind and a
+/// hash of 64 lowercase hex digits.
 pub fn parse_file(owner: &str, text: &str) -> Result<Vec<Shipped>> {
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -135,9 +141,9 @@ pub fn parse_file(owner: &str, text: &str) -> Result<Vec<Shipped>> {
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
-        let [kind, id, sha256] = fields.as_slice() else {
+        let [kind, id, sha256, json] = fields.as_slice() else {
             bail!(
-                "catalogue file of {owner}, line {}: not kind, id and hash",
+                "catalogue file of {owner}, line {}: not kind, id, hash and definition",
                 n + 1
             );
         };
@@ -159,19 +165,25 @@ pub fn parse_file(owner: &str, text: &str) -> Result<Vec<Shipped>> {
             kind: (*kind).to_string(),
             id: (*id).to_string(),
             sha256: (*sha256).to_string(),
+            json: (*json).to_string(),
         });
     }
     Ok(out)
 }
 
-/// The file of `owner` listing `definitions` (each `(kind, id, sha256)`),
-/// sorted, as the generating test writes it.
-pub fn render_file(definitions: &[(String, String, String)]) -> String {
-    let mut sorted = definitions.to_vec();
-    sorted.sort();
+/// The file of `owner` listing `definitions` (each `(kind, id, json)`, the JSON
+/// canonical), sorted, as the generating test writes it. Canonical JSON holds no
+/// tab and no line break: both are escaped in a string.
+pub fn render_file(definitions: &[(String, String, serde_json::Value)]) -> String {
+    let mut sorted: Vec<&(String, String, serde_json::Value)> = definitions.iter().collect();
+    sorted.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let mut out = format!("{FILE_HEADER}\n# Regenerate: {REGENERATE}\n");
-    for (kind, id, sha256) in sorted {
-        out.push_str(&format!("{kind}\t{id}\t{sha256}\n"));
+    for (kind, id, definition) in sorted {
+        out.push_str(&format!(
+            "{kind}\t{id}\t{}\t{}\n",
+            crate::canonical::sha256_hex(definition),
+            crate::canonical::canonical_json(definition)
+        ));
     }
     out
 }
@@ -191,6 +203,34 @@ pub fn shipped_by(enabled: impl Fn(&str) -> bool) -> Result<Vec<Shipped>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// The definition `id` of `kind` as `owner` ([`KERNEL`] or a plugin, with or
+/// without its `trovato_` prefix) ships it: its row without the timestamps.
+/// `None` when it ships none, or a plugin outside this repository does.
+///
+/// # Errors
+///
+/// When a compiled in file does not parse, which its test prevents.
+pub fn shipped_definition(
+    owner: &str,
+    kind: DefinitionKind,
+    id: &str,
+) -> Result<Option<serde_json::Value>> {
+    let wanted = names::unprefixed(owner);
+    for (file_owner, text) in SHIPPED_FILES {
+        if names::unprefixed(file_owner) != wanted {
+            continue;
+        }
+        for shipped in parse_file(file_owner, text)? {
+            if shipped.kind == kind.as_str() && shipped.id == id {
+                return serde_json::from_str(&shipped.json)
+                    .map(Some)
+                    .context("a shipped definition does not parse");
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Write what the kernel and the enabled plugins ship to
@@ -259,9 +299,12 @@ pub struct Stored {
     pub id: String,
     /// SHA-256 of its canonical JSON now.
     pub sha256: String,
+    /// The definition now.
+    pub definition: serde_json::Value,
 }
 
-/// Every network item type, gather and text format stored now, with the hash
+/// Every catalogue item type, network gather and text format stored now, as the
+/// main site reads it (its own copy of an item type it changed), with the hash
 /// of what it holds, in one statement. A row's canonical JSON is every column
 /// but its timestamps (`created`, `changed`), so saving a definition
 /// unchanged leaves its hash as it was.
@@ -275,13 +318,17 @@ pub async fn stored(pool: &PgPool) -> Result<Vec<Stored>> {
                 to_jsonb(g) - 'created' - 'changed' - 'tenant_id' \
            FROM gather_query g WHERE tenant_id IS NULL \
          UNION ALL \
-         SELECT 'item_type', type::text, plugin::text, to_jsonb(t) - 'created' - 'changed' \
+         SELECT 'item_type', t.type::text, t.plugin::text, \
+                COALESCE(to_jsonb(s) - 'tenant_id', to_jsonb(t) - 'template') \
            FROM item_type t \
+           LEFT JOIN site_item_type s ON s.type = t.type AND s.tenant_id = $2 \
+          WHERE NOT t.template \
          UNION ALL \
          SELECT 'text_format', format::text, $1, to_jsonb(f) - 'created' - 'changed' \
            FROM text_format f",
     )
     .bind(KERNEL_PLUGIN_COLUMN)
+    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .fetch_all(pool)
     .await
     .context("failed to read the stored definitions")?;
@@ -299,6 +346,7 @@ pub async fn stored(pool: &PgPool) -> Result<Vec<Stored>> {
                 kind,
                 id,
                 sha256: crate::canonical::sha256_hex(&doc),
+                definition: doc,
             })
         })
         .collect();
@@ -414,6 +462,10 @@ mod tests {
                     s.kind,
                     s.id
                 );
+                let json: serde_json::Value =
+                    serde_json::from_str(&s.json).expect("a shipped definition parses");
+                assert_eq!(crate::canonical::canonical_json(&json), s.json);
+                assert_eq!(crate::canonical::sha256_hex(&json), s.sha256, "{}", s.id);
             }
         }
         assert!(owners().contains(KERNEL));
@@ -434,14 +486,38 @@ mod tests {
     fn a_file_round_trips_and_a_bad_line_is_refused() {
         let hash = "a".repeat(64);
         let text = render_file(&[
-            ("text_format".into(), "plain_text".into(), hash.clone()),
-            ("gather".into(), "core.all_items".into(), hash.clone()),
+            (
+                "text_format".into(),
+                "plain_text".into(),
+                serde_json::json!({"name": "Plain\ttext\n"}),
+            ),
+            (
+                "gather".into(),
+                "core.all_items".into(),
+                serde_json::json!({}),
+            ),
         ]);
         let parsed = parse_file("kernel", &text).expect("a rendered file parses");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].kind, "gather", "sorted by kind and id");
-        assert!(parse_file("kernel", "gather\tx\n").is_err());
-        assert!(parse_file("kernel", &format!("view\tx\t{hash}\n")).is_err());
-        assert!(parse_file("kernel", "gather\tx\tABC\n").is_err());
+        assert_eq!(parsed[1].json, r#"{"name":"Plain\ttext\n"}"#);
+        assert!(parse_file("kernel", &format!("gather\tx\t{hash}\n")).is_err());
+        assert!(parse_file("kernel", &format!("view\tx\t{hash}\t{{}}\n")).is_err());
+        assert!(parse_file("kernel", "gather\tx\tABC\t{}\n").is_err());
+    }
+
+    #[test]
+    fn a_shipped_definition_is_found_by_its_owner() {
+        let of = |owner: &str, id: &str| {
+            shipped_definition(owner, DefinitionKind::ItemType, id).expect("the files parse")
+        };
+        assert_eq!(
+            of(KERNEL, "page").expect("the kernel ships page")["type"],
+            "page"
+        );
+        assert!(of(names::TROVATO_BLOG, "blog").is_some());
+        assert!(of("blog", "blog").is_some(), "without its prefix");
+        assert!(of(KERNEL, "blog").is_none(), "another owner's");
+        assert!(of(KERNEL, "no_such_type").is_none());
     }
 }

@@ -380,7 +380,7 @@ pub async fn generate(
         });
     }
     let has_blog_type: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = 'blog')")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type_of(NULL, 'blog'))")
             .fetch_one(pool)
             .await?;
     if !has_blog_type {
@@ -391,7 +391,7 @@ pub async fn generate(
     }
     if options.tiles > 0 {
         let tile_types: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM item_type WHERE kind = 'tile' AND type = ANY($1)",
+            "SELECT count(*) FROM item_types_of(NULL) WHERE kind = 'tile' AND type = ANY($1)",
         )
         .bind(&TILE_ROTATION[..])
         .fetch_one(pool)
@@ -402,7 +402,7 @@ pub async fn generate(
     }
     if options.media > 0 {
         let media_types: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM item_type WHERE kind = 'media' AND type = ANY($1)",
+            "SELECT count(*) FROM item_types_of(NULL) WHERE kind = 'media' AND type = ANY($1)",
         )
         .bind(&MEDIA_TYPES[..])
         .fetch_one(pool)

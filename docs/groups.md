@@ -27,7 +27,10 @@ plugin host calls (B298c).
 | `roles` | Its group roles (below) |
 
 Saving a group type whose item type does not exist creates a plain item type
-of that name. A group type cannot list another group type as content: groups
+of that name. A group type saved on the main site is seen by every site, so each
+site gets its own copy of that item type and of the content types the group type
+lists, unless it has one; it is refused when a site wrote an item type of the
+group type's name itself. A group type cannot list another group type as content: groups
 do not nest. A content type cannot be dropped from a group type while items of
 that type are still in its groups.
 

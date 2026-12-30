@@ -98,7 +98,7 @@ struct UndeclaredField {
 
 /// Every field a plugin stopped declaring, by plugin, type and field.
 async fn undeclared_fields(state: &AppState) -> Vec<UndeclaredField> {
-    let types = match crate::models::ItemType::list_network(state.db()).await {
+    let types = match crate::models::ItemType::list(state.db()).await {
         Ok(types) => types,
         Err(e) => {
             tracing::warn!(error = %e, "failed to read the item types for the plugin page");

@@ -1,0 +1,190 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Definitions that every site has of its own are read for a site (hosted
+//! tenancy part S5, `docs/design/hosted-tenancy.md`, "What S5 built").
+//!
+//! A name alone no longer says which definition is meant: each site may have
+//! its own of it. A statement that reads the tables directly answers with the
+//! shipped one, or with another site's, and nothing fails until a site changes
+//! one. So this test reads the kernel's source and its migrations and refuses
+//! every statement over the tables of [`KINDS`] outside a reviewed list, naming
+//! the function to use instead.
+//!
+//! A plugin's raw SQL is not looked at: the host answers its reads of the table
+//! with the request's site's rows (`host::sql_scope::read_types_of`).
+//!
+//! **Another kind of definition** divided the same way is one entry of
+//! [`KINDS`]. No database.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+
+/// A kind of definition every site has of its own.
+struct Kind {
+    /// The tables that hold it.
+    tables: &'static [&'static str],
+    /// What to use instead of reading them.
+    instead: &'static str,
+    /// The migration that divided it: the ones before it are history.
+    since: &'static str,
+    /// The files whose statements were reviewed: path, how many, and why each
+    /// is right although it names no site.
+    allowed: &'static [(&'static str, usize, &'static str)],
+}
+
+const KINDS: &[Kind] = &[Kind {
+    tables: &["item_type", "site_item_type"],
+    instead: "In SQL over items join `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`; \
+              for every type a site reads select from `item_types_of(tenant)`. In Rust use \
+              `ItemType::find_by_type`, `ItemType::list` or the registry (`content_types()`), \
+              and change a type through `ItemType::open_for_write`.",
+    since: "20270102014455",
+    allowed: &[
+        ("crates/kernel/src/models/item_type.rs", 23, "the model: the rule itself, its writes and its reads of one table by design"),
+        ("crates/kernel/src/services/catalogue_split.rs", 5, "the first start, which divides the rows between the two tables"),
+        ("crates/kernel/src/services/site_templates.rs", 3, "whether a site wrote a type itself, and the grants of the sites given a copy"),
+        ("crates/kernel/src/catalogue.rs", 2, "the main site's definition of each catalogue type beside what is shipped"),
+        ("crates/kernel/src/config_storage/site.rs", 1, "a site's export: the types it owns, by its tenant id"),
+        ("crates/kernel/src/plugin/permission_registry.rs", 1, "the type names of every site, for the permissions they make"),
+        ("crates/kernel/src/services/install.rs", 1, "a fresh install completes the shipped page type before any site has a copy"),
+        ("crates/kernel/src/services/site_roles.rs", 1, "a new site's roles: it has every shipped type and a copy of every template"),
+        ("crates/kernel/src/services/tenant_service.rs", 1, "locks the shared types while a site is made"),
+        ("crates/kernel/src/host/db.rs", 1, "a unit test's plugin statement, which the host answers with the site's types"),
+        ("crates/kernel/src/host/sql_scope_tests.rs", 3, "the statements the host rewrites to the site's own types"),
+        ("crates/kernel-test-common/src/lib.rs", 7, "fixtures that put a type and its copies back after a test"),
+    ],
+}];
+
+/// The statements of `text` that name one of `tables` after a word that takes a
+/// table. A Rust string continued on the next line is read as one line, and a
+/// comment is not read.
+fn statements(text: &str, tables: &[&str]) -> Vec<String> {
+    let code: String = text
+        .lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("//") && !line.starts_with("--")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let code = Regex::new(r"\\\n\s*").unwrap().replace_all(&code, "");
+    let names = tables.join("|");
+    let direct = Regex::new(&format!(
+        r#"(?i)(?:\b(?:FROM|JOIN|INTO|UPDATE|USING|TABLE|ON)\s+(?:ONLY\s+)?|,\s*)(?:public\.)?(?:\\?")?(?:{names})(?:\\?")?(?:\s+(?:AS\s+)?[a-z_]+)?\s*(?:$|[\s,;)("])"#
+    ))
+    .unwrap();
+    // A comma before the name is a second table only where a FROM is before it.
+    let listed = Regex::new(r"(?i)\bFROM\b[^;]*$").unwrap();
+    direct
+        .find_iter(&code)
+        // A word of a message is no statement: an UPDATE is followed by SET.
+        .filter(|found| {
+            let word = found.as_str().trim_start().to_ascii_lowercase();
+            !word.starts_with("update") || {
+                let rest = code[found.start()..].split_whitespace().take(5);
+                rest.map(str::to_ascii_lowercase).any(|w| w == "set")
+            }
+        })
+        .filter(|found| {
+            !found.as_str().starts_with(',') || {
+                let line = code[..found.start()].rfind('\n').map_or(0, |at| at + 1);
+                listed.is_match(&code[line..found.start()])
+            }
+        })
+        .map(|found| found.as_str().split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// Every file under `dir` with the extension `ext`.
+fn files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, ext, out);
+        } else if path.extension().is_some_and(|e| e == ext) {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn no_code_reads_a_sites_definitions_without_the_site() {
+    let root = common::project_root();
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(root.join("crates")).unwrap() {
+        let src = entry.unwrap().path().join("src");
+        if src.is_dir() {
+            files(&src, "rs", &mut sources);
+        }
+    }
+    let mut migrations = Vec::new();
+    files(&root.join("crates/kernel/migrations"), "sql", &mut migrations);
+
+    for kind in KINDS {
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for path in sources.iter().chain(&migrations) {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name.ends_with(".sql") && *name < *format!("{}_~", kind.since) {
+                continue;
+            }
+            let hits = statements(&std::fs::read_to_string(path).unwrap(), kind.tables);
+            if !hits.is_empty() {
+                let relative = path.strip_prefix(&root).unwrap().display().to_string();
+                found.insert(relative, hits);
+            }
+        }
+        let mut problems = Vec::new();
+        for (file, hits) in &found {
+            let allowed = kind.allowed.iter().find(|(name, ..)| name == file);
+            if allowed.map(|(_, n, _)| *n) != Some(hits.len()) {
+                problems.push(format!(
+                    "{file}: {} (reviewed: {}): {hits:#?}",
+                    hits.len(),
+                    allowed.map_or(0, |(_, n, _)| *n)
+                ));
+            }
+        }
+        for (file, _, why) in kind.allowed {
+            assert!(why.len() > 20, "{file} needs a reason a reviewer accepts");
+            if !found.contains_key(*file) {
+                problems.push(format!("{file}: reviewed, and holds no such statement now"));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "these files read {} without a site. {}\nA statement that is right as it is gets \
+             its reason in KINDS in this file.\n{}",
+            kind.tables.join(" and "),
+            kind.instead,
+            problems.join("\n")
+        );
+    }
+}
+
+/// The scan sees what it is there to see.
+#[test]
+fn the_scan_finds_a_read_however_it_is_written() {
+    let tables = &["item_type", "site_item_type"];
+    for sql in [
+        r#"query("SELECT label FROM item_type WHERE type = $1")"#,
+        "query(\"SELECT 1 FROM item i \\\n     JOIN item_type t ON t.type = i.type\")",
+        r#"query("SELECT 1 FROM item i, item_type t WHERE t.type = i.type")"#,
+        r#"query("UPDATE site_item_type SET label = $1")"#,
+        r#"query("SELECT 1 FROM public.\"item_type\"")"#,
+        "query(\"SELECT 1\n    FROM\n    item_type\n\")",
+    ] {
+        assert_eq!(statements(sql, tables).len(), 1, "{sql}");
+    }
+    for sql in [
+        r#"query("SELECT t.label FROM item i JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE")"#,
+        r#"query("SELECT * FROM item_types_of($1)")"#,
+        r#"query("SELECT item_type, field FROM item_field_index WHERE item_type = $1")"#,
+        "// SELECT 1 FROM item_type",
+        "fn f(id: Uuid, item_type: &str)",
+    ] {
+        assert!(statements(sql, tables).is_empty(), "{sql}");
+    }
+}

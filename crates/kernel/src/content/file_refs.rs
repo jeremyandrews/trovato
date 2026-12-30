@@ -172,7 +172,7 @@ pub(crate) async fn load_field_definitions(
     conn: &mut PgConnection,
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
-    load_field_definitions_on(conn, item_type, crate::tenant_scope::site_host_tenant()).await
+    load_field_definitions_on(conn, item_type, crate::tenant_scope::write_tenant()).await
 }
 
 /// [`load_field_definitions`] as the site `site` sees them (`None`: the
@@ -180,20 +180,16 @@ pub(crate) async fn load_field_definitions(
 pub(crate) async fn load_field_definitions_on(
     conn: &mut PgConnection,
     item_type: &str,
-    site: Option<Uuid>,
+    site: Uuid,
 ) -> Result<Vec<FieldDefinition>> {
-    let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT settings -> 'fields' FROM (\
-                SELECT type, settings, 0 AS rank FROM site_item_type WHERE tenant_id = $2 \
-                UNION ALL SELECT type, settings, 1 FROM item_type) t \
-             WHERE type = $1 ORDER BY rank LIMIT 1",
-    )
-    .bind(item_type)
-    .bind(site)
-    .fetch_optional(&mut *conn)
-    .await
-    .context("failed to read the item type's fields")?
-    .flatten();
+    let raw: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT settings -> 'fields' FROM item_type_of($1, $2)")
+            .bind(site)
+            .bind(item_type)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to read the item type's fields")?
+            .flatten();
     Ok(parse_definitions(raw))
 }
 
@@ -206,15 +202,11 @@ pub(crate) async fn load_item_field_definitions(
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT settings -> 'fields' FROM (\
-                SELECT type, settings, 0 AS rank FROM site_item_type \
-                WHERE tenant_id = (SELECT NULLIF(tenant_id, $3) FROM item WHERE id = $2) \
-                UNION ALL SELECT type, settings, 1 FROM item_type) t \
-             WHERE type = $1 ORDER BY rank LIMIT 1",
+        "SELECT settings -> 'fields' \
+         FROM item_type_of((SELECT tenant_id FROM item WHERE id = $2), $1)",
     )
     .bind(item_type)
     .bind(id)
-    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .fetch_optional(&mut *conn)
     .await
     .context("failed to read the item type's fields")?
@@ -232,18 +224,13 @@ pub(crate) async fn load_item_field_definitions_and_kind(
     item_type: &str,
 ) -> Result<(Vec<FieldDefinition>, i16)> {
     let (raw, kind): (Option<serde_json::Value>, Option<i16>) = sqlx::query_as(
-        "WITH it AS MATERIALIZED (SELECT kind, NULLIF(tenant_id, $3) AS site FROM item \
-                                  WHERE id = $2) \
-         SELECT (SELECT settings -> 'fields' FROM (\
-                     SELECT type, settings, 0 AS rank FROM site_item_type \
-                     WHERE tenant_id = (SELECT site FROM it) \
-                     UNION ALL SELECT type, settings, 1 FROM item_type) t \
-                 WHERE type = $1 ORDER BY rank LIMIT 1), \
+        "WITH it AS MATERIALIZED (SELECT kind, tenant_id FROM item WHERE id = $2) \
+         SELECT (SELECT settings -> 'fields' \
+                 FROM item_type_of((SELECT tenant_id FROM it), $1)), \
                 (SELECT kind FROM it)",
     )
     .bind(item_type)
     .bind(id)
-    .bind(crate::models::tenant::DEFAULT_TENANT_ID)
     .fetch_one(&mut *conn)
     .await
     .context("failed to read the item type's fields")?;
@@ -290,16 +277,12 @@ pub(crate) async fn load_type_checks(
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT settings -> 'fields', settings -> 'rules', settings -> 'title_constraints', \
-                title_label, media, kind FROM (\
-                SELECT type, settings, title_label, NULL::jsonb AS media, 'content' AS kind, 0 AS rank \
-                FROM site_item_type WHERE tenant_id = $2 \
-                UNION ALL SELECT type, settings, title_label, \
-                       CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, kind, 1 \
-                FROM item_type) t \
-             WHERE type = $1 ORDER BY rank LIMIT 1",
+                title_label, CASE WHEN kind = $3 THEN COALESCE(settings -> 'media', '{}'::jsonb) END, \
+                kind \
+         FROM item_type_of($1, $2)",
     )
+    .bind(crate::tenant_scope::write_tenant())
     .bind(item_type)
-    .bind(crate::tenant_scope::site_host_tenant())
     .bind(crate::content::kind::MEDIA_KIND)
     .fetch_optional(&mut *conn)
     .await

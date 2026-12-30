@@ -488,10 +488,11 @@ administrator property to open these screens.
 
 | Route | Method | Permission |
 |---|---|---|
-| `/system/ajax`, the `add_field` trigger only | POST | what its form asks: `administer site`; on a site's own host `administer site item types`, over that site's own types only (every other trigger: see below) |
-| `/admin/structure/types` and its field routes, and the search switches | GET, POST | `administer site`; on a site's own host `administer site item types`, over that site's own types only |
+| `/system/ajax`, the `add_field` trigger only | POST | what its form asks: `administer site`; on a site's own host `administer site item types`, over the types that site has (every other trigger: see below) |
+| `/admin/structure/types` and its field routes, and the search switches | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
 | `/admin/structure/types/{type}/search/add`, `/search/{field}/delete` and `/search/reindex` | GET, POST | `administer site`, and a 404 on a site's own host |
-| `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over that site's own types and roles only |
+| `/admin/structure/types/{type}/restore`, which puts a type the site changed back as shipped | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has |
+| `/admin/structure/types/{type}/access` | GET, POST | `administer site`; on a site's own host `administer site item types`, over the types that site has and its own roles |
 | `/admin/structure/records` and its listing routes | GET | `administer site` |
 | `/admin/structure/menus` and all the menu and link routes under it, and the item form's menu settings | GET, POST | `administer menus`; on a site's own host `administer site menus`, over that site's own menus only |
 | `/admin/structure/stages` and all its routes | GET, POST | `administer site` |
@@ -525,7 +526,7 @@ nothing of its own.
 
 ## Who can see each field
 
-Each content type has a Field access tab (`/admin/structure/types/{type}/access`, `administer site`; on a site's own host `administer site item types`, for that site's own types only). It lists every field of the type twice, once for who may see it and once for who may change it. On a site's own host the columns are that site's own roles, without `owner`, which always sees and changes every field, and `system`, which is read only; a row with no role ticked is for owners alone there. A type of the network or of another site is not found.
+Each content type has a Field access tab (`/admin/structure/types/{type}/access`, `administer site`; on a site's own host `administer site item types`, for the types that site has). It lists every field of the type twice, once for who may see it and once for who may change it. On a site's own host the columns are that site's own roles, without `owner`, which always sees and changes every field, and `system`, which is read only; a row with no role ticked is for owners alone there. A type the main site wrote or one of another site is not found.
 
 A field operation is either open or limited:
 

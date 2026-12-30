@@ -141,10 +141,10 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 135 tables: 92 site, 22 both, 21 operator (template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 55 of them carry an
+**Counts.** 136 tables: 92 site, 22 both, 22 operator (catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 53 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
-and S4 closed V6, so 28 are open.
+S4 closed V6 and S5 closed V7, so 27 are open.
 
 ### Tables
 
@@ -160,11 +160,12 @@ and S4 closed V6, so 28 are open.
 | `api_tokens` | site | `user_id` | via user | - | moves with its account |
 | `audit_log` | site | none (`NETWORK_ONLY_TABLES`) | `tenant_id` | V29 | plugin `trovato_audit_log` |
 | `background_turn` | operator | none | - | - | which site the last background claim served, per resource (BG66b) |
-| `site_item_type` | site | `tenant_id` | `tenant_id` | V7 | no-shadow trigger |
+| `site_item_type` | site | `tenant_id` | `tenant_id` | - | every site's own types, the main site's copies of catalogue types included (S5) |
 | `site_text_format` | site | `tenant_id` | `tenant_id` | V8 | no-shadow trigger |
 | `site_theme_live` | site | `tenant_id` | `tenant_id` | - | themes part (o1): the live revision of a site's theme; only the kernel writes it |
 | `site_theme_revision` | site | `tenant_id` | `tenant_id` | - | themes part (o1): a site theme's immutable revisions; only the kernel writes it |
 | `book_page` | site | `tenant_id` (trigger) | `tenant_id` | V25 | plugin `trovato_book`; raw SQL open |
+| `catalogue_split` | operator | none | - | - | which kinds of definition the first start after the upgrade divided between the catalogue, the templates and the sites (S5) |
 | `catalogue_definition` | operator | none | - | - | what the kernel and each plugin ship: owner, kind, id and shipped SHA-256 (S4) |
 | `category` | both | `tenant_id`; network rows shared | `tenant_id` | V11 | `id` is the install wide primary key |
 | `category_tag` | both | `tenant_id`; stages shared | `tenant_id` | V12 | stage tags read by every site |
@@ -209,7 +210,7 @@ and S4 closed V6, so 28 are open.
 | `item_tag_index` | site | `tenant_id` | `tenant_id` | - | written by item saves; the tag page's ordered copy (BG11 part 7) |
 | `item_tag_parent` | site | `tenant_id` | `tenant_id` | - | written by item saves; the parents of a tag item, an index of its `parent` field (BG11 part 12) |
 | `item_translation` | view | - | - | - | a view of the translation items since BG167; the plugin's table before |
-| `item_type` | operator | none (catalogue) | catalogue hash | V7 | read live by every site |
+| `item_type` | operator | none (catalogue) | catalogue hash | - | the catalogue, which every site reads until it changes a type; `template` marks the main site's own types, which no other site reads (S5) |
 | `item_unique` | site | `tenant_id` | `tenant_id` | - | unique field claims |
 | `language` | both | none | `tenant_id` | V18 | one language set per install |
 | `lens_config` | site | none | `tenant_id` | V15 | keyed by type name |
@@ -354,7 +355,7 @@ value for every site; registration (`RegistrationMode::load`, `user_registration
 
 | Item | file and symbol | Kind | Per site today | Violation |
 |---|---|---|---|---|
-| Content types | `content/type_registry.rs` `ContentTypeRegistry` | both | network types plus each site's own (`site_types`, keyed `(site, name)`) | V7 |
+| Content types | `content/type_registry.rs` `ContentTypeRegistry` | both | the catalogue and the main site's templates, plus each site's own (`site_types`, keyed `(site, name)`) | - |
 | Text formats | `content/text_format.rs` `REGISTRY` | both | network formats plus `by_site` | V8 |
 | Gather definitions | `gather/gather_service.rs` `queries`, `owners` | both | one map keyed by `query_id`; shared (`NULL`) rows served on every site by `owner_admits` | V9 |
 | Gather distinct values, outbound aliases | `gather/gather_service.rs` | site | keyed `(site, key)` | - |
@@ -480,14 +481,14 @@ within each group by what breaks a move.
 
 **Definitions a site reads from the network**
 
-- **V7. Item types.** `ContentTypeRegistry::cached_type` and
-  `models/item_type.rs` `FIND_VISIBLE_SQL` answer the network's type when the
-  site has none; the triggers `site_item_type_no_shadow` and
-  `item_type_no_shadow` (migration `20261231001000_blog_item_type.sql`)
-  refuse a site type with a network type's name (KernelTrap's `blog` became
-  `kt_blog`); `item_type_known` lets an item use a network type;
-  `config_storage/yaml.rs` `narrow_to_site` skips a network held definition
-  as "inherited" rather than giving the site its own. Part S5.
+- **V7. Item types. Closed by S5:** a site owns its item types, and what
+  another site does to one of the same name, the main site included, does not
+  reach it. What `main` did before: a site read the network's row live and
+  could change none; two triggers refused a site type with a network type's
+  name (KernelTrap's `blog` became `kt_blog`); and database functions that
+  looked a type up by its name alone read the network's row for a site's own
+  type, so the search vector of such an item held its title and its long text
+  and nothing else.
 - **V8. Text formats.** `content/text_format.rs` gives a site the network's
   formats plus its own; `site_text_format_no_shadow` and
   `text_format_no_shadow` (`20261231001100_blog_text_format.sql`) refuse the
@@ -1186,7 +1187,7 @@ written work it continues, replaces or must merge beside.
 | S2 | The network's implicit roles grant nothing on a site: a network only permission the operator allows a site is granted by the operator to the site's own role (`use ai` is the site owner's to grant since B607), and a test asserts that no network assignment or `is_admin` reaches a site host (V5) | `models/role.rs` (`site_anonymous_permissions`, `implicit_grant_holds_on_site`), `permissions.rs`, a migration seeding the operator allowed grants into each site's implicit roles | S1 | 1 h | builds on BG52b; BG56 decision 5 |
 | S3 | The Inventory as code: `tenant_scope` lists every table as site, both or operator with its export key, and a test fails when a migration creates a table no list names; `NETWORK_ONLY_TABLES` and the per site lists derive from it | `tenant_scope.rs`, new test | - | 1 h | - |
 | S4 | Catalogue and templates: code seeded definitions recorded with owner, id and SHA-256; template copies recorded with their origin; `create_site` copies the plugin seeded network roles (whose site storage names are already per site) and operator written templates of kinds already keyed per site; `trovato site adopt-template` (V6). Copies of other kinds land with the part that keys them per site | `services/tenant_service.rs` `create_site`, gather, type and format seeding paths, new `trovato site adopt-template`, migration | S3 | landed | BG52c (role grants) |
-| S5 | Item types: a site may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for sites; copy on write on a site's first edit; `narrow_to_site` stores the site's own instead of skipping "inherited"; network written types become templates; the main site's edit of a catalogue type writes the main site's own copy (V7) | migration replacing `site_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | under 2 h | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
+| S5 | Item types: a site may own a type with a catalogue type's id and its own wins; the no-shadow triggers and `item_type_known`'s network fallback go for sites; copy on write on a site's first edit; `narrow_to_site` stores the site's own instead of skipping "inherited"; network written types become templates; the main site's edit of a catalogue type writes the main site's own copy (V7) | migration replacing `site_item_type_no_shadow`, `content/type_registry.rs`, `models/item_type.rs`, `config_storage/yaml.rs` | S4 | landed | BG4l's "Left for later"; unblocks KernelTrap's `blog` name |
 | S6 | Text formats, the same way, with the main site's edit writing its own copy (V8) | migration replacing `site_text_format_no_shadow`, `content/text_format.rs` | S4 | 1 h | - |
 | S7 | Gathers and tiles keyed per site: `gather_query` and `tile` keys gain `tenant_id`; a site's gather may take a catalogue gather's id; operator written shared gathers serve only on the main site; the registry keyed `(site, id)`; the main site's edit of a catalogue gather writes its own copy (V9, V10) | migrations, `gather/gather_service.rs` (`owner_admits`, `queries`), `routes/live.rs`, tile model, `config_storage` | S4 | under 2 h | builds on BG55; beside BG66a's router rebuild |
 | S8 | Categories per site: `category` keyed `(tenant_id, id)`; each existing site gets its own copy of every network category it holds tags in, and its tags are moved onto it; `create_site` copies the `tags`, `topics` and `stages` categories into each new site; `sql_filter_shared` removed (V11) | migration, `models/category.rs`, `content/owned_vocabulary.rs`, `gather/category_service.rs` | S4 | under 2 h | - |
@@ -1221,7 +1222,7 @@ BG54b, BG66b, BG66a and BG62. BG52a, BG52b, BG53, BG54a, BG55 and BG68 are
 merged and each part above that builds on one says so. BG58 as written is one prompt for
 S28 to S31, more than two hours; it is replaced by those four parts.
 
-**Order.** S1 and S4 have landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
+**Order.** S1, S4 and S5 have landed. S2, S3, S20, S22, S23, S24, S25 and S27 can start now. S4 opens the
 definitions (S5 to S15). S16 opens files and the look (S17 to S19). The move
 (S28 to S30) can be built as soon as S3, S16, S27 and S28 land: until the
 other parts land, the export names the site data it cannot yet read and
@@ -1262,6 +1263,26 @@ V6 is closed: a new site starts with its own copies of the network's ordinary ro
 - **The catalogue.** `catalogue_definition` (operator) holds one row for each item type, gather and text format the kernel or a plugin ships: its owner (`kernel` or the plugin's name), kind, id and the SHA-256 of its canonical JSON (`crate::canonical`, the helper the stage review's fingerprint already used, now shared). The hashes ship with the code, one generated file per owner under `crates/kernel/catalogue/`, never taken from the database: `catalogue_shipped_test` installs a scratch database with every plugin `ci-build-plugins.sh` builds but the fixtures, hashes each network definition (every column but its timestamps) and fails naming `UPDATE_CATALOGUE=1 cargo test -p trovato-kernel --test catalogue_shipped_test` when a file is out of date. Every start writes the kernel's and the enabled plugins' hashes in one statement; a page request reads none of it. `trovato site catalogue` reports each as `shipped`, `edited` or `missing`. An edit is reported, never overwritten here; a plugin's item type is still declared again by the plugin at each start, as before this part, which this part does not change. `goose`, which `ci-build-plugins.sh` does not build, has no file.
 - **Templates.** `create_site` copies, in its transaction and through `site_roles::create_role_counted_in` and `refuse_grants`, every network role that is not implicit and not an administrator role, holding the permissions a site role may hold of it but the site chosen AI ones (`SITE_CHOSEN_PERMISSIONS`, which only the site's owner gives and `--replace` never takes away); a role left with none is not copied, and a name the site already has keeps the site's own role. Each copy is given to nobody and records its origin in `template_origin` (site): the kind, the template's id (the role's machine name), its hash then and the copy's role id. Deleting the site or the copy deletes the row. `trovato site adopt-template <site> role <id> [--replace]` does the same for an existing site; a second run changes nothing, and `--replace` puts the template's permissions on the site's role, printing what it added and removed, with the usual role events and a permissions cache bump. A later part adds a kind in one module, `services::site_templates`: a variant of `TemplateKind` and its arms, which the compiler asks for. Adoption takes the site's role label lock, so it and the site's role screens never name a role at once; a copy takes a label no role of the site has, and a replacement that changes no permission records no origin either. A start also drops the catalogue rows of an owner that ships nothing any more.
 - **Measured against the text above.** Four plugin seeded roles are copied, not five: `oauth_admin` holds only `administer oauth clients`, which no site role may hold. `goose` seeds `goose_operator` and `goose_viewer`, copied where it is enabled; it is not built in CI, so it ships no catalogue file, nor does `trovato_block_editor`. The kernel ships 15 definitions (8 gathers, the `page`, `comment` and `menu_link` types, 4 text formats). A plugin's item type has its label, description and declared fields written again from its declaration at every start, as before this part: the catalogue then reports it `shipped` again.
+
+## What S5 built
+
+V7 is closed: every site has its own item types. A site changes any type it uses, those the kernel and the plugins ship included, and neither another site nor the main site is touched; what the main site writes or changes reaches no other site.
+
+- **Two tables, one rule.** `item_type` holds the catalogue (what the code ships) and the main site's templates, which its column `template` marks. `site_item_type` holds every site's own types and now their kind, the main site's copies of catalogue types included. A site reads its own type of a name, else the catalogue's, and the main site its templates too. The rule is written once in SQL, `item_type_of(tenant, type)` for one name and `item_types_of(tenant)` for all, and once in Rust, `models/item_type.rs`. A statement over items joins `JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE`: both functions are plain SQL the planner puts into the calling statement, so the join is two primary key lookups for each item. A view with the same `UNION ALL` was tried first and not kept: the planner cannot look one name up in it for each item of a join, and reads the whole view.
+- **Copy on write.** The first change a site makes to a type it has no own row of copies the shipped one (`ItemType::open_for_write`), in the same transaction as the change. The catalogue's row stays as shipped. A save that changes nothing leaves no copy. The copy keeps the type's kind (content, comment, tag, menu link, media, tile, translation), and a trigger refuses to change it.
+- **Back as shipped.** `/admin/structure/types/{type}/restore` and the tool `content_type_restore` delete the copy, after a page that says what goes. A type with items may be put back; items keep the values of a field that goes. A type no catalogue type covers is the site's alone, and is still not deleted while it has items.
+- **Plugins.** A plugin's declaration is merged at each start (`content/declared.rs`) into the catalogue's row and into each site's copy: a field a plugin adds reaches a site that changed the type, beside its changes. A plugin that declares a type under a name the main site had written makes the type the catalogue's, and the main site keeps its own as a copy. A plugin's raw SQL that reads `item_type` is answered with the request's site's types (`host::sql_scope::read_types_of`).
+- **Templates.** A type the main site writes is a template (`TemplateKind::ItemType`). A new site gets a copy of each when it is created; `trovato site adopt-template <site> item_type <type> [--replace]` gives an existing site one. Both record the origin in `template_origin`.
+- **The first start.** Which rows of `item_type` are shipped, changed or an operator's only the kernel can tell, so the migration (`_incompatible_`) marks nothing and the first start divides them once, under a lock and before it answers a request (`services/catalogue_split.rs`): a type as shipped stays; a changed one is copied to every site, the main site too, and its row goes back to what is shipped; any other becomes a template, and every existing site gets a copy. No site reads another definition after it than before. `catalogue_split` records that it is done. What is shipped is read from the generated files under `crates/kernel/catalogue/`, which now hold each definition's canonical JSON beside its hash (`catalogue::shipped_definition`), or, for a plugin outside this repository, from what the plugin declares at that start. A type of such a plugin that is disabled then is left as it is and counts as shipped.
+- **What looked a type up by its name alone.** The search vector, the unique values, an item's kind, the deletion of a media file's item, the menu a tile shows, the fields of a translation, the media type an upload gets, the tag index, the static search index, tile rendering, the sitemap, the data export and the anonymous release now read the type of the item's own site. The search vectors of items of types sites had of their own are built again after the first start by a job of the kernel's queue, one type of one site at a time, not in the migration.
+- **Caches.** The registry keeps the shared rows once and each site's own by `(site, name)`; a site's change clears that site's entries alone, on every server.
+- **A guard.** `definitions_read_by_site_test` reads the source and fails when code reads either table outside a reviewed list, naming the function to use.
+
+**For the next kind.** S6, S7 and S10 do the same for text formats, gathers and group types: an `x_of(tenant, name)` function; a `template` mark; an own table keyed by site; `open_for_write` and `restore` on the model; an arm of `TemplateKind`; a function beside `catalogue_split::item_types` between `begin` and `finish`; and an entry of `KINDS` in the guard. The shipped definitions of gathers and text formats are in the catalogue files already.
+
+**What stays by name.** Search field weights and display lenses are keyed by the type's name and apply to that type on every site until S11, so their screens stay with the network's administrators. Group types are S10's.
+
+**Measured.** SEE_MEASURED
 
 ## Design decisions
 
@@ -3115,7 +3136,7 @@ same form approves A's own comment. None leaked; none was changed. On the way, t
 site were fixed: a site's pages showed the network's site name and slogan,
 never the site's own (`SiteConfig::all_shown_here`, still one statement),
 and an item type lookup on a site's host ran two statements where a single
-site runs one (`ItemType::find_visible`, now one).
+site runs one (`ItemType::find_by_type`, now one).
 
 **Measured.** On an Apple silicon Mac Studio, one
 PostgreSQL 16 and one Redis 7 in containers, a site from `trovato generate

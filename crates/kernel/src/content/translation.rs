@@ -98,8 +98,8 @@ pub struct HeldValue {
 
 /// The translations of items of `item_type` whose value of `field` is not their
 /// original's, in what of it is translated `before` and not `after`: their
-/// number, and the first `limit` of them. `site` is the site whose own type it
-/// is, or that asks; without one, the items of the network's type everywhere.
+/// number, and the first `limit` of them, on the site `site`, whose type of the
+/// name it is.
 ///
 /// # Errors
 ///
@@ -107,7 +107,7 @@ pub struct HeldValue {
 pub async fn values_held(
     conn: &mut sqlx::PgConnection,
     item_type: &str,
-    site: Option<Uuid>,
+    site: Uuid,
     field: &str,
     (before, after): (Part, Part),
     limit: i64,
@@ -132,11 +132,7 @@ pub async fn values_held(
     };
     let from = format!(
         "FROM item t JOIN item o ON o.id = t.host_id \
-         WHERE t.kind = 8 AND o.type = $1 AND {differs} \
-           AND CASE WHEN $3::uuid IS NULL \
-                    THEN NOT EXISTS (SELECT 1 FROM site_item_type s \
-                                     WHERE s.type = o.type AND s.tenant_id = o.tenant_id) \
-                    ELSE o.tenant_id = $3 END"
+         WHERE t.kind = 8 AND o.type = $1 AND o.tenant_id = $3 AND {differs}"
     );
     let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {from}")))
         .bind(item_type)

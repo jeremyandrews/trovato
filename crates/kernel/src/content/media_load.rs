@@ -187,7 +187,7 @@ fn media_sql(staged: bool) -> String {
                  t.settings #>> '{{media,source}}' AS source, \
                  t.settings #>> '{{media,source_field}}' AS source_field, \
                  {fields} -> (t.settings #>> '{{media,source_field}}') AS held \
-               FROM item i LEFT JOIN item_type t ON t.type = i.type{version} \
+               FROM item i LEFT JOIN LATERAL item_type_of(i.tenant_id, i.type) t ON TRUE{version} \
                WHERE i.id = ANY($1) AND i.kind = {MEDIA_CODE} AND i.tenant_id = $3) m \
          LEFT JOIN file_managed f ON f.id = (CASE \
                WHEN {named} ~ '^[0-9a-f]{{32}}$' THEN {named}::uuid END) \

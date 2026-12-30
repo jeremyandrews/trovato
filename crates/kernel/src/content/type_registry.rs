@@ -6,8 +6,14 @@
 //! cross-server generation, and a background reload task rereads the rows so
 //! that a change this server missed (a config import, a second server, a direct
 //! database write) becomes visible within one reload interval.
+//!
+//! A type is known by its site and its name (hosted tenancy part S5): the
+//! catalogue is held once and shared, and each site's own types beside it, so
+//! every read answers the request's site its own type first
+//! ([`crate::models::item_type`] has the rule), from memory. A site's change
+//! drops that site's entries on every server and no other's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,9 +28,14 @@ use crate::content::declared;
 use crate::content::rules::{self, TypeRules};
 use crate::content::translation::Parts;
 use crate::metrics::{CacheName, Metrics};
+use crate::models::item_type::{ITEM_TYPE_COLS, OpenedItemType};
+use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::{CreateItemType, ItemType};
 use crate::tap::TapDispatcher;
 use trovato_sdk::types::{ContentTypeDefinition, FieldDefinition, FieldType};
+
+/// The machine name of a site's own type, or of a shared one (`None`).
+type Owner = Option<Uuid>;
 
 /// The shortest reload interval the registry accepts. `tokio::time::interval`
 /// panics on zero, which would end the reload task and leave a type deleted
@@ -53,7 +64,8 @@ pub struct ContentTypeRegistry {
 struct ContentTypeRegistryInner {
     pool: PgPool,
 
-    /// Every stored content type, by machine name.
+    /// Every row of `item_type`, by machine name: the catalogue, which every
+    /// site without a type of its own reads, and the main site's templates.
     ///
     /// Not time-to-live bounded: freshness comes from the explicit insert or
     /// invalidate every write does here (with a generation bump that makes every
@@ -68,22 +80,18 @@ struct ContentTypeRegistryInner {
     /// other way out is `MAX_CAPACITY` eviction, which no real site reaches.
     types: Cache<String, CachedType>,
 
-    /// The types whose items have no page of their own: they do not answer at
-    /// their own URL, and are left out of the sitemap and of search (B306).
-    /// Kept apart from `types` rather than on [`ContentTypeDefinition`], which
-    /// is the plugin-facing SDK type this registry caches verbatim; updated at
-    /// the same points `types` is. A plain set, never a bounded cache: an
-    /// evicted entry would read as "has a page" and fail open.
-    no_page: parking_lot::RwLock<std::collections::HashSet<String>>,
+    /// What is remembered of every stored type beside its definition, by the
+    /// site that owns it (`None` for a row of `item_type`) and its name: see
+    /// [`TypeFacts`]. A plain map, never a bounded cache: an evicted entry
+    /// would read as "has a page" and "is content", and a site whose own type
+    /// was evicted would be shown the catalogue's. Kept apart from
+    /// [`ContentTypeDefinition`], which is the plugin-facing SDK type the
+    /// registry caches verbatim; updated at the same points the caches are.
+    facts: parking_lot::RwLock<HashMap<Owner, HashMap<String, TypeFacts>>>,
 
-    /// The types whose kind is not content, by machine name: what
-    /// [`ContentTypeRegistry::kind_of`] reads. A plain map, never a bounded
-    /// cache, and kept apart from `types` for the reason `no_page` is.
-    kinds: parking_lot::RwLock<std::collections::HashMap<String, String>>,
-
-    /// Every site's own content types, by (site, machine name) (hosted
-    /// tenancy part 9). A request on a site's own host reads its site's
-    /// entries first and the network's `types` after, from memory, with no
+    /// Every site's own content types, by (site, machine name), the main
+    /// site's copies of catalogue types included. A request reads its site's
+    /// entries first and the shared `types` after, from memory, with no
     /// query; kept fresh the same way as `types`: the writes, the generation
     /// bump and the reload.
     site_types: Cache<(Uuid, String), CachedType>,
@@ -105,6 +113,18 @@ struct ContentTypeRegistryInner {
     /// The kinds of field the loaded plugins declare (B314), which the add
     /// field form accepts as `plugin:<kind>`. Set once at startup.
     field_kinds: std::sync::OnceLock<crate::content::field_kinds::FieldKinds>,
+}
+
+/// What the registry remembers of every stored type, evicted or not.
+#[derive(Clone, PartialEq, Eq)]
+struct TypeFacts {
+    /// Whether only the main site reads it (a template).
+    template: bool,
+    /// Whether its items answer at their own URL, and are in the sitemap and in
+    /// search (B306).
+    has_page: bool,
+    /// The kind of its items.
+    kind: String,
 }
 
 /// A cached content type: its definition, and its rules across fields with
@@ -205,37 +225,22 @@ pub enum CreateContentTypeError {
     Other(#[from] anyhow::Error),
 }
 
-/// The columns every statement here reads back, in `ItemType`'s shape.
-const RETURNING_ITEM_TYPE: &str = "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, kind";
-
-/// [`RETURNING_ITEM_TYPE`] for a site's own type, which is content and has no
-/// `kind` column.
-const RETURNING_SITE_ITEM_TYPE: &str = "RETURNING type AS type_name, label, description, has_title, title_label, plugin, settings, 'content'::text AS kind";
-
-/// Where a write to an existing type goes: the table, the `RETURNING` list in
-/// `ItemType`'s shape, and the site filter. On a site's own host it is that
-/// site's `site_item_type` rows alone, so a network type, which has no row
-/// there, is not found and never edited by a site; anywhere else it is the
-/// network's `item_type`.
+/// Where a write to a type opened for one goes ([`ItemType::open_for_write`]):
+/// the table and the site filter. The site's own row, or on the main site a
+/// template's; never a catalogue type's.
 struct WriteTarget {
     table: &'static str,
-    returning: &'static str,
     site: Option<Uuid>,
 }
 
 impl WriteTarget {
-    fn current() -> Self {
-        match crate::tenant_scope::site_host_tenant() {
-            Some(site) => Self {
-                table: "site_item_type",
-                returning: RETURNING_SITE_ITEM_TYPE,
-                site: Some(site),
+    fn of(opened: &OpenedItemType) -> Self {
+        Self {
+            table: match opened.site {
+                Some(_) => "site_item_type",
+                None => "item_type",
             },
-            None => Self {
-                table: "item_type",
-                returning: RETURNING_ITEM_TYPE,
-                site: None,
-            },
+            site: opened.site,
         }
     }
 
@@ -388,7 +393,7 @@ fn resolve_title_label(primary: Option<&str>, fallback: Option<&str>) -> Option<
 }
 
 /// Trim a label, reading an empty one as absent.
-fn normalize_label(s: &str) -> Option<String> {
+pub(crate) fn normalize_label(s: &str) -> Option<String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         None
@@ -416,8 +421,7 @@ impl ContentTypeRegistry {
         Self {
             inner: Arc::new(ContentTypeRegistryInner {
                 pool,
-                no_page: parking_lot::RwLock::new(std::collections::HashSet::new()),
-                kinds: parking_lot::RwLock::new(std::collections::HashMap::new()),
+                facts: parking_lot::RwLock::new(HashMap::new()),
                 // No `time_to_live` here (deliberately, see the field doc): a
                 // time to live on this cache raced the very reload meant to
                 // refresh it (B332).
@@ -444,8 +448,12 @@ impl ContentTypeRegistry {
     /// Sync content types from plugins via tap_item_info.
     ///
     /// This calls tap_item_info on all plugins, collects the returned
-    /// ContentTypeDefinitions, and upserts them into the database.
-    pub async fn sync_from_plugins(&self, dispatcher: &TapDispatcher) -> Result<()> {
+    /// ContentTypeDefinitions, and merges them into the catalogue and into
+    /// every site's copy. Returns what each plugin declares, by its name.
+    pub async fn sync_from_plugins(
+        &self,
+        dispatcher: &TapDispatcher,
+    ) -> Result<Vec<(String, ContentTypeDefinition)>> {
         use crate::tap::{RequestState, UserContext};
 
         info!("syncing content types from plugins");
@@ -456,7 +464,7 @@ impl ContentTypeRegistry {
         // Invoke tap_item_info on all plugins
         let results = dispatcher.dispatch("tap_item_info", "{}", state).await;
 
-        let mut synced_count = 0;
+        let mut declared = Vec::new();
 
         for result in results {
             // Parse the JSON as Vec<ContentTypeDefinition>
@@ -471,7 +479,7 @@ impl ContentTypeRegistry {
                                 "failed to register content type"
                             );
                         } else {
-                            synced_count += 1;
+                            declared.push((result.plugin_name.clone(), def));
                         }
                     }
                 }
@@ -485,16 +493,16 @@ impl ContentTypeRegistry {
             }
         }
 
-        // Also load types from database (including 'core' types)
-        for db_type in ItemType::list_network(&self.inner.pool).await? {
-            self.cache_row(&db_type, None);
+        // Also load the types nobody declared from the database.
+        for shared in ItemType::list_shared(&self.inner.pool).await? {
+            self.cache_row(&shared.item_type, None, shared.template);
         }
-        for owned in ItemType::list_site_owned(&self.inner.pool).await? {
-            self.cache_row(&owned.item_type, Some(owned.tenant_id));
+        for owned in ItemType::list_site_owned(&self.inner.pool, None).await? {
+            self.cache_row(&owned.item_type, Some(owned.tenant_id), false);
         }
 
-        info!(count = synced_count, "content types synced from plugins");
-        Ok(())
+        info!(count = declared.len(), "content types synced from plugins");
+        Ok(declared)
     }
 
     /// Register a content type definition from a plugin.
@@ -510,6 +518,14 @@ impl ContentTypeRegistry {
     /// after, never lost. The first boot after this rule arrived has no record
     /// of the last declaration: each setting that differs from the plugin's
     /// is kept and logged here once.
+    ///
+    /// The merge runs for the catalogue's row and for each site's copy that is
+    /// still the plugin's, so a field a plugin adds reaches a site that changed
+    /// the type, beside its changes, and one that did not. A copy the
+    /// declaration cannot be merged into stays as it is, and is logged.
+    ///
+    /// A name the main site had given a type of its own becomes the
+    /// catalogue's: the main site keeps its type as its own copy.
     async fn register_type(&self, def: &ContentTypeDefinition, plugin_name: &str) -> Result<()> {
         // A declaration the kernel cannot hold is refused whole, as the admin
         // field form and a config import refuse it, rather than registered
@@ -528,8 +544,8 @@ impl ContentTypeRegistry {
         // A stock Landing page is an install default. Existing sites may
         // already use this machine name for an unrelated content model.
         if plugin_name == crate::plugin::names::PAGE_BUILDER
-            && let Some(row) = ItemType::find_by_type(&self.inner.pool, &def.machine_name).await?
-            && row.plugin != plugin_name
+            && let Some(row) = ItemType::find_shared(&self.inner.pool, &def.machine_name).await?
+            && row.item_type.plugin != plugin_name
         {
             return Ok(());
         }
@@ -540,7 +556,7 @@ impl ContentTypeRegistry {
             .begin()
             .await
             .context("failed to start the plugin type write")?;
-        let mut stored = ItemType::lock_network(&mut tx, &def.machine_name).await?;
+        let mut stored = ItemType::lock_shared(&mut tx, &def.machine_name).await?;
         if stored.is_none() {
             let input = CreateItemType {
                 kind: "content".to_string(),
@@ -558,12 +574,12 @@ impl ContentTypeRegistry {
                 tx.commit()
                     .await
                     .context("failed to commit the plugin type write")?;
-                self.cache_row(&row, None);
+                self.cache_row(&row, None, false);
                 info!(type_name = %def.machine_name, "registered content type");
                 return Ok(());
             }
             // Another server's boot wrote it first: merge into its row.
-            stored = ItemType::lock_network(&mut tx, &def.machine_name).await?;
+            stored = ItemType::lock_shared(&mut tx, &def.machine_name).await?;
         }
         let stored = stored.with_context(|| {
             format!(
@@ -571,19 +587,64 @@ impl ContentTypeRegistry {
                 def.machine_name
             )
         })?;
-        if stored.kind != crate::content::kind::CONTENT_KIND {
+        if stored.item_type.kind != crate::content::kind::CONTENT_KIND {
             anyhow::bail!(
                 "item type '{}' exists with a kind other than content, so a plugin cannot declare it",
                 def.machine_name
             );
         }
+        let mut shared = stored.item_type;
+        let was_template = stored.template;
+        if was_template {
+            shared =
+                ItemType::template_into_catalogue_in(&mut tx, &def.machine_name, plugin_name, def)
+                    .await?;
+        }
 
+        let mut written = vec![(
+            None,
+            Self::merge_declaration(&mut tx, def, &shared, None).await?,
+        )];
+        // Under the kernel's name a site's row may be one it wrote itself.
+        let copies = if shared.plugin == crate::plugin::names::CORE {
+            Vec::new()
+        } else {
+            ItemType::lock_copies(&mut tx, &def.machine_name, &shared.plugin).await?
+        };
+        for copy in copies {
+            let site = Some(copy.tenant_id);
+            let row = Self::merge_declaration(&mut tx, def, &copy.item_type, site).await?;
+            written.push((site, row));
+        }
+        tx.commit()
+            .await
+            .context("failed to commit the plugin type write")?;
+
+        // Cache the rows as the database now holds them, not the declaration:
+        // each also carries the fields and settings an admin set.
+        for (site, row) in &written {
+            self.cache_row(row, *site, false);
+        }
+
+        info!(type_name = %def.machine_name, "registered content type");
+        Ok(())
+    }
+
+    /// Merge the declaration `def` into one stored row in `conn`'s transaction:
+    /// the catalogue's, or `site`'s copy. A copy the declaration cannot be
+    /// merged into, or changes nothing in, is answered as it stands.
+    async fn merge_declaration(
+        conn: &mut sqlx::PgConnection,
+        def: &ContentTypeDefinition,
+        row: &ItemType,
+        site: Option<Uuid>,
+    ) -> Result<ItemType> {
         let merge = declared::merge_type(
             declared::Stored {
-                label: &stored.label,
-                description: stored.description.as_deref(),
-                title_label: stored.title_label.as_deref(),
-                settings: &stored.settings,
+                label: &row.label,
+                description: row.description.as_deref(),
+                title_label: row.title_label.as_deref(),
+                settings: &row.settings,
             },
             def,
             crate::content::field_values::field_definition_problem,
@@ -606,7 +667,7 @@ impl ContentTypeRegistry {
                  the plugin's is taken as an administrator's and kept"
             );
         }
-        let mut settings = match &stored.settings {
+        let mut settings = match &row.settings {
             serde_json::Value::Object(object) => object.clone(),
             _ => serde_json::Map::new(),
         };
@@ -616,28 +677,37 @@ impl ContentTypeRegistry {
         // The merged type still holds its rules: a field an administrator
         // made hidden cannot meet a rule the plugin now requires it by.
         if let Some(problem) = rules::type_problem(&fields_of(&settings), &settings) {
-            anyhow::bail!("{problem}");
+            let Some(site) = site else {
+                anyhow::bail!("{problem}");
+            };
+            warn!(
+                type_name = %def.machine_name,
+                %site,
+                problem = %problem,
+                "the plugin's declaration cannot be merged into a site's own copy of the type, \
+                 which stays as it is"
+            );
+            return Ok(row.clone());
         }
         let title_label = merge.title_label.as_deref().and_then(normalize_label);
-        let row = ItemType::write_plugin_merge(
-            &mut tx,
+        if site.is_some()
+            && row.settings == settings
+            && row.label == merge.label
+            && row.description == merge.description
+            && (title_label.is_none() || row.title_label == title_label)
+        {
+            return Ok(row.clone());
+        }
+        ItemType::write_plugin_merge(
+            conn,
             &def.machine_name,
+            site,
             &merge.label,
             merge.description.as_deref(),
             title_label.as_deref(),
             &settings,
         )
-        .await?;
-        tx.commit()
-            .await
-            .context("failed to commit the plugin type write")?;
-
-        // Cache the row as the database now holds it, not the declaration: the
-        // row also carries the fields and settings an admin set.
-        self.cache_row(&row, None);
-
-        info!(type_name = %def.machine_name, "registered content type");
-        Ok(())
+        .await
     }
 
     /// Parse field definitions from the canonical `{"fields": [...]}` settings
@@ -707,53 +777,86 @@ impl ContentTypeRegistry {
         let _reload = self.inner.writes.lock().await;
         // Every row of both tables, whatever the current scope: the reload is
         // the server's, not a request's.
-        let db_types = ItemType::list_network(&self.inner.pool).await?;
-        let site_types = ItemType::list_site_owned(&self.inner.pool).await?;
-        let stored: std::collections::HashSet<String> =
-            db_types.iter().map(|t| t.type_name.clone()).collect();
-        let stored_site: std::collections::HashSet<(Uuid, String)> = site_types
-            .iter()
-            .map(|t| (t.tenant_id, t.item_type.type_name.clone()))
-            .collect();
-        for db_type in &db_types {
-            self.cache_row(db_type, None);
+        let shared = ItemType::list_shared(&self.inner.pool).await?;
+        let owned = ItemType::list_site_owned(&self.inner.pool, None).await?;
+        let mut stored: HashSet<(Owner, String)> = HashSet::new();
+        for row in &shared {
+            self.cache_row(&row.item_type, None, row.template);
+            stored.insert((None, row.item_type.type_name.clone()));
         }
-        for owned in &site_types {
-            self.cache_row(&owned.item_type, Some(owned.tenant_id));
+        for row in &owned {
+            self.cache_row(&row.item_type, Some(row.tenant_id), false);
+            stored.insert((Some(row.tenant_id), row.item_type.type_name.clone()));
         }
         // A type deleted elsewhere (an import) leaves this server too. Every type,
         // a plugin's included, is a row, so the rows are the whole list.
-        let cached: Vec<String> = self
-            .inner
-            .types
-            .iter()
-            .map(|(name, _def)| (*name).clone())
-            .collect();
-        for name in cached {
-            if !stored.contains(&name) {
-                self.inner.types.invalidate(&name);
-                self.inner.no_page.write().remove(&name);
-            }
-        }
-        // The kinds map is not the bounded cache, so an evicted or invalidated
-        // entry of a deleted type is still in it: drop every name the rows no
-        // longer hold.
-        self.inner
-            .kinds
-            .write()
-            .retain(|name, _| stored.contains(name));
-        let cached_site: Vec<(Uuid, String)> = self
-            .inner
-            .site_types
-            .iter()
-            .map(|(key, _def)| (*key).clone())
-            .collect();
-        for key in cached_site {
-            if !stored_site.contains(&key) {
-                self.inner.site_types.invalidate(&key);
-            }
-        }
+        self.forget_all_but(&stored, |_owner| true);
         Ok(())
+    }
+
+    /// [`Self::reload_from_db`] for the types `site` owns alone: what another
+    /// server's bump of that site's types runs. No other site's entry is read
+    /// or dropped.
+    pub async fn reload_site(&self, site: Uuid) -> Result<()> {
+        let _reload = self.inner.writes.lock().await;
+        let owned = ItemType::list_site_owned(&self.inner.pool, Some(site)).await?;
+        let mut stored: HashSet<(Owner, String)> = HashSet::new();
+        for row in &owned {
+            self.cache_row(&row.item_type, Some(site), false);
+            stored.insert((Some(site), row.item_type.type_name.clone()));
+        }
+        self.forget_all_but(&stored, |owner| owner == Some(site));
+        Ok(())
+    }
+
+    /// Forget every type of an owner `of` names that `stored` does not list.
+    fn forget_all_but(&self, stored: &HashSet<(Owner, String)>, of: impl Fn(Owner) -> bool) {
+        let known: Vec<(Owner, String)> = self
+            .inner
+            .facts
+            .read()
+            .iter()
+            .filter(|(owner, _)| of(**owner))
+            .flat_map(|(owner, types)| types.keys().map(|name| (*owner, name.clone())))
+            .collect();
+        for (owner, name) in known {
+            if !stored.contains(&(owner, name.clone())) {
+                self.forget(owner, &name);
+            }
+        }
+    }
+
+    /// Drop everything held of `owner`'s type `type_name`, whose row is gone.
+    fn forget(&self, owner: Owner, type_name: &str) {
+        match owner {
+            Some(site) => self
+                .inner
+                .site_types
+                .invalidate(&(site, type_name.to_string())),
+            None => self.inner.types.invalidate(type_name),
+        }
+        let mut facts = self.inner.facts.write();
+        if let Some(types) = facts.get_mut(&owner) {
+            types.remove(type_name);
+            if types.is_empty() {
+                facts.remove(&owner);
+            }
+        }
+    }
+
+    /// Whose type of the name `type_name` the request's site reads, with what
+    /// is remembered of it: the site's own, else the shared one, a template on
+    /// the main site alone. `None` for a type not known here.
+    fn known(&self, type_name: &str) -> Option<(Owner, TypeFacts)> {
+        let tenant = crate::tenant_scope::write_tenant();
+        let facts = self.inner.facts.read();
+        let of = |owner: Owner| facts.get(&owner).and_then(|types| types.get(type_name));
+        if let Some(own) = of(Some(tenant)) {
+            return Some((Some(tenant), own.clone()));
+        }
+        of(None)
+            .filter(|shared| !shared.template || tenant == DEFAULT_TENANT_ID)
+            .map(|shared| (None, shared.clone()))
     }
 
     /// Whether items of `type_name` answer at their own URL, are in the
@@ -761,42 +864,35 @@ impl ContentTypeRegistry {
     /// yet, or one that does not exist) reads as `true`: a missing key is "on"
     /// (B306).
     pub fn has_page(&self, type_name: &str) -> bool {
-        !self.inner.no_page.read().contains(type_name)
-    }
-
-    /// The types whose items have no page of their own, for a query that
-    /// leaves them out.
-    pub fn no_page_types(&self) -> Vec<String> {
-        self.inner.no_page.read().iter().cloned().collect()
-    }
-
-    /// Record `row`'s kind (content is the default and is not stored).
-    fn remember_kind(&self, row: &ItemType) {
-        let mut kinds = self.inner.kinds.write();
-        if row.kind == crate::content::kind::CONTENT_KIND {
-            kinds.remove(&row.type_name);
-        } else {
-            kinds.insert(row.type_name.clone(), row.kind.clone());
-        }
+        self.known(type_name)
+            .is_none_or(|(_, facts)| facts.has_page)
     }
 
     /// The kind name of a type's items: `content` for a type that is not known.
     pub fn kind_of(&self, type_name: &str) -> String {
-        self.inner
-            .kinds
-            .read()
-            .get(type_name)
-            .cloned()
-            .unwrap_or_else(|| crate::content::kind::CONTENT_KIND.to_string())
+        self.known(type_name).map_or_else(
+            || crate::content::kind::CONTENT_KIND.to_string(),
+            |(_, facts)| facts.kind,
+        )
     }
 
-    /// Record `row`'s `has_page` setting.
-    fn remember_has_page(&self, row: &ItemType) {
-        let mut no_page = self.inner.no_page.write();
-        if has_page_of(row) {
-            no_page.remove(&row.type_name);
-        } else {
-            no_page.insert(row.type_name.clone());
+    /// Whether the request's site has a type of its own named `type_name`: one
+    /// it wrote, or its copy of a catalogue type.
+    pub fn is_own(&self, type_name: &str) -> bool {
+        self.known(type_name)
+            .is_some_and(|(owner, facts)| owner.is_some() || facts.template)
+    }
+
+    /// Whether the request's site changed the shipped type `type_name`: it has a
+    /// copy of one it can put back ([`Self::restore`]).
+    pub fn is_changed(&self, type_name: &str) -> bool {
+        let site = crate::tenant_scope::write_tenant();
+        let facts = self.inner.facts.read();
+        let of = |owner: Owner| facts.get(&owner).and_then(|types| types.get(type_name));
+        let main = site == crate::models::tenant::DEFAULT_TENANT_ID;
+        match (of(Some(site)), of(None)) {
+            (Some(own), Some(shared)) => (!shared.template || main) && own.kind == shared.kind,
+            _ => false,
         }
     }
 
@@ -807,18 +903,19 @@ impl ContentTypeRegistry {
             .cache_lookup(CacheName::ContentType, self.cached(type_name))
     }
 
-    /// The cached definition the request sees: on a site's own host the
-    /// site's own type first, then the network's; another site's is never
-    /// looked at.
+    /// The cached definition the request's site reads: its own type first,
+    /// then the shared one; another site's is never looked at.
     fn cached(&self, type_name: &str) -> Option<ContentTypeDefinition> {
         self.cached_type(type_name).map(|c| c.def)
     }
 
     /// [`Self::cached`] with the type's rules.
     fn cached_type(&self, type_name: &str) -> Option<CachedType> {
-        crate::tenant_scope::site_host_tenant()
-            .and_then(|site| self.inner.site_types.get(&(site, type_name.to_string())))
-            .or_else(|| self.inner.types.get(type_name))
+        match self.known(type_name)? {
+            // Evicted, it is loaded again, never answered by the shared type.
+            (Some(site), _) => self.inner.site_types.get(&(site, type_name.to_string())),
+            (None, _) => self.inner.types.get(type_name),
+        }
     }
 
     /// The fields of `type_name`, as [`Self::get`] gives them, for the overlay
@@ -885,8 +982,8 @@ impl ContentTypeRegistry {
     /// A type evicted from the cache is loaded again, never read as open; an
     /// error loading it is the caller's to treat as closed.
     pub async fn limited_fields(&self, type_name: &str, operation: &str) -> Result<Vec<String>> {
-        let def = match self.inner.types.get(type_name) {
-            Some(cached) => cached.def,
+        let def = match self.cached(type_name) {
+            Some(cached) => cached,
             None => match self.get_or_load(type_name).await? {
                 Some(def) => def,
                 None => return Ok(Vec::new()),
@@ -918,14 +1015,19 @@ impl ContentTypeRegistry {
         if let Some(def) = self.cached(type_name) {
             return Ok(Some(def));
         }
-        let db_type = ItemType::find_visible(&self.inner.pool, type_name).await?;
-        if let Some((owner, db_type)) = db_type {
-            let def = self.definition_from_row(&db_type);
-            self.cache_row(&db_type, owner);
-            Ok(Some(def))
-        } else {
-            Ok(None)
-        }
+        let tenant = crate::tenant_scope::write_tenant();
+        let found = ItemType::find_with_owner(&self.inner.pool, tenant, type_name).await?;
+        let Some((own, row)) = found else {
+            return Ok(None);
+        };
+        let def = self.definition_from_row(&row);
+        // Whether a shared row is a template only a look at the row says.
+        let template = !own
+            && ItemType::find_shared(&self.inner.pool, type_name)
+                .await?
+                .is_some_and(|shared| shared.template);
+        self.cache_row(&row, own.then_some(tenant), template);
+        Ok(Some(def))
     }
 
     /// Get a content type by machine name (async version for API compatibility).
@@ -933,32 +1035,32 @@ impl ContentTypeRegistry {
         self.get(type_name)
     }
 
-    /// List all content types: every type an editor makes items of. The
+    /// List all content types of the request's site, each name once: every type
+    /// an editor makes items of. The
     /// comment type is none, nor are the tag, menu link and translation types,
     /// nor a tile type (BG15 part 13), drawn in regions; each is found by its
     /// name ([`Self::get`]).
     pub fn list(&self) -> Vec<ContentTypeDefinition> {
-        let mut all: Vec<ContentTypeDefinition> = self
-            .inner
-            .types
-            .iter()
-            .filter(|(name, _v)| {
-                let kind = self.kind_of(name);
-                !crate::content::kind::is_kernels_own(&kind)
-                    && kind != crate::content::kind::TILE_KIND
-            })
-            .map(|(_k, v)| v.def)
-            .collect();
-        if let Some(site) = crate::tenant_scope::site_host_tenant() {
-            all.extend(
-                self.inner
-                    .site_types
-                    .iter()
-                    .filter(|(k, _v)| k.0 == site)
-                    .map(|(_k, v)| v.def),
-            );
-        }
-        all
+        let tenant = crate::tenant_scope::write_tenant();
+        let names: Vec<String> = {
+            let facts = self.inner.facts.read();
+            let made_of = |facts: &TypeFacts| {
+                !crate::content::kind::is_kernels_own(&facts.kind)
+                    && facts.kind != crate::content::kind::TILE_KIND
+            };
+            let own = facts.get(&Some(tenant));
+            let shared = facts.get(&None).into_iter().flatten().filter(|(name, f)| {
+                (!f.template || tenant == DEFAULT_TENANT_ID)
+                    && !own.is_some_and(|own| own.contains_key(*name))
+            });
+            own.into_iter()
+                .flatten()
+                .chain(shared)
+                .filter(|(_name, f)| made_of(f))
+                .map(|(name, _f)| name.clone())
+                .collect()
+        };
+        names.iter().filter_map(|name| self.cached(name)).collect()
     }
 
     /// The types of [`Self::list`] `user` may create an item of, as
@@ -996,10 +1098,17 @@ impl ContentTypeRegistry {
         }
     }
 
-    /// Cache the definition a write just returned.
-    fn cache_row(&self, row: &ItemType, owner: Option<Uuid>) {
-        self.remember_kind(row);
-        self.remember_has_page(row);
+    /// Cache `owner`'s type as `row` holds it, `template` when only the main
+    /// site reads it.
+    fn cache_row(&self, row: &ItemType, owner: Owner, template: bool) {
+        self.inner.facts.write().entry(owner).or_default().insert(
+            row.type_name.clone(),
+            TypeFacts {
+                template,
+                has_page: has_page_of(row),
+                kind: row.kind.clone(),
+            },
+        );
         let def = self.definition_from_row(row);
         let rules = Arc::new(TypeRules::from_settings(
             &row.type_name,
@@ -1022,11 +1131,37 @@ impl ContentTypeRegistry {
     }
 
     /// Cache the definition a write just returned, and tell every other
-    /// server to read the types again. Call it after the write commits.
-    fn cache_written(&self, row: &ItemType, owner: Option<Uuid>) {
-        self.cache_row(row, owner);
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::ContentTypes);
+    /// server: of a site's own type to read that site's types again, of a shared
+    /// one all of them. Call it after the write commits.
+    fn cache_written(&self, row: &ItemType, owner: Owner, template: bool) {
+        self.cache_row(row, owner, template);
+        Self::announce(owner);
+    }
+
+    /// Tell every server, this one included, that a type of `owner` changed.
+    fn announce(owner: Owner) {
+        use crate::cache::generation::{CacheKind, bump, bump_tenant};
+        match owner {
+            Some(site) => bump_tenant(CacheKind::ContentTypes, site),
+            None => bump(CacheKind::ContentTypes),
+        }
         crate::edge_cache::purge([crate::edge_cache::tags::SITE]);
+    }
+
+    /// Put the shipped type `machine_name` back on the request's site
+    /// ([`ItemType::restore`]): `false` when the site had not changed it. Its
+    /// items keep every value they hold.
+    pub async fn restore(&self, machine_name: &str) -> Result<bool> {
+        // Held from the write to the cache update; see `writes`.
+        let _write = self.inner.writes.lock().await;
+        if !ItemType::restore(&self.inner.pool, machine_name).await? {
+            return Ok(false);
+        }
+        let owner = Some(crate::tenant_scope::write_tenant());
+        self.forget(owner, machine_name);
+        Self::announce(owner);
+        info!(type_name = %machine_name, "content type put back as shipped");
+        Ok(true)
     }
 
     /// The row input `create` and `replace` both write.
@@ -1052,7 +1187,8 @@ impl ContentTypeRegistry {
         }
     }
 
-    /// Create a new content type.
+    /// Create a new content type: a site's own on its host, a template on the
+    /// main site, which a new site gets a copy of.
     ///
     /// Refuses a machine name that already has a row, with
     /// [`CreateContentTypeError::AlreadyExists`]. The database decides, so a
@@ -1083,7 +1219,8 @@ impl ContentTypeRegistry {
             });
         };
 
-        self.cache_written(&row, crate::tenant_scope::site_host_tenant());
+        let site = crate::tenant_scope::site_host_tenant();
+        self.cache_written(&row, site, site.is_none());
         info!(type_name = %machine_name, "content type created");
         Ok(())
     }
@@ -1093,7 +1230,9 @@ impl ContentTypeRegistry {
     ///
     /// A fixture and import tool: whatever fields and settings the row held
     /// before are gone afterwards, replaced by `settings` as given. Tests use
-    /// it to put a shared type into a known shape at the start of each run.
+    /// it to put a shared type into a known shape at the start of each run: it
+    /// writes the row of `item_type` itself outside a site's host, where every
+    /// other write leaves the catalogue alone.
     /// Admin forms must not: adding a type goes through [`Self::create`], and
     /// editing one through [`Self::update`].
     pub async fn replace(
@@ -1116,8 +1255,13 @@ impl ContentTypeRegistry {
             "content".to_string(),
         );
         let row = ItemType::upsert_keeping_kind(&self.inner.pool, input).await?;
+        let site = crate::tenant_scope::site_host_tenant();
+        let template = site.is_none()
+            && ItemType::find_shared(&self.inner.pool, machine_name)
+                .await?
+                .is_some_and(|shared| shared.template);
 
-        self.cache_written(&row, crate::tenant_scope::site_host_tenant());
+        self.cache_written(&row, site, template);
         info!(type_name = %machine_name, "content type replaced");
         Ok(())
     }
@@ -1153,7 +1297,7 @@ impl ContentTypeRegistry {
         // fields as the database holds them, under `writes`, so a field
         // deleted meanwhile cannot leave a rule naming it.
         if patch.contains_key("rules") || patch.contains_key("title_constraints") {
-            let (_, row) = ItemType::find_visible(&self.inner.pool, machine_name)
+            let row = ItemType::find_by_type(&self.inner.pool, machine_name)
                 .await?
                 .with_context(|| format!("content type '{machine_name}' not found"))?;
             let given = serde_json::json!({
@@ -1168,10 +1312,18 @@ impl ContentTypeRegistry {
             .and_then(|v| v.as_str())
             .and_then(normalize_label);
 
-        // One statement: the merge reads the column as it stands when the row
-        // is written, so a field added concurrently is not lost between a read
-        // here and a write.
-        let target = WriteTarget::current();
+        // The merge reads the column as it stands when the row is written, so a
+        // field added concurrently is not lost between a read here and a write.
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a type write")?;
+        let opened = ItemType::open_for_write(&mut tx, machine_name)
+            .await?
+            .with_context(|| format!("content type '{machine_name}' not found"))?;
+        let target = WriteTarget::of(&opened);
         let sql = format!(
             "UPDATE {table} SET \
                 label = $2, \
@@ -1180,11 +1332,10 @@ impl ContentTypeRegistry {
                 title_label = COALESCE($4, {table}.title_label, 'Title'), \
                 settings = {merge} \
              WHERE {filter} \
-             {returning}",
+             RETURNING {ITEM_TYPE_COLS}",
             table = target.table,
             merge = merge_settings_sql(target.table, "$5"),
             filter = target.filter(5),
-            returning = target.returning,
         );
         let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(machine_name)
@@ -1197,23 +1348,21 @@ impl ContentTypeRegistry {
         }
         // The merged definition of a media type still names a known source
         // and its source field, or the write rolls back.
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a type write")?;
         let row = query
             .fetch_optional(&mut *tx)
             .await
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{machine_name}' not found"))?;
         row.refuse_invalid_media()?;
+        if opened.unchanged_by(&row) {
+            // It says what the shipped type says: the site needs no copy.
+            return tx.rollback().await.context("failed to undo a type write");
+        }
         tx.commit()
             .await
             .context("failed to commit the type write")?;
 
-        self.cache_written(&row, target.site);
+        self.cache_written(&row, target.site, target.site.is_none());
         info!(type_name = %machine_name, "content type updated");
         Ok(())
     }
@@ -1330,17 +1479,25 @@ impl ContentTypeRegistry {
             "fields": serde_json::to_value(&def.fields).context("serialize fields")?,
         });
 
-        let target = WriteTarget::current();
+        let mut tx = self
+            .inner
+            .pool
+            .begin()
+            .await
+            .context("failed to start a type write")?;
+        let opened = ItemType::open_for_write(&mut tx, type_name)
+            .await?
+            .with_context(|| format!("content type '{type_name}' not found"))?;
+        let target = WriteTarget::of(&opened);
         let patch_sql = format!(
             "jsonb_build_object('fields', {})",
             keep_records_sql(target.table, "$2")
         );
         let sql = format!(
-            "UPDATE {table} SET settings = {merge} WHERE {filter} {returning}",
+            "UPDATE {table} SET settings = {merge} WHERE {filter} RETURNING {ITEM_TYPE_COLS}",
             table = target.table,
             merge = merge_settings_sql(target.table, &patch_sql),
             filter = target.filter(2),
-            returning = target.returning,
         );
         let mut query = sqlx::query_as::<_, ItemType>(AssertSqlSafe(sql))
             .bind(type_name)
@@ -1350,23 +1507,21 @@ impl ContentTypeRegistry {
         }
         // A media type keeps a source field of its source's kind, or the
         // write rolls back.
-        let mut tx = self
-            .inner
-            .pool
-            .begin()
-            .await
-            .context("failed to start a type write")?;
         let row = query
             .fetch_optional(&mut *tx)
             .await
             .context("failed to update item_type")?
             .with_context(|| format!("content type '{type_name}' not found"))?;
         row.refuse_invalid_media()?;
+        if opened.unchanged_by(&row) {
+            // It says what the shipped type says: the site needs no copy.
+            return tx.rollback().await.context("failed to undo a type write");
+        }
         tx.commit()
             .await
             .context("failed to commit the type write")?;
 
-        self.cache_written(&row, target.site);
+        self.cache_written(&row, target.site, target.site.is_none());
         Ok(())
     }
 
@@ -1571,7 +1726,7 @@ impl ContentTypeRegistry {
     pub async fn delete_field(&self, type_name: &str, field_name: &str) -> Result<()> {
         // Held from the read to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
-        let (_, row) = ItemType::find_visible(&self.inner.pool, type_name)
+        let row = ItemType::find_by_type(&self.inner.pool, type_name)
             .await?
             .context("content type not found")?;
         let mut def = self.definition_from_row(&row);
@@ -1618,14 +1773,11 @@ impl ContentTypeRegistry {
         self.len() == 0
     }
 
-    /// Invalidate cached content type.
+    /// Forget the type `type_name` as the request's site reads it: its own and the
+    /// shared one.
     pub fn invalidate(&self, type_name: &str) {
-        self.inner.types.invalidate(type_name);
-        if let Some(site) = crate::tenant_scope::site_host_tenant() {
-            self.inner
-                .site_types
-                .invalidate(&(site, type_name.to_string()));
-        }
+        self.forget(None, type_name);
+        self.forget(Some(crate::tenant_scope::write_tenant()), type_name);
     }
 
     /// Clear all cached content types. `get` answers `None` until the next
@@ -1633,6 +1785,7 @@ impl ContentTypeRegistry {
     pub fn clear(&self) {
         self.inner.types.invalidate_all();
         self.inner.site_types.invalidate_all();
+        self.inner.facts.write().clear();
     }
 }
 

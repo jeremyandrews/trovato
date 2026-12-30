@@ -859,11 +859,7 @@ impl TestApp {
     /// registry, so deleting only the row would leave this app advertising a
     /// type that no longer exists.
     pub async fn cleanup_content_type(&self, machine_name: &str) {
-        sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(machine_name)
-            .execute(&self.db)
-            .await
-            .ok();
+        delete_main_sites_type(&self.db, machine_name).await;
         self.state.content_types().invalidate(machine_name);
     }
 
@@ -878,10 +874,7 @@ impl TestApp {
         let registry = std::sync::Arc::clone(self.state.content_types());
         let machine_name = machine_name.to_string();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(&machine_name)
-                .execute(&pool)
-                .await;
+            delete_main_sites_type(&pool, &machine_name).await;
             registry.invalidate(&machine_name);
         });
     }
@@ -899,28 +892,63 @@ impl TestApp {
     /// the duplicate now, so the second add fails rather than accumulating; the
     /// field still has to go away again, which is what this does.
     pub async fn restore_content_type_on_exit(&self, machine_name: &str) {
-        let row: Option<(String, Option<String>, serde_json::Value)> =
-            sqlx::query_as("SELECT label, description, settings FROM item_type WHERE type = $1")
-                .bind(machine_name)
-                .fetch_optional(&self.db)
-                .await
-                .unwrap_or_else(|e| panic!("read '{machine_name}' before changing it: {e}"));
+        use trovato_kernel::models::ItemType;
+        use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 
-        let Some((label, description, settings)) = row else {
+        let read = "read the type before changing it";
+        let shared = ItemType::find_shared(&self.db, machine_name)
+            .await
+            .expect(read);
+        let own = ItemType::find_own(&self.db, DEFAULT_TENANT_ID, machine_name)
+            .await
+            .expect(read);
+        if shared.is_none() && own.is_none() {
             // No such type yet: removing it again is the right restoration.
             self.cleanup_content_type_on_exit(machine_name);
             return;
-        };
+        }
 
         let registry = std::sync::Arc::clone(self.state.content_types());
+        let pool = self.db.clone();
         let machine_name = machine_name.to_string();
         defer_cleanup(move || async move {
-            // `replace` overwrites the row AND refreshes the cached
-            // definition, which is what makes this a restoration rather than
-            // half of one.
-            let _ = registry
-                .replace(&machine_name, &label, description.as_deref(), settings)
+            // The main site's copy, made by its first change, goes again, unless
+            // it had one; and the shared row is as it was, whatever wrote it.
+            if let Some(row) = shared.map(|row| row.item_type) {
+                let _ = sqlx::query(
+                    "UPDATE item_type SET label = $2, description = $3, settings = $4 \
+                     WHERE type = $1",
+                )
+                .bind(&machine_name)
+                .bind(row.label)
+                .bind(row.description)
+                .bind(row.settings)
+                .execute(&pool)
                 .await;
+            }
+            let _ = match own {
+                Some(row) => {
+                    sqlx::query(
+                        "UPDATE site_item_type SET label = $3, description = $4, settings = $5 \
+                         WHERE type = $1 AND tenant_id = $2",
+                    )
+                    .bind(&machine_name)
+                    .bind(DEFAULT_TENANT_ID)
+                    .bind(row.label)
+                    .bind(row.description)
+                    .bind(row.settings)
+                    .execute(&pool)
+                    .await
+                }
+                None => {
+                    sqlx::query("DELETE FROM site_item_type WHERE type = $1 AND tenant_id = $2")
+                        .bind(&machine_name)
+                        .bind(DEFAULT_TENANT_ID)
+                        .execute(&pool)
+                        .await
+                }
+            };
+            let _ = registry.reload_from_db().await;
         });
     }
 
@@ -2475,5 +2503,17 @@ mod pagefind_dir_tests {
     #[test]
     fn an_index_directory_is_never_an_earlier_runs() {
         assert_ne!(super::new_pagefind_dir(), super::new_pagefind_dir());
+    }
+}
+
+/// Delete the main site's type `machine_name`: its own, and the shared row a test
+/// made for it.
+async fn delete_main_sites_type(pool: &sqlx::PgPool, machine_name: &str) {
+    for sql in [
+        "DELETE FROM site_item_type WHERE type = $1 \
+         AND tenant_id = '0193a5a0-0001-7000-8000-000000000001'",
+        "DELETE FROM item_type WHERE type = $1",
+    ] {
+        let _ = sqlx::query(sql).bind(machine_name).execute(pool).await;
     }
 }
