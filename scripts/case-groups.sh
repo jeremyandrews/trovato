@@ -10,7 +10,7 @@
 #   fail    prints a failed case and adds one to FAILS
 #
 #   trap finish EXIT       # as soon as WORK exists
-#   room 5                 # waits until fewer than five groups run
+#   room 4                 # waits until fewer than four groups run
 #   in_background recipe   # runs recipe_cases beside what follows
 #   collect                # waits for the rest, printing each as it ends
 #

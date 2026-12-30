@@ -2507,8 +2507,10 @@ if grep -q '^\[watchdog .*\] start quick_test$' "$WORK/wd/log" && grep -q '^\[wa
   pass "watchdog: a target's start and end are logged"
 else fail "watchdog: a target's start and end are logged"; sed 's/^/     /' "$WORK/wd/log"; fi
 expect "watchdog: a failing command fails with its own status" 0 env RC=3 bash -c '"$0" "$1"; [ "$?" = 3 ]' "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd"
+# Ten seconds before the stop, not four: the command has to have got to its hang
+# by then, and on a runner busy with the other groups four were not enough (B575ca).
 expect "watchdog: a hung command is stopped before the limit" 0 env HANG=600 LEAVE=613 WATCHDOG_JOB_STARTED="$(date +%s)" \
-  WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
+  WATCHDOG_JOB_LIMIT=14 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
   "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" "$WORK/wd/log"
 if grep -q '^::error::the watchdog stopped this step 4 s before .*still running: target stuck_test' "$WORK/wd/log" \
   && grep -q '^\[watchdog\]   test stuck::waits has been running for over 60 seconds$' "$WORK/wd/log"; then
@@ -4352,11 +4354,11 @@ not_logged "pin pr: does not touch merging" "pr merge"
 # On a machine without the pinned toolchain the first cargo command installs
 # it, and rustup cannot do that twice at a time.
 (cd "$ROOT" && cargo --version) > /dev/null
-# Every group runs beside others, the longest started first, five at a time: a
-# macOS runner has three cores, the watchdog group nearly only waits, and many
-# more at once would stretch the seconds some cases allow a process.
+# Every group runs beside others, the longest started first, four at a time: a
+# macOS runner has three cores, the watchdog group nearly only waits, and more
+# at once would stretch the seconds some cases allow a process.
 for group in watchdog ci_tools recipe deploy last one_pass run_again drills time_budgets workflow budget local_script; do
-  room 5
+  room 4
   in_background "$group"
 done
 collect
