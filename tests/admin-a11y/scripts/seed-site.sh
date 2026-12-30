@@ -29,6 +29,9 @@ done
 # A menu of the site's own: only such a menu has a page to delete it on.
 "$TROVATO" config import tests/admin-a11y/fixtures/bg100/config
 
+# Room for form posts at the pace of the checks.
+"$TROVATO" config import tests/admin-a11y/fixtures/limits/config
+
 # The photo stories and the gathers the interactive spread checks draw
 # (specs/spreads.spec.mjs).
 TROVATO="$TROVATO" "$(dirname "$0")/seed-stories.sh"
