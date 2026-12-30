@@ -902,7 +902,7 @@
       "as": "admin",
       "url": "/admin/content/translations",
       "expect": "main tr:has-text('EuroRust 2027')",
-      "note": "EuroRust 2027 must have no Italian translation yet: remove it first (translate screen > Remove this translation > confirm), take this and translate-screen, then save the four values from Part 7 again."
+      "note": "EuroRust 2027 must have no Italian translation yet: remove it first (translate screen > Remove the Italian translation > confirm), take this and translate-screen, then save the four values from Part 7 again."
     },
     {
       "out": "part-07/translate-screen.png",
@@ -934,7 +934,7 @@
       ],
       "expect": "main :text('Original:')",
       "min": 3,
-      "note": "Taken with no Italian translation saved yet (see translations-queue), so the screen has no Remove this translation panel; the steps type the four values, not saved."
+      "note": "Taken with no Italian translation saved yet (see translations-queue), so the screen has no Remove the Italian translation panel; the steps type the four values, not saved."
     },
     {
       "out": "part-07/italian-listing.png",

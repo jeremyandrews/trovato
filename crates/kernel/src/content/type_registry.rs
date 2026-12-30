@@ -678,6 +678,7 @@ impl ContentTypeRegistry {
                         settings.remove(declared::KEY);
                     }
                 }
+                crate::content::tile_kind::share_settings(settings, &mut fields);
                 fields
             }
             Err(e) => {

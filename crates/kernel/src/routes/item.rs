@@ -820,6 +820,7 @@ async fn view_item(
         &item.fields,
         &content_type_fields,
         stage.as_slice(),
+        &active_language,
     ))
     .await;
 
@@ -1266,6 +1267,7 @@ pub(crate) async fn render_item_fields(
         request.fields,
         request.definitions,
         request.stage.as_slice(),
+        request.language,
     )
     .await;
     crate::display::load::render(state, viewer, request, &page).await
@@ -1320,7 +1322,8 @@ pub(crate) struct PageResolution {
 ///   together in one statement ([`crate::content::ItemService::media_for_rows`]).
 ///
 /// `id` is the page's own item, `None` when it is not saved; `stages` the stages
-/// the page reads its media from, none for Live alone.
+/// the page reads its media from, none for Live alone; `language` the one it is
+/// drawn in, whose translations of the files' and media's texts it shows.
 ///
 /// No query is made when no such field has a value. A failed lookup is
 /// logged and resolves nothing, so the page renders without it rather than
@@ -1332,7 +1335,9 @@ pub(crate) async fn resolve_page(
     fields: &serde_json::Value,
     content_type_fields: &[trovato_sdk::types::FieldDefinition],
     stages: &[Uuid],
+    language: &str,
 ) -> PageResolution {
+    let words = super::gather::query_language(state, language);
     // The stored ids of each RecordReference field, in field order.
     let reference_fields: Vec<(String, Vec<Uuid>)> = content_type_fields
         .iter()
@@ -1411,7 +1416,12 @@ pub(crate) async fn resolve_page(
         let storage = state.files().storage();
         state
             .items()
-            .servable_files_by_id(&file_ids, |uri| storage.public_url(uri), viewer)
+            .servable_files_by_id(
+                &file_ids,
+                |uri| storage.public_url(uri),
+                viewer,
+                words.as_deref(),
+            )
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "failed to resolve file fields");
@@ -1429,7 +1439,7 @@ pub(crate) async fn resolve_page(
         ));
     }
     let shown_on: Vec<Uuid> = id.into_iter().chain(referenced.keys().copied()).collect();
-    let mut media = crate::content::media_load::PageMedia::on(stages);
+    let mut media = crate::content::media_load::PageMedia::on(stages, words);
     media
         .read(state, viewer, media_ids, &shown_on, &mut files)
         .await;
@@ -1737,6 +1747,13 @@ async fn item_form_page(
         && let Some(lock) = take_edit_lock(state, user, item.id).await
     {
         context.insert("content_lock", &lock);
+    }
+    // What has no page of its own has its bar on its form.
+    if let Some(item) = item
+        && item.kind != crate::content::kind::CONTENT_CODE
+    {
+        let tasks = super::item_tasks::form_tasks(state, user, item).await;
+        context.insert(super::item_tasks::ITEM_TASKS_KEY, &tasks);
     }
     // Where else the item is changed (B431): notices, never a refusal.
     if let Some(item) = item {
@@ -2752,6 +2769,11 @@ pub(super) struct History {
     pub waiting: Option<Uuid>,
     /// Where the pages are: the list is at `{base}/revisions`.
     pub base: String,
+    /// What the admin shell places them by, `base` where they have their place
+    /// by address.
+    pub nav: String,
+    /// Whether the viewer may open the form of the language.
+    pub may_open: bool,
     /// The language whose versions they are, by its code and its name.
     pub language: Option<(String, String)>,
 }
@@ -2762,6 +2784,8 @@ impl From<ItemRevisions> for History {
             current: item.current_revision_id,
             waiting: None,
             base: format!("/item/{}", item.id),
+            nav: format!("/item/{}", item.id),
+            may_open: false,
             item,
             revisions,
             language: None,
@@ -2770,10 +2794,10 @@ impl From<ItemRevisions> for History {
 }
 
 impl History {
-    /// What every revision template needs, for the page at `path`.
-    fn context(&self, path: &str) -> tera::Context {
+    /// What every revision template needs, for the page `page` of these.
+    fn context(&self, page: &str) -> tera::Context {
         let mut context = tera::Context::new();
-        context.insert("path", path);
+        context.insert("path", &format!("{}/{page}", self.nav));
         context.insert("base", &self.base);
         context.insert("item_id", &self.item.id);
         context.insert("item_title", &self.item.title);
@@ -3063,7 +3087,7 @@ pub(super) async fn history_page(
         None
     };
 
-    let mut context = history.context(&format!("{base}/revisions"));
+    let mut context = history.context("revisions");
     context.insert("may_revert", &offers.revert);
     context.insert("may_delete", &offers.delete);
     context.insert("revisions", &rev_data);
@@ -3143,18 +3167,14 @@ pub(super) async fn version_page(
     let authors = revision_authors(state, &history.revisions).await;
     let workflow = history.workflow(state).await;
 
-    let mut context = history.context(&format!("{}/revisions/{}", history.base, revision.id));
+    let mut context = history.context(&format!("revisions/{}", revision.id));
     context.insert(
         "revision",
         &history.summary(revision, &authors, workflow.as_ref()),
     );
     context.insert("current_revision_id", &history.current);
     context.insert("left_behind", &left_behind);
-    // The translation form asks for the permission by name.
-    context.insert(
-        "may_open",
-        &(history.language.is_some() && viewer.can(crate::content::TRANSLATE_CONTENT)),
-    );
+    context.insert("may_open", &history.may_open);
     context.insert("fields_html", &fields_html);
     super::helpers::merge_page_assets(
         state.theme(),
@@ -3377,7 +3397,7 @@ pub(super) async fn comparison_page(
     let authors = revision_authors(state, &history.revisions).await;
     let workflow = history.workflow(state).await;
 
-    let mut context = history.context(&format!("{}/revisions/compare", history.base));
+    let mut context = history.context("revisions/compare");
     context.insert("from", &history.summary(from, &authors, workflow.as_ref()));
     context.insert("to", &history.summary(to, &authors, workflow.as_ref()));
     context.insert("comparison", &comparison);

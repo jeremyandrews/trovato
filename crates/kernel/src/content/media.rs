@@ -627,6 +627,31 @@ pub(crate) fn alt_sql(alias: &str) -> String {
     )
 }
 
+/// Put what `words`, a translation of a media item whose fields `definitions`
+/// are, say its picture shows over `alt`, what the item itself says
+/// ([`alt_sql`]). Words that say nothing leave it: a picture described in one
+/// language is better described in that one than in none. Nor do any words
+/// describe one that is marked decorative (`''`), which it is in every language.
+pub(crate) fn overlay_alt(
+    alt: &mut Option<String>,
+    words: &Value,
+    definitions: &[FieldDefinition],
+) {
+    if alt.as_deref() == Some("") {
+        return;
+    }
+    let mut said = serde_json::json!({});
+    super::translation::overlay_words(&mut said, words, definitions);
+    let words = ALT_FIELDS.into_iter().find_map(|field| {
+        let value = &said[field];
+        let text = value.get("value").unwrap_or(value).as_str()?.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    });
+    if words.is_some() {
+        *alt = words;
+    }
+}
+
 /// What the media item of the file `file` says it shows ([`alt_sql`]), for a
 /// config export; `None` for a file with no media item.
 ///

@@ -975,7 +975,15 @@ async fn render_content_form_page(
     if let Some(preview_html) = &preview_html {
         context.insert("preview_html", preview_html);
     }
-    context.insert("path", &path);
+    // A media item is changed under its own page of the admin.
+    let place = match item {
+        Some(item) => {
+            let home = super::translation_home::Home::of(state, user_ctx, item).await;
+            home.place(&path)
+        }
+        None => path.clone(),
+    };
+    context.insert("path", &place);
     // Where else the item is changed (B431): notices, never a refusal.
     if let Some(item) = item {
         let working = super::helpers::viewer_stage(state, user_ctx, session).await;
@@ -995,6 +1003,7 @@ async fn render_content_form_page(
     }
     if let Some(item) = item {
         let item_id = item.id;
+        let translations = super::translation_home::link(state, user_ctx, item).await;
         // Local task tabs for item edit pages (hardcoded + plugin-registered)
         context.insert(
             "local_tasks",
@@ -1008,6 +1017,9 @@ async fn render_content_form_page(
                         serde_json::json!({"title": "Edit", "path": &path, "active": true}),
                         serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
                     ];
+                    if let Some(translations) = translations {
+                        tabs.insert(1, serde_json::json!({"title": "Translate", "path": translations, "active": false}));
+                    }
                     // Only content has a page to view.
                     if item.kind == crate::content::kind::CONTENT_CODE {
                         tabs.insert(0, serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}));

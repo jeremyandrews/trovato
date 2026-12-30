@@ -1,7 +1,10 @@
 {% extends "page--admin.html" %}
+{% import "admin/macros/tabs.html" as tabs %}
 
 {% block page_title %}{% if editing %}{{ t(s="Edit tile {name}", name=label) }}{% else %}{{ t(s="Add tile") }}{% endif %}{% endblock page_title %}
 {% block page_intro %}<p class="page-intro">{{ t(s="A tile is a piece of a page shown in one region of the site, such as the sidebar or the footer.") }}</p>{% endblock page_intro %}
+
+{% block local_tasks %}{% if local_tasks is defined %}{{ tabs::tab_bar(local_tasks=local_tasks) }}{% endif %}{% endblock local_tasks %}
 
 {% block content %}
 <div class="admin-card">

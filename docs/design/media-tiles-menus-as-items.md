@@ -1866,8 +1866,10 @@ store), BG11u (stages for non content kinds).
       and `name_2`.
     - **One statement for a page's tiles**, as before the move: the placements
       drawn under the page's theme joined to their items, in the tile's own
-      words. `render_placed_regions` (part 14) stays for part 17, which brings
-      the translations.
+      words. In another language than the site's own the same statement brings each
+      tile's published translation (T11 of
+      [translations-as-items.md](translations-as-items.md)), and the order stays that
+      of the tiles' own titles. `render_placed_regions` (part 14) stays for part 17.
     - **Compiled patterns are kept between pages**, in the process
       (`pattern_store::PatternStore`), keyed by the pattern's own text, so no
       write has to clear them and two sites with one pattern share it. The store

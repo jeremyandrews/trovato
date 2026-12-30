@@ -58,12 +58,16 @@ pub enum Part {
 
 impl Part {
     /// How much of `field` is translated: what its `settings.translatable`
-    /// says, or else its type. `translation_part` in the database is the same
-    /// rule.
+    /// says, or else its type; a system field, which the kernel writes and no
+    /// form shows, has no words. `translation_part` in the database is the same
+    /// rule, but for system fields and a tile's settings
+    /// ([`super::tile_kind::share_settings`]): it says which files a
+    /// translation opens, and neither names one.
     pub fn of(field: &FieldDefinition) -> Self {
         match field.settings.get(SETTING).and_then(Value::as_bool) {
             Some(true) => Self::Whole,
             Some(false) => Self::Shared,
+            None if super::media::is_system_field(field) => Self::Shared,
             None => Self::by_type(&field.field_type),
         }
     }
