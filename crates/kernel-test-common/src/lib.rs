@@ -29,6 +29,7 @@ pub mod plugin_copy;
 pub mod plugin_turns;
 pub mod search_index;
 pub mod semantic;
+pub mod shared_type;
 pub mod site_lock;
 pub mod smtp_sink;
 pub mod tiles;

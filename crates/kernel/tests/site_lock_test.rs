@@ -2,10 +2,14 @@
 //! `common::SiteLock`: a turn taken with `hold_while` is the turn of any code
 //! that runs inside it, and the advisory lock is free again when it ends. A plugin's
 //! status turn (`common::plugin_turns`) is such a lock, and puts the row back.
+//!
+//! `common::shared_type::SharedContentType`: the last user of a shared content
+//! type removes it, and never while another process uses it.
 
 mod common;
 
-use common::{SiteLock, run_test};
+use common::shared_type::{SharedContentType, TRY_ADVISORY_SHARED, advisory_session};
+use common::{SiteLock, run_test, shared_app};
 use sqlx::Connection;
 
 /// A lock of this test's own: a name no other test or process takes, so
@@ -196,4 +200,77 @@ fn the_boot_lock_has_one_key() {
         i64::from_str_radix(&literal, 16).expect("a hexadecimal key"),
         common::plugin_turns::PLUGIN_BOOT_ADVISORY_KEY
     );
+}
+
+/// Whether the database holds the content type `name`.
+async fn type_is_stored(app: &common::TestApp, name: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_type WHERE type = $1)")
+        .bind(name)
+        .fetch_one(&app.db)
+        .await
+        .expect("look for the type")
+}
+
+/// Another process's use of a shared type is a session that holds the type's
+/// advisory lock shared, as this test's second session does.
+#[test]
+fn a_shared_content_type_goes_with_its_last_user_in_any_process() {
+    run_test(async {
+        let app = shared_app().await;
+        // The column holds 32 characters.
+        let name: &'static str =
+            Box::leak(format!("b575cg_{}", &common::owned_name("")[13..]).into_boxed_str());
+        let shared = SharedContentType::shared_type_named(name, "B575cg shared");
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            sqlx::query("DELETE FROM item_type WHERE type = $1")
+                .bind(name)
+                .execute(&db)
+                .await
+                .expect("remove the type");
+        });
+
+        // Two users here: the first to go leaves the type to the second.
+        shared.take_type(app).await;
+        shared.take_type(app).await;
+        assert!(type_is_stored(app, name).await, "the first user makes it");
+        assert!(
+            app.state.content_types().exists(name),
+            "the app knows the type"
+        );
+        shared.give_type_back(&app.db).await;
+        assert!(type_is_stored(app, name).await, "a user is left here");
+
+        // Another process holds the type as the last user here goes.
+        let mut other = advisory_session().await;
+        let held: bool = sqlx::query_scalar(TRY_ADVISORY_SHARED)
+            .bind(name)
+            .fetch_one(&mut other)
+            .await
+            .expect("ask for the lock");
+        assert!(held, "two processes use the type at once");
+        shared.give_type_back(&app.db).await;
+        assert!(
+            type_is_stored(app, name).await,
+            "the last user here leaves the type to the other process"
+        );
+
+        // It lets go, and the last user of a later test here removes the type.
+        sqlx::query("SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))")
+            .bind(name)
+            .execute(&mut other)
+            .await
+            .expect("let the lock go");
+        shared.take_type(app).await;
+        shared.give_type_back(&app.db).await;
+        assert!(
+            !type_is_stored(app, name).await,
+            "nobody uses the type any more"
+        );
+        assert!(
+            free_elsewhere(name).await,
+            "and nobody holds its lock any more"
+        );
+        other.close().await.ok();
+    });
 }

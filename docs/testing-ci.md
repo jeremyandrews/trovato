@@ -1029,6 +1029,10 @@ skip, `scripts/test-temp-paths-check.sh` (B575m) for a fixed temporary path.
    is built. Enable the plugin and build the app inside
    `common::plugin_turns::in_plugin_status_turns(&[PLUGIN], …)`, and switch it off with
    `common::plugin_turns::switch_plugins_off`.
+   A content type several tests share is counted over every process that uses it:
+   `common::shared_type::SharedContentType` makes it for the first test and
+   deletes it after the last. Never count its users in a `static`, which sees one
+   process and deletes the type in the middle of another's test.
 2. **A test owns its temporary directory.** `tempfile::tempdir()` gives it one
    that is removed when the test ends, also on a panic. Never a fixed name
    under `std::env::temp_dir()` or `/tmp`: two processes on one machine (two
