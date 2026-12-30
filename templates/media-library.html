@@ -1,0 +1,15 @@
+{% extends "page.html" %}
+{% import "macros/media.html" as media %}
+
+{#- The media library in the site's theme (routes::media_library); its list is
+    the `library` macro of macros/media.html, which `/admin/content/media` shows too. -#}
+
+{% block title %}{{ t(s="Media Library") }}{% endblock %}
+
+{% block page_body %}
+<div class="media-library media-library--page">
+    <h1>{{ t(s="Media Library") }}</h1>
+    {{ filter_form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form (routes::media_library::filter_form); every value is escaped by the form templates #}
+{{ media::library(library=library) }}
+</div>
+{% endblock %}
