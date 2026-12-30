@@ -150,8 +150,8 @@ pub const SEO: &str = "trovato_seo";
 
 // --- Named only for the definitions they ship (`crate::catalogue`) ---
 
-/// Ships the blog item type and its listing gather.
-pub const BLOG: &str = "trovato_blog";
+/// Ships the blog content type and its listing gather.
+pub const TROVATO_BLOG: &str = "trovato_blog";
 /// Ships the example person item type.
 pub const DISPLAY_EXAMPLE: &str = "trovato_display_example";
 

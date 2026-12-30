@@ -96,7 +96,7 @@ macro_rules! shipped_files {
 shipped_files![
     (KERNEL, kernel),
     (names::AUDIT_LOG, trovato_audit_log),
-    (names::BLOG, trovato_blog),
+    (names::TROVATO_BLOG, trovato_blog),
     (names::CATEGORIES, trovato_categories),
     (names::COMMENTS, trovato_comments),
     (names::DISPLAY_EXAMPLE, trovato_display_example),
