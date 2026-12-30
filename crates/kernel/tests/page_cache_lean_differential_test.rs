@@ -1214,7 +1214,7 @@ fn the_rust_page_cache_agrees_with_the_lean_model() {
     let started = std::time::Instant::now();
     // One connection for every key this test deletes itself. With one per
     // deletion, 20,000 cases opened tens of thousands, and a closed connection
-    // keeps its local port for a minute: a fast machine ran out of ports.
+    // keeps its local port for a minute: a fast machine can run out of ports.
     let conn = runtime
         .block_on(redis.get_multiplexed_async_connection())
         .expect("Redis is required for the page cache differential test (REDIS_URL)");
