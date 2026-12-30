@@ -383,7 +383,7 @@ fn a_recorded_write_evicts_exactly_the_pages_it_changed() {
             .expect("create tile");
         let pool = app.db.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tile WHERE id = $1")
+            let _ = sqlx::query(common::tiles::REMOVE)
                 .bind(tile.id)
                 .execute(&pool)
                 .await;

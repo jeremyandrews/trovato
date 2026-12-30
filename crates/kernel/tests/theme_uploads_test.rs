@@ -166,7 +166,7 @@ async fn remove_site(app: &'static TestApp, tenant: Uuid) {
         "DELETE FROM file_managed WHERE tenant_id = $1",
         "DELETE FROM site_config WHERE tenant_id = $1",
         // A theme such as Manuale gives the site tiles of its own.
-        "DELETE FROM tile WHERE tenant_id = $1",
+        common::tiles::REMOVE_OF_SITE,
         "DELETE FROM tenant WHERE id = $1",
         "DELETE FROM users WHERE tenant_id = $1",
     ] {

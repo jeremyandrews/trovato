@@ -106,7 +106,7 @@ async fn site(app: &'static TestApp, theme: &str, settings: serde_json::Value) -
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM menu_link WHERE tenant_id = $1",
-            "DELETE FROM tile WHERE tenant_id = $1",
+            common::tiles::REMOVE_OF_SITE,
             "DELETE FROM tenant WHERE id = $1",
         ] {
             let _ = sqlx::query(sql).bind(tenant).execute(&db).await;

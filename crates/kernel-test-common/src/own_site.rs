@@ -101,7 +101,7 @@ pub const SITE_ROWS: &[&str] = &[
     "DELETE FROM tool_invocation WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM tool_proposal WHERE user_id IN (SELECT id FROM users WHERE tenant_id = $1)",
     "DELETE FROM security_audit_log WHERE actor_id IN (SELECT id FROM users WHERE tenant_id = $1)",
-    "DELETE FROM tile WHERE tenant_id = $1",
+    crate::tiles::REMOVE_OF_SITE,
     // The redirect a gather's `canonical_url` adds on the site; deleting the
     // gather leaves it. No table when the redirects plugin is not installed.
     "DELETE FROM redirect WHERE tenant_id = $1",
