@@ -304,7 +304,8 @@ fn the_kernel_makes_the_table_and_the_plugin_then_serves_it() {
         );
         assert_full_shape(&pool).await;
 
-        let url = db.keep_until_exit().await;
+        let url = db.url();
+        db.keep_until_exit().await;
         drop(pool);
         let app = TestApp::with_config(|config| config.database_url = url).await;
         app.state.set_plugin_enabled(PLUGIN, true);
@@ -716,17 +717,29 @@ async fn plan_of(pool: &PgPool, sql: &str, binds: &[&str]) -> String {
 
 /// The exact lookup, as a site's request runs it, is a probe of the unique
 /// index; removing an item finds the redirects that target it through the
-/// target's index.
+/// target's index. On a database of the kernel's migrations alone, where the
+/// plugin's own two indexes (on `source` and on `language`), which the
+/// planner may take instead on a table this small, are absent.
 #[test]
 fn the_exact_lookup_and_the_item_delete_use_their_indexes() {
     run_test(async {
-        let app = enabled_app().await;
+        let db = common::migrated_db::migrated_scratch_db("bg15w_plans").await;
+        let pool = db.pool().clone();
         let site = trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+        for n in 0..3 {
+            sqlx::query(
+                "INSERT INTO redirect (source, destination, language) VALUES ($1, '/x', '')",
+            )
+            .bind(format!("/bg15w-plan/{n}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         let lookup = format!(
             "SELECT id FROM redirect WHERE source = $1 AND language = $2 \
              AND match_kind = 0 AND tenant_id = '{site}'::uuid ORDER BY created DESC LIMIT 1"
         );
-        let plan = plan_of(&app.db, &lookup, &["/bg15w-explain", ""]).await;
+        let plan = plan_of(&pool, &lookup, &["/bg15w-explain", ""]).await;
         assert!(
             plan.contains("uq_redirect_tenant_source_language"),
             "the exact lookup probes the unique index: {plan}"
@@ -735,18 +748,20 @@ fn the_exact_lookup_and_the_item_delete_use_their_indexes() {
         // What `ON DELETE CASCADE` runs for each item removed: EXPLAIN of the
         // item's own DELETE does not show the trigger's statement.
         let cascade = "DELETE FROM ONLY redirect WHERE target_item_id = $1::uuid";
-        let plan = plan_of(&app.db, cascade, &[&Uuid::now_v7().to_string()]).await;
+        let plan = plan_of(&pool, cascade, &[&Uuid::now_v7().to_string()]).await;
         assert!(
             plan.contains("idx_redirect_target_item"),
             "the cascade from an item finds its redirects by index: {plan}"
         );
         let plan = plan_of(
-            &app.db,
+            &pool,
             "DELETE FROM item WHERE id = $1::uuid",
             &[&Uuid::now_v7().to_string()],
         )
         .await;
         assert!(plan.contains("Index Scan"), "{plan}");
+        drop(pool);
+        drop(db);
     });
 }
 

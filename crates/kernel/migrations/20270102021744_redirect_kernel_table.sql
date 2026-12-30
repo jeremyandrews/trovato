@@ -32,11 +32,10 @@ CREATE TABLE IF NOT EXISTS redirect (
     CONSTRAINT uq_redirect_tenant_source_language UNIQUE (tenant_id, source, language)
 );
 
--- The plugin's 001 makes these two with the table; a table made here gets
--- them the same way (no-ops on a table the plugin made).
-CREATE INDEX IF NOT EXISTS idx_redirect_source ON redirect (source);
-CREATE INDEX IF NOT EXISTS idx_redirect_language ON redirect (language);
-
+-- The request lookup of a site is a probe of the unique key. The plugin's 001
+-- adds `idx_redirect_source` and `idx_redirect_language` when it runs, as it
+-- always did; the lookup of an install that is not a host, which names no
+-- site, reads the first.
 ALTER TABLE redirect
     ADD COLUMN IF NOT EXISTS tenant_id UUID NOT NULL
         DEFAULT '0193a5a0-0001-7000-8000-000000000001',
@@ -71,7 +70,7 @@ BEGIN
          )
         RETURNING id, source, destination
     LOOP
-        RAISE NOTICE 'redirect % (% -> %) removed: a newer redirect has its source without the trailing slash',
+        RAISE NOTICE 'redirect % (% -> %) removed: a newer redirect has the same source once trailing slashes are dropped',
             gone.id, gone.source, gone.destination;
     END LOOP;
 
