@@ -6,8 +6,10 @@
 //! the invalidation, over any interleaving of the steps of many requests.
 //! `verification/Trovato/PageCacheTheorems.lean` proves what it guarantees.
 //! Those proofs carry over to the Rust only as far as the two agree, and this
-//! test checks that: it generates runs of lookups, stores, writes, purges,
-//! clears and expiries, runs each against the Rust cache on a real Redis and
+//! test checks that: it generates runs of lookups, checks, stores, commits,
+//! writes, purges, clears (each half its own step) and expiries, so other
+//! requests' steps fall between a lookup and its check and between a store
+//! and its `SET`, runs each against the Rust cache on a real Redis and
 //! sends it to the model's oracle, `trovato_spec --page-cache`, as one JSON
 //! line, and compares every answer.
 //!
@@ -22,14 +24,18 @@
 //! encoding.
 //!
 //! Beside the model, two properties are checked of the Rust alone: a hit
-//! leaves the same edge cache headers as the miss that stored it
-//! (`hit_equals_miss`), and no hit serves a page rendered before a write whose
-//! purge has since completed (`freshness` with `no_race`).
+//! serves the status, content type, language, length and whole body the
+//! store was given, records its tags, and leaves the same edge cache headers
+//! as the miss that stored it (`hit_equals_miss`); and no hit serves a page
+//! rendered before a write whose purge has since completed (`freshness` with
+//! `no_race`).
 //!
-//! The test owns the page cache's keys (`page:v1:*`) of Redis database 12
-//! (`cache_test` keeps only its generation keys there) and empties them
-//! before each case and at the end; a lock file in the temporary directory
-//! keeps two copies of the test from sharing them.
+//! The test uses the page cache's keys (`page:v1:*`) of Redis database 12
+//! (`cache_test` keeps only its generation keys there). Each case deletes the
+//! entries it made, the version hash and the purge counter before it runs and
+//! after; before the first case a `SCAN` deletes the entries a run stopped
+//! before its cleanup may have left. A lock file in the temporary directory
+//! keeps two copies of the test on one machine from sharing them.
 //!
 //! Skipped (each test returns at once, passing) unless `TROVATO_SPEC_BIN`
 //! names the oracle. CI's Lean job always sets it, and starts Redis:

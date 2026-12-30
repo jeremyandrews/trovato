@@ -359,27 +359,33 @@ checked too. It also replays the counterexamples to B489's merge by hand.
 `Trovato/PageCache.lean` mirrors the shared page cache of B313 step for step:
 the request gate and the key (`lookup_key` and `entry_key`, in
 `crates/kernel/src/middleware/page_cache.rs` and `crates/kernel/src/cache/page.rs`),
-the lookup (`PageCache::lookup`: the entry, the purge counter, the versions of
-the entry's tags and the epoch, and the delete of a stale entry), the store gate
+the lookup (`PageCache::read`: the entry and the purge counter; then
+`LookupRead::check`: the versions of the entry's tags and the epoch, and the
+delete of a stale entry), the store gate
 (`storable`, which `store_after_render` calls with what the edge cache layer's
-`prepare_headers` gathered), the store (`PageCache::store`: `HSETNX` of the
-epoch, the purge counter and the versions read in one transaction, then the
-`SET`), and the invalidation (`cache::page::invalidate`, one `HINCRBY` a tag
+`prepare_headers` gathered), the store (`PageCache::prepare_store`: `HSETNX`
+of the epoch, the purge counter and the versions read in one transaction;
+then `PreparedStore::commit`: the `SET`), and the invalidation (`cache::page::invalidate`, one `HINCRBY` a tag
 and one `INCR` of `page:v1:purges` in one transaction), which the purge drain
 calls and `cache::clear_everywhere` calls twice (`clearEverywhere`).
 
 The shareability rule is not restated: `Trovato/EdgeCache.lean` names its two
 halves (`requestMayBeShared`, `DecisionInput.couldBeShared`,
 `DecisionInput.pageCacheable`, as `edge_cache.rs` names them) and proves its
-`decide` answers `Public` exactly when the rule passes (`decide_public_iff`).
+`decide` asks `couldBeShared` for its public answer, as the Rust does, and
+answers `Public` exactly when the rule passes (`decide_public_iff`).
 The page cache model reads the response through `EdgeCache.decisionInput` and
 `EdgeCache.prepare`, the same functions the B400h theorems are about.
 
 Redis is its keys: the entries, the version hash with its epoch field, and the
 purge counter. Each Redis call the Rust makes is one atomic step, as Redis runs
-it. A request is three steps other requests may come between: its lookup (on a
-miss its render begins, holding the purge counter it read), its store and its
-commit (the `SET`). A run is any list of steps of any number of requests, with
+it. A request is up to five steps other requests may come between: its
+lookup (the entry and the purge counter; with no entry its render begins,
+holding the counter it read), its check (the versions: a hit, or the render
+begins holding the counter the lookup read), its evict (the delete of a stale
+entry, only while it is still the one read), its store and its commit (the
+`SET`). The Rust sends the check and the evict from one call, and the store
+and the commit from one; the model lets anything run between them. A run is any list of steps of any number of requests, with
 invalidations and expiries anywhere among them. Two ghosts, read by no Rust
 code, state the theorems: the step at which an entry's versions were read
 (`Entry.stamp`) and the step at which each tag was last invalidated
@@ -391,30 +397,39 @@ code, state the theorems: the step at which an entry's versions were read
 Redis (the invariant `Inv` holds of every state a run reaches, `inv_reachable`):
 
 1. **Never personal** (`never_personal`). A lookup returns a stored entry only
-   for a `GET` or `HEAD` request with no session cookie and no `Authorization`.
+   for a `GET` or `HEAD` request with no session cookie and no `Authorization`:
+   a check that hits answers a lookup, found in the run, of such a request.
 2. **Never ineligible** (`never_ineligible`, `stored_entries_eligible`). An
    entry is stored only when the full shareability rule passes (the request
    half and the response half, and no handler `Cache-Control`), the body's size
    is known and within the cap, and the path and query are within their
    limits; and every entry in the cache was stored so.
-3. **Key separation** (`key_separation`, `encodeParts_injective`). Two
-   requests that differ in tenant, resolved scheme, host (ignoring ASCII
-   case), path or raw query get different keys. SHA 256 collision resistance
-   is a hypothesis of the theorem, not an axiom; the pre hash encoding (each
-   part length prefixed with eight big endian bytes) is proven injective.
+3. **Key separation** (`key_separation`, `key_preimages_differ`,
+   `encodeParts_injective`). Two requests that differ in tenant, resolved
+   scheme, host (ignoring ASCII case), path or raw query get different pre
+   hash encodings (`key_preimages_differ`: each part length prefixed with
+   eight big endian bytes, proven injective), and so different keys given
+   that SHA 256 has no collision between those two encodings, a hypothesis
+   of the theorem about those two inputs alone, not an axiom.
 4. **Freshness** (`freshness`, `freshness_stored_before`). Once an
-   invalidation of tag `t` has completed, no later lookup returns an entry that
-   carries `t` and was stored, or was decided and not yet written, before it.
-5. **No race** (`no_race`). For any interleaving, a render that began before an
-   invalidation which completes before its store never stores; with theorem 4,
+   invalidation of tag `t` has completed, no later check returns an entry that
+   carries `t` and was stored, decided and not yet written, or found by a
+   lookup, before it.
+5. **No race** (`no_race`). For any interleaving, a render whose lookup came
+   before an invalidation which completes before its store never stores,
+   whether the render began at the lookup or at its check; with theorem 4,
    no entry outlives a purge of a tag it carries.
 6. **Clear everything** (`clear_everywhere_misses`,
    `clear_everywhere_stored_before`). After `clear_everywhere`, every entry
    stored before it is a miss: every entry carries `site`, which it increments.
-7. **Hit equals miss** (`hit_equals_miss`, `layer_hit_eq_miss`). A hit returns
-   the stored status, content type, content language and body, and records the
-   stored tags, so the edge cache layer leaves the same `Cache-Control`, `Vary`
-   and tag header as on the miss that stored it.
+7. **Hit equals miss** (`hit_equals_miss`, `present_hist`,
+   `layer_hit_eq_miss`). A hit names the store step of the run that made its
+   entry, which answered `stored true`; it serves that response's status,
+   content type, content language and body (none for a `HEAD`, as on a miss:
+   `hitServed`, `missServed`) and records the stored tags, which name the
+   same tag header as the tags the miss recorded, so the edge cache layer
+   leaves the same `Cache-Control`, `Vary` and tag header as on the miss that
+   stored it.
 
 Theorem 7 found the one disagreement with the Rust: a page whose handler or
 plugin sent `Vary` (a plugin may set it) was stored, and a hit, which carries
@@ -425,15 +440,17 @@ store gate now refuses such a page
 
 The stated assumptions:
 
-- SHA 256 is collision resistant on the pre hash encodings the kernel feeds it
-  (theorem 3's hypothesis; the model keys entries by the encoding itself), and
-  every part of a key is shorter than `2^64` bytes (a Rust `usize` fits a
-  `u64`).
+- SHA 256 has no collision between the pre hash encodings of the two
+  requests compared (theorem 3's hypothesis, about those two inputs alone;
+  collision resistance makes finding such a pair infeasible, and the model
+  keys entries by the encoding itself), and every part of a key is shorter
+  than `2^64` bytes (a Rust `usize` fits a `u64`).
 - Redis runs each call the Rust makes atomically as used: a `MULTI`
   transaction (the store's read, the invalidation) or one command (`GET`,
-  `HMGET`, `SET`, the delete script). The lookup's pipelined `GET`s and its
-  `HMGET` are one step in the model; a lookup that begins after an
-  invalidation completes reads both after it, so theorem 4 is unaffected.
+  `HMGET`, `SET`, the delete script). The lookup's pipelined `GET`s, its
+  `HMGET` and its delete are three steps of the model, and the store's
+  transaction and its `SET` two, with any step of another request between
+  them.
 - Redis keeps `page:v1:tags` and `page:v1:purges`, which carry no time to
   live. The epoch makes every entry miss if the version hash is lost; losing
   the purge counter is not modeled.
@@ -456,31 +473,39 @@ The stated assumptions:
   `update_status`, `update_check`, `queue_runner`, `main_menu_seeded`,
   `file_store`); and the command line writes that end without clearing the
   page cache or draining, `trovato stage publish` and `trovato stage undo`
-  (which record a purge of everything that no drain in that process applies)
-  and `trovato item revision-delete`. Interface translations (`trovato locale
-  import`) and the other command line writes clear the page cache through
-  `clear_everywhere` but send no CDN purge.
+  (which record a purge of everything that no drain in that process applies),
+  `trovato item revision-delete`, and the repairs `trovato aggregates
+  rebuild` (the comment counts a listing shows), `trovato references rebuild`
+  (the reference index) and `trovato search rebuild` (its cron run records no
+  purge; search pages carry `items`). Interface translations (`trovato locale
+  import`) and the other command line writes that change site data clear the
+  page cache through `clear_everywhere` but send no CDN purge.
 
 ### How it is held to the Rust
 
 `trovato_spec --page-cache` reads one run per line (the settings and its
 steps) and writes the answer of every step, each lookup's with the key's pre
 hash encoding. `crates/kernel/tests/page_cache_lean_differential_test.rs`
-generates runs of lookups, stores, writes, drains, purges, clears and expiries;
+generates runs of lookups, checks, stores, commits, writes, drains, purges,
+clears (each half its own step) and expiries, so other requests' steps fall
+between a lookup and its check and between a store and its `SET`;
 requests with methods, `Cookie` lines (the session cookie sometimes in a second
 line), `Authorization`, the host in any case, the scheme, the tenant (and
 `X-Tenant-Id`), the front page's requested path, and paths and queries around
 their limits; responses with status, content type, language, `Set-Cookie`, a
 handler's or a plugin's `Cache-Control`, `CacheControlIfSetsCookie`, `Vary`,
 a plugin's raw document, a map, and bodies of known and unknown size around
-the cap (padded with a two byte character too), some not UTF 8. It runs each
-against the Rust (`lookup_key`, `PageCache::lookup`,
-`edge_cache::page_cache_storable`, `PageCache::store`,
-`cache::page::invalidate`) on a real Redis, database 12, and compares every
-answer with the oracle's, the key as the SHA 256 of the model's encoding. Of
-the Rust alone it also checks that a hit's edge headers equal those of the miss
-that stored it, and that no hit serves a tag's data from before a write whose
-purge has completed. The Lean job starts Redis for it.
+the cap, padded with a one byte or a two byte character so a byte limit read
+as a character limit would show, some not UTF 8. It runs each against the
+Rust (`lookup_key`, `PageCache::read`, `LookupRead::check`,
+`edge_cache::page_cache_storable`, `PageCache::prepare_store`,
+`PreparedStore::commit`, `cache::page::invalidate`) on a real Redis, database
+12, deleting only the keys each case made, and compares every answer with the
+oracle's, the key as the SHA 256 of the model's encoding. Of the Rust alone it
+also checks that a hit (`hit_response`, run in a tag scope) serves the status,
+content type, language, length and whole body the store was given, records its
+tags, and leaves the edge headers of the miss that stored it; and that no hit
+serves a tag's data from before a write whose purge has completed. The Lean job starts Redis for it.
 
 ## Gather paging and the field filter (B400b)
 

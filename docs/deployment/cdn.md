@@ -335,8 +335,8 @@ document lists as not purging (a user's display name, a plugin variable).
 
 **What is proven (B400s).** `verification/Trovato/PageCacheTheorems.lean`
 proves, over a Lean model of the key, the lookup, the store and the
-invalidation, for every request, response and interleaving of renders, writes,
-purges, stores and clears, and a differential test holds the Rust to the model
+invalidation, each split at its Redis calls, for every request, response and
+interleaving of lookups, renders, writes, purges, stores and clears, and a differential test holds the Rust to the model
 on a real Redis ([verification/README.md](../../verification/README.md), "The
 anonymous page cache"):
 
@@ -353,13 +353,15 @@ anonymous page cache"):
    never stored.
 6. Clear everything: after `trovato cache clear` (or "Clear all caches"), no
    page stored before it is served again.
-7. Hit equals miss: a hit serves the stored status, content type, language and
-   body, with the same `Cache-Control`, `Vary` and tag header as the miss that
+7. Hit equals miss: a hit serves the status, content type, language and
+   body (none for a `HEAD`) that the store which made its entry was given,
+   with the same `Cache-Control`, `Vary` and tag header as the miss that
    stored it.
 
-They assume SHA 256 is collision resistant, Redis runs each transaction and
-command the page cache sends atomically, and Redis keeps the two keys that
-never expire. Theorem 4 is about purges: these writes change what an anonymous
+They assume SHA 256 has no collision between the encodings of two requests
+that differ, Redis runs each transaction and command the page cache sends
+atomically (other requests may run between a lookup's two calls and between
+a store's two), and Redis keeps the two keys that never expire. Theorem 4 is about purges: these writes change what an anonymous
 page shows and record none, so a page stays as stored until `PAGE_CACHE_TTL`
 ends:
 
@@ -374,10 +376,15 @@ ends:
 | The runtime state settings | `installed`, `update_status`, `update_check`, `queue_runner`, `main_menu_seeded`, `file_store` | the update notice and anything read from them |
 | `trovato stage publish`, `trovato stage undo` | `main.rs`, `run_stage_command`: the purge is recorded, but no drain runs in that process and the page cache is not cleared | every page the publish changed |
 | `trovato item revision-delete` | `main.rs`, `run_item_command`: tags recorded, no drain, no clear | the item's pages |
+| `trovato aggregates rebuild` | `main.rs`, `run_aggregates_command` (`aggregate::rebuild_site`): no purge, no clear | the comment counts a listing shows (`item.comment_count`) |
+| `trovato references rebuild` | `main.rs`, `run_references_command` (`content::references::rebuild_sites`): no purge, no clear | anything rendered from the reference index |
+| `trovato search rebuild` | `main.rs`, `run_search_command`: the cron run that rebuilds the index records no purge | search result pages, until an item write purges `items` |
 
-The other command line writes (`config import`, `trovato import`, `locale
-import`, `plugin enable` and the like) clear the page cache through
-`clear_everywhere` but send no CDN purge.
+The other command line writes that change site data (`config import`,
+`trovato import`, `locale import`, `plugin enable` and the like) clear the
+page cache through `clear_everywhere` but send no CDN purge. The rest (`mail`,
+`message`, `export`, `domain check`, `drupal extract`) change nothing a page
+shows; `queue-runner` writes the runtime state above.
 
 **Redis memory.** Entries are JSON of up to about 1 MiB each, each living
 `PAGE_CACHE_TTL` seconds. Sessions share the same Redis: size `maxmemory` for
