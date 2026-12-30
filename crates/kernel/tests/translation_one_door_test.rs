@@ -153,16 +153,14 @@ impl Site {
 
     /// A translation as older code could leave it, past every check.
     async fn put_row(&self, item: Uuid, language: &str, title: &str) {
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, $2, $3, '{\"body\": \"vecchio\"}')",
+        common::translate(
+            self.pool(),
+            item,
+            language,
+            title,
+            serde_json::json!({"body": "vecchio"}),
         )
-        .bind(item)
-        .bind(language)
-        .bind(title)
-        .execute(self.pool())
-        .await
-        .unwrap();
+        .await;
     }
 }
 
@@ -347,6 +345,7 @@ async fn an_import_is_refused_a_translation_of_a_comment() {
             language: "it".to_string(),
             title: "Detto".to_string(),
             fields: json!({}),
+            status: 1,
         },
     );
     assert!(site.storage().await.save(&entity).await.is_err());
@@ -384,8 +383,147 @@ async fn an_import_is_refused_a_translation_without_a_title() {
     );
 }
 
-/// Older code left rows the screen refuses today: into the language the item
-/// has by now, or without a title. Such a site's own export goes back in: a
+/// A config file that would make a field the same in every language, while a
+/// translation holds a value of its own there, is refused before anything is
+/// written, and says which: `trovato config import` cannot ask.
+#[tokio::test]
+async fn an_import_does_not_hide_translated_values() {
+    let site = Site::new("door_shared").await;
+    let item = Uuid::now_v7();
+    let file = |settings: &str| {
+        let text = format!(
+            "type: page\nlabel: Page\ndescription: null\nhas_title: true\ntitle_label: null\n\
+             plugin: core\nsettings:\n  fields:\n  - field_name: body\n    label: Body\n    \
+             field_type:\n      Text:\n        max_length: null\n{settings}"
+        );
+        ("item_type.page.yml".to_string(), text)
+    };
+    let shared = file("    settings:\n      translatable: false\n");
+    site.import(&[page(item, "Farmhouse", "en"), file("")])
+        .await
+        .unwrap();
+    site.import(&[translation(item, "it", "Casale", "corpo")])
+        .await
+        .unwrap();
+    let before = site.words(item).await;
+    for dry_run in [true, false] {
+        let refused = site
+            .import_as(std::slice::from_ref(&shared), dry_run)
+            .await
+            .expect_err("refused");
+        assert!(
+            refused.contains("1 translation(s) hold a value"),
+            "{refused}"
+        );
+        assert!(refused.contains(&item.to_string()), "{refused}");
+    }
+    let kept: Value = sqlx::query_scalar("SELECT settings FROM item_type WHERE type = 'page'")
+        .fetch_one(site.pool())
+        .await
+        .unwrap();
+    assert!(!kept.to_string().contains("translatable"), "{kept}");
+    assert_eq!(site.words(item).await, before);
+
+    // With no such value there is nothing to hide.
+    site.import(&[translation(item, "it", "Casale", "the original")])
+        .await
+        .unwrap();
+    site.import(&[shared]).await.expect("nothing is hidden");
+}
+
+/// An import that leaves a link one address in every language, where it had one
+/// in each, hides no title: one beside the item's own address is not stopped
+/// and goes on showing, and one beside its own address stops it. The site's
+/// export then says what is stored, the address that is not shown and the
+/// newest title each for itself, and goes back in as it is.
+#[tokio::test]
+async fn an_import_keeps_a_links_translated_title() {
+    use trovato_kernel::content::translation;
+
+    let site = Site::new("door_link").await;
+    let (same, own) = (Uuid::now_v7(), Uuid::now_v7());
+    let file = |settings: &str| {
+        let text = format!(
+            "type: page\nlabel: Page\ndescription: null\nhas_title: true\ntitle_label: null\n\
+             plugin: core\nsettings:\n  fields:\n  - field_name: map\n    label: Map\n    \
+             field_type: Link\n{settings}"
+        );
+        ("item_type.page.yml".to_string(), text)
+    };
+    let each = file("    settings:\n      translatable: true\n");
+    site.import(&[page(same, "Farmhouse", "en"), page(own, "Barn", "en"), each])
+        .await
+        .unwrap();
+    for item in [same, own] {
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(item)
+            .bind(json!({"map": {"uri": "/map", "title": "Map"}}))
+            .execute(site.pool())
+            .await
+            .unwrap();
+    }
+    let put = async |item: Uuid, map: Value| {
+        common::translate(site.pool(), item, "it", "Casale", json!({ "map": map })).await;
+    };
+    put(same, json!({"uri": "/map", "title": "Mappa"})).await;
+    put(own, json!({"uri": "/mappa", "title": "Pianta"})).await;
+    let refused = site.import(&[file("")]).await.expect_err("refused");
+    assert!(
+        refused.contains("1 translation(s) hold a value"),
+        "{refused}"
+    );
+    assert!(refused.contains(&own.to_string()), "{refused}");
+    // Without the one that has its own address, nothing is hidden.
+    common::remove_translations(site.pool(), own).await;
+    site.import(&[file("")]).await.expect("nothing is hidden");
+    put(own, json!({"uri": "/mappa", "title": "Pianta"})).await;
+
+    let definitions = serde_json::from_value::<Vec<trovato_sdk::types::FieldDefinition>>(
+        json!([{"field_name": "map", "label": "Map", "field_type": "Link"}]),
+    )
+    .unwrap();
+    let shown = async |item: Uuid| -> Value {
+        let mut fields = json!({"map": {"uri": "/map", "title": "Map"}});
+        let words = site.words(item).await.remove(0).2;
+        translation::overlay_words(&mut fields, &words, &definitions);
+        fields["map"].clone()
+    };
+    assert_eq!(shown(same).await, json!({"uri": "/map", "title": "Mappa"}));
+    assert_eq!(shown(own).await, json!({"uri": "/map", "title": "Pianta"}));
+
+    // A newer title is stored beside the link that is held whole.
+    sqlx::query(
+        "UPDATE item SET fields = fields || '{\"_words\": {\"map\": {\"title\": \"Carta\"}}}' \
+         WHERE kind = 8 AND host_id = $1",
+    )
+    .bind(own)
+    .execute(site.pool())
+    .await
+    .unwrap();
+    let before = site.words(own).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = site.storage().await;
+    trovato_kernel::config_storage::yaml::export_config(&storage, site.pool(), dir.path(), false)
+        .await
+        .unwrap();
+    let name = format!("item_translation.{own}.it.yml");
+    let text = std::fs::read_to_string(dir.path().join(&name)).unwrap();
+    for part in ["/mappa", "Pianta", "Carta"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    site.import(&[(name.clone(), text.clone())]).await.unwrap();
+    assert_eq!(site.words(own).await, before, "nothing is written");
+    let changed = text.replace("title: Casale", "title: Podere");
+    assert_ne!(changed, text);
+    site.import(&[(name, changed)]).await.unwrap();
+    let after = site.words(own).await;
+    assert_eq!(after[0].1, "Podere");
+    assert_eq!(after[0].2, before[0].2, "the words are as they were");
+}
+
+/// Older code left rows the screen refuses today: one without a title. (One
+/// into the language of its item stopped the move into items.) Such a site's
+/// own export goes back in: a
 /// file that is what is stored writes nothing, so nothing is refused, and no
 /// plugin is told. A file that says something else is refused as ever.
 #[tokio::test]
@@ -397,8 +535,12 @@ async fn an_import_of_a_sites_own_export_leaves_an_old_translation_alone() {
         .unwrap();
     site.put_row(item, "it", "Casale").await;
     site.put_row(untitled, "it", "").await;
-    // The item is Italian from here on, and so is its translation.
-    site.import(&[page(item, "Casale", "it")]).await.unwrap();
+    // No item becomes one in a language it is translated into.
+    let refused = site
+        .import(&[page(item, "Casale", "it")])
+        .await
+        .expect_err("refused");
+    assert!(refused.contains("has a translation into it"), "{refused}");
     let rows = async || -> Vec<String> {
         sqlx::query_scalar("SELECT to_jsonb(t)::text FROM item_translation t ORDER BY item_id")
             .fetch_all(site.pool())
@@ -431,7 +573,7 @@ async fn an_import_of_a_sites_own_export_leaves_an_old_translation_alone() {
     assert!(site.updates(untitled).await.is_empty());
 
     let refused = site
-        .import(&[translation(item, "it", "Casale", "altro")])
+        .import(&[translation(item, "en", "Casale", "altro")])
         .await
         .expect_err("refused");
     assert!(refused.contains("own language"), "{refused}");
@@ -542,7 +684,7 @@ async fn a_clone_copies_translations_as_they_are() {
     let site = Site::new("door_clone").await;
     let item = Uuid::now_v7();
     site.import(&[page(item, "Farmhouse", "en")]).await.unwrap();
-    site.put_row(item, "en", "Farmhouse again").await;
+    site.put_row(item, "fr", "Farmhouse again").await;
     site.put_row(item, "it", "").await;
     let state = AppState::new(&site.config()).await.unwrap();
     let author = Item::find_by_id(site.pool(), item)
@@ -581,7 +723,7 @@ async fn a_machine_draft_is_marked_with_its_words() {
     let admin = UserContext::administrator(Uuid::nil(), vec![]);
     assert!(!items.is_machine_draft(item, "it").await);
     items
-        .translate_marked(item, "it", "Casale", &json!({}), true, &admin)
+        .translate_marked(item, "it", "Casale", &json!({}), true, None, &admin)
         .await
         .unwrap();
     assert!(items.is_machine_draft(item, "it").await);
@@ -594,7 +736,7 @@ async fn a_machine_draft_is_marked_with_its_words() {
         "said nothing of it"
     );
     items
-        .translate_marked(item, "it", "Il casale", &json!({}), false, &admin)
+        .translate_marked(item, "it", "Il casale", &json!({}), false, None, &admin)
         .await
         .unwrap();
     assert!(!items.is_machine_draft(item, "it").await);

@@ -754,21 +754,17 @@ fn an_item_parent_under_a_language_prefix_uses_its_translated_title() {
             "{html}"
         );
 
-        sqlx::query(
-            "INSERT INTO item_translation (item_id, language, title, fields) \
-             VALUES ($1, 'it', $2, '{}'::jsonb)",
+        common::translate(
+            &app.db,
+            parent,
+            "it",
+            &format!("Guida {m}"),
+            serde_json::json!({}),
         )
-        .bind(parent)
-        .bind(format!("Guida {m}"))
-        .execute(&app.db)
-        .await
-        .expect("translate the parent");
+        .await;
         let pool = app.db.clone();
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM item_translation WHERE item_id = $1")
-                .bind(parent)
-                .execute(&pool)
-                .await;
+            common::remove_translations(&pool, parent).await;
         });
         let html = get(app, &path).await;
         assert_eq!(crumbs(&html)[1].title, format!("Guida {m}"), "{html}");

@@ -74,7 +74,9 @@ host) have the same forms. An owner edits only their site's types.
 A content type or field a plugin declares is edited like any other, and the
 edit survives a restart and a plugin update. At every boot the kernel merges
 the plugin's declaration setting by setting: a setting nobody changed takes
-the plugin's new value, and a setting an administrator changed stays. The
+the plugin's new value, and a setting an administrator changed stays. How much of a
+field is translated never changes this way on a field the type has, because a
+translation may hold a value that would not show any more. The
 first boot after the upgrade that brought this keeps every setting that
 differs from the plugin's and logs each once. A field the plugin no longer
 declares stays on the type with its values, and Plugins lists it under
