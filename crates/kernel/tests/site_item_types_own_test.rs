@@ -1,0 +1,1503 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Every site has its own item types (hosted tenancy part S5,
+//! `docs/design/hosted-tenancy.md`, "What S5 built").
+//!
+//! A site reads its own types and the catalogue, its own first; the main site
+//! reads its templates too. The first edit of a catalogue type gives the site
+//! a copy, which keeps the type's kind, still takes what a plugin declares
+//! later, and can be put back as shipped. No other site sees any of it.
+//!
+//! The tests of running sites share one `host` mode app on a scratch database
+//! of this file's own, because they edit types on the main site too; those of
+//! a start have a database each. Requires Postgres and Redis.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use common::{TestApp, extract_cookies, form_fields, run_test};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use trovato_kernel::config_storage::DirectConfigStorage;
+use trovato_kernel::config_storage::yaml as config_yaml;
+use trovato_kernel::content::comment_kind::NewComment;
+use trovato_kernel::content::menu_link_kind::NewMenuLink;
+use trovato_kernel::content::tag_kind::NewTag;
+use trovato_kernel::middleware::TenantResolution;
+use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
+use trovato_kernel::models::{CreateItem, CreateItemType, ItemType, User};
+use trovato_kernel::services::{site_roles, site_templates, tenant_service};
+use trovato_kernel::state::AppState;
+use trovato_kernel::tap::UserContext;
+use trovato_kernel::tenant_scope::{self, Scope};
+use uuid::Uuid;
+
+const NETWORK_HOST: &str = "network.bg57s5-test.invalid";
+const BASE_DOMAIN: &str = "bg57s5-test.invalid";
+const PASSWORD: &str = "test-password-123";
+
+/// The migration of this part, by its description.
+const MIGRATION: &str = "incompatible_item_types_per_site";
+
+// ---------------------------------------------------------------------------
+// The app, its sites and their types
+// ---------------------------------------------------------------------------
+
+static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
+
+fn app() -> &'static TestApp {
+    APP.get_or_init(|| {
+        let handle = common::shared_runtime_handle();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let db = common::migrated_db::migrated_scratch_db("bg57s5_app").await;
+                let url = db.url();
+                db.drop_at_exit();
+                TestApp::with_rate_limits(move |config| {
+                    config.database_url = url;
+                    config.database_max_connections = 10;
+                    config.runtime.tenant_resolution = TenantResolution::Host;
+                    config.runtime.network_host = Some(NETWORK_HOST.to_string());
+                    config.runtime.base_domain = Some(BASE_DOMAIN.to_string());
+                    config.site_url = format!("https://{NETWORK_HOST}");
+                })
+                .await
+            })
+        })
+        .join()
+        .expect("host mode test app init thread panicked")
+    })
+}
+
+fn suffix() -> String {
+    Uuid::now_v7().simple().to_string()[20..].to_string()
+}
+
+/// A type name no other test uses.
+fn type_name(what: &str) -> String {
+    format!("{what}_{}", suffix())
+}
+
+fn scope_of(tenant: Uuid) -> Scope {
+    Scope {
+        tenant,
+        network_host: tenant == DEFAULT_TENANT_ID,
+    }
+}
+
+fn admin() -> UserContext {
+    UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
+}
+
+struct Site {
+    host: String,
+    tenant: Uuid,
+    machine: String,
+    owner: Uuid,
+}
+
+/// The main site, as [`Site`].
+fn main_site() -> Site {
+    Site {
+        host: NETWORK_HOST.to_string(),
+        tenant: DEFAULT_TENANT_ID,
+        machine: "default".to_string(),
+        owner: Uuid::nil(),
+    }
+}
+
+/// A site made through the production service, owned by its own `owner`.
+async fn seed_site(label: &str) -> Site {
+    let app = app();
+    let machine = format!("{label}-{}", suffix());
+    let created = tenant_service::create_site_with_new_owner(
+        &app.db,
+        label,
+        &machine,
+        "owner",
+        &format!("owner-{machine}@{BASE_DOMAIN}"),
+        Some(BASE_DOMAIN),
+        Some(NETWORK_HOST),
+        None,
+    )
+    .await
+    .expect("create site");
+    let host = created.primary_domain.expect("a primary domain");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.state.tenant_domains().lookup(&host).map(|t| t.id) != Some(created.tenant.id) {
+        assert!(std::time::Instant::now() < deadline, "{host} never routed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    User::update_password(&app.db, created.owner_id, PASSWORD)
+        .await
+        .expect("set the owner's password");
+    Site {
+        host,
+        tenant: created.tenant.id,
+        machine,
+        owner: created.owner_id,
+    }
+}
+
+fn text_field(name: &str, label: &str) -> Value {
+    json!({
+        "field_name": name, "field_type": { "Text": { "max_length": null } },
+        "label": label, "required": false, "cardinality": 1, "settings": {},
+        "personal_data": false,
+    })
+}
+
+/// A type of `kind` as a plugin's migration seeds one: the catalogue's.
+async fn shipped(pool: &PgPool, name: &str, label: &str, kind: &str, settings: Value) {
+    sqlx::query(
+        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings, kind) \
+         VALUES ($1, $2, 'As shipped', true, 'Title', 'trovato_probe', $3, $4) \
+         ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(name)
+    .bind(label)
+    .bind(settings)
+    .bind(kind)
+    .execute(pool)
+    .await
+    .expect("seed a catalogue type");
+}
+
+/// [`shipped`] on the shared app, known to it.
+async fn shipped_content(name: &str, label: &str) {
+    shipped(
+        &app().db,
+        name,
+        label,
+        "content",
+        json!({ "fields": [text_field("body_words", "Words")] }),
+    )
+    .await;
+    app()
+        .state
+        .content_types()
+        .reload_from_db()
+        .await
+        .expect("read the types again");
+}
+
+/// What `site` reads as `name`: the label and the fields' names, from the
+/// registry, which the database's answer must equal.
+async fn reads(site: &Site, name: &str) -> Option<(String, Vec<String>)> {
+    let name = name.to_string();
+    tenant_scope::scope(scope_of(site.tenant), async move {
+        let names = |fields: Vec<Value>| -> Vec<String> {
+            fields
+                .iter()
+                .map(|f| f["field_name"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        let cached = app().state.content_types().get(&name).map(|t| {
+            (
+                t.label,
+                t.fields
+                    .into_iter()
+                    .map(|f| f.field_name)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let stored = ItemType::find_by_type(&app().db, &name)
+            .await
+            .expect("look the type up")
+            .map(|t| {
+                let fields = t.settings["fields"].as_array().cloned().unwrap_or_default();
+                (t.label, names(fields))
+            });
+        assert_eq!(
+            cached, stored,
+            "the cache and the database disagree on {name}"
+        );
+        cached
+    })
+    .await
+}
+
+/// `site`'s owner changes `name`: its label, and a field of their own.
+async fn change(site: &Site, name: &str, label: &str, field: &str) {
+    let types = app().state.content_types();
+    tenant_scope::scope(scope_of(site.tenant), async {
+        types
+            .update(name, label, Some("changed"), json!({}))
+            .await
+            .unwrap_or_else(|e| panic!("{} changes {name}: {e:#}", site.machine));
+        types
+            .add_field(name, field, field, "text")
+            .await
+            .unwrap_or_else(|e| panic!("{} adds a field to {name}: {e:#}", site.machine));
+    })
+    .await;
+}
+
+async fn make_item(site: &Site, kind: &str, title: &str, fields: Value) -> anyhow::Result<Uuid> {
+    let input = CreateItem {
+        item_type: kind.to_string(),
+        title: title.to_string(),
+        author_id: site.owner,
+        status: Some(1),
+        promote: None,
+        sticky: None,
+        fields: Some(fields),
+        stage_id: Some(LIVE_STAGE_ID),
+        language: Some("en".to_string()),
+        log: None,
+    };
+    tenant_scope::scope(
+        scope_of(site.tenant),
+        app().state.items().create(input, &admin()),
+    )
+    .await
+    .map(|i| i.id)
+}
+
+/// The ids of `site`'s items a visitor finds by `words`.
+async fn found(site: &Site, words: &str) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM item WHERE tenant_id = $1 \
+           AND search_vector @@ plainto_tsquery('english', $2) ORDER BY id",
+    )
+    .bind(site.tenant)
+    .bind(words)
+    .fetch_all(&app().db)
+    .await
+    .expect("search")
+}
+
+async fn has_row(tenant: Uuid, name: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM site_item_type WHERE tenant_id = $1 AND type = $2)",
+    )
+    .bind(tenant)
+    .bind(name)
+    .fetch_one(&app().db)
+    .await
+    .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Somebody at a browser
+// ---------------------------------------------------------------------------
+
+struct Browser {
+    host: String,
+    ip: String,
+    cookies: String,
+}
+
+impl Browser {
+    /// The owner of `site` signed in, or an administrator on the main site.
+    async fn owner_of(site: &Site) -> Self {
+        let name = if site.tenant == DEFAULT_TENANT_ID {
+            let name = format!("bg57s5_admin_{}", suffix());
+            app()
+                .create_test_admin(&name, PASSWORD, &format!("{name}@example.com"))
+                .await;
+            name
+        } else {
+            "owner".to_string()
+        };
+        let mut browser = Self {
+            host: site.host.clone(),
+            ip: common::test_ip_for(&Uuid::now_v7().to_string()),
+            cookies: String::new(),
+        };
+        let response = app()
+            .request(
+                Request::post("/user/login/json")
+                    .header(header::HOST, &browser.host)
+                    .header("content-type", "application/json")
+                    .header("x-forwarded-for", &browser.ip)
+                    .body(Body::from(
+                        json!({ "username": name, "password": PASSWORD }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "sign {name} in");
+        browser.cookies = extract_cookies(&response);
+        browser
+    }
+
+    async fn send(
+        &self,
+        request: axum::http::request::Builder,
+        body: String,
+    ) -> (StatusCode, String) {
+        let response = app()
+            .request_with_cookies(
+                request
+                    .header(header::HOST, &self.host)
+                    .header("x-forwarded-for", &self.ip)
+                    .header("accept", "text/html")
+                    .body(Body::from(body))
+                    .unwrap(),
+                &self.cookies,
+            )
+            .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, String) {
+        self.send(Request::get(path), String::new()).await
+    }
+
+    async fn page(&self, path: &str) -> String {
+        let (status, body) = self.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{} {path}: {body}", self.host);
+        body
+    }
+
+    /// Open `path` and post its form `form` back to it with `fields`.
+    async fn submit(&self, path: &str, form: &str, fields: &str) -> (StatusCode, String) {
+        let mut body = form_fields(&self.page(path).await, form);
+        body.push('&');
+        body.push_str(fields);
+        self.send(
+            Request::post(path).header("content-type", "application/x-www-form-urlencoded"),
+            body,
+        )
+        .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A site's own types beside the catalogue's
+// ---------------------------------------------------------------------------
+
+/// Two sites and the main site each change one shipped type: each reads its
+/// own in its registry, its lists, its forms and its tools, and a site that
+/// changed nothing reads it as shipped, which is what the row still holds.
+#[test]
+fn each_site_changes_a_shipped_type_for_itself_alone() {
+    run_test(async {
+        let (a, b, untouched) = (
+            seed_site("s5a").await,
+            seed_site("s5b").await,
+            seed_site("s5c").await,
+        );
+        let network = main_site();
+        let name = type_name("leaflet");
+        shipped_content(&name, "Leaflet").await;
+
+        change(&a, &name, "Flyer of A", "a_words").await;
+        change(&b, &name, "Flyer of B", "b_words").await;
+        change(&network, &name, "Flyer of the main site", "main_words").await;
+
+        let expected = [
+            (&a, "Flyer of A", Some("a_words")),
+            (&b, "Flyer of B", Some("b_words")),
+            (&network, "Flyer of the main site", Some("main_words")),
+            (&untouched, "Leaflet", None),
+        ];
+        for reload in [false, true] {
+            if reload {
+                app().state.content_types().reload_from_db().await.unwrap();
+            }
+            for (site, label, field) in &expected {
+                let mut fields = vec!["body_words".to_string()];
+                fields.extend(field.map(str::to_string));
+                assert_eq!(
+                    reads(site, &name).await,
+                    Some(((*label).to_string(), fields)),
+                    "{} after reload: {reload}",
+                    site.machine
+                );
+            }
+        }
+        // The catalogue's row is as shipped.
+        let row: (String, Value) = sqlx::query_as(
+            "SELECT label::text, settings -> 'fields' FROM item_type WHERE type = $1",
+        )
+        .bind(&name)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "Leaflet");
+        assert_eq!(row.1.as_array().unwrap().len(), 1);
+
+        for (site, label, field) in &expected {
+            // Each list shows the name once.
+            let (listed, stored) = tenant_scope::scope(scope_of(site.tenant), async {
+                let of = |names: Vec<(String, String)>| -> Vec<String> {
+                    names
+                        .into_iter()
+                        .filter(|(machine, _)| *machine == name)
+                        .map(|(_, label)| label)
+                        .collect()
+                };
+                (
+                    of(app()
+                        .state
+                        .content_types()
+                        .list()
+                        .into_iter()
+                        .map(|t| (t.machine_name, t.label))
+                        .collect()),
+                    of(ItemType::list(&app().db)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|t| (t.type_name, t.label))
+                        .collect()),
+                )
+            })
+            .await;
+            assert_eq!(listed, [label.to_string()], "{}", site.machine);
+            assert_eq!(stored, [label.to_string()], "{}", site.machine);
+
+            // The screens: the owner opens the type and adds content of it.
+            let browser = Browser::owner_of(site).await;
+            let types = browser.page("/admin/structure/types").await;
+            assert_eq!(types.matches(*label).count(), 1, "{}", site.machine);
+            let edit = browser
+                .page(&format!("/admin/structure/types/{name}/edit"))
+                .await;
+            assert!(edit.contains(&format!("value=\"{label}\"")), "{edit}");
+            let form = browser.page(&format!("/item/add/{name}")).await;
+            for (_, _, other) in &expected {
+                let Some(other) = other else { continue };
+                assert_eq!(
+                    form.contains(&format!("name=\"{other}\"")),
+                    Some(*other) == *field,
+                    "{other} on {}'s form",
+                    site.machine
+                );
+            }
+        }
+    });
+}
+
+/// Two sites each write a type of one new name with fields of their own, by
+/// the add form; the main site may have a third of that name.
+#[test]
+fn two_sites_and_the_main_site_each_write_a_type_of_one_new_name() {
+    run_test(async {
+        let (a, b, none) = (
+            seed_site("s5na").await,
+            seed_site("s5nb").await,
+            seed_site("s5nc").await,
+        );
+        let network = main_site();
+        let name = type_name("recipe");
+        let types = app().state.content_types();
+        for (site, field) in [(&a, "a_field"), (&b, "b_field"), (&network, "main_field")] {
+            tenant_scope::scope(
+                scope_of(site.tenant),
+                types.create(
+                    &name,
+                    &site.machine,
+                    None,
+                    json!({ "fields": [text_field(field, field)] }),
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{} writes {name}: {e:#}", site.machine));
+            assert_eq!(
+                reads(site, &name).await,
+                Some((site.machine.clone(), vec![field.to_string()]))
+            );
+        }
+        for (site, field) in [(&a, "a_field"), (&b, "b_field"), (&network, "main_field")] {
+            assert_eq!(reads(site, &name).await.unwrap().1, [field]);
+            make_item(
+                site,
+                &name,
+                "A recipe",
+                json!({ field: { "value": "salt" } }),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("an item on {}: {e:#}", site.machine));
+        }
+        // Written on the main site, it is a template: no site reads it.
+        assert_eq!(reads(&none, &name).await, None);
+        assert!(
+            make_item(&none, &name, "Not here", json!({}))
+                .await
+                .is_err()
+        );
+        // The name is taken on each site that has it.
+        let again = tenant_scope::scope(
+            scope_of(a.tenant),
+            types.create(&name, "Again", None, json!({})),
+        )
+        .await;
+        assert!(again.is_err(), "a site wrote one name twice");
+    });
+}
+
+/// A site's copy of a type of each kind is still of that kind: items of it are
+/// made, shown and deleted as before, and nothing can change its kind.
+#[test]
+fn a_copy_keeps_its_kind() {
+    run_test(async {
+        let site = seed_site("s5kind").await;
+        let db = &app().db;
+        let image: String = sqlx::query_scalar("SELECT media_type_ensure('image')")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        app().state.content_types().reload_from_db().await.unwrap();
+        let kinds = [
+            ("tag", "tag"),
+            ("comment", "comment"),
+            ("menu_link", "menu_link"),
+            ("basic", "tile"),
+            ("translation", "translation"),
+            (image.as_str(), "media"),
+        ];
+        let scope = scope_of(site.tenant);
+        for (name, kind) in kinds {
+            tenant_scope::scope(
+                scope,
+                app()
+                    .state
+                    .content_types()
+                    .update(name, &format!("Our {name}"), None, json!({})),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("copy {name}: {e:#}"));
+            let copy = tenant_scope::scope(scope, ItemType::find_by_type(db, name))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (copy.label, copy.kind.as_str()),
+                (format!("Our {name}"), kind)
+            );
+            let changed = sqlx::query(
+                "UPDATE site_item_type SET kind = 'content' WHERE tenant_id = $1 AND type = $2",
+            )
+            .bind(site.tenant)
+            .bind(name)
+            .execute(db)
+            .await;
+            assert!(changed.is_err(), "the kind of a copy of {name} changed");
+        }
+
+        tenant_scope::scope(scope, async {
+            let items = app().state.items();
+            let who = admin();
+            let page = make_item(&site, "page", "Host", json!({})).await.unwrap();
+            let comment = items
+                .create_comment(
+                    NewComment {
+                        host_id: page,
+                        parent_id: None,
+                        subject: None,
+                        body: Some("said here".to_string()),
+                        body_format: None,
+                    },
+                    &who,
+                )
+                .await
+                .expect("a comment")
+                .comment;
+            sqlx::query(
+                "INSERT INTO category (id, label, hierarchy, weight, tenant_id) VALUES ($1, 'S5', 0, 0, $2)",
+            )
+            .bind(&site.machine[..12])
+            .bind(site.tenant)
+            .execute(db)
+            .await
+            .expect("a category");
+            let tag = items
+                .create_tag(
+                    NewTag {
+                        category_id: site.machine[..12].to_string(),
+                        label: "A tag".to_string(),
+                        description: None,
+                        slug: None,
+                        weight: None,
+                        parent_ids: Vec::new(),
+                        owner_key: None,
+                    },
+                    &who,
+                )
+                .await
+                .expect("a tag");
+            let link = items
+                .create_menu_link(
+                    NewMenuLink::new("main", "A link", json!({ "uri": "/about" })),
+                    &who,
+                )
+                .await
+                .expect("a menu link");
+            let tile = common::tiles::put(
+                db,
+                site.tenant,
+                json!({ "machine_name": format!("s5_{}", suffix()), "label": "A tile",
+                        "tile_type": "basic", "region": "sidebar",
+                        "config": { "body": { "value": "words", "format": "plain_text" } } }),
+            )
+            .await;
+            let translation = common::translate(db, page, "it", "Ospite", json!({})).await;
+            let media: Uuid = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, tenant_id, item_group_id) \
+                 VALUES ($1, $2, 'A photo', $3, 1, 1, 1, '{}', $4, $1)",
+            )
+            .bind(media)
+            .bind(&image)
+            .bind(site.owner)
+            .bind(site.tenant)
+            .execute(db)
+            .await
+            .expect("a media item");
+
+            for (id, code, what) in [
+                (comment.id, 1_i16, "comment"),
+                (tag.id, 2, "tag"),
+                (media, 5, "media"),
+                (tile.id, 6, "tile"),
+                (link.id, 7, "menu link"),
+                (translation, 8, "translation"),
+            ] {
+                let (kind, tenant): (i16, Uuid) =
+                    sqlx::query_as("SELECT kind, tenant_id FROM item WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(db)
+                        .await
+                        .unwrap();
+                assert_eq!((kind, tenant), (code, site.tenant), "{what}");
+            }
+            assert!(items.comment(comment.id).await.unwrap().is_some());
+            assert!(items.tag(tag.id).await.unwrap().is_some());
+            assert_eq!(
+                common::tiles::by_id(db, tile.id).await.map(|t| t.tile_type),
+                Some("basic".to_string())
+            );
+            assert!(items.delete_comment(comment.id, &who).await.unwrap());
+            assert!(items.delete_tag(tag.id, &who).await.unwrap());
+            for id in [media, link.id, page] {
+                items.delete(id, &who).await.unwrap_or_else(|e| panic!("delete {id}: {e:#}"));
+            }
+        })
+        .await;
+    });
+}
+
+/// Putting a type back as shipped takes the site's copy away, whatever items
+/// it has, and keeps what they hold; a type no catalogue type covers is not
+/// put back, and is not deleted while it has items.
+#[test]
+fn a_site_puts_a_type_back_as_shipped() {
+    run_test(async {
+        let site = seed_site("s5back").await;
+        let name = type_name("poster");
+        shipped_content(&name, "Poster").await;
+        change(&site, &name, "Our poster", "our_words").await;
+        let item = make_item(
+            &site,
+            &name,
+            "One",
+            json!({ "our_words": { "value": "kept" } }),
+        )
+        .await
+        .expect("an item");
+        let owner = Browser::owner_of(&site).await;
+        let edit = format!("/admin/structure/types/{name}/edit");
+        let restore = format!("/admin/structure/types/{name}/restore");
+        assert!(
+            owner.page(&edit).await.contains(&restore),
+            "the edit form offers to put the type back"
+        );
+        // It asks first, and changes nothing until it is answered.
+        let asked = owner.page(&restore).await;
+        assert!(asked.contains("Our poster"), "{asked}");
+        assert!(has_row(site.tenant, &name).await);
+        let (status, body) = owner.submit(&restore, "type_restore_form", "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+        assert!(!has_row(site.tenant, &name).await, "the copy is gone");
+        assert_eq!(
+            reads(&site, &name).await,
+            Some(("Poster".to_string(), vec!["body_words".to_string()]))
+        );
+        let fields: Value = sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(item)
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        assert_eq!(fields["our_words"]["value"], "kept");
+        // As shipped, there is nothing to put back.
+        assert!(!owner.page(&edit).await.contains(&restore));
+        assert_eq!(owner.get(&restore).await.0, StatusCode::NOT_FOUND);
+
+        // A type of the site's own writing: nothing covers its items.
+        let own = type_name("diary");
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app()
+                .state
+                .content_types()
+                .create(&own, "Diary", None, json!({})),
+        )
+        .await
+        .unwrap();
+        make_item(&site, &own, "Monday", json!({}))
+            .await
+            .expect("an item");
+        assert_eq!(
+            owner
+                .get(&format!("/admin/structure/types/{own}/restore"))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let deleted =
+            tenant_scope::scope(scope_of(site.tenant), ItemType::delete(&app().db, &own)).await;
+        assert!(
+            deleted.is_err(),
+            "a type with items and no shipped one was deleted"
+        );
+        assert!(reads(&site, &own).await.is_some());
+    });
+}
+
+/// An item is found by a word in a field its own site's type makes
+/// searchable, and by none in a field that type leaves out.
+#[test]
+fn search_follows_the_items_own_sites_type() {
+    run_test(async {
+        let (site, other) = (seed_site("s5find").await, seed_site("s5find2").await);
+        // A type of the site's own: before this part its search settings were
+        // never read, and only `body` was indexed.
+        let own = type_name("note");
+        let mut hidden = text_field("secret_words", "Secret");
+        hidden["settings"] = json!({ "access": { "view": true, "edit": true } });
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app().state.content_types().create(
+                &own,
+                "Note",
+                None,
+                json!({ "fields": [text_field("plain_words", "Plain"), hidden] }),
+            ),
+        )
+        .await
+        .unwrap();
+        let note = make_item(
+            &site,
+            &own,
+            "Untitled",
+            json!({ "plain_words": { "value": "marmalade" }, "secret_words": { "value": "vinegar" } }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found(&site, "marmalade").await,
+            [note],
+            "a searchable field"
+        );
+        assert!(
+            found(&site, "vinegar").await.is_empty(),
+            "an excluded field"
+        );
+
+        // A copy that leaves the type out of search: on that site alone.
+        let name = type_name("handout");
+        shipped_content(&name, "Handout").await;
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app().state.content_types().update(
+                &name,
+                "Handout",
+                None,
+                json!({ "search": { "include": false } }),
+            ),
+        )
+        .await
+        .unwrap();
+        let words = json!({ "body_words": { "value": "quinces" } });
+        make_item(&site, &name, "Left out", words.clone())
+            .await
+            .unwrap();
+        let shown = make_item(&other, &name, "Kept in", words).await.unwrap();
+        assert!(found(&site, "quinces").await.is_empty());
+        assert_eq!(found(&other, "quinces").await, [shown]);
+        // The reindex reads the item's own site's type from anywhere.
+        for site in [&site, &other] {
+            tenant_scope::scope(
+                scope_of(site.tenant),
+                app().state.search().reindex_bundle(&name),
+            )
+            .await
+            .unwrap();
+        }
+        app().state.search().reindex_item(note).await.unwrap();
+        assert!(found(&site, "quinces").await.is_empty());
+        assert_eq!(found(&other, "quinces").await, [shown]);
+        assert_eq!(found(&site, "marmalade").await, [note]);
+    });
+}
+
+/// A unique field, the permission to create, the menus a type offers and the
+/// media type of a file each follow the item's own site's type.
+#[test]
+fn rules_and_permissions_follow_the_items_own_sites_type() {
+    run_test(async {
+        let (site, other) = (seed_site("s5rule").await, seed_site("s5rule2").await);
+        let name = type_name("ticket");
+        shipped_content(&name, "Ticket").await;
+        // The site asks for one ticket per code; the other site does not.
+        let mut code = text_field("code", "Code");
+        code["settings"] = json!({ "constraints": { "unique": true } });
+        for (on, field) in [(&site, code), (&other, text_field("code", "Code"))] {
+            tenant_scope::scope(scope_of(on.tenant), async {
+                app()
+                    .state
+                    .content_types()
+                    .add_field(&name, "code", "Code", "text")
+                    .await
+                    .unwrap();
+                app()
+                    .state
+                    .content_types()
+                    .set_field_setting(
+                        &name,
+                        "code",
+                        "constraints",
+                        field["settings"]["constraints"].clone(),
+                    )
+                    .await
+                    .unwrap();
+            })
+            .await;
+        }
+        let value = json!({ "code": "A1" });
+        make_item(&site, &name, "First", value.clone())
+            .await
+            .unwrap();
+        assert!(
+            make_item(&site, &name, "Second", value.clone())
+                .await
+                .is_err()
+        );
+        make_item(&other, &name, "First", value.clone())
+            .await
+            .unwrap();
+        make_item(&other, &name, "Second", value).await.unwrap();
+
+        // The grant to create is the site's own roles', and putting the type
+        // back leaves it: the site still has the type.
+        site_roles::add_role(
+            &app().db,
+            &site.machine,
+            "clerk",
+            &[&format!("create {name} content")],
+        )
+        .await
+        .expect("a role that makes tickets");
+        let clerk = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM role_permissions p JOIN roles r ON r.id = p.role_id \
+                 WHERE r.tenant_id = $1 AND r.machine_name = 'clerk' AND p.permission = $2",
+            )
+            .bind(site.tenant)
+            .bind(format!("create {name} content"))
+            .fetch_one(&app().db)
+            .await
+            .unwrap()
+        };
+        assert_eq!(clerk().await, 1);
+        let gone = tenant_scope::scope(scope_of(site.tenant), ItemType::delete(&app().db, &name))
+            .await
+            .expect("the shipped type covers the items");
+        assert!(gone);
+        app().state.content_types().reload_from_db().await.unwrap();
+        assert_eq!(clerk().await, 1, "the grant of a type the site still has");
+        // As shipped nothing is unique.
+        make_item(&site, &name, "Third", json!({ "code": "A1" }))
+            .await
+            .unwrap();
+
+        // A media type of the site's own is what its files become.
+        let image: String = sqlx::query_scalar("SELECT media_type_ensure('image')")
+            .fetch_one(&app().db)
+            .await
+            .unwrap();
+        app().state.content_types().reload_from_db().await.unwrap();
+        tenant_scope::scope(
+            scope_of(site.tenant),
+            app()
+                .state
+                .content_types()
+                .add_field(&image, "studio", "Studio", "text"),
+        )
+        .await
+        .expect("the site changes its image type");
+        let mut conn = app().db.acquire().await.unwrap();
+        let settings = tenant_scope::scope(
+            scope_of(site.tenant),
+            trovato_kernel::content::media::type_settings(&mut conn, &image),
+        )
+        .await
+        .unwrap();
+        assert_eq!(settings.map(|s| s.source), Some("image".to_string()));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+/// A type written on the main site is a template: a site made later has a
+/// copy, one made before adopts one, and neither follows it afterwards.
+#[test]
+fn a_template_is_copied_and_never_read_live() {
+    run_test(async {
+        let before = seed_site("s5told").await;
+        let network = main_site();
+        let name = type_name("event");
+        app()
+            .state
+            .content_types()
+            .create(
+                &name,
+                "Event",
+                None,
+                json!({ "fields": [text_field("place", "Place")] }),
+            )
+            .await
+            .expect("the main site writes a type");
+        let after = seed_site("s5tnew").await;
+        app().state.content_types().reload_from_db().await.unwrap();
+        assert_eq!(
+            reads(&before, &name).await,
+            None,
+            "a site reads a template live"
+        );
+        let copied = Some(("Event".to_string(), vec!["place".to_string()]));
+        assert_eq!(reads(&after, &name).await, copied);
+
+        let adopted = site_templates::adopt(&app().db, &before.machine, "item_type", &name, false)
+            .await
+            .expect("adopt the template");
+        assert!(
+            matches!(adopted, site_templates::Adopted::Copied { .. }),
+            "{adopted:?}"
+        );
+        app().state.content_types().reload_from_db().await.unwrap();
+        assert_eq!(reads(&before, &name).await, copied);
+        let origins: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT tenant_id FROM template_origin WHERE kind = 'item_type' AND template_id = $1",
+        )
+        .bind(&name)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        for site in [&before, &after] {
+            assert!(
+                origins.contains(&site.tenant),
+                "{} has no origin",
+                site.machine
+            );
+        }
+        // Again it changes nothing.
+        assert_eq!(
+            site_templates::adopt(&app().db, &before.machine, "item_type", &name, false)
+                .await
+                .unwrap(),
+            site_templates::Adopted::Unchanged
+        );
+
+        // The main site's change is in its own row, and reaches no copy.
+        change(&network, &name, "Happening", "time").await;
+        assert!(
+            !has_row(DEFAULT_TENANT_ID, &name).await,
+            "a template is edited in place"
+        );
+        assert_eq!(reads(&network, &name).await.unwrap().0, "Happening");
+        for site in [&before, &after] {
+            assert_eq!(reads(site, &name).await, copied, "{}", site.machine);
+        }
+        // Deleting it leaves the copies.
+        assert!(ItemType::delete(&app().db, &name).await.unwrap());
+        app().state.content_types().reload_from_db().await.unwrap();
+        assert_eq!(reads(&network, &name).await, None);
+        assert_eq!(reads(&after, &name).await, copied);
+
+        // What the code ships is no template.
+        assert!(
+            site_templates::adopt(&app().db, &before.machine, "item_type", "page", false)
+                .await
+                .is_err()
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+async fn export(site: &Site, dir: &Path) {
+    let storage = DirectConfigStorage::new(app().db.clone());
+    tenant_scope::scope(
+        scope_of(site.tenant),
+        config_yaml::export_config(&storage, &app().db, dir, false),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("export {}: {e:#}", site.machine));
+}
+
+async fn import(site: &Site, dir: &Path) {
+    let storage = DirectConfigStorage::new(app().db.clone());
+    tenant_scope::scope(
+        scope_of(site.tenant),
+        config_yaml::import_config(&storage, &app().db, dir, false),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("import into {}: {e:#}", site.machine));
+    app().state.content_types().reload_from_db().await.unwrap();
+}
+
+/// A directory holding only `site`'s file of the type `name`.
+async fn file_of(site: &Site, name: &str) -> tempfile::TempDir {
+    let whole = tempfile::tempdir().unwrap();
+    export(site, whole.path()).await;
+    let one = tempfile::tempdir().unwrap();
+    let file = format!("item_type.{name}.yml");
+    std::fs::copy(whole.path().join(&file), one.path().join(&file))
+        .unwrap_or_else(|e| panic!("{} exported no {file}: {e}", site.machine));
+    one
+}
+
+/// Two sites export and import different types of one name, each its own; a
+/// file that says what the site reads already makes no copy.
+#[test]
+fn config_carries_each_sites_own_type() {
+    run_test(async {
+        let (a, b, target) = (
+            seed_site("s5ca").await,
+            seed_site("s5cb").await,
+            seed_site("s5cc").await,
+        );
+        let name = type_name("brochure");
+        shipped_content(&name, "Brochure").await;
+        change(&a, &name, "Brochure of A", "a_words").await;
+        change(&b, &name, "Brochure of B", "b_words").await;
+        let (of_a, of_b) = (file_of(&a, &name).await, file_of(&b, &name).await);
+        let read = |dir: &tempfile::TempDir| {
+            std::fs::read_to_string(dir.path().join(format!("item_type.{name}.yml"))).unwrap()
+        };
+        assert!(read(&of_a).contains("Brochure of A") && read(&of_b).contains("Brochure of B"));
+
+        // Into its own site again: nothing changes.
+        import(&a, of_a.path()).await;
+        assert_eq!(reads(&a, &name).await.unwrap().1, ["body_words", "a_words"]);
+        // Into another: that site's own, and nobody else's.
+        import(&target, of_b.path()).await;
+        assert_eq!(
+            reads(&target, &name).await,
+            Some((
+                "Brochure of B".to_string(),
+                vec!["body_words".to_string(), "b_words".to_string()]
+            ))
+        );
+        assert_eq!(reads(&a, &name).await.unwrap().0, "Brochure of A");
+        assert_eq!(reads(&main_site(), &name).await.unwrap().0, "Brochure");
+
+        // What the main site exports of a shipped type is what each site
+        // reads: importing it makes no copy, there or on a site.
+        let shipped_file = file_of(&main_site(), &name).await;
+        let plain = seed_site("s5cd").await;
+        for site in [&plain, &main_site()] {
+            import(site, shipped_file.path()).await;
+            assert!(
+                !has_row(site.tenant, &name).await,
+                "{} has a copy",
+                site.machine
+            );
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A start: a plugin's new fields, and the upgrade
+// ---------------------------------------------------------------------------
+
+/// Plugins, templates and a database of a test's own.
+struct Install {
+    db: trovato_test_utils::ScratchDb,
+    _root: tempfile::TempDir,
+    plugins: PathBuf,
+    templates: PathBuf,
+}
+
+impl Install {
+    fn on(db: trovato_test_utils::ScratchDb) -> Self {
+        trovato_kernel::tls::install_crypto_provider();
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let (plugins, templates) = (base.join("plugins"), base.join("templates"));
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::create_dir_all(templates.join("pb")).unwrap();
+        for file in std::fs::read_dir(common::project_root().join("templates/pb")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), templates.join("pb").join(file.file_name())).unwrap();
+        }
+        Self {
+            db,
+            _root: root,
+            plugins,
+            templates,
+        }
+    }
+
+    /// A plugin `cookbook` whose `tap_item_info` answers `types`.
+    fn cookbook(&self, types: &Value) {
+        let dir = self.plugins.join("cookbook");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = types.to_string();
+        let bytes: String = text.bytes().map(|b| format!("\\{b:02x}")).collect();
+        std::fs::write(
+            dir.join("cookbook.wasm"),
+            format!(
+                r#"(module (memory (export "memory") 2)
+                     (data (i32.const 2048) "{bytes}")
+                     (func (export "tap_item_info") (param i32 i32) (result i64)
+                       (i64.or (i64.shl (i64.const 2048) (i64.const 32)) (i64.const {}))))"#,
+                text.len()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cookbook.info.toml"),
+            "name = \"cookbook\"\ndescription = \"probe\"\nversion = \"1.0.0\"\n\
+             default_enabled = true\n[taps]\nimplements = [\"tap_item_info\"]\n",
+        )
+        .unwrap();
+    }
+
+    /// Start a server, as an upgrade or a restart does.
+    async fn start(&self) -> AppState {
+        let mut config = trovato_kernel::config::Config::from_env().expect("config");
+        config.templates_dirs = vec![self.templates.clone()];
+        config.runtime.static_dirs = Vec::new();
+        config.database_url = self.db.url();
+        config.plugins_dirs = vec![self.plugins.clone()];
+        config.database_max_connections = 5;
+        AppState::new(&config).await.expect("the server starts")
+    }
+
+    /// Every type `tenant` reads, by name, whole but for a plugin's record.
+    async fn types_of(&self, tenant: Uuid) -> std::collections::BTreeMap<String, Value> {
+        tenant_scope::scope(scope_of(tenant), ItemType::list(self.db.pool()))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|mut t| {
+                trovato_kernel::content::declared::strip_type_settings(&mut t.settings);
+                (t.type_name.clone(), serde_json::to_value(t).unwrap())
+            })
+            .collect()
+    }
+
+    async fn rows(&self, sql: &'static str) -> Vec<Value> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT to_jsonb(q) FROM ({sql}) q"
+        )))
+        .fetch_all(self.db.pool())
+        .await
+        .unwrap()
+    }
+}
+
+/// A tenant row, a site without the service's roles and domain.
+async fn bare_site(pool: &PgPool, name: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name, created) VALUES ($1, $2, $2, 1)")
+        .bind(id)
+        .bind(name)
+        .execute(pool)
+        .await
+        .expect("a site");
+    id
+}
+
+async fn bare_item(pool: &PgPool, tenant: Uuid, kind: &str, title: &str, fields: Value) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, tenant_id, item_group_id, stage_id) \
+         VALUES ($1, $2, $3, $4, 1, 1, 1, $5, $6, $1, $7)",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(title)
+    .bind(Uuid::nil())
+    .bind(fields)
+    .bind(tenant)
+    .bind(LIVE_STAGE_ID)
+    .execute(pool)
+    .await
+    .unwrap_or_else(|e| panic!("an item of {kind}: {e}"));
+    id
+}
+
+fn recipe(fields: &[&str]) -> Value {
+    json!([{
+        "machine_name": "s5_recipe", "label": "Recipe", "description": "Something to cook",
+        "fields": fields.iter().map(|f| text_field(f, f)).collect::<Vec<_>>(),
+    }])
+}
+
+/// A field a plugin declares later reaches a site's changed copy, which keeps
+/// the site's changes, and a site that changed nothing; a type a site wrote
+/// itself under the plugin's name takes nothing from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_new_field_reaches_each_sites_copy() {
+    let install =
+        Install::on(common::migrated_db::migrated_scratch_file_copy("bg57s5_fields").await);
+    let pool = install.db.pool().clone();
+    let (changed, plain, wrote) = (
+        bare_site(&pool, "changed").await,
+        bare_site(&pool, "plain").await,
+        bare_site(&pool, "wrote").await,
+    );
+    install.cookbook(&recipe(&["steps"]));
+    let state = install.start().await;
+    tenant_scope::scope(scope_of(changed), async {
+        state
+            .content_types()
+            .update("s5_recipe", "Our recipe", None, json!({}))
+            .await
+            .expect("the site changes the plugin's type");
+        state
+            .content_types()
+            .add_field("s5_recipe", "ours", "Ours", "text")
+            .await
+            .expect("the site adds a field");
+    })
+    .await;
+    tenant_scope::scope(
+        scope_of(wrote),
+        ItemType::import_replace(
+            &pool,
+            CreateItemType {
+                type_name: "s5_recipe".to_string(),
+                label: "Prescription".to_string(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: Some(json!({ "fields": [text_field("dose", "Dose")] })),
+                kind: "content".to_string(),
+            },
+        ),
+    )
+    .await
+    .expect("a site writes a type of the plugin's name");
+    drop(state);
+
+    install.cookbook(&recipe(&["steps", "minutes"]));
+    let state = install.start().await;
+    for (tenant, label, fields) in [
+        (changed, "Our recipe", vec!["steps", "ours", "minutes"]),
+        (plain, "Recipe", vec!["steps", "minutes"]),
+        (wrote, "Prescription", vec!["dose"]),
+    ] {
+        let seen = tenant_scope::scope(scope_of(tenant), async {
+            state.content_types().get("s5_recipe")
+        })
+        .await
+        .expect("the site has the type");
+        assert_eq!(seen.label, label);
+        assert_eq!(
+            seen.fields
+                .iter()
+                .map(|f| f.field_name.as_str())
+                .collect::<Vec<_>>(),
+            fields,
+            "{label}"
+        );
+    }
+}
+
+/// Migrate `pool` to just before the migration of this part.
+async fn migrate_to_before(pool: &PgPool) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut migrator = sqlx::migrate::Migrator::new(dir.as_path()).await.unwrap();
+    let first = migrator
+        .migrations
+        .iter()
+        .find(|m| m.description.replace(' ', "_") == MIGRATION)
+        .map(|m| m.version)
+        .expect(MIGRATION);
+    migrator.migrations = migrator
+        .migrations
+        .iter()
+        .filter(|m| m.version < first)
+        .cloned()
+        .collect();
+    migrator.run(pool).await.expect("migrate to before it");
+}
+
+/// What each site read before the upgrade it reads after it, and a second
+/// start changes nothing: with a shipped type as shipped, one the operator had
+/// changed, one the operator wrote, a site's own, and items of each.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_upgrade_changes_no_sites_types() {
+    let install = Install::on(trovato_test_utils::ScratchDb::create("bg57s5_upgrade").await);
+    let pool = install.db.pool().clone();
+    migrate_to_before(&pool).await;
+    let (one, two) = (bare_site(&pool, "one").await, bare_site(&pool, "two").await);
+    // The operator changed `page`, and wrote `event`; site one wrote `diary`.
+    sqlx::query(
+        "UPDATE item_type SET label = 'House page', settings = jsonb_set(settings, '{fields}', \
+           COALESCE(settings -> 'fields', '[]') || $1) WHERE type = 'page'",
+    )
+    .bind(json!([text_field("strapline", "Strapline")]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO item_type (type, label, plugin, settings) VALUES ('event', 'Event', 'core', $1)")
+        .bind(json!({ "fields": [text_field("place", "Place")] }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings) \
+         VALUES ($1, 'diary', 'Diary', 'core', $2)",
+    )
+    .bind(one)
+    .bind(json!({ "fields": [text_field("mood", "Mood")] }))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for tenant in [DEFAULT_TENANT_ID, one, two] {
+        bare_item(
+            &pool,
+            tenant,
+            "page",
+            "Front",
+            json!({ "strapline": { "value": "hello" } }),
+        )
+        .await;
+        bare_item(
+            &pool,
+            tenant,
+            "event",
+            "Fair",
+            json!({ "place": { "value": "square" } }),
+        )
+        .await;
+        bare_item(
+            &pool,
+            tenant,
+            "basic",
+            "Tile",
+            json!({ "machine_name": "t" }),
+        )
+        .await;
+    }
+    bare_item(
+        &pool,
+        one,
+        "diary",
+        "Monday",
+        json!({ "mood": { "value": "cheerful" } }),
+    )
+    .await;
+
+    // What the previous release answered: the network's types, and a site's own.
+    let old = |tenant: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, Value)>(
+                "SELECT type::text, jsonb_build_object('type', type, 'label', label, \
+                        'description', description, 'has_title', has_title, \
+                        'title_label', title_label, 'plugin', plugin, \
+                        'settings', COALESCE(settings, '{}'), 'kind', kind) \
+                 FROM (SELECT type, label, description, has_title, title_label, plugin, settings, kind \
+                       FROM item_type UNION ALL \
+                       SELECT type, label, description, has_title, title_label, plugin, settings, 'content' \
+                       FROM site_item_type WHERE tenant_id = $1) t",
+            )
+            .bind(tenant)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeMap<String, Value>>()
+        }
+    };
+    const ITEMS: &str = "SELECT id, type, kind, title, fields, tenant_id FROM item ORDER BY id";
+    let mut before = Vec::new();
+    for tenant in [DEFAULT_TENANT_ID, one, two] {
+        before.push((tenant, old(tenant).await));
+    }
+    let items = install.rows(ITEMS).await;
+
+    trovato_kernel::db::run_migrations(&pool)
+        .await
+        .expect("the upgrade");
+    trovato_kernel::models::SiteConfig::mark_installed(&pool)
+        .await
+        .unwrap();
+    drop(install.start().await);
+    for (tenant, types) in &before {
+        assert_eq!(&install.types_of(*tenant).await, types, "site {tenant}");
+    }
+    assert_eq!(install.rows(ITEMS).await, items);
+
+    // The operator's edit is each site's own now, and the row as shipped.
+    let owned = install
+        .rows("SELECT m.machine_name AS site, s.type FROM site_item_type s JOIN tenant m ON m.id = s.tenant_id ORDER BY 1, 2")
+        .await;
+    let has = |site: &str, name: &str| owned.contains(&json!({ "site": site, "type": name }));
+    for site in ["default", "one", "two"] {
+        assert!(has(site, "page"), "{site} has no copy of page: {owned:?}");
+        assert!(!has(site, "basic"), "an unedited type was copied");
+    }
+    assert!(has("one", "event") && has("two", "event") && !has("default", "event"));
+    let label: String = sqlx::query_scalar("SELECT label FROM item_type WHERE type = 'page'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(label, "House page", "the shipped row still holds the edit");
+
+    // A second start changes nothing.
+    const TYPES: &str = "SELECT 'n' AS k, to_jsonb(t) AS v FROM item_type t \
+         UNION ALL SELECT 's', to_jsonb(s) FROM site_item_type s \
+         UNION ALL SELECT 'o', to_jsonb(o) FROM template_origin o ORDER BY 1, 2";
+    let stored = install.rows(TYPES).await;
+    drop(install.start().await);
+    assert_eq!(install.rows(TYPES).await, stored);
+}
+
+/// An item page shows the fields its own site's type has.
+#[test]
+fn an_item_page_shows_its_own_sites_fields() {
+    run_test(async {
+        let (a, b) = (seed_site("s5pa").await, seed_site("s5pb").await);
+        let name = type_name("notice");
+        shipped_content(&name, "Notice").await;
+        change(&a, &name, "Notice of A", "a_words").await;
+        for (site, shows) in [(&a, true), (&b, false)] {
+            let id = make_item(
+                site,
+                &name,
+                "Posted",
+                json!({ "body_words": { "value": "shared words" }, "a_words": { "value": "only on A" } }),
+            )
+            .await
+            .unwrap();
+            let page = Browser::owner_of(site)
+                .await
+                .page(&format!("/item/{id}"))
+                .await;
+            assert!(page.contains("shared words"));
+            assert_eq!(page.contains("only on A"), shows, "{}", site.machine);
+        }
+    });
+}
