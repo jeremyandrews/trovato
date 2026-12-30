@@ -52,6 +52,12 @@ fn gather_export_job(sample: &str) -> Result<(), String> {
     kernel_job(sample, |p| crate::batch::job_of(p).is_some())
 }
 
+fn comment_delete_job(sample: &str) -> Result<(), String> {
+    kernel_job(sample, |p| {
+        serde_json::from_value::<crate::content::comment_kind::DeleteJob>(p.clone()).is_ok()
+    })
+}
+
 fn mail_secret(sample: &str) -> Result<(), String> {
     if crate::services::email::is_later_secret(&value(sample)?) {
         return Err("in a later format".into());
@@ -74,6 +80,8 @@ const READERS: &[(&str, Reader)] = &[
         "chat-history.json",
         json::<Vec<crate::services::ai_chat::ChatTurn>>,
     ),
+    ("comment-delete-job.json", comment_delete_job),
+    ("comment-delete-job-unnumbered.json", comment_delete_job),
     ("cron-last-run.json", json::<crate::cron::LastCronRun>),
     ("csrf-tokens.json", |s| {
         let tokens = serde_json::from_str::<Vec<String>>(s).map_err(|e| e.to_string())?;
@@ -154,6 +162,10 @@ const READERS: &[(&str, Reader)] = &[
     (
         "session-registry-entry.json",
         json::<crate::services::session_registry::SessionEntry>,
+    ),
+    (
+        "sign-in-pending.json",
+        json::<crate::routes::sign_in::Waiting>,
     ),
     (
         "sitemap-boundaries.json",
