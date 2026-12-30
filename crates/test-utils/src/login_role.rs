@@ -59,7 +59,14 @@ pub async fn drop_database(admin: &PgPool, name: &str) -> sqlx::Result<()> {
 /// `WITH (FORCE)` is refused to a role that is no superuser while autovacuum is
 /// at work in the database, because a worker belongs to nobody. A drop without it
 /// ends a worker by itself, so then only the role's own sessions are ended first.
-pub(crate) async fn force_drop(conn: &mut PgConnection, name: &str) -> sqlx::Result<()> {
+///
+/// Every forced drop of a test goes through here or [`drop_database`]: a
+/// statement of its own fails whenever autovacuum happens to be there.
+///
+/// # Errors
+///
+/// When the server refuses both drops.
+pub async fn force_drop(conn: &mut PgConnection, name: &str) -> sqlx::Result<()> {
     let quoted = name.replace('"', "\"\"");
     let forced = sqlx::query(AssertSqlSafe(format!(
         "DROP DATABASE IF EXISTS \"{quoted}\" WITH (FORCE)"
