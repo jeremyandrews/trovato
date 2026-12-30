@@ -368,8 +368,8 @@ pub(crate) async fn refuse_unless_restorable(
 }
 
 /// Put `kept` back on `target`'s stage, beside their original, which is there
-/// already: the rows, every version that `expired` does not say is past its
-/// keeping, and the record of the published ones, with their own ids. A few
+/// already: the rows, every version that is not past its keeping
+/// ([`super::undo::kept_versions`]), and the record of the published ones, with their own ids. A few
 /// statements, however many translations and versions there are.
 ///
 /// `original_type` is the original's type: a translation's fields are its
@@ -380,7 +380,6 @@ pub(crate) async fn restore(
     target: &RestoreTarget,
     original_type: &str,
     kept: &[Value],
-    expired: impl Fn(&Value, Option<Uuid>) -> bool,
 ) -> Result<()> {
     if kept.is_empty() {
         return Ok(());
@@ -407,9 +406,12 @@ pub(crate) async fn restore(
     .await
     .context("failed to put a deleted item's translations back")?;
 
-    let revisions: Vec<Value> = all(kept, "revisions")
-        .filter(|(one, revision)| !expired(revision, uuid_at(one, "current_revision_id")))
-        .map(|(_, revision)| revision.clone())
+    let revisions: Vec<Value> = kept
+        .iter()
+        .flat_map(|one| {
+            super::undo::kept_versions(one, uuid_at(one, "current_revision_id"), target.now)
+        })
+        .cloned()
         .collect();
     sqlx::query(
         "INSERT INTO item_revision SELECT r.* FROM jsonb_array_elements($1) AS kept(row), \

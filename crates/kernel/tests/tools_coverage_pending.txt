@@ -40,8 +40,6 @@ POST /admin/content/comments/{id}/edit admin::edit_comment_submit
 POST /admin/content/comments/{id}/spam admin::mark_comment_spam
 POST /admin/content/comments/{id}/unpublish admin::unpublish_comment
 POST /admin/content/files/{id}/delete admin::delete_file
-POST /admin/content/{id}/translate/{lang} admin_translation::translation_save
-POST /admin/content/{id}/translate/{lang}/delete admin_translation::translation_delete
 POST /admin/gather/create gather_admin::create_submit
 POST /admin/gather/{id}/clone gather_admin::clone_query
 POST /admin/gather/{id}/delete gather_admin::delete_query

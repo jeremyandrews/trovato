@@ -1199,4 +1199,6 @@ link to the old origin (either scheme, host boundary respected) with up to 10
 examples. Without `--apply` nothing changes. `--apply` rewrites them in one
 transaction, item fields as a new revision logged `Domain move: <old> to <new>`,
 and drops the affected caches. A translation that was up to date with its item stays
-so: it gets a revision too when the item's text changed. See [changing the domain](operations/changing-domain.md).
+so: it gets a revision too when the item's text changed. A draft that waits beside
+published words is rewritten too and goes on waiting; when only the draft holds a link,
+it is counted, and what visitors read gets no revision. See [changing the domain](operations/changing-domain.md).
