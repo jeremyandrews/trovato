@@ -51,7 +51,7 @@ a `$( )` gives each pattern its leading `(`, as in `("$ROOT"/*)`. The check
 lists every construct it refuses; a line that only names one, in a string,
 ends in `# bash32: ok`.
 
-`scripts/ci-scripts-test.sh` runs its cases in groups, on every system, four at a
+`scripts/ci-scripts-test.sh` runs its cases in groups, on every system, five at a
 time and each in a directory of its own (`scripts/case-groups.sh`, B575bc and
 B575ca). A group's output is printed whole once it has ended, whichever ends first,
 so a failed case is shown even while another group hangs. A group that stops before

@@ -2423,14 +2423,18 @@ expect "coverage: a report that fails again fails, whatever lcov.info it leaves"
 # watchdog_stopped <dir>: the watchdog cases leave processes behind on purpose
 # and end them after each case. A run cut short between the two ends them here:
 # each is a `sleep` whose pid is in a file.
-watchdog_stopped() {
+watchdog_stopped() { wd_stopped "$1"; }
+watchdog_stuck_stopped() { wd_stopped "$1"; }
+wd_stopped() {
   local p
   for p in $(cat "$1"/wd/*.pid 2> /dev/null); do
     case "$(ps -o args= -p "$p" 2> /dev/null)" in ("sleep 6"*) kill -KILL "$p" 2> /dev/null || true ;; esac
   done
 }
 
-watchdog_cases() {
+# What the two watchdog groups share: the command they watch, and what checks it.
+# Two, because the cases nearly only wait and can do that at the same time.
+watchdog_fixtures() {
 # ── ci-watchdog.sh (B575f) ──────────────────────────────────────────────────
 # The Coverage step's wrapper: passes the command's output and exit status
 # through, notes each target's start and end, stops a command still running
@@ -2501,6 +2505,10 @@ guarded() {
   wait "$g"
 }
 wd() { "$ROOT/scripts/ci-watchdog.sh" "$WORK/wd/cmd" > "$WORK/wd/log" 2>&1; }
+}
+
+watchdog_cases() {
+watchdog_fixtures
 expect "watchdog: a passing command passes" 0 wd
 has "watchdog: its output passes through" "$WORK/wd/log" "test result: ok. 2 passed; 0 failed; finished in 0.01s"
 if grep -q '^\[watchdog .*\] start quick_test$' "$WORK/wd/log" && grep -q '^\[watchdog .*\] end quick_test (ok, [0-9]*s)$' "$WORK/wd/log"; then
@@ -2517,6 +2525,10 @@ if grep -q '^::error::the watchdog stopped this step 4 s before .*still running:
   pass "watchdog: and names the target and the slow test"
 else fail "watchdog: and names the target and the slow test"; sed 's/^/     /' "$WORK/wd/log"; fi
 expect "watchdog: and stops what the command left behind" 0 gone "$WORK/wd/leave.pid"
+}
+
+watchdog_stuck_cases() {
+watchdog_fixtures
 rm -f "$WORK/wd/same.pid" "$WORK/wd/own.pid"
 expect "watchdog: a command that exits on TERM is stopped" 0 guarded 120 env HANG=600 IGNORE=1 WATCHDOG_JOB_STARTED="$(date +%s)" \
   WATCHDOG_JOB_LIMIT=8 WATCHDOG_DUMP_BEFORE=6 WATCHDOG_STOP_BEFORE=4 bash -c '"$0" "$1" > "$2" 2>&1; [ "$?" = 124 ]' \
@@ -4354,11 +4366,11 @@ not_logged "pin pr: does not touch merging" "pr merge"
 # On a machine without the pinned toolchain the first cargo command installs
 # it, and rustup cannot do that twice at a time.
 (cd "$ROOT" && cargo --version) > /dev/null
-# Every group runs beside others, the longest started first, four at a time: a
-# macOS runner has three cores, the watchdog group nearly only waits, and more
+# Every group runs beside others, the longest started first, five at a time: a
+# macOS runner has three cores, the two watchdog groups nearly only wait, and more
 # at once would stretch the seconds some cases allow a process.
-for group in watchdog ci_tools recipe deploy last one_pass run_again drills time_budgets workflow budget local_script; do
-  room 4
+for group in watchdog watchdog_stuck ci_tools recipe deploy last one_pass run_again drills time_budgets workflow budget local_script; do
+  room 5
   in_background "$group"
 done
 collect

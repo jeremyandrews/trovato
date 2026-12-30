@@ -224,7 +224,7 @@ jobs:
     name: Scripts under macOS bash 3.2
     runs-on: macos-latest
     # BUDGET: expected time plus half, to catch a hang. Expected 2.3 minutes:
-    # 97 to 165 s over twenty runs of B575ca, and 139 to 249 s on the days before
+    # 97 to 168 s over forty runs of B575ca, and 139 to 249 s on the days before
     # it, when half of ci-scripts-test.sh ran one case after another. Of it, about
     # 25 s are the checkout and the parse check, 10 the pinned toolchain, and the
     # rest the test scripts, side by side on three cores (ci-bash32-tests.sh).
