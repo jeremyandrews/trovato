@@ -34,6 +34,7 @@ use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use super::kind::{COMMENT_CODE, translatable};
+use super::translation_drafts::Asked;
 use super::{ItemTranslation, TranslationRefused};
 use crate::models::Item;
 
@@ -560,6 +561,80 @@ pub fn compose(
     }
 }
 
+/// Whether the words `stored` are what an import made of a record's fields `sent`,
+/// whatever the original holds and the type translates since: the names of the
+/// fields of which the record has something that is not stored, or the other way
+/// round, or `None` for other words. `current` says that `stored` are the words
+/// there are now, over which a record is written, and not an old version.
+///
+/// A record is not stored as it is ([`compose`]): a value that is the same in
+/// every language is left out, and whether a link has no title is said only where
+/// the original's has one. So a field is as the record says when it is what the
+/// record would come to today, or when what is stored of it is the record's; of a
+/// field nothing is stored of, the record's value was left out.
+pub(crate) fn recorded(
+    definitions: &[FieldDefinition],
+    original: &Value,
+    (stored, current): (&Value, bool),
+    sent: &Value,
+) -> Option<Vec<String>> {
+    /// What `fields` have under a name: the value, and the title beside it. No
+    /// title and an empty one are the same, but beside a whole link that is
+    /// kept, where no entry says that readers see its own.
+    fn kept(fields: &Value, name: &str) -> (Option<Value>, Option<String>) {
+        let whole = fields.get(name).filter(|v| !v.is_null()).cloned();
+        let title = fields.get(WORDS).and_then(|parts| parts.get(name));
+        let title = title.map(|part| title_of(part).to_string());
+        match whole {
+            Some(whole) => (Some(whole), title),
+            None => (None, title.filter(|t| !t.is_empty())),
+        }
+    }
+    fn title_of(value: &Value) -> &str {
+        value.get("title").and_then(Value::as_str).unwrap_or("")
+    }
+
+    if !sent.is_object() {
+        return None;
+    }
+    let today = compose(definitions, original, current.then_some(stored), sent).fields;
+    let names: std::collections::BTreeSet<&String> = [sent, stored, &today]
+        .into_iter()
+        .flat_map(|fields| parts(Some(fields)).chain(parts(fields.get(WORDS))))
+        .map(|(name, _)| name)
+        .filter(|name| *name != WORDS)
+        .collect();
+    let mut differ = Vec::new();
+    for name in names {
+        let (whole, title) = kept(stored, name);
+        if kept(&today, name) == (whole.clone(), title.clone()) {
+            continue;
+        }
+        let same = match (sent.get(name).filter(|v| !v.is_null()), whole, title) {
+            (Some(_), None, None) => true,
+            (Some(said), None, Some(title)) => title_of(said) == title,
+            (Some(said), Some(mut whole), title) => {
+                if let (Some(title), Some(link)) = (title, whole.as_object_mut()) {
+                    link.remove("title");
+                    if !title.is_empty() {
+                        link.insert("title".to_string(), title.into());
+                    }
+                }
+                whole == *said
+            }
+            // The title that the language had for a link which the original did
+            // not have at the time.
+            (None, None, Some(_)) => current && part_of(definitions, name) == Some(Part::Title),
+            (None, ..) => false,
+        };
+        if !same {
+            return None;
+        }
+        differ.push(name.clone());
+    }
+    Some(differ)
+}
+
 /// What of `words`, an old version of a translation, going back to it does not
 /// bring back, by field name: a value of a field that is the original's in every
 /// language now or that the type no longer has, and the address of a link whose
@@ -747,6 +822,36 @@ pub(crate) fn refused_values(
         .collect()
 }
 
+/// The refusal of a record whose values of the fields `names` ([`Composed`]'s
+/// `left_out`) are not the original's, though a translation cannot have its own.
+pub(crate) fn not_translated(definitions: &[FieldDefinition], names: &[String]) -> anyhow::Error {
+    let link = |name: &String| part_of(definitions, name) == Some(Part::Title);
+    let (links, shared): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| link(n));
+    let list = |names: &[&String]| {
+        let names: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+        names.join(", ")
+    };
+    let mut why = Vec::new();
+    if !shared.is_empty() {
+        why.push(format!(
+            "{} is the same in every language, and the record has another value than the \
+             original: leave it out",
+            list(&shared)
+        ));
+    }
+    if !links.is_empty() {
+        why.push(format!(
+            "of the link {} only the title is translated, and the record has another address \
+             than the original: give the original's",
+            list(&links)
+        ));
+    }
+    anyhow::anyhow!(
+        "{}, or let the field be translated (its setting '{SETTING}')",
+        why.join("; ")
+    )
+}
+
 /// The longest title an item has.
 pub const TITLE_MAX: usize = 255;
 
@@ -759,11 +864,15 @@ pub struct TranslationWrite<'a> {
     pub language: &'a str,
     /// What becomes of them.
     pub change: TranslationChange<'a>,
-    /// Whether the words are copied from a stored translation, as a clone's
-    /// are: they are then stored as they are, and only an item that cannot be
-    /// translated at all is refused. A rule that came after the words were
-    /// stored must not lose them.
-    pub copied: bool,
+    /// Whether readers get the words, and who asks. Words that are copied from
+    /// a stored translation, as a clone's are ([`Asked::Copy`]), are stored as
+    /// they are, and only an item that cannot be translated at all is refused.
+    /// A rule that came after the words were stored must not lose them.
+    pub asked: Asked<'a>,
+    /// What the writer was shown of the translation: words that are not on the
+    /// site and are others refuse the save
+    /// ([`DraftUnseen`](super::translation_drafts::DraftUnseen)).
+    pub seen: super::translation_drafts::Seen,
     /// The Unix time the words are dated, now when `None`.
     pub at: Option<i64>,
     /// Who wrote them: the author of the version. The site's `system` account
@@ -771,6 +880,38 @@ pub struct TranslationWrite<'a> {
     pub author: Option<Uuid>,
     /// The version of the original the words were made from.
     pub source: Source,
+    /// What a record of another site's translation says besides the words; `None`
+    /// for every write but an import's.
+    pub record: Option<Recorded<'a>>,
+}
+
+/// What `trovato import` says of the words it brings: the ids and the dates they
+/// had where they come from (`docs/design/import.md`).
+///
+/// [`TranslationWrite::at`] and [`TranslationWrite::author`] are those of the
+/// version, which is dated as the record says. Words the site has already,
+/// with these dates and this owner, are written once. What a record says and an
+/// item in this language cannot hold refuses the write, where a form or a plugin
+/// has it left out.
+#[derive(Debug, Clone, Copy)]
+pub struct Recorded<'a> {
+    /// The id of the translation. One that is stored in this language has it.
+    pub id: Uuid,
+    /// The id of the version; a new one when `None`.
+    pub version: Option<Uuid>,
+    /// When the item was first translated, a Unix timestamp.
+    pub created: i64,
+    /// Whose the translation is.
+    pub owner: Uuid,
+    /// The version's log message.
+    pub log: Option<&'a str>,
+}
+
+impl TranslationWrite<'_> {
+    /// Whether the words are another item's, stored as they are.
+    pub fn is_copy(&self) -> bool {
+        matches!(self.asked, Asked::Copy)
+    }
 }
 
 /// Which version of the original a write's words were made from.
@@ -806,12 +947,20 @@ pub enum TranslationChange<'a> {
         /// Whether the words started from a machine draft; `None` leaves the
         /// mark as it is.
         machine_draft: Option<bool>,
-        /// Whether readers get the words. A config file can hold a translation
-        /// that was taken off the site.
-        published: bool,
+    },
+    /// These words are an old version of a translation that is stored, which stays
+    /// as it is: its history as another site had it. For a [`Recorded`] write
+    /// alone.
+    Past {
+        /// The title.
+        title: &'a str,
+        /// The fields, by name.
+        fields: &'a Value,
+        /// Whether the version was published.
+        status: i16,
     },
     /// The language is taken away from readers. Its words stay, in a version
-    /// that is not published.
+    /// that is not published, and a draft that waits goes on waiting.
     Remove,
 }
 
@@ -821,11 +970,21 @@ pub struct TranslationWritten {
     /// Whether a version was made: `true` also for one that changes no word, but
     /// says that they still fit the original, or whose they are.
     pub made: bool,
-    /// The translation as stored now, `None` once it is removed.
+    /// The words as the write left them, a draft's too; `None` once the
+    /// language is removed.
     pub translation: Option<ItemTranslation>,
-    /// Whether the words differ from what was stored before: `false` for a
-    /// save of the same title and fields, and a removal that found nothing.
+    /// Whether readers are shown something else than before: `false` for a
+    /// draft, for a save of the same title and fields, and for a removal that
+    /// found nothing.
     pub changed: bool,
+    /// Whether the words are a draft, of which nobody is told.
+    pub draft: bool,
+    /// The items the words of a [`Recorded`] write name, which are not looked up
+    /// here: a later record may bring one.
+    pub links: Vec<super::field_values::LinkTarget>,
+    /// The fields of which a [`TranslationChange::Past`] had a value of its own
+    /// that is not kept, because it is the same in every language.
+    pub left_out: Vec<String>,
 }
 
 /// What a translation is refused by: the item it is of.

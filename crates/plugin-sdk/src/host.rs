@@ -2567,6 +2567,12 @@ pub fn list_translations(item_ids: &[&str]) -> Result<Vec<crate::types::ItemTran
 /// holds the translated values and is replaced whole. The language must be one
 /// of the site's and not the item's own.
 ///
+/// On a type with a moderation workflow the words go through it, as an item
+/// saved without a `moderation_state` does: a first translation is a draft, and
+/// a later save stays in the state the words are in, or is a draft beside
+/// published words the user may not publish. What comes back are the
+/// words as saved, on the site or not.
+///
 /// # Errors
 ///
 /// A host error code; see [`crate::host_errors`], "Item API":
@@ -2586,7 +2592,8 @@ pub fn save_translation(
 }
 
 /// Remove an item's translation in one language, decided as
-/// [`save_translation`] is. `Ok(true)` when there was one to remove.
+/// [`save_translation`] is. `Ok(true)` when there was one to remove. On a type
+/// with a moderation workflow this is its move from published to archived.
 ///
 /// # Errors
 ///

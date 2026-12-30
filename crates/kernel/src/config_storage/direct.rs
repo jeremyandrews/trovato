@@ -20,6 +20,7 @@ use super::{
 use crate::content::translation::{
     Source, TranslationChange, TranslationWrite, TranslationWritten,
 };
+use crate::content::translation_drafts::Asked;
 use crate::content::{ItemService, TranslationRefused, moderation};
 use crate::file::{FileService, FileStatus, MetadataChoice, StoreFile};
 use crate::gather::types::{GatherQuery, QueryDefinition, QueryDisplay};
@@ -142,6 +143,12 @@ async fn config_item_state(
         .map(Some)
 }
 
+/// Who an import is on a moderated type: the operator, who holds every
+/// transition a workflow has.
+fn operator() -> crate::tap::UserContext {
+    crate::tap::UserContext::administrator(Uuid::nil(), Vec::new())
+}
+
 /// [`config_item_state`] once the item is known to be moderated and changed.
 async fn decide_config_item(
     conn: &mut sqlx::PgConnection,
@@ -150,13 +157,12 @@ async fn decide_config_item(
     stored: Option<&Item>,
     workflow: &moderation::ModerationWorkflow,
 ) -> Result<String> {
-    let operator = crate::tap::UserContext::administrator(Uuid::nil(), Vec::new());
     let decided = match stored {
-        None => moderation::apply_placement(workflow, item.status, &operator),
+        None => moderation::apply_placement(workflow, item.status, &operator()),
         Some(stored) => {
             let latest = stored.latest_unless_draft_waits(conn).await?;
             let from = ItemService::moderation_state_of(workflow, stored, latest.as_ref());
-            moderation::apply_record(workflow, &from, stored.status, item.status, &operator)
+            moderation::apply_record(workflow, &from, stored.status, item.status, &operator())
         }
     };
     decided.map_err(|refused| {
@@ -1510,14 +1516,17 @@ impl DirectConfigStorage {
 
     async fn delete_item_translation(&self, id: &str) -> Result<bool> {
         let (item_id, language) = Self::split_translation_id(id)?;
+        let operator = operator();
         let write = TranslationWrite {
             item_id,
             language: &language,
             change: TranslationChange::Remove,
-            copied: false,
+            asked: Asked::Record(false, &operator),
+            seen: crate::content::translation_drafts::Seen::Unsaid,
             at: None,
             author: None,
             source: Source::Current,
+            record: None,
         };
         Ok(self.write_item_translation(&write).await?.changed)
     }
@@ -1579,6 +1588,7 @@ impl DirectConfigStorage {
         if super::same_words(stored.as_ref(), translation) {
             return Ok(());
         }
+        let operator = operator();
         let write = TranslationWrite {
             item_id: translation.item_id,
             language: &translation.language,
@@ -1586,12 +1596,13 @@ impl DirectConfigStorage {
                 title: &translation.title,
                 fields: &translation.fields,
                 machine_draft: None,
-                published: translation.status == 1,
             },
-            copied: false,
+            asked: Asked::Record(translation.status == 1, &operator),
+            seen: crate::content::translation_drafts::Seen::Unsaid,
             at: None,
             author: None,
             source: Source::Current,
+            record: None,
         };
         match self.write_item_translation(&write).await {
             Ok(_) => Ok(()),

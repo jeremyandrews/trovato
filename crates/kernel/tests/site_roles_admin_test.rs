@@ -1292,11 +1292,16 @@ fn a_role_label_is_checked_on_the_form_and_over_mcp() {
                 .await;
         }
         assert_eq!(stored(desk).await.unwrap().1, "Desk");
-        let roles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE tenant_id = $1")
-            .bind(a.tenant)
-            .fetch_one(&app().db)
-            .await
-            .unwrap();
+        // Not the copies of the network's roles the site was created with
+        // (S4): which there are depends on what the database holds.
+        let roles: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM roles r WHERE r.tenant_id = $1 AND NOT EXISTS \
+             (SELECT 1 FROM template_origin o WHERE o.role_id = r.id)",
+        )
+        .bind(a.tenant)
+        .fetch_one(&app().db)
+        .await
+        .unwrap();
         assert_eq!(roles, 8, "six roles every site has, and two");
 
         saved(&owner.rename(desk, "Unique").await);

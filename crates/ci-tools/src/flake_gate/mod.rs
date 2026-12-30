@@ -125,6 +125,7 @@
 //! `re` and the `regex` crate differ (a lookbehind, the empty alternation, a
 //! word character outside ASCII) the code says how it keeps Python's answer.
 
+pub mod hunt_issues;
 pub mod issues;
 pub mod lex;
 pub mod plan;

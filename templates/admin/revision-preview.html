@@ -11,6 +11,8 @@
     <p>
         {% if latest_state is defined %}
         {{ t(s="This {state} is ahead of the published version of {title}, which visitors see.", state=t(s=latest_state), title=item_title) }}
+        {% elif language_name and revision.waits %}
+        {{ t(s="This is a draft of the {language} version of {title}. It is not public.", language=language_name, title=item_title) }}
         {% elif language_name and revision.is_current %}
         {{ t(s="This is the current {language} version of {title}.", language=language_name, title=item_title) }}
         {% elif language_name %}
@@ -22,6 +24,7 @@
         {% endif %}
         {{ t(s="Saved by {author} ({date}).", author=revision.author, date=admin_time_text(ts=revision.created, seconds=true)) }}
         {% if revision.log %}{{ t(s="Log message: {log}", log=revision.log) }}{% endif %}
+        {% if language_name and revision.state %}<span class="badge">{{ t(s=revision.state) }}</span>{% endif %}
         {% if revision.off_site %}<span class="badge">{{ t(s="Not on the site") }}</span>{% endif %}
     </p>
     {% if left_behind %}{{ translation::left_behind(fields=left_behind) }}{% endif %}
@@ -29,6 +32,9 @@
         {% if item_has_page %}<a href="/item/{{ item_id }}">{{ t(s="View {title}", title=item_title) }}</a>{% endif %}
         {% if latest_state is defined %}
         <a href="/item/{{ item_id }}/edit" class="button button--small">{{ t(s="Edit {title}", title=item_title) }}</a>
+        {% endif %}
+        {% if may_open %}
+        <a href="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}" class="button button--small">{{ t(s="Open the {language} translation", language=language_name) }}</a>
         {% endif %}
         {% if current_revision_id and not revision.is_current %}
         <a href="{{ base | escape | replace(from="&#x2F;", to="/") | safe }}/revisions/compare?from={{ revision.id }}&amp;to={{ current_revision_id }}" class="button button--small">{{ t(s="Compare with current") }}</a>

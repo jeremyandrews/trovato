@@ -1699,6 +1699,18 @@ of your own that joins them: declare it in `db_tables` to read it (a query of yo
 A `db` write to it is refused. In its `fields`, a link whose address is the original's is only its
 title, at `_words.<field>.title`, and a value that is the original's is left out.
 
+On a type with a moderation workflow a translation goes through it, by itself, as an
+item that `save_item` writes without a `moderation_state` does. A first translation
+starts in the workflow's default state, so **`save_translation` does not publish it**.
+Later saves stay in the state the words are in, where the acting user may save in it;
+over published words they may not publish, a save makes a draft beside them. A save or a `delete_translation` that
+needs a move the acting user may not make is `ERR_ITEM_ACCESS_DENIED`. The words that
+come back are those that were saved; `list_translations` and `item_translation` hold
+the published ones only. A person publishes a draft on the translate screen, or an
+agent with the tool `item_translation_save`. On any other type a save publishes,
+except when a person's draft waits: the save then goes on with that draft and
+publishes nothing.
+
 A write is the same write a person makes on the edit form. It goes through the
 kernel's item service, so the other plugins' `tap_item_presave`,
 `tap_item_insert` or `tap_item_update`, `tap_item_update_index` and

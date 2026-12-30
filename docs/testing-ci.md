@@ -42,7 +42,8 @@ budget over their times.
 **Scripts under macOS bash 3.2**, one small job on a macOS runner:
 `scripts/ci-check-bash32.sh` requires every tracked shell script to parse
 under the stock `/bin/bash` (3.2) and to use no construct newer than 3.2,
-and the timing scripts' tests run with `/bin/bash` first on `PATH`. Every
+and the timing scripts' tests run with `/bin/bash` first on `PATH`
+(`scripts/ci-bash32-tests.sh`, which also runs on a developer's Mac). Every
 other job runs bash 5 on Linux, where such a construct passes unseen and
 then breaks the local gate on every Mac (B575h). Write scripts for 3.2: no
 `mapfile`, no associative arrays, no `${var,,}`, and a case statement inside
@@ -50,14 +51,23 @@ a `$( )` gives each pattern its leading `(`, as in `("$ROOT"/*)`. The check
 lists every construct it refuses; a line that only names one, in a string,
 ends in `# bash32: ok`.
 
-Most of what `scripts/ci-scripts-test.sh` takes is three groups of cases: the
-Dockerfile recipe check, the watchdog, which is nearly all waiting, and the cases
-that need the CI tools built. It runs those beside the rest, on every system,
-each group in a directory of its own (`scripts/case-groups.sh`, B575bc). A group's
-output is printed whole once it has ended, whichever group ends first, so a
-failed case is shown even while another group hangs. A group that stops before
+`scripts/ci-scripts-test.sh` runs its cases in groups, on every system, five at a
+time and each in a directory of its own (`scripts/case-groups.sh`, B575bc and
+B575ca). A group's output is printed whole once it has ended, whichever ends first,
+so a failed case is shown even while another group hangs. A group that stops before
 its last case fails the run, and a run cut short ends every process its groups
-started. A new case goes in the function of its group.
+started. A new case goes in the function of its group and reads only what that
+group wrote; a new group is a function `<name>_cases` and its name in the loop at
+the end of the script. No group may be so long that the others wait for it alone:
+split one that is.
+
+On macOS the other four test scripts run beside that one, and the step ends with
+the seconds each group took. If the tests are not done after 200 s, the job prints
+a warning then, while they go on, that names the three slowest groups, with those
+still running by their time so far. It fails nothing. Nothing is printed if
+installing the toolchain, which comes first and alone, is what hangs. Find what was
+added to those groups before raising the limit. Most of what these cases take is
+starting processes, so a case that starts a hundred is what to look for.
 
 **Test time budgets**, one small job after the Test shards: the weights
 drift and suite gates, which need every shard's timings, and a job summary
@@ -1746,7 +1756,11 @@ It never stops at a failure. It prints, and with `--out` writes, a table of
 every test that failed at least once: in how many of the runs, in which
 pass, and the first line of each distinct failure message; a target whose
 process died without a result (a stack overflow, a signal) is a row of its
-own. The exit code is 1 when any test failed. Locally it needs what a shard
+own. Every panic in a test's output counts as a message, in the order they
+came: a test that makes a panic on purpose shows that one first and what
+failed it after it. The table is written again after every pass, and says how
+many have run until all have, so a hunt that is cut short leaves what it
+found. The exit code is 1 when any test failed. Locally it needs what a shard
 needs (Postgres, Redis, the WASM plugins) and `psql`; a run of shard 1 took
 about ten minutes on a Mac Studio.
 
@@ -1754,11 +1768,35 @@ In CI it is the *Flake hunt* job of `ci.yml`, four shards at once (its own
 count, not the Test job's, and each builds its own share; see "Compile
 once"): on a
 dispatch of the workflow (`gh workflow run ci.yml --ref <branch> -f
-runs=5`; `runs=0` skips it) and nightly on `main`, where it is the only
-job that runs. Each shard's table is
+runs=5`; `runs=0` skips it) and nightly on `main`. Each shard's table is
 its job summary and the `flake-hunt-shard-N` artifact, with every pass's
 log. The job may go red; the workflow does not, and it never runs on a pull
-request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
+request.
+
+So after the four shards of a nightly run the *Flake hunt issues* job reports
+what they found, as the daily Flake gate's *Flake issues* job does and with
+the same tool (`flake-gate-issues --hunt`, `crates/ci-tools`). It opens an
+issue labelled `flake` for each failing test, with its target, the counts, the
+run, the first line of up to 20 distinct messages (the first ten and the last
+ten of more), and the commands that run the test and its target again; a
+process that died without naming a test gets only the target's. If an open `flake` issue is
+already about that test of that target, from the hunt or the gate, it comments
+there instead. A shard that left no table, stopped before its last pass, or had
+a pass that failed with no failing test to show for it gets an issue that says
+so, with no command: what is known is in the job's log and in the artifact, if
+the job came as far as keeping one. What a shard that stopped had found by then
+is reported too. A night with no failure
+reports nothing. It is the only job of the hunt that may write issues, it
+closes none, and a dispatched hunt opens none. Close the issue with the fix.
+To see what it would open for a run:
+
+```sh
+gh run download <run id> --pattern 'flake-hunt-shard-*' --dir /tmp/hunt
+cargo run -p trovato-ci-tools --bin flake-gate-issues -- --hunt /tmp/hunt --shards 4 \
+  --run-url <url of the run> --dry-run
+```
+
+`scripts/ci-flake-hunt-test.sh` tests the script itself with
 stand-ins for the shard script, the Postgres client and Redis.
 
 

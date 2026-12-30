@@ -44,7 +44,7 @@ output. Every record has:
 
 | Key | Meaning |
 |---|---|
-| `type` | `user`, `file`, `item`, `revision`, `comment`, `alias`, `redirect`, `tile`, `grouptype`, `membership`, `invitation`, `relationship`, `book_page` or `delete`. |
+| `type` | `user`, `file`, `item`, `revision`, `translation`, `comment`, `alias`, `redirect`, `tile`, `grouptype`, `membership`, `invitation`, `relationship`, `book_page` or `delete`. |
 | `id` | The record's id, a UUID the caller chooses (a `grouptype` has none: its `machine_name` is its identity; a `book_page` has none either: its `item` is). It is the record's identity: importing the same id again updates that record, never a second one. |
 
 and the keys of its type below. A key the type does not have is an error
@@ -53,8 +53,9 @@ and the keys of its type below. A key the type does not have is an error
 string (`"2019-04-01T10:00:00Z"`).
 
 **Order.** A record may refer only to records on earlier lines or already
-stored: users before the items they wrote, an item before its revisions and
-comments, a parent comment before its replies. A port that writes the file in
+stored: users before the items they wrote, an item before its revisions, its
+translations and its comments, a translation before its own revisions, a parent
+comment before its replies. A port that writes the file in
 that order (which a dump of the old site's tables naturally is) never notices
 the rule; a reference to a later line fails with that line's number.
 
@@ -106,17 +107,114 @@ migrated from Drupal 6 maps `node.comment`: `0` (disabled) to `hidden`, `1`
 
 ### `revision`
 
-A past revision of an item, for the history the revisions page lists.
+A past revision of an item, for the history the revisions page lists, or of a
+translation, for the history of its language.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `item_id` | yes | The item, stored or on an earlier line. |
+| `item_id` | yes | The item or the translation, stored or on an earlier line. |
 | `author_id` | yes | Who saved it. |
 | `title` | yes | As for `item`. |
 | `created` | yes | When it was saved; not after the item's current revision. |
 | `status` | no | 0 or 1; default 1. |
 | `fields` | no | As for `item`. |
 | `log` | no | Log message. |
+| `source_revision_id` | no | Of a translation's revision only: the item's version that these words were made from. Without it, it is recorded as not known. |
+
+### `translation`
+
+An item's words in one language as they are now (BG167,
+[`translations-as-items.md`](translations-as-items.md)). The words of the item's
+own language are the `item` record's.
+
+```json
+{"type":"translation","id":"0193a5a0-0000-7000-8000-000000001a01","item_id":"0193a5a0-0000-7000-8000-000000001001","language":"it","title":"Il casale","author_id":"0193a5a0-0000-7000-8000-000000000003","created":"2019-05-02T10:00:00Z","changed":"2021-06-01T14:30:00Z","fields":{"body":{"value":"<p>Pietra antica.</p>","format":"filtered_html"}}}
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `item_id` | yes | The item that is translated, stored or on an earlier line. |
+| `language` | yes | A configured language, not the item's own. |
+| `title` | yes | Not blank, at most 255 characters, as the translate form has it. |
+| `author_id` | yes | Whose the translation is. |
+| `created` | yes | When the item was first translated into the language. |
+| `changed` | yes | Last changed; the current version's date. Not before `created`. On a change, not before the stored `changed`. |
+| `status` | no | 0 or 1; default 1. With 0 readers get the item in its own language. |
+| `fields` | no | The translated values, by field; default `{}`. A field left out, or `null`, is not translated, and reads as the item's. |
+| `revision_id`, `revision_author_id`, `log` | no | As for `item`, of the translation's current version. |
+| `source_revision_id` | no | The item's version that the words were made from, stored or on an earlier line. The translate screen says that the original changed since when a later version differs. Default: the item's current version. |
+
+The past versions of the language are `revision` records whose `item_id` is the
+translation's `id`, on lines after it. One of `status` 0 reads as the language taken off
+the site, and going back to it does that.
+
+**An id keeps its item and its language**, and an item has one translation into
+a language: a second record for the same pair under another `id` is refused,
+naming the id that holds it. A language that somebody added on the site has an
+id too, so a file that brings that language names it.
+
+**Which fields it holds** is the type's to say ("Which fields it holds" in the
+design). The importer loses nothing quietly, so where a form leaves a value out,
+the record is refused, by field:
+
+- A field that is the same in every language (a number, a date, a photo without
+  the setting "translatable") may be left out or have the item's own value.
+  Another value is refused.
+- Of a link, the title is translated. The record gives the link whole, with the
+  item's address; another address is refused, unless the field is translatable.
+- A field the type does not have is refused, and so is `_words`, the key under
+  which titles of links are stored.
+
+A **past** version is not refused for it: the item may have had another price then.
+The value is left out. When it is not what the item holds now, the import warns,
+with the line and the field, because it is kept nowhere unless the file brings the
+item's own history too. Many lines of the same fields make one warning, which names
+the first ten. A field that the type has dropped is kept, as in the versions that
+were made here.
+
+**Unchanged** compares `title`, the fields, `status`, `author_id`, `created` and
+`changed`; of a `revision`, everything it says. What the item holds today, and which
+fields are translated today, do not count, so a rerun writes nothing, also when a
+value of the record was stored another way or not at all:
+
+- A link without a title and one with an empty title are the same.
+- What is stored and is not what the record says is another version: a
+  `translation` record writes it, and a `revision` record is refused.
+- What the record has and is not stored was left out when it was imported, and the
+  record is unchanged. When it would be stored today, because the field is translated
+  since, the import warns, with the line and the field. So a field added to a record
+  that is imported already needs a later `changed` to be written.
+- A version of the item named by `source_revision_id` may be gone. It is looked for
+  only when something is written.
+
+**A change** writes one version, dated `changed`, and the words it replaces stay in
+the history of the language, whoever wrote them. When a later version is there
+already, as a draft that waits is, it is dated after that one. A record earlier than
+what the site has is refused, as for an item. The version says what its words were
+made from; a record that changes a date and not the words, and does not say, keeps
+what the version before it said. Other words clear the mark of a machine's draft; a
+record that only changes a date leaves it.
+
+**Kept time** (`retention_days`): a past version has none, as an item's has none, or
+the next cron would delete an old history and the next import bring it back. The
+current version keeps to the item's, so once it is replaced it expires as one that
+was made here.
+
+**A draft that waits** beside the published words is never lost. On a type
+without moderation the import publishes its words and the draft goes on waiting. On
+a moderated type the workflow holds as for an item: a change beside a waiting draft
+is refused, a new translation takes a state of its `status`, and a transition that
+`--as` does not allow is refused.
+
+**What is refused**, besides: an item that is not there or is of another site; a
+comment, a form submission or a translation as the item; and every translation, when
+the site's default stage is not Live and the item is not on that stage: words in a
+stage are not imported.
+
+Measured on files of 200 records, a new translation takes about 14 statements (an
+item 16), one that is there already 4, a past version of one 17, and a past version
+that is there already 6.
+A file without translations runs none of them.
 
 ### `comment`
 
@@ -394,7 +492,7 @@ nothing is written.
 - `trovato_book` must be enabled on the site the run is for (the site, with
   `--site`).
 - `item`, `book` and `parent` must be items of that site, stored or on an
-  earlier line. An item of another site is refused.
+  earlier line. An item of another site is refused, and so is a translation.
 - A root (`item` equal to `book`) has no `parent`. A page of another item with
   no `parent` is a top level page of its book, as the place screen writes it
   for a blank parent.
@@ -448,7 +546,7 @@ alone unless a `delete` record names them (below).
 ```
 
 A migration reruns, and its source can drop a record between runs as easily as
-it can change one. `kind` is `item`, `comment`, `alias`, `tile`, `file`,
+it can change one. `kind` is `item`, `translation`, `comment`, `alias`, `tile`, `file`,
 `user` or `book_page` (not `revision`, immutable and never deleted on its own, and not
 `redirect`, out of scope here); `id` is the id the matching create used.
 
@@ -461,6 +559,14 @@ transaction, never a bare `DELETE` that skips the kernel's own cleanup:
   jobs, exactly as `ItemService::delete` removes one. The database trigger
   that queues a removal from the static search index fires on the same
   `DELETE FROM item` either path runs.
+  Its translations go with it, in every language, with their history. Naming a
+  translation's id is refused.
+- **`translation`**: taken off the site, as **Remove** on the translate screen
+  does: the language gets a version that is not published, its words stay in its
+  history, and going back brings them back. Counted *deleted*; a language that is
+  off the site already is *unchanged*. No record deletes the words for good, which
+  a person does on the site. On a moderated type it is the move to an unpublished
+  state, refused while a draft waits.
 - **`comment`**: removed with its replies (`ON DELETE CASCADE` on `parent_id`),
   exactly as the admin delete link removes one.
 - **`alias`**: removed by id, exactly as the admin delete link removes one.
@@ -545,6 +651,10 @@ the kernel already makes on its own writes:
   is computed from the two on the way in (one written in the file is
   replaced). An item's `comment_mode` must be `inherit`,
   `open`, `closed` or `hidden`.
+- **Translations and their revisions**: each value as that of the item's field,
+  by the checks above, over what the item and the stored translation hold. What
+  judges the item as a whole is not asked again: required fields, which the item
+  has, and the type's rules.
 - **References**: every id a record names (author, item, parent comment) must
   be stored or on an earlier line.
 - **The other types**: the checks their forms make, listed per type above.
@@ -748,7 +858,7 @@ run in, the main site's when no site is named.
 
 **Tenants.** A job carries its tenant (`--site <machine_name>`, the main
 site otherwise) and runs in that tenant's scope. Since B458 the importer
-reads and writes only the run's site: an `item`, `revision`, `comment`,
+reads and writes only the run's site: an `item`, `revision`, `translation`, `comment`,
 `tile` or `file` record, or a `delete` of any kind, naming an id another site
 holds fails with "belongs to another site", new rows are stored with the run's
 tenant, and `user` records create, update and delete
@@ -880,6 +990,7 @@ Running servers have dropped their cached copies; the next request reads the dat
 | item | `ItemService::create_moderated` (`content/item_service.rs`) | `Item::create_with_file_refs` (`models/item.rs`), own tx | write gates (publish, promotion, authoring, field access), page builder, owned category references, `field_values::validate_field_values`, file references; routes add `check_json_fields` / the form builder and the title length | `tap_item_presave`, pathauto alias, `tap_item_insert`, `tap_item_update_index`, embed job, audit `create` | `Uuid::now_v7()` for item and revision, `created` (unless authored on is set by `administer content`) and `changed` now |
 | item update | `ItemService::update_moderated` | `Item::update_with_file_refs`, own tx | the same, against the stored item | presave, pathauto, `tap_item_update`, index, item cache, audit `update` | new revision `now_v7()`, `changed` and revision `created` now |
 | revision | only as a side effect of the two above | | immutable by trigger once written | | |
+| translation | `ItemService::translate_with` (`content/item_service.rs`) | `ItemService::write_translation`, any connection: the import's too | who may translate, field access, `translation::refusal`, workflow, links | `tap_item_update` on the item, menu cache, audit | `now_v7()` for both, `created`/`changed` now |
 | comment | `CommentService::create_with_mail` (`services/comment.rs`) | `Comment::create` (`models/comment.rs`, any executor) | routes: item access, comments open, parent on the same item, a subject or a body, subject ≤ 255 | `tap_comment_insert`, mail, audit | `now_v7()`, `created`/`changed` now |
 | alias | `UrlAliasService::create` (`services/url_alias.rs`) | `UrlAlias::create` (`models/url_alias.rs`, pool) | `normalize_path`; unique `(alias, language, stage_id)` | menu cache bump, audit | `now_v7()`, `created`/`changed` now |
 | redirect | `routes/admin_redirect.rs` | `Redirect::create` (`services/redirect.rs`, pool) | `canonicalize_source`, `validate_redirect_destination`, status code | local redirect cache clear | `now_v7()`, `created` now |

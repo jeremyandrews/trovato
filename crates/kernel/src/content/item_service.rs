@@ -20,6 +20,7 @@ use super::kind::MENU_LINK_CODE;
 use super::moderation::{self, ModerationWorkflow};
 use super::reentry::{self, MAX_ITEM_WRITE_DEPTH, WriteTooDeep};
 use super::translation::{self, Source, TranslationChange, TranslationWrite, TranslationWritten};
+use super::translation_drafts::{self, Asked};
 use crate::cache::generation::{CacheKind, bump, bump_tenant};
 use crate::metrics::{CacheName, Metrics};
 use crate::models::item::{DecidedOn, MovedSinceRead};
@@ -266,6 +267,25 @@ pub struct ItemTranslation {
     pub created: i64,
     /// Unix timestamp when the translation was last changed.
     pub changed: i64,
+}
+
+/// A save of an item's words in one language ([`ItemService::translate_with`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TranslationSave<'a> {
+    /// The title.
+    pub title: &'a str,
+    /// The fields, by name.
+    pub fields: &'a serde_json::Value,
+    /// Whether readers get the words: a state of the type's workflow, the
+    /// published box, or nothing, which goes on as the words are.
+    pub asked: moderation::Request<'a>,
+    /// Whether the words started from a machine draft (B319); `None` leaves the
+    /// mark as it is.
+    pub machine_draft: Option<bool>,
+    /// The version of the original they were written beside.
+    pub source: Option<Uuid>,
+    /// What the editor was shown of the translation.
+    pub seen: translation_drafts::Seen,
 }
 
 /// Input for checking item access.
@@ -1199,7 +1219,7 @@ impl ItemService {
     }
 
     /// The field kinds this service checks plugin kind fields against.
-    fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
+    pub(crate) fn field_kinds(&self) -> crate::content::field_kinds::FieldKinds {
         self.inner.field_kinds.get().cloned().unwrap_or_default()
     }
 
@@ -2067,12 +2087,13 @@ impl ItemService {
                     title: &title,
                     fields: &fields,
                     machine_draft: None,
-                    published: true,
                 },
-                copied: true,
+                asked: Asked::Copy,
+                seen: translation_drafts::Seen::Unsaid,
                 at: None,
                 author: Some(user.id),
                 source: Source::Current,
+                record: None,
             };
             self.store_translation(write, user).await?;
         }
@@ -2186,6 +2207,154 @@ impl ItemService {
         super::menu_link_kind::refuse_unplaced(kind.as_deref())?;
         let targets = super::field_values::link_targets(fields, locked.definitions(), previous);
         Ok((refs, media, targets))
+    }
+
+    /// The checks of [`Self::check_imported_fields`] on `words`, the fields a
+    /// record gives of a translation of an item of `item_type`, and their
+    /// canonical shape: each value is judged as that of the original's field, in
+    /// one of `formats`. `over` are the original's fields and the words that are
+    /// stored, whose values are not judged again; `None` for an old version,
+    /// which is judged by itself.
+    ///
+    /// What the item is judged by as a whole is left out: a required value, which
+    /// the original has, its title and the rules of its type. So are the items a
+    /// link names, which the write returns ([`TranslationWritten::links`]).
+    ///
+    /// # Errors
+    ///
+    /// Everything that is refused, or a failed read.
+    pub(crate) async fn check_imported_words(
+        &self,
+        item_type: &str,
+        definitions: &[trovato_sdk::types::FieldDefinition],
+        words: &mut serde_json::Value,
+        over: Option<(&serde_json::Value, Option<&serde_json::Value>)>,
+        formats: &[String],
+    ) -> Result<()> {
+        use trovato_sdk::types::FieldType;
+
+        let Some(sent) = words.as_object_mut() else {
+            anyhow::bail!("fields must be a JSON object");
+        };
+        let stored = over.and_then(|(_, stored)| stored);
+        if over.is_some()
+            && let Some(name) = sent.keys().find(|name| {
+                !definitions.iter().any(|d| d.field_name == **name)
+                    && stored.and_then(|s| s.get(name.as_str())) != sent.get(name.as_str())
+            })
+        {
+            anyhow::bail!("'{name}' is no field of the type '{item_type}'");
+        }
+        let judged: Vec<_> = definitions
+            .iter()
+            .filter(|d| over.is_some() || translation::Part::of(d) != translation::Part::Shared)
+            .cloned()
+            .collect();
+        // No value of a field that has none of its own here says nothing.
+        if over.is_some() {
+            sent.retain(|name, value| {
+                !value.is_null()
+                    || definitions.iter().all(|d| {
+                        d.field_name != *name
+                            || translation::Part::of(d) != translation::Part::Shared
+                    })
+            });
+        }
+        // The item as it reads in this language, and as it did before.
+        let (mut whole, before) = match over {
+            Some((original, stored)) => {
+                let mut before = original.clone();
+                let held = stored.map(|s| translation::whole_words(s, original, definitions));
+                if let (Some(before), Some(held)) = (before.as_object_mut(), held) {
+                    for name in sent.keys() {
+                        if let Some(value) = held.get(name) {
+                            before.insert(name.clone(), value.clone());
+                        }
+                    }
+                }
+                (original.clone(), Some(before))
+            }
+            None => (serde_json::json!({}), None),
+        };
+        // An empty value says that the field is not translated.
+        let given = |value: &serde_json::Value| !value.is_null();
+        if let Some(whole) = whole.as_object_mut() {
+            for (name, value) in sent.iter().filter(|(_, value)| given(value)) {
+                whole.insert(name.clone(), value.clone());
+            }
+        }
+        let refused = field_value::check_json_fields(
+            &judged,
+            sent,
+            before.as_ref().and_then(serde_json::Value::as_object),
+            formats,
+        );
+        if !refused.is_empty() {
+            anyhow::bail!("{}", refused.join(" "));
+        }
+        let kinds = self.field_kinds();
+        field_value::canonicalize_field_values(&mut whole, &judged, before.as_ref(), &kinds);
+        for (name, value) in sent.iter_mut().filter(|(_, value)| given(value)) {
+            if let Some(canonical) = whole.get(name) {
+                value.clone_from(canonical);
+            }
+        }
+
+        // A value that is the same in every language is the original's, or the
+        // write refuses it by name.
+        let judged: Vec<_> = judged
+            .into_iter()
+            .filter(|d| translation::Part::of(d) != translation::Part::Shared)
+            .collect();
+        let has = |of: fn(&FieldType) -> bool| judged.iter().any(|d| of(&d.field_type));
+        if has(|t| matches!(t, FieldType::PageBuilder)) {
+            let user = crate::services::system_account::context_or_unloaded(&self.inner.pool).await;
+            self.validate_page_builder_fields(
+                item_type,
+                Some(&mut whole),
+                before.as_ref(),
+                None,
+                &user,
+            )
+            .await?;
+        }
+        if has(|t| matches!(t, FieldType::CategoryReference(_))) {
+            self.validate_owned_terms(item_type, Some(&whole), before.as_ref())
+                .await?;
+        }
+        let checked = crate::content::item_checks::check_item(
+            &self.inner.pool,
+            self.inner.pool.acquire().await?,
+            &self.inner.dispatcher,
+            &self.inner.tap_services,
+            &kinds,
+            judged,
+            Default::default(),
+            &mut whole,
+            before.as_ref(),
+            Titles {
+                input: "",
+                stored: None,
+                status: None,
+                stored_status: None,
+            },
+            None,
+        )
+        .await;
+        if let Err(e) = checked {
+            let mut refused = e.downcast::<super::InvalidFieldValues>()?;
+            refused.0.retain(|e| e.code != super::constraints::REQUIRED);
+            if !refused.0.is_empty() {
+                return Err(refused.into());
+            }
+        }
+        // A plugin's kind may have put its value in order.
+        for (name, value) in sent.iter_mut().filter(|(_, value)| given(value)) {
+            if let Some(checked) = whole.get(name) {
+                value.clone_from(checked);
+            }
+        }
+        Ok(())
     }
 
     /// Change a stored item from type `from` to type `to` inside the
@@ -2866,6 +3035,14 @@ impl ItemService {
     /// translations wait for each other, whichever comes first, and it is not
     /// deleted or moved meanwhile; its translation after it (`stage::hosted`).
     ///
+    /// Whether readers get the words is decided here, under the locks, by
+    /// [`translation_drafts::decide`]: on a moderated type by the workflow of the
+    /// item's type. A save goes on from the latest version, so from a draft that
+    /// waits. A draft beside published words is a version and nothing else: the
+    /// row, the references, the search index and the plugins keep to what
+    /// readers have. A write that says what is on the site, a removal or an
+    /// import, leaves a draft waiting on top of it, by writing it again.
+    ///
     /// Tells nobody: once the write is committed, the caller drops the menus
     /// and fires `tap_item_update` ([`Self::translation_written`],
     /// [`Self::translation_imported`]).
@@ -2885,18 +3062,6 @@ impl ItemService {
             fields: serde_json::Value,
             current_revision_id: Option<Uuid>,
         }
-        /// The translation there is, published or not.
-        #[derive(sqlx::FromRow)]
-        struct Before {
-            id: Uuid,
-            title: String,
-            fields: serde_json::Value,
-            status: i16,
-            created: i64,
-            changed: i64,
-            ai_generated: bool,
-            source_revision_id: Option<Uuid>,
-        }
         let held: Option<Held> = sqlx::query_as(
             "SELECT language, kind, type, title, fields, current_revision_id FROM item \
              WHERE id = $1 FOR NO KEY UPDATE",
@@ -2905,31 +3070,34 @@ impl ItemService {
         .fetch_optional(&mut *conn)
         .await
         .context("failed to hold the translated item")?;
-        let before: Option<Before> = sqlx::query_as(
-            "SELECT i.id, i.title, i.fields, i.status, i.created, i.changed, \
-                    COALESCE(r.ai_generated, FALSE) AS ai_generated, r.source_revision_id \
-             FROM item i LEFT JOIN item_revision r ON r.id = i.current_revision_id \
-             WHERE i.host_id = $1 AND i.language = $2 AND i.kind = 8 FOR UPDATE OF i",
-        )
-        .bind(write.item_id)
-        .bind(write.language)
-        .fetch_optional(&mut *conn)
-        .await
-        .context("failed to read the stored translation")?;
+        let stored =
+            translation_drafts::read_in_work(conn, write.item_id, write.language, true).await?;
         let nothing = TranslationWritten {
             made: false,
             translation: None,
             changed: false,
+            draft: false,
+            links: Vec::new(),
+            left_out: Vec::new(),
         };
-        let (title, sent, machine_draft, published) = match write.change {
+        let mut past = None;
+        let mut left_out = Vec::new();
+        let (title, sent, machine_draft) = match write.change {
             TranslationChange::Save {
                 title,
                 fields,
                 machine_draft,
-                published,
-            } => (title, fields, machine_draft, published),
-            TranslationChange::Remove => match &before {
-                Some(b) if b.status == 1 => (b.title.as_str(), &b.fields, None, false),
+            } => (title, fields, machine_draft),
+            TranslationChange::Past {
+                title,
+                fields,
+                status,
+            } => {
+                past = Some(status);
+                (title, fields, Some(false))
+            }
+            TranslationChange::Remove => match &stored {
+                Some(s) if s.is_published() => (s.row.title.as_str(), &s.row.fields, None),
                 _ => return Ok(nothing),
             },
         };
@@ -2938,29 +3106,89 @@ impl ItemService {
         let Some(held) = held else {
             return Ok(nothing);
         };
+        if let (Some(record), Some(stored)) = (write.record, &stored)
+            && stored.id != record.id
+        {
+            anyhow::bail!(
+                "item {} already has a translation into '{}', with the id {}: an item has one in \
+                 each language, so a record of it names that id",
+                write.item_id,
+                write.language,
+                stored.id
+            );
+        }
         let definitions =
             file_refs::load_item_field_definitions(conn, write.item_id, &held.item_type).await?;
-        let status = i16::from(published);
-        let mut fields = if removes {
-            sent.clone()
+        // A menu link has no state, as in its own saves, and neither has an old
+        // version from another site: it is read by its status.
+        let workflow = if held.original.kind == MENU_LINK_CODE || past.is_some() {
+            None
         } else {
-            let composed = translation::compose(
-                &definitions,
-                &held.fields,
-                before.as_ref().map(|b| &b.fields),
-                sent,
+            Self::load_workflow(conn, &held.item_type).await?
+        };
+        let waiting = stored.as_ref().and_then(|s| s.waiting.as_ref());
+        // What says what is on the site is about the row; a save goes on from
+        // the latest words.
+        let of_the_row = past.is_none() && (removes || matches!(write.asked, Asked::Record(..)));
+        let before = stored
+            .as_ref()
+            .map(|s| if of_the_row { &s.row } else { s.latest() });
+        write.seen.check(stored.as_ref(), workflow.as_ref())?;
+        let composed = (!removes).then(|| {
+            // An old version is what it was: it takes nothing over.
+            let from = before.filter(|_| past.is_none()).map(|b| &b.fields);
+            translation::compose(&definitions, &held.fields, from, sent)
+        });
+        // As a config import of an item: on a moderated type the draft's own
+        // state may have no way to what the record says.
+        if of_the_row
+            && matches!(write.asked, Asked::Record(..))
+            && let (Some(workflow), Some(draft)) = (&workflow, waiting)
+        {
+            anyhow::bail!(
+                "the {} translation of item {} has a draft waiting beside its published words, in \
+                 the state '{}': publish it, or save the published words again, before changing \
+                 the translation here",
+                write.language,
+                write.item_id,
+                translation_drafts::state_of(workflow, draft)
             );
-            if !composed.left_out.is_empty() {
+        }
+        let decided = match past {
+            // A version beside the row, as a draft is.
+            Some(status) => translation_drafts::Decided {
+                status,
+                state: None,
+                forward: true,
+            },
+            None => {
+                translation_drafts::decide(workflow.as_ref(), stored.as_ref(), write.asked, removes)
+                    .map_err(WriteDenied::from)?
+            }
+        };
+        let mut fields = if let Some(composed) = composed {
+            if past.is_some() {
+                left_out = composed.left_out;
+            } else if !composed.left_out.is_empty() {
+                if write.record.is_some() {
+                    return Err(translation::not_translated(
+                        &definitions,
+                        &composed.left_out,
+                    ));
+                }
                 info!(
                     item_id = %write.item_id, language = write.language, fields = ?composed.left_out,
                     "a translation was saved without the values of fields that are the same in every language"
                 );
             }
             composed.fields
+        } else {
+            sent.clone()
         };
-        if !removes && !write.copied {
+        let mut links = Vec::new();
+        if !removes && !write.is_copy() {
             // A first translation starts from the item's own values.
-            let was = before.as_ref().map_or(&held.fields, |b| &b.fields);
+            let was = before.map_or(&held.fields, |b| &b.fields);
             // A tile item's translated values are drawn as its own are, so they
             // are held to the same constraints and tile value checks (BG15 part
             // 13): a gather count past its bound, a text format that is not
@@ -2980,12 +3208,21 @@ impl ItemService {
                     return Err(super::InvalidFieldValues(errors).into());
                 }
             }
-            super::field_values::check_links(
+            // What a record names is looked up once every record is stored.
+            let later: HashSet<Uuid> = if write.record.is_some() {
+                super::field_values::link_targets(&fields, &definitions, Some(was))
+                    .into_iter()
+                    .map(|target| target.item)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            links = super::field_values::check_links(
                 conn,
                 &mut fields,
                 &definitions,
                 Some(was),
-                &Default::default(),
+                &later,
                 &unseen.media,
             )
             .await?;
@@ -2994,8 +3231,6 @@ impl ItemService {
                 return Err(super::InvalidFieldValues(refused).into());
             }
         }
-        let ai_generated =
-            machine_draft.unwrap_or_else(|| before.as_ref().is_some_and(|b| b.ai_generated));
         let now = write.at.unwrap_or_else(|| chrono::Utc::now().timestamp());
         let row = |created, changed| ItemTranslation {
             item_id: write.item_id,
@@ -3005,20 +3240,27 @@ impl ItemService {
             created,
             changed,
         };
-        let words_stay = before
-            .as_ref()
-            .is_some_and(|b| b.status == status && b.title == title && b.fields == fields);
+        let same_words = before.is_some_and(|b| b.title == title && b.fields == fields);
+        // Other words from a record are not the ones a machine drafted.
+        let ai_generated = machine_draft.unwrap_or_else(|| {
+            before.is_some_and(|b| b.ai_generated) && (write.record.is_none() || same_words)
+        });
+        // A record that got here says something else than what is there, if only a
+        // date, and says it in a version.
+        let words_stay = same_words
+            && write.record.is_none()
+            && before.is_some_and(|b| decided.is_state_of(b, workflow.as_ref()));
         let shown = match write.source {
             Source::Shown(shown) => Some(shown),
             Source::Current | Source::Version { .. } => None,
         };
         // A change its writer may not view is one they say nothing of.
-        let untold = match &before {
+        let untold = match before {
             Some(b) if !removes && !matches!(write.source, Source::Version { .. }) => {
                 Self::changed_unseen(
                     conn,
                     write.item_id,
-                    (b.source_revision_id, shown),
+                    (b.source, shown),
                     &held.fields,
                     &definitions,
                     &unseen.fields,
@@ -3027,7 +3269,7 @@ impl ItemService {
             }
             _ => false,
         };
-        let still_fits = match (&before, write.source) {
+        let still_fits = match (before, write.source) {
             // The one on the screen is still the current one: what the words are
             // said to fit is what they are over.
             (Some(b), Source::Shown(shown))
@@ -3036,11 +3278,11 @@ impl ItemService {
                     && b.ai_generated == ai_generated
                     && held.current_revision_id == Some(shown) =>
             {
-                b.source_revision_id != Some(shown)
+                b.source != Some(shown)
                     && Self::original_changed(
                         conn,
                         write.item_id,
-                        b.source_revision_id,
+                        b.source,
                         (&held.title, &held.fields),
                         &definitions,
                     )
@@ -3048,40 +3290,84 @@ impl ItemService {
             }
             _ => false,
         };
-        if let Some(b) = &before
+        if let (Some(stored), Some(b)) = (&stored, before)
             && words_stay
             && b.ai_generated == ai_generated
             && !still_fits
         {
             return Ok(TranslationWritten {
                 made: false,
-                translation: Some(row(b.created, b.changed)),
+                translation: Some(row(stored.created, stored.changed)),
                 changed: false,
+                draft: decided.status != 1,
+                links,
+                left_out,
             });
         }
         // Words that still fit are as old as they were.
-        let now = match &before {
-            Some(b) if still_fits => b.changed,
+        let now = match &stored {
+            Some(stored) if still_fits => stored.changed,
             _ => now,
         };
 
-        let id = before.as_ref().map_or_else(Uuid::now_v7, |b| b.id);
-        let created = before.as_ref().map_or(now, |b| b.created);
+        let id = stored.as_ref().map_or_else(Uuid::now_v7, |s| s.id);
+        if let (Some(_), None, Some(stored)) = (write.record, past, &stored)
+            && now < stored.changed
+        {
+            anyhow::bail!(
+                "translation {id} was last changed at {}, and the record's changed ({now}) is \
+                 earlier: a change cannot be dated before the current version",
+                stored.changed
+            );
+        }
+        let id = write.record.map_or(id, |r| r.id);
+        let created = match write.record {
+            Some(record) => record.created,
+            None => stored.as_ref().map_or(now, |s| s.created),
+        };
+        let said = write.record.and_then(|r| r.log);
         let log = match write.source {
-            _ if removes => "Removed from the site".to_string(),
-            Source::Version { version, .. } => format!("Reverted to revision {version}"),
-            _ if still_fits => "Checked against the original".to_string(),
-            _ if before.is_some() => "Saved".to_string(),
-            _ => "First saved".to_string(),
+            _ if past.is_some() || said.is_some() => said.map(str::to_string),
+            _ if removes => Some("Removed from the site".to_string()),
+            Source::Version { version, .. } => Some(format!("Reverted to revision {version}")),
+            _ if still_fits => Some("Checked against the original".to_string()),
+            _ if before.is_some() => Some("Saved".to_string()),
+            _ => Some("First saved".to_string()),
         };
         // What the version says it was made from, and whether that is taken as it
         // is: words that are taken off the site are the words they were.
         let (source, exactly) = match write.source {
-            _ if removes || untold => (before.as_ref().and_then(|b| b.source_revision_id), true),
+            _ if removes || untold => (before.and_then(|b| b.source), true),
+            // Not said of an old version is not known.
+            Source::Current if past.is_some() => (None, true),
+            // A record of other dates does not say that the words still fit.
+            Source::Current if write.record.is_some() && same_words => {
+                (before.and_then(|b| b.source), true)
+            }
             Source::Current => (None, false),
             Source::Shown(shown) => (Some(shown), false),
             Source::Version { source, .. } => (source, true),
         };
+        let given = write.record.and_then(|r| r.version);
+        let version = given.unwrap_or_else(Uuid::now_v7);
+        let at = match (write.record, &stored) {
+            _ if past.is_some() => {
+                translation_drafts::refuse_past(stored.as_ref(), version, now)?;
+                now
+            }
+            (Some(_), Some(stored)) => stored.date_after(version, now),
+            (Some(_), None) => now,
+            (None, stored) => {
+                let at = chrono::Utc::now().timestamp();
+                stored.as_ref().map_or(at, |s| s.date_after(version, at))
+            }
+        };
+        if given.is_some() && Self::has_version(conn, version).await? {
+            anyhow::bail!(
+                "revision {version} is already stored; a changed translation needs a new \
+                 revision_id, or none"
+            );
+        }
         // One statement: the item names its version, and the version its item.
         // `$1` is there already, or is made; its place is its original's, read
         // while that is held.
@@ -3094,38 +3380,45 @@ impl ItemService {
                  INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
                                    changed, promote, sticky, fields, stage_id, language, \
                                    item_group_id, tenant_id, host_id) \
-                 SELECT $1, $2, $11, $5, o.writer, $7, $8, $8, 0, 0, $6, o.stage_id, $4, $1, \
-                        o.tenant_id, o.id \
+                 SELECT $1, $2, $11, $5, COALESCE($19, o.writer), $7, $20, $8, 0, 0, $6, \
+                        o.stage_id, $4, $1, o.tenant_id, o.id \
                  FROM original o WHERE NOT $9), \
              saved AS ( \
                  UPDATE item SET current_revision_id = $2, title = $5, fields = $6, status = $7, \
-                        changed = $8 \
-                 WHERE $9 AND id = $1) \
+                        changed = $8, created = $20, author_id = COALESCE($19, author_id) \
+                 WHERE $9 AND NOT $18 AND id = $1) \
              INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log, \
-                                        tenant_id, retention_days, ai_generated, source_revision_id) \
-             SELECT $2, $1, o.writer, $5, $7, $6, $12, $13, o.tenant_id, o.retention_days, $14, \
+                                        tenant_id, retention_days, ai_generated, source_revision_id, \
+                                        moderation_state) \
+             SELECT $2, $1, o.writer, $5, $7, $6, $12, $13, o.tenant_id, \
+                    CASE WHEN $21 THEN NULL ELSE o.retention_days END, $14, \
                     CASE WHEN $16 THEN $15 \
                          ELSE COALESCE((SELECT v.id FROM item_revision v \
                                         WHERE v.id = $15 AND v.item_id = o.id), \
-                                       o.current_revision_id) END \
+                                       o.current_revision_id) END, $17 \
              FROM original o",
         )
         .bind(id)
-        .bind(Uuid::now_v7())
+        .bind(version)
         .bind(write.item_id)
         .bind(write.language)
         .bind(title)
         .bind(&fields)
-        .bind(status)
+        .bind(decided.status)
         .bind(now)
         .bind(before.is_some())
         .bind(write.author)
         .bind(crate::content::kind::TRANSLATION_KIND)
-        .bind(chrono::Utc::now().timestamp())
+        .bind(at)
         .bind(log)
         .bind(ai_generated)
         .bind(source)
         .bind(exactly)
+        .bind(&decided.state)
+        .bind(decided.forward)
+        .bind(write.record.map(|r| r.owner))
+        .bind(created)
+        .bind(past.is_some())
         .execute(&mut *conn)
         .await
         .context("failed to save item translation")?;
@@ -3133,13 +3426,28 @@ impl ItemService {
             anyhow::bail!("the translation of item {} was not stored", write.item_id);
         }
 
+        if past.is_some() {
+            // The files and items it names are not the translation's, as an item's
+            // past version's are not the item's.
+            return Ok(TranslationWritten {
+                made: true,
+                left_out,
+                ..nothing
+            });
+        }
+
+        if of_the_row && let Some(draft) = waiting.and_then(|w| w.version) {
+            // An id that a file gives can sort after any made here.
+            let at = at + i64::from(given.is_some());
+            Item::keep_waiting(conn, draft, at).await?;
+        }
         // The files and items the words name, by the original's fields.
         let named = |fields| super::references::Held::of(fields, &definitions);
-        if !named(&fields).is_empty()
-            || before
-                .as_ref()
-                .is_some_and(|b| !named(&b.fields).is_empty())
-        {
+        let adopts = !named(&fields).is_empty();
+        if adopts {
+            // Those of a draft beside published words too, or the cleanup of unused
+            // uploads takes them. The media item made for a file opens it to
+            // nobody: a reference does, and those are the row's.
             let refs = file_refs::extract_file_references(&fields, &definitions);
             let row = super::item_write::ItemRow {
                 id,
@@ -3147,16 +3455,51 @@ impl ItemService {
                 fields: &fields,
             };
             super::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None).await?;
+        }
+        if decided.forward {
+            return Ok(TranslationWritten {
+                made: true,
+                translation: Some(row(created, now)),
+                changed: false,
+                draft: true,
+                links,
+                left_out,
+            });
+        }
+
+        if adopts
+            || stored
+                .as_ref()
+                .is_some_and(|s| !named(&s.row.fields).is_empty())
+        {
             super::references::rewrite(conn, &[id], false).await?;
         }
         Self::queue_translated_page(conn, write.item_id).await?;
 
+        // Words nobody read, and nobody reads now, changed nothing on the site.
+        let changed = match &stored {
+            Some(s) if s.is_published() => {
+                decided.status != 1 || s.row.title != title || s.row.fields != fields
+            }
+            _ => decided.status == 1,
+        };
         Ok(TranslationWritten {
             made: true,
-            // Words nobody read, and nobody reads now, changed nothing on the site.
-            changed: !words_stay && (published || before.as_ref().is_some_and(|b| b.status == 1)),
+            changed,
+            draft: !changed && decided.status != 1,
             translation: (!removes).then(|| row(created, now)),
+            links,
+            left_out,
         })
+    }
+
+    /// Whether the version `id` is stored, of any item.
+    async fn has_version(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item_revision WHERE id = $1)")
+            .bind(id)
+            .fetch_one(conn)
+            .await
+            .context("failed to look up a version")
     }
 
     /// Queue the page of item `id` for the static search index: it holds the words
@@ -3242,7 +3585,9 @@ impl ItemService {
         write: &TranslationWrite<'_>,
         original: Option<&translation::Original>,
     ) -> Result<()> {
-        let TranslationChange::Save { title, fields, .. } = write.change else {
+        let (TranslationChange::Save { title, fields, .. }
+        | TranslationChange::Past { title, fields, .. }) = write.change
+        else {
             return Ok(());
         };
         let known: bool =
@@ -3254,7 +3599,9 @@ impl ItemService {
         match translation::refusal(original, known, write.language, title, fields) {
             // What a clone copies is stored, so only the database's own rules
             // are left to break: an empty title is one it takes.
-            Some(TranslationRefused::Title | TranslationRefused::Fields) if write.copied => Ok(()),
+            Some(TranslationRefused::Title | TranslationRefused::Fields) if write.is_copy() => {
+                Ok(())
+            }
             Some(refused) => Err(refused.into()),
             None => Ok(()),
         }
@@ -3263,12 +3610,12 @@ impl ItemService {
     /// Write a translation as `user` ([`Self::write_translation`]): the fields
     /// this user may not edit and the page builder layouts are decided first.
     /// Whether `user` may translate the item at all is the caller's to decide.
-    /// The translation as it is stored now, and whether a version was made.
+    /// The words as they are stored now, and what was made of them.
     pub(super) async fn store_translation(
         &self,
         write: TranslationWrite<'_>,
         user: &UserContext,
-    ) -> Result<(ItemTranslation, bool)> {
+    ) -> Result<(ItemTranslation, TranslationWritten)> {
         // Before a tap is asked about the fields.
         let mut conn = self.inner.pool.acquire().await?;
         let original: Option<translation::Original> =
@@ -3298,15 +3645,12 @@ impl ItemService {
             let mut conn = self.inner.pool.acquire().await?;
             let definitions =
                 file_refs::load_item_field_definitions(&mut conn, item.id, &item.item_type).await?;
-            // Removed words too: a field this user may not edit keeps its own.
-            let stored: Option<serde_json::Value> = sqlx::query_scalar(
-                "SELECT fields FROM item WHERE host_id = $1 AND language = $2 AND kind = 8",
-            )
-            .bind(item.id)
-            .bind(write.language)
-            .fetch_optional(&mut *conn)
-            .await
-            .context("failed to read the stored translation")?;
+            // A draft's words and removed ones too: a field this user may not
+            // edit keeps its own.
+            let stored =
+                translation_drafts::read_in_work(&mut conn, item.id, write.language, false)
+                    .await?
+                    .map(|words| words.latest().fields.clone());
             drop(conn);
             if stored.is_some() {
                 unseen.fields = self.unseen_words(&item, &definitions, user).await;
@@ -3356,7 +3700,7 @@ impl ItemService {
                 user,
             )
             .await?;
-            if !write.copied {
+            if !write.is_copy() {
                 let saved = gated.as_ref().unwrap_or(fields);
                 unseen.media = self
                     .unseen_new_media(
@@ -3393,6 +3737,7 @@ impl ItemService {
         crate::menu::invalidate_config_menus();
         let row = written
             .translation
+            .clone()
             .context("the saved translation was not stored")?;
         self.audit(
             "translate",
@@ -3401,7 +3746,7 @@ impl ItemService {
             serde_json::json!({ "language": row.language, "title": row.title }),
         )
         .await;
-        Ok((row, written.made))
+        Ok((row, written))
     }
 
     /// Create or replace an item's translation in one language, deciding the
@@ -3422,33 +3767,15 @@ impl ItemService {
                 title,
                 fields,
                 machine_draft: None,
-                published: true,
             },
-            copied: false,
+            asked: Asked::Save(moderation::Request::Unnamed, user),
+            seen: translation_drafts::Seen::Unsaid,
             at: None,
             author: Some(user.id),
             source: Source::Current,
+            record: None,
         };
         Ok(self.store_translation(write, user).await?.0)
-    }
-
-    /// The words of the `language` translation of `item_id` that was taken off
-    /// the site ([`Self::withdraw_translation`]), for the screen that can put it
-    /// back. `None` for one readers have, and for none.
-    pub async fn removed_translation(
-        &self,
-        item_id: Uuid,
-        language: &str,
-    ) -> Result<Option<ItemTranslation>> {
-        sqlx::query_as::<_, ItemTranslation>(
-            "SELECT host_id AS item_id, language, title, fields, created, changed FROM item \
-             WHERE host_id = $1 AND language = $2 AND kind = 8 AND status <> 1",
-        )
-        .bind(item_id)
-        .bind(language)
-        .fetch_optional(&self.inner.pool)
-        .await
-        .context("failed to load a removed translation")
     }
 
     /// Whether the `language` translation of `item_id` started from a machine
@@ -3474,24 +3801,30 @@ impl ItemService {
     ///
     /// Returns whether one was there to remove.
     pub async fn delete_translation(&self, item_id: Uuid, language: &str) -> Result<bool> {
-        self.remove_translation(item_id, language, None).await
+        let operator = UserContext::administrator(Uuid::nil(), Vec::new());
+        self.remove_translation(item_id, language, None, &operator)
+            .await
     }
 
-    /// [`Self::delete_translation`] by the account `author`.
+    /// [`Self::delete_translation`] by the account `author`, as `user` may do it
+    /// on a moderated type.
     async fn remove_translation(
         &self,
         item_id: Uuid,
         language: &str,
         author: Option<Uuid>,
+        user: &UserContext,
     ) -> Result<bool> {
         let write = TranslationWrite {
             item_id,
             language,
             change: TranslationChange::Remove,
-            copied: false,
+            asked: Asked::Save(moderation::Request::Status(0), user),
+            seen: translation_drafts::Seen::Unsaid,
             at: None,
             author,
             source: Source::Current,
+            record: None,
         };
         let mut tx = self.inner.pool.begin().await?;
         let removed = Self::write_translation(&mut tx, &write, &Unseen::default())
@@ -3527,19 +3860,6 @@ impl ItemService {
         .await
         .context("failed to list translations")?;
         Ok(rows)
-    }
-
-    /// The languages whose translation of `item_id` was removed from the site,
-    /// its words kept ([`Self::removed_translation`]), in order.
-    pub async fn removed_languages(&self, item_id: Uuid) -> Result<Vec<String>> {
-        sqlx::query_scalar(
-            "SELECT language FROM item \
-             WHERE host_id = $1 AND kind = 8 AND status = 0 ORDER BY language",
-        )
-        .bind(item_id)
-        .fetch_all(&self.inner.pool)
-        .await
-        .context("failed to list removed translations")
     }
 
     /// The translations of every item in `item_ids`, `(item_id, language,
@@ -3640,54 +3960,54 @@ impl ItemService {
         fields: &serde_json::Value,
         user: &UserContext,
     ) -> Result<ItemTranslation> {
-        self.translate_as(item_id, language, title, fields, (None, None), user)
-            .await
+        let save = TranslationSave {
+            title,
+            fields,
+            asked: moderation::Request::Unnamed,
+            machine_draft: None,
+            source: None,
+            seen: translation_drafts::Seen::Unsaid,
+        };
+        Ok(self.translate_with(item_id, language, save, user).await?.0)
     }
 
-    /// [`Self::translate`], saying whether the words started from a machine
-    /// draft (B319). A write that does not say leaves the mark as it is.
-    pub async fn translate_marked(
+    /// [`Self::translate`], saying what an editor's screen or a tool says besides
+    /// the words. Returns the words as stored and whether they are a draft.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::translate`], a move the workflow of a moderated type does not
+    /// give `user` ([`WriteDenied::Transition`]), and a draft they were not shown
+    /// ([`translation_drafts::DraftUnseen`]).
+    pub async fn translate_with(
         &self,
         item_id: Uuid,
         language: &str,
-        title: &str,
-        fields: &serde_json::Value,
-        machine_draft: bool,
-        source: Option<Uuid>,
+        save: TranslationSave<'_>,
         user: &UserContext,
-    ) -> Result<ItemTranslation> {
-        let mark = (Some(machine_draft), source);
-        self.translate_as(item_id, language, title, fields, mark, user)
-            .await
-    }
-
-    async fn translate_as(
-        &self,
-        item_id: Uuid,
-        language: &str,
-        title: &str,
-        fields: &serde_json::Value,
-        (machine_draft, source): (Option<bool>, Option<Uuid>),
-        user: &UserContext,
-    ) -> Result<ItemTranslation> {
+    ) -> Result<(ItemTranslation, bool)> {
         let item = self.translatable(item_id, user).await?;
         let write = TranslationWrite {
             item_id,
             language,
             change: TranslationChange::Save {
-                title,
-                fields,
-                machine_draft,
-                published: true,
+                title: save.title,
+                fields: save.fields,
+                machine_draft: save.machine_draft,
             },
-            copied: false,
+            asked: Asked::Save(save.asked, user),
+            seen: save.seen,
             at: None,
             author: Some(user.id),
-            source: source.map_or(Source::Current, Source::Shown),
+            source: save.source.map_or(Source::Current, Source::Shown),
+            record: None,
         };
-        let (row, _) = self.store_translation(write, user).await?;
-        self.translation_written(&item, user).await?;
-        Ok(row)
+        let (row, written) = self.store_translation(write, user).await?;
+        // Of a draft no plugin is told: nothing readers have is different.
+        if !written.draft {
+            self.translation_written(&item, user).await?;
+        }
+        Ok((row, written.draft))
     }
 
     /// Take `item_id`'s translation in `language` off the site as `user`, decided
@@ -3701,7 +4021,7 @@ impl ItemService {
     ) -> Result<bool> {
         let item = self.translatable(item_id, user).await?;
         let removed = self
-            .remove_translation(item_id, language, Some(user.id))
+            .remove_translation(item_id, language, Some(user.id), user)
             .await?;
         if removed {
             self.translation_written(&item, user).await?;

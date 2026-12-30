@@ -21,6 +21,8 @@ use trovato_kernel::config_storage::yaml::{import_changed_config, import_config}
 use trovato_kernel::config_storage::{
     ConfigEntity, ConfigStorage, DirectConfigStorage, PluginConfigSet,
 };
+use trovato_kernel::content::TranslationSave;
+use trovato_kernel::content::moderation::Request;
 use trovato_kernel::models::Item;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::state::AppState;
@@ -706,6 +708,18 @@ async fn a_clone_copies_translations_as_they_are() {
     assert_eq!(site.updates(copy.id).await.len(), 1, "told once");
 }
 
+/// A save that says whether its words started from a machine draft.
+fn marked<'a>(title: &'a str, fields: &'a Value, machine: bool) -> TranslationSave<'a> {
+    TranslationSave {
+        title,
+        fields,
+        asked: Request::Unnamed,
+        machine_draft: Some(machine),
+        source: None,
+        seen: trovato_kernel::content::translation_drafts::Seen::Unsaid,
+    }
+}
+
 /// The mark of a machine draft is written with the words, and a write that
 /// says nothing of it leaves it.
 #[tokio::test]
@@ -722,8 +736,9 @@ async fn a_machine_draft_is_marked_with_its_words() {
     let items = state.items();
     let admin = UserContext::administrator(Uuid::nil(), vec![]);
     assert!(!items.is_machine_draft(item, "it").await);
+    let none = json!({});
     items
-        .translate_marked(item, "it", "Casale", &json!({}), true, None, &admin)
+        .translate_with(item, "it", marked("Casale", &none, true), &admin)
         .await
         .unwrap();
     assert!(items.is_machine_draft(item, "it").await);
@@ -736,8 +751,73 @@ async fn a_machine_draft_is_marked_with_its_words() {
         "said nothing of it"
     );
     items
-        .translate_marked(item, "it", "Il casale", &json!({}), false, None, &admin)
+        .translate_with(item, "it", marked("Il casale", &none, false), &admin)
         .await
         .unwrap();
     assert!(!items.is_machine_draft(item, "it").await);
+}
+
+/// `trovato import` writes a language without a plugin hearing of it, as it
+/// writes an item, and on a site whose default stage is not Live only onto an
+/// item of that stage: words in a stage are not imported.
+#[tokio::test]
+async fn an_imported_language_tells_no_plugin_and_goes_on_no_stage() {
+    let site = Site::new("door_records").await;
+    let state = AppState::new(&site.config()).await.unwrap();
+    let [live, staged, stage] = std::array::from_fn(|_| Uuid::now_v7());
+    let item = |id: Uuid| {
+        json!({"type": "item", "id": id, "item_type": "page", "title": "Farmhouse",
+               "author_id": Uuid::nil(), "created": 1_500_000_000, "changed": 1_500_000_000,
+               "language": "en"})
+    };
+    let words = |of: Uuid| {
+        json!({"type": "translation", "id": Uuid::now_v7(), "item_id": of, "language": "it",
+               "title": "Casale", "author_id": Uuid::nil(), "created": 1_500_000_000,
+               "changed": 1_500_000_000})
+    };
+    let import = async |lines: &[Value]| {
+        let file: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        trovato_kernel::import::import(&state, file.as_bytes(), false).await
+    };
+    let before = words(live);
+    let report = import(&[item(live), before.clone()])
+        .await
+        .expect("imports");
+    assert_eq!(report.changes(), 2);
+    assert_eq!(site.words(live).await.len(), 1);
+    let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tiw_log")
+        .fetch_one(site.pool())
+        .await
+        .unwrap();
+    assert_eq!(told, 0);
+
+    for sql in [
+        "INSERT INTO category_tag (id, category_id, label, weight, created, changed) \
+         VALUES ($1, 'stages', 'Incoming', 0, 0, 0)",
+        "UPDATE stage_config SET is_default = FALSE WHERE $1 IS NOT NULL",
+        "INSERT INTO stage_config (tag_id, machine_name, visibility, is_default) \
+         VALUES ($1, 'incoming', 'internal', TRUE)",
+    ] {
+        sqlx::query(sql)
+            .bind(stage)
+            .execute(site.pool())
+            .await
+            .unwrap();
+    }
+    // What is there already is asked nothing.
+    let again = import(&[before]).await.expect("the same words");
+    assert_eq!(again.changes(), 0);
+    let mut french = words(live);
+    french["language"] = json!("fr");
+    let refused = import(&[french]).await.expect_err("on no stage");
+    assert!(format!("{refused:#}").contains("stage"), "{refused:#}");
+    import(&[item(staged), words(staged)])
+        .await
+        .expect("beside its item");
+    let on: Vec<Uuid> = sqlx::query_scalar("SELECT stage_id FROM item WHERE host_id = $1")
+        .bind(staged)
+        .fetch_all(site.pool())
+        .await
+        .unwrap();
+    assert_eq!(on, [stage]);
 }
