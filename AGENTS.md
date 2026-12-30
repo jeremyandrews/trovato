@@ -88,6 +88,11 @@ declare a tool for just that action in the domain's file under
 the worked example is `admin_field_access::save` and its tool
 `field_access_set` in `crates/kernel/src/tools/content_type_ops.rs`.
 
+Import `get`, `post` and `Erase` from `crate::routes::routing`, not axum, and erase a
+chained handler: `get(list).post(save.erased())`. It is what keeps the kernel
+quick to compile
+([docs/testing-ci.md](docs/testing-ci.md#what-the-kernel-library-costs-to-compile)).
+
 `tools_coverage_test` fails on a state changing handler that is neither on the
 invoker nor on the reviewed allowlist (`ROUTES_ALLOWED`, only for handlers that
 change no site data). `crates/kernel/tests/tools_coverage_pending.txt` lists

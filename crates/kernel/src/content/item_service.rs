@@ -6604,7 +6604,7 @@ impl ItemService {
         crate::shallow::shallow(self.search_plugin_correction_boxed(rows, viewer))
     }
 
-    /// [`search_plugin_correction`]'s body, boxed by it (`crate::shallow`).
+    /// `search_plugin_correction`'s body, boxed by it (`crate::shallow`).
     async fn search_plugin_correction_boxed(
         &self,
         rows: Vec<crate::search::RegionRow>,

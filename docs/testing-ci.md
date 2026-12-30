@@ -513,6 +513,109 @@ volume and 87 GB free before anything was deleted. It still starts the
 reclaim of the preinstalled toolchains in the background, waits for it only
 on a runner with under 40 GB free, and prints the free space at the end.
 
+### What the kernel library costs to compile
+
+Every bundle links the kernel library, so nothing of the integration tests
+compiles until rustc has finished its front end over `trovato-kernel`, and
+that front end runs on one core. On 2026-12-29 it was about 60% of the build
+on the self hosted runner, whose other cores waited for it. In the week before,
+it had grown from 402 to 456 s and the whole build from 639 to 773 s, on a
+machine with nothing else to do; the kernel's source had grown by the same
+fifth. A job that shares the machine with another run's took 743 s, then
+1022 s, and more of them shared it. (Medians over 704 builds, 2026-12-22 to
+2026-12-30.) No slot had gone cold and nothing was built twice.
+
+**What the time was.** Over half the front end was one question, asked again
+and again: is this future `Send`? A route needs its handler's future to be,
+and rustc answers by walking the future's type: every `async fn` it awaits,
+and theirs, down to the database driver. While it collects what to generate
+code for it asks this about twenty times for each route, once for every layer
+axum wraps around a handler, and keeps no answer between them. With about 550
+routes that all load a session, check a permission and render a page, that is
+the same deep tree thousands of times over. On a Mac, 139 of 242 s; type and
+borrow checking, which grow with the source alone, were 70.
+
+**What ends it.** A type that says it is `Send` is not walked:
+
+- `routes::routing::{get, post}` stand in for axum's. They erase the type of the
+  handler before axum's layers see it, so those are compiled once and not for
+  each route. A chained method is axum's own, so its handler is erased where it
+  is named: `get(list).post(save.erased())`. A new route is written the same way;
+  without it the route works too, and costs more.
+- `crate::shallow::shallow` boxes the future of a function that many routes
+  reach and that reaches far itself (rendering an admin page, checking a
+  permission, saving an item). Each is a short `async fn` around
+  `<name>_boxed`.
+- A method of an `#[async_trait]` impl whose `self` holds the services has the
+  form the macro would give it, with no `async` block of its own
+  (`DirectConfigStorage::save`). The lifetimes of such a method carry bounds, and
+  rustc keeps no answer between two of those: each walked every service again,
+  up to two seconds for each of eight methods.
+- The test fixture's `run_test` asks for no `Send` at all: it only blocks on
+  the future. Half of a bundle's front end was that proof, for each test.
+
+| rustc over the kernel library, on a Mac | Time |
+|---|---|
+| before | 242 s |
+| the functions boxed | 159 s |
+| the routes erased | 180 s |
+| both | 142 s |
+| and the chained handlers and the trait methods | 116 s |
+
+**When it is slow again.** Build the integration tests over
+`WARN_OVER_SECONDS` (ci.yml) and the step warns and names its slowest parts,
+from Cargo's own timing report; it never fails. The library's time "before its
+dependents start" is the front end. To see inside it, on a nightly toolchain or
+with `RUSTC_BOOTSTRAP=1`, for a measurement only:
+
+```sh
+cargo rustc -p trovato-kernel --lib -- -Ztime-passes
+cargo rustc -p trovato-kernel --lib -- -Zself-profile=/some/dir -Zself-profile-events=default,args
+```
+
+`monomorphization_collector_graph_walk` far above `type_check_crate` is this
+problem again. In the profile (read with `summarize` from rust-lang/measureme)
+the `codegen_select_candidate` and `normalize_canonicalized_projection` keys
+name the futures it goes through: box the deep one most of them share.
+
+**Measured and not used:** rustc's parallel front end (`-Zthreads=8`: 242 to
+124 s on the old code) needs an unstable flag, so a compiler that CI would
+otherwise not run; it is worth another look when it is stable. A faster linker
+has nothing to win, since linking is a second or two of a bundle's build.
+Splitting the kernel into crates would let its parts compile side by side, and
+is a change to the kernel's design, not to CI.
+
+### The hand over
+
+Build tests packs its binaries, the manifest and the plugins into one zstd
+tarball, and every shard waits for the upload. The self hosted runner uploads at
+about 6 MB/s, so 60 MB is ten seconds of every shard's wait. One build, 4.5 GB
+unpacked, on the self hosted runner (8 cores) and on GitHub's (4):
+
+| `zstd -T0` | Artifact | Self hosted | GitHub's |
+|---|---|---|---|
+| `-3`, before | 815 MB | 5 to 9 s | 8 s |
+| `-9` | 715 MB | 29 to 31 s | 33 s |
+| `-3 --long=31` | 590 MB | 53 to 58 s | 11 s |
+| `-3 --long=31`, a table of 8 MB (used) | 668 MB | 8 to 9 s | 9 s |
+| `-6 --long=31`, a table of 8 MB | 616 MB | 20 to 27 s | not measured |
+
+`--long=31` gives zstd a window of 2 GB. Each of the four bundles holds a copy of
+the kernel, some 900 MB apart, which the usual window of a few MB never sees.
+Finding the copies takes a table of what was seen, and the self hosted runner's
+memory is slow at 128 MB of it, zstd's own choice; with 8 MB
+(`ldmHashLog=20,ldmHashRateLog=11`) the smaller file is free. Whoever unpacks must
+allow the same window (`zstd -d --long=31`) and may use that much memory while it
+does; `scripts/ci-scripts-test.sh` fails when a workflow forgets it.
+
+Not used: **stripping the symbol tables**, another tenth off the size. With line
+tables only, the symbol table is what names most functions, and a failed test's
+backtrace on a shard would print `<unknown>` for them.
+
+Nor **one artifact for each bundle**, or uploading a bundle as it finishes. Every shard has targets in every bundle, so each would fetch all
+four, and the four finish within seconds of each other. Tying bundles to
+shards would make what is built depend on how the tests are shared out.
+
 ### Build tests on the self hosted runner
 
 Build tests is the critical path: every Test and Coverage shard and the
