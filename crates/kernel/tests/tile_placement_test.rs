@@ -1553,7 +1553,16 @@ fn each_write_is_in_the_audit_log() {
         common::ensure_plugin_tables(app, "trovato_audit_log");
         let site = own_site("bg15o-audit").await;
         let made = tile(&site, "Audited", "<p>x</p>").await;
-        let user = placer();
+        // The site's own account: another's is the network's, whose name a
+        // site's row does not have (`site_audit_test`).
+        let owner = sqlx::query_scalar(
+            "SELECT id FROM users WHERE tenant_id = $1 AND service_kind IS NULL",
+        )
+        .bind(site.tenant)
+        .fetch_one(&app.db)
+        .await
+        .expect("the site's owner");
+        let user = UserContext::authenticated(owner, vec!["administer site tiles".to_string()]);
         // The audit log is on for this service alone: on for the app, every other
         // test of this process would write to it and leave its rows there.
         let service = TilePlacementService::new(

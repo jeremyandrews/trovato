@@ -679,19 +679,24 @@ fn the_migration_reaches_every_sites_owner() {
             .await
             .expect("a site made before the upgrade");
         let mut made = Vec::new();
-        for (tenant, local) in [
-            (site, "owner"),
-            (site, "author"),
-            (DEFAULT_TENANT_ID, "owner"),
+        // The label is the site's to change, the machine name is not: an owner
+        // role under another label is one, and a role labelled so is not.
+        for (tenant, machine, local) in [
+            (site, "owner", "Chief"),
+            (site, "desk", "owner"),
+            (site, "author", "author"),
+            (DEFAULT_TENANT_ID, "owner", "owner"),
         ] {
             let id = Uuid::now_v7();
             sqlx::query(
-                "INSERT INTO roles (id, name, tenant_id, local_name) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO roles (id, name, tenant_id, local_name, machine_name) \
+                 VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(id)
             .bind(format!("bg57s26-{local}-{}", id.simple()))
             .bind(tenant)
             .bind(local)
+            .bind(machine)
             .execute(&mut *tx)
             .await
             .expect("a role");

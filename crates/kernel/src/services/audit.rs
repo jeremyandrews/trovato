@@ -44,9 +44,9 @@ pub const NETWORK_ADMINISTRATOR: &str = "Network administrator";
 /// address it came from, as it came, and `$5` whether it acted from outside the
 /// site (the network's own screens, the command line).
 ///
-/// An account acts as the network when it is not the site's own and no service
-/// account, one that is gone included: a name nobody can vouch for is not
-/// shown. On the main site nothing is asked of `users`.
+/// An account acts as the network when it is not the site's own, one that is
+/// gone included: a name nobody can vouch for is not shown. Each site has its
+/// own `system` account, so what the site does by itself is its own. On the main site nothing is asked of `users`.
 macro_rules! acting {
     () => {
         "WITH acting AS MATERIALIZED ( \
@@ -54,7 +54,7 @@ macro_rules! acting {
               AND ($5::bool OR ($3::uuid IS NOT NULL \
                    AND $3::uuid <> '00000000-0000-0000-0000-000000000000'::uuid \
                    AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = $3::uuid \
-                        AND (u.tenant_id = $2::uuid OR u.service_kind IS NOT NULL)))) AS network \
+                        AND u.tenant_id = $2::uuid))) AS network \
          ), person AS MATERIALIZED ( \
            SELECT a.network, ARRAY[$3::text, $4::text, u.name::text, u.mail::text, \
                                    u.display_name::text] AS words \

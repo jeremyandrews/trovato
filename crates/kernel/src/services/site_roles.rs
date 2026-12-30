@@ -1866,6 +1866,9 @@ mod tests {
                     // Granted to existing sites' owners by BG79's migration,
                     // which `tests/site_main_menu_test.rs` runs.
                     .filter(|p| **p != crate::services::site_menu::ADMINISTER_SITE_MENUS)
+                    // Granted to existing sites' owners by BG57s26's migration,
+                    // which `tests/site_audit_test.rs` runs.
+                    .filter(|p| **p != crate::models::role::VIEW_SITE_AUDIT_TRAIL)
                     .map(|p| ((*role).to_string(), (*p).to_string()))
             })
             .collect();
@@ -1892,6 +1895,7 @@ mod tests {
             crate::services::site_settings::ADMINISTER_SITE_SETTINGS,
             crate::services::tile_edit::ADMINISTER_SITE_TILES,
             crate::services::site_menu::ADMINISTER_SITE_MENUS,
+            crate::models::role::VIEW_SITE_AUDIT_TRAIL,
         ] {
             for (role, permissions) in SEEDED_ROLES {
                 assert_eq!(permissions.contains(&own), *role == OWNER, "{role} {own}");
