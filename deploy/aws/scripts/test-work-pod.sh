@@ -17,6 +17,9 @@ bad() { echo "FAIL $1"; FAILS=$((FAILS + 1)); [[ ! -f "$WORK/log" ]] || sed 's/^
 
 mkdir -p "$WORK/bin" "$WORK/image" "$WORK/state/pods"
 export STATE="$WORK/state" FAKE_ROOT="$WORK/image" TMPDIR="$WORK"
+: >"$STATE/deleted"
+: >"$STATE/kubectl.log"
+: >"$STATE/created.json"
 
 # The committed manifests as the API server returns them (JSON), read with a
 # converter for the block style they are written in: Perl and its core JSON::PP
@@ -173,7 +176,7 @@ fi
 
 # 5. The pod itself: the Deployment's pod, but no server.
 : >"$STATE/kubectl.log"
-wp network run version
+wp network run version || bad "a run of the pod to look at"
 pod="$STATE/created.json"
 # For scripts/ci-infra-check.sh, which runs the manifest checks on it.
 [[ -z "${WORK_POD_MANIFEST:-}" ]] || cp "$pod" "$WORK_POD_MANIFEST"

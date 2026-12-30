@@ -20,6 +20,8 @@ bad() { echo "FAIL $1"; FAILS=$((FAILS + 1)); [[ ! -f "$WORK/log" ]] || sed 's/^
 
 mkdir -p "$WORK/bin" "$WORK/server" "$WORK/state/users" "$WORK/state/pods" "$WORK/checkout"
 export STATE="$WORK/state" FAKE_ROOT="$WORK/server" TMPDIR="$WORK"
+: >"$STATE/imports"
+: >"$STATE/kubectl.log"
 
 # The fake kubectl: a Deployment (or NotFound), the work pods work-pod.sh
 # makes and removes, a server pod for a listing, and `exec` runs what follows
@@ -150,7 +152,7 @@ else bad "an exec did not name a work pod"; fi
 if ! grep -qE 'get pods|trovato-abc|deploy/trovato' "$STATE/kubectl.log"; then
     ok "no server pod is listed or named"
 else bad "a server pod was used: $(grep -E 'get pods|trovato-abc|deploy/trovato' "$STATE/kubectl.log" | head -1)"; fi
-runs="$(grep -c ' create -f -' "$STATE/kubectl.log")"
+runs="$(grep -c ' create -f -' "$STATE/kubectl.log" || true)"
 if [[ "$runs" -gt 0 && -z "$(ls "$STATE/pods")" && "$(grep -c ' delete pod trovato-work-' "$STATE/kubectl.log")" == "$runs" ]]; then
     ok "each run made one work pod and removed it, on a failure too ($runs runs)"
 else bad "work pods left or not removed: $(ls "$STATE/pods")"; fi
