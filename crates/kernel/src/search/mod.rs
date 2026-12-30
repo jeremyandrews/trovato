@@ -356,10 +356,14 @@ impl SearchVisibility {
         {
             // A governed row is decided by the group rule alone and an
             // ungoverned one by the site rule alone, as the item check
-            // decides them. Its content part: no searched row is media (the
-            // media kind is not searchable).
+            // decides them. Its content part, and content alone beside the
+            // group rule, which names no kind: a media item has a vector, for
+            // the media library, and search returns none.
             let rule = match &self.group {
-                Some(group) => group.deciding_governed_rows(rule.content_sql()),
+                Some(group) => format!(
+                    "kind = 0 AND {}",
+                    group.deciding_governed_rows(rule.content_sql())
+                ),
                 None => format!("({})", rule.content_sql()),
             };
             return format!(
@@ -382,7 +386,7 @@ impl SearchVisibility {
         };
         format!(
             "search_vector @@ to_tsquery('english', $1) \
-             AND {} AND stage_id = ANY($2)",
+             AND kind = 0 AND {} AND stage_id = ANY($2)",
             group.with_site_rule(status)
         )
     }
@@ -1491,7 +1495,7 @@ mod tests {
         assert_eq!(
             v.predicate(),
             "search_vector @@ to_tsquery('english', $1) \
-             AND ((status = 1) AND FALSE) AND stage_id = ANY($2)"
+             AND kind = 0 AND ((status = 1) AND FALSE) AND stage_id = ANY($2)"
         );
     }
 

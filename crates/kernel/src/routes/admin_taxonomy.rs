@@ -4,9 +4,9 @@
 //! (`routes::admin_form`): the category form, the tag form, and the
 //! confirmations that delete a category or a tag.
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form as PostedBody, Router};
 use tower_sessions::Session;
 
@@ -1555,27 +1555,27 @@ pub fn router() -> Router<AppState> {
         .route("/admin/structure/categories", get(list_categories))
         .route(
             "/admin/structure/categories/add",
-            get(add_category_form).post(add_category_submit),
+            get(add_category_form).post(add_category_submit.erased()),
         )
         .route(
             "/admin/structure/categories/{id}/edit",
-            get(edit_category_form).post(edit_category_submit),
+            get(edit_category_form).post(edit_category_submit.erased()),
         )
         .route(
             "/admin/structure/categories/{id}/delete",
-            get(delete_category_form).post(delete_category),
+            get(delete_category_form).post(delete_category.erased()),
         )
         .route("/admin/structure/categories/{id}/tags", get(list_tags))
         .route(
             "/admin/structure/categories/{id}/tags/add",
-            get(add_tag_form).post(add_tag_submit),
+            get(add_tag_form).post(add_tag_submit.erased()),
         )
         .route(
             "/admin/structure/tags/{id}/edit",
-            get(edit_tag_form).post(edit_tag_submit),
+            get(edit_tag_form).post(edit_tag_submit.erased()),
         )
         .route(
             "/admin/structure/tags/{id}/delete",
-            get(delete_tag_form).post(delete_tag),
+            get(delete_tag_form).post(delete_tag.erased()),
         )
 }

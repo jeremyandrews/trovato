@@ -5,9 +5,9 @@
 //! `administer access rules`; every form goes through `FormService`.
 
 use super::flash;
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
@@ -34,15 +34,21 @@ const DELETE_FORM_ID: &str = "access_rule_delete_form";
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(BASE, get(list_rules))
-        .route(&format!("{BASE}/check"), axum::routing::post(check_submit))
-        .route(&format!("{BASE}/add"), get(add_form).post(add_submit))
+        .route(
+            &format!("{BASE}/check"),
+            crate::routes::routing::post(check_submit),
+        )
+        .route(
+            &format!("{BASE}/add"),
+            get(add_form).post(add_submit.erased()),
+        )
         .route(
             &format!("{BASE}/{{id}}/edit"),
-            get(edit_form).post(edit_submit),
+            get(edit_form).post(edit_submit.erased()),
         )
         .route(
             &format!("{BASE}/{{id}}/delete"),
-            get(delete_form).post(delete_submit),
+            get(delete_form).post(delete_submit.erased()),
         )
 }
 

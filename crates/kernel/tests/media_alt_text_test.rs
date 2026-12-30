@@ -269,7 +269,9 @@ fn the_media_library_flags_images_missing_alt_text() {
 
         let page = app
             .request_with_cookies(
-                Request::get("/admin/media").body(Body::empty()).unwrap(),
+                Request::get("/admin/content/media")
+                    .body(Body::empty())
+                    .unwrap(),
                 &cookies,
             )
             .await;
@@ -285,7 +287,9 @@ fn the_media_library_flags_images_missing_alt_text() {
 
         let page = app
             .request_with_cookies(
-                Request::get("/admin/media").body(Body::empty()).unwrap(),
+                Request::get("/admin/content/media")
+                    .body(Body::empty())
+                    .unwrap(),
                 &cookies,
             )
             .await;

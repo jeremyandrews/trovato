@@ -17,9 +17,9 @@ use super::flash;
 use crate::redis_conn::BoundedRedis;
 use std::collections::HashMap;
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
@@ -54,14 +54,17 @@ const LEVELS: &[&str] = &["error", "warn", "info"];
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/admin/reports/cron", get(cron_report).post(run_cron_now))
+        .route(
+            "/admin/reports/cron",
+            get(cron_report).post(run_cron_now.erased()),
+        )
         .route(
             "/admin/reports/cron/scheduler",
-            axum::routing::post(save_scheduler_settings),
+            crate::routes::routing::post(save_scheduler_settings),
         )
         .route(
             "/admin/reports/cron/queue-runner",
-            axum::routing::post(save_queue_runner_settings),
+            crate::routes::routing::post(save_queue_runner_settings),
         )
         .route("/admin/reports/status", get(status_report))
         .route("/admin/reports/log", get(log_report))
@@ -70,7 +73,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/reports/page-not-found", get(page_not_found_report))
         .route(
             "/admin/reports/page-not-found/settings",
-            get(page_not_found_settings_form).post(save_page_not_found_settings),
+            get(page_not_found_settings_form).post(save_page_not_found_settings.erased()),
         )
 }
 

@@ -2,12 +2,12 @@
 //! (`routes::theme_sheet`) and the provider event intake (`routes::inbound`),
 //! mounted with it.
 
+use crate::routes::routing::get;
 use axum::{
     Router,
     body::Body,
     extract::{Path, RawQuery, State},
     http::{HeaderMap, HeaderValue, Response, StatusCode, header},
-    routing::get,
 };
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;

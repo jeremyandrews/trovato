@@ -162,7 +162,7 @@ impl ItemType {
         let read = |row: &Self| {
             let mut settings = row.settings.clone();
             crate::content::declared::strip_type_settings(&mut settings);
-            ["fields", "search", "has_page"].map(|key| settings.get(key).cloned())
+            ["fields", "search", "has_page", "media"].map(|key| settings.get(key).cloned())
         };
         self.kind == other.kind && read(self) == read(other)
     }
@@ -1240,6 +1240,27 @@ mod tests {
         assert!(shipped.same_definition(&copy));
         copy.label = "Our page".into();
         assert!(!shipped.same_definition(&copy));
+    }
+
+    /// A media item is found by the name of the file its source field holds, so
+    /// a type with another source field needs its vectors built again; one with
+    /// another label does not.
+    #[test]
+    fn another_source_field_is_another_search_vector() {
+        let of = |label: &str, source: &str| ItemType {
+            type_name: "image".into(),
+            label: label.into(),
+            description: None,
+            has_title: true,
+            title_label: None,
+            plugin: "core".into(),
+            settings: serde_json::json!({
+                "fields": [], "media": { "source": "image", "source_field": source },
+            }),
+            kind: "media".into(),
+        };
+        assert!(of("Image", "file").indexed_as(&of("Picture", "file")));
+        assert!(!of("Image", "file").indexed_as(&of("Image", "scan")));
     }
 
     #[test]

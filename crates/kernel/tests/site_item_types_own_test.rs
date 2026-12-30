@@ -1783,6 +1783,58 @@ fn a_replaced_type_builds_the_search_again() {
     });
 }
 
+/// The words the media library finds a media item by are those its own site's
+/// type lets anyone read, and the name of a file of that site.
+#[test]
+fn a_media_items_words_follow_its_own_sites_type() {
+    run_test(async {
+        let limited = seed_site("s5media").await;
+        let open = seed_site("s5media2").await;
+        let name = type_name("scan");
+        let settings = |hidden: bool| {
+            let mut alt = text_field("alt", "Alternative text");
+            if hidden {
+                alt["settings"] = json!({ "access": { "view": true, "edit": true } });
+            }
+            json!({
+                "fields": [file_field("file"), alt],
+                "media": { "source": "document", "source_field": "file" },
+            })
+        };
+        shipped(&app().db, &name, "Scan", "media", settings(false)).await;
+        sqlx::query(
+            "INSERT INTO site_item_type (tenant_id, type, label, plugin, settings, kind) 
+             VALUES ($1, $2, 'Our scan', 'trovato_probe', $3, 'media')",
+        )
+        .bind(limited.tenant)
+        .bind(&name)
+        .bind(settings(true))
+        .execute(&app().db)
+        .await
+        .expect("the site's own type");
+        let (file, _) = upload(&limited, limited.owner, "rhubarb.txt").await;
+        let words = async |site: &Site| -> String {
+            sqlx::query_scalar("SELECT item_search_vector($1, $2, 'Barn', $3, $4)::text")
+                .bind(Uuid::now_v7())
+                .bind(&name)
+                .bind(json!({ "file": file.to_string(), "alt": "gooseberry" }))
+                .bind(site.tenant)
+                .fetch_one(&app().db)
+                .await
+                .expect("the vector")
+        };
+        let own = words(&limited).await;
+        assert!(own.contains("barn") && own.contains("rhubarb"), "{own}");
+        assert!(!own.contains("gooseberri"), "limited on its site: {own}");
+        let shipped = words(&open).await;
+        assert!(shipped.contains("gooseberri"), "open there: {shipped}");
+        assert!(
+            !shipped.contains("rhubarb"),
+            "another site's file: {shipped}"
+        );
+    });
+}
+
 /// A config import on the network that changes another site's item judges it by
 /// that site's type.
 #[test]

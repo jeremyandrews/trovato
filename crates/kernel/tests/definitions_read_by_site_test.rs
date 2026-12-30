@@ -41,7 +41,7 @@ const KINDS: &[Kind] = &[Kind {
               for every type a site reads select from `item_types_of(tenant)`. In Rust use \
               `ItemType::find_by_type`, `ItemType::list` or the registry (`content_types()`), \
               and change a type through `ItemType::open_for_write`.",
-    since: "20270102030608",
+    since: "20270102074703",
     allowed: &[
         (
             "crates/kernel/src/models/item_type.rs",
@@ -97,6 +97,11 @@ const KINDS: &[Kind] = &[Kind {
             "crates/kernel/src/host/sql_scope_tests.rs",
             3,
             "the statements the host rewrites to the site's own types",
+        ),
+        (
+            "crates/kernel-test-common/src/shared_type.rs",
+            1,
+            "the row of a content type several tests share, which a test makes as shipped",
         ),
         (
             "crates/kernel-test-common/src/lib.rs",

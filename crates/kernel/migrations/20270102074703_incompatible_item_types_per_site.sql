@@ -634,8 +634,9 @@ CREATE TRIGGER search_weights_go_with_the_last_type AFTER DELETE ON site_item_ty
 -- The search vector of an item, by the settings its own site's type has. The
 -- caller names the site where it has the row at hand; without it the item's own
 -- is read, and an item not stored yet is the main site's.
+-- Otherwise as 20270102050213_media_library_words.sql has it, which this replaces.
 DROP FUNCTION item_search_vector(UUID, TEXT, TEXT, JSONB);
-CREATE FUNCTION item_search_vector(p_id UUID, p_type TEXT, p_title TEXT, p_fields JSONB,
+CREATE OR REPLACE FUNCTION item_search_vector(p_id UUID, p_type TEXT, p_title TEXT, p_fields JSONB,
                                    p_tenant UUID DEFAULT NULL)
 RETURNS tsvector
 LANGUAGE plpgsql STABLE SET enable_seqscan TO 'off' AS $$
@@ -649,13 +650,87 @@ DECLARE
     item_comment_mode TEXT;
     type_settings JSONB;
     kind_searchable BOOLEAN;
+    kind_name TEXT;
+    source_name TEXT;
 BEGIN
     IF site IS NULL THEN
         SELECT tenant_id INTO site FROM item WHERE id = p_id;
     END IF;
-    SELECT it.settings, k.searchable INTO type_settings, kind_searchable
+    SELECT it.settings, k.searchable, k.name INTO type_settings, kind_searchable, kind_name
     FROM item_type_of(site, p_type) it
     LEFT JOIN item_kind k ON k.name = it.kind;
+    -- A media item: its name, alternative text, caption and file name, under
+    -- the names the default types and the old type `media` give them.
+    IF kind_name = 'media' THEN
+        vector := setweight(to_tsvector('english', COALESCE(p_title, '')), 'A');
+        FOR field IN
+            SELECT words.field_name, words.weight
+            FROM (VALUES ('alt', 'B'), ('field_alt_text', 'B'),
+                         ('caption', 'C'), ('field_caption', 'C')) AS words(field_name, weight)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(type_settings->'fields') = 'array'
+                         THEN type_settings->'fields' ELSE '[]'::jsonb END) AS def
+                WHERE def->>'field_name' = words.field_name
+                  -- Limited as the kernel reads it; see `limited` below.
+                  AND jsonb_typeof(def->'settings'->'access') = 'object'
+                  AND ((def->'settings'->'access') - 'view'::text - 'edit'::text) = '{}'::jsonb
+                  AND def->'settings'->'access'->'view' = 'true'::jsonb
+                  AND COALESCE(jsonb_typeof(def->'settings'->'access'->'edit') = 'boolean', true))
+        LOOP
+            field_value := COALESCE(
+                p_fields->field.field_name->>'value',
+                CASE WHEN jsonb_typeof(p_fields->field.field_name) = 'string'
+                     THEN p_fields->>field.field_name END
+            );
+            IF field_value IS NOT NULL AND field_value <> '' THEN
+                vector := vector || setweight(
+                    to_tsvector('english', regexp_replace(field_value, '<[^>]*>', ' ', 'g')),
+                    field.weight::"char"
+                );
+            END IF;
+        END LOOP;
+        -- The source field holds a file's id: a string, or a list of them, each
+        -- trimmed, the first that is an id taken, as the kernel reads a File
+        -- field (content::file_refs). A value of any other shape (a remote
+        -- video's address) names no file. The file is one of the item's site.
+        source_name := type_settings->'media'->>'source_field';
+        field_value := NULL;
+        IF source_name IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(type_settings->'fields') = 'array'
+                     THEN type_settings->'fields' ELSE '[]'::jsonb END) AS def
+            WHERE def->>'field_name' = source_name
+              AND jsonb_typeof(def->'settings'->'access') = 'object'
+              AND ((def->'settings'->'access') - 'view'::text - 'edit'::text) = '{}'::jsonb
+              AND def->'settings'->'access'->'view' = 'true'::jsonb
+              AND COALESCE(jsonb_typeof(def->'settings'->'access'->'edit') = 'boolean', true))
+        THEN
+            SELECT f.filename INTO field_value
+            FROM file_managed f
+            WHERE f.tenant_id = site
+              AND f.id = (
+                  SELECT s.v::uuid
+                  FROM (SELECT btrim(e.v #>> '{}', E' \t\r\n') AS v, e.n
+                        FROM jsonb_array_elements(
+                            CASE jsonb_typeof(p_fields->source_name)
+                                WHEN 'array' THEN p_fields->source_name
+                                WHEN 'string' THEN jsonb_build_array(p_fields->source_name)
+                                ELSE '[]'::jsonb END) WITH ORDINALITY AS e(v, n)
+                        WHERE jsonb_typeof(e.v) = 'string') s
+                  WHERE s.v ~* '^[0-9a-f]{8}-?([0-9a-f]{4}-?){3}[0-9a-f]{12}$'
+                  ORDER BY s.n
+                  LIMIT 1);
+        END IF;
+        IF field_value IS NOT NULL THEN
+            vector := vector || setweight(
+                to_tsvector('english', field_value || ' '
+                    || regexp_replace(field_value, '[^[:alnum:]]+', ' ', 'g')),
+                'D'
+            );
+        END IF;
+        RETURN vector;
+    END IF;
     -- Only the kinds marked searchable are searched (item kinds, BG11 part 5a).
     IF kind_searchable IS NOT NULL AND NOT kind_searchable THEN
         RETURN ''::tsvector;

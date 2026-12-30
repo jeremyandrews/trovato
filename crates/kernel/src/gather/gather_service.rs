@@ -1911,6 +1911,29 @@ impl GatherService {
         context: &QueryContext,
         scope: &RunScope<'_>,
     ) -> Result<GatherResult> {
+        crate::shallow::shallow(self.run_definition_boxed(
+            definition,
+            display,
+            page,
+            exposed_filters,
+            stage_ids,
+            context,
+            scope,
+        ))
+        .await
+    }
+
+    /// `run_definition`'s body, boxed by it (`crate::shallow`).
+    async fn run_definition_boxed(
+        &self,
+        definition: &QueryDefinition,
+        display: &QueryDisplay,
+        page: u32,
+        exposed_filters: HashMap<String, FilterValue>,
+        stage_ids: &[Uuid],
+        context: &QueryContext,
+        scope: &RunScope<'_>,
+    ) -> Result<GatherResult> {
         // The telemetry gather choke point: every `execute*` lands here.
         crate::telemetry::profile::count_gather();
         crate::edge_cache::tags::record_items();

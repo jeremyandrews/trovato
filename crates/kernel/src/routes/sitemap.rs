@@ -31,10 +31,10 @@ pub use super::sitemap_items::{
 #[doc(hidden)]
 pub use super::{sitemap_index::index_xml, sitemap_items::chunk_xml, sitemap_pages::pages_xml};
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 
 use crate::menu::MenuDefinition;
 use crate::models::SiteConfig;

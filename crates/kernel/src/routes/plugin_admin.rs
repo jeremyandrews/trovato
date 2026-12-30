@@ -15,9 +15,9 @@
 //! "Clear" checkbox removes it. See [`crate::settings_schema`].
 
 use super::flash;
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -584,7 +584,7 @@ pub fn router() -> Router<AppState> {
         .route("/admin/plugins/toggle", post(toggle_plugin))
         .route(
             "/admin/plugins/{name}/settings",
-            get(plugin_settings_form).post(plugin_settings_submit),
+            get(plugin_settings_form).post(plugin_settings_submit.erased()),
         )
         // Uninstall posts with `?confirm`: it asks first (`admin_confirm`).
         .layer(axum::middleware::from_fn(super::admin_confirm::ask_first))

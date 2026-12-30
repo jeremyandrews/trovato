@@ -6,11 +6,11 @@
 //! 3. Site configuration
 //! 4. Installation complete
 
+use crate::routes::routing::{get, post};
 use axum::{
     Form, Router,
     extract::State,
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
 };
 use tower_sessions::Session;
 use uuid::Uuid;

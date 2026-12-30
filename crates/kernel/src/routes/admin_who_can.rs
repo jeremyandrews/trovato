@@ -8,10 +8,10 @@
 //! someone who may change who can do what (the Permissions page's
 //! permission) sees the link or the page.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::response::Response;
-use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 

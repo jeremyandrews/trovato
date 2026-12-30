@@ -91,6 +91,7 @@ pub mod lock;
 pub mod mail_preference;
 pub mod mail_webhook;
 pub mod mcp;
+pub mod media_library;
 pub mod metrics;
 pub mod oauth;
 pub mod oauth_pages;
@@ -100,6 +101,7 @@ pub mod plugin_admin;
 pub mod plugin_api;
 pub mod recovery;
 pub mod route_metadata;
+pub(crate) mod routing;
 pub mod search;
 pub mod sessions;
 pub mod sign_in;
@@ -203,6 +205,7 @@ pub fn kernel_router(state: &AppState) -> Router<AppState> {
         .merge(recovery::router())
         .merge(health::router())
         .merge(item::router())
+        .merge(media_library::router())
         .merge(gather::router())
         .merge(gather_admin::router())
         .merge(plugin_admin::router())

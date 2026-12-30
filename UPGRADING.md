@@ -98,6 +98,44 @@ migration has stopped already, it changed nothing itself, but the migrations
 before it in the same run are committed: do the same and run the migrations
 again, or restore the backup to go back to the previous release.
 
+
+## The media library takes `/media` and `/admin/content/media`
+
+**Who this affects:** a site with a page of its own at `/media`, and a site
+where someone browses media with `access files` alone.
+
+**What changed:** `/admin/content/media` lists every media item of the site, and
+`/media` shows the same list in the site's theme. Both ask `access media
+overview`. `/admin/media` redirects to the first.
+
+- An item or a gather page at the address `/media` is no longer reached: the
+  media library answers there. Give the page another address before you
+  upgrade. A redirect stored for `/media` still sends visitors on, as it did,
+  and so hides the library on the site's side; remove it to show the library
+  there.
+- The older list at `/admin/media` asked `access files`. The upgrade that made
+  files media items gave those roles `access media overview` too; a role given
+  `access files` since then needs it under **People > Permissions**.
+- The upgrade writes the search words of every media item, in batches, and
+  builds seven indexes without blocking writes.
+
+**Find out before you upgrade.** This lists the item addresses, redirects and
+gather pages at `/media`, of every site:
+
+```sql
+SELECT 'item address' AS what, tenant_id, source AS detail
+  FROM url_alias WHERE alias = '/media'
+UNION ALL
+SELECT 'redirect', tenant_id, destination
+  FROM redirect WHERE source = '/media'
+UNION ALL
+SELECT 'gather page', q.tenant_id, q.query_id
+  FROM gather_query q,
+       jsonb_array_elements(CASE WHEN jsonb_typeof(q.display -> 'routes') = 'array'
+                                 THEN q.display -> 'routes' ELSE '[]' END) AS r
+  WHERE r ->> 'path' = '/media';
+```
+
 ## Stored translations of media items and tiles show on the site
 
 **Who this affects:** a site that translates (the content translation plugin is on)

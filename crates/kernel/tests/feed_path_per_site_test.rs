@@ -24,6 +24,7 @@ mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use common::shared_type::SharedContentType;
 use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::json;
 use trovato_kernel::config_storage::DirectConfigStorage;
@@ -39,7 +40,6 @@ use uuid::Uuid;
 const NETWORK_HOST: &str = "network.bg55-test.invalid";
 const BASE_DOMAIN: &str = "bg55-test.invalid";
 const ITEM_TYPE: &str = "bg55_feed_path_test";
-const TYPE_SEED_LOCK: i64 = 0x_B550_0000_0001;
 const PASSWORD: &str = "test-password-123";
 
 static HOST_APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
@@ -79,53 +79,14 @@ fn admin_context() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-/// How many running tests use the fixture type: the last one to finish
-/// removes it.
-static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
+/// The fixture item type. A test takes it before any site is seeded, so that
+/// it is given back after their items are gone.
+static FIXTURE_TYPE: SharedContentType =
+    SharedContentType::shared_type_named(ITEM_TYPE, "BG55 Test");
 
-/// The fixture item type, for the length of the calling test. Called before
-/// any site is seeded, so its cleanup runs after theirs.
+/// [`FIXTURE_TYPE`] for the length of the calling test.
 async fn ensure_item_type(app: &TestApp) {
-    let mut users = TYPE_USERS.lock().await;
-    *users += 1;
-    let db = app.db.clone();
-    defer_cleanup(move || async move {
-        let mut users = TYPE_USERS.lock().await;
-        *users -= 1;
-        if *users == 0 {
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(ITEM_TYPE)
-                .execute(&db)
-                .await;
-        }
-    });
-    let mut tx = app.db.begin().await.expect("begin type seed");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(TYPE_SEED_LOCK)
-        .execute(&mut *tx)
-        .await
-        .expect("take type seed lock");
-    sqlx::query(
-        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ($1, 'BG55 Test', 'Fixture type', true, 'Title', 'core', '{}'::jsonb) \
-         ON CONFLICT (type) DO NOTHING",
-    )
-    .bind(ITEM_TYPE)
-    .execute(&mut *tx)
-    .await
-    .expect("seed item type");
-    tx.commit().await.expect("commit type seed");
-    app.state
-        .content_types()
-        .replace(
-            ITEM_TYPE,
-            "BG55 Test",
-            Some("Fixture type"),
-            json!({ "fields": [] }),
-        )
-        .await
-        .ok();
-    drop(users);
+    FIXTURE_TYPE.use_type_until_cleanup(app).await;
 }
 
 /// A site made through the production service, with its own domain when
