@@ -745,7 +745,7 @@ fn the_remove_translation_form_asks_first_and_then_removes() {
         let question = common::input_value_in(form, "_confirm").expect("the question");
         assert_eq!(
             question,
-            "Remove the it translation from the site? Readers get the original instead. Its words are kept, and saving them here again brings it back."
+            "Remove the Italian translation from the site? Readers get the original instead. Its words are kept, and saving them here again brings it back."
         );
         let label = common::input_value_in(form, "_confirm_label").expect("the label");
         let body = format!(
@@ -773,7 +773,7 @@ fn the_remove_translation_form_asks_first_and_then_removes() {
 
         let (status, confirm) = get(app, &cookies, "/admin/confirm").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(confirm.contains("Remove the it translation from the site?"));
+        assert!(confirm.contains("Remove the Italian translation from the site?"));
         let status = post(
             app,
             &cookies,

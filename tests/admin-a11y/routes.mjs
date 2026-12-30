@@ -39,7 +39,6 @@ export const routes = kernel
  * checked like any other.
  */
 export const EXPECTED_UNSEEDED = new Map([
-  ['/admin/content/{id}/translate/{lang}', 'the site has one language'],
   ['/admin/content/files/{id}', 'no file is uploaded'],
   ['/admin/structure/menus/{menu}/{id}/edit', 'no menu link is generated'],
   ['/admin/structure/records/{type}', 'no record type is defined'],
@@ -61,7 +60,6 @@ export const EXPECTED_UNSEEDED = new Map([
   ['/admin/reports/timers/{id}/{action}', 'no timer is set'],
   ['/admin/reports/mail/{id}', 'the site has no mail configured, so no message is queued'],
   ['/admin/proposals/{id}', 'no agent or assistant has proposed a write on the generated site'],
-  ['/admin/config/languages/{code}/delete', 'the site has one language, the default, which cannot be deleted'],
   ['/admin/plugins/{name}/settings', 'the generated site enables no plugin that declares a setting'],
 ]);
 
@@ -76,6 +74,13 @@ export const SEEDED_PLUGINS = new Set(
 
 /** Routes whose instances are linked from another page than their parent path. */
 const LISTED_ON = {
+  // The one item scripts/seed-translation.sh translates (BG167d). Its older
+  // Italian version links its comparison with the current one.
+  '/admin/content/{id}/translate/{lang}': '/admin/content/01a2b167-0000-7000-8000-000000000001/translate',
+  '/admin/content/{id}/translate/{lang}/revisions': '/admin/content/{id}/translate/{lang}',
+  '/admin/content/{id}/translate/{lang}/delete-for-good': '/admin/content/{id}/translate/{lang}',
+  '/admin/content/{id}/translate/{lang}/revisions/{rev_id}': '/admin/content/{id}/translate/{lang}/revisions',
+  '/admin/content/{id}/translate/{lang}/revisions/compare': '/admin/content/01a2b167-0000-7000-8000-000000000001/translate/it/revisions/01a2b167-0000-7000-8000-000000000021',
   // An image set's pages are linked from the image styles list, beside the
   // styles (B478h).
   '/admin/config/image-styles/sets/{name}/edit': '/admin/config/image-styles',
@@ -95,6 +100,9 @@ const LISTED_ON = {
   // The result page offers the undo of its publish (B432).
   '/admin/content/stages/{stage}/publishes/{id}/undo': '/admin/content/stages/{stage}/publishes/{id}',
 };
+
+/** Routes that open nothing without their query: it is kept from the link. */
+const WITH_QUERY = new Set(['/admin/content/{id}/translate/{lang}/revisions/compare']);
 
 /** Pages that link to no instance of a route, and where one is found. */
 const SOURCES = {
@@ -122,14 +130,14 @@ const misses = new Map();
 
 /** The links on `address`, retried: a listing that answers anything but 200
  * three times running is reported, not taken as listing nothing. */
-async function linksOn(page, address) {
+async function linksOn(page, address, withQuery = false) {
   let status = 0;
   for (let attempt = 0; attempt < 3; attempt++) {
     const response = await page.goto(address).catch(() => null);
     status = response ? response.status() : 0;
     if (status === 200) {
       const hrefs = await page.$$eval('a[href]', (as) => as.map((a) => a.getAttribute('href')));
-      return hrefs.map((h) => h.split(/[?#]/)[0]);
+      return hrefs.map((h) => h.split(withQuery ? '#' : /[?#]/)[0]);
     }
     await page.waitForTimeout(500);
   }
@@ -157,7 +165,8 @@ async function concrete(page, pattern) {
     const listing = await concrete(page, LISTED_ON[pattern]);
     if (listing) {
       const full = toRegex(pattern);
-      found = (await linksOn(page, listing)).find((h) => full.test(h)) || null;
+      const links = await linksOn(page, listing, WITH_QUERY.has(pattern));
+      found = links.find((h) => full.test(h.split('?')[0])) || null;
     }
   } else {
     const parts = pattern.split('/');
