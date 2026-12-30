@@ -1,0 +1,1 @@
+The check that `UPGRADING.md` gives for translations that cannot become items, and the script `repair-translations.sql`, run on 0.107, the release they are for. Both asked for a column that its items do not have, and failed.
