@@ -241,11 +241,8 @@ async fn create_database() -> Result<()> {
 async fn drop_database() -> Result<()> {
     let (admin_url, name) = bench_url()?;
     let admin = PgPool::connect(&admin_url).await?;
-    sqlx::query(AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await?;
+    // A forced drop alone is refused while autovacuum is in the database.
+    trovato_test_utils::login_role::drop_database(&admin, &name).await?;
     eprintln!("dropped database {name}");
     Ok(())
 }

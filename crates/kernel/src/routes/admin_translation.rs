@@ -14,13 +14,15 @@ use axum::{Form, Router};
 use tower_sessions::Session;
 use uuid::Uuid;
 
+use crate::content::moderation::Request;
 use crate::content::revision_compare::field_labels;
 use crate::content::submission::PostedForm;
 use crate::content::translation::{self, Part};
+use crate::content::translation_drafts::{self, Asked, InWork};
 use crate::content::translation_history::{
     OriginalChange, TranslationDeletion, TranslationVersion,
 };
-use crate::content::{RevisionAccess, RevisionSelection, TranslationRefused};
+use crate::content::{RevisionAccess, RevisionSelection};
 use crate::form::{FormElement, ValidationError};
 use crate::i18n::UiMessage;
 use crate::models::{Item, User};
@@ -33,6 +35,7 @@ use super::helpers::{
 };
 use super::item::{self, CompareQuery, History, Offers};
 use crate::tap::UserContext;
+use crate::tools::ToolError;
 
 /// The form that writes one language's translation of an item.
 const TRANSLATION_FORM_ID: &str = "content_translation_form";
@@ -65,6 +68,23 @@ const MACHINE_DRAFT_NAME: &str = "_machine_draft";
 
 /// The hidden field that names the version of the original the form shows.
 const SOURCE_NAME: &str = "_source_revision";
+
+/// The hidden field that names the version of the translation the form shows.
+const SEEN_NAME: &str = "_version";
+
+/// What [`SEEN_NAME`] holds when there was no translation to show.
+const SEEN_NOTHING: &str = "none";
+
+/// The box of a type without a workflow that says whether readers get the words.
+const PUBLISHED_NAME: &str = "_published";
+
+/// The hidden field that says that the form had the box: one that is not ticked
+/// is not sent, and a form from before there was one publishes.
+const PUBLISHED_BOX_NAME: &str = "_published_box";
+
+/// The select of the states of a moderated type's workflow. A `_` name, as the
+/// others, so that it is no field's.
+const STATE_NAME: &str = "_moderation_state";
 
 /// What the usage and the form call the action.
 const PREFILL_LABEL: &str = "Prefill with machine translation";
@@ -130,6 +150,34 @@ fn link_title(value: Option<&serde_json::Value>) -> String {
     crate::content::field_value::form_link_title(value)
 }
 
+/// What the translation form has besides the words.
+struct Around {
+    /// Whether it offers a machine translation.
+    offer_prefill: bool,
+    /// Whether its words started from one.
+    machine_draft: bool,
+    /// What asks whether readers get the words: the states of a moderated type's
+    /// workflow, or [`published_box`].
+    publishing: Vec<(String, FormElement)>,
+    /// The version of the translation it was opened with, or [`SEEN_NOTHING`].
+    seen: Option<String>,
+}
+
+/// The box of a type without a workflow, and the field that says it was there.
+fn published_box(ticked: bool) -> Vec<(String, FormElement)> {
+    let published = FormElement::checkbox()
+        .title("Published")
+        .description(
+            "Without it the words are saved as a draft, and what is on the site stays there.",
+        )
+        .default_value(ticked);
+    let marker = FormElement::hidden().default_value("1");
+    vec![
+        (PUBLISHED_NAME.to_string(), published),
+        (PUBLISHED_BOX_NAME.to_string(), marker),
+    ]
+}
+
 /// The translation form for `item` in `lang`, showing `values` (the title and
 /// each translatable field by name).
 ///
@@ -155,8 +203,7 @@ fn translation_form(
     values: &std::collections::HashMap<String, String>,
     original: &dyn Fn(UiMessage) -> String,
     may_use: &dyn Fn(&str) -> bool,
-    offer_prefill: bool,
-    machine_draft: bool,
+    around: Around,
 ) -> crate::form::Form {
     use crate::content::rich_text;
     use trovato_sdk::types::FieldType;
@@ -236,20 +283,29 @@ fn translation_form(
                 .weight(998),
         );
     }
+    if let Some(seen) = around.seen {
+        form = form.element(
+            SEEN_NAME,
+            FormElement::hidden().default_value(seen).weight(998),
+        );
+    }
+    for (name, element) in around.publishing {
+        form = form.element(name, element.weight(997));
+    }
     // Save is first in the page, so Enter in a text box saves rather than
     // asks a provider.
     form = form
         .element(
             MACHINE_DRAFT_NAME,
             FormElement::hidden()
-                .default_value(if machine_draft { "1" } else { "0" })
+                .default_value(if around.machine_draft { "1" } else { "0" })
                 .weight(999),
         )
         .element(
             SUBMIT_NAME,
             FormElement::submit("Save translation").weight(1000),
         );
-    if offer_prefill {
+    if around.offer_prefill {
         form = form.element(
             PREFILL_NAME,
             FormElement::submit(PREFILL_LABEL)
@@ -345,13 +401,39 @@ async fn translation_list(
         }
     };
 
-    let removed = match state.items().removed_languages(id).await {
-        Ok(languages) => languages,
+    // What is not on the site is named only to who may translate the item, by
+    // the state it is in.
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let standings = state
+        .items()
+        .translation_standings(id, workflow.as_ref())
+        .await;
+    let mut standings = match standings {
+        Ok(standings) => standings,
         Err(e) => {
-            tracing::error!(error = %e, item_id = %id, "failed to list removed translations");
+            tracing::error!(error = %e, item_id = %id, "failed to list the item's languages");
             return render_server_error("Failed to load translations");
         }
     };
+    if !state.items().may_translate(&item, &user_ctx).await {
+        standings.clear();
+    }
+    let standings: std::collections::HashMap<String, serde_json::Value> = standings
+        .into_iter()
+        .map(|s| {
+            let label = match (&workflow, &s.state) {
+                (Some(workflow), Some(state)) if !s.published || s.draft => {
+                    Some(workflow.label(state))
+                }
+                (None, _) if s.draft => Some("Draft".to_string()),
+                _ => None,
+            };
+            let standing = serde_json::json!({
+                "title": s.title, "published": s.published, "state": label,
+            });
+            (s.language, standing)
+        })
+        .collect();
 
     // What is not known is not said to be a change.
     let (changed, unknown): (Vec<_>, Vec<_>) = match original_changes(&state, id, &user_ctx).await {
@@ -367,7 +449,7 @@ async fn translation_list(
     context.insert("source_gone", &languages_of(unknown));
     context.insert("item", &item);
     context.insert("languages", languages);
-    context.insert("removed", &removed);
+    context.insert("standings", &standings);
     context.insert("default_language", default_lang);
     context.insert("translations", &translations);
     // The languages by name (Spanish, not es), as the language admin names them.
@@ -444,23 +526,24 @@ async fn render_translation_edit(
         return render_not_found();
     }
 
-    // Load existing translation if any, or the words of one that was removed:
-    // saving them puts the translation back.
-    let translation = state
-        .items()
-        .load_translation(id, lang)
-        .await
-        .ok()
-        .flatten();
-    let removed = match &translation {
-        Some(_) => None,
-        None => state
-            .items()
-            .removed_translation(id, lang)
-            .await
-            .ok()
-            .flatten(),
+    // The words to go on from: those on the site, a draft that waits beside
+    // them, or the words of a translation that was removed. Of what is not on
+    // the site only who may translate the item is told.
+    let may_translate = state.items().may_translate(&item, &user_ctx).await;
+    let in_work = match state.items().translation_in_work(id, lang).await {
+        Ok(in_work) => in_work,
+        Err(e) => {
+            tracing::error!(error = %e, item_id = %id, language = %lang, "failed to load translation");
+            return render_server_error("Failed to load the translation");
+        }
     };
+    let in_work = in_work
+        .map(|mut work| {
+            work.waiting = work.waiting.filter(|_| may_translate);
+            work
+        })
+        .filter(|work| may_translate || work.is_published());
+    let published = in_work.as_ref().is_some_and(InWork::is_published);
 
     // The translatable fields come from the item's content type, so the form
     // renders whatever that type declares rather than a fixed pair of boxes.
@@ -473,7 +556,7 @@ async fn render_translation_edit(
 
     // What the fields show: what was posted, when it is shown again, or else
     // the stored translation.
-    let stored = translation.as_ref().or(removed.as_ref());
+    let stored = in_work.as_ref().map(InWork::latest);
     let values: std::collections::HashMap<String, String> = match (posted, stored) {
         (Some(posted), _) => posted
             .0
@@ -542,13 +625,54 @@ async fn render_translation_edit(
     let machine_draft = machine_note.is_some()
         || match posted {
             Some(posted) => posted.get(MACHINE_DRAFT_NAME) == Some("1"),
-            None => state.items().is_machine_draft(id, lang).await,
+            None => stored.is_some_and(|words| words.ai_generated),
         };
     let permitted_formats = crate::content::submission::permitted_text_formats(&user_ctx);
     let shown: Vec<_> = definitions
         .iter()
         .filter(|field| !unseen.contains(&field.field_name))
         .collect();
+    // Whether readers get the words: by the type's workflow, or by a box.
+    let workflow = state.items().moderation_workflow(&item.item_type).await;
+    let drafted = stored.is_some_and(|words| words.is_draft(workflow.as_ref()));
+    let publishing = match &workflow {
+        Some(workflow) => {
+            let current = stored.map_or_else(
+                || workflow.default_state.clone(),
+                |words| translation_drafts::state_of(workflow, words),
+            );
+            let mut states = super::item_form::moderation_element(
+                &user_ctx,
+                &text,
+                workflow,
+                &current,
+                STATE_NAME,
+                "You may not change the state of this translation.",
+            );
+            // The choice of a form that is shown again stays.
+            if let Some(chosen) = posted.and_then(|p| p.get(STATE_NAME))
+                && let Some(select) = states.1.children.get_mut(STATE_NAME)
+            {
+                select.default_value = Some(serde_json::json!(chosen));
+            }
+            vec![states]
+        }
+        None => published_box(match posted {
+            Some(posted) => posted.contains(PUBLISHED_NAME),
+            None => !drafted,
+        }),
+    };
+    // The version whose words these are, or that there were none. A form shown
+    // again says what it was opened with, which can be nothing at all: whatever
+    // came meanwhile it did not show.
+    let seen = match posted {
+        Some(posted) => posted.get(SEEN_NAME).map(str::to_string),
+        None => Some(
+            stored
+                .and_then(|words| words.version)
+                .map_or_else(|| SEEN_NOTHING.to_string(), |version| version.to_string()),
+        ),
+    };
     let form = translation_form(
         &item,
         lang,
@@ -556,14 +680,26 @@ async fn render_translation_edit(
         &values,
         &translated,
         &|format| permitted_formats.iter().any(|f| f == format),
-        offer_prefill,
-        machine_draft,
+        Around {
+            offer_prefill,
+            machine_draft,
+            publishing,
+            seen,
+        },
     );
     let form_html = match admin_form::render(state, session, user, form, errors).await {
         Ok(html) => html,
         Err(response) => return response,
     };
-    let delete_form_html = if translation.is_some() {
+    // A language is taken off the site by who may archive it, on a moderated type.
+    let may_remove = translation_drafts::decide(
+        workflow.as_ref(),
+        in_work.as_ref(),
+        Asked::Save(Request::Status(0), &user_ctx),
+        true,
+    )
+    .is_ok();
+    let delete_form_html = if published && may_remove {
         let form = delete_form_for(
             id,
             lang,
@@ -594,11 +730,24 @@ async fn render_translation_edit(
     context.insert("original_change", &original_change);
     context.insert("delete_for_good", &delete_for_good);
     context.insert("default_language", &state.default_language());
-    context.insert("translated", &translation.is_some());
+    context.insert("translated", &published);
+    // A draft that waits, and what it is compared with; a draft with nothing on
+    // the site; or words that were taken off it.
+    let waiting = in_work.as_ref().and_then(|work| {
+        let draft = work.waiting.as_ref()?.version?;
+        let on_site = work.row.version.filter(|_| published)?;
+        Some(format!(
+            "{path}/revisions/compare?from={on_site}&to={draft}"
+        ))
+    });
+    context.insert("compare_draft", &waiting);
+    let draft = !published && drafted;
+    context.insert("draft", &draft);
+    context.insert("moderated", &workflow.is_some());
     if stored.is_some() {
         context.insert("local_tasks", &language_tasks(&path, false));
     }
-    context.insert("removed", &removed.is_some());
+    context.insert("removed", &(stored.is_some() && !published && !draft));
     context.insert("item_id", &id.to_string());
     context.insert("form", &form_html);
     context.insert("machine_note", &machine_note);
@@ -642,8 +791,8 @@ async fn translatable_item(
 ///
 /// POST /admin/content/{id}/translate/{lang}
 ///
-/// The words are written by [`crate::content::ItemService::translate_marked`],
-/// the write every other caller makes.
+/// The words are written by the tool `item_translation_save`, which ends in the
+/// write every other caller makes.
 async fn translation_save(
     State(state): State<AppState>,
     session: Session,
@@ -743,14 +892,12 @@ async fn translation_save(
     let content_type = state.content_types().get(&item.item_type);
     let permitted = crate::content::submission::permitted_text_formats(&user_ctx);
     let definitions = content_type.as_ref().map_or(&[][..], |ct| &ct.fields);
-    // What this language has that the form does not ask for stays, and so do
-    // the words of a translation that was removed: this save brings it back.
-    let stored = match state.items().load_translation(id, &lang).await {
-        Ok(None) => state.items().removed_translation(id, &lang).await,
-        found => found,
-    };
-    let stored = match stored {
-        Ok(stored) => stored.map(|t| t.fields).unwrap_or_default(),
+    // What this language has that the form does not ask for stays: of a draft
+    // that waits, and of a translation that was removed, too.
+    let stored = match state.items().translation_in_work(id, &lang).await {
+        Ok(stored) => stored
+            .map(|work| work.latest().fields.clone())
+            .unwrap_or_default(),
         Err(e) => {
             tracing::error!(error = %e, item_id = %id, language = %lang, "failed to load translation");
             return render_server_error("Failed to save the translation.");
@@ -877,70 +1024,69 @@ async fn translation_save(
         ))
         .await;
     }
-    let fields = serde_json::Value::Object(fields);
-
     if let Some(refusal) = refuse_in_stage(&state, &session, &user_ctx, id).await {
         return refusal;
     }
-    // Through the service's translation write, the one `item-api` uses: it
-    // decides the write again, drops the item from the cache and fires
-    // `tap_item_update`, so a translation is an edit wherever it comes from.
+    let id_in = |name: &str| posted.get(name).and_then(|id| id.parse::<Uuid>().ok());
+    let mut input = serde_json::json!({
+        "id": id, "language": lang, "title": title, "fields": fields,
+        "machine_draft": posted.get(MACHINE_DRAFT_NAME) == Some("1"),
+        "source_revision_id": id_in(SOURCE_NAME), "seen_revision_id": id_in(SEEN_NAME),
+        "seen_nothing": posted.contains(SEEN_NAME),
+    });
+    if let Some(chosen) = posted.get(STATE_NAME) {
+        input["moderation_state"] = chosen.into();
+    } else if posted.contains(PUBLISHED_BOX_NAME) {
+        input["published"] = posted.contains(PUBLISHED_NAME).into();
+    }
     // Boxed, as the draft above, to keep this handler small on the stack.
-    match Box::pin(state.items().translate_marked(
-        id,
-        &lang,
-        &title,
-        &fields,
-        posted.get(MACHINE_DRAFT_NAME) == Some("1"),
-        posted.get(SOURCE_NAME).and_then(|id| id.parse().ok()),
-        &user_ctx,
-    ))
-    .await
-    {
-        Ok(_) => {
+    let saved = super::web_tool::run(&state, user.id, "item_translation_save", input);
+    let refused = match Box::pin(saved).await {
+        Ok(saved) => {
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             tracing::info!(item_id = %id, language = %lang, "translation saved");
-            let msg = UiMessage::new("The {language} translation has been saved.")
-                .arg("language", language_name(&state, &lang).await);
+            let msg = if saved["draft"] == true {
+                "The {language} translation has been saved as a draft. What readers see has not \
+                 changed."
+            } else {
+                "The {language} translation has been saved."
+            };
+            let msg = UiMessage::new(msg).arg("language", language_name(&state, &lang).await);
             flash::set(&session, flash::Level::Status, msg).await;
-            Redirect::to(&format!("/admin/content/{id}/translate/{lang}")).into_response()
+            return Redirect::to(&format!("/admin/content/{id}/translate/{lang}")).into_response();
         }
-        Err(e) if e.downcast_ref::<TranslationRefused>().is_some() => render_not_found(),
-        Err(e) if write_refusal(&e).is_some() => {
-            let errors = write_refusal(&e).unwrap_or_default();
-            Box::pin(render_translation_edit(
-                &state,
-                &session,
-                &user,
-                id,
-                &lang,
-                Some(&posted),
-                &errors,
-                None,
-            ))
-            .await
-        }
-        Err(e) => {
-            tracing::error!(error = %e, item_id = %id, language = %lang, "failed to save translation");
-            render_server_error("Failed to save the translation.")
-        }
+        Err(refused) => refused,
+    };
+    if matches!(refused, ToolError::NotFound { .. }) {
+        return render_not_found();
     }
-}
-
-/// What the translator is told of a save the service refused: a value the field
-/// does not take, beside its box, or a value they may not change. `None` for a
-/// failure.
-fn write_refusal(e: &anyhow::Error) -> Option<Vec<ValidationError>> {
-    if let Some(crate::content::InvalidFieldValues(refused)) = e.downcast_ref() {
-        let errors = refused.iter();
-        return Some(
-            errors
-                .map(|e| ValidationError::field(&e.field, e.message.clone()))
-                .collect(),
-        );
+    let Some(errors) = super::web_tool::form_errors(&refused) else {
+        tracing::error!(error = %refused, item_id = %id, language = %lang, "failed to save translation");
+        return super::web_tool::failure(&refused, "Failed to save the translation.");
+    };
+    // Told of a draft they had not seen, whoever saves again has seen that one.
+    let mut posted = posted;
+    if let ToolError::Conflict {
+        detail: Some(detail),
+        ..
+    } = &refused
+        && let Some(told) = detail.get("seen_revision_id")
+    {
+        let told = told.as_str().unwrap_or(SEEN_NOTHING).to_string();
+        posted.0.retain(|(name, _)| name != SEEN_NAME);
+        posted.0.push((SEEN_NAME.to_string(), told));
     }
-    let denied = e.downcast_ref::<crate::content::WriteDenied>()?;
-    Some(vec![ValidationError::form(denied.to_string())])
+    Box::pin(render_translation_edit(
+        &state,
+        &session,
+        &user,
+        id,
+        &lang,
+        Some(&posted),
+        &errors,
+        None,
+    ))
+    .await
 }
 
 /// The texts of `item` a machine translation is asked for, with the form
@@ -1187,12 +1333,11 @@ async fn translation_delete(
     if let Some(refusal) = refuse_in_stage(&state, &session, &user_ctx, id).await {
         return refusal;
     }
-    match state
-        .items()
-        .withdraw_translation(id, &lang, &user_ctx)
-        .await
-    {
-        Ok(removed) => {
+    let input = serde_json::json!({ "id": id, "language": lang });
+    let removed = super::web_tool::run(&state, user.id, "item_translation_remove", input);
+    match Box::pin(removed).await {
+        Ok(done) => {
+            let removed = done["removed"] == true;
             admin_form::submitted(&state, &user, &form_state, &posted).await;
             let msg = if removed {
                 "The {language} translation has been removed from the site. Its words are kept: \
@@ -1205,10 +1350,12 @@ async fn translation_delete(
             flash::set(&session, flash::Level::Status, msg).await;
             Redirect::to(&format!("/admin/content/{id}/translate")).into_response()
         }
-        Err(e) if e.downcast_ref::<TranslationRefused>().is_some() => render_not_found(),
+        Err(e @ (ToolError::NotFound { .. } | ToolError::Forbidden { .. })) => {
+            super::web_tool::refusal(&e, "You may not take this translation off the site.")
+        }
         Err(e) => {
             tracing::error!(error = %e, item_id = %id, language = %lang, "failed to delete translation");
-            render_server_error("Failed to remove the translation.")
+            super::web_tool::failure(&e, "Failed to remove the translation.")
         }
     }
 }
@@ -1329,6 +1476,7 @@ async fn language_history(
     let history = History {
         base: format!("/admin/content/{id}/translate/{lang}"),
         current: loaded.current,
+        waiting: loaded.waiting,
         revisions: loaded.versions.iter().map(|v| v.revision.clone()).collect(),
         item: loaded.original,
         language: Some((lang.to_string(), language_name(state, lang).await)),
@@ -1464,13 +1612,17 @@ async fn translation_revert(
         Err(e) => {
             return super::web_tool::refusal(
                 &e,
-                "You may not go back to this version: it has a value you may not change.",
+                "You may not go back to this version: it has a value you may not change, or was \
+                 in a state you may not bring back.",
             );
         }
     };
     item::revision_form_submitted(&state, &user_ctx, &form_state, &posted).await;
     let name = language_name(&state, &lang).await;
-    let msg = if done["changed"] == true {
+    let msg = if done["changed"] == true && done["draft"] == true {
+        "The words of an earlier version of the {language} translation are a draft now. What \
+         readers see has not changed."
+    } else if done["changed"] == true {
         "The {language} translation has gone back to an earlier version."
     } else if done["same"] == true {
         "The {language} translation has these words already."

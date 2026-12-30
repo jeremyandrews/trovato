@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! A file that a translation uses is served by the rule of the item it
 //! translates (BG167), on the sites and by the people of `media_serving_test`,
-//! whose time budget has no room for this one test. The shorter tests of such
+//! whose time budget has no room for these tests. The shorter tests of such
 //! files are there, where the sites are built anyway.
 //!
 //! Requires Postgres and Redis, and the built plugins.
@@ -13,6 +13,7 @@ mod media_serving_site;
 use axum::http::StatusCode;
 use common::run_test;
 use media_serving_site::*;
+use serde_json::json;
 use trovato_kernel::group::MemberState;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use uuid::Uuid;
@@ -146,5 +147,86 @@ fn a_translations_file_is_served_to_the_readers_of_its_original() {
             }
             assert!(group.is_some());
         }
+    });
+}
+
+/// A file that a draft of a translation names is kept, as one of a saved
+/// translation is, and nobody who reads the item is served it before the words
+/// are published.
+#[test]
+fn a_file_of_a_waiting_draft_is_kept_and_not_public() {
+    run_test(async {
+        use trovato_kernel::content::TranslationSave;
+        use trovato_kernel::content::moderation::Request;
+        let app = plain_site();
+        let people = people(app).await;
+        let page = create(
+            app,
+            PAGE,
+            people[&Viewer::Author].0,
+            true,
+            LIVE_STAGE_ID,
+            json!({}),
+        )
+        .await;
+        let items = app.state.items();
+        items
+            .save_translation(page, "it", "Tradotto", &json!({}), &admin())
+            .await
+            .unwrap();
+        let file = upload(app, people[&Viewer::Uploader].0).await;
+        let words = shows(&file);
+        let save = async |published: bool| {
+            let save = TranslationSave {
+                title: "Con una foto",
+                fields: &words,
+                asked: Request::Status(i16::from(published)),
+                machine_draft: None,
+                source: None,
+                seen: Default::default(),
+            };
+            let (_, draft) = items
+                .translate_with(page, "it", save, &admin())
+                .await
+                .unwrap();
+            assert_eq!(draft, !published);
+        };
+        let open_to = async || {
+            let mut open = Vec::new();
+            for viewer in VIEWERS {
+                let (status, ..) = ask(app, &file.url(), &people[&viewer].1).await;
+                if status == StatusCode::OK {
+                    open.push(viewer);
+                }
+            }
+            open
+        };
+        save(false).await;
+        let before = open_to().await;
+        for reader in [Viewer::Reader, Viewer::Member, Viewer::Author] {
+            assert!(!before.contains(&reader), "{before:?}");
+        }
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+
+        // Two days later cron looks for uploads that nothing uses. The site is
+        // this binary's own, and the cutoff takes this file alone.
+        sqlx::query("UPDATE file_managed SET created = created - 172800 WHERE id = $1")
+            .bind(file.id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.files().cleanup_temp_files(86_400).await.unwrap();
+        let kept: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM file_managed WHERE id = $1)")
+                .bind(file.id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(kept, "the draft's file is still there");
+        assert_eq!(visited(app, &file).await, StatusCode::NOT_FOUND);
+
+        save(true).await;
+        assert_eq!(visited(app, &file).await, StatusCode::OK, "published");
+        assert!(open_to().await.contains(&Viewer::Reader));
     });
 }
