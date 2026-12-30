@@ -574,7 +574,7 @@ async fn a_waiting_migrator_does_not_block_a_concurrent_index_build() {
 /// cancel the build and leave an INVALID index).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_no_transaction_concurrent_index_migration_applies() {
-    use trovato_kernel::migration_rule::{Source, check};
+    use trovato_kernel::migration_rule::check;
 
     let db = ScratchDb::create("bg10_cic_migration").await;
     let url = db.url();
@@ -587,11 +587,7 @@ async fn a_no_transaction_concurrent_index_migration_applies() {
         ),
     ];
     for (name, sql) in files {
-        assert_eq!(
-            check(sql, env!("CARGO_PKG_VERSION"), Source::Kernel),
-            Ok(()),
-            "{name}"
-        );
+        assert_eq!(check(sql, env!("CARGO_PKG_VERSION")), Ok(()), "{name}");
         std::fs::write(dir.0.join(name), sql).unwrap();
     }
     let migrator = sqlx::migrate::Migrator::new(dir.0.as_path()).await.unwrap();

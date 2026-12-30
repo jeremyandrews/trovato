@@ -11,6 +11,12 @@
 //! service needs a request in its signature to be audited. A write made
 //! outside a request (cron, a queue job) has no request actor and records
 //! the actor its caller passes, or none.
+//!
+//! Every row names its site (BG57s26): the one the request or job is on, the
+//! main site outside one, or the one the caller names
+//! ([`AuditTrail::record_on`]). A network administrator's row on a site names
+//! nobody ([`NETWORK_ADMINISTRATOR`]); who it was is in `audit_network_actor`,
+//! which the operator alone reads.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -25,6 +31,135 @@ use crate::audit::{SecurityAudit, SecurityEvent};
 
 /// The plugin whose `audit_log` table content rows are written to.
 pub const AUDIT_LOG_PLUGIN: &str = crate::plugin::names::AUDIT_LOG;
+
+/// What a site shows in place of the name of a network administrator who
+/// acted on it, on both its reports. The database function
+/// `audit_without_person` writes the same words.
+pub const NETWORK_ADMINISTRATOR: &str = "Network administrator";
+
+/// The opening of a statement that writes an audit row of either kind
+/// (`audit_log`, `tool_invocation`): whether the network acted on a site, and
+/// the words that would say who. Its placeholders, bound by [`bind_actor`]:
+/// `$1` the row's id, `$2` its site, `$3` the account that acted, `$4` the
+/// address it came from, as it came, and `$5` whether it acted from outside the
+/// site (the network's own screens, the command line).
+///
+/// An account acts as the network when it is not the site's own and no service
+/// account, one that is gone included: a name nobody can vouch for is not
+/// shown. On the main site nothing is asked of `users`.
+macro_rules! acting {
+    () => {
+        "WITH acting AS MATERIALIZED ( \
+           SELECT $2::uuid <> '0193a5a0-0001-7000-8000-000000000001'::uuid \
+              AND ($5::bool OR ($3::uuid IS NOT NULL \
+                   AND $3::uuid <> '00000000-0000-0000-0000-000000000000'::uuid \
+                   AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = $3::uuid \
+                        AND (u.tenant_id = $2::uuid OR u.service_kind IS NOT NULL)))) AS network \
+         ), person AS MATERIALIZED ( \
+           SELECT a.network, ARRAY[$3::text, $4::text, u.name::text, u.mail::text, \
+                                   u.display_name::text] AS words \
+           FROM acting a LEFT JOIN users u ON a.network AND u.id = $3::uuid) "
+    };
+}
+pub(crate) use acting;
+
+/// One statement being bound.
+type Statement<'q> = sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>;
+
+/// Bind the five placeholders of [`acting!`], in its order.
+pub(crate) fn bind_actor<'q>(
+    sql: &'static str,
+    row: Uuid,
+    site: Uuid,
+    user: Option<Uuid>,
+    from: &'q str,
+) -> Statement<'q> {
+    sqlx::query(sql)
+        .bind(row)
+        .bind(site)
+        .bind(user)
+        .bind(from)
+        .bind(site != crate::tenant_scope::write_tenant())
+}
+
+/// A content audit row to write.
+pub(crate) struct NewRow<'a> {
+    /// The site it is of.
+    pub site: Uuid,
+    pub action: &'a str,
+    pub entity_type: &'a str,
+    pub entity_id: &'a str,
+    pub user_id: Option<Uuid>,
+    /// The client address as it came.
+    pub from: &'a str,
+    /// What of that address is stored.
+    pub ip_address: &'a str,
+    pub details: &'a serde_json::Value,
+}
+
+/// Write one row of `audit_log`, in one statement, on whatever `executor` is.
+pub(crate) async fn insert<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    row: NewRow<'_>,
+) -> sqlx::Result<()> {
+    // A v7 id, so rows written in the same second still read back in the
+    // order they were written.
+    bind_actor(
+        concat!(
+            acting!(),
+            ", actor AS (INSERT INTO audit_network_actor \
+                 (row_id, tenant_id, user_id, ip_address, entity_id, details) \
+               SELECT $1, $2, $3, $6, $9, $10 FROM person WHERE network) \
+             INSERT INTO audit_log (id, tenant_id, by_network, action, entity_type, entity_id, \
+                                    user_id, ip_address, details, created) \
+             SELECT $1, $2, network, $7, $8, \
+                    CASE WHEN network AND audit_names_person($9, words) THEN '' ELSE $9 END, \
+                    CASE WHEN NOT network THEN $3 END, \
+                    CASE WHEN network THEN '' ELSE $6 END, \
+                    CASE WHEN network THEN audit_without_person($10, words) ELSE $10 END, \
+                    EXTRACT(EPOCH FROM NOW())::bigint \
+             FROM person"
+        ),
+        Uuid::now_v7(),
+        row.site,
+        row.user_id,
+        row.from,
+    )
+    .bind(row.ip_address)
+    .bind(row.action)
+    .bind(row.entity_type)
+    .bind(row.entity_id)
+    .bind(row.details)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Forget who acted in the rows that are gone: pruned, erased, or dropped with
+/// the audit log's table. Returns how many.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn sweep_network_actors(pool: &PgPool) -> Result<u64> {
+    let audited: bool = sqlx::query_scalar("SELECT to_regclass('audit_log') IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .context("failed to look for the audit log")?;
+    let sql = if audited {
+        "DELETE FROM audit_network_actor n \
+         WHERE NOT EXISTS (SELECT 1 FROM tool_invocation t WHERE t.id = n.row_id) \
+           AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.id = n.row_id)"
+    } else {
+        "DELETE FROM audit_network_actor n \
+         WHERE NOT EXISTS (SELECT 1 FROM tool_invocation t WHERE t.id = n.row_id)"
+    };
+    Ok(sqlx::query(sql)
+        .execute(pool)
+        .await
+        .context("failed to forget who acted in rows that are gone")?
+        .rows_affected())
+}
 
 /// Audit logging service.
 #[derive(Clone)]
@@ -46,9 +181,10 @@ impl AuditService {
         Self { pool, ip_storage }
     }
 
-    /// Log an auditable action.
+    /// Log an auditable action on `site`.
     pub async fn log(
         &self,
+        site: Uuid,
         action: &str,
         entity_type: &str,
         entity_id: &str,
@@ -59,28 +195,24 @@ impl AuditService {
         // Anything that is not an address is stored as `"invalid"`, never
         // verbatim. A write with no request behind it (cron, the command
         // line) has no address at all, which is stored as nothing.
-        let ip_address = if ip_address.is_empty() {
+        let stored = if ip_address.is_empty() {
             String::new()
         } else {
             self.ip_storage.apply(ip_address).unwrap_or_default()
         };
-
-        // A v7 id, so rows written in the same second still read back in the
-        // order they were written.
-        sqlx::query(
-            r#"
-            INSERT INTO audit_log (id, action, entity_type, entity_id, user_id, ip_address, details, created)
-            VALUES ($7, $1, $2, $3, $4, $5, $6, EXTRACT(EPOCH FROM NOW())::bigint)
-            "#,
+        insert(
+            &self.pool,
+            NewRow {
+                site,
+                action,
+                entity_type,
+                entity_id,
+                user_id,
+                from: ip_address,
+                ip_address: &stored,
+                details: &details,
+            },
         )
-        .bind(action)
-        .bind(entity_type)
-        .bind(entity_id)
-        .bind(user_id)
-        .bind(ip_address)
-        .bind(&details)
-        .bind(Uuid::now_v7())
-        .execute(&self.pool)
         .await
         .context("failed to write audit log")?;
 
@@ -104,7 +236,10 @@ impl AuditService {
             .await;
 
         match result {
-            Ok(res) => Ok(res.rows_affected()),
+            Ok(res) => {
+                sweep_network_actors(&self.pool).await?;
+                Ok(res.rows_affected())
+            }
             Err(e) => {
                 if e.to_string().contains("audit_log") {
                     debug!("audit_log table not found, skipping cleanup");
@@ -205,13 +340,17 @@ impl AuditTrail {
         Self::default()
     }
 
-    pub(crate) fn content_enabled(&self) -> bool {
+    /// Whether `site` keeps an audit log: a site that does not run the plugin
+    /// stores no row of it (hosted tenancy part 10).
+    pub(crate) fn content_enabled_on(&self, site: Uuid) -> bool {
         self.inner
             .as_ref()
             .is_some_and(|inner| inner.enabled_plugins.read().contains(AUDIT_LOG_PLUGIN))
-            // A site that does not run the audit log stores no row of it
-            // (hosted tenancy part 10).
-            && crate::plugin::site_plugins::active_here(AUDIT_LOG_PLUGIN)
+            && if site == crate::tenant_scope::write_tenant() {
+                crate::plugin::site_plugins::active_here(AUDIT_LOG_PLUGIN)
+            } else {
+                crate::plugin::site_plugins::active_on(site, AUDIT_LOG_PLUGIN)
+            }
     }
 
     /// Record one content audit row, when `trovato_audit_log` is enabled.
@@ -220,6 +359,9 @@ impl AuditTrail {
     /// handed a `UserContext` passes `Actor::account_id`, `None` for the
     /// anonymous visitor); `None` takes the request's signed-in user. A failed
     /// write is logged and swallowed: the change it describes has happened.
+    ///
+    /// The row is of the site the request or job is on, the main site outside
+    /// one.
     pub async fn record(
         &self,
         action: &str,
@@ -228,8 +370,26 @@ impl AuditTrail {
         actor: Option<Uuid>,
         details: serde_json::Value,
     ) {
+        let site = crate::tenant_scope::write_tenant();
+        self.record_on(site, action, entity_type, entity_id, actor, details)
+            .await;
+    }
+
+    /// [`Self::record`] for a change made to `site`, wherever it was made
+    /// from: the network's own screens and the command line act on a site from
+    /// outside it, and the site shows what they did as a network
+    /// administrator's.
+    pub async fn record_on(
+        &self,
+        site: Uuid,
+        action: &str,
+        entity_type: &str,
+        entity_id: impl std::fmt::Display,
+        actor: Option<Uuid>,
+        details: serde_json::Value,
+    ) {
         let Some(inner) = &self.inner else { return };
-        if !self.content_enabled() {
+        if !self.content_enabled_on(site) {
             return;
         }
         let request = AuditActor::current();
@@ -238,6 +398,7 @@ impl AuditTrail {
         if let Err(e) = inner
             .content
             .log(
+                site,
                 action,
                 entity_type,
                 &entity_id,

@@ -357,6 +357,8 @@ files = [
 
 **Forward-only:** Migrations have no rollback mechanism. Each file runs exactly once, tracked in the `plugin_migration` table. Use idempotent SQL patterns (`ON CONFLICT ... DO UPDATE/DO NOTHING`) so migrations are safe to re-run if the tracking state is lost.
 
+**An index on a table that already has rows:** the pending files of a plugin run in one transaction, and a plain `CREATE INDEX` there blocks every write to the table while it is built. Give the index a file of its own whose first line is `-- no-transaction` and whose only statement is `CREATE INDEX CONCURRENTLY <name> ON ...`, without `IF NOT EXISTS`. The files before it are committed first, and it runs with no time limit. A build that fails leaves an invalid index: run `DROP INDEX CONCURRENTLY <name>`, then migrate again.
+
 **Gather query field references:** Filter and sort field paths (e.g., `"fields.display_name"`) are not validated against content type definitions at registration time. Double-check that field names in your gather query JSON match the `field_name` values in your `tap_item_info` definitions — a typo will silently produce NULL comparisons at query time.
 
 ### Lightweight record types

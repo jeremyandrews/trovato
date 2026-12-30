@@ -257,7 +257,12 @@ fn shapes_that_cannot_be_scoped_are_refused() {
         // No site column, or the network only; hidden functions; renamed columns.
         "SELECT * FROM group_stats",
         "SELECT value FROM item_aggregate WHERE name = 'tagged'",
-        "SELECT * FROM audit_log",
+        "SELECT * FROM tool_invocation",
+        "SELECT user_id FROM audit_network_actor",
+        // Read on a site, and never changed there.
+        "DELETE FROM audit_log",
+        "UPDATE audit_log SET action = 'x'",
+        "INSERT INTO audit_log (action, entity_type) VALUES ('x', 'y')",
         "SELECT item_search_vector($1)",
         "SELECT 1 FROM item AS x(tenant_id, id)",
         "SELECT 1 FROM (item i JOIN comment c ON c.item_id = i.id) AS j",

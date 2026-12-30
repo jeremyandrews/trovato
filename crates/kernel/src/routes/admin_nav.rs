@@ -26,6 +26,7 @@
 
 use serde::Serialize;
 
+use crate::models::role::{VIEW_AUDIT_LOG, holds_here, permission_here};
 use crate::plugin::admin_nav_registry::{PluginNavCard, PluginNavLink};
 use crate::tap::UserContext;
 
@@ -212,6 +213,13 @@ pub enum Gate {
     /// host `administer site menus`, for that site's own
     /// ([`crate::services::site_menu::permission_here`]).
     ManagesMenus,
+    /// Whoever reads the audit log here: `view audit log`, or on a site's own
+    /// host `view site audit trail`, for that site's own
+    /// ([`crate::models::role::permission_here`]).
+    ReadsAuditLog,
+    /// Whoever reads the tool invocations here: `administer site`, or on a
+    /// site's own host `view site audit trail`, for that site's own.
+    ReadsToolInvocations,
     /// The site administrator (a holder of a role with `is_admin`), as `require_admin` asks.
     Administrator,
 }
@@ -235,6 +243,8 @@ impl Gate {
             Self::ManagesSettings => viewer.can(crate::services::site_settings::permission_here()),
             Self::ManagesTiles => viewer.can(crate::services::tile_edit::permission_here()),
             Self::ManagesMenus => viewer.can(crate::services::site_menu::permission_here()),
+            Self::ReadsAuditLog => holds_here(viewer, VIEW_AUDIT_LOG),
+            Self::ReadsToolInvocations => viewer.can(super::admin_reports::tools_permission_here()),
             Self::Administrator => viewer.is_network_admin(),
         }
     }
@@ -251,6 +261,8 @@ impl Gate {
             Self::ManagesSettings => vec![crate::services::site_settings::permission_here()],
             Self::ManagesTiles => vec![crate::services::tile_edit::permission_here()],
             Self::ManagesMenus => vec![crate::services::site_menu::permission_here()],
+            Self::ReadsAuditLog => vec![permission_here(VIEW_AUDIT_LOG)],
+            Self::ReadsToolInvocations => vec![super::admin_reports::tools_permission_here()],
             Self::Administrator => Vec::new(),
         }
     }
@@ -480,7 +492,7 @@ const fn page(
 
 use Gate::{
     Administrator, AnyPermission, CreatesContent, ManagesMenus, ManagesPeople, ManagesSettings,
-    ManagesTiles, Permission,
+    ManagesTiles, Permission, ReadsAuditLog, ReadsToolInvocations,
 };
 use Group::{Appearance, Configuration, Content, Extend, Network, People, Reports, Structure};
 
@@ -1124,13 +1136,12 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
         synonyms: &["tools", "mcp", "api calls", "invocations", "ai"],
         ..page(
             Reports,
             "Tool invocations",
             "/admin/reports/tools",
-            Permission("administer site"),
+            ReadsToolInvocations,
             "What was asked of the site through its tools, by whom, and how it ended.",
         )
     },
@@ -1152,14 +1163,13 @@ pub const LINKS: &[Link] = &[
         )
     },
     Link {
-        at: At::Install,
         plugin: Some(AUDIT_LOG),
         synonyms: &["history", "who changed", "trail", "security"],
         ..page(
             Reports,
             "Audit log",
             "/admin/reports/audit",
-            Permission("view audit log"),
+            ReadsAuditLog,
             "Who changed what, and when.",
         )
     },
@@ -3563,6 +3573,36 @@ mod tests {
         assert!(!offered_to(own), "a single site");
     }
 
+    /// The two reports of the audit trail are on every host, for whoever holds
+    /// the network's permission or, on a site's own host, the site's own.
+    #[tokio::test]
+    async fn the_audit_trail_is_the_sites_own_on_a_site() {
+        let own = crate::models::role::VIEW_SITE_AUDIT_TRAIL;
+        for (href, site) in [
+            ("/admin/reports/audit", VIEW_AUDIT_LOG),
+            ("/admin/reports/tools", "administer site"),
+        ] {
+            let offered_to = |permission: &'static str| {
+                let viewer =
+                    UserContext::authenticated(Uuid::now_v7(), vec![permission.to_string()]);
+                offered_pages(&viewer, &[AUDIT_LOG.to_string()], &[], &[])
+                    .iter()
+                    .any(|p| p.href == href)
+            };
+            for (network_host, opens, closed) in [(true, site, own), (false, own, site)] {
+                assert!(on_host(network_host, || offered_to(opens)).await);
+                assert!(!on_host(network_host, || offered_to(closed)).await);
+                let who = on_host(network_host, || {
+                    placement_here(href, &[AUDIT_LOG.to_string()], &[])
+                })
+                .await;
+                assert_eq!(who.permissions, [opens]);
+            }
+            assert!(offered_to(site), "a single site");
+            assert!(!offered_to(own), "a single site");
+        }
+    }
+
     // --- install pages (BG102) ---
 
     /// The pages whose data or setting belongs to the whole install: on a
@@ -3574,7 +3614,6 @@ mod tests {
         "/admin/reports/status",
         "/admin/reports/cron",
         "/admin/reports/timers",
-        "/admin/reports/tools",
         "/admin/reports/mail",
         "/admin/config/media",
         "/admin/config/languages",
@@ -3585,7 +3624,6 @@ mod tests {
         "/admin/structure/stages",
         "/admin/content/stages",
         "/admin/structure/records",
-        "/admin/reports/audit",
     ];
 
     #[test]

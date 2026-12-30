@@ -8,12 +8,12 @@
 //! cron ([`prune`]).
 
 use anyhow::{Context, Result};
-use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::models::SiteConfig;
+use crate::services::audit::{AuditActor, acting, bind_actor, sweep_network_actors};
 
 /// What replaces a sensitive value.
 pub const REDACTED: &str = "[redacted]";
@@ -111,7 +111,9 @@ pub struct Record {
     pub duration_ms: i64,
 }
 
-/// Write one row.
+/// Write one row, of the site the request or job is on (the main site outside
+/// one). A network administrator's on a site names nobody, as an audit row
+/// does ([`crate::services::audit`]).
 ///
 /// # Errors
 ///
@@ -122,17 +124,30 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     } else {
         record.input
     };
-    sqlx::query(
-        "INSERT INTO tool_invocation (id, created, tool, effect, channel, user_id, \
-         credential_id, credential_kind, oauth_client_id, input, outcome, proposal_id, \
-         duration_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+    let actor = AuditActor::current();
+    bind_actor(
+        concat!(
+            acting!(),
+            ", actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, details) \
+               SELECT $1, $2, $3, $13 FROM person WHERE network) \
+             INSERT INTO tool_invocation (id, tenant_id, by_network, created, tool, effect, \
+                 channel, user_id, credential_id, credential_kind, oauth_client_id, input, \
+                 outcome, proposal_id, duration_ms) \
+             SELECT $1, $2, network, $6, $7, $8, $9, CASE WHEN NOT network THEN $3 END, \
+                    $10, $11, $12, \
+                    CASE WHEN network THEN audit_without_person($13, words) ELSE $13 END, \
+                    $14, $15, $16 \
+             FROM person"
+        ),
+        Uuid::now_v7(),
+        crate::tenant_scope::write_tenant(),
+        record.user_id,
+        &actor.ip,
     )
-    .bind(Uuid::now_v7())
     .bind(chrono::Utc::now().timestamp())
     .bind(record.tool)
     .bind(record.effect)
     .bind(record.channel)
-    .bind(record.user_id)
     .bind(record.credential_id)
     .bind(record.credential_kind)
     .bind(record.oauth_client_id)
@@ -184,86 +199,10 @@ pub async fn prune(pool: &PgPool) -> Result<u64> {
         .context("failed to prune tool invocations")?;
         total += result.rows_affected();
         if result.rows_affected() < PRUNE_BATCH as u64 {
+            sweep_network_actors(pool).await?;
             return Ok(total);
         }
     }
-}
-
-/// A row, as the report lists it.
-#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
-pub struct Row {
-    pub id: Uuid,
-    pub created: i64,
-    pub tool: String,
-    pub effect: String,
-    pub channel: String,
-    pub user_id: Option<Uuid>,
-    pub user_name: Option<String>,
-    pub credential_kind: String,
-    pub outcome: String,
-    pub duration_ms: i64,
-    pub input: Value,
-}
-
-/// What the report filters on.
-#[derive(Debug, Clone, Default)]
-pub struct Filter {
-    pub tool: Option<String>,
-    pub effect: Option<String>,
-    pub channel: Option<String>,
-    pub outcome: Option<String>,
-    pub user: Option<String>,
-}
-
-/// One page of rows, newest first, and how many match.
-///
-/// # Errors
-///
-/// A database failure.
-pub async fn list(
-    pool: &PgPool,
-    filter: &Filter,
-    limit: i64,
-    offset: i64,
-) -> Result<(Vec<Row>, i64)> {
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tool_invocation t LEFT JOIN users u ON u.id = t.user_id \
-         WHERE ($1::text IS NULL OR t.tool = $1) \
-         AND ($2::text IS NULL OR t.effect = $2) \
-         AND ($3::text IS NULL OR t.channel = $3) \
-         AND ($4::text IS NULL OR t.outcome = $4) \
-         AND ($5::text IS NULL OR u.name ILIKE '%' || $5 || '%')",
-    )
-    .bind(&filter.tool)
-    .bind(&filter.effect)
-    .bind(&filter.channel)
-    .bind(&filter.outcome)
-    .bind(&filter.user)
-    .fetch_one(pool)
-    .await
-    .context("failed to count tool invocations")?;
-    let rows = sqlx::query_as::<_, Row>(
-        "SELECT t.id, t.created, t.tool, t.effect, t.channel, t.user_id, u.name AS user_name, \
-         t.credential_kind, t.outcome, t.duration_ms, t.input \
-         FROM tool_invocation t LEFT JOIN users u ON u.id = t.user_id \
-         WHERE ($1::text IS NULL OR t.tool = $1) \
-         AND ($2::text IS NULL OR t.effect = $2) \
-         AND ($3::text IS NULL OR t.channel = $3) \
-         AND ($4::text IS NULL OR t.outcome = $4) \
-         AND ($5::text IS NULL OR u.name ILIKE '%' || $5 || '%') \
-         ORDER BY t.created DESC, t.id DESC LIMIT $6 OFFSET $7",
-    )
-    .bind(&filter.tool)
-    .bind(&filter.effect)
-    .bind(&filter.channel)
-    .bind(&filter.outcome)
-    .bind(&filter.user)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await
-    .context("failed to list tool invocations")?;
-    Ok((rows, total))
 }
 
 #[cfg(test)]

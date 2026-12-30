@@ -376,8 +376,8 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     if let Some(added) = copy_role_in(&mut tx, &audit, tenant, &template, &permissions).await? {
         tx.commit().await?;
         site_roles::roles_changed(tenant);
-        record_role(&audit, "create", added.role.id, &added.role.name).await;
-        record_grants(&audit, added.role.id, &added.role.name, &added.diff).await;
+        record_role(&audit, tenant, "create", added.role.id, &added.role.name).await;
+        record_grants(&audit, tenant, added.role.id, &added.role.name, &added.diff).await;
         return Ok(Adopted::Copied {
             permissions: permissions.iter().map(|p| (*p).to_string()).collect(),
         });
@@ -417,7 +417,7 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
     .await?;
     tx.commit().await?;
     site_roles::roles_changed(tenant);
-    record_grants(&audit, existing.id, &existing.name, &diff).await;
+    record_grants(&audit, tenant, existing.id, &existing.name, &diff).await;
     Ok(Adopted::Replaced {
         added: diff.granted,
         removed: diff.revoked,

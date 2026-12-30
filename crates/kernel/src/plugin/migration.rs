@@ -2,7 +2,9 @@
 //!
 //! Reads SQL migration files declared in a plugin's `info.toml`, tracks
 //! which have been applied in the `plugin_migration` table, and runs
-//! pending migrations inside a per-plugin transaction.
+//! pending migrations inside a per-plugin transaction. A file whose first line
+//! is `-- no-transaction` runs outside it, on its own: an index built
+//! `CONCURRENTLY` on a table that is being written.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -32,8 +34,9 @@ pub async fn get_applied_migrations(
 /// Run pending migrations for a single plugin.
 ///
 /// Reads SQL files from disk, skips already-applied ones, and runs pending
-/// migrations in a single transaction. Records each applied migration in
-/// `plugin_migration`.
+/// migrations in a single transaction, split only where a file asks to run
+/// outside one ([`runs_outside_a_transaction`]). Records each applied
+/// migration in `plugin_migration`.
 ///
 /// Returns the list of newly applied migration names.
 ///
@@ -117,6 +120,71 @@ fn describe(error: &sqlx::Error, timeout: Duration) -> String {
     error.to_string()
 }
 
+/// Record in `plugin_migration` that `file` of `plugin` is applied.
+async fn record_applied(conn: &mut PgConnection, plugin: &str, file: &str, now: i64) -> Result<()> {
+    sqlx::query("INSERT INTO plugin_migration (plugin, migration, applied_at) VALUES ($1, $2, $3)")
+        .bind(plugin)
+        .bind(file)
+        .bind(now)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Whether a migration file asks to run outside a transaction, as a kernel
+/// migration does: by its first line.
+fn runs_outside_a_transaction(sql: &str) -> bool {
+    sql.starts_with("-- no-transaction")
+}
+
+/// Run `sql`, one statement that cannot run in a transaction, on its own.
+///
+/// `CREATE INDEX CONCURRENTLY` waits, by design, for every older transaction
+/// and reads a whole table, so neither `lock_timeout` nor the time a plugin's
+/// statement may take holds here: either would cancel it and leave an INVALID
+/// index under its name. A build that failed anyway leaves one too, and the
+/// next run fails on it, naming it, rather than record the file over it
+/// (`DROP INDEX CONCURRENTLY <name>`, then migrate again).
+async fn run_outside_a_transaction(
+    conn: &mut PgConnection,
+    plugin: &str,
+    file: &str,
+    sql: String,
+) -> Result<()> {
+    let (lock_timeout, statement_timeout): (String, String) = sqlx::query_as(
+        "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let set = "SELECT set_config('lock_timeout', $1, false), \
+               set_config('statement_timeout', $2, false)";
+    sqlx::query(set)
+        .bind("0")
+        .bind("0")
+        .execute(&mut *conn)
+        .await?;
+    info!(
+        plugin,
+        migration = file,
+        "a plugin migration runs outside a transaction, without a timeout"
+    );
+    let ran = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut *conn).await;
+    sqlx::query(set)
+        .bind(lock_timeout)
+        .bind(statement_timeout)
+        .execute(&mut *conn)
+        .await?;
+    ran.map_err(|e| {
+        let failed = PluginError::MigrationFailed {
+            plugin: plugin.to_string(),
+            migration: file.to_string(),
+            details: e.to_string(),
+        };
+        anyhow::Error::new(e).context(failed)
+    })?;
+    Ok(())
+}
+
 /// [`run_plugin_migrations`] on a connection that already holds the lock, with
 /// `timeout` for each statement.
 async fn run_plugin_migrations_on(
@@ -166,7 +234,9 @@ async fn run_plugin_migrations_on(
         "running pending migrations"
     );
 
-    // Run all pending migrations in a single transaction (atomic per plugin)
+    // Run all pending migrations in a single transaction (atomic per plugin).
+    // A file that runs outside one splits it: what came before is committed
+    // and recorded first, so a run that fails there goes on from that file.
     let mut tx = conn.begin().await?;
     let now = chrono::Utc::now().timestamp();
     let mut newly_applied = Vec::new();
@@ -194,6 +264,15 @@ async fn run_plugin_migrations_on(
             "executing migration"
         );
 
+        if runs_outside_a_transaction(&sql) {
+            tx.commit().await?;
+            run_outside_a_transaction(conn, plugin_name, migration_file, sql).await?;
+            record_applied(conn, plugin_name, migration_file, now).await?;
+            tx = conn.begin().await?;
+            newly_applied.push(migration_file.to_string());
+            continue;
+        }
+
         limit_statements(&mut tx, timeout).await?;
         // Use raw_sql instead of query() because migration files contain
         // multiple SQL statements. query() uses prepared statements which
@@ -211,15 +290,7 @@ async fn run_plugin_migrations_on(
                 anyhow::Error::new(e).context(failed)
             })?;
 
-        // Record in plugin_migration
-        sqlx::query(
-            "INSERT INTO plugin_migration (plugin, migration, applied_at) VALUES ($1, $2, $3)",
-        )
-        .bind(plugin_name)
-        .bind(*migration_file)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        record_applied(&mut tx, plugin_name, migration_file, now).await?;
 
         newly_applied.push(migration_file.to_string());
     }

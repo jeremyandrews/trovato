@@ -1237,9 +1237,9 @@ fn a_deleted_sites_rows_go_with_it() {
 /// `size` rows at most, keeping its place under `name`. Returns how many rows
 /// it placed.
 async fn place(name: &str, size: i64, batches: usize) -> u64 {
-    // The job does not exist yet.
-    let _ = (name, size, batches);
-    0
+    trovato_kernel::services::audit_placing::place(&app().db, name, size, batches)
+        .await
+        .expect("the job runs")
 }
 
 /// An item stored on `site`, written by its owner.

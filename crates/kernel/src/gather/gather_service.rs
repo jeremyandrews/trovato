@@ -5553,11 +5553,9 @@ impl GatherService {
                     rel.target_table
                 );
             }
-            if !viewer.can(entity.permission) {
-                return Err(anyhow::Error::new(access::denied(
-                    viewer,
-                    entity.permission,
-                )));
+            let permission = entity.permission_here();
+            if !viewer.can(permission) {
+                return Err(anyhow::Error::new(access::denied(viewer, permission)));
             }
             return Ok(Some(entity));
         }

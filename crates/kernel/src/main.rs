@@ -3042,7 +3042,8 @@ async fn run_user_command(action: UserAction) -> Result<()> {
                     )
                     .await;
                 audit
-                    .record(
+                    .record_on(
+                        user.tenant_id,
                         "unlock",
                         "user",
                         user.id,
@@ -3084,7 +3085,8 @@ async fn run_user_command(action: UserAction) -> Result<()> {
             }
             if reset.changed() {
                 println!("{}", end_sessions_from_cli(&config, user.id).await);
-                second_factor::record_reset(&audit, user.id, reset, ResetBy::Cli).await;
+                second_factor::record_reset(&audit, user.tenant_id, user.id, reset, ResetBy::Cli)
+                    .await;
             }
         }
         UserAction::RoleAdd { username, role } => {

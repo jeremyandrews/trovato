@@ -444,6 +444,14 @@ impl CronTasks {
         crate::services::mail_worker::purge(&self.pool, &config, 1000).await
     }
 
+    /// Gives older rows of the audit log and of the tool invocations their
+    /// site where it is certain, a bounded number per run
+    /// ([`crate::services::audit_placing`], BG57s26). Returns how many got one.
+    pub async fn audit_rows_placed(&self) -> Result<u64> {
+        use crate::services::audit_placing::{BATCH, BATCHES, place};
+        place(&self.pool, "cron", BATCH, BATCHES).await
+    }
+
     /// Scans items an earlier release never counted (no `item_accessibility`
     /// row yet) for images in their rich text with no alternative, one
     /// bounded batch per run, so a site with existing content catches up over

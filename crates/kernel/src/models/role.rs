@@ -158,6 +158,10 @@ pub const KERNEL_PERMISSIONS: &[&str] = &[
     // A site's own menus on the site's own host (BG79, `services::site_menu`),
     // granted as the tiles' permission is.
     "administer site menus",
+    // A site's own audit trail and tool invocations on the site's own host
+    // (BG57s26, `/admin/reports/audit` and `/admin/reports/tools`), granted as
+    // the tiles' permission is.
+    "view site audit trail",
     // The menus of the network's own site and of a single site (BG100). A
     // migration grants it to every role there holding `administer site`,
     // which opened them before.
@@ -374,11 +378,21 @@ pub const ADMINISTER_SITE_GROUP_TYPES: &str = "administer site group types";
 /// type reaches every site.
 pub const ADMINISTER_GROUP_TYPES: &str = "administer group types";
 
+/// The permission that opens a site's own audit trail and tool invocations on
+/// the site's own host (BG57s26), where [`VIEW_AUDIT_LOG`] opens nothing.
+pub const VIEW_SITE_AUDIT_TRAIL: &str = "view site audit trail";
+
+/// The audit log plugin's permission: every site's rows, on the network host
+/// and on a single site. Network only.
+pub const VIEW_AUDIT_LOG: &str = "view audit log";
+
 /// The network permissions whose work a site does on its own host under a
 /// site permission of its own: on a site's own host a gate naming the first
 /// is decided by the second ([`permission_here`]).
-pub const SITE_COUNTERPARTS: &[(&str, &str)] =
-    &[(ADMINISTER_GROUP_TYPES, ADMINISTER_SITE_GROUP_TYPES)];
+pub const SITE_COUNTERPARTS: &[(&str, &str)] = &[
+    (ADMINISTER_GROUP_TYPES, ADMINISTER_SITE_GROUP_TYPES),
+    (VIEW_AUDIT_LOG, VIEW_SITE_AUDIT_TRAIL),
+];
 
 /// The permission that decides a gate naming `permission` in the current
 /// scope: on a site's own host, the site counterpart of a network
