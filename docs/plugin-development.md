@@ -972,8 +972,7 @@ reaches every site, and a setting a site changed stays that site's. So a plugin
 must not take the fields or settings it declared for given: read the item, and
 leave out what a site took away.
 
-- A migration that seeds a type with `INSERT INTO item_type ... ON CONFLICT
-  (type) DO NOTHING` works as before.
+- A migration that seeds a type, and leaves one that is there, works as before.
 - **Never change a type with `UPDATE item_type` in a later migration.** It changes
   the shipped type alone: a site that changed the type reads its own copy, which
   the statement does not touch, so that site never gets the field or the setting,
