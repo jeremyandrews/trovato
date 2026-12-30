@@ -41,7 +41,7 @@ use super::helpers::{
 use super::web_tool;
 
 /// The listing, and where every form here returns.
-pub(super) const BASE: &str = "/admin/structure/tiles";
+const BASE: &str = "/admin/structure/tiles";
 
 /// The add and edit form.
 const TILE_FORM_ID: &str = "tile_form";

@@ -19,7 +19,7 @@ use trovato_kernel::content::menu_link_kind::NewMenuLink;
 use trovato_kernel::menu::item_links;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tile_placement::CreatePlacement;
-use trovato_kernel::models::{CreateItem, UpdateItem};
+use trovato_kernel::models::{CreateItem, CreateItemType, ItemType, UpdateItem};
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
@@ -83,6 +83,11 @@ async fn item(app: &'static TestApp, item_type: &str, title: &str, fields: Value
 
 /// A content type with `fields`, gone with its items when the test ends.
 async fn content_type(app: &'static TestApp, fields: Value) -> String {
+    a_type(app, "content", json!({ "fields": fields })).await
+}
+
+/// A type of `kind` with `settings`, gone with its items when the test ends.
+async fn a_type(app: &'static TestApp, kind: &str, settings: Value) -> String {
     let name = own("bg167g_");
     let gone = name.clone();
     defer_cleanup(move || async move {
@@ -94,11 +99,23 @@ async fn content_type(app: &'static TestApp, fields: Value) -> String {
         }
         app.state.content_types().invalidate(&gone);
     });
-    app.state
-        .content_types()
-        .replace(&name, "Farm", None, json!({ "fields": fields }))
+    // The kind of a type is said when it is made; the registry reads it after.
+    let made = CreateItemType {
+        type_name: name.clone(),
+        label: "Farm".to_string(),
+        description: None,
+        has_title: Some(true),
+        title_label: Some("Title".to_string()),
+        plugin: "core".to_string(),
+        settings: Some(settings.clone()),
+        kind: kind.to_string(),
+    };
+    ItemType::create(&app.db, made)
         .await
-        .expect("save the type");
+        .expect("make the type");
+    let types = app.state.content_types();
+    let read = types.replace(&name, "Farm", None, settings).await;
+    read.expect("read the type");
     name
 }
 
@@ -937,6 +954,57 @@ fn a_visitor_reads_a_tile_in_the_pages_language() {
             )
             .await;
         reads(["Hours", "Nine to five"], "off the site").await;
+    });
+}
+
+/// A tile of a moderated type has the states of its workflow on the form, as
+/// content has, and the list of what waits leads who may edit tiles to it.
+#[test]
+fn a_moderated_tile_waits_in_the_list_with_its_form() {
+    run_test(async {
+        let app = site().await;
+        let settings = json!({
+            "fields": [{ "field_name": "body", "label": "Body", "field_type": "TextLong" }],
+            "tile": { "renderer": "text" },
+            "moderation": true,
+        });
+        let notice = a_type(app, "tile", settings).await;
+        let words =
+            json!({ "body": { "value": "<p>Mind the dog</p>", "format": "filtered_html" } });
+        let tile = item(app, &notice, "Notice", words).await;
+        let builder = Browser::holding(
+            app,
+            &[
+                "access content",
+                "access administration pages",
+                "administer site",
+                "view latest version",
+                "use editorial transition create_new_draft",
+            ],
+        )
+        .await;
+        let title = own("Avviso ");
+        let at = italian(tile);
+        let form = builder.page(&at).await;
+        assert!(form.contains("name=\"_moderation_state\"") && !form.contains("_published_box"));
+        builder
+            .submit(
+                &at,
+                "content_translation_form",
+                &at,
+                &[
+                    ("title", &title),
+                    ("body", "<p>Attenti al cane</p>"),
+                    ("_moderation_state", "draft"),
+                ],
+            )
+            .await;
+        assert_eq!(shown(app, tile).await, None, "readers have no draft");
+        let list = builder.page("/admin/content/moderated").await;
+        let found = list.find(&title).expect("what waits is listed");
+        let row = &list[list[..found].rfind("<tr").unwrap()..];
+        let row = &row[..row.find("</tr>").unwrap()];
+        assert!(row.contains(&format!("href=\"{at}\"")), "{row}");
     });
 }
 

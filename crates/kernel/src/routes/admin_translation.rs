@@ -3,7 +3,7 @@
 //! Provides a side-by-side translation UI for translating items into
 //! different languages. One screen serves every kind that is translated:
 //! content, media, tiles and menu links. What differs between them, who opens it
-//! and which page of the admin it is under, is in [`super::translation_home`].
+//! and which page of the admin it is under, is in `translation_home`.
 
 use std::collections::HashSet;
 

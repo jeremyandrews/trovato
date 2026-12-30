@@ -78,7 +78,7 @@ impl Home {
                 original: edit_path(viewer, item.id),
             },
             TILE_CODE => {
-                let tiles = super::tile_admin::BASE;
+                let tiles = "/admin/structure/tiles";
                 let placed = crate::models::tile_placement::first_of_tile(state.db(), item.id)
                     .await
                     .map_err(unread)

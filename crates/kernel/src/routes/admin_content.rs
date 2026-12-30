@@ -622,6 +622,8 @@ async fn list_moderated(
     let mut visible = std::collections::HashSet::new();
     // A draft of a language is for who may translate the item.
     let mut translatable = std::collections::HashSet::new();
+    // Of those, the ones whose form opens for the viewer.
+    let mut openable = std::collections::HashSet::new();
     for item in &items {
         if !allowed(&state, item, "view", &viewer).await {
             continue;
@@ -629,6 +631,9 @@ async fn list_moderated(
         visible.insert(item.id);
         if originals.contains(&item.id) && state.items().may_translate(item, &viewer).await {
             translatable.insert(item.id);
+            if super::translation_home::may_open(&state, &viewer, item).await {
+                openable.insert(item.id);
+            }
         }
     }
     let language_names = crate::models::Language::names(state.db()).await;
@@ -697,8 +702,7 @@ async fn list_moderated(
                     "language": language_names.get(&t.language).unwrap_or(&t.language),
                     "review": format!("{screens}/revisions/{}", t.version),
                     "revisions": format!("{screens}/revisions"),
-                    // The form asks for the permission by name.
-                    "edit": viewer.can(crate::content::TRANSLATE_CONTENT).then_some(screens),
+                    "edit": openable.contains(&t.item_id).then_some(screens),
                 });
                 (t.changed, row(&t.item_type, t.author_id, &t.state, more))
             }),
