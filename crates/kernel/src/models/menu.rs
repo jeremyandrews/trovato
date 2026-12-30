@@ -167,12 +167,35 @@ impl Menu {
     }
 
     /// Store the record over the one here has, or as a new one: what a config
-    /// import does with a file.
+    /// import does with a file. A `max_depth` lower than the record's is
+    /// refused while the menu holds links deeper than it, checked under the
+    /// menu's lock, as every write of its links is ([`crate::content::menu_tree`]).
     ///
     /// # Errors
     ///
-    /// When it cannot be written.
+    /// When it cannot be written, or a link is deeper than the new `max_depth`.
     pub async fn save(&self, pool: &PgPool) -> Result<()> {
+        let mut tx = pool.begin().await.context("failed to start transaction")?;
+        let stored: Option<i32> = sqlx::query_scalar(
+            "SELECT max_depth FROM menu WHERE tenant_id = $1 AND name = $2 FOR NO KEY UPDATE",
+        )
+        .bind(write_tenant())
+        .bind(&self.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("failed to lock a menu")?;
+        let limit = self
+            .max_depth
+            .clamp(1, crate::content::menu_tree::DEPTH_LIMIT);
+        if stored.is_some_and(|was| self.max_depth < was)
+            && crate::content::menu_tree::deeper_than(&mut tx, &self.name, limit).await?
+        {
+            anyhow::bail!(
+                "menu {}: its links go deeper than a max_depth of {}",
+                self.name,
+                self.max_depth
+            );
+        }
         sqlx::query(
             "INSERT INTO menu (tenant_id, name, label, description, max_depth, link_types, \
              settings) VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -187,9 +210,10 @@ impl Menu {
         .bind(self.max_depth)
         .bind(&self.link_types)
         .bind(&self.settings)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("failed to save a menu")?;
+        tx.commit().await.context("failed to commit a menu")?;
         Ok(())
     }
 

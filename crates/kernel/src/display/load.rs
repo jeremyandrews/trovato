@@ -465,9 +465,15 @@ pub(crate) async fn load_targets(
         .collect();
     if !file_ids.is_empty() {
         let storage = state.files().storage();
+        let words = crate::routes::gather::query_language(state, language);
         match state
             .items()
-            .servable_files_by_id(&file_ids, |uri| storage.public_url(uri), viewer)
+            .servable_files_by_id(
+                &file_ids,
+                |uri| storage.public_url(uri),
+                viewer,
+                words.as_deref(),
+            )
             .await
         {
             Ok(files) => support.files.extend(files),

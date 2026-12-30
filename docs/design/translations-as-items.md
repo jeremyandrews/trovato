@@ -1,6 +1,7 @@
 # Translations as items
 
-Status: design and part plan (BG167). T1 to T4 are done; each other part in
+Status: design and part plan (BG167). T1 to T5 and T10 are done, and T11 for
+content, media, tiles and menu links; each other part in
 [the part plan](#part-plan) becomes its own pull request. It builds on
 [everything-is-an-item.md](everything-is-an-item.md) (kinds, row effects, the
 Kind access step), [media-tiles-menus-as-items.md](media-tiles-menus-as-items.md)
@@ -332,9 +333,21 @@ A field is **translatable** or **shared**. By its type:
 
 Until T8 a field of `PageBuilder`, `Blocks` or `Compound` is translated whole.
 
+A tile keeps its settings in fields too, and some of those are texts: which menu,
+which gather, which spread, which languages. They are no words, so in a type of kind
+`tile` the fields its renderer reads as settings are shared, whatever their type
+(`content::tile_kind::share_settings`, since T11). That is read from the type each
+time and never stored, so a type says only what its owner chose. Its body, and the
+label and placeholder of a search box, are translatable. A system field (`settings.system`),
+which the kernel writes and no form shows, is shared too: the MIME type of a picture
+is stored as a text, and is a fact.
+
 `settings.translatable` on a field turns it over, so that a site can have a
 photo with words in it for each language. A plugin's field kind that says
-nothing is shared.
+nothing is shared. Stored as `null` it says that the field is what its type is
+anyway: on a tile's setting that is a choice, each language its own, and not the
+same as no key. The form of a system field does not offer the choice, since the
+kernel writes the value and there is nothing to choose.
 
 For a link, `true` gives each language an address of its own and `false` shares
 the title too. A plugin's declaration of a field never changes what a site chose.
@@ -690,6 +703,12 @@ model.
 | Publish a translation of a moderated type | the transitions of the original type's workflow |
 | Read or write one field | `tap_field_access`, asked with the original's type and the original; the translate form has no box for a field its translator may not view, and its save keeps the words of it |
 | Delete for good | who may delete the original |
+
+The screen asks this rule of the original at every address
+(`routes::translation_home::may_open`), and the tools ask the same. One difference
+stays on content, as before T3: its form asks for `translate content` by name, so
+who may edit content and lacks it reads the history, goes back and uses the tools,
+and does not open the form. On the other kinds `translate content` opens nothing.
 
 The author of a translation has no rights from being its author. "Edit own" is
 about the original's author.
@@ -1186,7 +1205,8 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
     `delete` of an item that names a translation deleted its words for good, and is
     refused.
 
-11. **T11. The Translate tab on every kind.**
+11. **T11. The Translate tab on every kind.** Done for content, media, tiles and
+    menu links; tags and profiles are still to do.
     Scope: media, tiles, menu links, tags and profiles, each when its own move
     has landed. One screen, used by all.
     Migration: none. Waits on: T4 and the move of the kind. Used by: nothing
@@ -1194,6 +1214,32 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
     Screenshots: the tab on each kind.
     Tests that fail today, `translation_kinds_test.rs`: for each kind, who may
     edit it may translate it and go back, and who may only see it may not.
+    As built: the addresses stay `/admin/content/{id}/translate` for every kind.
+    What a kind adds is where its screens belong (`routes::translation_home`): the
+    page the navigation marks, and the form of the original that the links lead
+    back to. The tab is on the edit form of content, of media (both forms) and of
+    tiles, and beside the item in the media library and the list of tiles. The form
+    names what is the same in every language, so that nobody looks for it there.
+    A page did not show the words of a media item: its name, alternative text and
+    transcript came from the original in every language. They are laid over it now by
+    the overlay function, in the statement that reads the page's media
+    (`content::media_load`), and the alternative text of a `File` field in the one
+    that reads its files. Nor did a page show the words of a tile: it reads its tiles
+    in their own words, and the reader that knew translations drew no page. The one
+    statement of a page's tiles brings them now (`TileService::of_page`). No page
+    runs a statement more (`the_words_of_media_and_tiles_cost_no_statement`). A page
+    in another language ran one more already, for the address after the language, and
+    an item's page another, for the item's own words.
+    Still to do:
+    - **Menu links** have the screen, its access and their place in the admin, and
+      no tab: the menu screens and every page read the `menu_link` table until its
+      rows become items (BG15 part 20). That part adds the link to
+      `languages_path` beside each row, and the menus of
+      `menu::item_links` show the translated text already.
+    - **Tags** wait for their move (BG11 part 13). It gives them a line in
+      `translation_home::Home::of`, and a tab on the form of a term.
+    - **Profiles** are a kind by name alone, with no item of theirs to translate.
+    - Comments and form submissions are never translated.
 
 | Part | Size | Before 1.0.0 | Why | Waits on |
 |---|---|---|---|---|

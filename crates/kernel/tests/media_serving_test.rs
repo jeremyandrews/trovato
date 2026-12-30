@@ -613,7 +613,7 @@ fn a_value_a_translation_does_not_show_opens_no_file() {
             assert_eq!(visited(app, &photo).await, status, "own in each: {each}");
             assert_eq!(visited(app, &linked).await, StatusCode::OK);
             let row = items
-                .files_for_rows(&[photo.id], &[page], str::to_string)
+                .files_for_rows(&[photo.id], &[page], None, str::to_string)
                 .await
                 .unwrap();
             assert_eq!(row[&photo.id].referenced_by.is_empty(), !each);
@@ -1900,6 +1900,7 @@ fn a_new_group_type_waits_for_its_own_items_alone() {
             id: item,
             item_type: &name,
             fields: &fields,
+            menu: None,
         };
         trovato_kernel::content::item_write::apply_row_effects(
             &mut writer,

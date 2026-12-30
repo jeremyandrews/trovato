@@ -1283,7 +1283,7 @@ async fn content_region(
     }
     // Tiles that cannot be read are the page's to report when it draws them.
     let theme = state.theme().current_theme_name();
-    let Ok(active) = state.tiles().active_under(&theme).await else {
+    let Ok(active) = state.tiles().of_page(state, &theme, page.language).await else {
         return layout.main_column(sidebar, &|_| false);
     };
     let roles = crate::services::tile::viewer_roles(page.viewer);

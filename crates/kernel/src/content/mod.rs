@@ -42,6 +42,7 @@ pub(crate) mod media_choices;
 pub mod media_field;
 pub(crate) mod media_load;
 pub mod menu_link_kind;
+pub mod menu_tree;
 pub mod moderation;
 pub mod owned_vocabulary;
 pub mod page_builder;
@@ -64,7 +65,7 @@ pub mod translation_drafts;
 pub mod translation_history;
 pub mod type_import;
 pub mod type_permissions;
-mod type_registry;
+pub(crate) mod type_registry;
 pub mod unique;
 pub mod view_counter;
 

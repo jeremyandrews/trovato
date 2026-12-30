@@ -108,7 +108,7 @@ struct TranslationSaveOutput {
 async fn translated_by(ctx: &ToolContext, id: Uuid) -> Result<Item, ToolError> {
     let missing = || ToolError::not_found(format!("item not found: {id}"));
     let items = ctx.state.items();
-    let item = items.load_shown(id).await.map_err(internal)?;
+    let item = items.load_original(id).await.map_err(internal)?;
     let item = item.ok_or_else(missing)?;
     if items.may_translate(&item, &ctx.user).await {
         Ok(item)
