@@ -400,6 +400,7 @@ impl ItemService {
                 version: revision_id,
                 source,
             },
+            record: None,
         };
         let (translation, written) = self.store_translation(write, user).await?;
         let said = |words: &Value| {

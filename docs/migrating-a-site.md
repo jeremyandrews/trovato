@@ -68,6 +68,23 @@ Running servers have dropped their cached copies; the next request reads the dat
 The article is at `/item/0192f0a0-0000-7000-8000-000000000101`, dated
 4 March 2019, with three revisions on its revisions page.
 
+### Its words in another language
+
+A site in two languages has the article in both. The language must be one the site
+has (`/admin/config/languages`), and the line comes after the article's:
+
+```json
+{"type":"translation","id":"0192f0a0-0000-7000-8000-000000000121","item_id":"0192f0a0-0000-7000-8000-000000000101","language":"it","title":"L'archivio trasloca","author_id":"0192f0a0-0000-7000-8000-00000000a001","created":"2019-03-11T09:00:00Z","changed":"2020-01-12T10:00:00Z","source_revision_id":"0192f0a0-0000-7000-8000-000000000112","fields":{"body":{"value":"<p>L'archivio trasloca giovedì.</p>","format":"filtered_html"}}}
+{"type":"revision","id":"0192f0a0-0000-7000-8000-000000000122","item_id":"0192f0a0-0000-7000-8000-000000000121","author_id":"0192f0a0-0000-7000-8000-00000000a001","title":"L'archivio trasloca","created":"2019-03-11T09:00:00Z","source_revision_id":"0192f0a0-0000-7000-8000-000000000111","fields":{"body":{"value":"<p>L'archivio trasloca.</p>","format":"filtered_html"}}}
+```
+
+`source_revision_id` is the version of the article the words were made from. This
+one says Thursday, and the article has said Friday since 2021, so the translate
+screen shows that the original changed. Leave it out when the old site does not know:
+the words are then taken to fit the article as it is. The `revision` line is the
+history of the Italian, by the translation's own id. Only what is translated goes in
+`fields`: a date or a price is the article's, in every language.
+
 ### Its comments, its address and its old address
 
 The same file can carry the article's comments, the address it had on the old
