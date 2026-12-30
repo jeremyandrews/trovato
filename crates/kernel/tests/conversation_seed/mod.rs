@@ -341,8 +341,8 @@ impl Seed {
             .unwrap();
         tx.commit().await.expect("commit");
         let _ = app.state.groups().delete_type(&self.conversation).await;
-        let _ = crate::common::remove_type(pool, &self.conversation).await;
-        let _ = crate::common::remove_type(pool, &self.message).await;
+        let _ = super::common::remove_type(pool, &self.conversation).await;
+        let _ = super::common::remove_type(pool, &self.message).await;
         for table in ["item", "group_relationship", "group_stats", "users"] {
             let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "VACUUM (ANALYZE, PARALLEL 0) {table}"

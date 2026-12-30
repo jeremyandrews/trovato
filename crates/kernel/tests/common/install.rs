@@ -23,7 +23,7 @@ impl Install {
         let (plugins, templates) = (base.join("plugins"), base.join("templates"));
         std::fs::create_dir_all(&plugins).unwrap();
         std::fs::create_dir_all(templates.join("pb")).unwrap();
-        for file in std::fs::read_dir(crate::common::project_root().join("templates/pb")).unwrap() {
+        for file in std::fs::read_dir(super::common::project_root().join("templates/pb")).unwrap() {
             let file = file.unwrap();
             std::fs::copy(file.path(), templates.join("pb").join(file.file_name())).unwrap();
         }
