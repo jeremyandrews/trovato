@@ -539,7 +539,7 @@ impl World {
             common::remove_type(db, t).await.expect("remove the type");
         }
         for sql in [
-            "DELETE FROM category_tag WHERE category_id = $1",
+            "DELETE FROM item WHERE category_id = $1",
             "DELETE FROM category WHERE id = $1",
         ] {
             sqlx::query(sql)

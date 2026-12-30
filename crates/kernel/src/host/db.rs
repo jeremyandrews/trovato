@@ -306,7 +306,10 @@ async fn do_query_raw(
         // The text that runs is not the one judged above.
         guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     }
-    let of_site = read_types(&scoped.sql)?;
+    // Judged as written; a table whose rows moved is read where they are,
+    // and the item types last, as the site reads them.
+    let moved = sql_guard::moved_relations(&scoped.sql);
+    let of_site = read_types(&moved)?;
     run_query(db, &of_site, params).await
 }
 

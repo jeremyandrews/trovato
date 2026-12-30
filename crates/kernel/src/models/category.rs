@@ -329,53 +329,31 @@ impl Category {
     }
 }
 
+/// The tags as the old table had them: the tag items and the workflow
+/// stages under the columns of `category_tag` (the view of BG11 part 13).
+const TAGS: &str = "category_tag_rows";
+
+/// The columns of a [`Tag`], unqualified.
+const TAG_COLUMNS: &str = "id, category_id, label, description, slug, weight, created, changed";
+
+/// The columns of a [`Tag`] under the alias `t`.
+const TAG_COLUMNS_T: &str =
+    "t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed";
+
 impl Tag {
     /// Which tags the current request's site sees, as an `AND` condition on
-    /// `category_tag` columns under `prefix` (`""` or `"t."`): its own tags,
-    /// and the workflow stages (tags of the `stages` category), which every
-    /// site shares (hosted tenancy part 2). Empty outside a `host` request.
+    /// the tag columns under `prefix` (`""` or `"t."`): its own tags, and the
+    /// workflow stages (tags of the `stages` category), which every site
+    /// shares (hosted tenancy part 2). Empty outside a `host` request.
     fn sql_filter(prefix: &str) -> String {
         crate::tenant_scope::sql_filter_tag(prefix)
     }
 
-    /// A slug for `label` that no tag of `category_id` has yet, or `None` when
-    /// the label slugifies to nothing. One query for the taken slugs.
-    async fn free_slug(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        category_id: &str,
-        label: &str,
-    ) -> Result<Option<String>> {
-        let mut base = crate::services::pathauto::slugify(label);
-        if base.len() > 120 {
-            base.truncate(120);
-            base = base.trim_end_matches('-').to_string();
-        }
-        if base.is_empty() {
-            return Ok(None);
-        }
-        let taken: Vec<String> = sqlx::query_scalar(
-            "SELECT slug FROM category_tag WHERE category_id = $1 \
-             AND (slug = $2 OR slug LIKE $2 || '-%')",
-        )
-        .bind(category_id)
-        .bind(&base)
-        .fetch_all(&mut **tx)
-        .await
-        .context("failed to read the slugs a category has")?;
-        if !taken.contains(&base) {
-            return Ok(Some(base));
-        }
-        let free = (1..)
-            .map(|n| format!("{base}-{n}"))
-            .find(|candidate| !taken.contains(candidate));
-        Ok(free)
-    }
-
-    /// Find a tag by ID.
+    /// Find a tag by ID: a tag item, or a workflow stage.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
         // Another site's tag does not exist in this request's site.
         let tag = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag WHERE id = $1{}",
+            "SELECT {TAG_COLUMNS} FROM {TAGS} WHERE id = $1{}",
             Self::sql_filter("")
         )))
         .bind(id)
@@ -393,8 +371,7 @@ impl Tag {
             return Ok(Vec::new());
         }
         sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
-            "SELECT id, category_id, label, description, slug, weight, created, changed \
-             FROM category_tag WHERE id = ANY($1){}",
+            "SELECT {TAG_COLUMNS} FROM {TAGS} WHERE id = ANY($1){}",
             Self::sql_filter("")
         )))
         .bind(ids)
@@ -416,8 +393,7 @@ impl Tag {
             return Ok(Vec::new());
         }
         sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
-            "SELECT id, category_id, label, description, slug, weight, created, changed \
-             FROM category_tag WHERE category_id = $1 \
+            "SELECT {TAG_COLUMNS} FROM {TAGS} WHERE category_id = $1 \
                AND (id = ANY($2) OR slug = ANY($3) \
                     OR lower(label) IN (SELECT lower(l) FROM unnest($4::text[]) AS l)){} \
              ORDER BY label, id",
@@ -432,17 +408,15 @@ impl Tag {
         .context("failed to find tags by name")
     }
 
-    /// Find a tag by slug within a category.
-    ///
-    /// Uses the partial unique index `idx_category_tag_category_slug` for lookups.
+    /// Find a tag by slug within a category: one read of the unique slug
+    /// index of the tag items (`idx_item_tag_slug`).
     pub async fn find_by_slug(
         pool: &PgPool,
         category_id: &str,
         slug: &str,
     ) -> Result<Option<Self>> {
         let tag = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
-            "SELECT id, category_id, label, description, slug, weight, created, changed \
-             FROM category_tag WHERE category_id = $1 AND slug = $2{}",
+            "SELECT {TAG_COLUMNS} FROM {TAGS} WHERE category_id = $1 AND slug = $2{}",
             Self::sql_filter("")
         )))
         .bind(category_id)
@@ -457,7 +431,7 @@ impl Tag {
     /// List all tags in a category ordered by weight.
     pub async fn list_by_category(pool: &PgPool, category_id: &str) -> Result<Vec<Self>> {
         let tags = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
-            "SELECT id, category_id, label, description, slug, weight, created, changed FROM category_tag WHERE category_id = $1{} ORDER BY weight, label",
+            "SELECT {TAG_COLUMNS} FROM {TAGS} WHERE category_id = $1{} ORDER BY weight, label, id",
             Self::sql_filter("")
         )))
         .bind(category_id)
@@ -501,7 +475,7 @@ impl Tag {
                        -- sort_path encodes the full ancestry as a text array so
                        -- siblings stay grouped under their parent (DFS pre-order).
                        ARRAY[lpad((t.weight::int + 32768)::text, 5, '0') || t.label] AS sort_path
-                FROM category_tag t
+                FROM category_tag_rows t
                 LEFT JOIN category_tag_hierarchy h ON t.id = h.tag_id
                 WHERE t.category_id = $1 AND h.parent_id IS NULL{tenant}
 
@@ -511,7 +485,7 @@ impl Tag {
                 SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight,
                        t.created, t.changed, tr.depth + 1,
                        tr.sort_path || (lpad((t.weight::int + 32768)::text, 5, '0') || t.label)
-                FROM category_tag t
+                FROM category_tag_rows t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
                 INNER JOIN tree tr ON h.parent_id = tr.id
                 WHERE t.category_id = $1{tenant}
@@ -551,157 +525,12 @@ impl Tag {
             .collect())
     }
 
-    /// Create a new tag.
-    ///
-    /// A tag created without a slug gets one from its label (B161), unique in
-    /// its category (`pv2-term`, then `pv2-term-1`, ...): the slug is the
-    /// address of the tag's page (`/category/tags/pv2-term`, through a gather
-    /// route's `tag_category` segment), so a tag added in the admin has a page
-    /// at once, as Drupal's pathauto gave a new term an alias. A label with
-    /// nothing a slug can carry gets none, as before.
-    pub async fn create(pool: &PgPool, mut input: CreateTag) -> Result<Self> {
-        let now = chrono::Utc::now().timestamp();
-        let id = Uuid::now_v7();
-
-        // The workflow stages are the network's (hosted tenancy part 2).
-        if input.category_id == "stages" && crate::tenant_scope::on_site_host() {
-            anyhow::bail!("stages are changed on the main site only");
-        }
-
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-
-        if input.slug.as_deref().is_none_or(str::is_empty) {
-            input.slug = Self::free_slug(&mut tx, &input.category_id, &input.label).await?;
-        }
-
-        // Insert tag
-        // Only into a vocabulary this request's site sees: its own or the
-        // network's (hosted tenancy part 2); no row otherwise.
-        let inserted = sqlx::query(AssertSqlSafe(format!(
-            r#"
-            INSERT INTO category_tag (id, category_id, label, description, slug, weight, created, changed, tenant_id)
-            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9
-            WHERE EXISTS (SELECT 1 FROM category WHERE id = $2{})
-            "#,
-            crate::tenant_scope::sql_filter_shared("tenant_id")
-        )))
-        .bind(id)
-        .bind(&input.category_id)
-        .bind(&input.label)
-        .bind(&input.description)
-        .bind(&input.slug)
-        .bind(input.weight.unwrap_or(0))
-        .bind(now)
-        .bind(now)
-        .bind(crate::tenant_scope::write_tenant())
-        .execute(&mut *tx)
-        .await
-        .context("failed to insert tag")?;
-        if inserted.rows_affected() == 0 {
-            anyhow::bail!("category not found: {}", input.category_id);
-        }
-
-        // Insert hierarchy entries
-        if let Some(ref parent_ids) = input.parent_ids {
-            if parent_ids.is_empty() {
-                // Root tag - insert with NULL parent
-                sqlx::query(
-                    "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1",
-                )
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .context("failed to insert root hierarchy")?;
-            } else {
-                // Insert parent relationships
-                for parent_id in parent_ids {
-                    Self::insert_parent(&mut tx, id, *parent_id, "").await?;
-                }
-            }
-        } else {
-            // No parents specified - make it a root tag
-            sqlx::query(
-                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to insert root hierarchy")?;
-        }
-
-        tx.commit().await.context("failed to commit transaction")?;
-
-        Self::find_by_id(pool, id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("failed to fetch created tag"))
-    }
-
-    /// Update a tag.
-    pub async fn update(pool: &PgPool, id: Uuid, input: UpdateTag) -> Result<Option<Self>> {
-        let now = chrono::Utc::now().timestamp();
-
-        let Some(current) = Self::find_by_id(pool, id).await? else {
-            return Ok(None);
-        };
-
-        let label = input.label.unwrap_or(current.label);
-        let description = input.description.or(current.description);
-        // Empty string clears the slug; None keeps the current value.
-        let slug = match input.slug {
-            Some(s) if s.is_empty() => None,
-            Some(s) => Some(s),
-            None => current.slug,
-        };
-        let weight = input.weight.unwrap_or(current.weight);
-
-        let updated = sqlx::query(AssertSqlSafe(format!(
-            r#"
-            UPDATE category_tag
-            SET label = $1, description = $2, slug = $3, weight = $4, changed = $5
-            WHERE id = $6{}
-            "#,
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(&label)
-        .bind(&description)
-        .bind(&slug)
-        .bind(weight)
-        .bind(now)
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to update tag")?;
-        // A workflow stage reads on a site host but is the network's to
-        // change: nothing was updated, so nothing is reported as updated.
-        if updated.rows_affected() == 0 {
-            return Ok(None);
-        }
-
-        Self::find_by_id(pool, id).await
-    }
-
-    /// Delete a tag (cascades hierarchy).
-    pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
-        let result = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM category_tag WHERE id = $1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .execute(pool)
-        .await
-        .context("failed to delete tag")?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
     /// Get direct parents of a tag.
     pub async fn get_parents(pool: &PgPool, id: Uuid) -> Result<Vec<Self>> {
         let parents = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             r#"
             SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed
-            FROM category_tag t
+            FROM category_tag_rows t
             INNER JOIN category_tag_hierarchy h ON t.id = h.parent_id
             WHERE h.tag_id = $1{}
             ORDER BY t.weight, t.label
@@ -721,7 +550,7 @@ impl Tag {
         let children = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             r#"
             SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed
-            FROM category_tag t
+            FROM category_tag_rows t
             INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
             WHERE h.parent_id = $1{}
             ORDER BY t.weight, t.label
@@ -741,7 +570,7 @@ impl Tag {
         let roots = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             r#"
             SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed
-            FROM category_tag t
+            FROM category_tag_rows t
             INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
             WHERE t.category_id = $1 AND h.parent_id IS NULL{}
             ORDER BY t.weight, t.label
@@ -797,7 +626,7 @@ impl Tag {
             WITH RECURSIVE ancestors AS (
                 -- Base case: direct parents of each tag in the set
                 SELECT h.tag_id AS origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, 1 as depth
-                FROM category_tag t
+                FROM category_tag_rows t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.parent_id
                 WHERE h.tag_id = ANY($1) AND h.parent_id IS NOT NULL{tenant}
 
@@ -805,7 +634,7 @@ impl Tag {
 
                 -- Recursive case: parents of parents
                 SELECT a.origin, t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, a.depth + 1
-                FROM category_tag t
+                FROM category_tag_rows t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.parent_id
                 INNER JOIN ancestors a ON h.tag_id = a.id
                 WHERE h.parent_id IS NOT NULL{tenant}
@@ -859,7 +688,7 @@ impl Tag {
             WITH RECURSIVE descendants AS (
                 -- Base case: direct children
                 SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, 1 as depth
-                FROM category_tag t
+                FROM category_tag_rows t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
                 WHERE h.parent_id = $1{tenant}
 
@@ -867,7 +696,7 @@ impl Tag {
 
                 -- Recursive case: children of children
                 SELECT t.id, t.category_id, t.label, t.description, t.slug, t.weight, t.created, t.changed, d.depth + 1
-                FROM category_tag t
+                FROM category_tag_rows t
                 INNER JOIN category_tag_hierarchy h ON t.id = h.tag_id
                 INNER JOIN descendants d ON h.parent_id = d.id{tenant}
             )
@@ -900,42 +729,268 @@ impl Tag {
             .collect())
     }
 
-    /// Get tag IDs of a tag and all its descendants (for category filtering).
+    /// Create a new tag: a tag item of the category's tag type
+    /// ([`crate::content::tag_kind`]), with its parents.
+    ///
+    /// A tag created without a slug gets one from its label (B161), unique in
+    /// its category (`pv2-term`, then `pv2-term-1`, ...): the slug is the
+    /// address of the tag's page (`/category/tags/pv2-term`, through a gather
+    /// route's `tag_category` segment), so a tag added in the admin has a page
+    /// at once, as Drupal's pathauto gave a new term an alias. A label with
+    /// nothing a slug can carry gets none, as before.
+    ///
+    /// The caller decided who may; the values are judged as every tag write
+    /// judges them, and plugins hear of the tag through
+    /// `tap_categories_term_insert`.
+    pub async fn create(pool: &PgPool, input: CreateTag) -> Result<Self> {
+        Self::create_as(pool, Uuid::now_v7(), input, true).await
+    }
+
+    /// [`Self::create`] as config import makes a tag: with the id the file
+    /// gives it, and the slug it gives it, none when it gives none.
+    pub async fn create_kept(pool: &PgPool, id: Uuid, input: CreateTag) -> Result<Self> {
+        Self::create_as(pool, id, input, false).await
+    }
+
+    /// [`Self::create`] of tag `id`, a slug chosen from the label when
+    /// `choose_slug` and the input gives none.
+    async fn create_as(
+        pool: &PgPool,
+        id: Uuid,
+        input: CreateTag,
+        choose_slug: bool,
+    ) -> Result<Self> {
+        // The workflow stages stay rows of `category_tag`, the network's.
+        if input.category_id == "stages" {
+            return Self::create_stage_row(pool, id, input).await;
+        }
+        let category_id = input.category_id.clone();
+        let new = crate::content::tag_kind::NewTag {
+            category_id: input.category_id,
+            label: input.label,
+            description: input.description,
+            slug: input.slug,
+            weight: input.weight,
+            parent_ids: input.parent_ids.unwrap_or_default(),
+            owner_key: None,
+        };
+        crate::content::tag_kind::create_kernel_tag(pool, id, &new, choose_slug)
+            .await
+            .map_err(
+                |e| match e.downcast_ref::<crate::content::tag_kind::TagRefused>() {
+                    Some(crate::content::tag_kind::TagRefused::CategoryNotFound) => {
+                        anyhow::anyhow!("category not found: {category_id}")
+                    }
+                    _ => e,
+                },
+            )?;
+        Self::find_by_id(pool, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("failed to fetch created tag"))
+    }
+
+    /// A tag of the workflow stages, which stay rows of `category_tag` (BG11
+    /// part 13 moved every other tag): written on the network only, as
+    /// before, with no parent.
+    async fn create_stage_row(pool: &PgPool, id: Uuid, input: CreateTag) -> Result<Self> {
+        if crate::tenant_scope::on_site_host() {
+            anyhow::bail!("stages are changed on the main site only");
+        }
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO category_tag (id, category_id, label, description, slug, weight, \
+             created, changed, tenant_id) VALUES ($1, 'stages', $2, $3, $4, $5, $6, $6, $7)",
+        )
+        .bind(id)
+        .bind(&input.label)
+        .bind(&input.description)
+        .bind(input.slug.as_deref().filter(|s| !s.is_empty()))
+        .bind(input.weight.unwrap_or(0))
+        .bind(now)
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .execute(pool)
+        .await
+        .context("failed to insert stage tag")?;
+        Self::find_by_id(pool, id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("failed to fetch created tag"))
+    }
+
+    /// An edit of the workflow stage `id`'s row: on the network only, as
+    /// before. `false` when no stage of this request's site has the id.
+    async fn update_stage_row(pool: &PgPool, id: Uuid, input: &UpdateTag) -> Result<bool> {
+        let updated = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE category_tag SET label = COALESCE($2, label), \
+             description = COALESCE($3, description), \
+             slug = CASE WHEN $4::text IS NULL THEN slug ELSE NULLIF($4, '') END, \
+             weight = COALESCE($5, weight), changed = $6 \
+             WHERE id = $1 AND category_id = 'stages'{}",
+            crate::tenant_scope::sql_filter("tenant_id")
+        )))
+        .bind(id)
+        .bind(&input.label)
+        .bind(&input.description)
+        .bind(&input.slug)
+        .bind(input.weight)
+        .bind(chrono::Utc::now().timestamp())
+        .execute(pool)
+        .await
+        .context("failed to update stage tag")?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    /// Update a tag: what `input` names, the rest as it is. `None` for no
+    /// such tag of this request's site (a workflow stage is changed as a
+    /// stage).
+    pub async fn update(pool: &PgPool, id: Uuid, input: UpdateTag) -> Result<Option<Self>> {
+        let change = crate::content::tag_kind::TagChange {
+            label: input.label,
+            description: input.description,
+            slug: input.slug,
+            weight: input.weight,
+            parent_ids: None,
+            owner_key: None,
+        };
+        if !crate::content::tag_kind::change_kernel_tag(pool, id, &change).await?
+            && !Self::update_stage_row(
+                pool,
+                id,
+                &UpdateTag {
+                    label: change.label.clone(),
+                    description: change.description.clone(),
+                    slug: change.slug.clone(),
+                    weight: change.weight,
+                },
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        Self::find_by_id(pool, id).await
+    }
+
+    /// Delete a tag. Its children lose it as a parent and stay.
+    pub async fn delete(pool: &PgPool, id: Uuid) -> Result<bool> {
+        let Some(gone) = crate::content::tag_kind::delete_tag_items(pool, &[id], None).await?
+        else {
+            // A workflow stage is a row of `category_tag`, the network's.
+            let deleted = sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM category_tag WHERE id = $1 AND category_id = 'stages'{}",
+                crate::tenant_scope::sql_filter("tenant_id")
+            )))
+            .bind(id)
+            .execute(pool)
+            .await
+            .context("failed to delete stage tag")?;
+            return Ok(deleted.rows_affected() > 0);
+        };
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        gone.announce(pool).await;
+        Ok(true)
+    }
+
+    /// Delete the category `category_id`, when it is this request's site's,
+    /// and every tag of it, in one transaction, each tag as [`Self::delete`]
+    /// deletes one: a category of the network takes the tags sites added to
+    /// it too, as the cascade of its rows did. The ids of the tags deleted;
+    /// `None`, with nothing changed, when the site has no such category of
+    /// its own.
+    pub async fn delete_category(pool: &PgPool, category_id: &str) -> Result<Option<Vec<Uuid>>> {
+        // On a site's host the category is the site's own, and its tags the
+        // site's; elsewhere a category of the network has every site's.
+        let filter = if crate::tenant_scope::on_site_host() {
+            crate::tenant_scope::sql_filter("tenant_id")
+        } else {
+            String::new()
+        };
+        let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT id FROM item WHERE category_id = $1 AND kind = 2{filter} ORDER BY id"
+        )))
+        .bind(category_id)
+        .fetch_all(pool)
+        .await
+        .context("failed to read the category's tags")?;
+        let Some(gone) =
+            crate::content::tag_kind::delete_tag_items(pool, &ids, Some(category_id)).await?
+        else {
+            return Ok(None);
+        };
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        gone.announce(pool).await;
+        Ok(Some(gone.tags))
+    }
+
+    /// The parents of tag `id` as stored, to change them.
+    async fn stored_parents(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
+        let own: Option<Vec<Uuid>> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT ARRAY(SELECT e.parent_id FROM item_tag_parent e WHERE e.tag_id = i.id \
+                          ORDER BY e.parent_id) \
+             FROM item i WHERE i.id = $1 AND i.kind = 2{}",
+            crate::tenant_scope::sql_filter("i.tenant_id")
+        )))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("failed to read the tag's parents")?;
+        own.ok_or_else(|| anyhow::anyhow!("tag not found: {id}"))
+    }
+
+    /// Set the parents of a tag (replaces existing parents): its `parent`
+    /// field, judged as every tag write judges it.
+    pub async fn set_parents(pool: &PgPool, id: Uuid, parent_ids: &[Uuid]) -> Result<()> {
+        let change = crate::content::tag_kind::TagChange {
+            parent_ids: Some(parent_ids.to_vec()),
+            ..Default::default()
+        };
+        if !crate::content::tag_kind::change_kernel_tag(pool, id, &change).await? {
+            anyhow::bail!("tag not found: {id}");
+        }
+        Ok(())
+    }
+
+    /// Add a parent to a tag.
+    pub async fn add_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
+        let mut parents = Self::stored_parents(pool, id).await?;
+        if !parents.contains(&parent_id) {
+            parents.push(parent_id);
+        }
+        Self::set_parents(pool, id, &parents).await
+    }
+
+    /// Remove a parent from a tag.
+    pub async fn remove_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
+        let mut parents = Self::stored_parents(pool, id).await?;
+        parents.retain(|p| *p != parent_id);
+        Self::set_parents(pool, id, &parents).await
+    }
+
+    /// Get tag IDs of a tag and all its descendants (for category filtering):
+    /// the tag first, then every tag below it once, through `item_tag_parent`,
+    /// one index range per tag reached.
     ///
     /// In a `host` mode request only tags the request's site sees are
     /// expanded: another site's tag yields nothing, and the walk never
-    /// follows into another site's tree. Outside one the statement is as it
-    /// was.
+    /// follows into another site's tree. Outside one the tag itself is
+    /// always the first id, as before.
     pub async fn get_tag_and_descendant_ids(pool: &PgPool, id: Uuid) -> Result<Vec<Uuid>> {
-        let (seen, joined) = if crate::tenant_scope::tenant().is_some() {
+        let (start, edges) = if crate::tenant_scope::tenant().is_some() {
             (
                 format!(
-                    " WHERE EXISTS (SELECT 1 FROM category_tag WHERE id = $1{})",
-                    Self::sql_filter("")
-                ),
-                format!(
-                    " INNER JOIN category_tag t ON t.id = h.tag_id{}",
+                    "SELECT t.id FROM {TAGS} t WHERE t.id = $1{}",
                     Self::sql_filter("t.")
                 ),
+                crate::tenant_scope::sql_filter("e.tenant_id"),
             )
         } else {
-            (String::new(), String::new())
+            ("SELECT $1::uuid".to_string(), String::new())
         };
         let ids: Vec<Uuid> = sqlx::query_scalar(AssertSqlSafe(format!(
-            r#"
-            WITH RECURSIVE descendants AS (
-                -- Base case: the tag itself
-                SELECT $1::uuid as id{seen}
-
-                UNION ALL
-
-                -- Recursive case: children
-                SELECT h.tag_id
-                FROM category_tag_hierarchy h
-                INNER JOIN descendants d ON h.parent_id = d.id{joined}
-            )
-            SELECT id FROM descendants
-            "#
+            "WITH RECURSIVE down(id) AS ( \
+                 {start} \
+                 UNION \
+                 SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e \
+                                     WHERE e.parent_id = d.id{edges})) FROM down d \
+             ) SELECT id FROM down"
         )))
         .bind(id)
         .fetch_all(pool)
@@ -945,201 +1000,11 @@ impl Tag {
         Ok(ids)
     }
 
-    /// Lock in that tag `id` is one the request's site may re-parent: it
-    /// exists and is the site's own (a workflow stage, which every site sees,
-    /// is the network's to change). Outside a `host` request: that it exists.
-    async fn require_own_tag(tx: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
-        let own: bool = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM category_tag WHERE id = $1{})",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to check the tag")?;
-        if !own {
-            anyhow::bail!("tag not found: {id}");
-        }
-        Ok(())
-    }
-
-    /// Link tag `id` under `parent_id` in `tx`, refusing a parent that does
-    /// not exist or belongs to another site than the tag, so the caller's
-    /// transaction rolls back rather than leave the tag with fewer parents
-    /// than asked.
-    async fn insert_parent(
-        tx: &mut sqlx::PgConnection,
-        id: Uuid,
-        parent_id: Uuid,
-        on_conflict: &str,
-    ) -> Result<()> {
-        let linked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM category_tag t \
-             JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1)",
-        )
-        .bind(id)
-        .bind(parent_id)
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to check the parent tag")?;
-        if !linked {
-            anyhow::bail!("parent tag not found: {parent_id}");
-        }
-        sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-             SELECT t.id, p.id, t.tenant_id FROM category_tag t \
-             JOIN category_tag p ON p.id = $2 AND p.tenant_id = t.tenant_id WHERE t.id = $1{on_conflict}"
-        )))
-        .bind(id)
-        .bind(parent_id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to insert hierarchy")?;
-        Ok(())
-    }
-
-    /// Set the parents of a tag (replaces existing parents).
-    pub async fn set_parents(pool: &PgPool, id: Uuid, parent_ids: &[Uuid]) -> Result<()> {
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-        Self::require_own_tag(&mut tx, id).await?;
-
-        // Remove existing hierarchy entries
-        sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM category_tag_hierarchy WHERE tag_id = $1{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to delete existing hierarchy")?;
-
-        // Insert new hierarchy entries
-        if parent_ids.is_empty() {
-            // Root tag
-            sqlx::query(
-                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to insert root hierarchy")?;
-        } else {
-            for parent_id in parent_ids {
-                Self::insert_parent(&mut tx, id, *parent_id, "").await?;
-            }
-        }
-
-        // Update changed timestamp
-        let now = chrono::Utc::now().timestamp();
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE category_tag SET changed = $1 WHERE id = $2{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(now)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to update tag timestamp")?;
-
-        tx.commit().await.context("failed to commit transaction")?;
-
-        Ok(())
-    }
-
-    /// Add a parent to a tag.
-    pub async fn add_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-        Self::require_own_tag(&mut tx, id).await?;
-
-        // Remove NULL parent if this was a root tag
-        sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM category_tag_hierarchy WHERE tag_id = $1 AND parent_id IS NULL{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to remove root status")?;
-
-        // Insert new parent
-        Self::insert_parent(&mut tx, id, parent_id, " ON CONFLICT DO NOTHING").await?;
-
-        // Update changed timestamp
-        let now = chrono::Utc::now().timestamp();
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE category_tag SET changed = $1 WHERE id = $2{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(now)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to update tag timestamp")?;
-
-        tx.commit().await.context("failed to commit transaction")?;
-
-        Ok(())
-    }
-
-    /// Remove a parent from a tag.
-    pub async fn remove_parent(pool: &PgPool, id: Uuid, parent_id: Uuid) -> Result<()> {
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-        Self::require_own_tag(&mut tx, id).await?;
-
-        // Remove the parent
-        sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM category_tag_hierarchy WHERE tag_id = $1 AND parent_id = $2{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(id)
-        .bind(parent_id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to remove parent")?;
-
-        // Check if tag has any remaining parents
-        let has_parents: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM category_tag_hierarchy WHERE tag_id = $1 AND parent_id IS NOT NULL)",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .context("failed to check for remaining parents")?;
-
-        // If no parents remain, make it a root tag
-        if !has_parents {
-            sqlx::query(
-                "INSERT INTO category_tag_hierarchy (tag_id, parent_id, tenant_id) \
-                     SELECT $1, NULL, tenant_id FROM category_tag WHERE id = $1 ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .context("failed to make tag root")?;
-        }
-
-        // Update changed timestamp
-        let now = chrono::Utc::now().timestamp();
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE category_tag SET changed = $1 WHERE id = $2{}",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(now)
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .context("failed to update tag timestamp")?;
-
-        tx.commit().await.context("failed to commit transaction")?;
-
-        Ok(())
-    }
-
-    /// Count tags in a category.
+    /// Count the tags of a category this request's site sees, for the
+    /// admin's listing of categories: one range of `idx_item_tag_order`.
     pub async fn count_by_category(pool: &PgPool, category_id: &str) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM category_tag WHERE category_id = $1{}",
+            "SELECT COUNT(*) FROM {TAGS} WHERE category_id = $1{}",
             Self::sql_filter("")
         )))
         .bind(category_id)

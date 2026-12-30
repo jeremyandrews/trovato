@@ -1114,7 +1114,7 @@ impl GatherQueryBuilder {
             if extras.is_empty() && visible.is_none() {
                 query.join_as(
                     join_type,
-                    self.table(&rel.target_table),
+                    self.table(super::joinable::sql_table(&rel.target_table)),
                     Alias::new(&rel.name),
                     on_condition,
                 );
@@ -1128,7 +1128,7 @@ impl GatherQueryBuilder {
                 }
                 query.join_as(
                     join_type,
-                    self.table(&rel.target_table),
+                    self.table(super::joinable::sql_table(&rel.target_table)),
                     Alias::new(&rel.name),
                     on,
                 );
@@ -1211,7 +1211,10 @@ impl GatherQueryBuilder {
         }
         let mut sub = Query::select();
         sub.expr(Expr::val(1));
-        sub.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
+        sub.from_as(
+            self.table(super::joinable::sql_table(&rel.target_table)),
+            Alias::new(&rel.name),
+        );
         sub.and_where(
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))).equals((
                 Alias::new(
@@ -1350,7 +1353,10 @@ impl GatherQueryBuilder {
             Expr::col((Alias::new(&rel.name), Alias::new(&rel.foreign_field))),
             key.clone(),
         );
-        keys.from_as(self.table(&rel.target_table), Alias::new(&rel.name));
+        keys.from_as(
+            self.table(super::joinable::sql_table(&rel.target_table)),
+            Alias::new(&rel.name),
+        );
         for predicate in self.relationship_predicates(rel) {
             keys.and_where(predicate);
         }
@@ -2367,7 +2373,7 @@ impl GatherQueryBuilder {
     /// the text-extraction `->>`+`IN` approach, which cannot match inside arrays.
     ///
     /// When `include_descendants = true` (i.e. `HasTagOrDescendants`), a
-    /// recursive CTE walks `category_tag_hierarchy` to find all descendant
+    /// recursive CTE walks `item_tag_parent` to find all descendant
     /// term IDs and checks whether any of them appear in the array.
     fn build_category_filter(
         &self,
@@ -2401,7 +2407,7 @@ impl GatherQueryBuilder {
         }
 
         if include_descendants {
-            // Recursive CTE: walks category_tag_hierarchy from root down to
+            // Recursive CTE: walks item_tag_parent from root down to
             // all descendants, then checks JSONB array containment.
             if tag_ids.len() == 1 {
                 Some(self.descendants_exists_expr(table, jsonb_path, tag_ids[0]))
@@ -2432,7 +2438,7 @@ impl GatherQueryBuilder {
 
     /// Build an `EXISTS` subquery that uses a recursive CTE to check whether
     /// the JSONB array field contains the given tag UUID **or any of its
-    /// descendants** in the `category_tag_hierarchy` table.
+    /// descendants** in `item_tag_parent`, one index range per tag reached.
     ///
     /// The generated SQL looks like:
     ///
@@ -2441,8 +2447,8 @@ impl GatherQueryBuilder {
     ///     WITH RECURSIVE td AS (
     ///         SELECT $1::uuid AS id
     ///         UNION ALL
-    ///         SELECT h.tag_id FROM category_tag_hierarchy h
-    ///         JOIN td ON h.parent_id = td.id
+    ///         SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e
+    ///                             WHERE e.parent_id = td.id)) FROM td
     ///     )
     ///     SELECT 1 FROM td
     ///     WHERE item.fields->'field_topics'
@@ -2467,8 +2473,8 @@ impl GatherQueryBuilder {
                 WITH RECURSIVE td AS (\
                     SELECT $1::uuid AS id \
                     UNION ALL \
-                    SELECT h.tag_id FROM category_tag_hierarchy h \
-                    JOIN td ON h.parent_id = td.id\
+                    SELECT unnest(ARRAY(SELECT e.tag_id FROM item_tag_parent e \
+                                        WHERE e.parent_id = td.id)) FROM td\
                 ) \
                 SELECT 1 FROM td \
                 WHERE {target} \
@@ -2689,10 +2695,10 @@ impl CategoryHierarchyQuery {
         format!(
             r#"WITH RECURSIVE tag_descendants AS (
     SELECT '{tag_id}'::uuid as id
-    UNION ALL
-    SELECT h.tag_id
-    FROM category_tag_hierarchy h
-    INNER JOIN tag_descendants d ON h.parent_id = d.id
+    UNION
+    SELECT e.tag_id
+    FROM item_tag_parent e
+    INNER JOIN tag_descendants d ON e.parent_id = d.id
 )"#
         )
     }
@@ -3198,7 +3204,7 @@ mod tests {
 
         assert!(cte.contains("WITH RECURSIVE"));
         assert!(cte.contains("tag_descendants"));
-        assert!(cte.contains("category_tag_hierarchy"));
+        assert!(cte.contains("item_tag_parent"));
     }
 
     #[test]
