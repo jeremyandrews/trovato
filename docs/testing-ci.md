@@ -1746,7 +1746,9 @@ It never stops at a failure. It prints, and with `--out` writes, a table of
 every test that failed at least once: in how many of the runs, in which
 pass, and the first line of each distinct failure message; a target whose
 process died without a result (a stack overflow, a signal) is a row of its
-own. The exit code is 1 when any test failed. Locally it needs what a shard
+own. Every panic in a test's output counts as a message, in the order they
+came: a test that makes a panic on purpose shows that one first and what
+failed it after it. The exit code is 1 when any test failed. Locally it needs what a shard
 needs (Postgres, Redis, the WASM plugins) and `psql`; a run of shard 1 took
 about ten minutes on a Mac Studio.
 
@@ -1754,11 +1756,30 @@ In CI it is the *Flake hunt* job of `ci.yml`, four shards at once (its own
 count, not the Test job's, and each builds its own share; see "Compile
 once"): on a
 dispatch of the workflow (`gh workflow run ci.yml --ref <branch> -f
-runs=5`; `runs=0` skips it) and nightly on `main`, where it is the only
-job that runs. Each shard's table is
+runs=5`; `runs=0` skips it) and nightly on `main`. Each shard's table is
 its job summary and the `flake-hunt-shard-N` artifact, with every pass's
 log. The job may go red; the workflow does not, and it never runs on a pull
-request. `scripts/ci-flake-hunt-test.sh` tests the script itself with
+request.
+
+So after the four shards of a nightly run the *Flake hunt issues* job reports
+what they found, as the daily Flake gate's *Flake issues* job does and with
+the same tool (`flake-gate-issues --hunt`, `crates/ci-tools`). It opens an
+issue labelled `flake` for each failing test, with its target, the counts, the
+messages, the run and the commands that repeat it. If an open `flake` issue is
+already about that test of that target, from the hunt or the gate, it comments
+there instead. A shard that left no table, or whose pass failed with no failing
+test to show for it, gets an issue that says so. A night with no failure
+reports nothing. It is the only job of the hunt that may write issues, it
+closes none, and a dispatched hunt opens none. Close the issue with the fix.
+To see what it would open for a run:
+
+```sh
+gh run download <run id> --pattern 'flake-hunt-shard-*' --dir /tmp/hunt
+cargo run -p trovato-ci-tools --bin flake-gate-issues -- --hunt /tmp/hunt --shards 4 \
+  --run-url <url of the run> --dry-run
+```
+
+`scripts/ci-flake-hunt-test.sh` tests the script itself with
 stand-ins for the shard script, the Postgres client and Redis.
 
 

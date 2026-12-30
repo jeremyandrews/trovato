@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 trovato-kernel = { path = "../../crates/kernel" }
 trovato-sdk = { path = "../../crates/plugin-sdk" }
+trovato-test-utils = { path = "../../crates/test-utils" }
 tokio = { workspace = true }
 sqlx = { workspace = true }
 serde = { workspace = true }
@@ -25,6 +26,3 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-[dev-dependencies]
-trovato-test-utils = { path = "../../crates/test-utils" }

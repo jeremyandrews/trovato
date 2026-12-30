@@ -27,7 +27,9 @@
 #
 # It prints, and writes to FILE, a table of every test that failed at least
 # once: the runs it failed in out of N, the passes it failed in, and the
-# first line of each distinct failure message. A target whose process died
+# first line of each distinct failure message, of every panic in the test's
+# output: a test that panics on purpose first shows that and what failed it.
+# A target whose process died
 # without reporting (a stack overflow, a signal) is a row of its own,
 # `<target> (process)`. The exit code is 1 when any test failed, 0 when none
 # did, 2 on a usage error.
@@ -46,7 +48,7 @@ FILTER=""
 OUT=""
 KEEP=""
 TOTAL_SHARDS="${TOTAL_SHARDS:-4}"
-usage() { sed -n 2,33p "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n 2,35p "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --runs) RUNS="${2:-}"; shift 2 || { usage >&2; exit 2; } ;;
@@ -213,10 +215,15 @@ drop_db
 
 # The parser: libtest's output, as relabelled by scripts/ci-test-shard.sh.
 # `<target> <test>` failures from `test <name> ... FAILED` lines, their
-# messages from the `---- <name> stdout ----` blocks (the line after
-# `panicked at`, else the first line of the block), and a target that began
+# messages from the `---- <name> stdout ----` blocks (the line after each
+# `thread ... panicked at`, every distinct one in order, with `<br>` between
+# them; else the first line of the block), and a target that began
 # (`Running tests/<target>.rs`) but printed no `test result:` as a process
 # failure, with the last line it printed. A compile failure is a row too.
+# Every panic, because no rule finds the one that matters: a test may catch a
+# panic it made itself, so the first is not the failure, and a cleanup that
+# fails changes the assertion after it, so the last names only the outcome
+# (migrated_db_test, run 52506094964: on purpose, the refusal, the assertion).
 # Only this hunt's own passes, never a log left in a --keep directory by an
 # earlier one.
 while read -r i k p rc; do
@@ -243,19 +250,21 @@ while read -r i k p rc; do
     # After the run group (df, the script errors) the output is no target.
     /^::endgroup::/ { flush_target(); cur = ""; next }
     /^test .* \.\.\. FAILED/ {
-      t = $0; sub(/^test /, "", t); sub(/ \.\.\. FAILED.*$/, "", t)
+      t = $0; sub(/^test /, "", t); sub(/ \.\.\. FAILED.*$/, "", t); sub(/ - should panic$/, "", t)
       order[++nf] = cur " " t
     }
     /^---- .* stdout ----$/ {
       inblk = $0; sub(/^---- /, "", inblk); sub(/ stdout ----$/, "", inblk)
       # The bundle relabels `test` lines only; a block keeps the module prefix.
       if (index(inblk, cur "::") == 1) inblk = substr(inblk, length(cur) + 3)
-      inblk = cur " " inblk; want = 1; first = ""; next
+      inblk = cur " " inblk; want = 1; next
     }
-    inblk != "" && want {
-      if ($0 ~ /panicked at /) { want = 2; next }
-      if (want == 2 && $0 ~ /[^ \t]/) { m[inblk] = $0; want = 0; next }
-      if (first == "" && $0 ~ /[^ \t]/ && $0 !~ /^(running|test |failures:)/) { first = $0; if (!(inblk in m)) m[inblk] = first }
+    inblk != "" && /^thread .* panicked at / { want = 2; next }
+    inblk != "" && want && /[^ \t]/ {
+      if (want == 2) {
+        if (!((inblk SUBSEP $0) in said)) { said[inblk SUBSEP $0] = 1; m[inblk] = m[inblk] (m[inblk] == "" ? "" : "<br>") $0 }
+        want = 0
+      } else if (!(inblk in first) && $0 !~ /^(running|test |failures:)/) first[inblk] = $0
     }
     /^failures:$/ { inblk = "" }
     /^error: (could not compile|test failed)/ && cur == "" {
@@ -266,7 +275,7 @@ while read -r i k p rc; do
       flush_target()
       for (i = 1; i <= nf; i++) {
         k = order[i]
-        printf "%s\t%s\t%s\t%s\t%s\n", k, run, pass, ((k in m) ? m[k] : "(no message printed)"), shard
+        printf "%s\t%s\t%s\t%s\t%s\n", k, run, pass, ((k in m) ? m[k] : (k in first) ? first[k] : "(no message printed)"), shard
       }
     }' "$f"
 done < "$WORK/passes" > "$WORK/failures.tsv"
@@ -299,7 +308,9 @@ TABLE="$WORK/table.md"
         if (!(k in seen)) { seen[k] = 1; keys[++nk] = k }
         if (!((k SUBSEP $2) in runs)) { runs[k SUBSEP $2] = 1; nr[k]++ }
         np[k SUBSEP $3]++
-        if (!((k SUBSEP $4) in msgs)) { msgs[k SUBSEP $4] = 1; ml[k] = ml[k] (ml[k] == "" ? "" : "<br>") esc($4) }
+        nm = split($4, part, "<br>")
+        for (j = 1; j <= nm; j++)
+          if (!((k SUBSEP part[j]) in msgs)) { msgs[k SUBSEP part[j]] = 1; ml[k] = ml[k] (ml[k] == "" ? "" : "<br>") esc(part[j]) }
       }
       END {
         for (i = 1; i <= nk; i++) { k = keys[i]; printf "%d\t| %s | %d of %d | %d | %d | %s |\n", nr[k], esc(k), nr[k], n, np[k SUBSEP 1], np[k SUBSEP 2], ml[k] }

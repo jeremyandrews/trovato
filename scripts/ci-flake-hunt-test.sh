@@ -35,6 +35,34 @@ if [ -n "${FAKE_FAIL:-}" ]; then
   echo "---- it_works stdout ----"
   echo "thread 'it_works' panicked at tests/alpha_test.rs:1:1:"
   echo "the made up failure"
+  # FAKE_FAIL=purpose: the panic above was made on purpose and caught, and
+  # what follows is migrated_db_test's own output of run 52506094964, cut.
+  if [ "$FAKE_FAIL" = purpose ]; then
+    echo "stack backtrace:"
+    echo "   1: core::panicking::panic_fmt"
+    echo ""
+    echo "thread 'it_works' (100627) panicked at tests/alpha_test.rs:132:18:"
+    echo "called \`Result::unwrap()\` on an \`Err\` value: 42501, a|b \$(touch $0.ran)"
+    echo "note: run with RUST_BACKTRACE=1"
+    echo ""
+    echo "thread 'it_works' (100627) panicked at tests/alpha_test.rs:1:1:"
+    echo "the made up failure"
+    echo ""
+    echo "thread 'it_works' (100627) panicked at tests/alpha_test.rs:150:5:"
+    echo "assertion \`left == right\` failed"
+    echo "  left: None"
+  fi
+  echo "failures:"
+  echo "test result: FAILED. 0 passed; 1 failed"
+  echo "::endgroup::"
+  exit 1
+fi
+# FAKE_ERR: a test that returns an error prints no panic.
+if [ -n "${FAKE_ERR:-}" ]; then
+  echo "test it_works - should panic ... FAILED <0.1s>"
+  echo "---- it_works stdout ----"
+  echo "Error: the first line"
+  echo "a second line"
   echo "failures:"
   echo "test result: FAILED. 0 passed; 1 failed"
   echo "::endgroup::"
@@ -133,6 +161,16 @@ hunt failing FAKE_FAIL=1 -- --runs 1 --shard 1
 rc=$?
 check "a failing test exits 1" '[ "$rc" -eq 1 ]'
 check "and is a row with its message" 'grep -q "| alpha_test it_works | 1 of 1 | 1 | 1 | the made up failure |" "$T/failing.out"'
+
+# A test that panics on purpose first: every distinct message, in order, once.
+hunt purpose FAKE_FAIL=purpose -- --runs 2 --shard 1
+# shellcheck disable=SC2016 # the text as the test printed it
+row='| alpha_test it_works | 2 of 2 | 2 | 2 | the made up failure<br>called `Result::unwrap()` on an `Err` value: 42501, a\|b $(touch '
+check "a panic made on purpose does not hide the failure" 'grep -qF "$row" "$T/purpose.out"'
+check "a message is shown once, and the last one too" 'grep -q "ran)<br>assertion .left == right. failed |$" "$T/purpose.out"'
+check "and no message is run" '[ -z "$(find "$T" -name "*.ran")" ]'
+hunt err FAKE_ERR=1 -- --runs 1 --shard 1
+check "without a panic the row shows the first line" 'grep -q "| alpha_test it_works | 1 of 1 | 1 | 1 | Error: the first line |" "$T/err.out"'
 
 # A --keep directory holding an earlier hunt's failing run 2: not counted.
 mkdir -p "$T/keep"

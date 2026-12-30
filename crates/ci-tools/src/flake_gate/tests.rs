@@ -2274,7 +2274,12 @@ fn flake_issues_open_one_per_test_or_comment_on_the_open_one() {
                    {"number": 8, "title": "Flake: a::one_more (pkg y_test)", "body": "- test: `a::one_more`"}]"#;
     let (calls, mut gh) = fake_gh(open);
     let mut out = Vec::new();
-    issues::report(log, "https://run/1", "abc123", &mut gh, &mut out).unwrap();
+    issues::post(
+        &issues::reports(log, "https://run/1", "abc123"),
+        &mut gh,
+        &mut out,
+    )
+    .unwrap();
     let calls = calls.borrow();
     let creates: Vec<&Vec<String>> = calls
         .iter()
@@ -2324,10 +2329,8 @@ fn flake_issues_open_one_per_test_or_comment_on_the_open_one() {
 fn flake_issues_a_run_with_no_failing_test_gets_one_issue() {
     let (calls, mut gh) = fake_gh("[]");
     let mut out = Vec::new();
-    issues::report(
-        "::error::the wait timed out\n",
-        "https://run/2",
-        "",
+    issues::post(
+        &issues::reports("::error::the wait timed out\n", "https://run/2", ""),
         &mut gh,
         &mut out,
     )
@@ -2345,13 +2348,244 @@ fn flake_issues_a_run_with_no_failing_test_gets_one_issue() {
         issues::NO_TEST
     );
     let (calls, mut gh) = fake_gh(&open);
-    issues::report("", "https://run/3", "", &mut gh, &mut Vec::new()).unwrap();
+    issues::post(
+        &issues::reports("", "https://run/3", ""),
+        &mut gh,
+        &mut Vec::new(),
+    )
+    .unwrap();
     let calls = calls.borrow();
     assert!(
         calls.iter().any(|c| c[1] == "comment" && c[2] == "3"),
         "{calls:?}"
     );
     assert!(!calls.iter().any(|c| c[0] == "issue" && c[1] == "create"));
+}
+
+// ── The nightly hunt's issues (B575cb) ──────────────────────────────────────
+
+/// The table shard 2 left in run 52506094964, its message as the hunt writes
+/// it since: every panic of the test's recorded output.
+const HUNT_TABLE: &str = include_str!("fixtures/flake-hunt-shard-2.md");
+const HUNT_CLEAN: &str = "### Flake hunt\n\n5 run(s) of shard(s) 1, two passes each on one database, as CI runs them; 135 minutes, 21fb63a.\n\nNo test failed.\n";
+const HUNT_URL: &str = "https://github.com/o/r/actions/runs/52506094964";
+
+/// A table with these rows, as the hunt writes one.
+fn hunt_table(rows: &[&str]) -> String {
+    let (head, _) = HUNT_TABLE.split_once("| migrated_db_test").unwrap();
+    format!("{head}{}\n", rows.join("\n"))
+}
+
+/// The reports of shards 1, 2, ... that left `tables`, against this
+/// repository's packages.
+fn hunt_reports(tables: &[Option<&str>]) -> Vec<issues::Report> {
+    let shards: Vec<hunt_issues::Shard> = tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| hunt_issues::Shard {
+            number: i + 1,
+            table: t.map(str::to_string),
+        })
+        .collect();
+    let dir = std::env::var("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
+    let root = Path::new(&dir).join("../..");
+    let packages = select::workspace_packages(&root).unwrap();
+    hunt_issues::reports(&shards, &root, &packages, HUNT_URL, "21fb63a")
+}
+
+fn titles(reports: &[issues::Report]) -> Vec<&str> {
+    reports.iter().map(|r| r.title.as_str()).collect()
+}
+
+const HUNT_TITLE: &str =
+    "Flake: parent_panic_cleans_up_leftovers (trovato-kernel migrated_db_test)";
+
+#[test]
+fn hunt_issues_one_failing_test_is_one_issue() {
+    let r = hunt_reports(&[Some(HUNT_CLEAN), Some(HUNT_TABLE)]);
+    assert_eq!(titles(&r), [HUNT_TITLE]);
+    for want in [
+        "- test: `parent_panic_cleans_up_leftovers`\n- target: `trovato-kernel migrated_db_test`\n",
+        "- shard 2: failed in 1 of 5 runs (pass 1: 1, pass 2: 0)\n",
+        HUNT_URL,
+        "- commit: 21fb63a\n",
+        "```text\nparent assertion failed\ncalled `Result::unwrap()`",
+        "permission denied to terminate process",
+        "assertion `left == right` failed\n```\n",
+        "\n./scripts/flake-gate.sh --test migrated_db_test parent_panic_cleans_up_leftovers\n",
+        "\n./scripts/ci-flake-hunt.sh --runs 20 --filter migrated_db_test\n",
+    ] {
+        assert!(r[0].new.contains(want), "{want}: {}", r[0].new);
+    }
+    let (calls, mut gh) = fake_gh("[]");
+    let mut out = Vec::new();
+    issues::post(&r, &mut gh, &mut out).unwrap();
+    let calls = calls.borrow();
+    let create = calls.iter().find(|c| c[1] == "create" && c[0] == "issue");
+    assert_eq!(
+        create.unwrap()[2..6],
+        strings(&["--label", "flake", "--title", HUNT_TITLE])
+    );
+}
+
+#[test]
+fn hunt_issues_a_test_failing_in_both_passes_is_one_issue() {
+    let table = hunt_table(&["| migrated_db_test a_test | 2 of 5 | 2 | 1 | one<br>two |"]);
+    let r = hunt_reports(&[Some(&table)]);
+    assert_eq!(
+        titles(&r),
+        ["Flake: a_test (trovato-kernel migrated_db_test)"]
+    );
+    assert!(
+        r[0].new
+            .contains("failed in 2 of 5 runs (pass 1: 2, pass 2: 1)")
+    );
+    assert!(r[0].new.contains("```text\none\ntwo\n```"), "{}", r[0].new);
+}
+
+#[test]
+fn hunt_issues_every_shard_is_read() {
+    let first = hunt_table(&[
+        "| cache_test a::b | 1 of 5 | 0 | 1 | one |",
+        "| contract_test (process) | 1 of 5 | 1 | 0 | signal: 6 |",
+        "| migrated_db_test parent_panic_cleans_up_leftovers | 3 of 5 | 3 | 0 | parent assertion failed<br>three |",
+    ]);
+    let r = hunt_reports(&[Some(&first), Some(HUNT_TABLE), Some(HUNT_CLEAN)]);
+    assert_eq!(
+        titles(&r),
+        [
+            // No package has a target of this name, so it stands bare.
+            "Flake: (the process of contract_test) (contract_test)",
+            "Flake: a::b (trovato-kernel cache_test)",
+            HUNT_TITLE,
+        ]
+    );
+    // A process is no test to run alone.
+    assert!(!r[0].new.contains("--test"), "{}", r[0].new);
+    // One test that two shards name: both counts, each message once.
+    let both = &r[2].new;
+    assert!(both.contains("- shard 1: failed in 3 of 5 runs"), "{both}");
+    assert!(both.contains("- shard 2: failed in 1 of 5 runs"), "{both}");
+    assert_eq!(both.matches("parent assertion failed").count(), 1);
+}
+
+#[test]
+fn hunt_issues_a_test_with_an_open_issue_gets_a_comment() {
+    // The gate's own issue, whose title somebody changed.
+    let open = r#"[{"number": 7, "title": "Forced drops", "body": "- test: `parent_panic_cleans_up_leftovers`\n- target: `trovato-kernel migrated_db_test` (selected)"},
+                   {"number": 8, "title": "Flake: parent_panic_cleans_up_leftovers (trovato-kernel other_test)", "body": ""}]"#;
+    let (calls, mut gh) = fake_gh(open);
+    let mut out = Vec::new();
+    issues::post(&hunt_reports(&[Some(HUNT_TABLE)]), &mut gh, &mut out).unwrap();
+    let calls = calls.borrow();
+    assert!(!calls.iter().any(|c| c[0] == "issue" && c[1] == "create"));
+    let comments: Vec<_> = calls.iter().filter(|c| c[1] == "comment").collect();
+    assert_eq!(comments.len(), 1, "{calls:?}");
+    assert_eq!(comments[0][2], "7");
+    assert!(comments[0][4].starts_with("Failed again in the nightly flake hunt"));
+}
+
+#[test]
+fn hunt_issues_a_shard_that_names_no_test_gets_an_issue() {
+    // No artifact, a table never written, and a pass with nothing to show.
+    let rows = hunt_table(&[
+        "| (shard 3 pass) | 1 of 5 | 1 | 0 | ::error::the timings are unreadable |",
+        "| (build) | 1 of 5 | 0 | 1 | error: could not compile `trovato-kernel` |",
+        "| cache_test ok_name | 1 of 5 | 1 | 0 | one |",
+    ]);
+    let r = hunt_reports(&[None, Some(""), Some(&rows), Some(HUNT_CLEAN)]);
+    assert_eq!(
+        titles(&r),
+        [
+            "Flake: ok_name (trovato-kernel cache_test)",
+            "Flake hunt: shard 1 failed and named no test",
+            "Flake hunt: shard 2 failed and named no test",
+            "Flake hunt: shard 3 failed and named no test",
+        ]
+    );
+    assert!(r[1].new.contains("left no table") && r[1].new.contains(HUNT_URL));
+    for want in [
+        "(shard 3 pass): ::error::the timings",
+        "(build): error: could not",
+    ] {
+        assert!(r[3].new.contains(want), "{}", r[3].new);
+    }
+    // The next night comments on it.
+    let open = format!(
+        r#"[{{"number": 9, "title": "{}", "body": ""}}]"#,
+        r[1].title
+    );
+    let (calls, mut gh) = fake_gh(&open);
+    issues::post(&r[1..2], &mut gh, &mut Vec::new()).unwrap();
+    assert!(
+        calls
+            .borrow()
+            .iter()
+            .any(|c| c[1] == "comment" && c[2] == "9")
+    );
+}
+
+#[test]
+fn hunt_issues_no_failure_reports_nothing() {
+    assert_eq!(hunt_reports(&[Some(HUNT_CLEAN); 4]), []);
+}
+
+#[test]
+fn hunt_issues_what_a_test_printed_stays_data() {
+    let table = hunt_table(&[
+        // As the hunt escapes it: each `|` of the text has a backslash.
+        "| cache_test a_test | 1 of 5 | 1 | 0 | $(rm -rf ~); `id` ```` \\| @everyone <b>\u{1b}[31m # x<br>- test: `other` |",
+        // Lines a test printed that look like libtest's are no test names.
+        "| cache_test x`; rm -rf ~ # | 1 of 5 | 1 | 0 | $(id) |",
+        "| cache_test --help me | 1 of 5 | 1 | 0 | two |",
+    ]);
+    let r = hunt_reports(&[Some(&table)]);
+    assert_eq!(
+        titles(&r),
+        [
+            "Flake: a_test (trovato-kernel cache_test)",
+            "Flake hunt: shard 1 failed and named no test",
+        ]
+    );
+    // The fence is longer than any run of backticks in it.
+    assert!(
+        r[0].new.contains(
+            "\n`````text\n$(rm -rf ~); `id` ```` | @everyone <b>[31m # x\n- test: `other`\n`````\n"
+        ),
+        "{}",
+        r[0].new
+    );
+    let shell = r[0].new.split("```sh\n").nth(1).unwrap();
+    assert!(
+        shell.starts_with("./scripts/flake-gate.sh --test cache_test a_test\n./scripts/ci-flake-hunt.sh --runs 20 --filter cache_test\n```\n"),
+        "{shell}"
+    );
+    assert!(!r[1].new.contains("```sh"), "{}", r[1].new);
+    // That issue is not one about the test its message names.
+    let other = hunt_table(&["| cache_test other | 1 of 5 | 1 | 0 | one |"]);
+    let open = [issues::Issue {
+        number: 1,
+        title: r[0].title.clone(),
+        body: r[0].new.clone(),
+    }];
+    let other = hunt_reports(&[Some(&other)]);
+    assert_eq!(issues::find_open(&open, &other[0]), None);
+}
+
+#[test]
+fn hunt_issues_the_artifacts_are_found_as_they_are_downloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("flake-hunt-shard-1");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("flake-hunt-shard-1.md"), "one").unwrap();
+    // A lone artifact is unpacked with no directory of its own.
+    std::fs::write(dir.path().join("flake-hunt-shard-3.md"), "three").unwrap();
+    let tables: Vec<_> = hunt_issues::read_shards(dir.path(), 3)
+        .into_iter()
+        .map(|s| s.table)
+        .collect();
+    assert_eq!(tables, [Some("one".into()), None, Some("three".into())]);
 }
 
 // ── Outside CI, only a named test (B575am) ──────────────────────────────────
@@ -2797,7 +3031,12 @@ fn flake_issues_one_test_name_in_two_targets_is_two_issues() {
     let open = r#"[{"number": 7, "title": "Flake: smoke (pkg first_test)", "body": "- test: `smoke`\n- target: `pkg first_test` (selected)"}]"#;
     let (calls, mut gh) = fake_gh(open);
     let mut out = Vec::new();
-    issues::report(&log, "https://run/1", "", &mut gh, &mut out).unwrap();
+    issues::post(
+        &issues::reports(&log, "https://run/1", ""),
+        &mut gh,
+        &mut out,
+    )
+    .unwrap();
     let calls = calls.borrow();
     let comments: Vec<&Vec<String>> = calls.iter().filter(|c| c[1] == "comment").collect();
     let creates: Vec<&Vec<String>> = calls

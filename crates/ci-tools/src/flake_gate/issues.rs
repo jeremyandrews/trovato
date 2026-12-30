@@ -15,15 +15,21 @@
 //! artifact, a missing service) gets one issue of its own, by the same rule,
 //! so a daily run that cannot run is not silent. It opens and comments on
 //! issues only: it closes nothing, pushes nothing and changes no code.
+//!
+//! With `--hunt DIR` it does the same for the nightly flake hunt, from the
+//! tables its shards wrote ([`super::hunt_issues`]).
 
 use std::io::Write;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::hunt_issues;
+use super::select::workspace_packages;
 use crate::pystr::re;
 
-/// The label of every issue the daily run opens.
+/// The label of every issue the daily run and the nightly hunt open.
 pub const LABEL: &str = "flake";
 
 /// What an issue of a run that names no failing test is keyed by.
@@ -166,21 +172,44 @@ pub fn target_of(f: &Flake) -> String {
 
 /// The title of a new issue for `test`, which names its target too: two
 /// targets may have tests of one name.
+pub fn title_of(test: &str, target: &str) -> String {
+    format!("Flake: {test} ({target})")
+}
+
+/// [`title_of`] a failing test of the gate.
 pub fn title_for(f: &Flake) -> String {
-    format!("Flake: {} ({})", f.test, target_of(f))
+    title_of(&f.test, &target_of(f))
+}
+
+/// What to open an issue about, or to say on the one that is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// What failed, for the line printed about it.
+    pub name: String,
+    /// The title of a new issue; an open one of this title is about the same.
+    pub title: String,
+    /// The test and its target (`<package> <target>`), by which an open issue
+    /// of another title is found too.
+    pub named: Option<(String, String)>,
+    /// The body of a new issue.
+    pub new: String,
+    /// The comment on the open one.
+    pub again: String,
 }
 
 /// The open issue of this test of this target: by its title, or by the
 /// `test:` and `target:` lines of a body this tool wrote (the exact names in
 /// backticks, so `a::b` does not match `a::b_more`).
-pub fn find_open<'a>(issues: &'a [Issue], f: &Flake) -> Option<&'a Issue> {
-    let title = title_for(f);
-    let test = format!("- test: `{}`", f.test);
-    let target = format!("- target: `{}`", target_of(f));
-    issues.iter().find(|i| i.title == title).or_else(|| {
-        issues
-            .iter()
-            .find(|i| i.body.contains(&test) && i.body.contains(&target))
+pub fn find_open<'a>(issues: &'a [Issue], r: &Report) -> Option<&'a Issue> {
+    issues.iter().find(|i| i.title == r.title).or_else(|| {
+        let (test, target) = r.named.as_ref()?;
+        let test = format!("- test: `{test}`");
+        let target = format!("- target: `{target}`");
+        issues.iter().find(|i| {
+            // Before the first code fence: what a test printed is in one.
+            let facts = i.body.split("```").next().unwrap_or("");
+            facts.contains(&test) && facts.contains(&target)
+        })
     })
 }
 
@@ -280,16 +309,39 @@ fn strings(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
 
-/// Opens or comments on an issue for each failing test of `log` (or one for
-/// a run that names none); returns the lines it printed about what it did.
-pub fn report(
-    log: &str,
-    run_url: &str,
-    sha: &str,
-    gh: &mut Gh<'_>,
-    out: &mut dyn Write,
-) -> Result<(), String> {
+/// The reports of the gate's output `log`: one for each failing test, or one
+/// for a run that names none.
+pub fn reports(log: &str, run_url: &str, sha: &str) -> Vec<Report> {
     let flakes = parse_failures(log);
+    // One item per test of a target (both lanes, or several runs, may report
+    // it), or one for a run that names no failing test.
+    let mut items = Vec::new();
+    if flakes.is_empty() {
+        items.push(Report {
+            name: NO_TEST.to_string(),
+            title: format!("Flake gate: {NO_TEST}"),
+            named: None,
+            new: no_test_body(run_url, sha),
+            again: no_test_body(run_url, sha),
+        });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for f in &flakes {
+        if seen.insert((target_of(f), f.test.clone())) {
+            items.push(Report {
+                name: f.test.clone(),
+                title: title_for(f),
+                named: Some((f.test.clone(), target_of(f))),
+                new: body_for(f, run_url, sha, false),
+                again: body_for(f, run_url, sha, true),
+            });
+        }
+    }
+    items
+}
+
+/// Opens an issue for each of `items`, or comments on the open one about it.
+pub fn post(items: &[Report], gh: &mut Gh<'_>, out: &mut dyn Write) -> Result<(), String> {
     let w = |out: &mut dyn Write, s: String| writeln!(out, "{s}").map_err(|e| e.to_string());
     // The label, once: an error only says it exists already.
     let _ = gh(&strings(&[
@@ -302,64 +354,41 @@ pub fn report(
         "A test the daily flake gate run found failing",
     ]));
     let issues = open_issues(gh)?;
-    // One item per test of a target (both lanes, or several runs, may report
-    // it), or one for a run that names no failing test.
-    let mut items: Vec<Option<&Flake>> = Vec::new();
-    if flakes.is_empty() {
-        items.push(None);
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for f in &flakes {
-        if seen.insert((target_of(f), f.test.clone())) {
-            items.push(Some(f));
-        }
-    }
-    for flake in items {
-        let (test, title) = match flake {
-            Some(f) => (f.test.clone(), title_for(f)),
-            None => (NO_TEST.to_string(), format!("Flake gate: {NO_TEST}")),
-        };
-        let open = match flake {
-            Some(f) => find_open(&issues, f),
-            None => issues.iter().find(|i| i.title == title),
-        };
-        if let Some(i) = open {
-            let body = match flake {
-                Some(f) => body_for(f, run_url, sha, true),
-                None => no_test_body(run_url, sha),
-            };
+    for item in items {
+        if let Some(i) = find_open(&issues, item) {
             gh(&[
                 "issue".into(),
                 "comment".into(),
                 i.number.to_string(),
                 "--body".into(),
-                body,
+                item.again.clone(),
             ])?;
-            w(out, format!("commented on #{} for {test}", i.number))?;
+            w(out, format!("commented on #{} for {}", i.number, item.name))?;
         } else {
-            let body = match flake {
-                Some(f) => body_for(f, run_url, sha, false),
-                None => no_test_body(run_url, sha),
-            };
             let url = gh(&[
                 "issue".into(),
                 "create".into(),
                 "--label".into(),
                 LABEL.into(),
                 "--title".into(),
-                title,
+                item.title.clone(),
                 "--body".into(),
-                body,
+                item.new.clone(),
             ])?;
-            w(out, format!("opened {} for {test}", url.trim()))?;
+            w(out, format!("opened {} for {}", url.trim(), item.name))?;
         }
     }
     Ok(())
 }
 
+/// How the command is called.
+const USAGE: &str = "usage: flake-gate-issues (--log GATE_LOG | --hunt DIR --shards N) --run-url URL [--sha SHA] [--dry-run]";
+
 /// The command line, as the binary runs it: returns the exit code.
 pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut log = None;
+    let mut hunt = None;
+    let mut shards = None;
     let mut run_url = None;
     let mut sha = String::new();
     let mut dry = false;
@@ -369,6 +398,8 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         let next = argv.get(i + 1).cloned();
         match a {
             "--log" => log = next,
+            "--hunt" => hunt = next,
+            "--shards" => shards = next.and_then(|n| n.parse::<usize>().ok()),
             "--run-url" => run_url = next,
             "--sha" => sha = next.unwrap_or_default(),
             "--dry-run" => {
@@ -377,21 +408,45 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
                 continue;
             }
             _ => {
-                let _ = writeln!(
-                    err,
-                    "usage: flake-gate-issues --log GATE_LOG --run-url URL [--sha SHA] [--dry-run]"
-                );
+                let _ = writeln!(err, "{USAGE}");
                 return 2;
             }
         }
         i += 2;
     }
-    let (Some(log), Some(run_url)) = (log, run_url) else {
-        let _ = writeln!(err, "flake-gate-issues: --log and --run-url are required");
+    let Some(run_url) = run_url else {
+        let _ = writeln!(err, "flake-gate-issues: --run-url is required\n{USAGE}");
         return 2;
     };
-    // A missing log is a run that stopped before the gate wrote one.
-    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let items = match (log, hunt, shards) {
+        // A missing log is a run that stopped before the gate wrote one.
+        (Some(log), None, None) => {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            reports(&text, &run_url, &sha)
+        }
+        (None, Some(dir), Some(n)) if n > 0 => {
+            // Run in the checkout, whose packages hold the targets.
+            let root = Path::new(".");
+            let packages = match workspace_packages(root) {
+                Ok(p) => p,
+                Err(e) => {
+                    let why = e.message.unwrap_or_default();
+                    let _ = writeln!(err, "::error::flake-gate-issues: {why}");
+                    return 1;
+                }
+            };
+            let read = hunt_issues::read_shards(Path::new(&dir), n);
+            hunt_issues::reports(&read, root, &packages, &run_url, &sha)
+        }
+        _ => {
+            let _ = writeln!(err, "{USAGE}");
+            return 2;
+        }
+    };
+    if items.is_empty() {
+        let _ = writeln!(out, "no test failed: nothing to report");
+        return 0;
+    }
     let mut gh_real = |args: &[String]| -> Result<String, String> {
         if dry {
             let _ = writeln!(std::io::stderr(), "dry run: gh {}", args.join(" "));
@@ -416,7 +471,7 @@ pub fn main_with(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             ))
         }
     };
-    match report(&text, &run_url, &sha, &mut gh_real, out) {
+    match post(&items, &mut gh_real, out) {
         Ok(()) => 0,
         Err(e) => {
             let _ = writeln!(err, "::error::flake-gate-issues: {e}");
