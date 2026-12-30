@@ -79,6 +79,8 @@ export HOST_RULES
 
 MAIL_TRANSPORT="$(mail_route "$site")"
 export MAIL_TRANSPORT
+# The plugins its image brings that need an override (plugin-overrides.json).
+OVERRIDES="$(plugin_overrides "$site")" || exit 1
 # What of the templates' mail parts this site keeps.
 ses=no
 mails_over_ses "$site" && ses=yes
@@ -109,6 +111,9 @@ for template in "$AWS_DIR"/kubernetes/site/[0-9]*.yaml; do
     render "$template" | choose >"$out/$name"
     if [[ "$name" == 30-config.yaml && "$HOSTED" == yes ]]; then
         printf '  TENANT_RESOLUTION_METHOD: "host"\n  NETWORK_HOST: "%s"\n  BASE_DOMAIN: "%s"\n' "$NETWORK_HOST" "$BASE_DOMAIN" >>"$out/30-config.yaml"
+    fi
+    if [[ "$name" == 30-config.yaml && -n "$OVERRIDES" ]]; then
+        printf '  # Plugins the image of this site brings under a name the kernel keeps:\n  # a trovato_ name outside /app/plugins loads only when it is named here\n  # (deploy/aws/plugin-overrides.json).\n  PLUGIN_OVERRIDES: "%s"\n' "$OVERRIDES" >>"$out/30-config.yaml"
     fi
 done
 # deploy.sh and mail-setup.sh fill these per run; keep the rest.
