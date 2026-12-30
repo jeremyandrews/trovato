@@ -58,6 +58,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, header};
 use axum::response::Response;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use redis::aio::MultiplexedConnection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use trovato_kernel::cache::page::{
@@ -147,16 +148,12 @@ fn redis_url() -> String {
 /// Delete the keys a case may have made: the entries under `keys`, the
 /// version hash and the purge counter. Nothing else in the database is
 /// touched.
-async fn reset(redis: &redis::Client, keys: &BTreeSet<String>) {
-    let mut conn = redis
-        .get_multiplexed_async_connection()
-        .await
-        .expect("Redis is required for the page cache differential test (REDIS_URL)");
+async fn reset(conn: &mut MultiplexedConnection, keys: &BTreeSet<String>) {
     let _: () = redis::cmd("DEL")
         .arg(page::TAGS_KEY)
         .arg(page::PURGES_KEY)
         .arg(keys.iter().collect::<Vec<_>>())
-        .query_async(&mut conn)
+        .query_async(conn)
         .await
         .expect("delete the page cache keys of a case");
 }
@@ -164,11 +161,7 @@ async fn reset(redis: &redis::Client, keys: &BTreeSet<String>) {
 /// Before the first case: delete the entries a run of this test stopped
 /// before cleaning up may have left (they live a minute), walking the page
 /// cache's entries with `SCAN`, never `KEYS`.
-async fn sweep(redis: &redis::Client) {
-    let mut conn = redis
-        .get_multiplexed_async_connection()
-        .await
-        .expect("Redis is required for the page cache differential test (REDIS_URL)");
+async fn sweep(conn: &mut MultiplexedConnection) {
     let mut cursor: u64 = 0;
     loop {
         let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
@@ -177,13 +170,13 @@ async fn sweep(redis: &redis::Client) {
             .arg(format!("{}e:*", page::KEY_PREFIX))
             .arg("COUNT")
             .arg(1000)
-            .query_async(&mut conn)
+            .query_async(conn)
             .await
             .expect("scan page cache entries");
         if !keys.is_empty() {
             let _: () = redis::cmd("DEL")
                 .arg(&keys)
-                .query_async(&mut conn)
+                .query_async(conn)
                 .await
                 .expect("delete page cache entries");
         }
@@ -192,7 +185,7 @@ async fn sweep(redis: &redis::Client) {
         }
         cursor = next;
     }
-    reset(redis, &BTreeSet::new()).await;
+    reset(conn, &BTreeSet::new()).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -865,10 +858,12 @@ async fn check_hit(
 }
 
 /// Run a case on the Rust side; return its answers in the oracle's shape and
-/// the events to send the oracle.
+/// the events to send the oracle. The cache under test connects by itself
+/// through `redis`; `conn` is the test's own connection, for the expiries.
 #[allow(clippy::too_many_lines)] // one flat interpreter of the generated steps
 async fn run_case(
     redis: &redis::Client,
+    conn: &mut MultiplexedConnection,
     s_maxage: u64,
     steps: &[Step],
     keys: &[Option<String>],
@@ -1118,13 +1113,9 @@ async fn run_case(
                 let plain = spec.plain();
                 events.push(json!({"op": "expire", "request": plain.model()}));
                 if let Some(key) = key.as_deref() {
-                    let mut conn = redis
-                        .get_multiplexed_async_connection()
-                        .await
-                        .map_err(|e| e.to_string())?;
                     let _: i64 = redis::cmd("DEL")
                         .arg(key)
-                        .query_async(&mut conn)
+                        .query_async(conn)
                         .await
                         .map_err(|e| e.to_string())?;
                     pages.remove(key);
@@ -1221,19 +1212,28 @@ fn the_rust_page_cache_agrees_with_the_lean_model() {
     };
     let cases = config.cases;
     let started = std::time::Instant::now();
-    runtime.block_on(sweep(&redis));
+    // One connection for every key this test deletes itself. With one per
+    // deletion, 20,000 cases opened tens of thousands, and a closed connection
+    // keeps its local port for a minute: a fast machine can run out of ports.
+    let conn = runtime
+        .block_on(redis.get_multiplexed_async_connection())
+        .expect("Redis is required for the page cache differential test (REDIS_URL)");
+    runtime.block_on(sweep(&mut conn.clone()));
     let result = TestRunner::new(config).run(&run_strategy(), |(s_maxage, steps)| {
         let keys = case_keys(&steps);
         let made: BTreeSet<String> = keys.iter().flatten().cloned().collect();
-        runtime.block_on(reset(&redis, &made));
+        // A clone is another handle on the same connection.
+        let mut conn = conn.clone();
+        runtime.block_on(reset(&mut conn, &made));
         let outcome = runtime.block_on(run_case(
             &redis,
+            &mut conn,
             s_maxage,
             &steps,
             &keys,
             &mut counts.borrow_mut(),
         ));
-        runtime.block_on(reset(&redis, &made));
+        runtime.block_on(reset(&mut conn, &made));
         let (events, rust) = outcome
             .map_err(|e| TestCaseError::fail(format!("{e}\n  steps: {steps:?}")))?;
         let input = json!({
