@@ -608,6 +608,15 @@ memory is slow at 128 MB of it, zstd's own choice; with 8 MB
 allow the same window (`zstd -d --long=31`) and may use that much memory while it
 does; `scripts/ci-scripts-test.sh` fails when a workflow forgets it.
 
+**What it all came to** (2026-12-30, the self hosted runner, each build after a
+one line edit in the kernel library, before and after by turns on one slot;
+other runs' jobs shared the machine during all six):
+
+| | Build | CPU | Pack | Upload | Artifact | Together |
+|---|---|---|---|---|---|---|
+| before | 987, 1053, 1063 s | 2310, 2604, 2474 s | 10, 10, 19 s | 139, 174, 120 s | 816 MB | 1136, 1237, 1202 s |
+| after | 579, 520, 636 s | 1830, 1638, 1680 s | 12, 12, 16 s | 120, 113, 119 s | 665 MB | 711, 645, 771 s |
+
 Not used: **stripping the symbol tables**, another tenth off the size. With line
 tables only, the symbol table is what names most functions, and a failed test's
 backtrace on a shard would print `<unknown>` for them.
@@ -673,7 +682,7 @@ restore.
 and 4 everywhere. Each bundle links its own copy of the kernel, and the
 self hosted runner uploads at 3 to 5 MB/s, so the artifact's size is minutes
 of the job. Measured on one slot on 2026-12-22, each build after a one line
-edit in the kernel library:
+edit in the kernel library ("The hand over", above, has today's times and sizes):
 
 | Bundles | Integration build | Pack | Upload | Artifact |
 |---|---|---|---|---|
@@ -1409,6 +1418,8 @@ issues=true`. A pull request's gate ignores these inputs.
 | The suite's tests, each target divided by its calibration | 5% over the last `suite` baseline | the same |
 | A Test shard | 70 minutes: 40 to wait for Build tests (its own step cancel: Build tests' 25 and 15 of queueing), then 30 for setup, unpacking and the passes, expected 20 (B219, below) | `timeout-minutes` on the Test job and its *Wait for Build tests* step |
 | A Coverage shard | 40 minutes: expected 26, plus half | `timeout-minutes` on the Coverage job |
+| Build tests | 25 minutes: expected 8, 14 with a cold cache, 11 to 14 on the self hosted runner when it shares its machine, plus half | `timeout-minutes` on the Build tests job |
+| The integration build | 12 minutes, expected 9 to 11 on a shared machine: over it a warning, never a failure | `WARN_OVER_SECONDS` in Build tests, `scripts/ci-slow-build.sh` |
 | Cluster image | 40 minutes: expected up to 30 (a change to a dependency; under 20 when none changed) | `timeout-minutes` on the Cluster image job |
 | Cluster | 40 minutes: expected under 10 | `timeout-minutes` on the Cluster job |
 

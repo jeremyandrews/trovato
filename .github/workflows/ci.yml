@@ -441,9 +441,10 @@ jobs:
                    && github.actor == 'jeremyandrews'
                    && inputs.build_tests_runner == 'ks-amd64')))
           && 'ks-amd64' || 'ubuntu-latest' }}
-    # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes
-    # warm (B219's runs: 7.5 to 9); a cold dependency cache adds about six,
-    # and 14 plus half is 21, rounded up.
+    # BUDGET: expected time plus half, to catch a hang. Expected 8 minutes on
+    # GitHub's runners with a warm cache, and a cold one adds about six: 14 plus
+    # half is 21. On the self hosted runner 11 to 14 while it shares its machine
+    # with another run's job, which plus half is 21 too (B575cc). Rounded up.
     timeout-minutes: 25
     env:
       # The same as the shards had when they built, so the build, and the
@@ -607,10 +608,11 @@ jobs:
         working-directory: ${{ env.TROVATO_BUILD_TREE || '.' }}
         env:
           PREBUILD: target/ci-prebuilt/manifest.txt
-          # Over this the step warns, naming the slowest parts, and never
-          # fails (scripts/ci-slow-build.sh): the build had grown by a fifth
-          # in a week before anybody looked (B575cc).
-          WARN_OVER_SECONDS: WARNLIMIT
+          # Over this (12 minutes; on a shared machine it takes 9 to 11) the
+          # step warns, naming the slowest parts, and never fails
+          # (scripts/ci-slow-build.sh): the build had grown by a fifth in a week
+          # before anybody looked (B575cc).
+          WARN_OVER_SECONDS: 720
         run: |
           BUNDLE_PARTS=$(nproc)
           if [ "$BUNDLE_PARTS" -gt 4 ]; then BUNDLE_PARTS=4; fi
