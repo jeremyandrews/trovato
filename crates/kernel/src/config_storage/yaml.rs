@@ -5692,7 +5692,7 @@ parents:
     #[tokio::test]
     async fn unchanged_plugin_rows_are_found_in_one_read_of_their_table() {
         let row = |id: usize, target: &str| PluginRow {
-            table: "redirect".to_string(),
+            table: "shortlink".to_string(),
             id: id.to_string(),
             row: serde_json::Map::from_iter([
                 ("id".to_string(), json!(id.to_string())),
@@ -5700,8 +5700,8 @@ parents:
             ]),
         };
         let info = crate::plugin::PluginInfo::parse_str(
-            "name = \"redirects\"\ndescription = \"t\"\nversion = \"0.1.0\"\n\
-             [config]\ntables = [\"redirect\"]\n",
+            "name = \"shortlinks\"\ndescription = \"t\"\nversion = \"0.1.0\"\n\
+             [config]\ntables = [\"shortlink\"]\n",
             Path::new("t.toml"),
         )
         .expect("the manifest parses");
@@ -5717,13 +5717,13 @@ parents:
             .map(|id| row(id, "/stored"))
             .chain([row(49, "/changed"), row(50, "/new")])
             .map(|row| ParsedEntity {
-                filename: format!("redirect.{}.yml", row.id),
+                filename: format!("shortlink.{}.yml", row.id),
                 entity: ConfigEntity::PluginRow(row),
                 tag_parents: Vec::new(),
                 role_permissions: None,
             })
             .collect();
-        let mut parsed = BTreeMap::from([("redirect".to_string(), set)]);
+        let mut parsed = BTreeMap::from([("shortlink".to_string(), set)]);
         let mut result = ConfigOpResult::default();
         // Never connected to: only a tag's parents are read through it.
         let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").expect("lazy pool");
@@ -5732,7 +5732,7 @@ parents:
             .await
             .expect("compare the set");
 
-        let kept: Vec<String> = parsed["redirect"].iter().map(|pe| pe.entity.id()).collect();
+        let kept: Vec<String> = parsed["shortlink"].iter().map(|pe| pe.entity.id()).collect();
         assert_eq!(
             (result.unchanged, kept),
             (49, vec!["49".into(), "50".into()])
