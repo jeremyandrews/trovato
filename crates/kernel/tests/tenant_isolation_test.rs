@@ -6624,6 +6624,12 @@ fn group_type_named(name: &str, visibility: GroupVisibility) -> GroupType {
     t
 }
 
+/// The turn of the tests that save a network group type: every site is given its
+/// own copy of the item type it is made of, which a test that compares a whole
+/// site before and after must not see arrive. Taken after [`cache_turn_read`].
+static NETWORK_GROUP_TYPES: common::SiteLock =
+    common::SiteLock::new("tenant_isolation:network_group_types");
+
 /// A fresh group type name, its item type removed when the test ends (after
 /// the sites seeded later, whose own types and groups go with them), and a
 /// network type of that name, if one was saved, deleted first.
@@ -6636,10 +6642,12 @@ fn group_type_name(app: &TestApp, tag: &str) -> String {
             .bind(&cleanup_name)
             .execute(&db)
             .await;
-        let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-            .bind(&cleanup_name)
-            .execute(&db)
-            .await;
+        for sql in [
+            "DELETE FROM site_item_type WHERE type = $1",
+            "DELETE FROM item_type WHERE type = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&cleanup_name).execute(&db).await;
+        }
     });
     name
 }
@@ -6669,6 +6677,7 @@ fn a_sites_own_group_type_is_unknown_on_another_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let own = group_type_name(app, "own");
         let network = group_type_name(app, "net");
@@ -6845,6 +6854,7 @@ fn a_network_wide_gather_never_lists_a_sites_own_group_content() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "nw");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -6934,6 +6944,7 @@ fn two_sites_owning_a_group_type_of_one_name_each_follow_their_own() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "same");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -7065,6 +7076,7 @@ fn a_group_never_holds_another_sites_item_and_its_rows_stay_on_its_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         let name = group_type_name(app, "rel");
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -12015,6 +12027,7 @@ fn a_neighbours_cache_clears_never_reach_the_thousand_sites_measurement() {
         } else {
             let app = host_app();
             let turn = cache_turn_read().await;
+            NETWORK_GROUP_TYPES.hold().await;
             ensure_item_type(app).await;
             let network_type = group_type_name(app, "b575j");
             app.state
@@ -12982,6 +12995,7 @@ fn a_config_directory_imported_into_a_site_lands_every_row_on_it() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-a", admin).await;
@@ -13025,6 +13039,7 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-xa", admin).await;
@@ -13077,11 +13092,13 @@ fn a_sites_config_export_holds_only_its_rows_and_reimports_unchanged() {
         let a_files: std::collections::BTreeSet<&str> =
             rows_a.iter().map(|r| r.file.as_str()).collect();
         // Beside them, what the site was made with: the records of the standard
-        // menus and the tiles that draw them.
+        // menus, the tiles that draw them, and a copy of every template.
         let made_with: std::collections::BTreeSet<String> = sqlx::query_scalar(
             "SELECT 'menu.' || name || '.yml' FROM menu WHERE tenant_id = $1 \
              UNION ALL SELECT 'tile.' || id || '.yml' FROM tile_placement \
-             WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid",
+             WHERE tenant_id = $1 AND id = md5(tenant_id::text || ':' || machine_name)::uuid \
+             UNION ALL SELECT 'item_type.' || template_id || '.yml' FROM template_origin \
+             WHERE tenant_id = $1 AND kind = 'item_type'",
         )
         .bind(tenant_a)
         .fetch_all(&app.db)
@@ -13118,6 +13135,7 @@ fn a_site_import_skips_what_only_the_network_holds() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-skip", admin).await;
         let m = short_suffix();
@@ -13205,6 +13223,7 @@ fn a_site_import_refuses_an_id_another_site_or_the_network_holds() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-ra", admin).await;
@@ -13336,6 +13355,7 @@ fn a_site_write_never_updates_a_row_held_elsewhere() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         enable_redirects(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
@@ -13468,6 +13488,7 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-files", admin).await;
         for _ in 0..2 {
@@ -13496,18 +13517,19 @@ fn a_sites_files_of_one_name_reimport_unchanged() {
         .await
         .expect("re-import into A");
         // The two files, and the record, the links and the tile of the main
-        // menu the site was made with.
-        let menu: i64 = sqlx::query_scalar(
+        // menu the site was made with, and its copy of every template.
+        let made_with: i64 = sqlx::query_scalar(
             "SELECT (SELECT count(*) FROM menu WHERE tenant_id = $1) \
                   + (SELECT count(*) FROM menu_link WHERE tenant_id = $1) \
-                  + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1)",
+                  + (SELECT count(*) FROM tile_placement WHERE tenant_id = $1) \
+                  + (SELECT count(*) FROM site_item_type WHERE tenant_id = $1)",
         )
         .bind(tenant_a)
         .fetch_one(&app.db)
         .await
         .expect("count the site's main menu");
         assert!(
-            again.total() == 0 && again.unchanged == 2 + usize::try_from(menu).unwrap(),
+            again.total() == 0 && again.unchanged == 2 + usize::try_from(made_with).unwrap(),
             "re-import changed something: {again:?}"
         );
     });
@@ -13519,6 +13541,7 @@ fn an_in_process_content_import_for_a_site_writes_only_its_rows() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         ensure_item_type(app).await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43a-ca", admin).await;
@@ -14405,6 +14428,7 @@ fn a_group_invitation_and_the_my_groups_link_open_on_the_blog() {
         let f = mail_fixture();
         let app = &f.app;
         let (a, b) = two_mail_blogs(f, "bg39gr").await;
+        NETWORK_GROUP_TYPES.hold().await;
         let (manager_id, _, manager_mail) = mail_member(app, &a, "bg39mgr").await;
         let (invitee_id, _, invitee_mail) = mail_member(app, &a, "bg39inv").await;
         let (asker_id, _, _) = mail_member(app, &a, "bg39ask").await;
@@ -14717,6 +14741,7 @@ fn the_invitation_sweep_runs_each_sites_events_in_that_sites_scope() {
         let app = host_app();
         let _sweep = common::sweep_turn(&app.db).await;
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold().await;
         ensure_item_type(app).await;
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -15213,6 +15238,7 @@ fn a_dry_run_into_a_second_site_reports_the_remaps_and_writes_nothing() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-da", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-db", admin).await;
@@ -15241,6 +15267,7 @@ fn editing_or_deleting_one_copy_leaves_the_other_untouched() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-ea", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-eb", admin).await;
@@ -15285,6 +15312,7 @@ fn importing_the_directory_again_into_either_site_changes_nothing() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-ra", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-rb", admin).await;
@@ -15314,6 +15342,7 @@ fn an_export_of_a_copy_reimports_unchanged_and_loads_into_a_third_site() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-xa", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-xb", admin).await;
@@ -15459,6 +15488,7 @@ fn a_rerun_into_a_copy_still_finds_its_rows_after_the_other_site_drops_the_origi
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-fa", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-fb", admin).await;
@@ -15502,6 +15532,7 @@ fn a_path_naming_another_sites_item_the_files_do_not_carry_is_refused() {
     run_test(async {
         let app = host_app();
         let _turn = cache_turn_read().await;
+        NETWORK_GROUP_TYPES.hold_shared().await;
         let (admin, _) = admin_on(app, NETWORK_HOST).await;
         let (_, tenant_a) = seed_site(app, "bg43b-na", admin).await;
         let (_, tenant_b) = seed_site(app, "bg43b-nb", admin).await;
