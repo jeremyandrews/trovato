@@ -605,7 +605,13 @@ fn next_link(html: &str) -> Option<String> {
 #[test]
 fn media_filter_count_page_and_empty_states() {
     run_test(async {
+        // This test makes the newest media on the shared site, and another
+        // copy of it (another process on this database) deleting its own
+        // newest rows mid request would take one from this page. One copy
+        // at a time owns the head of the list.
+        static NEWEST_MEDIA: common::SiteLock = common::SiteLock::new("newest_media");
         let app = shared_app().await;
+        NEWEST_MEDIA.hold().await;
         // The type select offers the site's media types: the media plugin's.
         common::ensure_plugin_tables(app, "trovato_media");
         app.state.content_types().reload_from_db().await.unwrap();
