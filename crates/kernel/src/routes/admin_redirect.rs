@@ -5,10 +5,10 @@
 //! the form pipeline (`routes::admin_form`): the add and edit form, and the
 //! confirmation that deletes a redirect.
 
+use crate::routes::routing::{Erase as _, get};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Redirect, Response};
-use axum::routing::get;
 use axum::{Form as PostedBody, Router};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
@@ -637,15 +637,15 @@ pub fn router() -> Router<AppState> {
         .route("/admin/config/redirects", get(list_redirects))
         .route(
             "/admin/config/redirects/add",
-            get(add_redirect_form).post(add_redirect_submit),
+            get(add_redirect_form).post(add_redirect_submit.erased()),
         )
         .route(
             "/admin/config/redirects/{id}/edit",
-            get(edit_redirect_form).post(edit_redirect_submit),
+            get(edit_redirect_form).post(edit_redirect_submit.erased()),
         )
         .route(
             "/admin/config/redirects/{id}/delete",
-            get(delete_redirect_form).post(delete_redirect),
+            get(delete_redirect_form).post(delete_redirect.erased()),
         )
 }
 

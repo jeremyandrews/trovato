@@ -348,11 +348,7 @@ jobs:
           github-token: ${{ github.token }}
       - name: Unpack the tests
         if: ${{ !cancelled() && steps.select.outcome == 'success' && steps.select.outputs.selected != '0' && steps.wait.outcome == 'success' }}
-        run: |
-          set -o pipefail
-          zstd -d -q -c "$RUNNER_TEMP/prebuilt-tests.tar.zst" | tar -xf -
-          rm "$RUNNER_TEMP/prebuilt-tests.tar.zst"
-          mkdir -p target/tmp
+        run: ./scripts/ci-unpack-prebuilt.sh "$RUNNER_TEMP/prebuilt-tests.tar.zst"
 
       # The other binaries the selection needs, from the jobs of the same CI
       # run that build them, a line `<artifact> <job>` each in the selection's

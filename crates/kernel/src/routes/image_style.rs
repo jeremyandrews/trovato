@@ -2,12 +2,12 @@
 //!
 //! On-demand image derivative generation route.
 
+use crate::routes::routing::get;
 use axum::{
     Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
 };
 use tower_sessions::Session;
 

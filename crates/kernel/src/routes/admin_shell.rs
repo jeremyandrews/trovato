@@ -14,10 +14,10 @@
 //! - `GET /admin/search?q=`: the registry pages matching the query.
 
 use super::flash;
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
@@ -45,7 +45,7 @@ pub fn router() -> Router<AppState> {
     let mut router = Router::new()
         .route(
             admin_nav::PREFERENCES,
-            get(preferences_form).post(preferences_save),
+            get(preferences_form).post(preferences_save.erased()),
         )
         .route("/admin/preferences/nav", post(save_nav_state))
         .route(admin_nav::SEARCH, get(search))

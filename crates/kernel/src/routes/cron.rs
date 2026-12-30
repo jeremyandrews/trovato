@@ -1,11 +1,11 @@
 //! Cron route handlers.
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use serde::Serialize;
 use tower_sessions::Session;
@@ -18,9 +18,10 @@ use super::helpers::require_permission;
 
 /// Create the cron router.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/cron/{key}", post(run_cron))
-        .route("/cron/status", get(cron_status).post(run_cron_status_key))
+    Router::new().route("/cron/{key}", post(run_cron)).route(
+        "/cron/status",
+        get(cron_status).post(run_cron_status_key.erased()),
+    )
 }
 
 /// Cron run response.

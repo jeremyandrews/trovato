@@ -21,9 +21,9 @@
 //! a path nothing serves does. Every form goes through the forms pipeline,
 //! which checks its token.
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use serde::Serialize;
 use tower_sessions::Session;
@@ -75,7 +75,10 @@ const WAS_FIELD: &str = "was-";
 /// The routes. Every one answers the not found page off the network host.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/admin/network/sites", get(list_sites).post(create_site))
+        .route(
+            "/admin/network/sites",
+            get(list_sites).post(create_site.erased()),
+        )
         .route("/admin/network/sites/{site}", get(show_site))
         .route("/admin/network/sites/{site}/domains", post(add_domain))
         .route(
@@ -102,7 +105,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/admin/network/plugins",
-            get(list_plugins).post(save_policies),
+            get(list_plugins).post(save_policies.erased()),
         )
         .route("/admin/network/limits", get(limit_report))
 }

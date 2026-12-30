@@ -11,12 +11,12 @@
 //! `tenant_domain` row, it is already covered by the wildcard certificate,
 //! so on-demand issuance for it is never needed and never granted.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 
 use crate::models::tenant::normalize_host;
 use crate::state::AppState;
