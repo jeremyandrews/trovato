@@ -257,18 +257,10 @@ pub(crate) async fn load_item_field_definitions_and_kind(
 /// The definitions the `fields` list of a type's stored `settings` holds; none
 /// when it is no list, and an entry that does not parse is skipped.
 fn parse_definitions(settings: Option<serde_json::Value>) -> Vec<FieldDefinition> {
-    let Some(mut settings) = settings else {
-        return Vec::new();
-    };
-    let mut fields: Vec<FieldDefinition> = match settings.get_mut("fields").map(|f| f.take()) {
-        Some(serde_json::Value::Array(defs)) => defs
-            .into_iter()
-            .filter_map(|d| serde_json::from_value(d).ok())
-            .collect(),
-        _ => Vec::new(),
-    };
-    super::tile_kind::share_settings(&settings, &mut fields);
-    fields
+    settings
+        .as_ref()
+        .map(super::type_registry::definitions_of)
+        .unwrap_or_default()
 }
 
 /// The field definitions of `item_type` with its rules across fields (field

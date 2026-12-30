@@ -64,7 +64,7 @@ pub mod translation_drafts;
 pub mod translation_history;
 pub mod type_import;
 pub mod type_permissions;
-mod type_registry;
+pub(crate) mod type_registry;
 pub mod unique;
 pub mod view_counter;
 

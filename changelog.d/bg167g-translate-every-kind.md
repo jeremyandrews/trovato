@@ -3,3 +3,7 @@ Media items and tiles have a Translate tab. It is on their forms, and beside the
 Visitors read the translation of a tile and of a media item. A page drew its tiles in the site's own language whatever it was read in, since the statement that reads a page's tiles did not read their words. It does now. In the same way a page in Italian showed the name, the alternative text and the transcript of the original, however well the media item was translated, since the statement that reads a page's media did not read its words. It does now, for media fields, file fields and the rows of a gather. No page runs a statement more for either.
 
 The translation form names what is the same in every language, such as a file, a price or a tile's region, so that nobody looks for it there. The MIME type of a media item, which the kernel writes, is no longer offered for translation. The settings of a tile that are stored as text (which menu, gather or spread it draws, and the languages of a language switcher) are among them: they are no words, and a translation no longer holds one of its own unless the field's **In other languages** says so.
+
+Translations of media items and tiles that are stored already show from the first page after the upgrade: `UPGRADING.md` says how to look them over before.
+
+A field that the kernel fills in no longer has the choice **In other languages** on its form, where it did nothing. Importing an item type is refused, as for any other field, when it would hide a tile's setting that a translation has its own value of.

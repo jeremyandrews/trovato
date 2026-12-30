@@ -45,6 +45,19 @@ pub const WORDS: &str = "_words";
 /// The key of a field's `settings` that turns its default ([`Part`]) over.
 pub const SETTING: &str = "translatable";
 
+/// The mark on a field that is the same in every language because of what it is
+/// to its kind (`tile_kind::share_settings`), and not because a site said so.
+/// It is put on definitions as they are read, and never stored: the registry
+/// takes it off what it writes ([`forget_shared_by_kind`]).
+pub(crate) const SHARED_BY_KIND: &str = "_shared_by_kind";
+
+/// Take the mark [`SHARED_BY_KIND`] off `field`, before it is stored.
+pub(crate) fn forget_shared_by_kind(field: &mut FieldDefinition) {
+    if let Some(settings) = field.settings.as_object_mut() {
+        settings.remove(SHARED_BY_KIND);
+    }
+}
+
 /// How much of a field a translation holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -59,15 +72,25 @@ pub enum Part {
 impl Part {
     /// How much of `field` is translated: what its `settings.translatable`
     /// says, or else its type; a system field, which the kernel writes and no
-    /// form shows, has no words. `translation_part` in the database is the same
-    /// rule, but for system fields and a tile's settings
-    /// (`tile_kind::share_settings`): it says which files a
-    /// translation opens, and neither names one.
+    /// form shows, has no words, and neither has a tile's setting
+    /// (`SHARED_BY_KIND`). `translation_part` in the database is the same
+    /// rule, but for those two: it says which files a translation opens, and
+    /// neither names one.
+    ///
+    /// A stored `translatable: null` is not the same as none: it is how the
+    /// field form says that a field is what its type is anyway, and on a tile's
+    /// setting that is the owner's choice that each language has its own. Keep
+    /// it wherever definitions are read, changed and stored.
     pub fn of(field: &FieldDefinition) -> Self {
         match field.settings.get(SETTING).and_then(Value::as_bool) {
             Some(true) => Self::Whole,
             Some(false) => Self::Shared,
             None if super::media::is_system_field(field) => Self::Shared,
+            None if field.settings.get(SETTING).is_none()
+                && field.settings.get(SHARED_BY_KIND).is_some() =>
+            {
+                Self::Shared
+            }
             None => Self::by_type(&field.field_type),
         }
     }

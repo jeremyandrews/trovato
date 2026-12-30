@@ -116,7 +116,8 @@ settings of a tile (which menu or gather it shows, and how) are the tile's own.
 
 The choice **In other languages** on a field's form changes that for one field: a
 photo with words in it can differ in each language, or a product code that is a
-text can be the same in all. Making a field the same in every language while a
+text can be the same in all. The form of a field that the kernel fills in, such as
+the MIME type of a picture, has no such choice. Making a field the same in every language while a
 translation has a value of its own there asks first, and lists them. The values
 stay stored, and come back when you change the field back. A config import that
 would do the same is refused.

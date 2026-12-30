@@ -242,26 +242,28 @@ fn fields_of_renderer(renderer: TileRenderer) -> &'static [&'static str] {
 /// The fields a visitor reads; every other field of a renderer is a setting.
 const WORDS: [&str; 3] = ["body", "search_label", "search_placeholder"];
 
-/// Make the settings of a tile type the same in every language, among `fields`,
+/// Mark the settings of a tile type as the same in every language, among `fields`,
 /// the definitions its `settings` hold: which menu, gather or spread a tile
 /// draws is stored as a text, and a text is translated unless something says
-/// otherwise ([`crate::content::translation::Part`]). A type that says it keeps
-/// what it says. The fields of any other type stay as they are.
+/// otherwise ([`crate::content::translation::Part`]). A field that says what it
+/// is keeps what it says, `null` too. The fields of any other type stay as they
+/// are. Every reader of definitions that asks for a field's part goes through
+/// here (`type_registry::definitions_of`).
 pub(crate) fn share_settings(settings: &Value, fields: &mut [FieldDefinition]) {
-    use crate::content::translation::SETTING;
+    use crate::content::translation::SHARED_BY_KIND;
     let Some(renderer) = TileRenderer::of_settings(settings) else {
         return;
     };
     let own = fields_of_renderer(renderer);
     for field in fields {
         let name = field.field_name.as_str();
-        if !own.contains(&name) || WORDS.contains(&name) || field.settings.get(SETTING).is_some() {
+        if !own.contains(&name) || WORDS.contains(&name) {
             continue;
         }
         if !field.settings.is_object() {
             field.settings = json!({});
         }
-        field.settings[SETTING] = json!(false);
+        field.settings[SHARED_BY_KIND] = json!(true);
     }
 }
 

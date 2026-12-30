@@ -1018,6 +1018,115 @@ fn a_moderated_tile_waits_in_the_list_with_its_form() {
     });
 }
 
+/// What the kernel writes of a file is no choice of the site's: its field form
+/// does not ask what it is in other languages, and still saves the rest.
+#[test]
+fn the_form_of_a_system_field_offers_no_languages() {
+    run_test(async {
+        let app = site().await;
+        let text = json!({ "Text": { "max_length": null } });
+        let farm = content_type(
+            app,
+            json!([
+                { "field_name": "mime", "label": "MIME type", "field_type": text,
+                  "settings": { "system": true } },
+                { "field_name": "motto", "label": "Motto", "field_type": text }
+            ]),
+        )
+        .await;
+        let owner = Browser::administrator(app).await;
+        let at = |field: &str| format!("/admin/structure/types/{farm}/fields/{field}/edit");
+        assert!(
+            owner
+                .page(&at("motto"))
+                .await
+                .contains("name=\"translated\"")
+        );
+        let html = owner.page(&at("mime")).await;
+        assert!(!html.contains("name=\"translated\""), "{html}");
+        assert!(!html.contains("In other languages"), "{html}");
+        let to = at("mime");
+        owner
+            .submit(&to, "field_edit_form", &to, &[("label", "Kind of file")])
+            .await;
+        let kept: Value =
+            sqlx::query_scalar("SELECT settings->'fields'->0 FROM item_type WHERE type = $1")
+                .bind(&farm)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert!(kept["settings"].get("translatable").is_none(), "{kept}");
+    });
+}
+
+/// A tile type's settings are shared without its owner saying so, and saving
+/// one field of the type stores no such choice for the others. What the owner
+/// did say stays as it is: `null`, too, which says that each language has its
+/// own.
+#[test]
+fn saving_one_field_of_a_tile_type_makes_no_choice_for_the_others() {
+    run_test(async {
+        use trovato_kernel::content::translation::Part;
+        let app = site().await;
+        let text = json!({ "Text": { "max_length": null } });
+        let field = |name: &str, settings: Value| {
+            json!({ "field_name": name, "label": name, "field_type": text,
+                    "required": false, "cardinality": 1, "settings": settings })
+        };
+        let settings = json!({
+            "has_page": false,
+            "tile": { "renderer": "gather" },
+            "fields": [
+                field("gather", json!({})),
+                field("spread", json!({ "tile_value": "spread" })),
+                field("row", json!({ "translatable": null })),
+                field("items", json!({ "translatable": true })),
+                field("offset", json!({ "translatable": false })),
+            ],
+        });
+        let name = a_type(app, "tile", settings.clone()).await;
+        let types = app.state.content_types();
+        let parts = || {
+            let made = types.get(&name).expect("the type");
+            made.fields.iter().map(Part::of).collect::<Vec<_>>()
+        };
+        let as_said = [
+            Part::Shared,
+            Part::Shared,
+            Part::Whole,
+            Part::Whole,
+            Part::Shared,
+        ];
+        assert_eq!(parts(), as_said);
+        types
+            .update_field(&name, "gather", "Which gather", false, 1)
+            .await
+            .unwrap();
+        let mut wanted = settings["fields"].clone();
+        wanted[0]["label"] = json!("Which gather");
+        let stored: Value =
+            sqlx::query_scalar("SELECT settings->'fields' FROM item_type WHERE type = $1")
+                .bind(&name)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        for (stored, wanted) in stored
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(wanted.as_array().unwrap())
+        {
+            assert_eq!(stored["label"], wanted["label"]);
+            assert_eq!(
+                stored["settings"], wanted["settings"],
+                "{}",
+                wanted["label"]
+            );
+        }
+        assert_eq!(parts(), as_said, "and reads as before");
+    });
+}
+
 /// A menu made of link items shows the Italian text of a link, keeps its place,
 /// and shows no draft. No page draws one yet (`menu::item_links`).
 #[test]

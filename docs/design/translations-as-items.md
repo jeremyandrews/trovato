@@ -336,14 +336,18 @@ Until T8 a field of `PageBuilder`, `Blocks` or `Compound` is translated whole.
 A tile keeps its settings in fields too, and some of those are texts: which menu,
 which gather, which spread, which languages. They are no words, so in a type of kind
 `tile` the fields its renderer reads as settings are shared, whatever their type
-(`content::tile_kind::share_settings`, since T11). Its body, and the label and
-placeholder of a search box, are translatable. A system field (`settings.system`),
+(`content::tile_kind::share_settings`, since T11). That is read from the type each
+time and never stored, so a type says only what its owner chose. Its body, and the
+label and placeholder of a search box, are translatable. A system field (`settings.system`),
 which the kernel writes and no form shows, is shared too: the MIME type of a picture
 is stored as a text, and is a fact.
 
 `settings.translatable` on a field turns it over, so that a site can have a
 photo with words in it for each language. A plugin's field kind that says
-nothing is shared.
+nothing is shared. Stored as `null` it says that the field is what its type is
+anyway: on a tile's setting that is a choice, each language its own, and not the
+same as no key. The form of a system field does not offer the choice, since the
+kernel writes the value and there is nothing to choose.
 
 For a link, `true` gives each language an address of its own and `false` shares
 the title too. A plugin's declaration of a field never changes what a site chose.
@@ -1223,7 +1227,9 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
     that reads its files. Nor did a page show the words of a tile: it reads its tiles
     in their own words, and the reader that knew translations drew no page. The one
     statement of a page's tiles brings them now (`TileService::of_page`). No page
-    runs a statement more.
+    runs a statement more (`the_words_of_media_and_tiles_cost_no_statement`). A page
+    in another language ran one more already, for the address after the language, and
+    an item's page another, for the item's own words.
     Still to do:
     - **Menu links** have the screen, its access and their place in the admin, and
       no tab: the menu screens and every page read the `menu_link` table until its

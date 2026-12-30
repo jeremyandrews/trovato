@@ -883,7 +883,6 @@ async fn tile_form(
         )
 }
 
-/// Show the tile form with `values` and `errors`.
 /// Where the translations of `tile` are, on a site that translates. Whoever is
 /// on these screens may translate it: the rule of a tile item is the permission
 /// that opens them ([`crate::access::tile`]).
@@ -892,7 +891,7 @@ fn translations_of(state: &AppState, tile: &Tile) -> Option<String> {
     super::translation_home::offered(state).then(|| super::translation_home::languages_path(item))
 }
 
-/// The page of the add and the edit form.
+/// Show the tile form with `values` and `errors`.
 async fn render_tile_form(
     state: &AppState,
     session: &Session,

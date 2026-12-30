@@ -433,6 +433,69 @@ async fn an_import_does_not_hide_translated_values() {
     site.import(&[shared]).await.expect("nothing is hidden");
 }
 
+/// A tile's settings are the same in every language unless its owner says that
+/// each has its own, which is stored as `translatable: null`. An import of the
+/// type without that key would share the setting again, so it is refused while
+/// a translation holds one of its own, as for any other field.
+#[tokio::test]
+async fn an_import_does_not_hide_a_translated_tile_setting() {
+    let site = Site::new("door_tile").await;
+    let stored: Value = sqlx::query_scalar("SELECT settings FROM item_type WHERE type = 'menu'")
+        .fetch_one(site.pool())
+        .await
+        .unwrap();
+    // JSON is YAML too.
+    let file = |own: bool| {
+        let mut settings = stored.clone();
+        for field in settings["fields"].as_array_mut().unwrap() {
+            if own && field["field_name"] == "menu" {
+                field["settings"]["translatable"] = Value::Null;
+            }
+        }
+        let text = format!(
+            "type: menu\nkind: tile\nlabel: Menu\ndescription: null\nhas_title: true\n\
+             title_label: Title\nplugin: core\nsettings: {settings}\n"
+        );
+        ("item_type.menu.yml".to_string(), text)
+    };
+    site.import(&[file(true)]).await.unwrap();
+    let tile = Uuid::now_v7();
+    let main = format!(
+        "id: {tile}\ntype: menu\ntitle: Pages\nstatus: 1\nlanguage: en\nfields:\n  menu: main\n"
+    );
+    site.import(&[(format!("item.{tile}.yml"), main)])
+        .await
+        .unwrap();
+    common::translate(
+        site.pool(),
+        tile,
+        "it",
+        "Pagine",
+        json!({ "menu": "pagine" }),
+    )
+    .await;
+    let before = site.words(tile).await;
+    for dry_run in [true, false] {
+        let refused = site
+            .import_as(&[file(false)], dry_run)
+            .await
+            .expect_err("refused");
+        assert!(
+            refused.contains("field 'menu': 1 translation(s) hold a value"),
+            "{refused}"
+        );
+        assert!(refused.contains(&tile.to_string()), "{refused}");
+    }
+    assert_eq!(site.words(tile).await, before);
+    site.import(&[file(true)]).await.expect("nothing is hidden");
+
+    // With no value of its own there is nothing to hide.
+    common::translate(site.pool(), tile, "it", "Pagine", json!({})).await;
+    site.import(&[file(false)])
+        .await
+        .expect("nothing is hidden");
+}
+
 /// An import that leaves a link one address in every language, where it had one
 /// in each, hides no title: one beside the item's own address is not stopped
 /// and goes on showing, and one beside its own address stops it. The site's
