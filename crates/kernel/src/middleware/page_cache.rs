@@ -84,11 +84,11 @@ fn host_of(request: &Request<Body>) -> Option<String> {
 /// page cache takes no part: the request half of the one shareability rule
 /// (`edge_cache::request_may_be_shared`), a non empty `Host`, a tenant not
 /// chosen by a request header, and a path and query within their limits
-/// (`page::entry_key`). `https` is the scheme as the trusted proxy gate
-/// resolved it. The server's asset and map versions are appended by the
+/// (`page::entry_key`). `https` resolves the scheme through the trusted proxy
+/// gate; it runs only for a request the page cache may serve. The server's asset and map versions are appended by the
 /// caller. The differential test against the Lean model (B400s,
 /// `verification/Trovato/PageCache.lean`, `lookupKey`) runs this.
-pub fn lookup_key(request: &Request<Body>, https: bool) -> Option<String> {
+pub fn lookup_key(request: &Request<Body>, https: impl FnOnce() -> bool) -> Option<String> {
     let (get_or_head, session_cookie, authorization) = request_facts(request);
     if !request_may_be_shared(get_or_head, session_cookie, authorization) {
         return None;
@@ -114,7 +114,7 @@ pub fn lookup_key(request: &Request<Body>, https: bool) -> Option<String> {
         Some(asked) => format!("{}\n{}", asked.0, uri.path()),
         None => uri.path().to_string(),
     };
-    page::entry_key(tenant, https, &host, &key_path, uri.query().unwrap_or(""))
+    page::entry_key(tenant, https(), &host, &key_path, uri.query().unwrap_or(""))
 }
 
 /// The lookup middleware; see the module docs.
@@ -133,15 +133,18 @@ pub async fn page_cache_lookup(
 }
 
 async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl: u64) -> Response {
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
-    let https = crate::client_addr::forwarded_https(
-        peer,
-        request.headers(),
-        state.rate_limiter().trusted_proxies(),
-    );
+    // The scheme is resolved only for a request the page cache may serve.
+    let https = || {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        crate::client_addr::forwarded_https(
+            peer,
+            request.headers(),
+            state.rate_limiter().trusted_proxies(),
+        )
+    };
     let Some(key) = lookup_key(&request, https) else {
         return next.run(request).await;
     };
@@ -163,13 +166,7 @@ async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl
 
     let cache = PageCache::new(state.redis().clone(), state.metrics().clone(), ttl);
     match cache.lookup(&key).await {
-        Lookup::Hit(entry) => {
-            // The `edge_cache` layer outside reads these into its tag header.
-            for tag in &entry.tags {
-                tags::record_tag(tag);
-            }
-            hit_response(entry, head)
-        }
+        Lookup::Hit(entry) => hit_response(entry, head),
         Lookup::Miss { purges } => {
             let mut response = next.run(request).await;
             if let Some(purges) = purges {
@@ -186,9 +183,13 @@ async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl
 }
 
 /// The response a hit serves: the stored status, content type, language and
-/// body (none for a `HEAD`), marked as a hit. The caller records the stored
-/// tags. The differential test (B400s) runs this.
+/// body (none for a `HEAD`), marked as a hit, with the stored tags recorded
+/// for the `edge_cache` layer outside, which reads them into its tag header.
+/// The differential test (B400s) runs this inside a tag scope.
 pub fn hit_response(entry: page::Entry, head: bool) -> Response {
+    for tag in &entry.tags {
+        tags::record_tag(tag);
+    }
     let length = entry.body.len();
     let body = if head {
         Body::empty()
@@ -243,7 +244,8 @@ pub struct Storable {
 /// The store gate of [`store_after_render`]: what to store of a finished
 /// response, or `None` when it is not stored. `head` is whether the request
 /// was a `HEAD`, `input` what `edge_cache::prepare_headers` gathered, and
-/// `collected` the tags the render recorded. A body whose size is not known
+/// `collected` takes the tags the render recorded, once every check before
+/// them has passed. A body whose size is not known
 /// up front, or is over the cap, passes through untouched; a body that fails
 /// while buffering leaves a 500. The differential test against the Lean model
 /// (B400s, `storeGate` in `verification/Trovato/PageCache.lean`) runs this
@@ -252,7 +254,7 @@ pub(crate) async fn storable(
     head: bool,
     input: &DecisionInput,
     response: &mut Response,
-    collected: &BTreeSet<String>,
+    collected: impl FnOnce() -> BTreeSet<String>,
 ) -> Option<Storable> {
     if head || !input.page_cacheable() {
         return None;
@@ -300,7 +302,7 @@ pub(crate) async fn storable(
         return None;
     };
 
-    let mut page_tags = collected.clone();
+    let mut page_tags = collected();
     page_tags.insert(SITE.to_string());
     let content_language = response
         .headers()
@@ -325,8 +327,9 @@ pub(crate) async fn storable(
 
 /// Mark a response as a plugin's raw document (`SandboxedDocument`) or as a
 /// page with a map (`MapPolicy`), as the layers inside the store do: for the
-/// differential test, which builds responses without those layers.
-#[doc(hidden)]
+/// differential test, which builds responses without those layers. Only in a
+/// build with `test-hooks`, which no release build has.
+#[cfg(feature = "test-hooks")]
 pub fn mark_response(response: &mut Response, sandboxed: bool, map: bool) {
     if sandboxed {
         response
@@ -349,8 +352,8 @@ pub(crate) async fn store_after_render(
     let Some(pending) = response.extensions_mut().remove::<PendingStore>() else {
         return;
     };
-    let collected = collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(page) = storable(pending.head, input, response, &collected).await else {
+    let snapshot = || collected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(page) = storable(pending.head, input, response, snapshot).await else {
         return;
     };
 
@@ -425,7 +428,7 @@ mod tests {
     async fn a_shareable_page_is_stored_with_the_site_tag() {
         let mut response = html("<p>x</p>");
         let tags = BTreeSet::from(["item:1".to_string()]);
-        let page = storable(false, &shareable(), &mut response, &tags)
+        let page = storable(false, &shareable(), &mut response, || tags)
             .await
             .expect("stored");
         assert_eq!(page.body, "<p>x</p>");
@@ -437,6 +440,51 @@ mod tests {
     /// edge with other headers on a hit than on the miss that stored it, and
     /// one variant would be served for every value of the header it named
     /// (theorem `hit_equals_miss`, B400s). Such a page is never stored.
+    /// A response the gate refuses never copies the render's tags: the copy
+    /// is taken only once every check before it has passed.
+    #[tokio::test]
+    async fn a_refused_response_never_copies_the_tags() {
+        let mut response = html("<p>x</p>");
+        let never = || -> BTreeSet<String> { panic!("the tags were copied") };
+        assert!(storable(true, &shareable(), &mut response, never).await.is_none());
+        let mut personal = shareable();
+        personal.has_session_cookie = true;
+        assert!(storable(false, &personal, &mut response, never).await.is_none());
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+        assert!(storable(false, &shareable(), &mut response, never).await.is_none());
+    }
+
+    /// A request the page cache never serves does not resolve its scheme
+    /// through the trusted proxy ranges.
+    #[test]
+    fn a_request_the_cache_never_serves_resolves_no_scheme() {
+        let never = || -> bool { panic!("the scheme was resolved") };
+        let post = Request::builder()
+            .method(Method::POST)
+            .uri("/a")
+            .header(header::HOST, "a.test")
+            .body(Body::empty())
+            .unwrap();
+        assert!(lookup_key(&post, never).is_none());
+        let authorized = Request::builder()
+            .uri("/a")
+            .header(header::HOST, "a.test")
+            .header(header::AUTHORIZATION, "Bearer t")
+            .body(Body::empty())
+            .unwrap();
+        assert!(lookup_key(&authorized, never).is_none());
+        let no_host = Request::builder().uri("/a").body(Body::empty()).unwrap();
+        assert!(lookup_key(&no_host, never).is_none());
+        let get = Request::builder()
+            .uri("/a")
+            .header(header::HOST, "a.test")
+            .body(Body::empty())
+            .unwrap();
+        assert!(lookup_key(&get, || false).is_some());
+    }
+
     #[tokio::test]
     async fn a_response_that_varies_on_a_request_header_is_never_stored() {
         let mut response = html("<p>x</p>");
@@ -444,7 +492,7 @@ mod tests {
             .headers_mut()
             .insert(header::VARY, HeaderValue::from_static("Accept-Language"));
         assert!(
-            storable(false, &shareable(), &mut response, &BTreeSet::new())
+            storable(false, &shareable(), &mut response, BTreeSet::new)
                 .await
                 .is_none()
         );

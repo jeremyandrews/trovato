@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::edge_cache::tags::SITE;
 use crate::metrics::{CacheName, Metrics};
-use crate::redis_conn::BoundedRedis;
+use crate::redis_conn::{BoundedRedis, SharedConnection};
 
 /// Every key the page cache owns starts with this.
 pub const KEY_PREFIX: &str = "page:v1:";
@@ -159,14 +159,26 @@ impl PageCache {
     }
 
     /// One `GET` of the entry (pipelined with the purge counter) and, for an
-    /// entry found, one `HMGET` of its tags' versions.
+    /// entry found, one `HMGET` of its tags' versions: [`Self::read`], then
+    /// [`LookupRead::check`].
     pub async fn lookup(&self, key: &str) -> Lookup {
+        match self.read(key).await {
+            Read::Miss { purges } => Lookup::Miss { purges },
+            Read::Found(found) => found.check().await,
+        }
+    }
+
+    /// The lookup's first call: the entry and the purge counter, in one
+    /// pipeline. An entry found is checked by [`LookupRead::check`]; the
+    /// differential test against the Lean model (B400s, `Event.lookup` and
+    /// `Event.check`) runs other requests' steps between the two.
+    pub async fn read<'a>(&'a self, key: &'a str) -> Read<'a> {
         let mut conn = match self.redis.bounded_connection().await {
             Ok(c) => c,
             Err(e) => {
                 self.error("no connection for lookup", &e);
                 self.metrics.count_cache(CacheName::Page, false);
-                return Lookup::Miss { purges: None };
+                return Read::Miss { purges: None };
             }
         };
         let (raw, purges): (Option<String>, Option<u64>) = match redis::pipe()
@@ -179,61 +191,40 @@ impl PageCache {
             Err(e) => {
                 self.error("lookup failed", &e);
                 self.metrics.count_cache(CacheName::Page, false);
-                return Lookup::Miss { purges: None };
+                return Read::Miss { purges: None };
             }
         };
-        let purges = Some(purges.unwrap_or(0));
+        let purges = purges.unwrap_or(0);
         let Some(raw) = raw else {
             self.metrics.count_cache(CacheName::Page, false);
-            return Lookup::Miss { purges };
+            return Read::Miss {
+                purges: Some(purges),
+            };
         };
         let Ok(entry) = serde_json::from_str::<Entry>(&raw) else {
             self.metrics.count_cache(CacheName::Page, false);
-            return Lookup::Miss { purges };
+            return Read::Miss {
+                purges: Some(purges),
+            };
         };
         if entry.tags.is_empty() || entry.tags.len() != entry.versions.len() {
             self.metrics.count_cache(CacheName::Page, false);
-            return Lookup::Miss { purges };
+            return Read::Miss {
+                purges: Some(purges),
+            };
         }
-        let current: Vec<Option<String>> = match redis::cmd("HMGET")
-            .arg(TAGS_KEY)
-            .arg(&entry.tags)
-            .arg(EPOCH_FIELD)
-            .query_async(&mut conn)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                self.error("version lookup failed", &e);
-                self.metrics.count_cache(CacheName::Page, false);
-                return Lookup::Miss { purges: None };
-            }
-        };
-        let fresh = current.len() == entry.versions.len() + 1
-            && !entry.epoch.is_empty()
-            && current.last().and_then(|e| e.as_deref()) == Some(entry.epoch.as_str())
-            && current.iter().zip(&entry.versions).all(|(now, then)| {
-                now.as_deref()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0)
-                    == *then
-            });
-        if !fresh {
-            // Delete only the entry that was read: a request that rendered
-            // fresh in between has replaced it, and that one stays.
-            let _: Result<i64, _> = redis::Script::new(DELETE_IF_SAME)
-                .key(key)
-                .arg(&raw)
-                .invoke_async(&mut conn)
-                .await;
-            self.metrics.count_cache(CacheName::Page, false);
-            return Lookup::Miss { purges };
-        }
-        self.metrics.count_cache(CacheName::Page, true);
-        Lookup::Hit(entry)
+        Read::Found(LookupRead {
+            cache: self,
+            conn,
+            key,
+            raw,
+            entry,
+            purges,
+        })
     }
 
-    /// Store a page rendered after a lookup that read `purges_at_lookup`.
+    /// Store a page rendered after a lookup that read `purges_at_lookup`:
+    /// [`Self::prepare_store`], then [`PreparedStore::commit`].
     ///
     /// The tags' versions and the purge counter are read together, and the
     /// entry is stored only if no purge happened since the lookup: a render
@@ -251,14 +242,50 @@ impl PageCache {
         tags: Vec<String>,
         map: bool,
     ) -> bool {
+        match self
+            .prepare_store(
+                key,
+                purges_at_lookup,
+                status,
+                content_type,
+                content_language,
+                body,
+                tags,
+                map,
+            )
+            .await
+        {
+            Some(prepared) => prepared.commit().await,
+            None => false,
+        }
+    }
+
+    /// The store's first call: the tags' versions and the purge counter, in
+    /// one transaction, and the entry built from them; `None` when nothing is
+    /// to be stored (a purge since the lookup, a limit passed, Redis
+    /// unreadable). The differential test against the Lean model (B400s,
+    /// `Event.store` and `Event.commit`) runs other requests' steps between
+    /// this and [`PreparedStore::commit`].
+    #[allow(clippy::too_many_arguments)] // the arguments of `store`, passed on
+    pub async fn prepare_store<'a>(
+        &'a self,
+        key: &'a str,
+        purges_at_lookup: u64,
+        status: u16,
+        content_type: &str,
+        content_language: Option<&str>,
+        body: String,
+        tags: Vec<String>,
+        map: bool,
+    ) -> Option<PreparedStore<'a>> {
         if body.len() > MAX_BODY_BYTES || tags.is_empty() || tags.len() > MAX_TAGS {
-            return false;
+            return None;
         }
         let mut conn = match self.redis.bounded_connection().await {
             Ok(c) => c,
             Err(e) => {
                 self.error("no connection for store", &e);
-                return false;
+                return None;
             }
         };
         let new_epoch = Uuid::new_v4().to_string();
@@ -279,15 +306,13 @@ impl PageCache {
             Ok(v) => v,
             Err(e) => {
                 self.error("version read before store failed", &e);
-                return false;
+                return None;
             }
         };
         if purges.unwrap_or(0) != purges_at_lookup || versions.len() != tags.len() + 1 {
-            return false;
+            return None;
         }
-        let Some(epoch) = versions.last().cloned().flatten() else {
-            return false;
-        };
+        let epoch = versions.last().cloned().flatten()?;
         let entry = Entry {
             status,
             content_type: content_type.to_string(),
@@ -301,23 +326,117 @@ impl PageCache {
             tags,
             map,
         };
-        let Ok(json) = serde_json::to_string(&entry) else {
-            return false;
+        let json = serde_json::to_string(&entry).ok()?;
+        Some(PreparedStore {
+            cache: self,
+            conn,
+            key,
+            json,
+        })
+    }
+}
+
+/// What [`PageCache::read`] found.
+pub enum Read<'a> {
+    /// No usable entry, as [`Lookup::Miss`].
+    Miss {
+        /// The purge counter at lookup time, `None` when Redis could not be
+        /// read.
+        purges: Option<u64>,
+    },
+    /// An entry, whose versions are read next.
+    Found(LookupRead<'a>),
+}
+
+/// An entry the lookup read, with the purge counter read beside it.
+pub struct LookupRead<'a> {
+    cache: &'a PageCache,
+    conn: SharedConnection,
+    key: &'a str,
+    raw: String,
+    entry: Entry,
+    purges: u64,
+}
+
+impl LookupRead<'_> {
+    /// The entry that was read.
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
+
+    /// The lookup's second call: one `HMGET` of the entry's tags' versions.
+    /// A hit when every one is current under the current epoch; otherwise a
+    /// miss, after deleting the entry if it is still the one that was read.
+    pub async fn check(mut self) -> Lookup {
+        let cache = self.cache;
+        let current: Vec<Option<String>> = match redis::cmd("HMGET")
+            .arg(TAGS_KEY)
+            .arg(&self.entry.tags)
+            .arg(EPOCH_FIELD)
+            .query_async(&mut self.conn)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                cache.error("version lookup failed", &e);
+                cache.metrics.count_cache(CacheName::Page, false);
+                return Lookup::Miss { purges: None };
+            }
         };
+        let entry = self.entry;
+        let fresh = current.len() == entry.versions.len() + 1
+            && !entry.epoch.is_empty()
+            && current.last().and_then(|e| e.as_deref()) == Some(entry.epoch.as_str())
+            && current.iter().zip(&entry.versions).all(|(now, then)| {
+                now.as_deref()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    == *then
+            });
+        if !fresh {
+            // Delete only the entry that was read: a request that rendered
+            // fresh in between has replaced it, and that one stays.
+            let _: Result<i64, _> = redis::Script::new(DELETE_IF_SAME)
+                .key(self.key)
+                .arg(&self.raw)
+                .invoke_async(&mut self.conn)
+                .await;
+            cache.metrics.count_cache(CacheName::Page, false);
+            return Lookup::Miss {
+                purges: Some(self.purges),
+            };
+        }
+        cache.metrics.count_cache(CacheName::Page, true);
+        Lookup::Hit(entry)
+    }
+}
+
+/// An entry built by [`PageCache::prepare_store`], not yet written.
+pub struct PreparedStore<'a> {
+    cache: &'a PageCache,
+    conn: SharedConnection,
+    key: &'a str,
+    json: String,
+}
+
+impl PreparedStore<'_> {
+    /// The store's second call: the `SET` of the entry, with its lifetime.
+    /// Returns whether it was written.
+    pub async fn commit(mut self) -> bool {
         match redis::cmd("SET")
-            .arg(key)
-            .arg(json)
+            .arg(self.key)
+            .arg(self.json)
             .arg("EX")
-            .arg(self.ttl_secs.max(1))
-            .query_async::<()>(&mut conn)
+            .arg(self.cache.ttl_secs.max(1))
+            .query_async::<()>(&mut self.conn)
             .await
         {
             Ok(()) => {
-                self.metrics.count_cache_set(CacheName::Page);
+                self.cache.metrics.count_cache_set(CacheName::Page);
                 true
             }
             Err(e) => {
-                self.error("store failed", &e);
+                self.cache.error("store failed", &e);
                 false
             }
         }

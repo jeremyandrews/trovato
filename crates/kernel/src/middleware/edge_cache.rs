@@ -774,7 +774,9 @@ pub async fn page_cache_storable(
         settings,
     );
     let input = prepare_headers(&facts, response.headers_mut());
-    crate::middleware::page_cache::storable(*method == Method::HEAD, &input, response, collected)
+    crate::middleware::page_cache::storable(*method == Method::HEAD, &input, response, || {
+        collected.clone()
+    })
         .await
 }
 
