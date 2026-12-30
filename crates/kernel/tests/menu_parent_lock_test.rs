@@ -690,6 +690,9 @@ fn every_refusal_reads_the_same_on_every_path() {
             (cycle[0].0.as_str(), cycle[0].1.as_str()),
             ("parent", "cycle")
         );
+        // A link named as its own parent reads as any loop.
+        let own = site.move_to(top, Some(top)).await;
+        assert_eq!(refusals(&own), cycle, "its own parent is a loop");
         let mut fields = stored_fields(top).await;
         fields["parent"] = json!(under);
         let code = plugin_save(&site, site.user(), &json!({ "id": top, "fields": fields })).await;

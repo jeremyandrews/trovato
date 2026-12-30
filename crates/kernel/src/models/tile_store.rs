@@ -785,11 +785,13 @@ impl TileRow {
                 id: tile,
                 item_type,
                 fields,
+                menu: None,
             }),
             Some(ItemRow {
                 id: tile,
                 item_type: &self.item_type,
                 fields: &self.fields,
+                menu: None,
             }),
             WriteStage::Row,
         )
