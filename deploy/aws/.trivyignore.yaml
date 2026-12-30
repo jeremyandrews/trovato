@@ -30,6 +30,9 @@ misconfigurations:
       - kubernetes/site/85-cron.yaml
       - sites/network/50-deployment.yaml
       - sites/network/85-cron.yaml
+      # The work pod scripts/ci-infra-check.sh makes from sites/network's
+      # Deployment (scripts/work-pod.sh), scanned on its own.
+      - work-pod.yaml
     statement: >-
       No CPU limit, deliberately: a limit throttles a pod that could use an idle
       core. CPU requests size the nodes and the autoscaler adds pods; memory has

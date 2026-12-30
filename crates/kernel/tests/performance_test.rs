@@ -29,6 +29,10 @@ use common::run_test;
 /// alone is enough: the rows are the performance site's, on a scratch
 /// database each process makes for itself, so another process (the flake
 /// gate's other lane) never writes them.
+///
+/// Taken before the site is held alone, with `common::hold_until_cleanup`: a
+/// guard dropped with the test's body is gone before its cleanups run, which then
+/// deleted a type or rows the next test had just made under the same name.
 static COMMENT_ROWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const BOTH: [Caches; 2] = [Caches::Cold, Caches::Warm];
@@ -88,7 +92,7 @@ fn front_page() {
 #[test]
 fn admin_dashboard() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         measure(
             site,
@@ -106,7 +110,7 @@ fn admin_dashboard() {
 #[test]
 fn admin_content_landing() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         measure(
             site,
@@ -197,7 +201,7 @@ fn small_png() -> Vec<u8> {
 #[test]
 fn page_with_media_references() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -384,7 +388,7 @@ fn pages_with_media_fields() {
         use trovato_kernel::display::store;
         use trovato_sdk::types::{FieldDefinition, FieldType};
 
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -624,7 +628,7 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
         const OWN_WORDS: &str = "select host_id as item_id, language, title";
         /// The statement that looks up the address after the language.
         const ADDRESS: &str = "from url_alias";
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -1028,7 +1032,7 @@ fn admin_files_list() {
 fn admin_media_library() {
     run_test(async {
         const MEDIA_TYPE: &str = "perf_library";
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let db = &site.app.db;
         let types = site.app.state.content_types();
@@ -1102,7 +1106,7 @@ fn admin_media_library() {
 #[test]
 fn admin_comments_list() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         measure(
             site,
@@ -1213,7 +1217,7 @@ fn a_settings_write_just_before_does_not_reach_a_warm_visit() {
 #[test]
 fn the_generated_site_is_what_was_asked_for() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let db = &site.app.db;
         let options = common::perf::site_options();
@@ -1501,7 +1505,7 @@ fn comment() {
     run_test(async {
         // Its comment exists between the measured post and the delete below;
         // the generated-site check counts every comment, so it waits.
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         // The second newest post: the item page test measures the newest, and
         // must not find a fourth comment on it.
@@ -2179,7 +2183,7 @@ fn a_grid_and_a_table_cost_the_same_at_5_and_20_rows() {
 #[test]
 fn a_carousel_and_a_gallery_cost_the_same_at_5_and_20_rows() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -2411,7 +2415,7 @@ const CHAIN_TOPICS: &str = "perf_chain_topics";
 #[test]
 fn a_plugin_spread_and_deep_references_cost_the_same_at_5_and_20_rows() {
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -2877,7 +2881,7 @@ fn page_wide_lightbox_galleries_and_a_maps_list_cost_the_same_at_5_and_20_rows()
     use trovato_kernel::models::tile::{CreateTile, Tile};
     use trovato_sdk::types::{FieldDefinition, FieldType};
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -3165,7 +3169,7 @@ const B627_PLACE: &str = "perf_b627_place";
 fn a_page_of_maps_costs_the_same_at_5_and_20_places() {
     use trovato_sdk::types::{FieldDefinition, FieldType};
     run_test(async {
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -3366,7 +3370,7 @@ fn map_list_costs_the_same(prefix: &'static str, pages: [&'static str; 2], route
     run_test(async move {
         let kind = format!("{prefix}_place");
         let kind = kind.as_str();
-        let _rows = COMMENT_ROWS.lock().await;
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
