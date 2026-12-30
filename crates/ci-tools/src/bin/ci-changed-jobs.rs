@@ -1,16 +1,16 @@
-//! What this CI run needs of Coverage, the theme checks and the Test shards'
-//! second pass: `ci-changed-jobs EVENT [CHANGED_FILES]`, or
-//! `ci-changed-jobs --list FILE`.
+//! What this CI run needs of Coverage, the theme checks, the Test shards'
+//! second pass and the release image: `ci-changed-jobs EVENT [CHANGED_FILES]`,
+//! or `ci-changed-jobs --list FILE`.
 //!
 //! EVENT is the workflow's event name and CHANGED_FILES the number of files
 //! the pull request says it changes, which the list read from git is held to.
 //! Any other event needs everything; `ci.yml` asks on pull requests alone.
 //! `--list` answers for a pull request that changes the paths in FILE, one a
 //! line, to try the rule by hand. Prints `coverage=true|false`,
-//! `themes=none|all|["<theme>",..]` and `second_pass=true|false` with the
-//! reasons, and writes them to `$GITHUB_OUTPUT` and `$GITHUB_STEP_SUMMARY`
-//! when set. Exits 0 with an answer, 2 when it cannot write one. See
-//! `trovato_ci_tools::changed_jobs`.
+//! `themes=none|all|["<theme>",..]`, `second_pass=true|false` and
+//! `release_image=true|false` with the reasons, and writes them to
+//! `$GITHUB_OUTPUT` and `$GITHUB_STEP_SUMMARY` when set. Exits 0 with an
+//! answer, 2 when it cannot write one. See `trovato_ci_tools::changed_jobs`.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -88,6 +88,13 @@ fn main() -> ExitCode {
                 d.second_pass.run.to_string(),
                 runs(d.second_pass.run),
                 &d.second_pass.why,
+            ),
+            (
+                "The release image build",
+                "release_image",
+                d.release_image.run.to_string(),
+                runs(d.release_image.run),
+                &d.release_image.why,
             ),
         ] {
             println!("{output}={value}  ({why})");
