@@ -1289,9 +1289,8 @@ only in a 2.0.
   that names `comment`, beside the comment taps. It is not indexed, shown or
   altered before its save through an item tap.
 - `tap_user_register`, `_update`, `_delete` are unchanged; a profile edit fires
-  `tap_user_update` once, as an edit on `/user/profile` does today, and no
-  item tap, whatever a manifest's `item_tap_kinds` lists: `profile` is not
-  heard through them.
+  `tap_user_update` once, as an edit on `/user/profile` does today, and
+  `tap_item_update` only for plugins that list `profile`.
 - A plugin that declared `db_tables = ["comment"]` (in tree, only
   `trovato_spam`, which moves to `item-api`) reads a view `comment` with the
   old columns over the comment items for 1.x. Such a view would be
