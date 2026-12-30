@@ -452,14 +452,14 @@ impl ItemType {
             .unwrap_or_else(|| serde_json::json!({}));
         crate::content::declared::strip_type_settings(&mut settings);
         if let Some(stored) = &stored {
-            crate::content::type_import::refuse_dropping_held(&mut tx, site, stored, &settings)
-                .await?;
             if stored.kind == crate::content::kind::PROFILE_KIND {
                 crate::content::profile_kind::refuse_changing_own_fields(
                     &stored.settings,
                     &settings,
                 )?;
             }
+            crate::content::type_import::refuse_dropping_held(&mut tx, site, stored, &settings)
+                .await?;
             crate::content::declared::carry_records(&stored.settings, &mut settings);
         }
         input.settings = Some(settings);

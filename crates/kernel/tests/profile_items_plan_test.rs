@@ -102,7 +102,7 @@ fn a_listing_reads_past_no_profile() {
                 gather(mixed.clone(), "changed", "desc"),
                 PAGES,
             ),
-            ("mixed by created", gather(mixed, "created", "desc"), PAGE),
+            ("mixed by created", gather(mixed, "created", "desc"), PAGES),
             ("title", by_title(kind::listable_predicate()), PAGE),
             (
                 "title, on its own",

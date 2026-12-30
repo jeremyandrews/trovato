@@ -1529,11 +1529,25 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
                 "delete any content",
             ],
         )];
+        // No service puts a profile in a group, so the rows that say one is are
+        // written by hand: the rule must not go by them.
+        let whole = serde_json::to_value(&group_type.content_types).unwrap();
+        group_type.content_types.retain(|c| c.item_type != "profile");
         let groups = app.state.groups();
         groups
             .save_type(&group_type)
             .await
             .expect("save the group type");
+        sqlx::query(
+            "UPDATE group_type SET config = jsonb_set(config, '{content_types}', $2) \
+             WHERE machine_name = $1",
+        )
+        .bind(&group_t)
+        .bind(whole)
+        .execute(&app.db)
+        .await
+        .expect("list profiles in the group type");
+        app.state.items().group_rules().reload().await.unwrap();
         let group = groups
             .create_group(
                 &group_t,
@@ -1547,12 +1561,28 @@ fn the_site_rule_sql_agrees_with_the_rule_on_every_kind() {
         let mut grouped = BTreeSet::new();
         // Every profile but the viewers' own is listed too.
         let listed = |i: &&Item| i.author_id.is_nil() || (i.kind == 4 && i.author_id != author);
-        for item in items.iter().filter(listed) {
+        let (profiles, others): (Vec<_>, Vec<_>) =
+            items.iter().filter(listed).partition(|i| i.kind == 4);
+        for item in others {
             groups
                 .add_content(group, item.id)
                 .await
                 .expect("list the item in the group");
             grouped.insert(item.id);
+        }
+        for profile in profiles {
+            let listed = sqlx::query(
+                "INSERT INTO group_relationship SELECT (jsonb_populate_record(r, \
+                 jsonb_build_object('id', gen_random_uuid(), 'target_id', $2::uuid))).* \
+                 FROM group_relationship r WHERE group_id = $1 AND kind = 'content' LIMIT 1",
+            )
+            .bind(group)
+            .bind(profile.id)
+            .execute(&app.db)
+            .await
+            .expect("list the profile in the group");
+            assert_eq!(listed.rows_affected(), 1);
+            grouped.insert(profile.id);
         }
 
         let perms = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
