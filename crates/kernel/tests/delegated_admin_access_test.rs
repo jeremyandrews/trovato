@@ -316,7 +316,7 @@ fn term_permissions_open_the_term_forms_without_administer_categories() {
         let db = app.db.clone();
         let cleanup_id = id.clone();
         common::defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+            let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
                 .bind(&cleanup_id)
                 .execute(&db)
                 .await;

@@ -317,6 +317,36 @@ pub fn relations(sql: &str) -> Vec<String> {
     names
 }
 
+/// A read `sql` judged by [`check_query_raw`], with every instance of a table
+/// whose rows moved read from the view that holds them under its columns:
+/// `category_tag`, whose tags are items since BG11 part 13, is read as
+/// `category_tag_rows`, the tag items and the stages. A plugin that declared
+/// the table reads what it read before. The statement as it is when it names
+/// none of them, or does not parse (the guard refused it then).
+pub fn moved_relations(sql: &str) -> std::borrow::Cow<'_, str> {
+    if !sql.to_ascii_lowercase().contains("category_tag") {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let Ok(mut statement) = parse_one(sql) else {
+        return std::borrow::Cow::Borrowed(sql);
+    };
+    let mut moved = false;
+    let _ = sqlparser::ast::visit_relations_mut(&mut statement, |relation| {
+        if last_ident(relation).as_deref() == Some("category_tag") {
+            *relation = sqlparser::ast::ObjectName::from(vec![sqlparser::ast::Ident::new(
+                "category_tag_rows",
+            )]);
+            moved = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if moved {
+        std::borrow::Cow::Owned(statement.to_string())
+    } else {
+        std::borrow::Cow::Borrowed(sql)
+    }
+}
+
 /// What `execute-raw` will carry: one INSERT, UPDATE or DELETE and nothing
 /// else, that writes and reads tables `policy` opens to its plugin.
 pub fn check_execute_raw(sql: &str, policy: &DbPolicy) -> Result<(), RawSqlReject> {
@@ -733,5 +763,27 @@ mod tests {
     #[test]
     fn the_reserved_words_are_sorted() {
         assert!(RESERVED.is_sorted(), "binary_search needs them so");
+    }
+
+    #[test]
+    fn a_read_of_the_moved_tags_reads_where_they_are() {
+        let sql =
+            "SELECT id::text AS id FROM category_tag WHERE category_id = $1 AND label = $2 LIMIT 1";
+        let moved = moved_relations(sql);
+        assert!(moved.contains("FROM category_tag_rows WHERE"), "{moved}");
+        assert!(moved.contains("label = $2"), "{moved}");
+        let joined = moved_relations(
+            "SELECT t.label FROM category_tag AS t JOIN category_tag_hierarchy AS h ON h.tag_id = t.id",
+        );
+        assert!(joined.contains("FROM category_tag_rows AS t"), "{joined}");
+        assert!(
+            joined.contains("JOIN category_tag_hierarchy AS h"),
+            "{joined}"
+        );
+        let other = "SELECT label FROM category_tag_hierarchy";
+        assert!(matches!(
+            moved_relations(other),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

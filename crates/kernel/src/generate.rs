@@ -495,29 +495,35 @@ pub async fn generate(
     // Tags.
     let started = Instant::now();
     progress("tags");
+    // Tag items of the flat category `tags` (BG11 part 13), Live, each with
+    // its one revision, in one statement: the two foreign keys between them
+    // are checked at the end of it, when both rows exist.
     let tag_ids: Vec<uuid::Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO category_tag (id, category_id, label, weight, created, changed, slug) \
-         SELECT {id}, 'tags', 'Topic ' || n, 0, $1, $1, 'topic-' || n \
-         FROM generate_series(1, $2::bigint) n RETURNING id",
-        id = id_sql(seed, "tag", "n")
+        "WITH rows AS ( \
+           SELECT {id} AS id, {rev} AS rev, 'Topic ' || n AS title, \
+                  jsonb_build_object('weight', 0, 'slug', 'topic-' || n) AS fields \
+           FROM generate_series(1, $2::bigint) n \
+         ), rev AS ( \
+           INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log) \
+           SELECT rev, id, '00000000-0000-0000-0000-000000000000', title, 1, fields, $1, \
+                  'generated' FROM rows \
+         ) \
+         INSERT INTO item (id, current_revision_id, type, title, author_id, status, created, \
+                           changed, promote, sticky, fields, language, item_group_id, category_id) \
+         SELECT id, rev, 'tag', title, '00000000-0000-0000-0000-000000000000', 1, $1, $1, 0, 0, \
+                fields, 'en', id, 'tags' \
+         FROM rows RETURNING id",
+        id = id_sql(seed, "tag", "n"),
+        rev = id_sql(seed, "tag_rev", "n"),
     )))
     .bind(now)
     .bind(i64::try_from(options.tags)?)
     .fetch_all(pool)
     .await
     .context("writing tags")?;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO category_tag_hierarchy (tag_id, parent_id) \
-         SELECT {id}, NULL FROM generate_series(1, $1::bigint) n",
-        id = id_sql(seed, "tag", "n")
-    )))
-    .bind(i64::try_from(options.tags)?)
-    .execute(pool)
-    .await
-    .context("writing tag hierarchy")?;
-    // Each tag is written with its (root) place: its tap, once.
+    // Each tag is written as a root: its tap, once.
     for id in tag_ids {
-        crate::gather::term_taps::inserted_id(pool, id).await;
+        crate::gather::term_taps::item_inserted(pool, id).await;
     }
     report.phases.push(PhaseReport {
         name: "tags",

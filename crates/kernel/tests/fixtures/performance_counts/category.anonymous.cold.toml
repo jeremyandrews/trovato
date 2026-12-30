@@ -16,9 +16,9 @@ sql = "commit"
 count = 1
 sql = "select id, label, description, hierarchy, weight, owner_type, owner_id from category where id = $?"
 
-["category.anonymous.cold".statements."select:category_tag:5f11b90e"]
+["category.anonymous.cold".statements."select:category_tag_rows:30ecc97c"]
 count = 1
-sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag where category_id = $? and slug = $?"
+sql = "select id, category_id, label, description, slug, weight, created, changed from category_tag_rows where category_id = $? and slug = $?"
 
 ["category.anonymous.cold".statements."select:menu_link:d2763d45"]
 count = 1

@@ -142,7 +142,7 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
         }
         entity_types::CATEGORY => "SELECT id, tenant_id FROM category WHERE id = ANY($1)",
         entity_types::TAG => {
-            "SELECT id::text, tenant_id FROM category_tag WHERE id::text = ANY($1)"
+            "SELECT id::text, tenant_id FROM category_tag_rows WHERE id::text = ANY($1)"
         }
         entity_types::GATHER_QUERY => {
             "SELECT query_id, tenant_id FROM gather_query WHERE query_id = ANY($1)"

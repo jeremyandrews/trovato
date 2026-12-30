@@ -487,10 +487,12 @@ async fn stage_rows(pool: &PgPool) -> Vec<String> {
     .expect("read the stages")
 }
 
-/// The `tagged` counts, by tag.
+/// The `tagged` counts, by tag: those of a tag something holds. (A rebuild
+/// writes a 0 for every other tag, which says the same as no row.)
 async fn counts(pool: &PgPool) -> Vec<(String, String, i64)> {
     sqlx::query_as(
-        "SELECT key, scope, value FROM item_aggregate WHERE name = 'tagged' ORDER BY key, scope",
+        "SELECT key, scope, value FROM item_aggregate WHERE name = 'tagged' AND value <> 0 \
+         ORDER BY key, scope",
     )
     .fetch_all(pool)
     .await

@@ -518,18 +518,12 @@ async fn create_terms(app: &TestApp, stamp: &str, labels: [&str; 2]) -> (String,
     let mut ids = Vec::new();
     for (n, label) in labels.iter().enumerate() {
         let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO category_tag (id, category_id, label, slug, weight, created, changed) \
-             VALUES ($1, $2, $3, $4, 0, $5, $5)",
-        )
-        .bind(id)
-        .bind(&category)
-        .bind(*label)
-        .bind(format!("t{n}-{stamp}"))
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .expect("create term");
+        // A tag item (BG11 part 13).
+        let slug = format!("t{n}-{stamp}");
+        let mut tag = common::tags::SeedTag::new(id, &category, label);
+        tag.slug = Some(&slug);
+        tag.created = now;
+        common::tags::insert_tag(&app.db, tag).await;
         ids.push(id);
     }
     (category, ids)
@@ -1343,13 +1337,13 @@ fn relabelling_a_tag_invalidates_a_cached_etag() {
         .await;
         assert_eq!(status, StatusCode::NOT_MODIFIED, "before the relabel");
 
-        sqlx::query("UPDATE category_tag SET label = 'After' WHERE id = $1")
+        sqlx::query("UPDATE item SET title = 'After' WHERE id = $1")
             .bind(tag)
             .execute(&app.db)
             .await
             .expect("relabel tag");
         // No cache bump and no change to the item: the label on
-        // `category_tag` is the only thing that moved, and it alone has to
+        // tag item is the only thing that moved, and it alone has to
         // move the `ETag`.
 
         let (status, headers, body) = send(
@@ -1374,7 +1368,7 @@ fn relabelling_a_tag_invalidates_a_cached_etag() {
         assert_ne!(headers.get("etag").unwrap().to_str().unwrap(), etag);
 
         delete_items(app, &[id]).await;
-        sqlx::query("DELETE FROM category_tag WHERE id = ANY($1)")
+        sqlx::query("DELETE FROM item WHERE id = ANY($1)")
             .bind(&terms)
             .execute(&app.db)
             .await
@@ -1451,17 +1445,11 @@ async fn ensure_blog_type(app: &TestApp) {
 async fn create_tag(app: &TestApp, label: &str, slug: &str) -> Uuid {
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO category_tag (id, category_id, label, slug, weight, created, changed) \
-         VALUES ($1, 'tags', $2, $3, 0, $4, $4)",
-    )
-    .bind(id)
-    .bind(label)
-    .bind(slug)
-    .bind(now)
-    .execute(&app.db)
-    .await
-    .expect("create tag");
+    // A tag item (BG11 part 13).
+    let mut tag = common::tags::SeedTag::new(id, "tags", label);
+    tag.slug = Some(slug);
+    tag.created = now;
+    common::tags::insert_tag(&app.db, tag).await;
     id
 }
 
@@ -1571,7 +1559,7 @@ fn the_blog_gather_serves_a_feed_per_author_and_per_tag() {
         );
 
         delete_items(app, &ids).await;
-        sqlx::query("DELETE FROM category_tag WHERE id = ANY($1)")
+        sqlx::query("DELETE FROM item WHERE id = ANY($1)")
             .bind(vec![rust, go])
             .execute(&app.db)
             .await

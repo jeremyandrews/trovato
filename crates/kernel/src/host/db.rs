@@ -306,7 +306,8 @@ async fn do_query_raw(
         // The text that runs is not the one judged above.
         guard_raw(policy, sql, sql_guard::check_query_raw(sql, policy))?;
     }
-    run_query(db, &scoped.sql, params).await
+    // Judged as written; a table whose rows moved is read where they are.
+    run_query(db, &sql_guard::moved_relations(&scoped.sql), params).await
 }
 
 /// A structured `select`: the kernel built the statement from validated

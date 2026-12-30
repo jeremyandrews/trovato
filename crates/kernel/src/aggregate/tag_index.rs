@@ -115,7 +115,8 @@ pub(crate) async fn sync(conn: &mut PgConnection, items: &[(Uuid, BTreeSet<Uuid>
              SELECT DISTINCT t.id AS tag_id, s.id AS item_id, s.created, s.tenant_id \
              FROM unnest($3::uuid[], $4::uuid[]) AS w(item_id, tag_id) \
              JOIN src s ON s.id = w.item_id AND s.listed \
-             JOIN category_tag t ON t.id = w.tag_id AND t.tenant_id = s.tenant_id), \
+             JOIN item t ON t.id = w.tag_id AND t.category_id IS NOT NULL \
+                  AND t.tenant_id = s.tenant_id), \
          gone AS ( \
              DELETE FROM item_tag_index x WHERE x.item_id = ANY($1) \
                AND NOT EXISTS (SELECT 1 FROM wanted w \

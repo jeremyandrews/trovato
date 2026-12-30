@@ -31,6 +31,7 @@ pub mod search_index;
 pub mod semantic;
 pub mod site_lock;
 pub mod smtp_sink;
+pub mod tags;
 pub mod tiles;
 pub mod triggers;
 

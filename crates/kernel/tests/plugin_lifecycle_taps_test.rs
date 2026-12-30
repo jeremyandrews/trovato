@@ -877,12 +877,12 @@ async fn own_category(app: &TestApp, hierarchy: i16) -> String {
     let (db, owned) = (app.db.clone(), id.clone());
     defer_cleanup(move || async move {
         let _ = sqlx::query(
-            "DELETE FROM site_config WHERE key IN (SELECT 'plugin.test_lifecycle_taps.t.' || replace(id::text, '-', '') FROM category_tag WHERE category_id = $1)",
+            "DELETE FROM site_config WHERE key IN (SELECT 'plugin.test_lifecycle_taps.t.' || replace(id::text, '-', '') FROM category_tag_rows WHERE category_id = $1)",
         )
         .bind(&owned)
         .execute(&db)
         .await;
-        let _ = sqlx::query("DELETE FROM category_tag WHERE category_id = $1")
+        let _ = sqlx::query("DELETE FROM item WHERE category_id = $1")
             .bind(&owned)
             .execute(&db)
             .await;
@@ -927,7 +927,7 @@ async fn term_taps(app: &TestApp, id: Uuid) -> Vec<String> {
 }
 
 async fn tag_id_by_label(app: &TestApp, category: &str, label: &str) -> Uuid {
-    sqlx::query_scalar("SELECT id FROM category_tag WHERE category_id = $1 AND label = $2")
+    sqlx::query_scalar("SELECT id FROM category_tag_rows WHERE category_id = $1 AND label = $2")
         .bind(category)
         .bind(label)
         .fetch_one(&app.db)

@@ -151,7 +151,7 @@ pub const SEO: &str = "trovato_seo";
 /// The name `plugin_db_batch_test` gives its probe, which writes
 /// `lens_config`.
 pub const TEST_DB_BATCH: &str = "test_db_batch";
-/// Reads `category_tag`.
+/// Reads a tag's item row and a stage's `category_tag` row.
 pub const TEST_LIFECYCLE_TAPS: &str = "test_lifecycle_taps";
 /// Serves `/admin/tpa`.
 pub const TEST_PLUGIN_API: &str = "test_plugin_api";

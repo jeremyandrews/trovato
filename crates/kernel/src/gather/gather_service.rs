@@ -1073,7 +1073,7 @@ impl GatherService {
     /// or is in a category no route lists: it has no page of its own.
     pub async fn term_page(&self, id: Uuid, language: &str) -> Result<Option<String>> {
         let term: Option<(String, Option<String>)> =
-            sqlx::query_as("SELECT category_id, slug FROM category_tag WHERE id = $1")
+            sqlx::query_as("SELECT category_id, slug FROM category_tag_rows WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
@@ -2758,7 +2758,7 @@ impl GatherService {
                 .collect();
             if !ids.is_empty() {
                 match sqlx::query_as::<_, (Uuid, String, Option<String>)>(
-                    "SELECT id, category_id, slug FROM category_tag WHERE id = ANY($1)",
+                    "SELECT id, category_id, slug FROM category_tag_rows WHERE id = ANY($1)",
                 )
                 .bind(&ids)
                 .fetch_all(&self.pool)
