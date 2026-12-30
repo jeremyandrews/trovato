@@ -880,7 +880,17 @@ struct ManagedFile {
     /// Whether the item being saved is the media item that owns it. `false`
     /// outside a save.
     held: bool,
+    /// The type of the media item that owns it, and the words of its published
+    /// translation, where the read was in a language ([`FILE_WORDS`]).
+    #[sqlx(default)]
+    media_type: Option<String>,
+    #[sqlx(default)]
+    words: Option<serde_json::Value>,
 }
+
+/// What a read of managed files in a language selects beside each, from the
+/// media item `m` and its translation `w`.
+const FILE_WORDS: &str = ", m.type AS media_type, w.fields AS words";
 
 /// A managed file as [`ItemService::files_for_rows`] gives it.
 #[derive(Debug, Clone)]
@@ -922,7 +932,25 @@ impl ManagedFile {
 /// may name the media item alone), so what a save already holds is also read
 /// from the item's stored values
 /// ([`ItemService::authorize_new_file_references`]).
-static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+static MANAGED_FILES_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| managed_files_sql(false));
+
+/// [`MANAGED_FILES_SQL`] with the alternative text of the media items in the
+/// language `$6` ([`FILE_WORDS`]).
+static MANAGED_FILES_TRANSLATED_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| managed_files_sql(true));
+
+/// The text of [`MANAGED_FILES_SQL`] and [`MANAGED_FILES_TRANSLATED_SQL`].
+/// Constant SQL.
+fn managed_files_sql(translated: bool) -> String {
+    let (words, translation) = if translated {
+        (
+            FILE_WORDS,
+            " LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = $6",
+        )
+    } else {
+        ("", "")
+    };
     let public = crate::aggregate::media_uses::has_public_use("f.media_id");
     let live = crate::models::stage::LIVE_STAGE_ID;
     let alt = crate::content::media::alt_sql("m");
@@ -937,12 +965,12 @@ static MANAGED_FILES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
          AND (SELECT {by_value} FROM item s WHERE s.id = r.source_id)) AS used, \
      COALESCE(f.media_id = $3 AND f.media_stage_id IS NULL, FALSE) AS held, \
      COALESCE(CASE WHEN f.media_stage_id IS NULL AND m.stage_id = '{live}' \
-          THEN {public} END, FALSE) AS public \
-     FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+          THEN {public} END, FALSE) AS public{words} \
+     FROM file_managed f LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id{translation} \
      WHERE f.uri = ANY($1) OR f.id = ANY($2) \
         OR (f.public_path = ANY($4) AND f.tenant_id = $5)"
     )
-});
+}
 
 /// A row of the statement that decides files ([`crate::access::files::decide_sql`]):
 /// a file, whether it is open, and, where plugins vote, an item a plugin's
@@ -3033,6 +3061,17 @@ impl ItemService {
                 MENU_LINK_CODE | crate::content::kind::TRANSLATION_CODE
             )
         }))
+    }
+
+    /// Load an item for something that shows or changes its translations: any
+    /// item of a kind that is translated.
+    ///
+    /// A menu link is found here, unlike in [`Self::load_shown`]: a translation
+    /// holds its words and never its place, so it needs none of the checks named
+    /// in [`super::menu_link_kind`].
+    pub async fn load_original(&self, id: Uuid) -> Result<Option<Item>> {
+        let item = self.load(id).await?;
+        Ok(item.filter(|item| crate::content::kind::translatable(item.kind)))
     }
 
     /// Load an item by ID with stage hierarchy overlay.
@@ -5461,7 +5500,13 @@ impl ItemService {
                     .is_some_and(|p| stored_addresses.as_ref().is_some_and(|a| a.contains(p)))
         };
         let new: Vec<ManagedFile> = self
-            .managed_files(&refs.uris, &refs.ids, &addresses, stored.map(|(id, _)| id))
+            .managed_files(
+                &refs.uris,
+                &refs.ids,
+                &addresses,
+                stored.map(|(id, _)| id),
+                None,
+            )
             .await?
             .into_iter()
             .filter(|f| crate::tenant_scope::admits(f.tenant_id) && !has(f))
@@ -5487,15 +5532,36 @@ impl ItemService {
         ids: &[Uuid],
         addresses: &[String],
         saving: Option<Uuid>,
+        language: Option<&str>,
     ) -> Result<Vec<ManagedFile>> {
-        Ok(sqlx::query_as(AssertSqlSafe(MANAGED_FILES_SQL.as_str()))
+        let sql = match language {
+            Some(_) => &MANAGED_FILES_TRANSLATED_SQL,
+            None => &MANAGED_FILES_SQL,
+        };
+        let query = sqlx::query_as(AssertSqlSafe(sql.as_str()))
             .bind(uris)
             .bind(ids)
             .bind(saving)
             .bind(addresses)
-            .bind(crate::tenant_scope::tenant())
-            .fetch_all(&self.inner.pool)
-            .await?)
+            .bind(crate::tenant_scope::tenant());
+        let query = match language {
+            Some(language) => query.bind(language),
+            None => query,
+        };
+        let mut files: Vec<ManagedFile> = query.fetch_all(&self.inner.pool).await?;
+        for file in &mut files {
+            self.translate_alt(file);
+        }
+        Ok(files)
+    }
+
+    /// Put the alternative text of the translation read beside `file` over the
+    /// media item's own.
+    fn translate_alt(&self, file: &mut ManagedFile) {
+        if let (Some(words), Some(item_type)) = (file.words.take(), file.media_type.take()) {
+            let definitions = self.field_definitions(&item_type);
+            crate::content::media::overlay_alt(&mut file.alt, &words, &definitions);
+        }
     }
 
     /// Which of `files` may be streamed to `viewer`: the view rule of the
@@ -5643,7 +5709,7 @@ impl ItemService {
     /// other file as `servable_files` decides. See [`FileAccess`].
     pub async fn file_access(&self, uri: &str, viewer: &UserContext) -> Result<FileAccess> {
         let managed = self
-            .managed_files(&[uri.to_string()], &[], &[], None)
+            .managed_files(&[uri.to_string()], &[], &[], None, None)
             .await?;
         self.access_to(managed.into_iter().next(), viewer).await
     }
@@ -5660,6 +5726,7 @@ impl ItemService {
                 &[format!("local://{path}")],
                 &[],
                 std::slice::from_ref(&address),
+                None,
                 None,
             )
             .await?;
@@ -5720,21 +5787,25 @@ impl ItemService {
     /// empty. A uuid naming no file, or a file the viewer may not fetch, is
     /// left out. The item page resolves every File field it shows through
     /// this, once, and both its `referenced_files` and its rendered fields
-    /// read the result.
+    /// read the result. With a `language`, `alt` is what the published
+    /// translation of the file's media item says.
     pub async fn servable_files_by_id(
         &self,
         ids: &[Uuid],
         public_url: impl Fn(&str) -> String,
         viewer: &UserContext,
+        language: Option<&str>,
     ) -> Result<HashMap<Uuid, serde_json::Value>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let files = self.managed_files(&[], ids, &[], None).await?;
+        let files = self.managed_files(&[], ids, &[], None, language).await?;
         let servable = self.servable_files(&files, viewer).await?;
         Ok(files
             .iter()
             .filter(|f| servable.contains(&f.id))
+            // The page shows what the media item of the file says of it.
+            .inspect(|f| f.media_id.into_iter().for_each(crate::edge_cache::tags::record_item))
             .map(|f| (f.id, f.entry(&public_url)))
             .collect())
     }
@@ -5744,11 +5815,14 @@ impl ItemService {
     /// published translation. One query, however many
     /// rows and files. Which rows may show which file is the caller's to
     /// decide, from the items each row already passed access for. A file that
-    /// waits on a stage is left out: a row shows what is Live.
+    /// waits on a stage is left out: a row shows what is Live. With a
+    /// `language`, `alt` is what the published translation of the file's media
+    /// item says.
     pub async fn files_for_rows(
         &self,
         ids: &[Uuid],
         rows: &[Uuid],
+        language: Option<&str>,
         public_url: impl Fn(&str) -> String,
     ) -> Result<HashMap<Uuid, RowFile>> {
         if ids.is_empty() {
@@ -5760,16 +5834,23 @@ impl ItemService {
             file: ManagedFile,
             referenced_by: Vec<Uuid>,
         }
-        let found: Vec<Row> = sqlx::query_as(AssertSqlSafe(format!(
+        let (words, translation) = match language {
+            Some(_) => (
+                FILE_WORDS,
+                "LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = $3 ",
+            ),
+            None => ("", ""),
+        };
+        let query = sqlx::query_as(AssertSqlSafe(format!(
             // The rows' references are read once and matched to the files, not
             // looked for again under each file.
             "SELECT f.id, f.owner_id, f.uri, f.public_path, f.filename, f.filemime, f.filesize, \
              {alt} AS alt, f.width, f.height, f.tenant_id, f.media_id, f.media_stage_id, \
              NULL::uuid AS media_author, TRUE AS stage_exists, FALSE AS used, FALSE AS public, \
              FALSE AS held, \
-             COALESCE(o.items, '{{}}') AS referenced_by \
+             COALESCE(o.items, '{{}}') AS referenced_by{words} \
              FROM file_managed f \
-             LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id \
+             LEFT JOIN item m ON m.id = f.media_id AND m.tenant_id = f.tenant_id {translation}\
              LEFT JOIN (SELECT u.media_id, array_agg(DISTINCT u.item_id) AS items FROM ( \
                      SELECT r.target_id AS media_id, r.source_id AS item_id \
                      FROM item_reference r JOIN item s ON s.id = r.source_id \
@@ -5786,9 +5867,15 @@ impl ItemService {
             alt = crate::content::media::alt_sql("m"),
         )))
         .bind(ids)
-        .bind(rows)
-        .fetch_all(&self.inner.pool)
-        .await?;
+        .bind(rows);
+        let query = match language {
+            Some(language) => query.bind(language),
+            None => query,
+        };
+        let mut found: Vec<Row> = query.fetch_all(&self.inner.pool).await?;
+        for row in &mut found {
+            self.translate_alt(&mut row.file);
+        }
         Ok(found
             .into_iter()
             .filter(|r| crate::tenant_scope::admits(r.file.tenant_id))

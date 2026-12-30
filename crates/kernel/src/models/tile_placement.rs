@@ -124,6 +124,21 @@ pub(crate) async fn of_page(
         .context("failed to read the page's tile placements")
 }
 
+/// The placement of the request's site that draws the tile `tile`: of several,
+/// one that is drawn and under every theme, the one the tile screens show.
+/// `None` for a tile that is placed nowhere. By `tile_placement_tile`.
+pub(crate) async fn first_of_tile(db: impl PgExecutor<'_>, tile: Uuid) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM tile_placement WHERE tile_id = $1 AND tenant_id = $2 \
+         ORDER BY theme, status DESC, machine_name LIMIT 1",
+    )
+    .bind(tile)
+    .bind(crate::tenant_scope::write_tenant())
+    .fetch_optional(db)
+    .await
+    .context("failed to read where a tile is placed")
+}
+
 impl Placement {
     /// Every placement of the request's site, by theme, region and weight.
     pub(crate) async fn list(pool: &PgPool) -> Result<Vec<Self>> {

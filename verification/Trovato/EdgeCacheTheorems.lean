@@ -646,7 +646,7 @@ theorem decide_unset_private (d : DecisionInput) (h : d.handler_set_cache_contro
     (hp : d.has_session_cookie = true ∨ d.has_authorization = true ∨
       d.method_is_get_or_head = false ∨ d.sets_cookie = true) :
     decide d = .PrivateNoStore := by
-  unfold decide
+  unfold decide DecisionInput.couldBeShared DecisionInput.requestPart DecisionInput.responsePart requestMayBeShared
   rcases hp with hp | hp | hp | hp <;> simp [h, hp]
 
 theorem decide_unset (d : DecisionInput) (h : d.handler_set_cache_control = false) :

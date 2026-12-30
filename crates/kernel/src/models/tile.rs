@@ -3,6 +3,7 @@
 //! A [`Tile`] is one placement of a tile item with that item's settings
 //! (BG15 part 15): `tile_store.rs` says how the two are stored.
 
+use crate::content::translation;
 use crate::tenant_scope::scoped_sql as scoped;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,39 @@ impl CreateTile {
             fields: None,
             placed: None,
         }
+    }
+}
+
+/// A tile and its words in another language, not laid over it yet.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct TranslatedTile {
+    #[sqlx(flatten)]
+    tile: Tile,
+    words: Option<sqlx::types::Json<TileWords>>,
+}
+
+/// The words a translation of a tile holds.
+#[derive(Debug, Deserialize)]
+struct TileWords {
+    title: String,
+    fields: Option<serde_json::Value>,
+}
+
+impl TranslatedTile {
+    /// The tile as a page in the language draws it, `definitions` being the
+    /// fields of the type named.
+    pub(crate) fn into_tile(
+        self,
+        definitions: impl Fn(&str) -> Vec<trovato_sdk::types::FieldDefinition>,
+    ) -> Tile {
+        let mut tile = self.tile;
+        if let Some(sqlx::types::Json(words)) = self.words {
+            translation::overlay_title(&mut tile.label, &words.title);
+            if let Some(fields) = &words.fields {
+                tile.overlay_words(fields, &definitions);
+            }
+        }
+        tile
     }
 }
 
@@ -256,6 +290,30 @@ impl Tile {
         .context("failed to list active tiles")?;
 
         Ok(tiles)
+    }
+
+    /// [`Self::list_active_under`], each with its published words in
+    /// `language` where it has some, in the same one statement and the same
+    /// order: that of the tiles' own labels, whatever the page's language.
+    pub(crate) async fn list_active_translated(
+        pool: &PgPool,
+        theme: &str,
+        stage_id: Uuid,
+        language: &str,
+    ) -> Result<Vec<TranslatedTile>> {
+        sqlx::query_as::<_, TranslatedTile>(AssertSqlSafe(own_tiles(tiles_sql!(
+            "SELECT *, (SELECT jsonb_build_object('title', w.title, 'fields', w.fields) \
+             FROM item_translation w \
+             WHERE w.item_id = tile.tile_id AND w.language = $3) AS words",
+            "WHERE theme IN ('', $1) AND stage_id = $2 AND status = 1 /*TENANT*//*SEEDED*/ \
+             ORDER BY weight ASC, label ASC, id ASC"
+        ))))
+        .bind(theme)
+        .bind(stage_id)
+        .bind(language)
+        .fetch_all(pool)
+        .await
+        .context("failed to list active tiles with their translations")
     }
 
     /// Update a tile: what the input names, the rest as it is. Its words, type

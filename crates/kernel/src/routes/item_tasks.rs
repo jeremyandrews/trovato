@@ -23,9 +23,6 @@ pub const ITEM_TASKS_KEY: &str = "item_tasks";
 /// The parent path a plugin's local task names to sit beside an item's own.
 const ITEM_TASKS_PARENT: &str = "/admin/content/:id";
 
-/// The plugin that serves the translation pages.
-const TRANSLATION_PLUGIN: &str = crate::plugin::names::CONTENT_TRANSLATION;
-
 /// One link of the bar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ItemTask {
@@ -100,9 +97,8 @@ pub async fn item_tasks(
         },
     };
     let may_translate = live.is_some()
-        && viewer.can("translate content")
-        && state.known_languages().len() > 1
-        && state.is_plugin_enabled(TRANSLATION_PLUGIN);
+        && viewer.can(crate::content::TRANSLATE_CONTENT)
+        && super::translation_home::offered(state);
     if !may_edit && !may_translate {
         return Vec::new();
     }
@@ -117,7 +113,7 @@ pub async fn item_tasks(
         tasks.push(ItemTask::new("Edit", edit_path(viewer, id)));
     }
     if may_translate {
-        let list = format!("/admin/content/{id}/translate");
+        let list = super::translation_home::languages_path(id);
         let href = if page.language == state.default_language() {
             list
         } else {
@@ -142,9 +138,29 @@ pub async fn item_tasks(
     tasks
 }
 
+/// The bar of the form at `/item/{id}/edit` for `item`, which has no page to
+/// carry one (a media item) and which `viewer` may edit.
+pub(super) async fn form_tasks(
+    state: &AppState,
+    viewer: &UserContext,
+    item: &Item,
+) -> Vec<ItemTask> {
+    let id = item.id;
+    let mut tasks = vec![ItemTask {
+        current: true,
+        ..ItemTask::new("Edit", format!("/item/{id}/edit"))
+    }];
+    if let Some(translations) = super::translation_home::link(state, viewer, item).await {
+        tasks.push(ItemTask::new("Translate", translations));
+    }
+    // Whoever may edit an item may read its revisions.
+    tasks.push(ItemTask::new("Revisions", format!("/item/{id}/revisions")));
+    tasks
+}
+
 /// The edit form `viewer`, who may edit item `id`, is admitted to: the admin
 /// one, or the front end's.
-fn edit_path(viewer: &UserContext, id: Uuid) -> String {
+pub(super) fn edit_path(viewer: &UserContext, id: Uuid) -> String {
     if super::admin_content::admits_to_edit_form(viewer) {
         format!("/admin/content/{id}/edit")
     } else {

@@ -11,3 +11,4 @@ crates/kernel/src/file/storage.rs | LocalFileStorage::new("/tmp/uploads", | Only
 crates/kernel/src/plugin/info_parser.rs | files = ["/tmp/malicious.sql"] | A manifest string the parser must reject; never a path on disk
 crates/kernel/tests/plugin_site_tables_test.rs | let dir = std::env::temp_dir().join(&table); | `table` is bg54_inc_ plus a Uuid on the line before, so the directory is unique
 crates/kernel/tests/record_gather_projection_test.rs | let dir = std::env::temp_dir().join(format!("{query_id}_config")); | `query_id` is recproj_import_ plus a Uuid, so the directory is unique
+crates/kernel/tests/page_cache_lean_differential_test.rs | .open(std::env::temp_dir().join("trovato-page-cache-lean-differential.lock")) | A lock file every copy of the test must share, so the name is fixed on purpose: held with flock so two copies never share the page cache keys of Redis database 12, and never written to or deleted (the Lean job has no PostgreSQL for an advisory lock)
