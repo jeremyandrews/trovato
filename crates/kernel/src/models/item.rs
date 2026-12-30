@@ -182,6 +182,51 @@ pub struct ModeratedItem {
     pub ahead: bool,
 }
 
+/// One row of the moderated content list that is an item's words in one
+/// language ([`Item::list_moderated_translations`]).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ModeratedTranslation {
+    /// The item that is translated.
+    pub item_id: Uuid,
+    /// The language.
+    pub language: String,
+    /// The latest version of the translation.
+    pub version: Uuid,
+    /// The original's content type.
+    pub item_type: String,
+    /// The latest version's title.
+    pub title: String,
+    /// Who saved it.
+    pub author_id: Uuid,
+    /// When it was saved, a Unix timestamp.
+    pub changed: i64,
+    /// Its state, as [`ModeratedItem::state`].
+    pub state: String,
+    /// Whether it is a draft beside words that are published.
+    pub ahead: bool,
+}
+
+/// Each of `types` with its workflow, as the moderated lists give them to the
+/// database: a stored state its workflow no longer names (or none, from before
+/// the type was moderated) is read as the write path reads it, from the
+/// revision's status.
+fn resolved_states(
+    types: &[(String, crate::content::moderation::ModerationWorkflow)],
+) -> serde_json::Value {
+    types
+        .iter()
+        .map(|(item_type, w)| {
+            serde_json::json!({
+                "type": item_type,
+                "wf": w.id,
+                "known": w.states.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                "pub": w.state_of(None, 1),
+                "def": w.state_of(None, 0),
+            })
+        })
+        .collect()
+}
+
 /// Input for creating a new item.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateItem {
@@ -348,6 +393,47 @@ const NEWEST_LIVE_HISTORY: &str = "(SELECT lr.id AS rid, lr.created AS at, lr.id
      UNION ALL (SELECT sp.revision_id, sp.published_at, sp.publish_order \
      FROM stage_published_revision sp WHERE sp.item_id = {item} \
      ORDER BY sp.published_at DESC, sp.publish_order DESC LIMIT 1)";
+
+/// SQL for the id of the latest version of the item `item` (a parameter or a
+/// column, never a value) in its Live history, as [`Item::latest_revision`]
+/// reads it: the draft that waits, when that is not the current one.
+pub(crate) fn latest_version_sql(item: &str) -> String {
+    format!(
+        "(SELECT w.rid FROM ({newest}) w ORDER BY w.at DESC, w.ord DESC LIMIT 1)",
+        newest = NEWEST_LIVE_HISTORY.replace("{item}", item)
+    )
+}
+
+/// [`latest_version_sql`] over the rows of an item as a publish's record keeps
+/// them, JSON: its `revisions`, and the `published` stage revisions among them. In
+/// the same order, a stage's own revisions left out.
+pub(crate) fn latest_kept_version(
+    revisions: &[serde_json::Value],
+    published: &[serde_json::Value],
+) -> Option<Uuid> {
+    use serde_json::Value;
+    let id = |row: &Value, field: &str| {
+        let id = row.get(field).and_then(Value::as_str)?;
+        Uuid::parse_str(id).ok()
+    };
+    let at = |row: &Value, field: &str| row.get(field).and_then(Value::as_i64).unwrap_or(0);
+    let made = revisions
+        .iter()
+        .filter(|r| r.get("stage_id").is_none_or(Value::is_null))
+        .filter_map(|r| Some((at(r, "created"), id(r, "id")?, id(r, "id")?)))
+        .max();
+    let reached = published
+        .iter()
+        .filter_map(|p| {
+            Some((
+                at(p, "published_at"),
+                id(p, "publish_order")?,
+                id(p, "revision_id")?,
+            ))
+        })
+        .max();
+    made.max(reached).map(|(_, _, version)| version)
+}
 
 impl Item {
     /// Check if this item is published.
@@ -1081,14 +1167,15 @@ impl Item {
     /// `(item id, revision id, the item's site)` of past revisions whose own
     /// retention window has passed at `now`, at most `limit`, leaving out `skip`.
     /// A revision that is its item's current one, or a stage's pending one, is
-    /// never listed.
+    /// never listed, nor is the latest: a draft that waits beside the current
+    /// one is what somebody works on, not a past revision.
     pub async fn expired_revisions(
         pool: &PgPool,
         now: i64,
         limit: i64,
         skip: &[Uuid],
     ) -> Result<Vec<(Uuid, Uuid, Uuid)>> {
-        sqlx::query_as(
+        sqlx::query_as(AssertSqlSafe(format!(
             "SELECT r.item_id, r.id, i.tenant_id FROM item_revision r \
              JOIN item i ON i.id = r.item_id \
              WHERE r.retention_days IS NOT NULL \
@@ -1096,9 +1183,11 @@ impl Item {
                AND r.id IS DISTINCT FROM i.current_revision_id \
                AND NOT EXISTS (SELECT 1 FROM stage_item_revision s WHERE s.revision_id = r.id) \
                AND r.id <> ALL($3) \
+               AND (i.current_revision_id IS NULL OR r.id IS DISTINCT FROM {latest}) \
              ORDER BY r.created + r.retention_days::bigint * 86400, r.id \
              LIMIT $2",
-        )
+            latest = latest_version_sql("i.id")
+        )))
         .bind(now)
         .bind(limit)
         .bind(skip)
@@ -1451,6 +1540,33 @@ impl Item {
             );
         }
         Ok(latest)
+    }
+
+    /// Write `draft`, a version that waits beside its item's current one, again
+    /// as the newest: the last step of a write that put a new version in the
+    /// row and is not about the draft. The draft goes on waiting, by whoever
+    /// wrote it and in its state. `at` is the date of that new version. The
+    /// caller holds the row locked.
+    pub(crate) async fn keep_waiting(
+        conn: &mut sqlx::PgConnection,
+        draft: Uuid,
+        at: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+                                        log, ai_generated, moderation_state, source_revision_id, \
+                                        tenant_id, retention_days) \
+             SELECT $1, item_id, author_id, title, status, fields, $2, log, ai_generated, \
+                    moderation_state, source_revision_id, tenant_id, retention_days \
+             FROM item_revision WHERE id = $3",
+        )
+        .bind(Uuid::now_v7())
+        .bind(at)
+        .bind(draft)
+        .execute(conn)
+        .await
+        .context("failed to keep a draft waiting")?;
+        Ok(())
     }
 
     /// Whether item `id`, whose row the caller holds locked, is still the
@@ -1875,23 +1991,7 @@ impl Item {
         workflow: Option<&str>,
         limit: i64,
     ) -> Result<Vec<ModeratedItem>> {
-        // Each moderated type's workflow, so a stored state its workflow no
-        // longer names (or none, from before the type was moderated) is read
-        // as the write path reads it: from the revision's status.
-        let resolved = serde_json::Value::Array(
-            types
-                .iter()
-                .map(|(item_type, w)| {
-                    serde_json::json!({
-                        "type": item_type,
-                        "wf": w.id,
-                        "known": w.states.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-                        "pub": w.state_of(None, 1),
-                        "def": w.state_of(None, 0),
-                    })
-                })
-                .collect(),
-        );
+        let resolved = resolved_states(types);
         sqlx::query_as::<_, ModeratedItem>(AssertSqlSafe(format!(
             "SELECT id, item_type, title, author_id, changed, state, workflow, ahead FROM ( \
                  SELECT i.id, i.type AS item_type, r.title, r.author_id, r.created AS changed, \
@@ -1926,6 +2026,53 @@ impl Item {
         .fetch_all(pool)
         .await
         .context("failed to list moderated items")
+    }
+
+    /// The translations of items of moderated types whose latest version is not
+    /// published, newest change first: [`Self::list_moderated_for_workflows`] for
+    /// the words of one language. Only the moderated content list asks: every
+    /// other listing and count leaves translations out, the dashboard's too.
+    ///
+    /// Words that were taken off the site before the type was moderated wait for
+    /// nobody, and are not here.
+    pub async fn list_moderated_translations(
+        pool: &PgPool,
+        types: &[(String, crate::content::moderation::ModerationWorkflow)],
+        published_states: &[String],
+        only: Option<&[String]>,
+        workflow: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<ModeratedTranslation>> {
+        sqlx::query_as::<_, ModeratedTranslation>(AssertSqlSafe(format!(
+            "SELECT item_id, language, version, item_type, title, author_id, changed, state, ahead \
+             FROM ( \
+                 SELECT o.id AS item_id, i.language::text AS language, r.id AS version, \
+                        o.type AS item_type, r.title, r.author_id, r.created AS changed, \
+                        CASE WHEN r.moderation_state = ANY(m.known) THEN r.moderation_state \
+                             WHEN r.status = 1 THEN m.pub ELSE m.def END AS state, \
+                        m.wf AS workflow, \
+                        (i.status = 1 AND r.id IS DISTINCT FROM i.current_revision_id) AS ahead \
+                 FROM item i \
+                 JOIN item o ON o.id = i.host_id \
+                 JOIN jsonb_to_recordset($4::jsonb) \
+                     AS m(type text, wf text, known text[], pub text, def text) ON m.type = o.type \
+                 JOIN item_revision r ON r.id = {latest} \
+                 WHERE i.kind = 8{tenant} AND (r.status = 1 OR r.moderation_state IS NOT NULL) \
+             ) latest \
+             WHERE NOT (state = ANY($1)) AND ($2::text[] IS NULL OR state = ANY($2)) \
+             AND ($5::text IS NULL OR workflow = $5) \
+             ORDER BY changed DESC, version DESC LIMIT $3",
+            latest = latest_version_sql("i.id"),
+            tenant = crate::tenant_scope::sql_filter("i.tenant_id")
+        )))
+        .bind(published_states)
+        .bind(only)
+        .bind(limit)
+        .bind(resolved_states(types))
+        .bind(workflow)
+        .fetch_all(pool)
+        .await
+        .context("failed to list moderated translations")
     }
 
     /// A revision in its item's Live history; a stage's own revision is

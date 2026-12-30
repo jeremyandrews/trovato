@@ -34,6 +34,7 @@ use trovato_sdk::types::{FieldDefinition, FieldType};
 use uuid::Uuid;
 
 use super::kind::{COMMENT_CODE, translatable};
+use super::translation_drafts::Asked;
 use super::{ItemTranslation, TranslationRefused};
 use crate::models::Item;
 
@@ -759,11 +760,15 @@ pub struct TranslationWrite<'a> {
     pub language: &'a str,
     /// What becomes of them.
     pub change: TranslationChange<'a>,
-    /// Whether the words are copied from a stored translation, as a clone's
-    /// are: they are then stored as they are, and only an item that cannot be
-    /// translated at all is refused. A rule that came after the words were
-    /// stored must not lose them.
-    pub copied: bool,
+    /// Whether readers get the words, and who asks. Words that are copied from
+    /// a stored translation, as a clone's are ([`Asked::Copy`]), are stored as
+    /// they are, and only an item that cannot be translated at all is refused.
+    /// A rule that came after the words were stored must not lose them.
+    pub asked: Asked<'a>,
+    /// What the writer was shown of the translation: words that are not on the
+    /// site and are others refuse the save
+    /// ([`DraftUnseen`](super::translation_drafts::DraftUnseen)).
+    pub seen: super::translation_drafts::Seen,
     /// The Unix time the words are dated, now when `None`.
     pub at: Option<i64>,
     /// Who wrote them: the author of the version. The site's `system` account
@@ -771,6 +776,13 @@ pub struct TranslationWrite<'a> {
     pub author: Option<Uuid>,
     /// The version of the original the words were made from.
     pub source: Source,
+}
+
+impl TranslationWrite<'_> {
+    /// Whether the words are another item's, stored as they are.
+    pub fn is_copy(&self) -> bool {
+        matches!(self.asked, Asked::Copy)
+    }
 }
 
 /// Which version of the original a write's words were made from.
@@ -806,12 +818,9 @@ pub enum TranslationChange<'a> {
         /// Whether the words started from a machine draft; `None` leaves the
         /// mark as it is.
         machine_draft: Option<bool>,
-        /// Whether readers get the words. A config file can hold a translation
-        /// that was taken off the site.
-        published: bool,
     },
     /// The language is taken away from readers. Its words stay, in a version
-    /// that is not published.
+    /// that is not published, and a draft that waits goes on waiting.
     Remove,
 }
 
@@ -821,11 +830,15 @@ pub struct TranslationWritten {
     /// Whether a version was made: `true` also for one that changes no word, but
     /// says that they still fit the original, or whose they are.
     pub made: bool,
-    /// The translation as stored now, `None` once it is removed.
+    /// The words as the write left them, a draft's too; `None` once the
+    /// language is removed.
     pub translation: Option<ItemTranslation>,
-    /// Whether the words differ from what was stored before: `false` for a
-    /// save of the same title and fields, and a removal that found nothing.
+    /// Whether readers are shown something else than before: `false` for a
+    /// draft, for a save of the same title and fields, and for a removal that
+    /// found nothing.
     pub changed: bool,
+    /// Whether the words are a draft, of which nobody is told.
+    pub draft: bool,
 }
 
 /// What a translation is refused by: the item it is of.
