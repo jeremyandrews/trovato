@@ -858,6 +858,7 @@ impl Item {
             id: item_id,
             item_type: &input.item_type,
             fields: &fields,
+            menu,
         };
         if let (Some(adoption), Some(refs)) = (adoption, refs) {
             adoption.run(tx, row, refs).await?;
@@ -892,6 +893,7 @@ impl Item {
             None,
             None,
             None,
+            false,
         )
         .await
     }
@@ -927,6 +929,10 @@ impl Item {
     /// the write is judged again over the locked row's title and fields
     /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
     /// a refusal.
+    ///
+    /// With `link`, the item is a menu link, and its menu is locked before its
+    /// row ([`crate::content::menu_tree`]). Without, a menu link whose menu
+    /// another write holds is written again from the start with it.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
@@ -940,22 +946,50 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
+        mut link: bool,
     ) -> Result<Option<Self>> {
-        let mut tx = pool.begin().await.context("failed to start transaction")?;
-        let found = Self::update_in(
-            &mut tx,
-            id,
-            author_id,
-            input,
-            alias,
-            refs,
-            moderation_state,
-            decided_on,
-            check,
-            adoption,
-            expected,
-        )
-        .await?;
+        let mut input = input;
+        let (tx, found) = loop {
+            let mut tx = pool.begin().await.context("failed to start transaction")?;
+            let menu = if link {
+                crate::content::menu_tree::lock_menu_of_link(&mut tx, id, false)
+                    .await?
+                    .unwrap_or_default()
+            } else {
+                None
+            };
+            let written = Self::update_in(
+                &mut tx,
+                id,
+                author_id,
+                input,
+                alias,
+                refs,
+                moderation_state,
+                decided_on,
+                check,
+                adoption,
+                expected,
+                menu.as_deref(),
+            )
+            .await;
+            match written {
+                Ok(found) => break (tx, found),
+                // A menu link, whose menu another write holds: again, the menu
+                // first. The rollback frees the row it waits for.
+                Err(e) if !link => {
+                    match e.downcast::<crate::content::menu_tree::MenuNotHeld<UpdateItem>>() {
+                        Ok(crate::content::menu_tree::MenuNotHeld(again)) => {
+                            tx.rollback().await.context("failed to roll back")?;
+                            input = again;
+                            link = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if !found {
             return Ok(None);
         }
@@ -971,12 +1005,14 @@ impl Item {
     /// [`Self::update_with_file_refs`] in the caller's transaction; `false`
     /// when the request's site has no such item. The caller invalidates the
     /// navigation cache once the transaction commits. With `expected`, the
-    /// locked row's current revision must be that one.
+    /// locked row's current revision must be that one. `menu` is a menu link's
+    /// menu, which the caller has locked ([`crate::content::menu_tree`]).
     ///
     /// # Errors
     ///
     /// As [`Self::update_with_file_refs`], and [`RevisionChanged`]; the caller
-    /// rolls back.
+    /// rolls back. Without `menu`, a menu link whose menu another write holds
+    /// is `MenuNotHeld` (`content::menu_tree`), carrying `input` back.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -990,6 +1026,7 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
+        menu: Option<&str>,
     ) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
@@ -997,6 +1034,22 @@ impl Item {
         let Some(current) = Self::lock_row(tx, id).await? else {
             return Ok(false);
         };
+        // A menu link whose writer did not lock its menu first is checked
+        // under the lock all the same, taken now without waiting: a write that
+        // holds it may wait for this row (`content::menu_tree`). When one
+        // does, the writer starts again with the menu locked first.
+        let unlocked_menu = match menu {
+            None if current.kind == crate::content::kind::MENU_LINK_CODE => {
+                match crate::content::menu_tree::lock_menu_of_link(tx, id, true).await? {
+                    Ok(menu) => menu,
+                    Err(()) => {
+                        return Err(crate::content::menu_tree::MenuNotHeld(input).into());
+                    }
+                }
+            }
+            _ => None,
+        };
+        let menu = menu.or(unlocked_menu.as_deref());
         Self::unmoved(tx, id, decided_on).await?;
         Self::still_at(expected, current.current_revision_id, decided_on)?;
         if let Some(check) = check {
@@ -1131,6 +1184,7 @@ impl Item {
             id,
             item_type: &item_type,
             fields: &fields,
+            menu,
         };
         if let (Some(adoption), Some(refs)) = (adoption, refs) {
             adoption.run(tx, row, refs).await?;
@@ -1141,6 +1195,7 @@ impl Item {
                 id,
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
+                menu,
             }),
             Some(row),
             crate::content::item_write::WriteStage::Row,
@@ -1264,8 +1319,10 @@ impl Item {
         Ok(Self::delete_with_translations(pool, id).await?.is_some())
     }
 
-    /// [`Self::delete`], saying which translations went with the item: `None`
-    /// when there was no item.
+    /// [`Self::delete`], saying which items it changed besides: the translations
+    /// that went with it and, for a menu link, the links moved from under it to
+    /// its parent ([`crate::content::menu_tree::move_children`]). `None` when
+    /// there was no item.
     pub(crate) async fn delete_with_translations(
         pool: &PgPool,
         id: Uuid,
@@ -1291,6 +1348,11 @@ impl Item {
     /// references and the item's translations, with their revisions, go by
     /// `ON DELETE CASCADE`. The caller invalidates the
     /// navigation cache once the transaction commits.
+    ///
+    /// A menu link's menu is locked by its first statement, before any item
+    /// row, and the links under it move to its parent
+    /// ([`crate::content::menu_tree`]): every writer that deletes one by id
+    /// (`ItemService`, `trovato import`, config import) does so here.
     pub async fn delete_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         id: Uuid,
@@ -1298,7 +1360,9 @@ impl Item {
         Ok(Self::delete_taking_in(tx, id).await?.is_some())
     }
 
-    /// [`Self::delete_in`], saying which translations went with the item:
+    /// [`Self::delete_in`], saying which items it changed besides, as
+    /// [`Self::delete_with_translations`] does: the translations that went
+    /// with the item and, for a menu link, the links moved from under it.
     /// `None` when the request's site has no such item.
     pub(crate) async fn delete_taking_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1307,12 +1371,18 @@ impl Item {
         let source = format!("/item/{id}");
         // This site's aliases only: another site's alias naming this item's
         // path must not take this site's menu links at its own path with it.
-        let mut paths: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT alias FROM url_alias WHERE source = $1{}",
+        // In the same statement, before any item row, a menu link's menu is
+        // locked (`content::menu_tree`): the links under it move to its parent
+        // below.
+        let (mut paths, _): (Vec<String>, i64) = sqlx::query_as(AssertSqlSafe(format!(
+            "WITH {} SELECT ARRAY(SELECT alias FROM url_alias WHERE source = $1{}), \
+             (SELECT count(*) FROM held)",
+            crate::content::menu_tree::hold_menu_of_deleted_cte(None),
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(&source)
-        .fetch_all(&mut **tx)
+        .bind(id)
+        .fetch_one(&mut **tx)
         .await
         .context("failed to load item aliases")?;
         paths.push(source.clone());
@@ -1322,15 +1392,19 @@ impl Item {
 
         // Its translations go by the cascade. Read once the item is locked:
         // none is added after that.
-        sqlx::query(AssertSqlSafe(format!(
-            "SELECT 1 FROM item WHERE id = $1{} FOR UPDATE",
+        let menu: Option<Option<String>> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT menu_name FROM item WHERE id = $1{} FOR UPDATE",
             crate::tenant_scope::sql_filter("tenant_id")
         )))
         .bind(id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .context("failed to lock the item to delete")?;
-        let translations = Self::ids(crate::stage::hosted::of(tx, id, true).await?);
+        let mut translations = Self::ids(crate::stage::hosted::of(tx, id, true).await?);
+        // A menu link's links move to its parent.
+        if let Some(Some(menu)) = menu {
+            translations.extend(crate::content::menu_tree::move_children(tx, id, &menu).await?);
+        }
 
         // It leaves the counts first, in this transaction.
         let freed = crate::aggregate::release(tx, &[id]).await?;
@@ -1970,6 +2044,7 @@ impl Item {
             id,
             item_type: &item_type,
             fields: &fields,
+            menu: None,
         };
         if let Some((adoption, refs)) = adoption {
             adoption.run(&mut tx, row, refs).await?;
@@ -1980,6 +2055,7 @@ impl Item {
                 id,
                 item_type: &item_type,
                 fields: replaced.as_ref().unwrap_or(&fields),
+                menu: None,
             }),
             Some(row),
             crate::content::item_write::WriteStage::Pending(stage),

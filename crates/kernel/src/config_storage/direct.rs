@@ -1853,6 +1853,7 @@ impl DirectConfigStorage {
                 id: item.id,
                 item_type,
                 fields: &fields,
+                menu: None,
             },
             &refs.ids,
             &refs.uris,
@@ -1896,11 +1897,13 @@ impl DirectConfigStorage {
                     id: item.id,
                     item_type: t,
                     fields: f,
+                    menu: None,
                 }),
             Some(crate::content::item_write::ItemRow {
                 id: item.id,
                 item_type,
                 fields: &fields,
+                menu: None,
             }),
             crate::content::item_write::WriteStage::Row,
         )

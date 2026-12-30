@@ -1964,9 +1964,12 @@ fn part_name(part: Part) -> &'static str {
 }
 
 /// The parts a field can be translated in, as the form offers them: the title
-/// alone of a link.
+/// alone of a link, and none of a system field, whose value the kernel writes.
 fn part_options(field: &trovato_sdk::types::FieldDefinition) -> Vec<(Part, &'static str)> {
     let mut options = Vec::new();
+    if crate::content::media::is_system_field(field) {
+        return options;
+    }
     if matches!(field.field_type, trovato_sdk::types::FieldType::Link) {
         options.push((
             Part::Title,
@@ -1980,8 +1983,9 @@ fn part_options(field: &trovato_sdk::types::FieldDefinition) -> Vec<(Part, &'sta
     options
 }
 
-/// What `field`'s settings hold for `part`: nothing where it is what a field of
-/// its type is anyway.
+/// What `field`'s settings hold for `part`: `null` where it is what a field of
+/// its type is anyway. The `null` is stored and says something: without it a
+/// tile's setting is shared, whatever its type ([`Part::of`]).
 fn part_setting(field: &trovato_sdk::types::FieldDefinition, part: Part) -> serde_json::Value {
     if part == Part::by_type(&field.field_type) {
         serde_json::Value::Null
@@ -2613,34 +2617,37 @@ fn field_edit_form(
                 .weight(2),
         );
     }
-    form = form.element(
-        TRANSLATED,
-        FormElement::radio(
-            part_options(field)
-                .into_iter()
-                .map(|(part, label)| (part_name(part).to_string(), label.to_string()))
-                .collect(),
-        )
-        .title("In other languages")
-        .description(
-            if matches!(
-                field.field_type,
-                trovato_sdk::types::FieldType::Text { .. }
-                    | trovato_sdk::types::FieldType::TextLong
-                    | trovato_sdk::types::FieldType::Link
-            ) {
-                "What translators are asked for. A value that is the same in every language is \
-                 changed once, on the item itself."
-            } else {
-                "A value that is the same in every language is changed once, on the item itself. \
-                 The translation form does not ask for this kind of value yet: a language gets \
-                 its own through an import, the API or a plugin."
-            },
-        )
-        .default_value(part_name(values.translated))
-        .required()
-        .weight(3),
-    );
+    let parts = part_options(field);
+    if !parts.is_empty() {
+        form = form.element(
+            TRANSLATED,
+            FormElement::radio(
+                parts
+                    .into_iter()
+                    .map(|(part, label)| (part_name(part).to_string(), label.to_string()))
+                    .collect(),
+            )
+            .title("In other languages")
+            .description(
+                if matches!(
+                    field.field_type,
+                    trovato_sdk::types::FieldType::Text { .. }
+                        | trovato_sdk::types::FieldType::TextLong
+                        | trovato_sdk::types::FieldType::Link
+                ) {
+                    "What translators are asked for. A value that is the same in every language is \
+                     changed once, on the item itself."
+                } else {
+                    "A value that is the same in every language is changed once, on the item itself. \
+                     The translation form does not ask for this kind of value yet: a language gets \
+                     its own through an import, the API or a plugin."
+                },
+            )
+            .default_value(part_name(values.translated))
+            .required()
+            .weight(3),
+        );
+    }
     if let Some(held) = &values.held {
         form = form
             .element(

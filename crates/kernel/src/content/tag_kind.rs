@@ -1232,6 +1232,7 @@ impl ItemService {
             Some(&check),
             None,
             expected,
+            None,
         )
         .await
         .map_err(slug_refusal)?;

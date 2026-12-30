@@ -990,6 +990,7 @@ async fn publish_revisions(
                 id,
                 item_type: &of.1,
                 fields: &fields,
+                menu: None,
             },
             &refs.ids,
             &refs.uris,
@@ -1034,11 +1035,13 @@ async fn publish_revisions(
                     id,
                     item_type: &item_type,
                     fields: old,
+                    menu: None,
                 }),
             Some(crate::content::item_write::ItemRow {
                 id,
                 item_type: &item_type,
                 fields: &fields,
+                menu: None,
             }),
             crate::content::item_write::WriteStage::Row,
         )

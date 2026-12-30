@@ -2576,24 +2576,16 @@ async fn translated_fields_problems(
     item_type: &crate::models::ItemType,
 ) -> Result<Vec<String>> {
     use crate::content::translation::{Part, values_held};
+    use crate::content::type_registry::definitions_of;
 
     let Some(stored) = crate::models::ItemType::find_by_type(pool, &item_type.type_name).await?
     else {
         return Ok(Vec::new());
     };
-    let fields = |settings: &serde_json::Value| -> Vec<FieldDefinition> {
-        settings
-            .get("fields")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|d| serde_json::from_value(d.clone()).ok())
-            .collect()
-    };
-    let after = fields(&item_type.settings);
+    let after = definitions_of(&item_type.settings);
     let mut problems = Vec::new();
     let mut conn = pool.acquire().await?;
-    for before in fields(&stored.settings) {
+    for before in definitions_of(&stored.settings) {
         let Some(field) = after.iter().find(|f| f.field_name == before.field_name) else {
             continue;
         };

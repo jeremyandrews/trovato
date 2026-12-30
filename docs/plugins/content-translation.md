@@ -5,6 +5,10 @@ field into the site's other languages. A visitor reading in a language sees the
 translated fields, and the original wherever a field has no translation. Titles
 in menus and breadcrumbs, and the rows of a gather, are translated the same way.
 
+Media items and tiles are translated too, on the same screen: a picture's name and
+alternative text, a tile's title and text. **Translate** is a tab on the form of the
+item, and a link beside it in **Content**, **Media** and **Tiles**.
+
 **On by default:** yes. The default applies only when a site first discovers
 the plugin; turn it on or off at **Plugins** (`/admin/plugins`) or with
 `trovato plugin enable trovato_content_translation` /
@@ -18,13 +22,17 @@ There are no settings. The languages you can translate into are the ones at
 **Configuration, Languages** (`/admin/config/languages`).
 
 - `/admin/content/<id>/translate`: the item's translations, one row per
-  language, with a link to translate into each.
+  language, with a link to translate into each. The address is the same for a media
+  item or a tile, whose screens are under **Media** and **Tiles**.
 - `/admin/content/<id>/translate/<lang>`: one box per text field of the item's
   content type and for the title of each link, with its original under it. A box
-  left empty is not translated, so the page keeps the original there. **Save
+  left empty is not translated, so the page keeps the original there. The form names
+  what is the same in every language: a file, a price, a tile's region, weight and
+  visibility. Change those on the original. **Save
   translation** saves it, and keeps what was saved before as a version. **Remove
-  this translation** takes the language off the site and keeps its words: the form
-  still shows them, and saving it brings the translation back. **Delete for good**
+  the Italian translation**, or whichever language it is, takes the language off the
+  site and keeps its words: the form still shows them, and saving it brings the
+  translation back. **Delete for good**
   is another page: it says how many versions go, and which stages hold one, and
   deletes the words with their whole history. When the site can reach a
   machine translation provider (the AI provider, for someone with `use ai`, or
@@ -50,8 +58,8 @@ the box, as the item's own form has. A translator who may not publish saves a dr
 and an editor publishes it. Each language goes by itself: a draft in Italian waits
 beside the published Italian words, and touches neither the original nor another
 language. **Moderated content** (`/admin/content/moderated`) lists the translations
-that wait beside the items, with the language, and leads to the words. **Remove this
-translation** is there for who may archive.
+that wait beside the items, with the language, and leads to the words. The button
+that removes the translation is there for who may archive.
 
 A translator needs `use editorial transition create_new_draft` (or the like of your
 own workflow) besides `translate content`.
@@ -103,11 +111,13 @@ such a draft waits; on another type it leaves the draft waiting.
 A value that means the same in every language is the item's own, whichever
 language the reader has: a number, a date, a file or photo, a reference, the
 address of a link. Change it once, on the item, and it changes everywhere. Texts,
-long texts and block lists are each language's own, and so is a link's title.
+long texts and block lists are each language's own, and so is a link's title. The
+settings of a tile (which menu or gather it shows, and how) are the tile's own.
 
 The choice **In other languages** on a field's form changes that for one field: a
 photo with words in it can differ in each language, or a product code that is a
-text can be the same in all. Making a field the same in every language while a
+text can be the same in all. The form of a field that the kernel fills in, such as
+the MIME type of a picture, has no such choice. Making a field the same in every language while a
 translation has a value of its own there asks first, and lists them. The values
 stay stored, and come back when you change the field back. A config import that
 would do the same is refused.
@@ -128,11 +138,14 @@ when the account of its translator is erased.
 
 ## Permissions
 
-- `translate content`: open the translate screens, and save or remove a
-  translation of any item you may view (on a type with moderation, by the
+- `translate content`: open the translate screens of content, and save or remove a
+  translation of any content you may view (on a type with moderation, by the
   transitions of its workflow that you may use), read the versions of its translations, and go
   back to one.
-- Who may edit an item may read and go back in its translations too.
+- Who may edit content may read and go back in its translations too.
+- A media item or a tile is translated by who may edit it: `edit any media` (or `edit
+  own media` for one's own), and the permission that opens the tile screens.
+  `translate content` is about content, and opens neither.
 - Who may delete an item may delete a translation of it for good.
 
 ## With nothing configured

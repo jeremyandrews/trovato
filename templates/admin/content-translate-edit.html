@@ -9,7 +9,9 @@
     Context: item, language (its name), original_language (the name of the
     original's), original_change (what changed on the original since, when
     something did), delete_for_good (the address of the page that asks, for who
-    may delete the item), default_language, translated (whether
+    may delete the item), original (where the item
+    itself is edited), shared (the names of what is the same in every language, as
+    one text), default_language, translated (whether
     readers have the item in this language), item_id, form (the translation form, built by
     routes::admin_translation::translation_form), delete_form (the form that
     removes the translation, when there is one to remove by this user),
@@ -31,6 +33,9 @@
         text is the field's hint, so a translator hears or reads the source
         on the field itself. -#}
     <p>{{ t(s="Each field shows its original, in {original}, under its name. Write it in {language}.", original=original_language, language=language) }}</p>
+    {% if shared %}
+    <p class="translation-shared">{{ t(s="The same in every language: {fields}.", fields=shared) }} <a href="{{ original }}">{{ t(s="Edit the original") }}</a></p>
+    {% endif %}
     {% if machine_note %}
     <p class="machine-note" role="status">{{ t(s="This is a machine draft from {provider}. Nothing is saved until you review it and press Save translation.", provider=machine_note) }}</p>
     {% elif machine_draft %}

@@ -93,6 +93,36 @@ migration has stopped already, it changed nothing itself, but the migrations
 before it in the same run are committed: do the same and run the migrations
 again, or restore the backup to go back to the previous release.
 
+## Stored translations of media items and tiles show on the site
+
+**Who this affects:** a site that translates (the content translation plugin is on)
+and has a translation of a media item or a tile, made on the translate screen, by a
+tool, by an import or by a plugin.
+
+**What changed:** those words were stored, and at most the media item's own page showed
+them. Every page that uses the media item or draws the tile shows them now, from the
+first page after the upgrade, and nobody is asked first: the name, the alternative text
+and the transcript of a media item, and the title and the text of a tile. A draft is not
+shown, and a page in the site's own language is as before.
+
+**Look them over before you upgrade.** This lists every such translation, with the
+address of its screen. It reads only:
+
+```sql
+SELECT i.type, i.title, t.language, t.title AS translated,
+       '/admin/content/' || i.id || '/translate/' || t.language AS screen
+FROM item_translation t
+JOIN item i ON i.id = t.item_id
+JOIN item_type ty ON ty.type = i.type
+WHERE ty.plugin = 'trovato_media' OR ty.settings ? 'media' OR ty.settings ? 'tile'
+ORDER BY 1, 2, 3;
+```
+
+No row, nothing to do. Otherwise open each screen in the release you run, correct the
+words, or remove the translation if it should not be seen (release 0.107 deletes the
+words then, so keep a copy). An alternative text matters
+most: a visitor who cannot see the picture has nothing else.
+
 ## An item's web address belongs to its revision
 
 **Who this affects:** every site. The upgrade needs downtime: stop every
@@ -380,33 +410,33 @@ the migrations before it have run, and the new release does not start until this
 repaired.
 
 ```sql
-SELECT 'translation' AS what, t.item_id::text AS item, t.language, left(t.title, 60) AS title, i.kind,
+SELECT 'translation' AS what, t.item_id::text AS item, t.language, left(t.title, 60) AS title, (to_jsonb(i) ->> 'kind')::int AS kind,
        length(t.title) AS title_length, i.language AS item_language, NULL AS publish
 FROM item_translation t JOIN item i ON i.id = t.item_id
-WHERE i.kind IN (1, 3) OR length(t.title) > 255 OR t.language = i.language
+WHERE (to_jsonb(i) ->> 'kind')::int IN (1, 3) OR length(t.title) > 255 OR t.language = i.language
    OR t.language NOT IN (SELECT id FROM language)
 UNION ALL
-SELECT 'retired stage copy', c.original_id::text, c.language, left(c.title, 60), i.kind, length(c.title), i.language, NULL
+SELECT 'retired stage copy', c.original_id::text, c.language, left(c.title, 60), (to_jsonb(i) ->> 'kind')::int, length(c.title), i.language, NULL
 FROM stage_retired_copy_translation c JOIN item i ON i.id = c.original_id
-WHERE i.kind IN (1, 3) OR length(c.title) > 255 OR c.language = i.language
+WHERE (to_jsonb(i) ->> 'kind')::int IN (1, 3) OR length(c.title) > 255 OR c.language = i.language
    OR c.language NOT IN (SELECT id FROM language)
 UNION ALL
 SELECT 'undo record', d.kept -> 'row' ->> 'id', t.word ->> 'language', left(t.word ->> 'title', 60),
        (d.kept -> 'row' ->> 'kind')::int, length(t.word ->> 'title'), d.kept -> 'row' ->> 'language', p.id::text
 FROM stage_publish p
-CROSS JOIN LATERAL jsonb_array_elements(p.undo) e(entry)
+CROSS JOIN LATERAL jsonb_array_elements(COALESCE(to_jsonb(p) -> 'undo', '[]')) e(entry)
 CROSS JOIN LATERAL (SELECT e.entry -> 'before') d(kept)
 CROSS JOIN LATERAL jsonb_array_elements(CASE jsonb_typeof(d.kept -> 'translations')
     WHEN 'array' THEN d.kept -> 'translations' ELSE '[]' END) t(word)
-WHERE p.undone_by IS NULL AND d.kept ->> 'entity' = 'item'
+WHERE (to_jsonb(p) ->> 'undone_by') IS NULL AND d.kept ->> 'entity' = 'item'
   AND ((d.kept -> 'row' ->> 'kind')::int IN (1, 3) OR length(t.word ->> 'title') > 255
        OR t.word ->> 'language' = d.kept -> 'row' ->> 'language'
        OR t.word ->> 'language' NOT IN (SELECT id FROM language));
 ```
 
-A site that never had the translation plugin, or no stages, has not got every one of
-these tables, and 0.107 keeps no undo records (`stage_publish.undo`); leave out the
-part the database does not know. No row, nothing to do.
+It runs on 0.107 and on a database that is past it; `kind` is empty on 0.107, whose
+items have none. A site that never had the translation plugin has no table
+`item_translation`; leave out the first part there. No row, nothing to do.
 Otherwise, by what the row says:
 
 | The row | Do this |
@@ -426,7 +456,8 @@ copies each row it touches, with every column, to a table of its own,
 too, until you drop that table. After it, or at once when the upgrade had already stopped, start the
 upgrade again.
 
-The words in the undo records, all of them, with the publish each belongs to:
+The words in the undo records, all of them, with the publish each belongs to (0.107
+keeps none, and does not know the columns):
 
 ```sql
 SELECT p.id AS publish, p.stage_label AS stage, e.entry -> 'before' ->> 'title' AS item,

@@ -175,21 +175,22 @@ pub(crate) async fn load_field_definitions(
     load_field_definitions_on(conn, item_type, crate::tenant_scope::write_tenant()).await
 }
 
-/// [`load_field_definitions`] as the site `site` sees them (`None`: the
-/// network's types only).
+/// [`load_field_definitions`] as the site `site` sees them.
 pub(crate) async fn load_field_definitions_on(
     conn: &mut PgConnection,
     item_type: &str,
     site: Uuid,
 ) -> Result<Vec<FieldDefinition>> {
-    let raw: Option<serde_json::Value> =
-        sqlx::query_scalar("SELECT settings -> 'fields' FROM item_type_of($1, $2)")
-            .bind(site)
-            .bind(item_type)
-            .fetch_optional(&mut *conn)
-            .await
-            .context("failed to read the item type's fields")?
-            .flatten();
+    let raw: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
+             FROM item_type_of($1, $2)",
+    )
+    .bind(site)
+    .bind(item_type)
+    .fetch_optional(&mut *conn)
+    .await
+    .context("failed to read the item type's fields")?
+    .flatten();
     Ok(parse_definitions(raw))
 }
 
@@ -202,7 +203,7 @@ pub(crate) async fn load_item_field_definitions(
     item_type: &str,
 ) -> Result<Vec<FieldDefinition>> {
     let raw: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT settings -> 'fields' \
+        "SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
          FROM item_type_of((SELECT tenant_id FROM item WHERE id = $2), $1)",
     )
     .bind(item_type)
@@ -225,7 +226,7 @@ pub(crate) async fn load_item_field_definitions_and_kind(
 ) -> Result<(Vec<FieldDefinition>, i16)> {
     let (raw, kind): (Option<serde_json::Value>, Option<i16>) = sqlx::query_as(
         "WITH it AS MATERIALIZED (SELECT kind, tenant_id FROM item WHERE id = $2) \
-         SELECT (SELECT settings -> 'fields' \
+         SELECT (SELECT jsonb_build_object('fields', settings -> 'fields', 'tile', settings -> 'tile') \
                  FROM item_type_of((SELECT tenant_id FROM it), $1)), \
                 (SELECT kind FROM it)",
     )
@@ -240,16 +241,13 @@ pub(crate) async fn load_item_field_definitions_and_kind(
     ))
 }
 
-/// The definitions a type's stored `fields` list holds; none when it is no
-/// list, and an entry that does not parse is skipped.
-fn parse_definitions(raw: Option<serde_json::Value>) -> Vec<FieldDefinition> {
-    match raw {
-        Some(serde_json::Value::Array(defs)) => defs
-            .into_iter()
-            .filter_map(|d| serde_json::from_value(d).ok())
-            .collect(),
-        _ => Vec::new(),
-    }
+/// The definitions the `fields` list of a type's stored `settings` holds; none
+/// when it is no list, and an entry that does not parse is skipped.
+fn parse_definitions(settings: Option<serde_json::Value>) -> Vec<FieldDefinition> {
+    settings
+        .as_ref()
+        .map(super::type_registry::definitions_of)
+        .unwrap_or_default()
 }
 
 /// The field definitions of `item_type` with its rules across fields (field

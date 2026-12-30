@@ -1315,7 +1315,7 @@ impl AppState {
             let fields_of = |item_type: &str| {
                 shipped
                     .get(item_type)
-                    .map(|t| crate::content::fields_of(&t.settings))
+                    .map(|t| crate::content::definitions_of(&t.settings))
             };
             let refused = crate::display::plugin_defs::load(
                 &enabled_plugin_dirs

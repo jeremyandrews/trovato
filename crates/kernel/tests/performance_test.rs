@@ -601,6 +601,278 @@ fn pages_with_media_fields() {
     });
 }
 
+/// The words of a page's media, files and tiles cost no statement (BG167g): they
+/// are read in the statements that read those. An item page with a `Media` field,
+/// a `File` field and a tile, and a gather of such items with the tile beside it,
+/// each with everything translated, run in Italian what they run in English, and
+/// besides only what any page in another language ran before: the lookup of the
+/// address behind `/it`, and on an item page the item's own words. No count is
+/// recorded: the two languages are held to each other.
+///
+/// Holds the site alone while it translates, as
+/// [`page_with_media_references`] does.
+#[test]
+fn the_words_of_media_and_tiles_cost_no_statement() {
+    run_test(async {
+        use trovato_kernel::display::store;
+        use trovato_kernel::models::tile_placement::CreatePlacement;
+        use trovato_sdk::types::{FieldDefinition, FieldType};
+
+        const PLUGIN: &str = "trovato_content_translation";
+        const LISTING: &str = "perf_farms";
+        /// The statement that reads an item's words in one language.
+        const OWN_WORDS: &str = "select host_id as item_id, language, title";
+        /// The statement that looks up the address after the language.
+        const ADDRESS: &str = "from url_alias";
+        let _rows = COMMENT_ROWS.lock().await;
+        let site = shared_site();
+        let app = &site.app;
+        let admin = trovato_kernel::tap::UserContext::administrator(
+            uuid::Uuid::nil(),
+            vec!["administer site".to_string()],
+        );
+        let alone = site.alone().await;
+        // Undone below, and here should the setup itself fail.
+        let undo = move || async move {
+            let _ = app.state.gather().delete_query(LISTING).await;
+            let _ = store::delete(&app.db, "perf_farm", "summary").await;
+            for sql in [
+                "DELETE FROM item WHERE type IN ('perf_farm', 'perf_view') \
+                 OR title = 'Perf hours'",
+                "DELETE FROM item_type WHERE type IN ('perf_farm', 'perf_view')",
+                "DELETE FROM plugin_status WHERE name = 'trovato_content_translation'",
+            ] {
+                sqlx::query(sql).execute(&app.db).await.unwrap();
+            }
+            app.state.set_plugin_enabled(PLUGIN, false);
+            app.state.content_types().reload_from_db().await.unwrap();
+            app.state.clear_local_caches().await;
+        };
+        common::defer_cleanup(undo);
+        for name in ["perf_farm", "perf_view"] {
+            app.cleanup_content_type_on_exit(name);
+        }
+
+        common::ensure_translation_table(app);
+        app.ensure_plugin_enabled(PLUGIN).await;
+        // The site has Italian: every site of these tests does.
+        let farm_fields = vec![
+            FieldDefinition::new("field_photo", FieldType::Media).label("Photo"),
+            FieldDefinition::new("field_scan", FieldType::File).label("Scan"),
+        ];
+        let view_fields = vec![
+            FieldDefinition::new("file", FieldType::File).label("File"),
+            FieldDefinition::new("alt", FieldType::Text { max_length: None }).label("Alt"),
+        ];
+        for (name, kind, settings) in [
+            (
+                "perf_view",
+                "media",
+                serde_json::json!({
+                    "fields": view_fields,
+                    "media": { "source": "image", "source_field": "file" },
+                }),
+            ),
+            (
+                "perf_farm",
+                "content",
+                serde_json::json!({ "fields": farm_fields }),
+            ),
+        ] {
+            trovato_kernel::models::ItemType::create(
+                &app.db,
+                trovato_kernel::models::CreateItemType {
+                    type_name: name.to_string(),
+                    label: name.to_string(),
+                    description: None,
+                    has_title: Some(true),
+                    title_label: None,
+                    plugin: "core".to_string(),
+                    settings: Some(settings),
+                    kind: kind.to_string(),
+                },
+            )
+            .await
+            .expect("create a type");
+        }
+        app.state.content_types().reload_from_db().await.unwrap();
+        let lens = serde_json::from_value(serde_json::json!({
+            "fields": [
+                { "field": "title", "look": "title" },
+                { "field": "field_photo", "look": "media" },
+                { "field": "field_scan", "look": "image" },
+            ]
+        }))
+        .unwrap();
+        store::save(&app.db, "perf_farm", "summary", &lens, &farm_fields)
+            .await
+            .unwrap()
+            .expect("a lens with media looks");
+
+        let items = app.state.items();
+        // An item in English with its Italian words, both published.
+        let create = async |item_type: &str,
+                            titles: [&str; 2],
+                            fields: serde_json::Value,
+                            words: serde_json::Value| {
+            let input = trovato_kernel::models::CreateItem {
+                item_type: item_type.to_string(),
+                title: titles[0].to_string(),
+                author_id: uuid::Uuid::nil(),
+                status: Some(1),
+                promote: Some(0),
+                sticky: Some(0),
+                fields: Some(fields),
+                stage_id: Some(trovato_kernel::models::stage::LIVE_STAGE_ID),
+                language: Some("en".to_string()),
+                log: None,
+            };
+            let id = items.create(input, &admin).await.unwrap().id;
+            items
+                .translate(id, "it", titles[1], &words, &admin)
+                .await
+                .unwrap();
+            id
+        };
+        let mut views = Vec::new();
+        for (name, alts) in [
+            ("photo", ["Perf photo.", "Foto perf."]),
+            ("scan", ["Perf scan.", "Scansione perf."]),
+        ] {
+            let file = app
+                .state
+                .files()
+                .upload(
+                    uuid::Uuid::nil(),
+                    &format!("perf-farm-{name}.png"),
+                    "image/png",
+                    &small_png(),
+                )
+                .await
+                .unwrap()
+                .id;
+            let files = app.state.files().clone();
+            common::defer_cleanup(move || async move {
+                let _ = files.delete(file).await;
+            });
+            let fields = serde_json::json!({ "file": file.to_string(), "alt": alts[0] });
+            let words = serde_json::json!({ "alt": alts[1] });
+            let view = create("perf_view", [name, alts[1]], fields, words).await;
+            views.push((view, file));
+        }
+        let fields = serde_json::json!({
+            "field_photo": views[0].0.to_string(), "field_scan": views[1].1.to_string(),
+        });
+        let farm = create(
+            "perf_farm",
+            ["Perf farm", "Podere perf"],
+            fields,
+            serde_json::json!({}),
+        )
+        .await;
+        let body = |text: &str| {
+            serde_json::json!({ "body": { "value": format!("<p>{text}</p>"),
+                                          "format": "filtered_html" } })
+        };
+        let hours = create(
+            "basic",
+            ["Perf hours", "Orari perf"],
+            body("Perf nine to five"),
+            body("Perf dalle nove alle cinque"),
+        )
+        .await;
+        let paths = [format!("/item/{farm}"), format!("/gather/{LISTING}")];
+        app.state
+            .tile_placements()
+            .create(
+                &admin,
+                &CreatePlacement {
+                    machine_name: "perf_hours".to_string(),
+                    tile_id: hours,
+                    theme: String::new(),
+                    region: "sidebar".to_string(),
+                    weight: 0,
+                    active: true,
+                    conditions: serde_json::json!({ "paths": paths }),
+                },
+            )
+            .await
+            .expect("place the tile");
+        let mut listing = lens_listing(LISTING, 5, "/unused");
+        listing.definition.item_type = Some("perf_farm".to_string());
+        listing.display.feed = None;
+        app.state.gather().register_query(listing).await.unwrap();
+
+        let mut visits = Vec::new();
+        for path in &paths {
+            for caches in BOTH {
+                let mut both = Vec::new();
+                for (page, prefix) in [("in_english", ""), ("in_italian", "/it")] {
+                    let path = format!("{prefix}{path}");
+                    both.push(alone.visit(page, Visitor::Anonymous, caches, &path).await);
+                }
+                visits.push((path.clone(), both));
+            }
+        }
+        undo().await;
+        common::settle_cache_generations().await;
+        drop(alone);
+
+        for (path, both) in &visits {
+            let words = [
+                [
+                    "Perf farm",
+                    "Perf photo.",
+                    "Perf scan.",
+                    "Perf nine to five",
+                ],
+                [
+                    "Podere perf",
+                    "Foto perf.",
+                    "Scansione perf.",
+                    "Perf dalle nove alle cinque",
+                ],
+            ];
+            for (visit, words) in both.iter().zip(words) {
+                assert_eq!(visit.status, 200, "{path} {}", visit.key);
+                for word in words {
+                    assert!(
+                        visit.body.contains(word),
+                        "{path} {}: {word}: {}",
+                        visit.key,
+                        visit.body
+                    );
+                }
+            }
+            let [english, italian] = [&both[0].counts, &both[1].counts];
+            let more = english.mismatch(italian).unwrap_or_default();
+            let times = |counts: &common::perf::Counts, part: &str| -> u32 {
+                let of = counts.statements.values().filter(|s| s.sql.contains(part));
+                of.map(|s| s.count).sum()
+            };
+            let known: &[&str] = if path.starts_with("/item/") {
+                &[OWN_WORDS, ADDRESS]
+            } else {
+                &[ADDRESS]
+            };
+            for part in known {
+                assert_eq!(
+                    times(italian, part),
+                    times(english, part) + 1,
+                    "{path} {}: {part}\n{more}",
+                    both[1].key
+                );
+            }
+            assert_eq!(
+                italian.queries as usize,
+                english.queries as usize + known.len(),
+                "{path} {}\n{more}",
+                both[1].key
+            );
+        }
+    });
+}
+
 #[test]
 fn category_page() {
     run_test(async {

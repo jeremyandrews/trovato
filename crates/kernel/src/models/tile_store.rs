@@ -120,6 +120,28 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for Tile {
     }
 }
 
+impl Tile {
+    /// Lay the fields `words` of a translation over the tile's, and read its
+    /// settings from them again.
+    pub(super) fn overlay_words(
+        &mut self,
+        words: &Value,
+        definitions: impl Fn(&str) -> Vec<trovato_sdk::types::FieldDefinition>,
+    ) {
+        let Some(placed) = self.placed.as_deref_mut() else {
+            return;
+        };
+        let definitions = definitions(&placed.item_type);
+        crate::content::translation::overlay_words(&mut placed.fields, words, &definitions);
+        if let Some(renderer) = placed.renderer {
+            self.config = tile_kind::stored_config_of(renderer, &placed.fields);
+        }
+        if self.fields.is_some() {
+            self.fields = Some(placed.fields.clone());
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What a rule is stored as
 // ---------------------------------------------------------------------------
@@ -786,11 +808,13 @@ impl TileRow {
                 id: tile,
                 item_type,
                 fields,
+                menu: None,
             }),
             Some(ItemRow {
                 id: tile,
                 item_type: &self.item_type,
                 fields: &self.fields,
+                menu: None,
             }),
             WriteStage::Row,
         )

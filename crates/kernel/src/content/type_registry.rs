@@ -359,16 +359,19 @@ fn json_shape(value: &serde_json::Value) -> &'static str {
     }
 }
 
-/// The field definitions a `settings` object's `fields` list holds, those
-/// that parse.
-pub(crate) fn fields_of(settings: &serde_json::Value) -> Vec<FieldDefinition> {
-    settings
+/// The field definitions a type's stored or imported `settings` hold, as the
+/// kernel reads them: an entry that does not parse is skipped, and a tile's
+/// settings are marked as shared (`tile_kind::share_settings`).
+pub(crate) fn definitions_of(settings: &serde_json::Value) -> Vec<FieldDefinition> {
+    let mut fields: Vec<FieldDefinition> = settings
         .get("fields")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(|d| serde_json::from_value(d.clone()).ok())
-        .collect()
+        .collect();
+    crate::content::tile_kind::share_settings(settings, &mut fields);
+    fields
 }
 
 /// Refuse `settings` whose rules across fields or title constraints a type
@@ -682,7 +685,7 @@ impl ContentTypeRegistry {
         let settings = serde_json::Value::Object(settings);
         // The merged type still holds its rules: a field an administrator
         // made hidden cannot meet a rule the plugin now requires it by.
-        if let Some(problem) = rules::type_problem(&fields_of(&settings), &settings) {
+        if let Some(problem) = rules::type_problem(&definitions_of(&settings), &settings) {
             let Some(site) = site else {
                 anyhow::bail!("{problem}");
             };
@@ -754,6 +757,7 @@ impl ContentTypeRegistry {
                         settings.remove(declared::KEY);
                     }
                 }
+                crate::content::tile_kind::share_settings(settings, &mut fields);
                 fields
             }
             Err(e) => {
@@ -1214,7 +1218,7 @@ impl ContentTypeRegistry {
         description: Option<&str>,
         settings: serde_json::Value,
     ) -> Result<(), CreateContentTypeError> {
-        refuse_invalid_rules(&fields_of(&settings), &settings)?;
+        refuse_invalid_rules(&definitions_of(&settings), &settings)?;
         let input = Self::core_type_input(
             machine_name,
             label,
@@ -1254,7 +1258,7 @@ impl ContentTypeRegistry {
         description: Option<&str>,
         settings: serde_json::Value,
     ) -> Result<()> {
-        refuse_invalid_rules(&fields_of(&settings), &settings)?;
+        refuse_invalid_rules(&definitions_of(&settings), &settings)?;
         // Held from the write to the cache update; see `writes`.
         let _write = self.inner.writes.lock().await;
         // A type keeps its kind: replacing its definition never changes it, so
@@ -1487,8 +1491,14 @@ impl ContentTypeRegistry {
         type_name: &str,
         def: &ContentTypeDefinition,
     ) -> Result<()> {
+        // What a field is because of its kind is read each time, and no choice
+        // of the site's: stored, it would be one, in the next export too.
+        let mut fields = def.fields.clone();
+        fields
+            .iter_mut()
+            .for_each(crate::content::translation::forget_shared_by_kind);
         let patch = serde_json::json!({
-            "fields": serde_json::to_value(&def.fields).context("serialize fields")?,
+            "fields": serde_json::to_value(&fields).context("serialize fields")?,
         });
 
         let mut tx = self

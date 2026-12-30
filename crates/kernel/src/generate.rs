@@ -372,6 +372,14 @@ pub async fn generate(
     if admin_password.chars().count() < 12 {
         bail!("--admin-password must be at least 12 characters");
     }
+    // All of them go in one menu, which holds no more.
+    if i64::try_from(options.menu_links).unwrap_or(i64::MAX) > crate::content::menu_tree::MAX_LINKS
+    {
+        bail!(
+            "--menu-links must be at most {}, the most links a menu holds",
+            crate::content::menu_tree::MAX_LINKS
+        );
+    }
     let wanted = serde_json::to_value(options)?;
     if already_generated(pool, &wanted).await? {
         return Ok(GenerateReport {
@@ -388,6 +396,28 @@ pub async fn generate(
             "the `blog` item type is missing: install and enable the trovato_blog plugin \
              (`trovato plugin install trovato_blog && trovato plugin enable trovato_blog`)"
         );
+    }
+    if options.menu_links > 0 {
+        // Every site has the menu; one whose setup has not run has no record.
+        sqlx::query(
+            "INSERT INTO menu (tenant_id, name, label) VALUES ($1, 'main', 'Main menu') \
+             ON CONFLICT (tenant_id, name) DO NOTHING",
+        )
+        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
+        .execute(pool)
+        .await
+        .context("making the main menu")?;
+        // The menu takes them all, as deep as they go, or nothing is written;
+        // each batch checks again under the lock.
+        let mut tx = pool.begin().await?;
+        hold_for_links(
+            &mut tx,
+            "main",
+            i64::try_from(options.menu_links)?,
+            options.menu_links,
+        )
+        .await?;
+        tx.commit().await?;
     }
     if options.tiles > 0 {
         let tile_types: i64 = sqlx::query_scalar(
@@ -573,6 +603,7 @@ pub async fn generate(
         &progress,
         item_sql,
         vec![now],
+        None,
     )
     .await
     .context("writing items")?;
@@ -640,6 +671,7 @@ pub async fn generate(
             &progress,
             comment_sql,
             vec![now, i64::try_from(items)?, i64::try_from(comments)?],
+            None,
         )
         .await
         .context("writing comments")?;
@@ -674,6 +706,7 @@ pub async fn generate(
             &progress,
             media_sql(seed, options.users, &words),
             vec![now],
+            None,
         )
         .await
         .context("writing media items")?;
@@ -695,6 +728,7 @@ pub async fn generate(
             &progress,
             tiles_sql(seed, options.users, &words),
             vec![now],
+            None,
         )
         .await
         .context("writing tile items")?;
@@ -707,15 +741,6 @@ pub async fn generate(
 
     if options.menu_links > 0 {
         let started = Instant::now();
-        // Every site has the menu; one whose setup has not run has no record.
-        sqlx::query(
-            "INSERT INTO menu (tenant_id, name, label) VALUES ($1, 'main', 'Main menu') \
-             ON CONFLICT (tenant_id, name) DO NOTHING",
-        )
-        .bind(crate::models::tenant::DEFAULT_TENANT_ID)
-        .execute(pool)
-        .await
-        .context("making the main menu")?;
         run_batches(
             pool,
             "menu links",
@@ -724,6 +749,7 @@ pub async fn generate(
             &progress,
             menu_links_sql(options, &words),
             vec![now],
+            Some("main"),
         )
         .await
         .context("writing menu links")?;
@@ -809,6 +835,9 @@ async fn write_row_effects(
                     id: *id,
                     item_type,
                     fields,
+                    // Not judged as a menu link: the batches wrote a tree two
+                    // deep, of no more links than a menu holds, under the lock.
+                    menu: None,
                 }),
                 crate::content::item_write::WriteStage::Row,
             )
@@ -940,6 +969,33 @@ fn segment_sql(n: &str) -> String {
     sql
 }
 
+/// Lock `menu` of the site written now, as every writer of links does, and
+/// check that it takes `adding` links more, of the tree `menu_links_sql`
+/// writes for `total`: two levels deep, or one for a single link. Under the
+/// lock, so no other write fills the menu meanwhile.
+async fn hold_for_links(
+    conn: &mut sqlx::PgConnection,
+    menu: &str,
+    adding: i64,
+    total: u64,
+) -> Result<()> {
+    use crate::content::menu_tree::{DEPTH_LIMIT, MAX_LINKS, count_links, locked_menus};
+    let held = locked_menus(conn, &[menu]).await?;
+    let max_depth = held.first().map_or(1, |(_, depth)| *depth);
+    let depth = if total > 1 { 2 } else { 1 };
+    if max_depth.clamp(1, DEPTH_LIMIT) < depth {
+        bail!("the menu {menu} is {max_depth} level deep, and the links generated are {depth}");
+    }
+    let have = count_links(conn, crate::tenant_scope::write_tenant(), menu).await?;
+    if have + adding > MAX_LINKS {
+        bail!(
+            "the menu {menu} holds {have} links, and {adding} more would be more than {MAX_LINKS}, \
+             the most a menu holds"
+        );
+    }
+    Ok(())
+}
+
 /// Run `sql` for every batch of `1..=total`, `options.parallel` statements at
 /// a time. The statement's parameters are the batch's first row number, then
 /// `extra` in order, then the batch's last row number.
@@ -951,6 +1007,7 @@ async fn run_batches(
     progress: &(impl Fn(&str) + Send + Sync),
     sql: String,
     extra: Vec<i64>,
+    menu: Option<&'static str>,
 ) -> Result<()> {
     // No larger than the work, so the row numbers cannot overflow.
     let batch = options.batch.clamp(1, total.max(1));
@@ -980,7 +1037,20 @@ async fn run_batches(
                 for value in extra.iter() {
                     query = query.bind(*value);
                 }
-                query.bind(i64::try_from(hi)?).execute(&pool).await?;
+                let query = query.bind(i64::try_from(hi)?);
+                match menu {
+                    // A batch of menu links locks its menu first, as every
+                    // writer of links does (`content::menu_tree`).
+                    Some(menu) => {
+                        let mut tx = pool.begin().await?;
+                        hold_for_links(&mut tx, menu, i64::try_from(hi - lo + 1)?, total).await?;
+                        query.execute(&mut *tx).await?;
+                        tx.commit().await?;
+                    }
+                    None => {
+                        query.execute(&pool).await?;
+                    }
+                }
                 done.fetch_add(hi - lo + 1, Ordering::Relaxed);
             }
         });

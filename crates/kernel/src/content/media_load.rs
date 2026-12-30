@@ -20,9 +20,11 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
+use trovato_sdk::types::FieldDefinition;
 use uuid::Uuid;
 
 use super::item_service::ItemService;
+use super::translation;
 use crate::access::ViewerFacts;
 use crate::content::kind::{MEDIA_CODE, TRANSLATION_CODE};
 use crate::models::stage::LIVE_STAGE_ID;
@@ -37,16 +39,20 @@ const TRANSCRIPT: &str = "transcript";
 pub(crate) struct PageMedia {
     /// The stages the page reads, none for Live alone.
     pub stages: Vec<Uuid>,
+    /// The language its media are read in, `None` for their own words.
+    pub language: Option<String>,
     /// Every media item looked for so far, those the viewer may not see too: a
     /// part of the page that names one again does not look again.
     asked: HashSet<Uuid>,
 }
 
 impl PageMedia {
-    /// A page reading `stages`.
-    pub fn on(stages: &[Uuid]) -> Self {
+    /// A page reading `stages`, in `language` where translations are shown
+    /// ([`crate::routes::gather::query_language`]).
+    pub fn on(stages: &[Uuid], language: Option<String>) -> Self {
         Self {
             stages: stages.to_vec(),
+            language,
             asked: HashSet::new(),
         }
     }
@@ -77,9 +83,14 @@ impl PageMedia {
         let storage = state.files().storage();
         match state
             .items()
-            .media_for_rows(&ids, rows, &self.stages, viewer, |uri| {
-                storage.public_url(uri)
-            })
+            .media_for_rows(
+                &ids,
+                rows,
+                &self.stages,
+                viewer,
+                self.language.as_deref(),
+                |uri| storage.public_url(uri),
+            )
             .await
         {
             Ok(media) => files.extend(media),
@@ -109,9 +120,30 @@ struct MediaRow {
     filesize: Option<i64>,
     width: Option<i32>,
     height: Option<i32>,
+    /// The title and the words of its translation into the page's language.
+    #[sqlx(default)]
+    words_title: Option<String>,
+    #[sqlx(default)]
+    words: Option<Value>,
 }
 
 impl MediaRow {
+    /// Put its translation over it: its name, its alternative text and its
+    /// transcript.
+    fn translate(&mut self, definitions: &[FieldDefinition]) {
+        if let Some(title) = self.words_title.take() {
+            translation::overlay_title(&mut self.title, &title);
+        }
+        if let Some(words) = self.words.take() {
+            crate::content::media::overlay_alt(&mut self.alt, &words, definitions);
+            let mut said = json!({});
+            translation::overlay_words(&mut said, &words, definitions);
+            if let Some(transcript) = said.get_mut(TRANSCRIPT).filter(|t| !t.is_null()) {
+                self.transcript = Some(transcript.take());
+            }
+        }
+    }
+
     /// The media item as a look and a template read it, `None` when it has
     /// nothing to show: its file is gone, or it has no address.
     ///
@@ -159,8 +191,10 @@ impl MediaRow {
 /// stages, which `$7` then holds: a media item is read as its open revision
 /// there, when it has one. A use counts on the stage the file waits on, else on
 /// the stage of the item that has it, as the file route counts it: an item's
-/// version in a stage does not open a Live file. Constant SQL.
-fn media_sql(staged: bool) -> String {
+/// version in a stage does not open a Live file. `translated` when the page is
+/// in a language with translations, the last parameter: the published words of
+/// each media item in it are read beside it. Constant SQL.
+fn media_sql(staged: bool, translated: bool) -> String {
     let live = LIVE_STAGE_ID;
     let (version, title, status, fields, file_stage) = if staged {
         (
@@ -178,10 +212,21 @@ fn media_sql(staged: bool) -> String {
     } else {
         (String::new(), "i.title", "i.status", "i.fields", "")
     };
+    let (words, translation) = if translated {
+        let language = if staged { "$8" } else { "$7" };
+        (
+            ", w.title AS words_title, w.fields AS words",
+            format!(
+                " LEFT JOIN item_translation w ON w.item_id = m.id AND w.language = {language}"
+            ),
+        )
+    } else {
+        ("", String::new())
+    };
     format!(
         "SELECT m.id, m.title, m.item_type, m.source, m.source_field, m.held, {alt} AS alt, \
          NULLIF(m.fields -> '{TRANSCRIPT}', 'null'::jsonb) AS transcript, \
-         f.id AS file_id, f.uri, f.filename, f.filemime, f.filesize, f.width, f.height \
+         f.id AS file_id, f.uri, f.filename, f.filemime, f.filesize, f.width, f.height{words} \
          FROM (SELECT i.id, i.tenant_id, i.author_id, i.stage_id, i.type AS item_type, \
                  {title} AS title, {status} AS status, {fields} AS fields, \
                  t.settings #>> '{{media,source}}' AS source, \
@@ -191,7 +236,7 @@ fn media_sql(staged: bool) -> String {
                WHERE i.id = ANY($1) AND i.kind = {MEDIA_CODE} AND i.tenant_id = $3) m \
          LEFT JOIN file_managed f ON f.id = (CASE \
                WHEN {named} ~ '^[0-9a-f]{{32}}$' THEN {named}::uuid END) \
-           AND f.tenant_id = m.tenant_id AND (f.media_stage_id IS NULL{file_stage}) \
+           AND f.tenant_id = m.tenant_id AND (f.media_stage_id IS NULL{file_stage}){translation} \
          WHERE $4 OR ($6 AND f.id IS NOT NULL) OR m.author_id = $5 OR ({shown} AND EXISTS ( \
                SELECT 1 FROM item_reference r JOIN item s ON s.id = r.source_id \
                WHERE r.target_id = m.id AND (r.source_id = ANY($2) \
@@ -211,8 +256,9 @@ impl ItemService {
     /// The media items `ids` name that `viewer` may see on the items `rows`,
     /// each as `MediaRow::entry` gives it, by its id. `rows` are items the
     /// caller already decided the viewer may view; `stages` the stages the
-    /// request reads, Live among them or not. One statement, and none when
-    /// `ids` is empty.
+    /// request reads, Live among them or not. With a `language`, each has the
+    /// name, the alternative text and the transcript of its published
+    /// translation. One statement, and none when `ids` is empty.
     ///
     /// An id that names no media item of the site, or one the viewer may not
     /// see here, is left out. Every id asked for tags the page, those left out
@@ -228,6 +274,7 @@ impl ItemService {
         rows: &[Uuid],
         stages: &[Uuid],
         viewer: &UserContext,
+        language: Option<&str>,
         public_url: impl Fn(&str) -> String,
     ) -> Result<HashMap<Uuid, Value>> {
         let ids: Vec<Uuid> = {
@@ -247,7 +294,8 @@ impl ItemService {
             .filter(|stage| *stage != LIVE_STAGE_ID)
             .collect();
         // Constant SQL ([`media_sql`]): every value is bound.
-        let query = sqlx::query_as::<_, MediaRow>(AssertSqlSafe(media_sql(!stages.is_empty())))
+        let sql = media_sql(!stages.is_empty(), language.is_some());
+        let query = sqlx::query_as::<_, MediaRow>(AssertSqlSafe(sql))
             .bind(&ids)
             .bind(rows)
             .bind(crate::tenant_scope::write_tenant())
@@ -259,10 +307,17 @@ impl ItemService {
         } else {
             query.bind(stages)
         };
+        let query = match language {
+            Some(language) => query.bind(language),
+            None => query,
+        };
         let mut found = query
             .fetch_all(&self.inner.pool)
             .await
             .context("failed to read the media a page shows")?;
+        for row in &mut found {
+            row.translate(&self.field_definitions(&row.item_type));
+        }
         self.drop_hidden_fields(&mut found, viewer).await;
         Ok(found
             .into_iter()
@@ -329,6 +384,8 @@ mod tests {
             filesize: None,
             width: None,
             height: None,
+            words_title: None,
+            words: None,
         }
     }
 
@@ -349,9 +406,60 @@ mod tests {
     /// A reader of Live alone runs the statement that knows no stage.
     #[test]
     fn only_a_stage_reader_reads_stage_revisions() {
-        assert!(!media_sql(false).contains("stage_item_revision"));
-        assert!(!media_sql(false).contains("$7"));
-        assert!(media_sql(true).contains("stage_item_revision"));
-        assert!(!media_sql(true).contains("f.media_id"));
+        assert!(!media_sql(false, false).contains("stage_item_revision"));
+        assert!(!media_sql(false, false).contains("$7"));
+        assert!(media_sql(true, false).contains("stage_item_revision"));
+        assert!(!media_sql(true, false).contains("f.media_id"));
+    }
+
+    /// A page in the site's own language runs the statement that knows no
+    /// translation.
+    #[test]
+    fn only_a_translated_page_reads_translations() {
+        assert!(!media_sql(false, false).contains("item_translation"));
+        assert!(!media_sql(true, false).contains("$8"));
+        assert!(media_sql(false, true).contains("w.language = $7"));
+        assert!(media_sql(true, true).contains("w.language = $8"));
+    }
+
+    /// A translation's words are over the item's, and those it lacks, or has
+    /// empty, or has of a field that is the same in every language, are not.
+    #[test]
+    fn a_translation_is_read_over_the_media_item() {
+        let field = |name: &str, settings: Value| -> FieldDefinition {
+            serde_json::from_value(json!({ "field_name": name, "label": name,
+                "field_type": "TextLong", "settings": settings }))
+            .unwrap()
+        };
+        let fields = [field("alt", json!({})), field(TRANSCRIPT, json!({}))];
+        let said = |words: Value, definitions: &[FieldDefinition]| {
+            let mut row = MediaRow {
+                alt: Some("A barn".into()),
+                transcript: Some(json!("Hello")),
+                words_title: Some("Il fienile".into()),
+                words: Some(words),
+                ..row(json!({}))
+            };
+            row.translate(definitions);
+            (row.title, row.alt.unwrap(), row.transcript.unwrap())
+        };
+        assert_eq!(
+            said(
+                json!({ "alt": { "value": "Un fienile" }, "transcript": "Ciao" }),
+                &fields
+            ),
+            ("Il fienile".into(), "Un fienile".into(), json!("Ciao"))
+        );
+        assert_eq!(
+            said(json!({ "alt": " " }), &fields),
+            ("Il fienile".into(), "A barn".into(), json!("Hello"))
+        );
+        // A decorative picture is so in every language.
+        let mut decorative = Some(String::new());
+        let words = json!({ "alt": "Un fienile" });
+        crate::content::media::overlay_alt(&mut decorative, &words, &fields);
+        assert_eq!(decorative.as_deref(), Some(""));
+        let shared = [field("alt", json!({ "translatable": false }))];
+        assert_eq!(said(json!({ "alt": "Un fienile" }), &shared).1, "A barn");
     }
 }

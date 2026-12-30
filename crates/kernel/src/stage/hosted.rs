@@ -308,6 +308,7 @@ pub(crate) async fn restore_rows(
                 id,
                 item_type,
                 fields: &fields,
+                menu: None,
             };
             crate::content::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None)
                 .await?;
@@ -477,6 +478,7 @@ pub(crate) async fn restore(
                 id,
                 item_type: original_type,
                 fields,
+                menu: None,
             },
             &refs.ids,
             &refs.uris,
