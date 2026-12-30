@@ -1882,6 +1882,8 @@ impl ItemService {
                     None,
                 )
                 .await?;
+                // Its parent read, and its menu not yet locked.
+                crate::content::item_checks::test_hooks::after_first_check().await;
             }
         }
         Self::gate_status(input.status)?;
@@ -3613,6 +3615,7 @@ impl ItemService {
                 id,
                 item_type: &held.item_type,
                 fields: &fields,
+                menu: None,
             };
             super::media::adopt_files(conn, row, &refs.ids, &refs.uris, None, None).await?;
         }
@@ -5114,6 +5117,7 @@ impl ItemService {
             locked.as_ref(),
             Some(self.adoption(media.as_ref())),
             expected,
+            link,
         )
         .await?;
 
