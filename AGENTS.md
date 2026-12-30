@@ -81,7 +81,7 @@ CI opens every admin page of a pull request that changes no stylesheet in two
 modes, light and right to left; `main` adds dark and 320 px wide. Before pushing a
 change to an admin page, run the mode it could break, with the site of
 [docs/admin/accessibility.md](docs/admin/accessibility.md#what-checks-it):
-`npx playwright test --project=narrow specs/axe.spec.mjs` in `tests/admin-a11y/`.
+`npx playwright test --project=narrow axe` in `tests/admin-a11y/`.
 
 A handler that changes site data (any `post`, `put`, `patch` or `delete`
 route outside `/api/`) makes its change through `tools::invoke`, even when the

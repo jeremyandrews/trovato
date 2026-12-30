@@ -115,16 +115,16 @@ jobs:
   # costliest groups of jobs (111 and 143 of a full run's 552 job minutes, run
   # 52307350749), of the Test shards' second pass (another 55), whether the
   # Cluster job needs the release image built, and the modes of the Admin
-  # accessibility checks (B575ce). The one place that decides: the
-  # rule, its reasons and its tests are crates/ci-tools/src/changed_jobs.rs, and
+  # accessibility checks (B575ce). The one place that decides: the rule, its
+  # reasons and its tests are crates/ci-tools/src/changed_jobs.rs, and
   # docs/testing-ci.md, "What a pull request may skip", has the evidence. A list
   # of files that cannot be read or is cut short runs everything. Coverage and
   # the release image are skipped only on `false`, and the theme checks leave a
   # theme out only on `none` or a list of themes, from a job that succeeded, so if this one fails, or is skipped, as on every event but a pull
   # request, nothing is skipped for it: the administration too is then checked
-  # in every mode. `second_pass` is here for the job
-  # summary: a Test shard works the same answer out for itself, so that no
-  # shard waits for this job to find a runner (scripts/ci-test-passes.sh).
+  # in every mode. `second_pass` is here for the job summary: a Test shard works
+  # the same answer out for itself, so that no shard waits for this job to find
+  # a runner (scripts/ci-test-passes.sh).
   changes:
     name: Which checks this change needs
     if: github.event_name == 'pull_request'
@@ -2205,9 +2205,9 @@ jobs:
   # checks and accessibility-tree snapshots. A pull request that changes no
   # stylesheet and nothing these jobs run on checks every page in two of the
   # modes, light and right to left, and leaves the others to `main` (B575ce;
-  # crates/ci-tools/src/changed_jobs.rs, docs/testing-ci.md). A fresh site is generated for it
-  # (tests/admin-a11y/scripts/seed-site.sh); docs/admin/accessibility.md says
-  # how to run the same locally. The checks run in parts, each with a
+  # crates/ci-tools/src/changed_jobs.rs, docs/testing-ci.md). A fresh site is
+  # generated for it (tests/admin-a11y/scripts/seed-site.sh);
+  # docs/admin/accessibility.md says how to run the same locally. The checks run in parts, each with a
   # database, Redis and server of its own, since the right-to-left mode
   # changes the administrator's language for every page the server serves
   # them. `a11y-kernel` below builds the kernel and the plugins once,
@@ -2378,8 +2378,8 @@ jobs:
   # them they ran each test of the modes this run was to check once. The modes
   # are worked out here again from the `changes` job's answer, and the list of
   # tests is read here afresh, not from the parts; the summary names the modes
-  # checked and those left to `main`. It runs even when the run is cancelled, and is
-  # red then: a skipped job counts as passed where a check is required.
+  # checked and those left to `main`. It runs even when the run is cancelled,
+  # and is red then: a skipped job counts as passed where a check is required.
   admin-a11y-all:
     name: Admin accessibility
     needs: [changes, admin-a11y-modes, a11y-kernel, admin-a11y]

@@ -1409,7 +1409,12 @@ mod tests {
             .expect("the job after them")];
         let run = files_run(&root, jobs, &[]);
         assert!(run.len() >= 5, "{run:?}");
-        let missing: Vec<&String> = run.iter().filter(|f| !checks_every_mode(f)).collect();
+        // A compiled plugin is what a build wrote: there on one machine and not on
+        // the next.
+        let missing: Vec<&String> = run
+            .iter()
+            .filter(|f| !f.ends_with(".wasm") && !checks_every_mode(f))
+            .collect();
         assert!(missing.is_empty(), "not on the list: {missing:?}");
     }
 
