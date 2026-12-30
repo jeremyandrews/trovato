@@ -244,13 +244,33 @@ impl TileService {
         self.active_under("").await
     }
 
-    /// [`Self::active`], with those drawn under `theme` alone: the one
-    /// statement a page's tiles cost ([`Self::render_regions`]).
+    /// [`Self::active`], with those drawn under `theme` alone, in their own
+    /// words.
     pub async fn active_under(&self, theme: &str) -> Result<Vec<Tile>> {
         Tile::list_active_under(&self.db, theme, crate::models::stage::LIVE_STAGE_ID).await
     }
 
-    /// Render the visible ones of `tiles` ([`Self::active`]) in every region
+    /// The tiles of a page of `state`'s site under `theme`, in `language`:
+    /// [`Self::active_under`], with the published words of each in a language
+    /// that shows translations ([`crate::routes::gather::query_language`]). One
+    /// statement in either case.
+    pub async fn of_page(
+        &self,
+        state: &AppState,
+        theme: &str,
+        language: &str,
+    ) -> Result<Vec<Tile>> {
+        let Some(language) = crate::routes::gather::query_language(state, language) else {
+            return self.active_under(theme).await;
+        };
+        let live = crate::models::stage::LIVE_STAGE_ID;
+        let tiles = Tile::list_active_translated(&self.db, theme, live, &language).await?;
+        let types = state.content_types();
+        let fields = |name: &str| types.get(name).map(|own| own.fields).unwrap_or_default();
+        Ok(tiles.into_iter().map(|t| t.into_tile(fields)).collect())
+    }
+
+    /// Render the visible ones of `tiles` ([`Self::of_page`]) in every region
     /// of `regions` as HTML, keyed by region machine name; one that `drawn`
     /// holds is taken from there ([`PageTiles`]).
     ///
@@ -303,7 +323,7 @@ impl TileService {
     /// [`Self::render_regions`] does, with each tile's words in the page's
     /// language, by weight and then the tile's own title, whatever the page's
     /// language. No page is drawn from here: a page's tiles are read in one
-    /// statement and in their own words, as they always were.
+    /// statement ([`Self::of_page`]).
     ///
     /// Two statements whatever the number of placements: the placements of the
     /// regions, then the tiles of those whose conditions hold, each with its
