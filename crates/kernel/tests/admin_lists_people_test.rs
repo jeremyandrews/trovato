@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! The listing pattern on the people, comments, files and media listings.
+//! The listing pattern on the people, comments, files and media listings; the
+//! media library pages by cursor, so it is checked for its filter and pager.
 //!
 //! Each listing takes a text filter `q` (with its own selects), sorts by its
 //! columns from a fixed list, pages with links that keep the filter, says how
@@ -526,56 +527,166 @@ fn files_filter_sort_page_and_empty_states() {
     });
 }
 
+/// A media item of `item_type`, created `at`, gone when the test ends.
+async fn media_item(
+    app: &'static TestApp,
+    author: Uuid,
+    item_type: &str,
+    title: &str,
+    at: i64,
+) -> Uuid {
+    let item = trovato_kernel::models::Item::create(
+        &app.db,
+        trovato_kernel::models::CreateItem {
+            item_type: item_type.to_string(),
+            title: title.to_string(),
+            author_id: author,
+            status: Some(0),
+            promote: Some(0),
+            sticky: Some(0),
+            fields: Some(serde_json::json!({})),
+            stage_id: None,
+            language: None,
+            log: None,
+        },
+    )
+    .await
+    .unwrap();
+    let id = item.id;
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in [
+            "UPDATE item SET current_revision_id = NULL WHERE id = $1",
+            "DELETE FROM item_revision WHERE item_id = $1",
+            "DELETE FROM item WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&pool).await;
+        }
+    });
+    sqlx::query("UPDATE item SET created = $2, changed = $2 WHERE id = $1")
+        .bind(id)
+        .bind(at)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    id
+}
+
+/// The media items a library page lists, in order: each name carries `row-<id>`.
+fn media_rows(html: &str) -> Vec<Uuid> {
+    html.split("id=\"row-")
+        .skip(1)
+        .map(|rest| Uuid::parse_str(&rest[..36]).unwrap())
+        .collect()
+}
+
+/// The types of `ids`, each once.
+async fn types_of(app: &TestApp, ids: &[Uuid]) -> Vec<String> {
+    sqlx::query_scalar("SELECT DISTINCT type FROM item WHERE id = ANY($1) ORDER BY type")
+        .bind(ids)
+        .fetch_all(&app.db)
+        .await
+        .unwrap()
+}
+
+/// The library's "next" link, as a browser reads it.
+fn next_link(html: &str) -> Option<String> {
+    let at = html.find("rel=\"next\"")?;
+    let tag = &html[html[..at].rfind("<a ").unwrap()..];
+    let tag = &tag[..tag.find('>').unwrap()];
+    let href = tag.split("href=\"").nth(1).unwrap();
+    Some(href[..href.find('"').unwrap()].to_string())
+}
+
+/// The media library at `/admin/content/media`: the type filter lists that type
+/// alone, a filter that matches nothing says so and links to the whole list,
+/// and "next" keeps the filter and leads past the rows of the first page. The
+/// library has no name search, total or page numbers: it pages by cursor.
 #[test]
 fn media_filter_count_page_and_empty_states() {
     run_test(async {
+        // This test makes the newest media on the shared site, and another
+        // copy of it (another process on this database) deleting its own
+        // newest rows mid request would take one from this page. One copy
+        // at a time owns the head of the list.
+        static NEWEST_MEDIA: common::SiteLock = common::SiteLock::new("newest_media");
         let app = shared_app().await;
+        NEWEST_MEDIA.hold().await;
+        // The type select offers the site's media types: the media plugin's.
+        common::ensure_plugin_tables(app, "trovato_media");
+        app.state.content_types().reload_from_db().await.unwrap();
         let (cookies, admin_id) = admin(app).await;
         let tag = tag();
-        forget_files(app, &tag);
-        let now = chrono::Utc::now().timestamp();
-        let picture = format!("{tag}-picture.png");
-        let paper = format!("{tag}-paper.pdf");
-        file(app, admin_id, &picture, "image/png", 10, 1, now).await;
-        file(app, admin_id, &paper, "application/pdf", 10, 1, now).await;
+        // Newer than any other test's media, so they lead the first page.
+        let future = chrono::Utc::now().timestamp() + 3_000_000;
+        let picture = media_item(app, admin_id, "image", &format!("{tag} picture"), future).await;
+        let paper = media_item(app, admin_id, "document", &format!("{tag} paper"), future).await;
 
-        let (status, html) = get(app, &cookies, &format!("/admin/media?q={picture}")).await;
+        let (status, html) = get(app, &cookies, "/admin/content/media?type=document").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(html.contains(&picture) && !html.contains(&paper));
-        assert!(html.contains("1 result"));
-        let (_, html) = get(
-            app,
-            &cookies,
-            &format!("/admin/media?q={tag}&type=document"),
-        )
-        .await;
-        assert!(
-            html.contains(&paper) && !html.contains(&picture),
-            "the type select still filters"
+        let rows = media_rows(&html);
+        assert!(rows.contains(&paper) && !rows.contains(&picture));
+        assert_eq!(
+            types_of(app, &rows).await,
+            ["document"],
+            "the type filter lists that type alone"
         );
 
-        let (_, html) = get(
+        let (status, html) = get(
             app,
             &cookies,
-            &format!("/admin/media?q=none-{tag}&type=all"),
+            &format!("/admin/content/media?type=none{tag}"),
         )
         .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(media_rows(&html).is_empty());
         assert!(html.contains("No media matches this filter."));
-        assert!(html.contains(r#"href="/admin/media""#));
-
-        many_files(app, admin_id, &tag, now).await;
-        let (_, html) = get(app, &cookies, &format!("/admin/media?q={tag}&type=image")).await;
-        assert!(html.contains("52 results, page 1 of 2"));
+        // The empty state's own link, not one of the navigation's.
+        let empty = &html[html
+            .find("<div class=\"empty-state\">")
+            .expect("an empty state")..];
+        let empty = &empty[..empty.find("</div>").unwrap()];
+        let clear = empty
+            .split("href=\"")
+            .nth(1)
+            .map(|href| href[..href.find('"').unwrap()].replace("&#x2F;", "/"))
+            .expect("the empty state links to the list without the filter");
+        assert_eq!(clear, "/admin/content/media");
+        let (status, html) = get(app, &cookies, &clear).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = media_rows(&html);
         assert!(
-            html.contains(&format!("/admin/media?q={tag}&type=image&page=2")),
-            "the pager keeps the filter"
+            rows.contains(&paper) && rows.contains(&picture),
+            "the link clears the filter"
         );
-        let (_, html) = get(
-            app,
-            &cookies,
-            &format!("/admin/media?q={tag}&type=image&page=2"),
-        )
-        .await;
-        assert!(html.contains("52 results, page 2 of 2"));
+
+        for n in 1..=51 {
+            media_item(
+                app,
+                admin_id,
+                "image",
+                &format!("{tag} many {n}"),
+                future - n,
+            )
+            .await;
+        }
+        let (_, html) = get(app, &cookies, "/admin/content/media?type=image").await;
+        let first = media_rows(&html);
+        assert_eq!(first.len(), 50, "a page holds 50");
+        assert!(first.contains(&picture));
+        let next = next_link(&html).expect("a second page");
+        assert!(
+            next.starts_with("/admin/content/media?type=image&after="),
+            "the pager keeps the filter: {next}"
+        );
+        let (status, html) = get(app, &cookies, &next).await;
+        assert_eq!(status, StatusCode::OK);
+        let second = media_rows(&html);
+        assert!(!second.is_empty(), "the second page lists media");
+        assert!(
+            second.iter().all(|id| !first.contains(id)),
+            "the second page lists no row of the first"
+        );
+        assert_eq!(types_of(app, &second).await, ["image"]);
     });
 }

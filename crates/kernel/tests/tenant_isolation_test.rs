@@ -19,6 +19,10 @@ mod common;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use common::shared_type::{
+    SharedAcrossProcesses, SharedContentType, TRY_ADVISORY_ALONE, TRY_ADVISORY_SHARED,
+    advisory_session, ask_until_locked, ended_a_deadlock,
+};
 use common::{TestApp, defer_cleanup, extract_cookies, run_test};
 use serde_json::json;
 use trovato_kernel::middleware::TenantResolution;
@@ -34,7 +38,6 @@ use uuid::Uuid;
 const NETWORK_HOST: &str = "network.tenant-isolation-test.invalid";
 const BASE_DOMAIN: &str = "tenant-isolation-test.invalid";
 const ITEM_TYPE: &str = "tenant_isolation_test";
-const TYPE_SEED_LOCK: i64 = 0x_B64D_0000_0001;
 /// 2100-01-01: newer than anything another test writes.
 const FUTURE: i64 = 4_102_444_800;
 const PASSWORD: &str = "test-password-123";
@@ -89,95 +92,22 @@ static CACHE_TURN: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 /// on the database and Redis (the flake gate's second lane) bumps the same
 /// cache generations, so a watching test waits for its readers too.
 static CACHE_READERS: SharedAcrossProcesses =
-    SharedAcrossProcesses::new("tenant_isolation_test:cache_turn");
+    SharedAcrossProcesses::with_advisory_key("tenant_isolation_test:cache_turn");
 
 /// The way into [`CACHE_READERS`] across processes. A watching test keeps it
 /// from the moment it asks, and a reader passes it, so readers of another copy
 /// that never all pause at once cannot keep the watching test out.
 const CACHE_GATE: &str = "tenant_isolation_test:cache_gate";
 
-/// The tests of this file that use the fixture type, in every copy of this
-/// binary on the database: the last one to finish removes it, so the suite
-/// leaves no type behind, and never while another copy's test still uses it.
-static TYPE_USERS: SharedAcrossProcesses =
-    SharedAcrossProcesses::new("tenant_isolation_test:fixture_type");
+/// The fixture item type of this file, in every copy of this binary on the
+/// database: the last test to finish removes it, so the suite leaves no type
+/// behind, and never while another copy's test still uses it.
+static FIXTURE_TYPE: SharedContentType =
+    SharedContentType::shared_type_named(ITEM_TYPE, "Tenant Isolation Test");
 
-/// A connection of its own, for a session advisory lock.
-async fn lock_session() -> sqlx::PgConnection {
-    use sqlx::Connection;
-    trovato_test_utils::env::load_dotenv();
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    sqlx::PgConnection::connect(&url)
-        .await
-        .expect("a connection to hold an advisory lock on")
-}
-
-const TRY_SHARED: &str = "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))";
-const TRY_ALONE: &str = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))";
-
-/// Take the advisory lock `key` on `session` with `try_lock`, asking again until
-/// it is free.
-///
-/// Not `pg_advisory_lock`, which waits inside a statement. A waiting statement
-/// is an open transaction, and an index build on `item` waits for those while
-/// it holds the table: a test that has this lock and wants the table alone
-/// (`triggers::begin_without_triggers`) would then wait for itself.
-async fn wait_for_lock(session: &mut sqlx::PgConnection, try_lock: &'static str, key: &str) {
-    while !sqlx::query_scalar::<_, bool>(try_lock)
-        .bind(key)
-        .fetch_one(&mut *session)
-        .await
-        .expect("ask for an advisory lock")
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
-
-/// A session advisory lock this process holds shared while any of its
-/// users runs, on one connection, so every copy of this binary on the
-/// database sees one holder per copy. A copy that needs the state alone takes
-/// the same key exclusively, and waits for every other copy's users.
-struct SharedAcrossProcesses {
-    key: &'static str,
-    held: tokio::sync::Mutex<(usize, Option<sqlx::PgConnection>)>,
-}
-
-impl SharedAcrossProcesses {
-    const fn new(key: &'static str) -> Self {
-        Self {
-            key,
-            held: tokio::sync::Mutex::const_new((0, None)),
-        }
-    }
-
-    /// Count one more user here, taking the shared lock for the first.
-    async fn join(&self) {
-        let mut held = self.held.lock().await;
-        if held.0 == 0 {
-            let mut session = lock_session().await;
-            wait_for_lock(&mut session, TRY_SHARED, self.key).await;
-            held.1 = Some(session);
-        }
-        held.0 += 1;
-    }
-
-    /// Count one user fewer; the last gives the shared lock back and is told
-    /// so (`true`).
-    async fn leave(&self) -> bool {
-        let mut held = self.held.lock().await;
-        held.0 -= 1;
-        if held.0 > 0 {
-            return false;
-        }
-        if let Some(mut session) = held.1.take() {
-            let _ = sqlx::query("SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))")
-                .bind(self.key)
-                .execute(&mut session)
-                .await;
-            let _ = sqlx::Connection::close(session).await;
-        }
-        true
-    }
+/// [`FIXTURE_TYPE`] for the length of the calling test.
+async fn ensure_item_type(app: &TestApp) {
+    FIXTURE_TYPE.use_type_until_cleanup(app).await;
 }
 
 /// A turn on [`CACHE_TURN`], held across processes until dropped.
@@ -194,10 +124,10 @@ impl Drop for CacheTurn {
         let exclusive = self.exclusive.take();
         common::shared_runtime_handle().spawn(async move {
             if reader {
-                CACHE_READERS.leave().await;
+                CACHE_READERS.leave_users().await;
             }
             if let Some(mut session) = exclusive {
-                for key in [CACHE_READERS.key, CACHE_GATE] {
+                for key in [CACHE_READERS.advisory_key(), CACHE_GATE] {
                     let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
                         .bind(key)
                         .execute(&mut session)
@@ -215,9 +145,9 @@ impl Drop for CacheTurn {
 /// reader that finishes needs.
 async fn cache_turn_read() -> CacheTurn {
     let read = CACHE_TURN.read().await;
-    let mut gate = lock_session().await;
-    wait_for_lock(&mut gate, TRY_SHARED, CACHE_GATE).await;
-    CACHE_READERS.join().await;
+    let mut gate = advisory_session().await;
+    ask_until_locked(&mut gate, TRY_ADVISORY_SHARED, CACHE_GATE).await;
+    CACHE_READERS.join_users().await;
     // Closing the session gives the gate back.
     let _ = sqlx::Connection::close(gate).await;
     CacheTurn {
@@ -231,93 +161,15 @@ async fn cache_turn_read() -> CacheTurn {
 /// every other copy's readers.
 async fn cache_turn_write() -> CacheTurn {
     let write = CACHE_TURN.write().await;
-    let mut session = lock_session().await;
-    for key in [CACHE_GATE, CACHE_READERS.key] {
-        wait_for_lock(&mut session, TRY_ALONE, key).await;
+    let mut session = advisory_session().await;
+    for key in [CACHE_GATE, CACHE_READERS.advisory_key()] {
+        ask_until_locked(&mut session, TRY_ADVISORY_ALONE, key).await;
     }
     CacheTurn {
         _read: None,
         _write: Some(write),
         exclusive: Some(session),
     }
-}
-
-/// Whether `e` is Postgres refusing a transaction to end a deadlock (40P01).
-fn is_deadlock(e: &sqlx::Error) -> bool {
-    e.as_database_error()
-        .and_then(|d| d.code())
-        .is_some_and(|code| code == "40P01")
-}
-
-/// One attempt at storing the fixture item type, under the seed lock.
-async fn seed_item_type_once(app: &TestApp) -> Result<(), sqlx::Error> {
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(TYPE_SEED_LOCK)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ($1, 'Tenant Isolation Test', 'Fixture type', true, 'Title', 'core', '{}'::jsonb) \
-         ON CONFLICT (type) DO NOTHING",
-    )
-    .bind(ITEM_TYPE)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
-}
-
-/// The fixture item type, for the length of the calling test. Register it
-/// before anything of the type is made: cleanups run last first, so it is
-/// removed after the test's items are.
-async fn ensure_item_type(app: &TestApp) {
-    TYPE_USERS.join().await;
-    let db = app.db.clone();
-    defer_cleanup(move || async move {
-        if !TYPE_USERS.leave().await {
-            return;
-        }
-        // The last here: remove the type unless another copy's test still
-        // holds it (then that copy's last one does).
-        let mut session = lock_session().await;
-        let alone: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))")
-                .bind(TYPE_USERS.key)
-                .fetch_one(&mut session)
-                .await
-                .unwrap_or(false);
-        if alone {
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(ITEM_TYPE)
-                .execute(&db)
-                .await;
-            let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-                .bind(TYPE_USERS.key)
-                .execute(&mut session)
-                .await;
-        }
-        let _ = sqlx::Connection::close(session).await;
-    });
-    // The insert's trigger takes `roles` rows, as any other item type write
-    // does, so another process's type write can deadlock with it; Postgres
-    // aborts one side, which is retried.
-    for attempt in 1.. {
-        match seed_item_type_once(app).await {
-            Ok(()) => break,
-            Err(e) if is_deadlock(&e) && attempt < 5 => continue,
-            Err(e) => panic!("seed item type: {e:?}"),
-        }
-    }
-    app.state
-        .content_types()
-        .replace(
-            ITEM_TYPE,
-            "Tenant Isolation Test",
-            Some("Fixture type"),
-            json!({ "fields": [] }),
-        )
-        .await
-        .ok();
 }
 
 async fn wait_for_route(app: &TestApp, hostname: &str, tenant: Uuid) {
@@ -10991,7 +10843,9 @@ const ROUTE_ROWS: &[(&str, &str)] = &[
     ("GET", "/admin/gather/{none}/edit"),
     ("POST", "/admin/gather/{none}/save"),
     ("GET", "/admin/mail"),
+    ("GET", "/admin/content/media"),
     ("GET", "/admin/media"),
+    ("GET", "/media"),
     ("GET", "/admin/people"),
     ("GET", "/admin/people/add"),
     ("GET", "/admin/people/overview"),
@@ -11857,7 +11711,7 @@ async fn ensure_scale_item_type(apps: &[&TestApp]) {
         .await;
         match seeded {
             Ok(_) => break,
-            Err(e) if is_deadlock(&e) && attempt < 5 => continue,
+            Err(e) if ended_a_deadlock(&e) && attempt < 5 => continue,
             Err(e) => panic!("seed the scale item type: {e:?}"),
         }
     }

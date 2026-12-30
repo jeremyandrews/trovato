@@ -46,7 +46,7 @@
             - /url: /admin/content/files
         - listitem:
           - link "Media":
-            - /url: /admin/media
+            - /url: /admin/content/media
     - listitem:
       - heading "Structure" [level=2]:
         - button "Structure"

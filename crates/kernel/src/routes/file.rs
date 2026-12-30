@@ -1,11 +1,11 @@
 //! File upload route handlers.
 
+use crate::routes::routing::{get, post};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use serde::Serialize;
 use tower_sessions::Session;

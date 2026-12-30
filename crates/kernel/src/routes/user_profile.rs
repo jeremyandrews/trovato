@@ -16,10 +16,10 @@
 //! it deliberately lets a viewer who may read profiles tell a blocked account
 //! from a missing one, which still answers `404`.
 
+use crate::routes::routing::get;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::get;
 use tower_sessions::Session;
 
 use crate::models::User;

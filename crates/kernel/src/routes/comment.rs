@@ -2187,7 +2187,7 @@ async fn permalink(
 
 /// The comment pages, served while `trovato_comments` is enabled.
 pub fn router() -> Router<AppState> {
-    use axum::routing::get;
+    use crate::routes::routing::{Erase as _, get};
     Router::new()
         .route("/comment/{id}", get(permalink))
         .route("/comment/reply/{item_id}", get(reply_to_item))
@@ -2195,8 +2195,14 @@ pub fn router() -> Router<AppState> {
             "/comment/reply/{item_id}/{parent_id}",
             get(reply_to_comment),
         )
-        .route("/comment/{id}/edit", get(edit_page).post(edit_submit))
-        .route("/comment/{id}/delete", get(delete_page).post(delete_submit))
+        .route(
+            "/comment/{id}/edit",
+            get(edit_page).post(edit_submit.erased()),
+        )
+        .route(
+            "/comment/{id}/delete",
+            get(delete_page).post(delete_submit.erased()),
+        )
 }
 
 // =============================================================================

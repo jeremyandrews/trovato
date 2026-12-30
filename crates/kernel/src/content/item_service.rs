@@ -91,10 +91,16 @@ struct SearchPluginJudge {
 
 #[async_trait::async_trait]
 impl crate::search::PluginJudge for SearchPluginJudge {
-    async fn judge(&self, rows: Vec<crate::search::RegionRow>) -> crate::search::PluginCorrection {
-        self.items
-            .search_plugin_correction(rows, &self.viewer)
-            .await
+    // Not an `async fn`: see `crate::shallow`.
+    fn judge<'life0, 'async_trait>(
+        &'life0 self,
+        rows: Vec<crate::search::RegionRow>,
+    ) -> crate::shallow::Shallow<'async_trait, crate::search::PluginCorrection>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.items.search_plugin_correction(rows, &self.viewer)
     }
 }
 
@@ -1460,7 +1466,7 @@ impl ItemService {
         self.dispatch_write_tap_for(
             Self::written(input),
             tap,
-            |_| Some(std::borrow::Cow::Borrowed(input)),
+            &|_| Some(std::borrow::Cow::Borrowed(input)),
             user,
         )
         .await
@@ -1512,7 +1518,7 @@ impl ItemService {
         self.dispatch_write_tap_for(
             written,
             tap,
-            |plugin| super::item_taps::payload_for(plugin, &kind, json),
+            &|plugin| super::item_taps::payload_for(plugin, &kind, json),
             user,
         )
         .await
@@ -1562,9 +1568,23 @@ impl ItemService {
         &self,
         written: Option<Uuid>,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
-        + Send
-        + Sync,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
+        user: &UserContext,
+    ) -> Vec<TapResult> {
+        crate::shallow::shallow(self.dispatch_write_tap_for_boxed(written, tap, input_for, user))
+            .await
+    }
+
+    /// `dispatch_write_tap_for`'s body, boxed by it (`crate::shallow`).
+    async fn dispatch_write_tap_for_boxed<'a>(
+        &self,
+        written: Option<Uuid>,
+        tap: &str,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1605,9 +1625,9 @@ impl ItemService {
     async fn run_write_tap<'a>(
         &self,
         tap: &str,
-        input_for: impl Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>>
-        + Send
-        + Sync,
+        input_for: &(
+             dyn Fn(&crate::plugin::PluginInfo) -> Option<std::borrow::Cow<'a, str>> + Send + Sync
+         ),
         user: &UserContext,
     ) -> Vec<TapResult> {
         let dispatcher = &self.inner.dispatcher;
@@ -1822,7 +1842,7 @@ impl ItemService {
             self.dispatch_write_tap_for(
                 None,
                 "tap_item_presave",
-                |plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
+                &|plugin| super::item_taps::payload_for(plugin, &kind, &presave_input),
                 user,
             )
             .await
@@ -6588,7 +6608,7 @@ impl ItemService {
                 uses.push(used);
             }
             // A source is content, so these checks never come back here.
-            let allowed = Box::pin(self.access_batch(&sources, "view", user)).await;
+            let allowed = self.access_batch(&sources, "view", user).await;
             for (source, allowed) in sources.iter().zip(allowed) {
                 if allowed && let Some(uses) = of_source.get(&source.id) {
                     found.extend(uses);
@@ -6816,6 +6836,17 @@ impl ItemService {
         operation: &str,
         user: &UserContext,
     ) -> Result<Vec<crate::access::AccessFacts>> {
+        crate::shallow::shallow(self.access_facts_batch_boxed(items, operation, user)).await
+    }
+
+    /// `access_facts_batch`'s body, boxed by it (`crate::shallow`): once for the
+    /// batch, and no item boxes again.
+    async fn access_facts_batch_boxed(
+        &self,
+        items: &[Item],
+        operation: &str,
+        user: &UserContext,
+    ) -> Result<Vec<crate::access::AccessFacts>> {
         let stages = self.stage_view().await?;
         let refs: Vec<&Item> = items.iter().collect();
         let mut conn = self.inner.pool.acquire().await?;
@@ -6827,7 +6858,7 @@ impl ItemService {
         let mut all = Vec::with_capacity(items.len());
         for item in items {
             all.push(
-                self.gather_access_facts(
+                self.gather_access_facts_boxed(
                     item,
                     operation,
                     user,
@@ -6894,7 +6925,22 @@ impl ItemService {
         Ok(())
     }
 
-    async fn gather_access_facts(
+    fn gather_access_facts<'a>(
+        &'a self,
+        item: &'a Item,
+        operation: &'a str,
+        user: &'a UserContext,
+        groups: Option<&'a GroupPrefetch>,
+        stages: Option<&'a StageView>,
+        through: Option<&'a ViewedThrough>,
+    ) -> crate::shallow::Shallow<'a, Result<crate::access::AccessFacts>> {
+        crate::shallow::shallow(
+            self.gather_access_facts_boxed(item, operation, user, groups, stages, through),
+        )
+    }
+
+    /// `gather_access_facts`'s body, boxed by it (`crate::shallow`).
+    async fn gather_access_facts_boxed(
         &self,
         item: &Item,
         operation: &str,
@@ -7258,7 +7304,16 @@ impl ItemService {
     /// once with the plugins' answers and once without (B401). A row that
     /// cannot be decided counts as denied: a list of filter options drawn
     /// from these rows (B436) has no later check of its own.
-    async fn search_plugin_correction(
+    fn search_plugin_correction<'a>(
+        &'a self,
+        rows: Vec<crate::search::RegionRow>,
+        viewer: &'a UserContext,
+    ) -> crate::shallow::Shallow<'a, crate::search::PluginCorrection> {
+        crate::shallow::shallow(self.search_plugin_correction_boxed(rows, viewer))
+    }
+
+    /// `search_plugin_correction`'s body, boxed by it (`crate::shallow`).
+    async fn search_plugin_correction_boxed(
         &self,
         rows: Vec<crate::search::RegionRow>,
         viewer: &UserContext,
@@ -8690,7 +8745,18 @@ impl ItemService {
     /// and which media items are used by an item `user` may view a page of uses
     /// at a time for all of them.
     /// A decision that cannot be made denies, as `check_access`'s callers do.
-    pub async fn access_batch(
+    pub fn access_batch<'a>(
+        &'a self,
+        items: &'a [Item],
+        operation: &'a str,
+        user: &'a UserContext,
+    ) -> crate::shallow::Shallow<'a, Vec<bool>> {
+        crate::shallow::shallow(self.access_batch_boxed(items, operation, user))
+    }
+
+    /// `access_batch`'s body, boxed by it (`crate::shallow`): once for the batch,
+    /// and no item boxes again.
+    async fn access_batch_boxed(
         &self,
         items: &[Item],
         operation: &str,
@@ -8730,7 +8796,7 @@ impl ItemService {
         let mut allowed = Vec::with_capacity(items.len());
         for item in items {
             let decision = self
-                .gather_access_facts(
+                .gather_access_facts_boxed(
                     item,
                     operation,
                     user,

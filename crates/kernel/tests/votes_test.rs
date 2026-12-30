@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use common::shared_type::SharedContentType;
 use common::{TestApp, extract_cookies, run_test, shared_app};
 use serde_json::{Value, json};
 use trovato_kernel::gather::{
@@ -35,52 +36,19 @@ use uuid::Uuid;
 /// tests end.
 static ITEM_TYPE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| format!("votes_{}", &Uuid::now_v7().simple().to_string()[20..]));
-const TYPE_SEED_LOCK: i64 = 0x_B294_0000_0001;
 
 fn admin() -> UserContext {
     UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
 }
 
-/// Tests running now that need the fixture item type; the last to finish removes it.
-static TYPE_USERS: tokio::sync::Mutex<usize> = tokio::sync::Mutex::const_new(0);
+/// The fixture item type, made by the first test that needs it and removed by the last.
+static FIXTURE_TYPE: std::sync::LazyLock<SharedContentType> = std::sync::LazyLock::new(|| {
+    SharedContentType::shared_type_named(ITEM_TYPE.as_str(), "Votes Test")
+});
 
 async fn ensure_item_type(app: &TestApp) {
     app.ensure_plugin_enabled("trovato_comments").await;
-    *TYPE_USERS.lock().await += 1;
-    let pool = app.db.clone();
-    common::defer_cleanup(move || async move {
-        let mut users = TYPE_USERS.lock().await;
-        *users -= 1;
-        if *users == 0 {
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
-                .bind(ITEM_TYPE.as_str())
-                .execute(&pool)
-                .await;
-        }
-    });
-    let mut tx = app.db.begin().await.expect("begin");
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(TYPE_SEED_LOCK)
-        .execute(&mut *tx)
-        .await
-        .expect("lock");
-    let settings = json!({ "fields": [] });
-    sqlx::query(
-        "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \
-         VALUES ($1, 'Votes Test', 'Fixture', true, 'Title', 'core', $2) \
-         ON CONFLICT (type) DO NOTHING",
-    )
-    .bind(ITEM_TYPE.as_str())
-    .bind(&settings)
-    .execute(&mut *tx)
-    .await
-    .expect("seed item type");
-    tx.commit().await.expect("commit");
-    app.state
-        .content_types()
-        .replace(&ITEM_TYPE, "Votes Test", Some("Fixture"), settings)
-        .await
-        .ok();
+    FIXTURE_TYPE.use_type_until_cleanup(app).await;
 }
 
 /// A kind named `<tag>_<random>`, saved, and deleted again at the end.

@@ -31,6 +31,7 @@ use crate::models::{
     Category, CreateCategory, CreateLanguage, Item, ItemType, Language, Tag, UpdateCategory,
     UpdateTag, UrlAlias,
 };
+use crate::shallow::{Shallow, shallow};
 
 /// What [`DirectConfigStorage`] knows of the items an import is saving.
 #[derive(Default)]
@@ -2517,15 +2518,17 @@ impl DirectConfigStorage {
         .context("failed to list menu links")?;
         Ok(rows.into_iter().map(ConfigEntity::MenuLink).collect())
     }
-}
 
-#[async_trait]
-impl ConfigStorage for DirectConfigStorage {
-    fn field_kinds(&self) -> Option<&crate::content::field_kinds::FieldKinds> {
-        self.field_kinds.get()
+    /// What [`ConfigStorage::load`] does.
+    fn load_entity<'a>(
+        &'a self,
+        entity_type: &'a str,
+        id: &'a str,
+    ) -> Shallow<'a, Result<Option<ConfigEntity>>> {
+        shallow(self.load_entity_boxed(entity_type, id))
     }
 
-    async fn load(&self, entity_type: &str, id: &str) -> Result<Option<ConfigEntity>> {
+    async fn load_entity_boxed(&self, entity_type: &str, id: &str) -> Result<Option<ConfigEntity>> {
         match entity_type {
             entity_types::ITEM_TYPE => self.load_item_type(id).await,
             entity_types::SEARCH_FIELD_CONFIG => self.load_search_field_config(id).await,
@@ -2571,7 +2574,12 @@ impl ConfigStorage for DirectConfigStorage {
         }
     }
 
-    async fn save(&self, entity: &ConfigEntity) -> Result<()> {
+    /// What [`ConfigStorage::save`] does.
+    fn save_entity<'a>(&'a self, entity: &'a ConfigEntity) -> Shallow<'a, Result<()>> {
+        shallow(self.save_entity_boxed(entity))
+    }
+
+    async fn save_entity_boxed(&self, entity: &ConfigEntity) -> Result<()> {
         // What navigation is built from: the links, what their paths stand for,
         // and the titles a localized label is read from.
         let navigation = matches!(
@@ -2620,34 +2628,12 @@ impl ConfigStorage for DirectConfigStorage {
         saved
     }
 
-    async fn save_menu_links(&self, links: &[&crate::models::MenuLink]) -> Result<Vec<Result<()>>> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .context("failed to start saving menu links")?;
-        let mut saved = Vec::with_capacity(links.len());
-        for link in links {
-            // A savepoint each, so a refused link leaves the others.
-            let mut one = sqlx::Acquire::begin(&mut tx)
-                .await
-                .context("failed to start saving a menu link")?;
-            let result = Self::save_menu_link(&mut one, link).await;
-            match result {
-                Ok(()) => one.commit().await.context("failed to save a menu link")?,
-                Err(_) => one
-                    .rollback()
-                    .await
-                    .context("failed to leave a menu link")?,
-            }
-            saved.push(result);
-        }
-        tx.commit().await.context("failed to save the menu links")?;
-        crate::menu::invalidate_config_menus();
-        Ok(saved)
+    /// What [`ConfigStorage::delete`] does.
+    fn delete_entity<'a>(&'a self, entity_type: &'a str, id: &'a str) -> Shallow<'a, Result<bool>> {
+        shallow(self.delete_entity_boxed(entity_type, id))
     }
 
-    async fn delete(&self, entity_type: &str, id: &str) -> Result<bool> {
+    async fn delete_entity_boxed(&self, entity_type: &str, id: &str) -> Result<bool> {
         let navigation = matches!(
             entity_type,
             entity_types::MENU
@@ -2694,6 +2680,111 @@ impl ConfigStorage for DirectConfigStorage {
             crate::menu::invalidate_config_menus();
         }
         deleted
+    }
+
+    /// What `prepare_taps` does.
+    fn prepare_taps_shallow<'a>(
+        &'a self,
+        entity_type: &'a str,
+    ) -> crate::shallow::Shallow<'a, Result<()>> {
+        crate::shallow::shallow(self.prepare_taps_boxed(entity_type))
+    }
+
+    async fn prepare_taps_boxed(&self, entity_type: &str) -> Result<()> {
+        const OF_TAGS: [&str; 3] = [
+            "tap_categories_term_insert",
+            "tap_categories_term_update",
+            "tap_categories_term_delete",
+        ];
+        match entity_type {
+            entity_types::TAG | entity_types::STAGE => {
+                if self.lifecycle.is_some() && self.taps_declared(&OF_TAGS).await? {
+                    self.lifecycle_state().await?;
+                }
+            }
+            entity_types::ITEM_TRANSLATION => {
+                self.item_update_taps().await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ConfigStorage for DirectConfigStorage {
+    fn field_kinds(&self) -> Option<&crate::content::field_kinds::FieldKinds> {
+        self.field_kinds.get()
+    }
+
+    // Not an `async fn`: see `crate::shallow`.
+    fn load<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        entity_type: &'life1 str,
+        id: &'life2 str,
+    ) -> crate::shallow::Shallow<'async_trait, Result<Option<ConfigEntity>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.load_entity(entity_type, id)
+    }
+
+    // Not an `async fn`: see `crate::shallow`.
+    fn save<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        entity: &'life1 ConfigEntity,
+    ) -> crate::shallow::Shallow<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.save_entity(entity)
+    }
+
+    async fn save_menu_links(&self, links: &[&crate::models::MenuLink]) -> Result<Vec<Result<()>>> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .context("failed to start saving menu links")?;
+        let mut saved = Vec::with_capacity(links.len());
+        for link in links {
+            // A savepoint each, so a refused link leaves the others.
+            let mut one = sqlx::Acquire::begin(&mut tx)
+                .await
+                .context("failed to start saving a menu link")?;
+            let result = Self::save_menu_link(&mut one, link).await;
+            match result {
+                Ok(()) => one.commit().await.context("failed to save a menu link")?,
+                Err(_) => one
+                    .rollback()
+                    .await
+                    .context("failed to leave a menu link")?,
+            }
+            saved.push(result);
+        }
+        tx.commit().await.context("failed to save the menu links")?;
+        crate::menu::invalidate_config_menus();
+        Ok(saved)
+    }
+
+    // Not an `async fn`: see `crate::shallow`.
+    fn delete<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        entity_type: &'life1 str,
+        id: &'life2 str,
+    ) -> crate::shallow::Shallow<'async_trait, Result<bool>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.delete_entity(entity_type, id)
     }
 
     async fn list(
@@ -2803,24 +2894,17 @@ impl ConfigStorage for DirectConfigStorage {
         coming.unchecked.retain(|(item, _)| !items.contains(item));
     }
 
-    async fn prepare_taps(&self, entity_type: &str) -> Result<()> {
-        const OF_TAGS: [&str; 3] = [
-            "tap_categories_term_insert",
-            "tap_categories_term_update",
-            "tap_categories_term_delete",
-        ];
-        match entity_type {
-            entity_types::TAG | entity_types::STAGE => {
-                if self.lifecycle.is_some() && self.taps_declared(&OF_TAGS).await? {
-                    self.lifecycle_state().await?;
-                }
-            }
-            entity_types::ITEM_TRANSLATION => {
-                self.item_update_taps().await?;
-            }
-            _ => {}
-        }
-        Ok(())
+    // Not an `async fn`: see `crate::shallow`.
+    fn prepare_taps<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        entity_type: &'life1 str,
+    ) -> crate::shallow::Shallow<'async_trait, Result<()>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.prepare_taps_shallow(entity_type)
     }
 
     fn upload_ceiling(&self) -> u64 {
