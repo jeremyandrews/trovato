@@ -150,3 +150,16 @@ test('the media picker is a modal dialog: labelled, Escape closes it, focus retu
   await expect(dialog).toBeHidden();
   await expect(opener).toBeFocused();
 });
+
+// The button of a form and the link beside it are drawn by different sheets.
+test('a form button that destroys has the color of the other destructive buttons', async ({ page }) => {
+  // The item scripts/seed-translation.sh translates.
+  await page.goto('/admin/content/01a2b167-0000-7000-8000-000000000001/translate/it');
+  const drawn = (locator) =>
+    locator.evaluate((el) => [getComputedStyle(el).backgroundColor, getComputedStyle(el).color]);
+  const link = page.locator('a.button--danger');
+  const expected = await drawn(link);
+  expect(await drawn(page.locator('button.form-submit.button--danger')), 'Remove').toEqual(expected);
+  await link.click();
+  expect(await drawn(page.locator('button.form-submit.button--danger')), 'Delete for good').toEqual(expected);
+});

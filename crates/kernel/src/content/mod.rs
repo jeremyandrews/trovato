@@ -60,6 +60,7 @@ pub mod tag_kind;
 pub mod text_format;
 pub mod tile_kind;
 pub mod translation;
+pub mod translation_history;
 pub mod type_import;
 pub mod type_permissions;
 mod type_registry;

@@ -163,9 +163,9 @@ fn the_translation_page_renders_an_existing_and_a_missing_translation() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "missing translation: {html}");
-        // The language code is a placeholder in one translatable sentence
-        // since B199, no longer set in <code> mid-sentence.
-        assert!(html.contains("This item has no he translation yet."));
+        // The language is a placeholder in one translatable sentence since
+        // B199, and its name rather than its code since BG167d.
+        assert!(html.contains("This item has no Hebrew translation yet."));
     });
 }
 
