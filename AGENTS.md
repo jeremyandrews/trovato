@@ -77,9 +77,10 @@ another, on runners every pull request shares
 
 ## Adding a route or an admin screen
 
-CI opens every admin page of a pull request that changes no stylesheet in two
-modes, light and right to left; `main` adds dark and 320 px wide. Before pushing a
-change to an admin page, run the mode it could break, with the site of
+CI opens every admin page in two modes, light and right to left, on a pull request
+that changes no stylesheet, none of `tests/admin-a11y/` and nothing else those
+checks run on; `main` adds dark and 320 px wide. Before pushing a change to an
+admin page, run the mode it could break, with the site and the variables of
 [docs/admin/accessibility.md](docs/admin/accessibility.md#what-checks-it):
 `npx playwright test --project=narrow axe` in `tests/admin-a11y/`.
 

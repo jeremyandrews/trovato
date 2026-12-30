@@ -11,9 +11,11 @@
 # order `npm test` runs them; `count=`, the number of parts; and `parts=`, their
 # numbers as a JSON array.
 #
-# Modes are left out only on a JSON array from a job that succeeded, holding at
-# least one name and only names of modes `npm test` runs. Anything else, `all`
-# or an answer nobody can read, is every mode. Exits 1 when `npm test` names
+# Modes are left out only on a JSON array from a job that succeeded, holding
+# only names of modes `npm test` runs, and both of the standing ones among them
+# (STANDING_MODES in the rule, the one place that names them): many specs run in
+# `light` alone. Anything else, `all`, an answer nobody can read or a rule whose
+# standing modes cannot be read, is every mode. Exits 1 when `npm test` names
 # none.
 #
 # The parts are the fewest that keep each under 20 minutes on a slow runner
@@ -22,15 +24,19 @@ set -euo pipefail
 
 [ $# = 2 ] || { echo "usage: ci-admin-a11y-modes.sh RULE CHANGES" >&2; exit 2; }
 rule=$1 changes=$2
-package="$(cd "$(dirname "$0")/.." && pwd)/tests/admin-a11y/package.json"
+root=$(cd "$(dirname "$0")/.." && pwd)
+package="$root/tests/admin-a11y/package.json"
 all=$(jq -c '[.scripts.test | scan("--project=([^ ]+)") | .[0]]' "$package")
 [ "$all" != "[]" ] || { echo "::error::the test script of $package names no --project" >&2; exit 1; }
 
+standing=$(sed -n 's/^pub const STANDING_MODES: .* = \(\[.*\]\);$/\1/p' "$root/crates/ci-tools/src/changed_jobs.rs") || standing=""
 chosen=""
 if [ "$changes" = success ] && [ "$rule" != all ]; then
   # Slurped, so that one value and no other, readable or not, is an answer.
-  chosen=$(jq -ces --argjson all "$all" '
-    select(length == 1) | .[0] | select(type == "array" and length > 0 and all(.[]; type == "string") and (. - $all) == [])
+  chosen=$(jq -ces --argjson all "$all" --argjson standing "$standing" '
+    select(length == 1) | .[0]
+    | select(type == "array" and all(.[]; type == "string") and (. - $all) == [])
+    | select(($standing | length) > 0 and ($standing - .) == [])
     | $all - ($all - .)' <<< "$rule" 2> /dev/null) || chosen=""
   if [ -z "$chosen" ]; then
     echo "::warning::the modes to check could not be read from the answer of the job Which checks this change needs; every mode is checked" >&2

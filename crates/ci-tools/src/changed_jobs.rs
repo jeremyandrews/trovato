@@ -148,6 +148,8 @@ pub const STANDING_THEMES: [&str; 2] = ["pietra", "trovato_rs"];
 /// from markup or label text; `narrow` had one such run, from a pull request that
 /// changed a stylesheet, and `dark` none. `docs/testing-ci.md`, "What a pull
 /// request may skip", has the evidence.
+/// `scripts/ci-admin-a11y-modes.sh` reads the pair from the line below, and
+/// takes no list without both.
 pub const STANDING_MODES: [&str; 2] = ["light", "rtl"];
 
 /// Directories whose content the Coverage job itself runs on: the workflows,
@@ -261,8 +263,11 @@ const EVERY_MODE: &[&str] = &[
     "scripts/ci-admin-a11y-result.sh",
     "scripts/ci-database-role.sh",
     "tests/admin-a11y/",
-    // The dealing of the parts, and what unpacks the kernel.
-    "tests/theme-a11y/scripts/",
+    // What these checks share with the theme checks: the dealing of the parts,
+    // the times it reads, and what unpacks the kernel.
+    "tests/theme-a11y/scripts/costs.json",
+    "tests/theme-a11y/scripts/parts.mjs",
+    "tests/theme-a11y/scripts/unpack-kernel.sh",
 ];
 
 /// The endings of a stylesheet's name, in lower case.
@@ -1315,6 +1320,10 @@ mod tests {
             "plugins/trovato_blog/templates/a.html",
             "docs/admin/inventory.md",
             "tests/theme-a11y/specs/axe.spec.mjs",
+            // The theme checks' own, which these never run.
+            "tests/theme-a11y/scripts/seed-site.sh",
+            "tests/theme-a11y/scripts/manifest.test.mjs",
+            "tests/theme-a11y/scripts/summary.mjs",
             "scripts/ci-test-shard.sh",
             ".github/workflows/lean.yml",
             "Cargo.lock",
@@ -1340,6 +1349,7 @@ mod tests {
             "tests/admin-a11y/specs/axe.spec.mjs",
             "tests/admin-a11y/scripts/costs.json",
             "tests/theme-a11y/scripts/parts.mjs",
+            "tests/theme-a11y/scripts/costs.json",
             "tests/theme-a11y/scripts/unpack-kernel.sh",
             "scripts/ci-admin-a11y-modes.sh",
             "scripts/ci-admin-a11y-result.sh",
@@ -1416,6 +1426,17 @@ mod tests {
             .filter(|f| !f.ends_with(".wasm") && !checks_every_mode(f))
             .collect();
         assert!(missing.is_empty(), "not on the list: {missing:?}");
+        // What the dealing of the parts takes from the theme checks.
+        let parts = std::fs::read_to_string(root.join("tests/admin-a11y/scripts/parts.mjs"));
+        let parts = parts.unwrap();
+        let taken: Vec<&str> = parts
+            .split('\'')
+            .filter_map(|word| word.strip_prefix("../../"))
+            .collect();
+        assert!(!taken.is_empty());
+        for file in taken {
+            assert!(checks_every_mode(&format!("tests/{file}")), "{file}");
+        }
     }
 
     #[test]

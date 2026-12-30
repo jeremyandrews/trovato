@@ -28,14 +28,15 @@ Running the browser checks locally, against a site started with
 ```sh
 cd tests/admin-a11y
 npm ci && npx playwright install chromium
-ADMIN_A11Y_BASE=http://localhost:3000 ADMIN_A11Y_USER=gen_admin ADMIN_A11Y_PASSWORD=… npm test
+export ADMIN_A11Y_BASE=http://localhost:3000 ADMIN_A11Y_USER=gen_admin ADMIN_A11Y_PASSWORD=…
+npm test                                              # all four modes
 npx playwright test --project=narrow specs/axe.spec.mjs   # one mode, every page
 npm run screenshots                                   # docs/images/b199/
 ADMIN_A11Y_RECORD_ARIA=1 npx playwright test --project=light specs/aria.spec.mjs   # screen-reader/
 ```
 
-`npm test` runs all four modes. A pull request that changes no stylesheet checks
-two of them, `light` and `rtl` ([In CI](#in-ci)), so before pushing a change to
+A pull request that changes no stylesheet, none of these checks and nothing they
+run on is checked in two of the modes, `light` and `rtl` ([In CI](#in-ci)), so before pushing a change to
 an admin page, run the one it could break: `--project=narrow` for a table, a form
 or anything wide, `--project=dark` for a color.
 
@@ -76,8 +77,8 @@ from them still runs.
 The last job, `Admin accessibility`, is the one result to look for. It fails
 unless every part passed and the parts' own reports hold every test of the
 full list of the modes this run was to check exactly once, and it is red when
-the run is cancelled. Its summary names the modes checked and those left to
-`main`. Each part keeps its report for seven days as `admin-a11y-report-<part>`,
+the run is cancelled. Its summary names the modes to check and those left to
+`main`, and says that they were checked only when they were. Each part keeps its report for seven days as `admin-a11y-report-<part>`,
 and one that fails or is cut off keeps its traces and server log as
 `admin-a11y-failures-<part>`.
 

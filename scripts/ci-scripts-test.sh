@@ -1139,22 +1139,44 @@ parts=$5" ]; then pass "admin modes: $1"; else fail "admin modes: $1"; fi
 }
 admin_modes "a list is those modes in one part, and the rest are left" "$PAIR" '["dark","narrow"]' 1 '[1]' "$PAIR" success
 admin_modes "in the order of the checks, each once" "$PAIR" '["dark","narrow"]' 1 '[1]' '["rtl","light","light"]' success
-admin_modes "three modes take two parts" '["light","dark","narrow"]' '["rtl"]' 2 '[1,2]' '["light","dark","narrow"]' success
+admin_modes "three modes take two parts" '["light","dark","rtl"]' '["narrow"]' 2 '[1,2]' '["light","dark","rtl"]' success
 admin_modes "all is every mode in two parts" "$MODES4" '[]' 2 '[1,2]' all success
 admin_modes "a list from a changes job that failed is every mode" "$MODES4" '[]' 2 '[1,2]' "$PAIR" failure
 admin_modes "a list from a changes job that was cancelled is every mode" "$MODES4" '[]' 2 '[1,2]' "$PAIR" cancelled
 admin_modes "no changes job, as on main, is every mode" "$MODES4" '[]' 2 '[1,2]' "" skipped
-for odd in "" none true light '[]' '{}' '"light"' '["light"' '["light",1]' '["light","sepia"]' '["light","webkit"]' '["light"] ["narrow"]' '["light"] junk'; do
+for odd in "" none true light '[]' '{}' '"light"' '["light"' '["light",1]' '["light","sepia"]' '["light","webkit"]' '["light"] ["narrow"]' '["light"] junk' '["light"]' '["rtl"]' '["light","narrow"]' '["dark","narrow","rtl"]'; do
   admin_modes "an answer of '$odd' is every mode" "$MODES4" '[]' 2 '[1,2]' "$odd" success
 done
+
+# A checkout whose rule names no standing modes leaves none out.
+mkdir -p "$WORK/no-pair/scripts" "$WORK/no-pair/tests/admin-a11y" "$WORK/no-pair/crates/ci-tools/src"
+cp "$ROOT/scripts/ci-admin-a11y-modes.sh" "$WORK/no-pair/scripts/"
+cp "$ROOT/tests/admin-a11y/package.json" "$WORK/no-pair/tests/admin-a11y/"
+: > "$WORK/no-pair/crates/ci-tools/src/changed_jobs.rs"
+expect "admin modes: a rule with no standing modes answers" 0 "$WORK/no-pair/scripts/ci-admin-a11y-modes.sh" "$PAIR" success
+has "admin modes: and it is every mode" "$WORK/out" "modes=$MODES4"
 
 # admin_result <RULE> <CHANGES> <CHECKED>
 admin_result() { : > "$WORK/admin.md"; : > "$WORK/admin.out"; GITHUB_OUTPUT="$WORK/admin.out" GITHUB_STEP_SUMMARY="$WORK/admin.md" "$ROOT/scripts/ci-admin-a11y-result.sh" "$@"; }
 expect "admin result: the modes of the answer pass" 0 admin_result "$PAIR" success "$PAIR"
-has "admin result: and the job summary names them and the rest" "$WORK/admin.md" 'Modes checked: light, rtl. Left to `main`, which checks every mode: dark, narrow.'
+has "admin result: and the job summary names them and the rest" "$WORK/admin.md" 'Modes to check: light, rtl. Left to `main`, which checks every mode: dark, narrow.'
+has "admin result: and what to say once their tests are counted" "$WORK/admin.out" "checked=The administration was checked in these modes, and passed: light, rtl."
+if grep -q "was checked" "$WORK/admin.md"; then fail "admin result: and claims no check that has not been counted"; else pass "admin result: and claims no check that has not been counted"; fi
 has "admin result: and the reports are held to them" "$WORK/admin.out" "modes=$PAIR"
 expect "admin result: every mode passes" 0 admin_result all success "$MODES4"
-has "admin result: and the job summary says every mode" "$WORK/admin.md" "The administration was checked in every mode: light, dark, narrow, rtl."
+has "admin result: and the job summary says every mode" "$WORK/admin.md" "Modes to check: light, dark, narrow, rtl, which is every mode."
+# The claim that the modes were checked is the last job's last step, with no
+# condition of its own, so it runs only when the parts passed and their reports
+# were counted.
+last_step() { # last_step <ci.yml>
+  split_jobs "$1"
+  awk '/^      - / { step = "" } { step = step $0 "\n" } END { printf "%s", step }' "$WORK/jobs/admin-a11y-all" > "$WORK/last-step"
+  grep -qxF '          LINE: ${{ steps.modes.outputs.checked }}' "$WORK/last-step" && ! grep -q '^        if:' "$WORK/last-step"
+}
+expect "admin a11y: the modes are said to be checked last, and only then" 0 last_step "$ROOT/.github/workflows/ci.yml"
+sed 's/^      - name: Say which modes were checked$/&\
+        if: ${{ !cancelled() }}/' "$ROOT/.github/workflows/ci.yml" > "$WORK/said.yml"
+expect "admin a11y: saying so after a failed part fails" 1 last_step "$WORK/said.yml"
 expect "admin result: every mode on main passes" 0 admin_result "" skipped "$MODES4"
 expect "admin result: every mode after a failed changes job passes" 0 admin_result "$PAIR" failure "$MODES4"
 expect "admin result: two modes after a failed changes job fail" 1 admin_result "$PAIR" failure "$PAIR"

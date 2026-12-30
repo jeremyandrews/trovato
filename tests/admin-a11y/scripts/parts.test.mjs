@@ -3,9 +3,9 @@
 // tests/admin-a11y/scripts/parts.test.mjs`, with no browser or packages. The
 // CI job that builds the kernel runs it before any part starts.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { main, partsOf, testsOf } from '../../theme-a11y/scripts/parts.mjs';
 import { checksIn, everyMode, filesOf, modesIn, testListOf } from './parts.mjs';
@@ -104,4 +104,28 @@ test('the modes are those npm test runs, or a list of them', () => {
   for (const odd of ['["light","sepia"]', '["webkit"]', '[]', '"light"', 'all', '{}']) {
     assert.throws(() => modesIn(odd), undefined, odd);
   }
+});
+
+test('Playwright is asked for the chosen modes alone, to list and to run', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'admin-npx-'));
+  const path = process.env.PATH;
+  const log = join(dir, 'asked');
+  try {
+    writeFileSync(join(dir, 'report.json'), JSON.stringify(reportIn(pair)));
+    // Stands in for npx: writes its arguments down, one call a line.
+    const npx = `#!/bin/sh\necho "$*" >> '${log}'\ncat '${join(dir, 'report.json')}'\n`;
+    writeFileSync(join(dir, 'npx'), npx, { mode: 0o755 });
+    process.env.PATH = `${dir}${delimiter}${path}`;
+    const { list, run } = checksIn(pair);
+    assert.equal(list().length, pairTests.length);
+    assert.equal(run(partsOf(filesOf(pairTests), 1)[0]).status, 0);
+  } finally {
+    process.env.PATH = path;
+  }
+  const calls = readFileSync(log, 'utf8').trimEnd().split('\n');
+  rmSync(dir, { recursive: true });
+  assert.equal(calls.length, 2);
+  for (const call of calls) assert.deepEqual(call.match(/--project=\S+/g), ['--project=light', '--project=rtl'], call);
+  assert.match(calls[0], / --list /);
+  assert.match(calls[1], / --test-list /);
 });

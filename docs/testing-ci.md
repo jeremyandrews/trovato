@@ -254,8 +254,8 @@ administration. What is decided is in which of its four modes (`light`, `dark`,
 
 - *All four*, when a changed path is a stylesheet anywhere (`.css`, `.scss`,
   `.sass`, `.less`) or one these checks run on: `tests/admin-a11y/`,
-  `tests/theme-a11y/scripts/` (the dealing of the parts and what unpacks the
-  kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
+  `parts.mjs`, `costs.json` and `unpack-kernel.sh` in `tests/theme-a11y/scripts/`
+  (the dealing of the parts and what unpacks the kernel), `.github/workflows/ci.yml`, `scripts/ci-admin-a11y-*.sh`,
   `scripts/ci-database-role.sh` with `docker/postgres/init/`, or the rule
   itself. A unit test holds the scripts to what `ci.yml` names.
 - *`light` and `rtl`* (`STANDING_MODES` in the rule) for everything else, in one
@@ -279,13 +279,14 @@ the menu of a narrow screen, and a contrast that only dark colors break. `main`
 and the nightly run show it.
 
 `admin-a11y-modes` takes the answer and names the parts
-(`scripts/ci-admin-a11y-modes.sh`); one it cannot read, or that names a mode the
-checks do not have, is every mode. It is a job of its own so that `a11y-kernel`,
+(`scripts/ci-admin-a11y-modes.sh`); one it cannot read, that names a mode the
+checks do not have, or that lacks `light` or `rtl`, is every mode. It is a job of its own so that `a11y-kernel`,
 which the theme checks and the Cluster job wait for too, never waits for
 `changes`. The job `Admin accessibility` works the modes out again
 (`scripts/ci-admin-a11y-result.sh`), holds the parts' reports to exactly the
-tests of those modes, and names in its summary the modes checked and those left
-to `main`.
+tests of those modes, and names in its summary the modes to check and those left
+to `main`. Its last line there, that the modes were checked, is written only when
+every part passed and every test was counted.
 
 **The second pass** runs when a changed path is under
 `crates/kernel-test-common/`, `scripts/`, `.config/`, `.github/` or

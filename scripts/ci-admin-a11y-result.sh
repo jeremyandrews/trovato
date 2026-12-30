@@ -6,10 +6,13 @@
 #
 # RULE is the `admin_modes` output of the `changes` job, CHANGES that job's
 # result and CHECKED the `modes` output of `admin-a11y-modes`, the modes the
-# parts ran in. Works the modes out again (ci-admin-a11y-modes.sh), writes them
-# and the number of parts to $GITHUB_OUTPUT, which the parts' reports are then
-# held to, and names in the job summary the modes checked and those left to
-# `main`. Exits 1 when CHECKED is not those modes.
+# parts were given. Works the modes out again (ci-admin-a11y-modes.sh), writes
+# them and the number of parts to $GITHUB_OUTPUT, which the parts' reports are
+# then held to, and names in the job summary the modes to check and those left to
+# `main`. A part may have failed before it opened a page, so that they were
+# checked is only written as `checked` to $GITHUB_OUTPUT, for the job's last step
+# to say once every part passed and its tests are counted. Exits 1 when CHECKED
+# is not those modes.
 set -euo pipefail
 
 [ $# = 3 ] || { echo "usage: ci-admin-a11y-result.sh RULE CHANGES CHECKED" >&2; exit 2; }
@@ -24,9 +27,12 @@ if [ "$checked" != "$wanted" ]; then
 fi
 list() { jq -r 'join(", ")' <<< "$1"; }
 if [ "$left" = "[]" ]; then
-  line="The administration was checked in every mode: $(list "$wanted")."
+  line="Modes to check: $(list "$wanted"), which is every mode."
 else
-  line="Modes checked: $(list "$wanted"). Left to \`main\`, which checks every mode: $(list "$left")."
+  line="Modes to check: $(list "$wanted"). Left to \`main\`, which checks every mode: $(list "$left")."
 fi
 echo "$line"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$line" >> "$GITHUB_STEP_SUMMARY"; fi
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  echo "checked=The administration was checked in these modes, and passed: $(list "$wanted")." >> "$GITHUB_OUTPUT"
+fi
