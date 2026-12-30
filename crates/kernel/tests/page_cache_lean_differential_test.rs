@@ -44,7 +44,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, header};
@@ -53,7 +54,10 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use trovato_kernel::cache::page::{self, Lookup, MAX_BODY_BYTES, PageCache};
+use trovato_kernel::cache::page::{
+    self, Lookup, LookupRead, MAX_BODY_BYTES, PageCache, PreparedStore, Read,
+};
+use trovato_kernel::edge_cache::tags::{self, SITE};
 use trovato_kernel::middleware::edge_cache::{
     CacheControlIfSetsCookie, LayerSettings, cache_layer_headers, page_cache_storable,
 };
@@ -134,24 +138,55 @@ fn redis_url() -> String {
     }
 }
 
-/// Delete every key the page cache owns in the test's database.
-async fn reset(redis: &redis::Client) {
+/// Delete the keys a case may have made: the entries under `keys`, the
+/// version hash and the purge counter. Nothing else in the database is
+/// touched.
+async fn reset(redis: &redis::Client, keys: &BTreeSet<String>) {
     let mut conn = redis
         .get_multiplexed_async_connection()
         .await
         .expect("Redis is required for the page cache differential test (REDIS_URL)");
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg(format!("{}*", page::KEY_PREFIX))
+    let _: () = redis::cmd("DEL")
+        .arg(page::TAGS_KEY)
+        .arg(page::PURGES_KEY)
+        .arg(keys.iter().collect::<Vec<_>>())
         .query_async(&mut conn)
         .await
-        .expect("list page cache keys");
-    if !keys.is_empty() {
-        let _: () = redis::cmd("DEL")
-            .arg(&keys)
+        .expect("delete the page cache keys of a case");
+}
+
+/// Before the first case: delete the entries a run of this test stopped
+/// before cleaning up may have left (they live a minute), walking the page
+/// cache's entries with `SCAN`, never `KEYS`.
+async fn sweep(redis: &redis::Client) {
+    let mut conn = redis
+        .get_multiplexed_async_connection()
+        .await
+        .expect("Redis is required for the page cache differential test (REDIS_URL)");
+    let mut cursor: u64 = 0;
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(format!("{}e:*", page::KEY_PREFIX))
+            .arg("COUNT")
+            .arg(1000)
             .query_async(&mut conn)
             .await
-            .expect("delete page cache keys");
+            .expect("scan page cache entries");
+        if !keys.is_empty() {
+            let _: () = redis::cmd("DEL")
+                .arg(&keys)
+                .query_async(&mut conn)
+                .await
+                .expect("delete page cache entries");
+        }
+        if next == 0 {
+            break;
+        }
+        cursor = next;
     }
+    reset(redis, &BTreeSet::new()).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -477,22 +512,27 @@ impl RespSpec {
         [None, Some("it"), Some("en")][self.content_language]
     }
 
+    /// Two bytes a character when `wide_pad`, so a body at the cap in bytes
+    /// is half of it in characters, and a byte limit read as a character
+    /// limit would show.
     fn pad_char(&self) -> char {
-        if self.wide_pad && self.size == 0 {
+        if self.wide_pad {
             'é'
         } else {
             'x'
         }
     }
 
-    /// The body: `prefix` padded to the size class, and how many pad characters.
+    /// The body: `prefix` padded to at least the size class in bytes (or
+    /// four characters), and how many pad characters. With a two byte pad a
+    /// body lands on its size class or one byte past it.
     fn body(&self, prefix: &str) -> (String, usize) {
         let target = SIZES[self.size].max(prefix.len() + 8);
         let pad_len = self.pad_char().len_utf8();
         let pad = if self.size == 0 {
             4
         } else {
-            (target - prefix.len()) / pad_len
+            (target - prefix.len()).div_ceil(pad_len)
         };
         let mut body = prefix.to_string();
         body.extend(std::iter::repeat_n(self.pad_char(), pad));
@@ -573,30 +613,42 @@ impl RespSpec {
 
 #[derive(Debug, Clone)]
 enum Step {
-    /// A request arrives; on a miss its render begins.
+    /// A request arrives and reads the entry and the purge counter; with no
+    /// entry its render begins.
     Lookup(ReqSpec),
-    /// The render begun by an earlier lookup (picked by index) finishes.
+    /// An entry found by an earlier lookup (picked by index) has its versions
+    /// read: a hit, or its render begins (and a stale entry is deleted).
+    Check(usize),
+    /// The render begun by an earlier lookup (picked by index) finishes and
+    /// reads the versions and purge counter to store.
     Store(usize, RespSpec),
+    /// A store decided earlier (picked by index) writes its entry.
+    Commit(usize),
     /// A write changes the data behind a tag.
     Write(usize),
     /// The drain applies every tag written since the last drain.
     Drain,
     /// An explicit purge of some tags, or of everything.
     Purge(u8, bool),
-    /// `clear_everywhere`'s two increments of `site`.
+    /// `clear_everywhere` begins: its first increment of `site`.
     Clear,
+    /// A `clear_everywhere` begun earlier ends: its second increment.
+    ClearEnd,
     /// An entry's time to live ends.
     Expire(ReqSpec),
 }
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
-        6 => req_spec().prop_map(Step::Lookup),
+        8 => req_spec().prop_map(Step::Lookup),
+        8 => any::<usize>().prop_map(Step::Check),
         5 => (any::<usize>(), resp_spec()).prop_map(|(i, r)| Step::Store(i, r)),
+        8 => any::<usize>().prop_map(Step::Commit),
         2 => (0..4usize).prop_map(Step::Write),
         2 => Just(Step::Drain),
         1 => (any::<u8>(), prop::bool::weighted(0.2)).prop_map(|(t, a)| Step::Purge(t, a)),
         1 => Just(Step::Clear),
+        1 => Just(Step::ClearEnd),
         1 => req_spec().prop_map(Step::Expire),
     ]
 }
@@ -604,7 +656,7 @@ fn step() -> impl Strategy<Value = Step> {
 fn run_strategy() -> impl Strategy<Value = (u64, Vec<Step>)> {
     (
         prop::sample::select(vec![0u64, 600]),
-        prop::collection::vec(step(), 1..32),
+        prop::collection::vec(step(), 1..64),
     )
 }
 
@@ -623,13 +675,47 @@ fn settings(s_maxage: u64) -> LayerSettings {
 }
 
 /// A render in flight on the Rust side.
-struct Render {
+struct Render<'k> {
     rid: usize,
     spec: ReqSpec,
-    key: Option<String>,
+    key: &'k str,
     purges: u64,
     /// The data version of each tag when the render began.
     snapshot: BTreeMap<String, u64>,
+}
+
+/// An entry a lookup found, waiting for its check.
+struct Found<'k> {
+    rid: usize,
+    spec: ReqSpec,
+    key: &'k str,
+    read: LookupRead<'k>,
+    /// The page this case stored under the key, as it was when the entry was
+    /// read.
+    page: Option<Rc<StoredPage>>,
+}
+
+/// A store decided, waiting for its `SET`.
+struct Writing<'k> {
+    rid: usize,
+    key: &'k str,
+    prepared: PreparedStore<'k>,
+    page: Rc<StoredPage>,
+}
+
+/// What a store gave the cache and what the miss that stored it left, to
+/// compare with every hit that serves it.
+struct StoredPage {
+    status: u16,
+    content_type: String,
+    content_language: Option<String>,
+    body: String,
+    /// The tags the store was given (those the render recorded, and `site`).
+    tags: BTreeSet<String>,
+    /// The tags the render recorded.
+    recorded: BTreeSet<String>,
+    /// The miss's `Cache-Control` and `Vary`.
+    edge: EdgeHeaders,
 }
 
 /// A response's `Cache-Control` and `Vary` lines.
@@ -645,6 +731,19 @@ fn edge_headers(headers: &HeaderMap) -> EdgeHeaders {
             .collect()
     };
     (read(header::CACHE_CONTROL), read(header::VARY))
+}
+
+fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .map(|v| v.to_str().unwrap_or("?").to_string())
+}
+
+/// The tag header's tags: those recorded, and `site`.
+fn header_tags(recorded: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut tags = recorded.clone();
+    tags.insert(SITE.to_string());
+    tags
 }
 
 fn sorted_pairs(tags: &[String], versions: &[u64]) -> Vec<(String, u64)> {
@@ -663,6 +762,98 @@ struct Counts {
     lookups: u64,
 }
 
+/// The key each lookup and expiry of a case uses, by step.
+fn case_keys(steps: &[Step]) -> Vec<Option<String>> {
+    steps
+        .iter()
+        .map(|step| match step {
+            Step::Lookup(spec) => lookup_key(&spec.build(), || spec.https),
+            Step::Expire(spec) => {
+                let plain = spec.plain();
+                lookup_key(&plain.build(), || plain.https)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A hit, checked of the Rust alone: it serves the page the case stored,
+/// whole, records its tags, and leaves the edge headers of the miss that
+/// stored it (`hit_equals_miss`); and it serves no data a completed purge
+/// has since replaced (`freshness` with `no_race`).
+async fn check_hit(
+    spec: &ReqSpec,
+    page: Option<&StoredPage>,
+    entry: &page::Entry,
+    data: &BTreeMap<String, u64>,
+    unpurged: &BTreeSet<String>,
+    settings: &LayerSettings,
+) -> Result<(), String> {
+    let Some(page) = page else {
+        return Err("a hit served an entry this case never stored".into());
+    };
+    for (tag, version) in parse_snapshot(&entry.body) {
+        if !unpurged.contains(&tag) && data.get(&tag).copied().unwrap_or(0) != version {
+            return Err(format!(
+                "a hit served {tag} at version {version} after the purge of its write to {}",
+                data.get(&tag).copied().unwrap_or(0)
+            ));
+        }
+    }
+    let head = spec.method() == Method::HEAD;
+    let recorded = Arc::new(Mutex::new(BTreeSet::new()));
+    let mut hit = tags::scope(recorded.clone(), async {
+        hit_response(entry.clone(), head)
+    })
+    .await;
+    let recorded = recorded.lock().expect("tags").clone();
+    let request = spec.build();
+    cache_layer_headers(&spec.method(), request.headers(), settings, &mut hit);
+    let served = (
+        hit.status().as_u16(),
+        header_str(hit.headers(), header::CONTENT_TYPE),
+        header_str(hit.headers(), header::CONTENT_LANGUAGE),
+        header_str(hit.headers(), header::CONTENT_LENGTH),
+    );
+    let stored = (
+        page.status,
+        Some(page.content_type.clone()),
+        page.content_language.clone(),
+        Some(page.body.len().to_string()),
+    );
+    if served != stored {
+        return Err(format!("a hit served {served:?}, the store was given {stored:?}"));
+    }
+    let body = axum::body::to_bytes(std::mem::take(hit.body_mut()), usize::MAX)
+        .await
+        .map_err(|e| e.to_string())?;
+    let expected: &[u8] = if head { b"" } else { page.body.as_bytes() };
+    if body != expected {
+        return Err(format!(
+            "a hit served a body of {} bytes ({:x}), the store was given {} bytes ({:x})",
+            body.len(),
+            Sha256::digest(&body),
+            expected.len(),
+            Sha256::digest(expected)
+        ));
+    }
+    if recorded != page.tags {
+        return Err(format!("a hit recorded {recorded:?}, the store was given {:?}", page.tags));
+    }
+    if header_tags(&recorded) != header_tags(&page.recorded) {
+        return Err(format!(
+            "a hit's tag header names {:?}, the miss's {:?}",
+            header_tags(&recorded),
+            header_tags(&page.recorded)
+        ));
+    }
+    let edge = edge_headers(hit.headers());
+    if edge != page.edge {
+        return Err(format!("a hit left {edge:?}, the miss that stored it {:?}", page.edge));
+    }
+    Ok(())
+}
+
 /// Run a case on the Rust side; return its answers in the oracle's shape and
 /// the events to send the oracle.
 #[allow(clippy::too_many_lines)] // one flat interpreter of the generated steps
@@ -670,9 +861,9 @@ async fn run_case(
     redis: &redis::Client,
     s_maxage: u64,
     steps: &[Step],
+    keys: &[Option<String>],
     counts: &mut Counts,
 ) -> Result<(Vec<Value>, Vec<Value>), String> {
-    reset(redis).await;
     let cache = PageCache::new(
         redis.clone(),
         Arc::new(trovato_kernel::metrics::Metrics::new()),
@@ -681,69 +872,73 @@ async fn run_case(
     let mut events: Vec<Value> = Vec::new();
     let mut answers: Vec<Value> = Vec::new();
     let mut data: BTreeMap<String, u64> = BTreeMap::new();
+    // Tags written whose purge has not completed.
     let mut unpurged: BTreeSet<String> = BTreeSet::new();
-    // Tags written whose purge has not completed, by tag.
-    let mut renders: Vec<Render> = Vec::new();
-    let mut stored_headers: BTreeMap<String, (EdgeHeaders, BTreeSet<String>)> = BTreeMap::new();
+    let mut found: Vec<Found<'_>> = Vec::new();
+    let mut renders: Vec<Render<'_>> = Vec::new();
+    let mut writing: Vec<Writing<'_>> = Vec::new();
+    // The page each key holds, as the case stored it.
+    let mut pages: BTreeMap<&str, Rc<StoredPage>> = BTreeMap::new();
+    let mut open_clears = 0usize;
     let mut next_rid = 0usize;
     let settings = settings(s_maxage);
 
-    for step in steps {
+    for (step, key) in steps.iter().zip(keys) {
         match step {
             Step::Lookup(spec) => {
                 counts.lookups += 1;
                 let rid = next_rid;
                 next_rid += 1;
                 events.push(json!({"op": "lookup", "rid": rid, "request": spec.model()}));
-                let request = spec.build();
-                let key = lookup_key(&request, spec.https);
-                let Some(key) = key else {
+                let Some(key) = key.as_deref() else {
                     answers.push(json!({"kind": "bypass", "key": Value::Null}));
                     continue;
                 };
-                match cache.lookup(&key).await {
+                match cache.read(key).await {
+                    Read::Found(read) => {
+                        found.push(Found {
+                            rid,
+                            spec: spec.clone(),
+                            key,
+                            read,
+                            page: pages.get(key).cloned(),
+                        });
+                        answers.push(json!({"kind": "found", "key": key}));
+                    }
+                    Read::Miss { purges } => {
+                        let purges = purges.ok_or("Redis could not be read")?;
+                        renders.push(Render {
+                            rid,
+                            spec: spec.clone(),
+                            key,
+                            purges,
+                            snapshot: data.clone(),
+                        });
+                        answers.push(json!({"kind": "miss", "key": key}));
+                    }
+                }
+            }
+            Step::Check(pick) => {
+                if found.is_empty() {
+                    continue;
+                }
+                let Found {
+                    rid,
+                    spec,
+                    key,
+                    read,
+                    page,
+                } = found.remove(pick % found.len());
+                // The check and the delete of a stale entry are one call.
+                events.push(json!({"op": "check", "rid": rid}));
+                events.push(json!({"op": "evict", "rid": rid}));
+                match read.check().await {
                     Lookup::Hit(entry) => {
                         counts.hits += 1;
-                        // Freshness, of the Rust alone: every tag of the page
-                        // whose writes were all purged is as the page has it.
-                        let body_versions = parse_snapshot(&entry.body);
-                        for (tag, version) in &body_versions {
-                            if !unpurged.contains(tag)
-                                && data.get(tag).copied().unwrap_or(0) != *version
-                            {
-                                return Err(format!(
-                                    "a hit served {tag} at version {version} after the purge \
-                                     of its write to {}",
-                                    data.get(tag).copied().unwrap_or(0)
-                                ));
-                            }
-                        }
-                        // Hit equals miss, of the Rust alone.
-                        if let Some((miss_headers, miss_tags)) = stored_headers.get(&key) {
-                            let mut hit =
-                                hit_response(entry.clone(), spec.method() == Method::HEAD);
-                            cache_layer_headers(
-                                &spec.method(),
-                                request.headers(),
-                                &settings,
-                                &mut hit,
-                            );
-                            let hit_headers = edge_headers(hit.headers());
-                            if &hit_headers != miss_headers {
-                                return Err(format!(
-                                    "a hit left {hit_headers:?}, the miss that stored it {miss_headers:?}"
-                                ));
-                            }
-                            let hit_tags: BTreeSet<String> = entry.tags.iter().cloned().collect();
-                            if &hit_tags != miss_tags {
-                                return Err(format!(
-                                    "a hit recorded {hit_tags:?}, the miss {miss_tags:?}"
-                                ));
-                            }
-                        }
+                        check_hit(&spec, page.as_deref(), &entry, &data, &unpurged, &settings)
+                            .await?;
                         answers.push(json!({
                             "kind": "hit",
-                            "key": key,
                             "entry": {
                                 "status": entry.status,
                                 "content_type": entry.content_type,
@@ -759,14 +954,15 @@ async fn run_case(
                         let purges = purges.ok_or("Redis could not be read")?;
                         renders.push(Render {
                             rid,
-                            spec: spec.clone(),
-                            key: Some(key.clone()),
+                            spec,
+                            key,
                             purges,
                             snapshot: data.clone(),
                         });
-                        answers.push(json!({"kind": "miss", "key": key}));
+                        answers.push(json!({"kind": "miss", "key": Value::Null}));
                     }
                 }
+                answers.push(json!({"kind": "done"}));
             }
             Step::Store(pick, resp) => {
                 // A render that is not pending (none began, or it already
@@ -782,7 +978,6 @@ async fn run_case(
                     "op": "store", "rid": render.rid, "response": resp.model(&body, pad),
                     "epoch": "e",
                 }));
-                events.push(json!({"op": "commit", "rid": render.rid}));
                 let request = render.spec.build();
                 let collected: BTreeSet<String> = tags.iter().cloned().collect();
                 let mut response = resp.build(&body);
@@ -794,14 +989,28 @@ async fn run_case(
                     &collected,
                 )
                 .await;
-                let key = render.key.as_deref().expect("a render has a key");
-                let stored = match page {
-                    None => false,
+                let prepared = match page {
+                    None => None,
                     Some(page) => {
-                        let page_tags: BTreeSet<String> = page.tags.iter().cloned().collect();
-                        let stored = cache
-                            .store(
-                                key,
+                        let mut miss = resp.build(&body);
+                        cache_layer_headers(
+                            &render.spec.method(),
+                            request.headers(),
+                            &settings,
+                            &mut miss,
+                        );
+                        let stored = Rc::new(StoredPage {
+                            status: page.status,
+                            content_type: page.content_type.clone(),
+                            content_language: page.content_language.clone(),
+                            body: page.body.clone(),
+                            tags: page.tags.iter().cloned().collect(),
+                            recorded: collected,
+                            edge: edge_headers(miss.headers()),
+                        });
+                        cache
+                            .prepare_store(
+                                render.key,
                                 render.purges,
                                 page.status,
                                 &page.content_type,
@@ -810,25 +1019,37 @@ async fn run_case(
                                 page.tags,
                                 page.map,
                             )
-                            .await;
-                        if stored {
-                            counts.stored += 1;
-                            let mut miss = resp.build(&body);
-                            cache_layer_headers(
-                                &render.spec.method(),
-                                request.headers(),
-                                &settings,
-                                &mut miss,
-                            );
-                            stored_headers
-                                .insert(key.to_string(), (edge_headers(miss.headers()), page_tags));
-                        } else {
-                            counts.refused += 1;
-                        }
-                        stored
+                            .await
+                            .map(|prepared| (prepared, stored))
                     }
                 };
-                answers.push(json!({"kind": "stored", "stored": stored}));
+                match prepared {
+                    Some((prepared, page)) => {
+                        counts.stored += 1;
+                        writing.push(Writing {
+                            rid: render.rid,
+                            key: render.key,
+                            prepared,
+                            page,
+                        });
+                        answers.push(json!({"kind": "stored", "stored": true}));
+                    }
+                    None => {
+                        counts.refused += 1;
+                        answers.push(json!({"kind": "stored", "stored": false}));
+                    }
+                }
+            }
+            Step::Commit(pick) => {
+                if writing.is_empty() {
+                    continue;
+                }
+                let w = writing.remove(pick % writing.len());
+                events.push(json!({"op": "commit", "rid": w.rid}));
+                if !w.prepared.commit().await {
+                    return Err("Redis refused the SET".into());
+                }
+                pages.insert(w.key, w.page);
                 answers.push(json!({"kind": "done"}));
             }
             Step::Write(tag) => {
@@ -867,30 +1088,36 @@ async fn run_case(
                     .map_err(|e| e.to_string())?;
                 answers.push(json!({"kind": "done"}));
             }
-            Step::Clear => {
-                unpurged.clear();
-                for _ in 0..2 {
-                    events.push(json!({"op": "invalidate", "tags": [], "all": true}));
-                    page::invalidate(redis, &[], true)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    answers.push(json!({"kind": "done"}));
+            Step::Clear | Step::ClearEnd => {
+                if matches!(step, Step::ClearEnd) {
+                    if open_clears == 0 {
+                        continue;
+                    }
+                    open_clears -= 1;
+                } else {
+                    open_clears += 1;
                 }
+                unpurged.clear();
+                events.push(json!({"op": "invalidate", "tags": [], "all": true}));
+                page::invalidate(redis, &[], true)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                answers.push(json!({"kind": "done"}));
             }
             Step::Expire(spec) => {
                 let plain = spec.plain();
                 events.push(json!({"op": "expire", "request": plain.model()}));
-                if let Some(key) = lookup_key(&plain.build(), plain.https) {
+                if let Some(key) = key.as_deref() {
                     let mut conn = redis
                         .get_multiplexed_async_connection()
                         .await
                         .map_err(|e| e.to_string())?;
                     let _: i64 = redis::cmd("DEL")
-                        .arg(&key)
+                        .arg(key)
                         .query_async(&mut conn)
                         .await
                         .map_err(|e| e.to_string())?;
-                    stored_headers.remove(&key);
+                    pages.remove(key);
                 }
                 answers.push(json!({"kind": "done"}));
             }
@@ -984,9 +1211,20 @@ fn the_rust_page_cache_agrees_with_the_lean_model() {
     };
     let cases = config.cases;
     let started = std::time::Instant::now();
+    runtime.block_on(sweep(&redis));
     let result = TestRunner::new(config).run(&run_strategy(), |(s_maxage, steps)| {
-        let (events, rust) = runtime
-            .block_on(run_case(&redis, s_maxage, &steps, &mut counts.borrow_mut()))
+        let keys = case_keys(&steps);
+        let made: BTreeSet<String> = keys.iter().flatten().cloned().collect();
+        runtime.block_on(reset(&redis, &made));
+        let outcome = runtime.block_on(run_case(
+            &redis,
+            s_maxage,
+            &steps,
+            &keys,
+            &mut counts.borrow_mut(),
+        ));
+        runtime.block_on(reset(&redis, &made));
+        let (events, rust) = outcome
             .map_err(|e| TestCaseError::fail(format!("{e}\n  steps: {steps:?}")))?;
         let input = json!({
             "config": {"max_age": SETTINGS_MAX_AGE, "s_maxage": s_maxage},
@@ -1004,7 +1242,6 @@ fn the_rust_page_cache_agrees_with_the_lean_model() {
             )))
         }
     });
-    runtime.block_on(reset(&redis));
     let counts = counts.into_inner();
     eprintln!(
         "{cases} runs in {:.1?}: {} lookups, {} hits, {} stores, {} refused by the store",
