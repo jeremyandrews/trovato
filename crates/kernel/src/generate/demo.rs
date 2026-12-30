@@ -730,6 +730,7 @@ pub async fn seed(
                         at: Some(created),
                         author: None,
                         source: Source::Current,
+                        record: None,
                     },
                     &Default::default(),
                 )

@@ -42,12 +42,18 @@ fn check_comment_mode(value: Option<&str>) -> Result<Option<String>> {
 
 /// The stored item `id` of the run's site, locked for the rest of the
 /// import. An id another site holds fails ([`refuse_other_site`]).
-async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
-    let sql =
-        format!("SELECT {ITEM_COLUMNS} FROM item WHERE id = $1 AND tenant_id = $2 FOR UPDATE");
+///
+/// A translation is not found unless `translations`: whoever goes on to write one
+/// holds its original first (`stage::hosted`), so it is not locked here.
+async fn stored_item(run: &mut Run<'_>, id: Uuid, translations: bool) -> Result<Option<Item>> {
+    let sql = format!(
+        "SELECT {ITEM_COLUMNS} FROM item \
+         WHERE id = $1 AND tenant_id = $2 AND ($3 OR kind <> 8) FOR UPDATE"
+    );
     let stored = sqlx::query_as::<_, Item>(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .bind(run.tenant)
+        .bind(translations)
         .fetch_optional(&mut *run.tx)
         .await
         .context("failed to look up the item")?;
@@ -57,24 +63,24 @@ async fn stored_item(run: &mut Run<'_>, id: Uuid) -> Result<Option<Item>> {
     Ok(stored)
 }
 
-/// Whether the run's site has item `id`, about to be deleted, locking first,
-/// when it is a menu link, its menu: as every writer of links does, before any
-/// item row (`content::menu_tree`). [`Item::delete_in`] locks the item's own
+/// The kind of the run's site's item `id`, about to be deleted (`None` for no
+/// such item), locking first, when it is a menu link, its menu: as every
+/// writer of links does, before any item row (`content::menu_tree`). [`Item::delete_in`] locks the item's own
 /// row. An id another site holds fails ([`refuse_other_site`]), its menu left
 /// alone.
-async fn stored_for_delete(run: &mut Run<'_>, id: Uuid) -> Result<bool> {
+async fn stored_for_delete(run: &mut Run<'_>, id: Uuid) -> Result<Option<i16>> {
     let sql = format!(
-        "WITH {} SELECT EXISTS (SELECT 1 FROM item WHERE id = $2 AND tenant_id = $1), \
+        "WITH {} SELECT (SELECT kind FROM item WHERE id = $2 AND tenant_id = $1), \
          (SELECT count(*) FROM held)",
         crate::content::menu_tree::hold_menu_of_deleted_cte(Some("$1"))
     );
-    let (stored, _): (bool, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let (stored, _): (Option<i16>, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(run.tenant)
         .bind(id)
         .fetch_one(&mut *run.tx)
         .await
         .context("failed to look up the item")?;
-    if !stored {
+    if stored.is_none() {
         refuse_other_site(run, SiteTable::Item, id).await?;
     }
     Ok(stored)
@@ -292,7 +298,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         .unwrap_or_else(|| Value::Object(Default::default()));
     let comment_mode = check_comment_mode(r.comment_mode.as_deref())?;
 
-    let stored = stored_item(run, r.id).await?;
+    let stored = stored_item(run, r.id, true).await?;
     // A record of another type than the stored item's changes its type. The
     // fields are the new type's: the stored ones belong to the old type, so
     // none is `previous`, and every value is judged afresh.
@@ -323,7 +329,7 @@ pub(crate) async fn import_item(run: &mut Run<'_>, mut r: ItemRecord) -> Result<
         .is_some_and(|s| s.kind == crate::content::kind::TRANSLATION_CODE)
     {
         anyhow::bail!(
-            "item {} is a translation, which an import writes with the item it is of",
+            "item {} is a translation, which a record of type 'translation' writes",
             r.id
         );
     }
@@ -748,8 +754,15 @@ async fn import_pending_revision(
 /// not a stored item is unchanged, so a rerun is idempotent.
 pub(crate) async fn delete_item(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
-    if !stored_for_delete(run, id).await? {
+    let Some(kind) = stored_for_delete(run, id).await? else {
         return Ok(Outcome::Unchanged);
+    };
+    // It would delete the words for good, which only a person does.
+    if kind == crate::content::kind::TRANSLATION_CODE {
+        anyhow::bail!(
+            "item {id} is a translation: a delete of kind 'translation' takes it off the site and \
+             keeps its words"
+        );
     }
     // The outline plugin keeps no tap for a deleted item: a page in an outline
     // is taken out of it first, its children going to its parent.
@@ -768,10 +781,12 @@ struct StoredRevision {
     fields: Value,
     created: i64,
     log: Option<String>,
+    source_revision_id: Option<Uuid>,
 }
 
-/// Import one `revision` record: a past revision of an item, written once
-/// and never rewritten.
+/// Import one `revision` record: a past revision of an item, or of a
+/// translation ([`super::translation::import_past`]), written once and never
+/// rewritten.
 pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) -> Result<Outcome> {
     require_id(r.id, "id")?;
     let status = r.status.unwrap_or(1);
@@ -789,9 +804,10 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) ->
         fields: fields.clone(),
         created: r.created,
         log: r.log.clone(),
+        source_revision_id: r.source_revision_id,
     };
     let stored: Option<StoredRevision> = sqlx::query_as(
-        "SELECT item_id, author_id, title, status, fields, created, log \
+        "SELECT item_id, author_id, title, status, fields, created, log, source_revision_id \
          FROM item_revision WHERE id = $1 AND tenant_id = $2",
     )
     .bind(r.id)
@@ -806,6 +822,10 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) ->
         if stored == wanted {
             return Ok(Outcome::Unchanged);
         }
+        // A translation stores less than a record may say.
+        if let Some(outcome) = super::translation::import_past(run, &r).await? {
+            return Ok(outcome);
+        }
         anyhow::bail!(
             "revision {} is stored with other content, and revisions are never \
              rewritten; give the changed revision a new id",
@@ -813,12 +833,22 @@ pub(crate) async fn import_revision(run: &mut Run<'_>, mut r: RevisionRecord) ->
         );
     }
 
-    let Some(item) = stored_item(run, r.item_id).await? else {
+    let Some(item) = stored_item(run, r.item_id, false).await? else {
+        if let Some(outcome) = super::translation::import_past(run, &r).await? {
+            return Ok(outcome);
+        }
         anyhow::bail!(
             "item {} does not exist (stored, or on an earlier line)",
             r.item_id
         );
     };
+    if r.source_revision_id.is_some() {
+        anyhow::bail!(
+            "source_revision_id says what a translation's words were made from, and item {} is \
+             no translation",
+            r.item_id
+        );
+    }
     check_title(run, &item.item_type, &r.title).await?;
     let current: Option<i64> =
         sqlx::query_scalar("SELECT created FROM item_revision WHERE id = $1")

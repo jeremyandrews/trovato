@@ -8,8 +8,12 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
@@ -64,15 +68,19 @@ impl Drop for Running {
     }
 }
 
-/// A child running the process test, which ends as `role` says.
-fn start(role: &str) -> Running {
-    let path = module_path!();
+/// The name by which this binary knows the test `name` of this file.
+fn full_name(name: &str) -> String {
     // Without the crate's own name: the test's name in this target is bare,
     // and has this file's name before it in CI's bundle of targets.
-    let test = match path.split_once("::") {
-        Some((_, module)) => format!("{module}::no_run_leaves_a_database_behind"),
-        None => "no_run_leaves_a_database_behind".to_string(),
-    };
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_string(),
+    }
+}
+
+/// A child running the process test, which ends as `role` says.
+fn start(role: &str) -> Running {
+    let test = full_name("no_run_leaves_a_database_behind");
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &test, "--nocapture"])
         .env(ROLE, role)
@@ -114,20 +122,17 @@ fn clean_up_prefix(prefix: String) {
         let mut admin = PgConnection::connect(&trovato_test_utils::env::database_url())
             .await
             .unwrap();
-        let drops: Vec<String> = sqlx::query_scalar(
-            "SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) \
-             FROM pg_database WHERE starts_with(datname, $1)",
-        )
-        .bind(prefix)
-        .fetch_all(&mut admin)
-        .await
-        .unwrap();
+        let names: Vec<String> =
+            sqlx::query_scalar("SELECT datname FROM pg_database WHERE starts_with(datname, $1)")
+                .bind(prefix)
+                .fetch_all(&mut admin)
+                .await
+                .unwrap();
         trovato_test_utils::login_role::act_as_login_role(&mut admin)
             .await
             .unwrap();
-        for statement in drops {
-            sqlx::query(AssertSqlSafe(statement))
-                .execute(&mut admin)
+        for name in names {
+            trovato_test_utils::login_role::force_drop(&mut admin, &name)
                 .await
                 .unwrap();
         }
@@ -157,6 +162,189 @@ fn parent_panic_cleans_up_leftovers() {
             .unwrap();
         assert_eq!(count(&mut admin, &tag).await, 0);
     });
+}
+
+/// The cleanup also works while autovacuum is in the database.
+///
+/// PostgreSQL then refuses `WITH (FORCE)` to a role that is no superuser, and
+/// the role of the tests can neither call a worker nor make another role whose
+/// session would be refused the same way. So the test above runs again as a
+/// child whose server is [`RefusingServer`], which refuses every forced drop
+/// in PostgreSQL's words and passes everything else on.
+#[test]
+fn a_refused_forced_drop_still_cleans_up_leftovers() {
+    let server = RefusingServer::start();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &full_name("parent_panic_cleans_up_leftovers"),
+            "--nocapture",
+        ])
+        .env("DATABASE_URL", &server.url)
+        .output()
+        .expect("run this binary again");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(child.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "the child ran the test: {said}");
+    // The cleanup is on the tests' database; the drop as the child exits, on
+    // `postgres`, comes too late for what the child checks.
+    let refused = server.refused.lock().unwrap().clone();
+    assert!(
+        refused.contains(&server.database),
+        "the cleanup's drop was refused, not only {refused:?}: {said}"
+    );
+}
+
+/// The server of `DATABASE_URL` behind a relay that answers each
+/// `DROP DATABASE ... WITH (FORCE)` itself, as PostgreSQL does while an
+/// autovacuum worker is in the database.
+struct RefusingServer {
+    /// `DATABASE_URL` with the relay's address.
+    url: String,
+    /// The database that URL names.
+    database: String,
+    /// The database each refused connection was to.
+    refused: Arc<Mutex<Vec<String>>>,
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accepting: Option<JoinHandle<()>>,
+}
+
+impl Drop for RefusingServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the accept, which then ends and closes the listener.
+        if TcpStream::connect(self.address).is_ok()
+            && let Some(accepting) = self.accepting.take()
+        {
+            let _ = accepting.join();
+        }
+    }
+}
+
+impl RefusingServer {
+    fn start() -> Self {
+        let url = trovato_test_utils::env::database_url();
+        let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let upstream = (options.get_host().to_string(), options.get_port());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // `scheme://login@host:port/name?query`: only host and port change.
+        let (scheme, rest) = url.split_once("://").unwrap();
+        let (authority, path) = rest.split_once('/').unwrap();
+        let login = authority
+            .rsplit_once('@')
+            .map_or(String::new(), |(login, _)| format!("{login}@"));
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&refused);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let accepting = std::thread::spawn(move || {
+            for client in listener.incoming().map_while(Result::ok) {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let server = TcpStream::connect((upstream.0.as_str(), upstream.1)).unwrap();
+                let record = Arc::clone(&record);
+                // An error is a side that closed: the other is closed too.
+                std::thread::spawn(move || {
+                    let _ = relay(&client, &server, &record);
+                    let _ = server.shutdown(Shutdown::Both);
+                    let _ = client.shutdown(Shutdown::Both);
+                });
+            }
+        });
+        Self {
+            url: format!("{scheme}://{login}{address}/{path}"),
+            database: options.get_database().unwrap().to_string(),
+            refused,
+            address,
+            stop,
+            accepting: Some(accepting),
+        }
+    }
+}
+
+/// Pass the messages of one connection on, but refuse the forced drops.
+fn relay(
+    mut client: &TcpStream,
+    mut server: &TcpStream,
+    refused: &Mutex<Vec<String>>,
+) -> std::io::Result<()> {
+    // The first message has no type byte. A client may first ask for TLS (a
+    // message of this code), which the relay could not read: `N`, no.
+    const TLS_REQUEST: [u8; 4] = 80_877_103_u32.to_be_bytes();
+    let mut startup = read_body(client)?;
+    if startup == TLS_REQUEST {
+        client.write_all(b"N")?;
+        startup = read_body(client)?;
+    }
+    server.write_all(&message(None, &startup))?;
+    // After the version: names and values in turn, each ended by a zero.
+    let fields: Vec<&[u8]> = startup[4..].split(|b| *b == 0).collect();
+    let database = fields
+        .chunks(2)
+        .find(|field| field[0] == b"database")
+        .map_or(String::new(), |field| {
+            String::from_utf8_lossy(field[1]).into_owned()
+        });
+    let (mut answers, mut back) = (server.try_clone()?, client.try_clone()?);
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut answers, &mut back);
+        let _ = back.shutdown(Shutdown::Both);
+    });
+    loop {
+        let mut kind = [0];
+        client.read_exact(&mut kind)?;
+        let body = read_body(client)?;
+        // `Q` is a whole statement. `P` begins one that ends with a sync, `S`,
+        // and has a name before the text. A statement that only writes of a
+        // forced drop, in a string, is none.
+        let text = match kind[0] {
+            b'Q' => body.split(|b| *b == 0).next(),
+            b'P' => body.split(|b| *b == 0).nth(1),
+            _ => None,
+        };
+        let forced = text
+            .is_some_and(|sql| sql.starts_with(b"DROP DATABASE") && sql.ends_with(b"WITH (FORCE)"));
+        if !forced {
+            server.write_all(&message(Some(kind[0]), &body))?;
+            continue;
+        }
+        while !matches!(kind[0], b'S' | b'Q') {
+            client.read_exact(&mut kind)?;
+            read_body(client)?;
+        }
+        refused.lock().unwrap().push(database.clone());
+        // The server waits for a statement, so nothing else writes to the
+        // client now: the error, then ready for the next one.
+        client.write_all(&message(
+            Some(b'E'),
+            b"SERROR\0VERROR\0C42501\0Mpermission denied to terminate process\0\0",
+        ))?;
+        client.write_all(&message(Some(b'Z'), b"I"))?;
+    }
+}
+
+/// The body of the next message, after its length, which counts itself.
+fn read_body(mut from: &TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    from.read_exact(&mut length)?;
+    let mut body = vec![0; u32::from_be_bytes(length) as usize - 4];
+    from.read_exact(&mut body)?;
+    Ok(body)
+}
+
+/// A message as it goes over the wire.
+fn message(kind: Option<u8>, body: &[u8]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = kind.into_iter().collect();
+    bytes.extend(u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+    bytes.extend(body);
+    bytes
 }
 
 #[test]

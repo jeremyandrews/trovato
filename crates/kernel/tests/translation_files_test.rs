@@ -230,3 +230,60 @@ fn a_file_of_a_waiting_draft_is_kept_and_not_public() {
         assert!(open_to().await.contains(&Viewer::Reader));
     });
 }
+
+/// The files that `trovato import` brings with a language follow the same rules:
+/// one of words that are off the site, of a past version of them, or of a draft
+/// beside them opens to no reader, and one of the published words does.
+#[test]
+fn a_file_of_imported_words_is_public_when_they_are() {
+    run_test(async {
+        let app = plain_site();
+        let people = people(app).await;
+        let author = people[&Viewer::Author].0;
+        let page = create(app, PAGE, author, true, LIVE_STAGE_ID, json!({})).await;
+        let mut files = Vec::new();
+        for _ in 0..4 {
+            files.push(upload(app, people[&Viewer::Uploader].0).await);
+        }
+        let [old, first, now, kept] = files.try_into().ok().unwrap();
+        let mut both = shows(&now);
+        both.as_object_mut()
+            .unwrap()
+            .extend(embeds(&kept).as_object().unwrap().clone());
+        let it = Uuid::now_v7();
+        let words = |status: i16, changed: i64, fields: serde_json::Value| {
+            json!({"type": "translation", "id": it, "item_id": page, "language": "it",
+                   "title": "Tradotto", "author_id": author, "created": 1_500_000_000,
+                   "changed": changed, "status": status, "fields": fields})
+        };
+        let import = async |line: serde_json::Value| {
+            let line = line.to_string();
+            let report = trovato_kernel::import::import(&app.state, line.as_bytes(), false).await;
+            assert_eq!(report.expect("imports").changes(), 1);
+        };
+        import(words(0, 1_600_000_000, shows(&first))).await;
+        import(
+            json!({"type": "revision", "id": Uuid::now_v7(), "item_id": it,
+                      "author_id": author, "title": "Prima", "created": 1_500_000_000,
+                      "fields": shows(&old)}),
+        )
+        .await;
+        assert_eq!(visited(app, &first).await, StatusCode::NOT_FOUND);
+        assert!(owner_of(app, &first).await.is_some());
+
+        import(words(1, 1_700_000_000, both)).await;
+        for (file, status) in [
+            (&old, StatusCode::NOT_FOUND),
+            (&first, StatusCode::NOT_FOUND),
+            (&now, StatusCode::OK),
+            (&kept, StatusCode::OK),
+        ] {
+            assert_eq!(visited(app, file).await, status);
+        }
+
+        import(json!({"type": "delete", "kind": "translation", "id": it})).await;
+        for file in [&now, &kept] {
+            assert_eq!(visited(app, file).await, StatusCode::NOT_FOUND);
+        }
+    });
+}
