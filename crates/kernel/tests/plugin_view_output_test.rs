@@ -18,6 +18,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use common::shared_type::SharedContentType;
 use common::{TestApp, run_test};
 use trovato_kernel::models::{CreateItem, Item};
 use uuid::Uuid;
@@ -76,18 +77,13 @@ async fn build_app() -> TestApp {
     app
 }
 
-/// The fixture's type, removed with its items when the test ends.
+/// The fixture's type, which the plugin draws by its name, so that every copy
+/// of this test uses the same one.
+static FIXTURE_TYPE: SharedContentType =
+    SharedContentType::shared_type_named(VIEW_TYPE, "View output probe");
+
+/// [`FIXTURE_TYPE`] with its field, for the length of the calling test.
 async fn put_type(app: &TestApp) {
-    app.cleanup_content_type_on_exit(VIEW_TYPE);
-    let pool = app.db.clone();
-    // Registered second so it runs first: the type cannot go while items of
-    // it exist.
-    common::defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM item WHERE type = $1")
-            .bind(VIEW_TYPE)
-            .execute(&pool)
-            .await;
-    });
     let settings = serde_json::json!({
         "fields": [{
             "field_name": "field_note",
@@ -99,11 +95,7 @@ async fn put_type(app: &TestApp) {
         }],
         "title_label": "Title"
     });
-    app.state
-        .content_types()
-        .replace(VIEW_TYPE, "View output probe", None, settings)
-        .await
-        .expect("create the content type");
+    FIXTURE_TYPE.use_type_with_settings(app, settings).await;
 }
 
 /// A published item of the fixture's type, deleted when the test ends.

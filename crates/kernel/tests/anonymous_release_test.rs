@@ -151,6 +151,7 @@ async fn fixture(app: &TestApp, closed_allows: Option<bool>) -> Fixture {
             id: ids[0].0,
             item_type: &open_type,
             fields: &shown,
+            menu: None,
         },
         &[file],
         &[],

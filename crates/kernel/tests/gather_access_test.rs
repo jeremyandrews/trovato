@@ -766,8 +766,14 @@ async fn make_person(app: &TestApp, marker: &str, ssn: &str, bio: &str) -> Uuid 
     id
 }
 
+/// The turn with `person`, the one type the reference plugin governs. A process
+/// that found no such type removes it at its end, which must not land in the
+/// middle of another process's test.
+static PERSON_TURN: common::SiteLock = common::SiteLock::new("item_type:person");
+
 /// The `person` type, put back the way it was (or removed) when the test ends.
 async fn ensure_person_type(app: &TestApp) {
+    PERSON_TURN.hold().await;
     app.restore_content_type_on_exit(PERSON_TYPE).await;
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

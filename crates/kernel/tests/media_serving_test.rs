@@ -1900,6 +1900,7 @@ fn a_new_group_type_waits_for_its_own_items_alone() {
             id: item,
             item_type: &name,
             fields: &fields,
+            menu: None,
         };
         trovato_kernel::content::item_write::apply_row_effects(
             &mut writer,
