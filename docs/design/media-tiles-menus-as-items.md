@@ -842,8 +842,10 @@ needs it.
   (default 9), `link_types` (the link types its links may be), `settings`,
   exported as `menu.<name>.yml`. Every distinct `menu_name` has a row, a
   trigger on `menu_link` makes a missing one, and the item form offers the
-  menus its type names in `settings.menus`. Nothing reads `max_depth` or
-  `link_types` yet.
+  menus its type names in `settings.menus`. The checks of part 19 read
+  `max_depth` (a menu is never deeper than the 16 levels the renderer draws),
+  and a config import that lowers it below the menu's links is refused.
+  Nothing reads `link_types` yet.
 - **An editor made link is an item** of a type of kind `menu_link` (kind 7).
   The default link type `menu_link` has: title (the link text), `link` (a
   `Link` field: an item target, an internal path or an external URL),
@@ -892,15 +894,26 @@ needs it.
   and config import, and `trovato generate`. A lock taken after the item row
   would let two writers wait on each other, since deleting a link also
   updates its children. The checks live in BG11a's `apply_row_effects`, which
-  every writer calls, and take the same lock again first: free when it is
-  held, so a writer that forgot it is still safe. The checks: the parent is a
-  link of the same menu; the new parent is not the link itself or one of its
-  descendants (one recursive read up from the new parent, at most
+  every writer calls, and take the same lock again first: one more statement,
+  which waits for nothing when the lock is held. A writer that took the item
+  row first takes the menu without waiting (`NOWAIT`); the model's update then
+  starts again with the menu first, and any other such writer fails, storing
+  nothing. `trovato import` writes a whole file in one transaction, locking
+  each record's rows as it reaches them, so two imports that delete links of
+  two menus in opposite orders can wait on each other, as two that write the
+  same items in opposite orders can; the database then ends one, which stores
+  nothing. The checks: the parent is a link of the same menu, its id written
+  as a hyphenated lower case UUID string, the one form the checks' SQL reads;
+  the new parent is not the link itself or one of its descendants (one
+  recursive read up from the new parent, one row a level, at most
   `max_depth + 1` rows); the new parent's depth plus the height of the moved
   link with the links under it (one recursive read down) is at most
   `max_depth`, a top level link being at depth 1. A menu that already holds a
   loop or links nested too deep is never stuck: a write that makes neither
-  worse is allowed, and every read stops at a link it has seen. A link naming
+  worse is allowed. A link in a loop may stay in one only of links that were
+  in its loop already, and a link already too deep may move to where it is no
+  deeper; only then are the chains up read to their ends (at most 10,000 rows
+  each), and every read stops at a link it has seen or at a bound. A link naming
   a menu that has no `menu` row is refused; no writer makes a menu by naming
   it (a standard menu, which every site has, keeps the record part 18 gives it
   on its first link). Each refusal is a field error on the parent field: `cycle`,
@@ -1988,8 +2001,18 @@ store), BG11u (stages for non content kinds).
     - Depth counts the moved link's own subtree: the new parent's depth plus
       the height of the link with the links under it, at most `max_depth`.
     - A stored loop, or a menu already deeper than it allows, never blocks a
-      repair: a write that makes neither worse passes.
-    - Deleting a link moves the links under it to its parent.
+      repair: a write that makes neither worse passes. A loop takes in no link
+      that was not in it, and a link already too deep goes no deeper.
+    - A menu is never deeper than 16 levels, the most the renderer draws,
+      whatever its `max_depth`, so every read is bounded; a config import that
+      lowers `max_depth` below the menu's links is refused.
+    - A parent is written as a hyphenated lower case UUID string, the one form
+      the checks' SQL reads; any other is refused.
+    - `trovato generate --menu-links` refuses a menu too shallow or too full
+      for the links, before it writes any and again under the lock for each
+      batch.
+    - Deleting a link moves the links under it to its parent (to the top for a
+      link stored as its own parent).
     - No form, API, tool or import creates or moves a link item yet, so the refusals are
       proven through `ItemService` and plugin `save-item`; the form, the JSON
       API, MCP and both imports inherit the checks from `apply_row_effects`
