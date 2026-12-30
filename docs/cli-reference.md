@@ -72,7 +72,7 @@ account; the content importer keeps each record's own author.
 | `trovato stage publish <stage> --fingerprint <hex> [--overwrite <entity>]... [--cancel-on-conflict] [--json]` | Publish a stage exactly as reviewed; refused, with the new review, if anything changed since. |
 | `trovato stage discard <stage> <entity>` / `publishes <stage> [--id <record>]` | Remove one entry from a stage, never touching Live; read the stage's publish records. |
 | `trovato export users [--site <name>] [-o <file>]` | Write a site's own accounts (or the network's) as `user` import records: no password, no roles. `export groups` takes `--site` too. |
-| `trovato import <file> [--dry-run] [--in-process] [--site <name>] [--skip-upload-limits]` | Import content from another site (users, items and their revisions, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
+| `trovato import <file> [--dry-run] [--in-process] [--site <name>] [--skip-upload-limits]` | Import content from another site (users, items with their revisions and translations, comments, aliases, redirects, tiles, groups), keeping each record's id and dates; inside the running server when there is one. |
 | `trovato export groups [--output <file>]` | Write the site's groups (types, groups, memberships with roles, open invitations, content relationships) as import records. |
 | `trovato generate --items <N> --admin-password <PASSWORD>` | Write a deterministic test site of a given size (for performance tests and benchmarks); `--demo themes` writes the theme demo sites instead. |
 | `trovato files migrate-to-s3 [--from <dir>] [--parallel <n>]` | Copy every uploaded file into the S3 bucket `FILE_STORAGE=s3` names, checked by SHA-256 and resumable. |
@@ -1017,8 +1017,8 @@ Imports content from another site, keeping each record's id and its created
 and changed dates: what a site migration writes instead of SQL. The file is
 newline delimited JSON, one record per line, each with a `type`, a caller
 chosen `id` (a UUID) and that type's keys; `-` reads stdin. Every record
-type in the format is imported: `user`, `file`, `item`, `revision`, `comment`,
-`alias`, `redirect` and `tile`. A `file` record reads, measures and validates
+type in the format is imported: `user`, `file`, `item`, `revision`,
+`translation`, `comment`, `alias`, `redirect` and `tile`. A `file` record reads, measures and validates
 the file it registers through the site's own file store, so it works the same
 on a local directory (`UPLOADS_DIR`) and on an S3 compatible bucket
 (`FILE_STORAGE=s3`). The format, every key and every rule
@@ -1040,6 +1040,10 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   revision, dated the record's `changed`. A stored revision is never
   rewritten: a `revision` record whose id is stored with other content fails
   the import. Records absent from the file are left alone.
+- **Languages.** A `translation` record brings an item's words in one language,
+  and `revision` records that name it bring their history. Words written on the
+  site stay in the history of the language, and a `delete` of a translation takes
+  the language off the site and keeps its words.
 - **No restart.** After a commit that changed anything, every cache kind is
   bumped once, as `trovato cache clear` does, so running servers serve the
   imported content on their next request. The search vectors and the static
@@ -1091,7 +1095,7 @@ are in [`docs/design/import.md`](design/import.md); a worked example is in
   than the main site: every row is read and written in that site
   only, a record naming another site's id fails, and `user` records create,
   update and delete that site's own accounts (an id held by another site fails
-  naming it); `item`, `revision` and `comment` records name authors among them.
+  naming it); `item`, `revision`, `translation` and `comment` records name authors among them.
   One file loads a whole site: its content, its authors and its people.
 - A job whose server stops while it runs is rolled back with that server's
   connection, marked failed when next seen by any server or waiting command,
