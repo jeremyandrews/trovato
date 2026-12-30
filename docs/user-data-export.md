@@ -74,7 +74,7 @@ list of data sets does not stop the export. It appears in `plugin_errors` with
 a short reason.
 
 The in tree plugins that hold per account rows contribute them: the audit log
-(`trovato_audit_log`, every entry made by the account), content locking
+(`trovato_audit_log`, every entry made by the account, on a hosted site's own host those of that site), content locking
 (`trovato_content_locking`), the record reference plugin (`trovato_record_ref`,
 its event records) and external login (`trovato_oidc_login`, which provider,
 issuer and subject are linked, never the stored token).

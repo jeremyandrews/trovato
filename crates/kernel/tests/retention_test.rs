@@ -598,7 +598,10 @@ fn deleting_an_account_writes_the_ledger_and_a_restore_is_erased_again() {
         .fetch_one(&app.db)
         .await
         .unwrap();
-        assert_eq!(columns, 2, "the id and the time, nothing else");
+        assert_eq!(
+            columns, 3,
+            "the id, the time and the account's site, nothing else"
+        );
 
         // A restore from a backup taken before the deletion: the account and
         // one of its items are back.

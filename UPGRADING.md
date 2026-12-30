@@ -7,6 +7,36 @@ here needs nothing beyond the ordinary upgrade.
 Each entry says what changed, who it affects, and how to find out whether that
 is you **before** you upgrade.
 
+## A site's owner reads the site's own audit trail
+
+**Who this affects:** a network that hosts several sites. A single site shows and
+stores what it did.
+
+**What changed:** the audit log and the tool invocations name the site of each row.
+On a site's own host `/admin/reports/audit` and `/admin/reports/tools` list that
+site's rows to whoever holds `view site audit trail`, and the upgrade gives that
+permission to the `owner` role of every site. The main site's two reports list every
+site's rows, as before, with a new Site column and filter.
+
+- **What owners will see.** Every change made on their site from the upgrade on, with
+  the name of the account and the address it came from, as you see them. What you or
+  another network administrator did to the site shows as "Network administrator", with
+  no name and no address. The `owner` role is the site's administrator, so it reads the
+  trail whether or not it lists the permission; other roles of the site do not, until
+  they are given it.
+- **Rows from before** name no site and stay yours alone. Cron gives each its site when
+  it is certain, from the item it is about or the account that acted, some fifty
+  thousand rows of each table per run. The rest stay with you, under **No site** in the
+  new filter.
+- **During the deploy** servers of the release before go on writing rows without a site.
+  They are yours alone too, until cron places them.
+- **Migrations.** Two columns are added to each table, and one index to each is built
+  without blocking writes. The audit log's index is built by the plugin's migration. If a
+  build fails, run `DROP INDEX CONCURRENTLY idx_audit_log_site;` (or
+  `idx_tool_invocation_site`), then migrate again.
+- **Restoring a backup from before this release** and loading a newer list of erased
+  accounts into it: see "Backups" in `docs/deployment/data-retention.md`.
+
 ## The media library takes `/media` and `/admin/content/media`
 
 **Who this affects:** a site with a page of its own at `/media`, and a site

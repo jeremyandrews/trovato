@@ -2927,7 +2927,7 @@ the main site) the statement runs exactly as written. What to know:
   (the host log has the statement and the reason), never run unscoped (a `TABLE x` is rejected earlier, with `ddl-rejected`): a
   `FULL JOIN` or an outer join with `USING` over a scoped table, a table used
   as a function, `ts_stat`, `item_search_vector`, `group_stats`,
-  `group_membership_role`, `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
+  `group_membership_role`, `tool_invocation`, `erased_account`, `audit_network_actor`, a write to `audit_log`, a column alias list on a scoped table, an `INSERT ... SELECT *`, `ON CONFLICT ON
   CONSTRAINT`, and a write to `item_unique` or `item_reference`.
 
 ### The static search index: queue what you change

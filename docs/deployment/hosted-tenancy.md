@@ -12,7 +12,7 @@ sees, lists, gathers, comments on, tags or edits another site's items,
 revisions, comments, categories or tags, and everything written there is
 stored for that site. Every gather is filtered to the request's site unless
 its definition says `"network_wide": true`, and such a gather answers only on
-`NETWORK_HOST`, never on a site's host. The audit log, publishing a stage
+`NETWORK_HOST`, never on a site's host. Every site's audit trail together, publishing a stage
 and changing the workflow stages are on `NETWORK_HOST` only. Plugins that
 read or write content through their own SQL (the in-tree series navigation
 and book listings, say) name no site, so on a site's host their queries over
@@ -604,9 +604,9 @@ names them. `trovato site create` does the same from the command line.
 A Site's admin shows only the Site's own pages: its content, files, media,
 comments, categories, redirects, content types, gathers, menus, tiles, text
 formats, theme, URL aliases and patterns, search settings, users and roles,
-plugins and mail. The install's pages (plugins, AI, settings, performance,
+plugins, mail, audit log and tool invocations. The install's pages (plugins, AI, settings, performance,
 languages, stages, webhooks, account recovery, password policy, access
-rules, and the log, status, cron, timer, tool, audit and mail reports) live
+rules, and the log, status, cron, timer and mail reports) live
 on the main site: on a Site's own host no list names them and their
 addresses answer the not found page, even to an administrator signed in
 there.
@@ -883,6 +883,40 @@ a label, a machine name that never changes, and what the menu is for. Then:
 A menu is deleted once it has no link and no tile shows it; until then the page
 says what still uses it. The main navigation and footer menus are always there.
 
+## Who did what on your site
+
+A site's owner reads what was changed on the site, by whom and when, on the
+site's own host under **Reports**:
+
+- **Audit log** (`/admin/reports/audit`): each change to an item, comment,
+  account, role, address, menu, tile and so on, with a filter by words and
+  columns that sort.
+- **Tool invocations** (`/admin/reports/tools`): what was asked of the site
+  through its tools, by an AI agent, the assistant, the API or a form, and how it
+  ended, with filters by tool, effect, channel, outcome and user.
+
+Both list this site's rows and no other's, and both take `view site audit
+trail`, which every site's `owner` role holds. Give it to another role of the
+site under **People > Roles**, or with `trovato site role add <site> <role>
+--permission "view site audit trail"`.
+
+- **Network administrator** in place of a name means that the people who run the
+  network did it, on the network's own screens or from the command line. Who it
+  was is not shown, and neither is an address.
+- **Rows are never changed or removed from a site.** They go when they reach the
+  age the network's operator set, the same for every site.
+- **Older rows.** What was recorded before the network was upgraded to keep a
+  trail per site is shown once it is certain which site it was on. The rest stays
+  with the operator: ask them.
+- **A site that does not run the audit log plugin** has no audit log page. It
+  still has the tool invocations.
+
+**The operator** reads every site's rows on the main site, at the same two
+addresses, with `view audit log` and `administer site`. There each row names its
+site, a filter picks one site, and **No site** in that filter lists the rows whose
+site is not known. A network administrator's rows show who it was there. The site
+log and the security log stay the operator's alone.
+
 ## A site's own item types and text formats
 
 Every site inherits the network's item types and text formats. A site may
@@ -1085,7 +1119,7 @@ and the footer's `tile.0193a5a0-0b44-7000-8000-000000000004.yml`.
 The apex needs no `tenant_domain` row: `NETWORK_HOST` always serves the
 main site, the network itself. No site may take `trovato.site`, and
 `trovato site domain add default trovato.site` is refused as reserved, and
-not needed. Network administration, the audit log and network wide gathers
+not needed. Network administration, every site's audit trail and network wide gathers
 answer on `trovato.site`, so keep the front page an ordinary item, as
 shipped.
 

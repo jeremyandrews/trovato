@@ -76,7 +76,7 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    If it fails, read `kubectl logs job/trovato-migrate-0.107.1`. A failed
    migration rolls back its own transaction and the old pods are unaffected.
    The exception is a concurrent index build (a `-- no-transaction`
-   migration): if it fails it leaves an INVALID index, and every retry fails
+   migration, the kernel's or a plugin's): if it fails it leaves an INVALID index, and every retry fails
    with "already exists" until you run `DROP INDEX CONCURRENTLY <name>;`
    (the name is in the error); then rerun the Job.
    A statement that cannot get its table lock within one second is cancelled
