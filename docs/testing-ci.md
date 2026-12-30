@@ -1680,14 +1680,16 @@ cold cache now costs Build tests its minutes, not every shard.
 
 ## Keeping tests short
 
-The 30 s line stops one slow test. It did not stop the growth B396 undid:
+The 30 s line shows one slow test. It did not stop the growth B396 undid:
 no test crossed it, and the time came from many tests under it, from
 building a binary per new test file, and from weights that no longer matched
 the targets. The only signal was the 30 minute cancel, after the cause had
 merged. Four more gates now read the timings each shard records, never a
 job's wall clock, so a set of artifacts always gets the same answer. Their
 numbers live in one file, `.config/ci-budgets.txt`, with the runs they were
-measured on; `scripts/ci-time-budgets.sh` is the one script that reads it.
+measured on. `scripts/ci-time-budgets.sh` reads it for the gates,
+`scripts/ci-check-budget-raises.sh` compares it with the base's, and the growth
+issues take the suite's baseline and cap from it.
 
 | Gate | Where it runs | Limit | Over it when |
 | --- | --- | --- | --- |
@@ -1895,7 +1897,9 @@ baseline's date and the days left to the cap at the pace of the last two weeks.
 - One slow run opens nothing, and with fewer than three usable runs nothing opens
   and the job summary says so.
 - An open issue of the same title gets a comment only when the median has risen
-  by a tenth or more since it last gave one. Nothing closes an issue but a person.
+  by a tenth or more since it last gave one, in its text or in a comment of the
+  workflow's own; what anyone else writes there changes nothing. Nothing closes an
+  issue but a person.
 - What a time was before the slowdown is read from one older green run a day, as
   far back as the artifacts are kept (30 days), fetched only when something is
   over: the times are split in two where that leaves each part closest to its own

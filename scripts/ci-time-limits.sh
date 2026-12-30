@@ -95,17 +95,28 @@ test_sources() {
 }
 
 # unit_source <src directory> <module path>::<test> <root file>: the file of
-# the innermost module that has one, and what it includes by `#[path]`.
+# the innermost module that has one, by its place or by a `#[path]` on it.
 unit_source() {
-  local mod=$2 f="" p
+  local mod=$2 f="" p rest
   while [ -z "$f" ]; do
-    case "$mod" in *::*) mod=${mod%::*} ;; *) f=$1/$3; break ;; esac
+    case "$mod" in *::*) mod=${mod%::*} ;; *) mod=""; f=$1/$3; break ;; esac
     p=$1/$(printf '%s' "$mod" | sed 's#::#/#g')
     if [ -e "$TIME_LIMITS_SOURCES/$p.rs" ]; then f=$p.rs; elif [ -e "$TIME_LIMITS_SOURCES/$p/mod.rs" ]; then f=$p/mod.rs; fi
   done
   [ -e "$TIME_LIMITS_SOURCES/$f" ] || return 1
+  # The modules inside that file: the first of them that names a file of its own.
+  rest=${2#"${mod:+$mod::}"}
+  p=$(awk -v rest="$rest" '
+    BEGIN { n = split(rest, m, "::"); for (i = 1; i < n; i++) inside[m[i]] = 1 }
+    /^[ \t]*#\[path[ \t]*=/ { split($0, q, "\""); path = q[2]; if ($0 !~ /[ \t]mod[ \t]/) next }
+    path != "" && match($0, /(^|[ \t])mod[ \t]+[A-Za-z0-9_]+/) {
+      name = substr($0, RSTART, RLENGTH); sub(/.*[ \t]/, "", name)
+      if (name in inside) { print path; exit }
+      path = ""
+    }' "$TIME_LIMITS_SOURCES/$f")
+  if [ -n "$p" ]; then f=$(dirname "$f")/$p; fi
+  [ -e "$TIME_LIMITS_SOURCES/$f" ] || return 1
   echo "$f"
-  awk -v d="$(dirname "$f")" -F '"' '/^[ \t]*#\[path[ \t]*=/ { print d "/" $2 }' "$TIME_LIMITS_SOURCES/$f"
 }
 
 # is_own <name>: whether this change adds or changes the test's file. True

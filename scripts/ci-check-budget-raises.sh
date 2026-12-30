@@ -39,17 +39,20 @@ awk -v before="$TMP/before" -v file="$FILE" '
     if (!match(l, /approved by the owner 20[0-9][0-9]-[01][0-9]-[0-3][0-9]/)) return ""
     return substr(l, RSTART, RLENGTH)
   }
-  # A line that is `<name> <number>`, whatever follows, to name and value.
+  # A line that is `<name> <number>`, whatever follows, to name and value:
+  # split as the gates split it (scripts/ci-time-budgets.sh `budget`), so that
+  # no line is a number here and another one there.
   function read(l,   f) {
-    if (l ~ /^[ \t]*(#|$)/) return 0
-    split(l, f, /[ \t|#]+/); if (f[1] == "") { f[1] = f[2]; f[2] = f[3] }
-    name = f[1]; value = f[2]
+    sub(/#.*/, "", l)
+    if (split(l, f, " ") == 0) return 0
+    name = f[1]; value = f[2]; sub(/\|.*/, "", value)
     return 1
   }
   BEGIN {
     while ((getline text < before) > 0) if (read(text)) { was[name] = value; wasline[name] = text }
   }
   read($0) {
+    if (name !~ /^[a-z_]+[0-9]*$/) { printf "::error file=%s,line=%d::not `<name> <number>`: %s\n", file, FNR, $0; bad = 1; next }
     if (value !~ /^[0-9]+(\.[0-9]+)?$/) { printf "::error file=%s,line=%d::not a number: %s\n", file, FNR, $0; bad = 1 }
     now[name] = value; nowline[name] = $0; at[name] = FNR
   }

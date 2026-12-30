@@ -457,7 +457,7 @@ cmd_target() {
       # (a target that slows on a database used once, say) counts too.
       # One line a target, for the worse of the two.
       l = ($2 in rec) ? 2 * rec[$2] : limit
-      print "target", $2, $1, l > every
+      print "target", $2, ($3 > $1 ? $3 : $1), l > every
       if ($1 <= l && $3 <= l) next
       slow = ($3 > $1); v = slow ? $3 : $1
       did = sprintf("took %.1f s of test time %s", v, slow ? "in its slower pass alone" : "over both passes")
@@ -471,6 +471,8 @@ cmd_target() {
       print $2, v, l, l * block, did, sprintf("Make it faster, or %s: @target %s | %.1f | %s", todo, $2, slow ? 2 * v : v, why)
     }' "$TMP/targets" > "$TMP/over-limit"
   if [ -s "$TMP/malformed" ]; then sed 's/^/::error::/' "$TMP/malformed"; rc=1; fi
+  # `values` wants the times alone: a malformed line is still an error.
+  [ "$OVER" != values ] || return "$rc"
   judge "$TMP/over-limit" "$own" || rc=1
   [ -z "$OVER" ] || return 0
   [ "$rc" -eq 0 ] || exit 1
@@ -640,7 +642,8 @@ cmd_suite() {
 
 # values <dir>...: what the gates measured of one run, every value beside its
 # limit, tab separated, for the growth issues (scripts/ci-time-issues.sh):
-#   target <name> <seconds> <limit>   its tests' own times, as the target gate
+#   target <name> <seconds> <limit>   its tests' own times, as the target gate:
+#                                     both passes, or the slower alone if more
 #   test <name> <seconds> <limit>     its faster pass, as the slow test gate
 #   cost <target> <seconds>           its part of the suite's total
 #   suite suite <seconds> <limit>     the total, and where the gate warns
@@ -650,8 +653,7 @@ cmd_values() {
   local d base tol
   both_passes "$@"
   base=$(baseline); tol=$(budget suite_tolerance)
-  OVER=1
-  LIMITS_REPORT=list
+  OVER=values
   : > "$TMP/costs"
   for d in "$@"; do
     d=$(raw_dir "$d")

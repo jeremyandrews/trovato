@@ -79,10 +79,6 @@ fails() {
 warns() {
   if [ "$2" = warn ]; then pass "$1: warns"; else fail "$1: $2"; sed 's/^/     /' "$WORK/out" | tail -15; fi
 }
-# seen <name> <verdict>: (b), under or over the blocking line.
-seen() {
-  case "$2" in (warn | fail) pass "$1: ${2}s" ;; (*) fail "$1: $2"; sed 's/^/     /' "$WORK/out" | tail -15 ;; esac
-}
 
 # copy <case> <attempt> <dir>: a writable copy of one attempt's shards.
 copy() { rm -rf "$3"; mkdir -p "$3"; cp -R "$FIX/$1/$2/." "$3/"; }
@@ -159,8 +155,9 @@ for n in 3 4; do
       echo "trovato-kernel::zz_new_test $(awk -v l="$lim" 'BEGIN { printf "%.3f", l * 0.15 }')" >> "$d/pass-$p.txt"
       awk -v l="$lim" '{ printf "%d\n", $1 + l * 0.15 + 0.5 }' "$d/pass-$p.time" > "$d/x" && mv "$d/x" "$d/pass-$p.time"
     done
-    # Over its budget each, and two of the four over `shard_wall` too.
-    seen "shard: $a shard $n with a new target of 15% of its budget a pass" "$(verdict $C shard "$d" $n)"
+    # Over its budget each, and the two slower attempts over `shard_wall` too.
+    case "$a-$n" in (a2-3 | a1-4) want=fails ;; (*) want=warns ;; esac
+    "$want" "shard: $a shard $n with a new target of 15% of its budget a pass" "$(verdict $C shard "$d" $n)"
   done
 done
 

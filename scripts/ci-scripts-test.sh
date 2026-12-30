@@ -91,7 +91,8 @@ printf '[package]\nname = "trovato-kernel"\n\n[dependencies]\nname = "other"\n' 
 for t in a b big slow queue small many zero_downtime field_index new w1; do : > "$TIME_LIMITS_SOURCES/crates/kernel/tests/${t}_test.rs"; done
 : > "$TIME_LIMITS_SOURCES/crates/kernel/tests/dir_test/main.rs"
 for f in lib unit unit/deep main; do : > "$TIME_LIMITS_SOURCES/crates/kernel/src/$f.rs"; done
-echo '#[path = "deep_cases.rs"]' > "$TIME_LIMITS_SOURCES/crates/kernel/src/unit/deep.rs"
+printf '#[path = "%s.rs"]\nmod %s;\n' deep_cases cases deep_more more > "$TIME_LIMITS_SOURCES/crates/kernel/src/unit/deep.rs"
+for f in deep_cases deep_more; do : > "$TIME_LIMITS_SOURCES/crates/kernel/src/unit/$f.rs"; done
 # changing <file>... -- <command...>: runs it as in a change to those files.
 changing() {
   : > "$WORK/changed"
@@ -251,7 +252,10 @@ expect "budget: but not in one to another module's" 0 changing crates/kernel/src
 junit trovato-kernel unit::deep::tests::slow 33.1
 expect "budget: a unit test in an inline module is its file's" 1 changing crates/kernel/src/unit/deep.rs -- budget "$WORK/junit.xml"
 expect "budget: and not its parent's" 0 changing crates/kernel/src/unit.rs -- budget "$WORK/junit.xml"
-expect "budget: and so is one in a file that module names by #[path]" 1 changing crates/kernel/src/unit/deep_cases.rs -- budget "$WORK/junit.xml"
+expect "budget: nor a file's that names another module by #[path]" 0 changing crates/kernel/src/unit/deep_cases.rs -- budget "$WORK/junit.xml"
+junit trovato-kernel unit::deep::cases::slow 33.1
+expect "budget: a unit test in a file its module names by #[path] is that file's" 1 changing crates/kernel/src/unit/deep_cases.rs -- budget "$WORK/junit.xml"
+expect "budget: and not its sibling's or the naming file's" 0 changing crates/kernel/src/unit/deep_more.rs crates/kernel/src/unit/deep.rs -- budget "$WORK/junit.xml"
 junit trovato-kernel::bin/trovato tests::slow 33.1
 expect "budget: a binary's unit test is its main.rs's" 1 changing crates/kernel/src/main.rs -- budget "$WORK/junit.xml"
 expect "budget: and not the library's" 0 changing crates/kernel/src/lib.rs -- budget "$WORK/junit.xml"
@@ -922,6 +926,11 @@ raises "a shard line of its own over the shard limit" 1 '+shard3 1200'
 raises "a shard line of its own under it" 0 '+shard3 1000'
 raises "a new number" 0 '+other 5'
 raises "a value that is no number" 1 's/^target .*/target lots/'
+raises "a cap hidden behind a line the gates do not read" 1 's/^suite_cap .*/suite_cap 8000\
+suite_cap|6919/'
+raises "a target limit hidden the same way" 1 's/^target .*/target 200\
+target|150/'
+raises "a cap with its number behind a comment" 1 's/^suite_cap .*/suite_cap 8000#|6919/'
 raises "a changed comment" 0 's/^# made up/# made up again/'
 expect "raises: a base that is not a commit" 1 env BUDGETS_REPO="$BR" "$ROOT/scripts/ci-check-budget-raises.sh" no-such-commit
 printf 'target 200 # approved by the owner 2026-12-01\n' > "$BR/.config/ci-budgets.txt"; g commit -q -a -m approved
@@ -985,7 +994,6 @@ case "$1 $2" in
   "run view") echo 1 ;;
   "run download") mkdir -p "$7"; cp -R "$GHI/older" "$7/test-timings-shard-1" ;;
   "issue list") cat "$GHI/issues" ;;
-  "issue view") echo '{"comments":[]}' ;;
   "issue create") echo "https://github.test/r/issues/1" ;;
 esac
 STUB
@@ -1029,7 +1037,24 @@ asked "and still opens none" 0 "^issue create "
 echo '[]' > "$GHI/issues"
 issues "a dry run" 0 --dry-run
 asked "writes nothing" 0 "^issue "
-rm -r "$GHI/samples/102" "$GHI/samples/103"; sample 102 1; sample 103 1
+# Forty tests of 1 s in one pass and 4.25 s in the other: over the target's
+# limit in the slower pass alone, as the gate sees it.
+rm -r "$GHI/samples"
+for i in 101 102 103; do
+  sample $i 1; d="$GHI/samples/$i/test-timings-shard-1"
+  for p in 1 2; do
+    awk -v p=$p 'BEGIN { for (i = 1; i <= 40; i++) printf "trovato-kernel::zz_pass_test t%d %s\n", i, (p == 1 ? "1.000" : "4.250") }' >> "$d/pass-$p.tests"
+  done
+done
+issues "a target over its limit in its slower pass alone, in three runs" 0
+asked "opens one issue about it" 1 "^issue create .*CI time: target trovato-kernel::zz_pass_test is over its limit"
+says "with the slower pass's time" "- median: 170 s, over the 3 newest" "$GHI/log"
+printf '@target trovato-kernel::zz_pass_test | 100 | \n' | cat "$FX/slow-tests.txt" - > "$WORK/badallow.txt"
+expect "values: an @target line without a reason fails" 1 env BUDGETS="$FX/budgets.txt" WEIGHTS="$FX/weights.txt" ALLOW="$WORK/badallow.txt" "$ROOT/scripts/ci-time-budgets.sh" values "$GHI/samples/101/test-timings-shard-1"
+says "values: and says which" "malformed @target line" "$WORK/out"
+expect "values: the same timings without it" 0 env BUDGETS="$FX/budgets.txt" WEIGHTS="$FX/weights.txt" ALLOW="$FX/slow-tests.txt" TIME_LIMITS_CHANGED="$WORK/no-such-list" "$ROOT/scripts/ci-time-budgets.sh" values "$GHI/samples/101/test-timings-shard-1"
+if grep -qF "every test counts as changed" "$WORK/out"; then fail "values: asks nobody whose tests they are"; else pass "values: asks nobody whose tests they are"; fi
+rm -r "$GHI/samples"; sample 101 2; sample 102 1; sample 103 1
 issues "a target over its limit in one run of three" 0
 asked "opens none" 0 "^issue "
 asked "and reads no history" 0 "^run download "

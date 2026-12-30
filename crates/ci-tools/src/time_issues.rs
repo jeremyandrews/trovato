@@ -348,8 +348,8 @@ fn report(o: &Over, runs: &[Run], budget: &Budget, repo_url: &str) -> Report {
     let _ = writeln!(facts, "- name: `{}`", o.name);
     let _ = writeln!(
         facts,
-        "- median: {:.1} s, over the {} newest green runs of `main` that ran it",
-        o.median,
+        "- median: {} s, over the {} newest green runs of `main` that ran it",
+        exact(o.median),
         o.runs.len()
     );
     let _ = match o.kind.as_str() {
@@ -458,6 +458,13 @@ pub fn reports(runs: &[Run], budget: &Budget, repo_url: &str) -> Vec<Report> {
         .collect()
 }
 
+/// A median as an issue gives it, which the next one is compared with: every
+/// digit of it, two values of thousandths halved at most.
+fn exact(seconds: f64) -> String {
+    let text = format!("{seconds:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// The last `- median: <seconds> s` line of `text`.
 fn last_median(text: &str) -> Option<f64> {
     text.lines().rev().find_map(|l| {
@@ -466,26 +473,36 @@ fn last_median(text: &str) -> Option<f64> {
             .next()?
             .parse()
             .ok()
+            .filter(|m: &f64| m.is_finite() && *m > 0.0)
     })
 }
 
+/// Who the workflow's token comments as. No account can take a name in brackets.
+const AUTHOR: &str = "github-actions[bot]";
+
 /// Whether the report's median is a tenth or more over the last one the open
-/// issue gave, in its body or a comment. An issue that gives none is told.
+/// issue gave, in its body or a comment of [`AUTHOR`]'s: anyone may comment on
+/// a public repository, and a median of theirs is none of ours. An issue that
+/// gives none is told.
 fn risen(issue: &Issue, item: &Report, gh: &mut Gh<'_>) -> Result<bool, String> {
     let text = gh(&[
-        "issue".into(),
-        "view".into(),
-        issue.number.to_string(),
-        "--json".into(),
-        "comments".into(),
+        "api".into(),
+        "--paginate".into(),
+        format!(
+            "repos/{{owner}}/{{repo}}/issues/{}/comments?per_page=100",
+            issue.number
+        ),
+        "--jq".into(),
+        ".[] | {login: .user.login, body: .body}".into(),
     ])?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("gh issue view: {e}"))?;
-    let commented = v["comments"].as_array().and_then(|all| {
-        all.iter()
-            .rev()
-            .find_map(|c| last_median(c["body"].as_str()?))
-    });
+    // One object a comment, oldest first.
+    let mut commented = None;
+    for c in serde_json::Deserializer::from_str(&text).into_iter::<serde_json::Value>() {
+        let c = c.map_err(|e| format!("gh api comments: {e}"))?;
+        if c["login"] == AUTHOR {
+            commented = c["body"].as_str().and_then(last_median).or(commented);
+        }
+    }
     let known = commented.or_else(|| last_median(&issue.body));
     Ok(match (known, last_median(&item.again)) {
         (Some(then), Some(now)) => now + 1e-9 >= then * RISE,

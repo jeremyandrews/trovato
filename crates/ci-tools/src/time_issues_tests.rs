@@ -34,14 +34,16 @@ struct Fake {
 }
 
 impl Fake {
+    /// Each comment is `<login>: <text>`.
     fn new(issues: serde_json::Value, comments: &[&str]) -> Self {
-        let comments: Vec<_> = comments
+        let comments: Vec<String> = comments
             .iter()
-            .map(|c| serde_json::json!({ "body": c }))
+            .map(|c| c.split_once(": ").unwrap())
+            .map(|(login, body)| serde_json::json!({ "login": login, "body": body }).to_string())
             .collect();
         Fake {
             issues: issues.to_string(),
-            comments: serde_json::json!({ "comments": comments }).to_string(),
+            comments: comments.join("\n"),
             calls: Vec::new(),
         }
     }
@@ -56,7 +58,7 @@ impl Fake {
                 calls.push(a.to_vec());
                 Ok(match a[1].as_str() {
                     "list" => issues.clone(),
-                    "view" => comments.clone(),
+                    "--paginate" => comments.clone(),
                     _ => "https://github.test/r/issues/9\n".to_string(),
                 })
             },
@@ -87,7 +89,7 @@ fn over_in_the_median_opens_one_issue_with_the_facts() {
     );
     for wanted in [
         "- name: `k::a_test`",
-        "- median: 160.0 s, over the 5 newest",
+        "- median: 160 s, over the 5 newest",
         "- limit: 150.0 s",
         "- before the slowdown: 100.0 s, the median of 6 runs from 2026-12-01 on; slower since 2026-12-20",
         "[1024](https://github.test/r/actions/runs/1024), [1023]",
@@ -157,8 +159,28 @@ fn an_open_issue_is_not_opened_twice_and_hears_only_of_a_tenth_more() {
         (175.9, vec![], 0),
         (176.0, vec![], 1),
         // The last comment's median is what a rise is measured from.
-        (176.0, vec!["- median: 170.0 s, over"], 0),
-        (187.0, vec!["- median: 170.0 s, over", "thanks"], 1),
+        (
+            176.0,
+            vec!["github-actions[bot]: - median: 170.0 s, over"],
+            0,
+        ),
+        (
+            187.0,
+            vec![
+                "github-actions[bot]: - median: 170.0 s, over",
+                "ann: thanks",
+            ],
+            1,
+        ),
+        // A rise of less than a tenth that rounds to one.
+        (175.96, vec![], 0),
+        // What anyone else says it was counts for nothing, either way.
+        (176.0, vec!["ann: - median: 1000000 s"], 1),
+        (160.0, vec!["ann: - median: 1 s"], 0),
+        (176.0, vec!["github-actions: - median: 1000000 s"], 1),
+        // Nor does what is no time.
+        (176.0, vec!["github-actions[bot]: - median: inf s"], 1),
+        (160.0, vec!["github-actions[bot]: - median: NaN s"], 0),
     ] {
         let mut gh = Fake::new(open.clone(), &comments);
         let said = gh.post(&at(seconds));
@@ -182,7 +204,7 @@ fn the_suite_lists_what_grew_and_the_days_to_its_cap() {
     assert_eq!(s.title, "CI time: the suite is over its limit");
     for wanted in [
         // The median of the 17th to the 21st is the 19th's: 860 + 190 + 100.
-        "- median: 1150.0 s",
+        "- median: 1150 s",
         "- limit: 1050.0 s, where the suite gate warns, over the 1000 s baseline of 2026-12-05",
         "10 s a day, the suite reaches its 1250 s cap (`suite_cap`) in 10 days",
         "baseline's date (2026-12-04, 2026-12-05, 2026-12-06)",
