@@ -547,6 +547,7 @@ fn redirect_to(destination: &str) -> Redirect {
         status_code: 301,
         language: "en".to_string(),
         created: 0,
+        ..Default::default()
     }
 }
 

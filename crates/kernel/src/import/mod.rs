@@ -524,6 +524,15 @@ pub(crate) async fn import_from<R: BufRead>(
             .await
             .context("failed to write the imported items' references")?;
     }
+    // Redirects are stored on every site (BG15w) but served only where the
+    // redirects plugin is enabled: say so once, for the whole run.
+    let redirects = report.of("redirect");
+    if let Some(warning) = alias::unserved_redirects_warning(
+        redirects.created + redirects.updated + redirects.unchanged,
+        state.is_plugin_enabled(crate::plugin::names::REDIRECTS),
+    ) {
+        run.warnings.push(warning);
+    }
     report.warnings = std::mem::take(&mut run.warnings);
     report
         .warnings

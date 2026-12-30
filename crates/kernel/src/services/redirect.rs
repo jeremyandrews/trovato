@@ -115,6 +115,9 @@ impl RedirectCache {
         query: Option<&str>,
         language: &str,
     ) -> Result<Option<Redirect>> {
+        // Sources are stored without a trailing slash (BG15w), so `/old/` is
+        // looked up as `/old`: still one exact probe.
+        let path = without_trailing_slash(path);
         let with_query = normalize_source(path, query);
         if with_query != path {
             let hit = self.find(pool, &with_query, language).await?;
@@ -316,15 +319,52 @@ impl std::fmt::Debug for RedirectCache {
     }
 }
 
+/// `match_kind` of an exact source: every redirect a person or an import
+/// writes today, and the only kind the request lookup reads.
+pub const EXACT: i16 = 0;
+
+/// `match_kind` of a prefix source, written by a later part.
+pub const PREFIX: i16 = 1;
+
+/// `match_kind` of a pattern source, written by a later part.
+pub const PATTERN: i16 = 2;
+
+/// `origin` of a redirect made by a person or an import.
+pub const ORIGIN_PERSON: i16 = 0;
+
+/// `origin` of a redirect made by an alias change, written by a later part.
+pub const ORIGIN_ALIAS_CHANGE: i16 = 1;
+
 /// A URL redirect record.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
 pub struct Redirect {
+    /// The row's id.
     pub id: Uuid,
+    /// The path (with its normalized query, if any) a request is matched
+    /// against, stored without a trailing slash, the root aside.
     pub source: String,
+    /// The path or URL the request is sent to; empty when
+    /// [`target_item_id`](Self::target_item_id) names an item.
     pub destination: String,
+    /// The HTTP status of the answer: 301, 302, 303, 307 or 308.
     pub status_code: i16,
+    /// The language the redirect applies to; empty for every language.
     pub language: String,
+    /// When it was made, in Unix seconds.
     pub created: i64,
+    /// How `source` matches: [`EXACT`], [`PREFIX`] or [`PATTERN`].
+    #[serde(default)]
+    pub match_kind: i16,
+    /// The order among prefix and pattern redirects.
+    #[serde(default)]
+    pub weight: i32,
+    /// The item the redirect sends to, at its current alias in the request's
+    /// language. The redirect goes with the item.
+    #[serde(default)]
+    pub target_item_id: Option<Uuid>,
+    /// Who made it: [`ORIGIN_PERSON`] or [`ORIGIN_ALIAS_CHANGE`].
+    #[serde(default)]
+    pub origin: i16,
 }
 
 /// Split a redirect source into its path and raw query string.
@@ -350,6 +390,8 @@ fn split_source(source: &str) -> Result<(&str, Option<&str>)> {
 /// diagnostic.
 async fn refuse_reserved_source(pool: &PgPool, source: &str) -> Result<()> {
     let (source_path, _) = split_source(source)?;
+    // Judged as stored: `/user/login/` is stored as `/user/login`.
+    let source_path = without_trailing_slash(source_path);
     if crate::services::reserved_path::is_reserved(pool, source_path)
         .await
         .context("failed to check the redirect source")?
@@ -413,11 +455,24 @@ pub fn normalize_source(path: &str, query: Option<&str>) -> String {
     }
 }
 
-/// Normalize a redirect source as entered (admin form, API, or any other
-/// writer): split off its query, reject a fragment, and canonicalize.
+/// `path` without the slashes at its end, the root `/` aside (BG15w): how a
+/// redirect source is stored, and the form a request's path is looked up in,
+/// so `/old/` finds the redirect stored for `/old`.
+pub fn without_trailing_slash(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// Normalize a redirect source as entered (admin form, API, import, or any
+/// other writer): split off its query, reject a fragment, drop the path's
+/// trailing slash (the root aside), and canonicalize the query.
 pub fn canonicalize_source(source: &str) -> Result<String> {
     let (path, query) = split_source(source)?;
-    Ok(normalize_source(path, query))
+    Ok(normalize_source(without_trailing_slash(path), query))
 }
 
 /// Validate that a redirect destination is safe.
@@ -445,7 +500,9 @@ pub fn validate_redirect_destination(destination: &str) -> bool {
 }
 
 impl Redirect {
-    /// Find a redirect by source path.
+    /// Find the exact redirect (`match_kind` 0) of a source path: a probe of
+    /// the `(tenant_id, source, language)` unique key. A prefix or pattern
+    /// row is never what this answers.
     pub async fn find_by_source(
         pool: &PgPool,
         source: &str,
@@ -453,9 +510,10 @@ impl Redirect {
     ) -> Result<Option<Self>> {
         let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
-            SELECT id, source, destination, status_code, language, created
+            SELECT id, source, destination, status_code, language, created,
+                   match_kind, weight, target_item_id, origin
             FROM redirect
-            WHERE source = $1 AND language = $2{tenant}
+            WHERE source = $1 AND language = $2 AND match_kind = {EXACT}{tenant}
             ORDER BY created DESC
             LIMIT 1
             "#,
@@ -505,7 +563,8 @@ impl Redirect {
             r#"
             INSERT INTO redirect (id, source, destination, status_code, language, created, tenant_id)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
-            RETURNING id, source, destination, status_code, language, created
+            RETURNING id, source, destination, status_code, language, created,
+                   match_kind, weight, target_item_id, origin
             "#,
         )
         .bind(id)
@@ -552,7 +611,8 @@ impl Redirect {
             UPDATE redirect
             SET source = $2, destination = $3, status_code = $4, language = $5
             WHERE id = $1{tenant}
-            RETURNING id, source, destination, status_code, language, created
+            RETURNING id, source, destination, status_code, language, created,
+                   match_kind, weight, target_item_id, origin
             "#,
             tenant = crate::tenant_scope::sql_filter("tenant_id"),
         )))
@@ -572,7 +632,8 @@ impl Redirect {
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
         let redirect = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
-            SELECT id, source, destination, status_code, language, created
+            SELECT id, source, destination, status_code, language, created,
+                   match_kind, weight, target_item_id, origin
             FROM redirect
             WHERE id = $1{tenant}
             "#,
@@ -627,7 +688,8 @@ impl Redirect {
         while depth < MAX_DEPTH {
             // Check both language-specific and language-agnostic redirects
             let next = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!(
-                "SELECT destination FROM redirect WHERE source = $1 AND (language = $2 OR language = ''){} ORDER BY language DESC LIMIT 1",
+                "SELECT destination FROM redirect WHERE source = $1 AND (language = $2 OR language = '') \
+                 AND match_kind = {EXACT}{} ORDER BY language DESC LIMIT 1",
                 crate::tenant_scope::sql_filter("tenant_id")
             )))
             .bind(&current)
@@ -654,7 +716,8 @@ impl Redirect {
     pub async fn list_all(pool: &PgPool, limit: i64, offset: i64) -> Result<Vec<Self>> {
         let redirects = sqlx::query_as::<_, Redirect>(AssertSqlSafe(format!(
             r#"
-            SELECT id, source, destination, status_code, language, created
+            SELECT id, source, destination, status_code, language, created,
+                   match_kind, weight, target_item_id, origin
             FROM redirect
             WHERE true{tenant}
             ORDER BY created DESC
@@ -959,6 +1022,19 @@ mod tests {
     }
 
     #[test]
+    fn a_source_is_stored_without_its_trailing_slash() {
+        assert_eq!(without_trailing_slash("/old/"), "/old");
+        assert_eq!(without_trailing_slash("/old//"), "/old");
+        assert_eq!(without_trailing_slash("/a/b"), "/a/b");
+        assert_eq!(without_trailing_slash("/"), "/");
+        assert_eq!(without_trailing_slash("//"), "/");
+        assert_eq!(canonicalize_source("/old/").unwrap(), "/old");
+        assert_eq!(canonicalize_source("/old/?a=1").unwrap(), "/old?a=1");
+        assert_eq!(canonicalize_source("/").unwrap(), "/");
+        assert_eq!(canonicalize_source("/?page=2").unwrap(), "/?page=2");
+    }
+
+    #[test]
     fn redirect_serialization() {
         let r = Redirect {
             id: Uuid::nil(),
@@ -967,6 +1043,7 @@ mod tests {
             status_code: 301,
             language: "en".to_string(),
             created: 0,
+            ..Default::default()
         };
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("/old"));
@@ -984,6 +1061,7 @@ mod tests {
             status_code: 301,
             language: "en".to_string(),
             created: 0,
+            ..Default::default()
         };
 
         cache.entries.insert(

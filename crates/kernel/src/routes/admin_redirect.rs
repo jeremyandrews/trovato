@@ -133,7 +133,11 @@ async fn list_redirects(
         .map(|r| RedirectDisplay {
             id: r.id,
             source: r.source,
-            destination: r.destination,
+            // A redirect to an item (BG15w) has no destination of its own;
+            // the list names the item's own address.
+            destination: r
+                .target_item_id
+                .map_or(r.destination, |item| format!("/item/{item}")),
             status_code: r.status_code,
             language: r.language,
             created: r.created,
