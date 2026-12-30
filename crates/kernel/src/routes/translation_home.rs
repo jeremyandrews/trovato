@@ -74,7 +74,7 @@ impl Home {
         };
         match item.kind {
             MEDIA_CODE => Self {
-                under: under("/admin/media"),
+                under: under("/admin/content/media"),
                 original: edit_path(viewer, item.id),
             },
             TILE_CODE => {

@@ -168,6 +168,9 @@ harness already handles the known causes:
 - **Background cache invalidation.** A write bumps a cache generation in Redis,
   and a watcher clears local caches up to 250 ms later. The harness waits that
   out before every measured request.
+- **Field indexes.** The site builds them in the background, and Gather reads a
+  field another way until its index is ready. The harness waits for all of them
+  before measuring anything.
 - **Other tests.** Visits take turns.
 
 When you add a test, keep the request itself deterministic too. Do not put the

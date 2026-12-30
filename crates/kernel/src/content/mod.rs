@@ -40,6 +40,7 @@ pub mod kind;
 pub mod media;
 pub(crate) mod media_choices;
 pub mod media_field;
+pub mod media_library;
 pub(crate) mod media_load;
 pub mod menu_link_kind;
 pub mod menu_tree;

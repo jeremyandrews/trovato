@@ -145,6 +145,57 @@ async fn settle() {
     );
 }
 
+/// Wait until Gather reads by every field index the site is to have.
+///
+/// The site's own worker builds them in the background, and until one is ready
+/// Gather reads its field another way, in a statement of its own: a listing
+/// measured before then did not run the statement recorded for it. Asked of the
+/// worker, not done here: two at once can fail each other's build.
+async fn indexes_ready(app: &TestApp) {
+    use trovato_kernel::gather::field_index::{fields_used_by_gathers, is_marked, missing};
+    use trovato_kernel::gather::field_sql::FieldKind;
+
+    let state = &app.state;
+    state.reconcile_field_indexes();
+    let deadline = std::time::Instant::now() + SETTLE_WITHIN;
+    loop {
+        let used = fields_used_by_gathers(state.gather());
+        let mut waiting: Vec<String> = Vec::new();
+        for of_type in state.content_types().list() {
+            let (served, _) = state.gather().served(&of_type.machine_name);
+            for field in &of_type.fields {
+                let key = (of_type.machine_name.clone(), field.field_name.clone());
+                if FieldKind::of(field).is_some()
+                    && is_marked(field, used.contains(&key))
+                    && !served.contains(&field.field_name)
+                {
+                    waiting.push(format!("{}.{}", key.0, key.1));
+                }
+            }
+        }
+        let unbuilt = missing(&app.db)
+            .await
+            .expect("read the performance site's field indexes");
+        let failed: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT item_type, field_name, error FROM item_field_index WHERE state = 'failed'",
+        )
+        .fetch_all(&app.db)
+        .await
+        .expect("read the performance site's failed field indexes");
+        assert!(failed.is_empty(), "field indexes not built: {failed:?}");
+        if waiting.is_empty() && unbuilt.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Gather does not read by {waiting:?} within {SETTLE_WITHIN:?}; not built: {unbuilt:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The index over a whole type may be the last one built.
+    state.gather().refresh_served().await;
+}
+
 /// The expectations directory.
 fn expectations_path() -> std::path::PathBuf {
     super::project_root().join("crates/kernel/tests/fixtures/performance_counts/")
@@ -518,6 +569,7 @@ impl PerfSite {
         seed_menu(&app.db).await;
         // The generator wrote site settings the app had already read.
         app.state.clear_local_caches().await;
+        indexes_ready(&app).await;
 
         let item_id: uuid::Uuid = sqlx::query_scalar("SELECT md5('1:item:1')::uuid")
             .fetch_one(&app.db)
