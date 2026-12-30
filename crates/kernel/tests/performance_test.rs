@@ -96,7 +96,8 @@ fn front_page() {
 fn front_page_in_a_second_language() {
     run_test(async {
         const PLUGIN: &str = "trovato_content_translation";
-        let _rows = COMMENT_ROWS.lock().await;
+        // Held until the cleanups have run, so nothing counts rows they still delete.
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let post: uuid::Uuid = sqlx::query_scalar(common::perf::LINKED_POST)
@@ -108,7 +109,8 @@ fn front_page_in_a_second_language() {
             vec!["administer site".to_string()],
         );
         let alone = site.alone().await;
-        // Undone below, and here should the setup itself fail.
+        // Undone below, and again when the test ends, for one that failed on the way:
+        // in a turn of its own, or it would turn the plugin off in another test's visit.
         let undo = move || async move {
             sqlx::query("DELETE FROM item WHERE host_id = $1 AND kind = 8")
                 .bind(post)
@@ -123,7 +125,7 @@ fn front_page_in_a_second_language() {
             app.state.set_plugin_enabled(PLUGIN, false);
             app.state.clear_local_caches().await;
         };
-        common::defer_cleanup(undo);
+        common::perf::defer_cleanup_alone(undo);
         common::ensure_translation_table(app);
         app.ensure_plugin_enabled(PLUGIN).await;
         // The site has Italian: every site of these tests does.
@@ -706,7 +708,8 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
         /// The statement that reads the titles of the menu's linked items in one
         /// language, when the menus are not in the cache.
         const MENU_WORDS: &str = "select i.id, t.title, i.title from item t";
-        let _rows = COMMENT_ROWS.lock().await;
+        // Held until the cleanups have run, so nothing counts rows they still delete.
+        common::hold_until_cleanup(COMMENT_ROWS.lock().await);
         let site = shared_site();
         let app = &site.app;
         let admin = trovato_kernel::tap::UserContext::administrator(
@@ -714,7 +717,8 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
             vec!["administer site".to_string()],
         );
         let alone = site.alone().await;
-        // Undone below, and here should the setup itself fail.
+        // Undone below, and again when the test ends, for one that failed on the way:
+        // in a turn of its own, or it would turn the plugin off in another test's visit.
         let undo = move || async move {
             let _ = app.state.gather().delete_query(LISTING).await;
             let _ = store::delete(&app.db, "perf_farm", "summary").await;
@@ -730,7 +734,7 @@ fn the_words_of_media_and_tiles_cost_no_statement() {
             app.state.content_types().reload_from_db().await.unwrap();
             app.state.clear_local_caches().await;
         };
-        common::defer_cleanup(undo);
+        common::perf::defer_cleanup_alone(undo);
         for name in ["perf_farm", "perf_view"] {
             app.cleanup_content_type_on_exit(name);
         }
