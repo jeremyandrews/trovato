@@ -446,14 +446,26 @@ mod tests {
     async fn a_refused_response_never_copies_the_tags() {
         let mut response = html("<p>x</p>");
         let never = || -> BTreeSet<String> { panic!("the tags were copied") };
-        assert!(storable(true, &shareable(), &mut response, never).await.is_none());
+        assert!(
+            storable(true, &shareable(), &mut response, never)
+                .await
+                .is_none()
+        );
         let mut personal = shareable();
         personal.has_session_cookie = true;
-        assert!(storable(false, &personal, &mut response, never).await.is_none());
+        assert!(
+            storable(false, &personal, &mut response, never)
+                .await
+                .is_none()
+        );
         response
             .headers_mut()
             .insert(header::VARY, HeaderValue::from_static("Accept-Language"));
-        assert!(storable(false, &shareable(), &mut response, never).await.is_none());
+        assert!(
+            storable(false, &shareable(), &mut response, never)
+                .await
+                .is_none()
+        );
     }
 
     /// A request the page cache never serves does not resolve its scheme

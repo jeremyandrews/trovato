@@ -522,11 +522,7 @@ impl RespSpec {
     /// is half of it in characters, and a byte limit read as a character
     /// limit would show.
     fn pad_char(&self) -> char {
-        if self.wide_pad {
-            'é'
-        } else {
-            'x'
-        }
+        if self.wide_pad { 'é' } else { 'x' }
     }
 
     /// The body: `prefix` padded to at least the size class in bytes (or
@@ -828,7 +824,9 @@ async fn check_hit(
         Some(page.body.len().to_string()),
     );
     if served != stored {
-        return Err(format!("a hit served {served:?}, the store was given {stored:?}"));
+        return Err(format!(
+            "a hit served {served:?}, the store was given {stored:?}"
+        ));
     }
     let body = axum::body::to_bytes(std::mem::take(hit.body_mut()), usize::MAX)
         .await
@@ -844,7 +842,10 @@ async fn check_hit(
         ));
     }
     if recorded != page.tags {
-        return Err(format!("a hit recorded {recorded:?}, the store was given {:?}", page.tags));
+        return Err(format!(
+            "a hit recorded {recorded:?}, the store was given {:?}",
+            page.tags
+        ));
     }
     if header_tags(&recorded) != header_tags(&page.recorded) {
         return Err(format!(
@@ -855,7 +856,10 @@ async fn check_hit(
     }
     let edge = edge_headers(hit.headers());
     if edge != page.edge {
-        return Err(format!("a hit left {edge:?}, the miss that stored it {:?}", page.edge));
+        return Err(format!(
+            "a hit left {edge:?}, the miss that stored it {:?}",
+            page.edge
+        ));
     }
     Ok(())
 }

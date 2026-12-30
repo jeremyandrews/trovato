@@ -777,7 +777,7 @@ pub async fn page_cache_storable(
     crate::middleware::page_cache::storable(*method == Method::HEAD, &input, response, || {
         collected.clone()
     })
-        .await
+    .await
 }
 
 /// Fastly and Varnish's `Surrogate-Key` convention separates keys with
