@@ -22,10 +22,10 @@
 //! Resubscribing is the opposite: a signed-in member's choice on their
 //! profile page, a CSRF-protected form like every other account change.
 
+use crate::routes::routing::{Erase as _, get, post};
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
 use axum::{Form, Router};
 use tower_sessions::Session;
 
@@ -307,7 +307,7 @@ pub(crate) const ACCOUNT_ROUTES: &[super::account::AccountRoute] = &[
     super::account::AccountRoute {
         path: "/user/mail/unsubscribe/{token}",
         param: super::account::Param::Any,
-        methods: || get(confirm).post(unsubscribe),
+        methods: || get(confirm).post(unsubscribe.erased()),
     },
     super::account::AccountRoute {
         path: "/user/mail/resubscribe",

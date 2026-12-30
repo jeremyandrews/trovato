@@ -2762,6 +2762,15 @@ impl AdminText {
         viewer: &UserContext,
         path: &str,
     ) -> Self {
+        crate::shallow::shallow(Self::for_page_boxed(state, viewer, path)).await
+    }
+
+    /// `for_page`'s body, boxed by it (`crate::shallow`).
+    async fn for_page_boxed(
+        state: &crate::state::AppState,
+        viewer: &UserContext,
+        path: &str,
+    ) -> Self {
         let lang = if (path == DASHBOARD || path.starts_with("/admin/")) && viewer.authenticated {
             let prefs = Preferences::load(state.db(), viewer.id).await;
             admin_language(state, &prefs)

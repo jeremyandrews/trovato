@@ -62,6 +62,7 @@ pub mod secret_box;
 pub mod services;
 pub mod session;
 pub mod settings_schema;
+pub(crate) mod shallow;
 pub mod site_problems;
 pub mod slots;
 pub mod stage;

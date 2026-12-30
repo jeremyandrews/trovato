@@ -234,7 +234,13 @@ async fn make_conference(app: &'static TestApp, title: &str, published: bool, bo
 /// needs `view pii`, everything else on the type is ungoverned.
 const PII_TYPE: &str = "person";
 
+/// The turn with `person`, which every test that puts the type back takes:
+/// where there was no such type, putting it back removes it. Always after
+/// [`LOCK`].
+static PERSON_TURN: common::SiteLock = common::SiteLock::new("item_type:person");
+
 async fn ensure_person_type(app: &TestApp) {
+    PERSON_TURN.hold().await;
     app.restore_content_type_on_exit(PII_TYPE).await;
     sqlx::query(
         "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

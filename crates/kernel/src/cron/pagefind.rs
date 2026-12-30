@@ -170,8 +170,17 @@ pub struct ItemDocuments<'a> {
 
 #[async_trait::async_trait]
 impl super::search_update::DocumentSource for ItemDocuments<'_> {
-    async fn documents(&self, ids: Option<&[Uuid]>) -> Result<Vec<IndexDocument>> {
-        indexable_documents_for(self.pool, self.items, ids).await
+    // Not an `async fn`: see `crate::shallow`.
+    fn documents<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        ids: Option<&'life1 [Uuid]>,
+    ) -> crate::shallow::Shallow<'async_trait, Result<Vec<IndexDocument>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        indexable_documents_for(self.pool, self.items, ids)
     }
 }
 
@@ -325,7 +334,16 @@ pub async fn indexable_documents(pool: &PgPool, items: &ItemService) -> Result<V
 /// `None`): the same seam, the same rules, for the items one incremental
 /// update applies. An id that is not searchable is simply absent.
 #[doc(hidden)]
-pub async fn indexable_documents_for(
+pub fn indexable_documents_for<'a>(
+    pool: &'a PgPool,
+    items: &'a ItemService,
+    ids: Option<&'a [Uuid]>,
+) -> crate::shallow::Shallow<'a, Result<Vec<IndexDocument>>> {
+    crate::shallow::shallow(indexable_documents_for_boxed(pool, items, ids))
+}
+
+/// [`indexable_documents_for`]'s body, boxed by it (`crate::shallow`).
+async fn indexable_documents_for_boxed(
     pool: &PgPool,
     items: &ItemService,
     ids: Option<&[Uuid]>,

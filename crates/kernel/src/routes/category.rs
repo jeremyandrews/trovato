@@ -10,6 +10,7 @@ use crate::pagination::{Page, PageParams};
 use crate::routes::helpers::{
     get_user_context, inject_site_context, require_csrf_header, require_permission_json,
 };
+use crate::routes::routing::get;
 use crate::state::AppState;
 use crate::tap::UserContext;
 use axum::{
@@ -17,7 +18,6 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, Json},
-    routing::get,
 };
 use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
