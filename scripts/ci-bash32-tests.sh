@@ -10,9 +10,9 @@
 #
 # ci-scripts-test.sh, by far the longest, runs beside the other four, which run
 # one after another (B575ca). Its output comes as it goes, theirs whole after
-# it. One that fails fails the run, after all have run. When it all takes over
-# 200 s a warning annotation names the slowest groups of cases, also when the
-# job is cancelled at its limit.
+# it. One that fails fails the run, after all have run. If they are not done
+# after 200 s, a warning annotation names the slowest groups of cases then, while
+# the tests go on, so it is there before the job's limit cancels them.
 #
 # Bash 3.2 safe, and refuses any other.
 set -euo pipefail
@@ -27,12 +27,19 @@ FAILS=0
 # not this script's one group.
 TIMES=""
 MAIN=""
+WATCH=""
 finish_all() {
+  end_watch
   # Its own trap ends the groups it runs and says how far they were.
   if [ -n "$MAIN" ]; then kill -TERM "$MAIN" 2> /dev/null || true; wait "$MAIN" 2> /dev/null || true; fi
   finish
-  slow_warning "$SECONDS" 200 "$STEP_TIMES" || true
   rm -f "$STEP_TIMES"
+}
+end_watch() {
+  [ -n "$WATCH" ] || return 0
+  stop_tree "$WATCH"
+  { wait "$WATCH" || true; } 2> /dev/null
+  WATCH=""
 }
 trap finish_all EXIT
 trap 'exit 130' INT
@@ -49,6 +56,7 @@ other_scripts_cases() {
   local script start
   for script in ci-time-budgets-test.sh ci-flake-hunt-test.sh ci-lean-install-test.sh attribution-check-test.sh; do
     start=$SECONDS
+    echo "$script start $(date +%s)" >> "$STEP_TIMES"
     /bin/bash "scripts/$script" || fail "$script failed"
     echo "$script $((SECONDS - start))" >> "$STEP_TIMES"
   done
@@ -59,16 +67,19 @@ other_scripts_cases() {
 # whole macOS runner froze, log and all, in 4 jobs of 33 (B575ca).
 cargo --version > /dev/null
 
+slow_watch 200 "$STEP_TIMES" & WATCH=$!
+
 in_background other_scripts
 /bin/bash scripts/ci-scripts-test.sh "$STEP_TIMES" & MAIN=$!
 wait "$MAIN" || fail "ci-scripts-test.sh failed"
 MAIN=""
 collect
+end_watch
 
 echo
 # shellcheck disable=SC2031 # the subshell of a group counts its own
 echo "the test scripts took $SECONDS s; each group's own seconds, the slowest first:"
-sort -k2,2 -rn "$STEP_TIMES" | sed 's/^/  /'
+awk '$2 != "start"' "$STEP_TIMES" | sort -k2,2 -rn | sed 's/^/  /'
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS of the test scripts failed"
   exit 1

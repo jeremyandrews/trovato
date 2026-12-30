@@ -6,7 +6,8 @@
 #
 #   WORK    a temporary directory; finish removes it
 #   FAILS   the count of failed cases so far
-#   TIMES   a file to add each group's name and seconds to, or empty for none
+#   TIMES   a file to write each group's times to, or empty for none: a line
+#           "<group> start <epoch seconds>", and "<group> <seconds>" at its end
 #   fail    prints a failed case and adds one to FAILS
 #
 #   trap finish EXIT       # as soon as WORK exists
@@ -25,7 +26,7 @@ BACKGROUND=""
 # group that stopped part way leaves none and fails the run.
 in_background() {
   mkdir "$WORK/$1.group"
-  echo "$SECONDS" > "$WORK/$1.start"
+  [ -z "$TIMES" ] || echo "$1 start $(date +%s)" >> "$TIMES"
   (
     WORK="$WORK/$1.group" FAILS=0 SECONDS=0
     "$1_cases"
@@ -121,19 +122,33 @@ finish() {
     if type "${name}_stopped" > /dev/null 2>&1; then "${name}_stopped" "$WORK/$name.group" || true; fi
     echo "stopped before the $name cases ended; their output so far:"
     cat "$WORK/$name.log"
-    [ -z "$TIMES" ] || echo "$name $((SECONDS - $(cat "$WORK/$name.start"))) cut short" >> "$TIMES"
   done
   rm -rf "$WORK" || true
 }
 
-# slow_warning <seconds taken> <seconds wanted> <times file>: past the seconds
-# wanted, a warning annotation with the three slowest groups in the file. It
-# never fails: a job's own limit is what stops it.
+# slow_warning <seconds> <times file> [<epoch seconds now>]: a warning
+# annotation that the tests have run that long, with the three groups that took
+# or have taken the longest, by the file. It never fails: a job's own limit is
+# what stops it. The line starts with a newline of its own, because it may come
+# while another process prints and an annotation has to start its line.
 slow_warning() {
   local slowest=""
-  [ "$1" -gt "$2" ] || return 0
-  if [ -s "$3" ]; then
-    slowest=$(sort -k2,2 -rn "$3" | awk 'NR <= 3 { printf "%s%s %s s%s", s, $1, $2, (NF > 2 ? " (cut short)" : ""); s = ", " }') || true
+  if [ -s "$2" ]; then
+    slowest=$(awk -v now="${3:-$(date +%s)}" '
+      $2 == "start" { start[$1] = $3; next }
+      { took[$1] = $2 }
+      END {
+        for (g in took) print g, took[g]
+        for (g in start) if (!(g in took)) print g, now - start[g], "running"
+      }' "$2" | sort -k2,2 -rn | awk 'NR <= 3 { printf "%s%s %s s%s", s, $1, $2, (NF > 2 ? " (still running)" : ""); s = ", " }') || true
   fi
-  echo "::warning title=The script tests are slow::They took $1 s, over the $2 s they should stay inside. The slowest: ${slowest:-no group ended}. Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
+  printf '\n%s\n' "::warning title=The script tests are slow::They have run for $1 s and are not done. The slowest: ${slowest:-no group started}. Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
+}
+
+# slow_watch <seconds> <times file>: run in the background, it gives the
+# slow_warning once this shell has run that long, while the tests go on. The
+# caller ends it with stop_tree when they are done before that.
+slow_watch() {
+  if [ "$SECONDS" -lt "$1" ]; then sleep "$(($1 - SECONDS))"; fi
+  slow_warning "$1" "$2"
 }

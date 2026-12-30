@@ -3655,8 +3655,12 @@ hang_cases() {
 }
 hang_stopped() { kill -KILL "$(cat "$G/left.pid")"; }
 # Alike but for the order they end in, which the files they wait for settle.
-first_cases() { while [ ! -e "$G/go" ]; do sleep 0.1; done; echo "ok   first: a case"; }
+first_cases() { while [ ! -e "$G/go" ]; do command sleep 0.1; done; echo "ok   first: a case"; }
 second_cases() { : > "$G/second"; echo "ok   second: a case"; }
+# What room does while it waits: each time, the groups it waits for.
+if [ -n "${ROOM:-}" ]; then
+  sleep() { printf '%s\n' "$BACKGROUND" | sed 's/:[0-9]*//g' >> "$G/waits"; command sleep "$@"; }
+fi
 for group in $1; do
   [ -z "${ROOM:-}" ] || room "$ROOM"
   in_background "$group"
@@ -3714,33 +3718,83 @@ if [ "$rc" = 143 ]; then pass "groups: a run told to stop ends with that status"
 expect "groups: and all that its groups started has ended" 0 groups_wait groups_ended
 groups_clean
 expect "groups: and its directory is gone" 1 test -e "$WORK/groups/state/work"
-expect "groups: a group cut short is in the times as such" 0 grep -qE '^hang [0-9]+ cut short$' "$WORK/groups/state/times"
+expect "groups: a group cut short is in the times by its start alone" 0 \
+  awk '$1 == "hang" { n++; if ($2 != "start" || $3 !~ /^[0-9]+$/) bad = 1 } END { exit !(n == 1 && !bad) }' "$WORK/groups/state/times"
 
 # room: a group waits for its place, and the times name each that ended.
 rm -rf "$WORK/groups/state" && mkdir "$WORK/groups/state"
 ROOM=1 G="$WORK/groups/state" ROOT="$ROOT" "$WORK/groups/run" "first second" > "$WORK/groups/log" 2>&1 & groups_pid=$!
-sleep 1
-expect "groups: with room for one the second has not started" 1 test -e "$WORK/groups/state/second"
+# The first cannot end before the file go is there, so once the runner has
+# waited, what it held back shows in the groups it waited for.
+expect "groups: with room for one the runner waits" 0 groups_wait test -s "$WORK/groups/state/waits"
+expect "groups: for the first, the second not started" 0 awk 'NR == 1 { exit $0 != " first" }' "$WORK/groups/state/waits"
+expect "groups: and no case of the second has run" 1 test -e "$WORK/groups/state/second"
 : > "$WORK/groups/state/go"
 expect "groups: and it runs once the first has ended" 0 wait "$groups_pid"
 expect "groups: with its cases printed after the first's" 0 before "$WORK/groups/log" "ok   first: a case" "ok   second: a case"
-if [ "$(sed 's/ [0-9]*$//' "$WORK/groups/state/times" | tr '\n' ' ')" = "first second " ]; then pass "groups: each group's seconds are written down"
+if [ "$(sed 's/ [0-9]*$//' "$WORK/groups/state/times" | tr '\n' ' ')" = "first start first second start second " ]; then pass "groups: each group's seconds are written down"
 else fail "groups: each group's seconds are written down"; sed 's/^/     /' "$WORK/groups/state/times"; fi
 
-# slow_warning (B575ca), on durations made up here: no real time is read.
-printf 'budget 12\nci_tools 71\nattribution-check-test.sh 14\nrecipe 40 cut short\nwatchdog 57\n' > "$WORK/times"
-expect "slow warning: at 200 s of 200 nothing is said" 0 slow_warning 200 200 "$WORK/times"
-if [ -s "$WORK/out" ]; then fail "slow warning: nothing at all"; else pass "slow warning: nothing at all"; fi
-expect "slow warning: at 201 s it fails nothing" 0 slow_warning 201 200 "$WORK/times"
-has "slow warning: and names the slowest groups, the slowest first" "$WORK/out" "::warning title=The script tests are slow::They took 201 s, over the 200 s they should stay inside. The slowest: ci_tools 71 s, watchdog 57 s, recipe 40 s (cut short). Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
-expect "slow warning: with no times written it still fails nothing" 0 slow_warning 201 200 "$WORK/no-such-times"
-if grep -q '^::warning .*They took 201 s' "$WORK/out"; then pass "slow warning: and still warns"; else fail "slow warning: and still warns"; sed 's/^/     /' "$WORK/out"; fi
+# slow_warning (B575ca), on times made up here: no real time is read.
+printf 'budget 12\nci_tools start 1000\nattribution-check-test.sh start 1100\nrecipe start 1140\nci_tools 71\nwatchdog 57\n' > "$WORK/times"
+expect "slow warning: it fails nothing" 0 slow_warning 200 "$WORK/times" 1200
+has "slow warning: it names the slowest groups, those still running by their time so far" "$WORK/out" "::warning title=The script tests are slow::They have run for 200 s and are not done. The slowest: attribution-check-test.sh 100 s (still running), ci_tools 71 s, recipe 60 s (still running). Find what was added to them before raising the job's limit (docs/testing-ci.md, \"Scripts under macOS bash 3.2\")."
+expect "slow warning: with no times written it still fails nothing" 0 slow_warning 200 "$WORK/no-such-times"
+if grep -q '^::warning .*They have run for 200 s' "$WORK/out"; then pass "slow warning: and still warns"; else fail "slow warning: and still warns"; sed 's/^/     /' "$WORK/out"; fi
 
-# The macOS job and the Unit tests job run the same test scripts.
-unit_scripts=$(sed -n 's|^          \./scripts/\([a-z0-9-]*-test\.sh\)$|\1|p' "$ROOT/.github/workflows/ci.yml" | sort)
-mac_scripts=$(grep -oE '[a-z0-9-]+-test\.sh' "$ROOT/scripts/ci-bash32-tests.sh" | sort -u)
-if [ -n "$unit_scripts" ] && [ "$unit_scripts" = "$mac_scripts" ]; then pass "macOS bash: the job runs every test script Linux runs"
-else fail "macOS bash: the job runs every test script Linux runs"; printf '     Linux: %s\n     macOS: %s\n' "$(tr "\n" " " <<< "$unit_scripts")" "$(tr "\n" " " <<< "$mac_scripts")"; fi
+# ci-bash32-tests.sh (B575ca), with stand-ins for the scripts it runs. On Linux
+# /bin/bash is a newer one, so the copy goes without the line that refuses it.
+# A stand-in for sleep holds the wait for the warning, which is the only one that
+# long, until the test lets it go, so none of this reads real time.
+MAC="$WORK/mac"
+mkdir -p "$MAC/scripts" "$MAC/bin"
+cp "$ROOT/scripts/case-groups.sh" "$MAC/scripts/"
+grep -v "^bash -c 'case \"\$BASH_VERSION\"" "$ROOT/scripts/ci-bash32-tests.sh" > "$MAC/scripts/ci-bash32-tests.sh"
+printf '#!/bin/bash\n' > "$MAC/bin/cargo"
+cat > "$MAC/bin/sleep" <<'STUB'
+#!/bin/bash
+case "$1" in
+  (1[0-9][0-9] | 200) while [ ! -e "$MAC/passed" ]; do /bin/sleep 0.1; done ;;
+  (*) exec /bin/sleep "$@" ;;
+esac
+STUB
+chmod +x "$MAC/bin/cargo" "$MAC/bin/sleep"
+# What the Linux job runs, by the lines of its one step.
+unit_scripts=$(awk '
+  /^  [A-Za-z0-9_-]+:$/ { job = $1; step = 0 }
+  /^      - / { step = (job == "unit-tests:" && $0 == "      - name: Test the timing scripts") }
+  step && /^          \.\/scripts\/[a-z0-9-]+\.sh$/ { sub(/.*\//, ""); print }' "$ROOT/.github/workflows/ci.yml" | sort)
+for script in $unit_scripts; do
+  printf '#!/bin/bash\necho "%s" >> "$MAC/ran"\n' "$script" > "$MAC/scripts/$script"
+done
+# shellcheck disable=SC2016 # the stand-in's own
+echo 'while [ ! -e "$MAC/go" ]; do /bin/sleep 0.1; done; [ ! -e "$MAC/fails" ]' >> "$MAC/scripts/attribution-check-test.sh"
+mac_start() { # mac_start: a run of it, in mac/log
+  rm -f "$MAC/ran" "$MAC/go" "$MAC/passed"
+  MAC="$MAC" PATH="$MAC/bin:$PATH" /bin/bash "$MAC/scripts/ci-bash32-tests.sh" > "$MAC/log" 2>&1 & mac_pid=$!
+}
+mac_start
+expect "macOS bash: the last script runs" 0 groups_wait grep -qs attribution-check-test.sh "$MAC/ran"
+expect "macOS bash: no warning before the 200 s have passed" 1 grep '^::warning' "$MAC/log"
+: > "$MAC/passed"
+expect "macOS bash: then it comes while a script still runs, and names it" 0 groups_wait \
+  grep -qE '^::warning .*They have run for 200 s and are not done\. The slowest: .*attribution-check-test\.sh [0-9]+ s \(still running\)' "$MAC/log"
+expect "macOS bash: with the run going on" 0 kill -0 "$mac_pid"
+: > "$MAC/go"
+expect "macOS bash: and the warning fails nothing" 0 wait "$mac_pid"
+if [ -n "$unit_scripts" ] && [ "$unit_scripts" = "$(sort "$MAC/ran")" ]; then pass "macOS bash: it ran every test script Linux runs, once"
+else fail "macOS bash: it ran every test script Linux runs, once"; printf '     Linux: %s\n     macOS: %s\n' "$(tr "\n" " " <<< "$unit_scripts")" "$(sort "$MAC/ran" | tr "\n" " ")"; fi
+touch "$MAC/fails"
+mac_start
+: > "$MAC/go"
+expect "macOS bash: a failed script fails the run" 1 wait "$mac_pid"
+has "macOS bash: and is named" "$MAC/log" "FAIL attribution-check-test.sh failed"
+expect "macOS bash: a run done in time gives no warning" 1 grep '^::warning' "$MAC/log"
+mac_job() {
+  awk '/^  [A-Za-z0-9_-]+:$/ { job = $1 }
+    job == "macos-bash:" && $0 == "        run: exec /bin/bash ./scripts/ci-bash32-tests.sh" { n++ } END { exit n != 1 }' "$ROOT/.github/workflows/ci.yml"
+}
+expect "macOS bash: the job runs it" 0 mac_job
 
 # ── ci-check-bash32.sh (B575h) ───────────────────────────────────────────────
 

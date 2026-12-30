@@ -228,8 +228,8 @@ jobs:
     # it, when half of ci-scripts-test.sh ran one case after another. Of it, about
     # 25 s are the checkout and the parse check, 10 the pinned toolchain, and the
     # rest the test scripts, side by side on three cores (ci-bash32-tests.sh).
-    # When the test scripts take over 200 s, a warning annotation names the
-    # slowest groups of cases: find what was added to them before raising this.
+    # If the test scripts are not done after 200 s, a warning annotation names
+    # the slowest groups of cases: find what was added to them before raising this.
     timeout-minutes: 4
     steps:
       - uses: actions/checkout@v5
