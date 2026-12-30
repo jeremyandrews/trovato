@@ -383,8 +383,8 @@ ends:
 The other command line writes that change site data (`config import`,
 `trovato import`, `locale import`, `plugin enable` and the like) clear the
 page cache through `clear_everywhere` but send no CDN purge. The rest (`mail`,
-`message`, `export`, `domain check`, `drupal extract`) change nothing a page
-shows; `queue-runner` writes the runtime state above.
+`message`, `export`, `domain check` and the source extraction command) change
+nothing a page shows; `queue-runner` writes the runtime state above.
 
 **Redis memory.** Entries are JSON of up to about 1 MiB each, each living
 `PAGE_CACHE_TTL` seconds. Sessions share the same Redis: size `maxmemory` for
