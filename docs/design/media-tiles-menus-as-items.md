@@ -2100,10 +2100,10 @@ store), BG11u (stages for non content kinds).
     on `main`.
     Waits on: nothing. Unblocks: BG15y, pattern redirects and the URL tester,
     the trailing slash setting.
-    What landed: `20270102021744_redirect_kernel_table.sql` makes the table
+    What landed: `20270102075740_redirect_kernel_table.sql` makes the table
     (or adds the four columns to the plugin's), rewrites sources without a
     trailing slash (each row dropped is a `NOTICE` in the migration's log);
-    `20270102024840_redirect_target_item_index.sql` builds the partial
+    `20270102083923_redirect_target_item_index.sql` builds the partial
     `idx_redirect_target_item` concurrently. The plugin's `004` adds its
     constraint in a `DO` block, only when it is missing: the plugin runner
     records files by name and never rechecks their content, so no `005` was
