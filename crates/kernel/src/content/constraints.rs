@@ -32,8 +32,8 @@
 //! warning, never refused for it.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
 
 use chrono::NaiveDate;
 use regex::Regex;
@@ -43,6 +43,7 @@ use trovato_sdk::types::{FieldDefinition, FieldType};
 
 use crate::content::field_value::form_values;
 use crate::content::field_values::FieldValueError;
+use crate::pattern_store::PatternStore;
 
 /// The code of a refusal for a missing or empty required value.
 pub const REQUIRED: &str = "required";
@@ -295,46 +296,27 @@ fn date_of_text(text: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
-/// Compiled patterns, shared by the whole process and keyed by the pattern
-/// as written, with the refusal of one that does not compile, so a stored
-/// unusable pattern is not compiled again on every write; cleared whole when
-/// it reaches [`PATTERN_CACHE_LIMIT`].
-type CompiledPattern = Result<Arc<Regex>, String>;
-static PATTERNS: LazyLock<Mutex<HashMap<String, CompiledPattern>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Compiled patterns, shared by the whole process, each with the refusal of one
+/// that does not compile, so a stored unusable pattern is not compiled again on
+/// every write.
+static PATTERNS: LazyLock<PatternStore<Regex, String>> =
+    LazyLock::new(|| PatternStore::new(PATTERNS_KEPT, |_| 1));
 
 /// How many compiled patterns [`PATTERNS`] holds at most.
-const PATTERN_CACHE_LIMIT: usize = 256;
+const PATTERNS_KEPT: usize = 256;
 
-/// `pattern` compiled, anchored to the whole value, from the cache when it
+/// `pattern` compiled, anchored to the whole value, from the store when it
 /// was compiled before.
 pub(crate) fn compiled(pattern: &str) -> Result<Arc<Regex>, String> {
     if pattern.len() > MAX_PATTERN_BYTES {
         return Err(format!("is longer than {MAX_PATTERN_BYTES} bytes"));
     }
-    // A poisoned lock only means another thread panicked holding it; the map
-    // is still a valid cache.
-    if let Some(hit) = PATTERNS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(pattern)
-    {
-        return hit.clone();
-    }
-    // Compiled outside the lock: two writers missing at once may both
-    // compile, and the first one stored is kept.
-    let compiled = regex::RegexBuilder::new(&format!("^(?:{pattern})$"))
-        .size_limit(1 << 20)
-        .build()
-        .map(Arc::new)
-        .map_err(|e| format!("does not compile: {e}"));
-    let mut cache = PATTERNS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cache.len() >= PATTERN_CACHE_LIMIT && !cache.contains_key(pattern) {
-        cache.clear();
-    }
-    cache.entry(pattern.to_string()).or_insert(compiled).clone()
+    PATTERNS.get_or_compile(pattern, |pattern| {
+        regex::RegexBuilder::new(&format!("^(?:{pattern})$"))
+            .size_limit(1 << 20)
+            .build()
+            .map_err(|e| format!("does not compile: {e}"))
+    })
 }
 
 /// Read `field`'s constraints: the usable ones, and a description of each

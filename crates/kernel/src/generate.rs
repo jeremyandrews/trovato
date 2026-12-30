@@ -892,9 +892,10 @@ async fn already_generated(pool: &PgPool, wanted: &serde_json::Value) -> Result<
         );
     }
     // A migrated database starts with the anonymous user, the service accounts, the default site
-    // and the Live stage tag, and nothing else any of these tables hold.
+    // and the Live stage tag, and the tiles of its standard menus (items of kind 6), and nothing else
+    // any of these tables hold.
     let has_content: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM item) \
+        "SELECT EXISTS (SELECT 1 FROM item WHERE kind <> 6) \
          OR EXISTS (SELECT 1 FROM users WHERE id <> '00000000-0000-0000-0000-000000000000' AND service_kind IS NULL) \
          OR EXISTS (SELECT 1 FROM category_tag WHERE id <> $1) \
          OR EXISTS (SELECT 1 FROM file_managed) \

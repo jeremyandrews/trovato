@@ -28,6 +28,7 @@ use crate::middleware::TenantResolution;
 use crate::models::stage::LIVE_STAGE_ID;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::models::tile::Tile;
+use crate::models::tile_store::{self, tiles_sql};
 use crate::models::{MenuLink, SiteConfig};
 use crate::services::standard_menus;
 use crate::theme::default_tiles::{PLACED_KEY, lock_names};
@@ -262,7 +263,7 @@ impl Replacement {
         .context("failed to read whose menu links these are")?;
         let brings_tile: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM unnest($2::uuid[]) AS brought (id) \
-             WHERE NOT EXISTS (SELECT 1 FROM tile t \
+             WHERE NOT EXISTS (SELECT 1 FROM tile_placement t \
                                WHERE t.id = brought.id AND t.tenant_id <> $1))",
         )
         .bind(site)
@@ -285,28 +286,29 @@ impl Replacement {
             }
         }
         if brings_tile {
-            gone += sqlx::query(
-                "DELETE FROM tile WHERE tenant_id = $1 \
+            let seeded: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM tile_placement WHERE tenant_id = $1 \
                  AND id = md5($1::text || ':main_menu')::uuid AND id <> ALL($2)",
             )
             .bind(site)
             .bind(&kept)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
-            .context("failed to remove the seeded menu tile")?
-            .rows_affected();
+            .context("failed to read the seeded menu tile")?;
+            gone += delete_tiles(&mut tx, &seeded, site).await?;
         } else if brings_links && !self.keeps_tile {
-            let untouched = sqlx::query(
-                "DELETE FROM tile WHERE tenant_id = $1 \
+            let seeded: Vec<Uuid> = sqlx::query_scalar(tiles_sql!(
+                "SELECT id",
+                "WHERE tenant_id = $1 \
                  AND id = md5($1::text || ':main_menu')::uuid AND id <> ALL($2) \
-                 AND region = 'navigation' AND status = 1",
-            )
+                 AND region = 'navigation' AND status = 1"
+            ))
             .bind(site)
             .bind(&kept)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
-            .context("failed to remove the seeded menu tile")?
-            .rows_affected();
+            .context("failed to read the seeded menu tile")?;
+            let untouched = delete_tiles(&mut tx, &seeded, site).await?;
             if untouched > 0 {
                 // The header draws the menu again (`standard_menus::settle`).
                 sqlx::query(
@@ -324,28 +326,29 @@ impl Replacement {
         }
         if !self.standard.is_empty() {
             let (ids, names): (Vec<Uuid>, Vec<&str>) = self.standard.iter().copied().unzip();
-            gone += sqlx::query(
-                "DELETE FROM tile USING unnest($2::uuid[], $3::text[]) AS brought (id, name) \
-                 WHERE tile.tenant_id = $1 AND tile.id <> ALL($4) \
-                   AND tile.id = md5($1::text || ':' || brought.name)::uuid \
-                   AND NOT EXISTS (SELECT 1 FROM tile t \
+            let seeded: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT p.id FROM tile_placement p \
+                 JOIN unnest($2::uuid[], $3::text[]) AS brought (id, name) \
+                   ON p.id = md5($1::text || ':' || brought.name)::uuid \
+                 WHERE p.tenant_id = $1 AND p.id <> ALL($4) \
+                   AND NOT EXISTS (SELECT 1 FROM tile_placement t \
                                    WHERE t.id = brought.id AND t.tenant_id <> $1)",
             )
             .bind(site)
             .bind(&ids)
             .bind(&names)
             .bind(&kept)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
-            .context("failed to remove the seeded menu tiles")?
-            .rows_affected();
+            .context("failed to read the seeded menu tiles")?;
+            gone += delete_tiles(&mut tx, &seeded, site).await?;
         }
         if !self.others.is_empty() {
             let (ids, names): (Vec<Uuid>, Vec<&str>) = self.others.iter().copied().unzip();
             gone += sqlx::query(
                 "UPDATE site_config SET updated = NOW(), value = value - ARRAY(\
                      SELECT brought.name FROM unnest($3::uuid[], $4::text[]) AS brought (id, name) \
-                     WHERE NOT EXISTS (SELECT 1 FROM tile t \
+                     WHERE NOT EXISTS (SELECT 1 FROM tile_placement t \
                                        WHERE t.id = brought.id AND t.tenant_id <> $1)) \
                  WHERE tenant_id = $1 AND key = $2 AND value ?| $4",
             )
@@ -360,11 +363,23 @@ impl Replacement {
         }
         tx.commit().await?;
         if gone > 0 {
+            tile_store::written(site);
             crate::menu::invalidate_config_menus();
             crate::models::site_config::bump_for_key(PLACED_KEY);
         }
         Ok(())
     }
+}
+
+/// Delete the placements `ids` of `site`, each with its tile when nothing else
+/// places it, and say how many there were.
+async fn delete_tiles(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ids: &[Uuid],
+    site: Uuid,
+) -> Result<u64> {
+    let gone = tile_store::delete(tx, ids, Some(site)).await?;
+    Ok(u64::try_from(gone.len()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

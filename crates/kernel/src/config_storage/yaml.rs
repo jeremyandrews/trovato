@@ -54,6 +54,7 @@ use super::{
 use crate::file::{DEFAULT_UPLOAD_MAX_FILE_SIZE, FileService, format_size};
 use crate::gather::types::GatherQuery;
 use crate::models::tile::Tile;
+use crate::models::tile_store;
 use crate::models::{Category, ItemType, Language, Menu, MenuLink, Role, Stage, Tag, UrlAlias};
 use trovato_sdk::types::FieldDefinition;
 
@@ -96,13 +97,13 @@ pub const ENTITY_TYPE_ORDER: &[&str] = &[
     // the reference index records only files that exist when the item is saved.
     entity_types::FILE,
     entity_types::ITEM,
-    // After ITEM: a translation names the item it translates, so a config set
-    // that ships both imports in one pass.
-    entity_types::ITEM_TRANSLATION,
     // Before TILE and MENU_LINK: a link with no menu here is given one, whose
     // label would then be a guess at the file's.
     entity_types::MENU,
     entity_types::TILE,
+    // After ITEM and TILE: a translation names the item it translates, which a
+    // tile's is too, so a config set that ships both imports in one pass.
+    entity_types::ITEM_TRANSLATION,
     entity_types::MENU_LINK,
 ];
 
@@ -932,6 +933,7 @@ async fn import_set(
     validate_gather_providers(&parsed, &mut failures);
     validate_plugins(storage, pool, &parsed, &mut result.warnings, &mut failures).await;
     validate_removed_fields(pool, &parsed, &mut failures).await;
+    validate_tiles(pool, &parsed, &mut failures).await;
     // An `env:` value is the operator's, never resolved into a site's row.
     let no_env = |_: &str| None;
     let env: &SecretLookup = if site.is_some() { &no_env } else { env };
@@ -1187,6 +1189,8 @@ async fn import_set(
                 }
             }
         }
+
+        result.warnings.extend(storage.take_warnings());
 
         // One that was not stored after all leaves no link to it behind.
         let missing = storage.missing_links(&coming).await;
@@ -1850,6 +1854,11 @@ async fn same_as_stored(
         return Ok(entity_yaml(&ConfigEntity::Role(stored.clone()))
             == entity_yaml(&ConfigEntity::Role(filled)));
     }
+    if let (ConfigEntity::Tile(stored), ConfigEntity::Tile(incoming)) = (stored, &pe.entity) {
+        // A file from before tiles were items may say it in other words.
+        let mut conn = pool.acquire().await?;
+        return tile_store::stored_as_said(&mut conn, incoming, stored).await;
+    }
     let written = entity_yaml(stored);
     Ok(written.is_some()
         && written == entity_yaml(&pe.entity)
@@ -2398,6 +2407,44 @@ fn validate_item_comment_modes(
                 ),
             });
         }
+    }
+}
+
+/// Fail every tile file that could not be stored ([`tile_store::refusals`]):
+/// found only at its save, the menu tile it replaces would be gone already.
+async fn validate_tiles(
+    pool: &PgPool,
+    parsed: &BTreeMap<String, Vec<ParsedEntity>>,
+    failures: &mut Vec<ConfigImportFailure>,
+) {
+    let files: Vec<(&str, &Tile)> = parsed
+        .get(entity_types::TILE)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| match &pe.entity {
+            ConfigEntity::Tile(tile) => Some((pe.filename.as_str(), tile)),
+            _ => None,
+        })
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let tiles: Vec<&Tile> = files.iter().map(|(_, tile)| *tile).collect();
+    match tile_store::refusals(pool, &tiles).await {
+        Ok(refused) => {
+            for (id, error) in refused {
+                for (filename, _) in files.iter().filter(|(_, tile)| tile.id == id) {
+                    failures.push(ConfigImportFailure {
+                        filename: (*filename).to_string(),
+                        error: error.clone(),
+                    });
+                }
+            }
+        }
+        Err(e) => failures.push(ConfigImportFailure {
+            filename: "(tiles)".to_string(),
+            error: format!("{e:#}"),
+        }),
     }
 }
 
@@ -4455,6 +4502,8 @@ fn deserialize_entity(entity_type: &str, content: &str) -> Result<ParsedFile> {
                 crate::models::tile::section_menu_settings(&tile.config)
                     .map_err(|message| anyhow::anyhow!("invalid tile config: {message}"))?;
             }
+            crate::models::tile_store::rules_of(&tile.visibility, None)
+                .map_err(|why| anyhow::anyhow!("invalid tile visibility: {why}"))?;
             Ok(ParsedFile::plain(ConfigEntity::Tile(tile)))
         }
         entity_types::LENS => {
