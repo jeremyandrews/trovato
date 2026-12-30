@@ -1075,7 +1075,7 @@ fn a_stored_value_no_longer_offered_is_kept() {
     run_test(async {
         let a = seed_site("bg151stale").await;
         let owner = Browser::sign_in(app(), &a.host, "owner").await;
-        // A tile type of the site's own, which the form does not offer.
+        // A tile type every site has, which the form does not offer.
         let own = format!("gone_kind_{}", &Uuid::now_v7().simple().to_string()[20..]);
         let (db, kind) = (app().db.clone(), own.clone());
         defer_cleanup(move || async move {
@@ -1104,7 +1104,8 @@ fn a_stored_value_no_longer_offered_is_kept() {
             },
         )
         .await
-        .expect("a tile type of the site's own");
+        .expect("a tile type every site has");
+        common::ship_type(&app().db, &own).await;
         for (name, kind, config, visibility, field, value) in [
             (
                 "old_gather",

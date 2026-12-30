@@ -818,10 +818,10 @@ fn a_network_group_type_cannot_be_edited_from_a_sites_host() {
     });
 }
 
-/// (f) A site type named like a network item type is refused with the name
+/// (f) A site type named like a shipped item type is refused with the name
 /// clash item types give, and neither a type nor an item type is made.
 #[test]
-fn a_site_type_named_like_a_network_item_type_is_refused() {
+fn a_site_type_named_like_a_shipped_item_type_is_refused() {
     run_test(async {
         let app = host_app();
         let a = site_with_owner("clash").await;
@@ -833,9 +833,9 @@ fn a_site_type_named_like_a_network_item_type_is_refused() {
         });
         app.state
             .content_types()
-            .create(&name, "Network kind", None, json!({ "fields": [] }))
+            .replace(&name, "Shipped kind", None, json!({ "fields": [] }))
             .await
-            .expect("a network item type");
+            .expect("a shipped item type");
 
         let (status, _) = add_type(app, Some(&a.host), &a.owner, &name, "Clash").await;
         assert_eq!(
@@ -1002,7 +1002,13 @@ fn a_single_sites_group_type_screens_are_unchanged() {
             network_item_type(app, &name).await,
             "the item type is the network's"
         );
-        assert!(site_item_type_owners(app, &name).await.is_empty());
+        // The main site has no copy of its own type; the sites other tests made
+        // in this database are each given one.
+        assert!(
+            !site_item_type_owners(app, &name)
+                .await
+                .contains(&trovato_kernel::models::tenant::DEFAULT_TENANT_ID)
+        );
         let (status, html) = get(app, None, &cookies, &format!("{LIST}/{name}/roles")).await;
         assert_eq!(status, StatusCode::OK, "{html}");
 

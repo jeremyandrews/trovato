@@ -259,10 +259,10 @@ fn type_form_pairs<'a>(label: &'a str, machine_name: &'a str) -> Vec<(&'a str, &
     ]
 }
 
-/// The stored row of the network type `item_type`: label, description and
-/// settings.
+/// The stored row of the type `item_type` as the main site reads it: label,
+/// description and settings.
 async fn stored(pool: &sqlx::PgPool, item_type: &str) -> (String, Option<String>, Value) {
-    sqlx::query_as("SELECT label, description, settings FROM item_type WHERE type = $1")
+    sqlx::query_as("SELECT label, description, settings FROM item_type_of(NULL, $1)")
         .bind(item_type)
         .fetch_one(pool)
         .await
@@ -1948,8 +1948,8 @@ fn an_owner_edits_rules_on_their_own_sites_type_and_no_other() {
             "B's type took A's rule"
         );
 
-        // On B's host the owner of A holds nothing, and on A's host a
-        // network type is not A's to edit.
+        // On B's host the owner of A holds nothing, and on A's host a type
+        // the kernel ships is A's to edit, for A alone.
         let (status, _) = get_page(app, Some(&b.host), &cookies, bucket, &edit).await;
         assert_ne!(status, StatusCode::OK, "A's owner opened B's type");
         let (status, html) = get_page(
@@ -1960,7 +1960,7 @@ fn an_owner_edits_rules_on_their_own_sites_type_and_no_other() {
             "/admin/structure/types/page/edit",
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{html}");
+        assert_eq!(status, StatusCode::OK, "{html}");
     });
 }
 

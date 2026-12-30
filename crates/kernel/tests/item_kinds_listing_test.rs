@@ -244,6 +244,7 @@ async fn seed_of(app: &TestApp, home: (Uuid, Uuid)) -> Seed {
         )
         .await
         .expect("create a type of this kind");
+        common::ship_type(&app.db, &name).await;
         app.state
             .content_types()
             .replace(&name, &name, None, settings)

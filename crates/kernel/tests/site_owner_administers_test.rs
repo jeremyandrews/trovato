@@ -2485,8 +2485,14 @@ fn field_access_finds_only_the_sites_own_types() {
         let agent = Agent::new(a.tenant, a.owner).await;
         let missing = format!("nothing_{}", suffix());
 
+        // A site another test makes meanwhile is given a copy of the template.
+        let stored = async |kind: &str| {
+            let mut types = stored_types(kind).await;
+            types.retain(|(site, _)| site.is_none_or(|site| site == a.tenant || site == b.tenant));
+            types
+        };
         for kind in [&network, &theirs, &missing] {
-            let before = (stored_types(kind).await, field_grants(kind).await);
+            let before = (stored(kind).await, field_grants(kind).await);
             let path = access_page(kind);
             assert_eq!(owner.get(&path).await.status, StatusCode::NOT_FOUND);
             // The post carries a good token and form, of the site's own type.
@@ -2511,7 +2517,7 @@ fn field_access_finds_only_the_sites_own_types() {
                 .await
                 .expect_err("no proposal is described");
             assert!(refused.contains(&expected), "{refused}");
-            assert_eq!((stored_types(kind).await, field_grants(kind).await), before);
+            assert_eq!((stored(kind).await, field_grants(kind).await), before);
         }
         let proposals: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tool_proposal WHERE user_id = $1")
@@ -2782,7 +2788,11 @@ fn a_network_administrator_sets_field_access_as_before() {
             held(crew).await,
             ["edit", "view"].map(|op| field_permission(op, &kind, "note"))
         );
-        assert_eq!(held(desk).await, [view.clone()], "not the screen's to change");
+        assert_eq!(
+            held(desk).await,
+            [view.clone()],
+            "not the screen's to change"
+        );
 
         let path = format!("/admin/structure/types/{kind}/fields/note/delete");
         saved(&admin.submit(&path, "field_delete_form", &path, "").await);

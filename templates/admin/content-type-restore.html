@@ -15,7 +15,7 @@
         {% for label in going.fields_lost_labels %}<li>{{ label }}</li>{% endfor %}
     </ul>
     {% endif %}
-    <p>{{ t(s="The content stays. What it holds in a field that goes is kept, and may still show on its page, without the field's label. A limit on who may see or change a field goes with the change that set it.") }}</p>
+    <p>{{ t(s="The content stays. What it holds in a field that goes is kept, and may still show on its page. A limit on who may see or change a field goes with the change that set it.") }}</p>
     {{ form | safe }} {# SAFE: rendered by the theme engine from a kernel-built Form; every value is escaped by the form templates #}
     <p><a href="/admin/structure/types/{{ type_name }}/edit">{{ t(s="Cancel") }}</a></p>
 </div>

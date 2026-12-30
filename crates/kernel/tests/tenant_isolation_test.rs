@@ -12526,7 +12526,9 @@ async fn scale_run(full: bool, network: usize) -> ScaleStatements {
             && site_item_page
                 .iter()
                 .zip(&single_item_page)
-                .all(|(site, single)| format!("{site} ").contains(&format!(" from {} ", table(single))));
+                .all(|(site, single)| {
+                    format!("{site} ").contains(&format!(" from {} ", table(single)))
+                });
         assert!(
             same,
             "a site's item page runs the statements a single site's runs: \

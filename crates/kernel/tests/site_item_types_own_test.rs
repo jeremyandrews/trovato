@@ -1500,31 +1500,45 @@ async fn the_upgrade_changes_no_sites_types() {
     assert_eq!(install.rows(TYPES).await, stored);
 }
 
-/// An item page shows the fields its own site's type has.
+/// An item page follows its own site's type: a field one site limits is hidden
+/// from that site's visitors alone.
 #[test]
-fn an_item_page_shows_its_own_sites_fields() {
+fn an_item_page_follows_its_own_sites_type() {
     run_test(async {
         let (a, b) = (seed_site("s5pa").await, seed_site("s5pb").await);
         let name = type_name("notice");
         shipped_content(&name, "Notice").await;
-        change(&a, &name, "Notice of A", "a_words").await;
-        for (site, shows) in [(&a, true), (&b, false)] {
+        for site in [&a, &b] {
+            change(site, &name, "Our notice", "inner_words").await;
+        }
+        sqlx::query(
+            "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields,1,settings,access}', \
+                 '{\"view\": true}') WHERE tenant_id = $1 AND type = $2",
+        )
+        .bind(a.tenant)
+        .bind(&name)
+        .execute(&app().db)
+        .await
+        .unwrap();
+        app().state.content_types().reload_from_db().await.unwrap();
+        for (site, shows) in [(&a, false), (&b, true)] {
             let id = make_item(
                 site,
                 &name,
                 "Posted",
-                json!({ "body_words": { "value": "shared words" }, "a_words": { "value": "only on A" } }),
+                json!({ "body_words": { "value": "shared words" },
+                        "inner_words": { "value": "for the crew" } }),
             )
             .await
             .unwrap();
-            let page = Browser::owner_of(site)
-                .await
-                .page(&format!("/item/{id}"))
-                .await;
+            let visitor = Browser {
+                host: site.host.clone(),
+                ip: common::test_ip_for(&Uuid::now_v7().to_string()),
+                cookies: String::new(),
+            };
+            let page = visitor.page(&format!("/item/{id}")).await;
             assert!(page.contains("shared words"));
-            // B's type has no such field: what the item holds is no field's, and
-            // is shown without a label.
-            assert_eq!(page.contains("a_words"), shows, "{}: {page}", site.machine);
+            assert_eq!(page.contains("for the crew"), shows, "{}", site.machine);
         }
     });
 }
@@ -1565,7 +1579,42 @@ fn a_network_group_types_item_types_reach_every_site() {
         .await
         .expect("a group on the site");
         let refused = groups.save_type(&named(&taken)).await.unwrap_err();
-        assert!(refused.to_string().contains("is owned by a site"), "{refused:#}");
+        assert!(
+            refused.to_string().contains("is owned by a site"),
+            "{refused:#}"
+        );
         groups.delete_type(&club).await.unwrap();
+    });
+}
+
+/// A role a new site copies from the main site grants nothing over a field only
+/// the main site's own copy of a type has.
+#[test]
+fn a_copied_role_grants_nothing_over_a_field_the_site_has_not() {
+    run_test(async {
+        let name = type_name("flyer");
+        shipped_content(&name, "Flyer").await;
+        change(&main_site(), &name, "Our flyer", "main_words").await;
+        let role = common::create_test_role(app(), &format!("s5crew{}", suffix())).await;
+        for field in ["body_words", "main_words"] {
+            sqlx::query("INSERT INTO role_permissions (role_id, permission) VALUES ($1, $2)")
+                .bind(role)
+                .bind(format!("view field {name} {field}"))
+                .execute(&app().db)
+                .await
+                .unwrap();
+        }
+        let site = seed_site("s5role").await;
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT p.permission::text FROM role_permissions p \
+             JOIN roles r ON r.id = p.role_id \
+             WHERE r.tenant_id = $1 AND p.permission LIKE 'view field ' || $2 || ' %'",
+        )
+        .bind(site.tenant)
+        .bind(&name)
+        .fetch_all(&app().db)
+        .await
+        .unwrap();
+        assert_eq!(held, [format!("view field {name} body_words")]);
     });
 }

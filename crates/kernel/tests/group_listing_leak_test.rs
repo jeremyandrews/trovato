@@ -65,7 +65,7 @@ impl Fixture {
         });
         app.state
             .content_types()
-            .create(
+            .replace(
                 fixture.doc(),
                 "B298b doc",
                 None,

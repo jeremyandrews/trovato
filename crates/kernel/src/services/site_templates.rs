@@ -271,6 +271,32 @@ async fn copy_role_in(
     Ok(Some(added))
 }
 
+/// `permissions` without those over a field the site `tenant` does not have: the
+/// main site's own change of a type is not the site's, and a field of the name
+/// the site makes later must not inherit a grant.
+async fn of_the_sites_fields<'a>(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    permissions: Vec<&'a str>,
+) -> Result<Vec<&'a str>> {
+    let unknown: Vec<String> = sqlx::query_scalar(
+        "SELECT p FROM UNNEST($2::text[]) p \
+         WHERE p ~ '^(view|edit) field [^ ]+ [^ ]+$' \
+           AND NOT EXISTS (SELECT 1 FROM item_type_of($1, split_part(p, ' ', 3)) t, \
+                                  jsonb_array_elements(COALESCE(t.settings -> 'fields', '[]')) f \
+                           WHERE f ->> 'field_name' = split_part(p, ' ', 4))",
+    )
+    .bind(tenant)
+    .bind(&permissions)
+    .fetch_all(conn)
+    .await
+    .context("failed to look for the site's fields")?;
+    Ok(permissions
+        .into_iter()
+        .filter(|p| !unknown.iter().any(|u| u == p))
+        .collect())
+}
+
 /// Give the site `tenant` its own copy of the item type `template`, record its
 /// origin and let the site's `system` role create items of it, on `conn`.
 /// `false`, writing nothing, when the site has a type of the name of its own.
@@ -324,7 +350,8 @@ pub async fn copy_into_new_site_in(
     tenant: Uuid,
 ) -> Result<Vec<String>> {
     let mut copied = Vec::new();
-    for kind in TemplateKind::ALL {
+    // The types first: a role's grants are over the fields the site has.
+    for kind in [TemplateKind::ItemType, TemplateKind::Role] {
         match kind {
             TemplateKind::Role => {
                 let audit = AuditTrail::disabled();
@@ -334,6 +361,7 @@ pub async fn copy_into_new_site_in(
                         continue;
                     }
                     let permissions = template.copied_permissions(tenant);
+                    let permissions = of_the_sites_fields(conn, tenant, permissions).await?;
                     if permissions.is_empty() {
                         continue;
                     }
@@ -550,6 +578,7 @@ async fn adopt_role(pool: &PgPool, tenant: Uuid, name: &str, replace: bool) -> R
         bail!("{name:?} is an administrator role, which no site holds a copy of");
     }
     let permissions = template.copied_permissions(tenant);
+    let permissions = of_the_sites_fields(&mut tx, tenant, permissions).await?;
     if permissions.is_empty() {
         bail!("{name:?} holds no permission a site role may hold, so a site has nothing to copy");
     }

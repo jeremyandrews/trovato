@@ -384,6 +384,11 @@ fn a_read_of_the_item_types_is_the_sites() {
             "SELECT t.label FROM item i JOIN item_types_of({l}) AS t ON t.type = i.type"
         )))
     );
+    assert_eq!(
+        types_table("item_type", SITE),
+        Some(format!("item_types_of('{SITE}'::uuid) AS item_type"))
+    );
+    assert_eq!(types_table("item", SITE), None);
     // A column of the name is no read of the table.
     assert_eq!(read("SELECT item_type FROM doc_ingest_mapping"), Ok(None));
     assert!(read("WITH item_type AS (SELECT 1) SELECT * FROM item_type").is_err());

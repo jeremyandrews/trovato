@@ -283,7 +283,7 @@ What to do with a site on the report:
 
 Still shared between sites today (accounts and sessions are each site's own
 since BG56): the grants the network's `anonymous user` and `authenticated
-user` roles hold that no site role may, the network's item types, text formats, shared
+user` roles hold that no site role may, the network's text formats, shared
 gathers, categories (`tags`, `topics`) and workflow stages (every site reads
 them), the network's group types, search settings, languages and
 translations and the cron cycle itself. The
@@ -675,7 +675,7 @@ items a page at a time ([CLI reference](../cli-reference.md)).
 
 A role held on one site grants nothing on another, and a site's own role is
 invisible to every other site. No site role ever holds a network only
-permission: the network's item types, gathers and text formats (a site
+permission: the main site's item types, gathers and text formats (a site
 owner administers the site's own, below), plugins,
 access rules, stages, themes and templates, the network's account list, or
 an unfiltered text format. Such a permission is refused when given to a site

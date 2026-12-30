@@ -511,10 +511,6 @@ impl ItemType {
             Some(opened) => opened.site,
             None => crate::tenant_scope::site_host_tenant(),
         };
-        // What the kind of an own type may be is what it was opened as; a new
-        // one a site writes is content.
-        let new_on = if opened.is_some() { None } else { site };
-        input.check_kind(pool, new_on).await?;
         if let Some(opened) = &opened {
             crate::content::type_import::refuse_dropping_held(
                 &mut tx,
@@ -526,6 +522,10 @@ impl ItemType {
             crate::content::declared::carry_records(&opened.row.settings, &mut settings);
         }
         input.settings = Some(settings);
+        // What the kind of an own type may be is what it was opened as; a new
+        // one a site writes is content.
+        let new_on = if opened.is_some() { None } else { site };
+        input.check_kind(pool, new_on).await?;
         // A name nobody opened becomes a template of the main site's.
         let row = Self::upsert_in(&mut tx, input, site, true, true).await?;
         if let Some(opened) = opened.filter(|opened| opened.unchanged_by(&row)) {

@@ -504,7 +504,9 @@ mod tests {
         assert!(alone.other.contains("article"), "{alone:?}");
         let asked = SourceRule::of(&editor, None, true, "$2", Reading::Live);
         assert!(!asked.other.contains("article"), "{asked:?}");
-        assert!(!decide_sql(&editor, None, false, None, Reading::Live).contains("LEFT JOIN LATERAL"));
+        assert!(
+            !decide_sql(&editor, None, false, None, Reading::Live).contains("LEFT JOIN LATERAL")
+        );
         assert!(decide_sql(&editor, None, true, None, Reading::Live).contains("LEFT JOIN LATERAL"));
     }
 

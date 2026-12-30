@@ -116,7 +116,7 @@ async fn site(label: &str) -> Site {
     Site { own, owner, post }
 }
 
-/// A content type with a `Link` field, removed with its items when the test
+/// A content type every site has, with a `Link` field, removed with its items when the test
 /// ends.
 async fn post_type(app: &TestApp) -> String {
     let name = format!("bg15s_{}", suffix());
@@ -133,7 +133,7 @@ async fn post_type(app: &TestApp) -> String {
     });
     app.state
         .content_types()
-        .create(
+        .replace(
             &name,
             "BG15s post",
             None,

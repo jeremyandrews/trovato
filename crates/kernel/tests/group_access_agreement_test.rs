@@ -1510,6 +1510,7 @@ fn group_rule_check_and_predicate_agree_on_each_of_two_sites() {
             .create(&doc, "BG4k doc", None, serde_json::json!({ "fields": [] }))
             .await
             .expect("create doc type");
+        common::ship_type(&app.db, &doc).await;
         let content = vec![GroupContentType {
             item_type: doc.clone(),
             cardinality: 2,

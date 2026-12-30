@@ -257,7 +257,8 @@ fn shipped_type(owner: &str, name: &str) -> Result<Option<ItemType>> {
 /// Give a copy of the stored row named as `source` to every site that has no type
 /// of the name: a changed type's to each, naming the plugin that ships it, so
 /// that its later declarations reach the copy; a template's to each site but
-/// the main one, recording its origin. How many were given one.
+/// the main one, recording its origin. A site being deleted meanwhile is waited
+/// for and passed over. How many were given one.
 pub(crate) async fn copy_to_sites(
     conn: &mut PgConnection,
     source: &ItemType,
@@ -269,9 +270,9 @@ pub(crate) async fn copy_to_sites(
                                          title_label, plugin, settings, kind) \
              SELECT s.id, c.type, c.label, c.description, c.has_title, c.title_label, $2, \
                     c.settings, c.kind \
-             FROM item_type c CROSS JOIN tenant s \
+             FROM item_type c \
+             CROSS JOIN (SELECT id FROM tenant ORDER BY id FOR KEY SHARE) s \
              WHERE c.type = $1 AND ($3 OR s.id <> $4) \
-             ORDER BY s.id \
              ON CONFLICT (tenant_id, type) DO NOTHING \
              RETURNING tenant_id, type \
          ), origins AS ( \

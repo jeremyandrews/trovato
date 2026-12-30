@@ -262,6 +262,20 @@ pub fn read_types_of(sql: &str, site: Uuid) -> Result<Option<String>, ScopeRefus
     Ok(Some(printed))
 }
 
+/// What stands for the table `item_type` where `site`'s types are read. The
+/// site is a [`Uuid`], whose printed form is hex and hyphens.
+fn types_of(site: Uuid) -> String {
+    format!("item_types_of('{site}'::uuid) AS {ITEM_TYPE}")
+}
+
+/// What a structured select over `table` reads instead of it: `site`'s types
+/// for the item types ([`read_types_of`]), `None` for any other table.
+pub fn types_table(table: &str, site: Uuid) -> Option<String> {
+    table
+        .eq_ignore_ascii_case(ITEM_TYPE)
+        .then(|| types_of(site))
+}
+
 /// The visitor of [`read_types_of`].
 struct TypesOfSite {
     site: Uuid,
@@ -282,8 +296,7 @@ impl VisitorMut for TypesOfSite {
             return ControlFlow::Continue(());
         }
         let alias = alias.take();
-        // The site is a [`Uuid`], whose printed form is hex and hyphens.
-        let text = format!("item_types_of('{}'::uuid) AS {ITEM_TYPE}", self.site);
+        let text = types_of(self.site);
         let read = Parser::new(&PostgreSqlDialect {})
             .try_with_sql(&text)
             .and_then(|mut parser| parser.parse_table_factor());

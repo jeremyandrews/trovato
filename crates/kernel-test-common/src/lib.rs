@@ -2506,6 +2506,21 @@ mod pagefind_dir_tests {
     }
 }
 
+/// Make the item type `name`, which a test wrote on the main site, one the
+/// kernel ships: every site reads it, where one the main site writes is a
+/// template that no other site reads.
+///
+/// # Panics
+///
+/// When the statement fails.
+pub async fn ship_type(pool: &sqlx::PgPool, name: &str) {
+    sqlx::query("UPDATE item_type SET template = FALSE WHERE type = $1")
+        .bind(name)
+        .execute(pool)
+        .await
+        .expect("ship an item type");
+}
+
 /// Delete the main site's type `machine_name`: its own, and the shared row a test
 /// made for it.
 async fn delete_main_sites_type(pool: &sqlx::PgPool, machine_name: &str) {
