@@ -25,6 +25,9 @@ pub type AdvisoryName = str;
 /// How long a waiting session is left idle before it asks for its lock again.
 const ASK_TYPE_LOCK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// How often a statement a deadlock ended is asked, the first time included.
+const DEADLOCK_ATTEMPTS: u32 = 5;
+
 /// Ask once for an advisory lock, shared.
 pub const TRY_ADVISORY_SHARED: &str = "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))";
 /// Ask once for an advisory lock, alone.
@@ -138,6 +141,9 @@ pub struct SharedContentType {
     name: &'static AdvisoryName,
     label: &'static AdvisoryName,
     users: SharedAcrossProcesses,
+    /// Held while the type is made or removed, so no test here makes it
+    /// between another's leaving and the end of the removal.
+    changing: tokio::sync::Mutex<()>,
 }
 
 impl SharedContentType {
@@ -150,12 +156,18 @@ impl SharedContentType {
             name,
             label,
             users: SharedAcrossProcesses::with_advisory_key(name),
+            changing: tokio::sync::Mutex::const_new(()),
         }
     }
 
     /// The type, without fields, for the length of the calling test. Call it
     /// before anything of the type is made: cleanups run last first, so it is
     /// given back after the test's items are gone.
+    ///
+    /// # Panics
+    ///
+    /// When the type cannot be stored or registered. The cleanup panics as
+    /// [`Self::give_type_back`] does.
     pub async fn use_type_until_cleanup(self: &'static SharedContentType, app: &crate::TestApp) {
         self.use_type_with_settings(app, serde_json::json!({ "fields": [] }))
             .await;
@@ -163,28 +175,47 @@ impl SharedContentType {
 
     /// [`Self::use_type_until_cleanup`] with `settings`, which every user of the
     /// type gives alike.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::use_type_until_cleanup`].
     pub async fn use_type_with_settings(
         self: &'static SharedContentType,
         app: &crate::TestApp,
         settings: serde_json::Value,
     ) {
+        let changing = self.changing.lock().await;
         self.users.join_users().await;
-        let db = app.db.clone();
-        crate::defer_cleanup(move || async move { self.give_type_back(&db).await });
+        let state = app.state.clone();
+        crate::defer_cleanup(move || async move { self.give_type_back(&state).await });
         self.put_type_row(app, settings).await;
+        drop(changing);
     }
 
     /// Count one more user and make the type. The caller gives it back with
     /// [`Self::give_type_back`]; a test wants [`Self::use_type_until_cleanup`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::use_type_until_cleanup`].
     pub async fn take_type(&self, app: &crate::TestApp) {
+        let changing = self.changing.lock().await;
         self.users.join_users().await;
         self.put_type_row(app, serde_json::json!({ "fields": [] }))
             .await;
+        drop(changing);
     }
 
-    /// Count one user fewer. The last one here removes the type, unless
-    /// another process's test still holds it: then that process's last does.
-    pub async fn give_type_back(&self, db: &sqlx::PgPool) {
+    /// Count one user fewer. The last one here removes the row, and with it the
+    /// app's registry entry, unless another process's test still holds the
+    /// type: then that process's last does.
+    ///
+    /// # Panics
+    ///
+    /// When the row cannot be removed, as when a test left an item of the
+    /// type, or the database cannot be asked.
+    pub async fn give_type_back(&self, state: &trovato_kernel::state::AppState) {
+        let changing = self.changing.lock().await;
         if !self.users.leave_users().await {
             return;
         }
@@ -193,18 +224,39 @@ impl SharedContentType {
             .bind(self.users.advisory_key())
             .fetch_one(&mut session)
             .await
-            .unwrap_or(false);
-        if alone {
-            let _ = sqlx::query("DELETE FROM item_type WHERE type = $1")
+            .expect("ask for the shared content type alone");
+        let removed = if alone {
+            self.remove_type_row(state.db()).await
+        } else {
+            Ok(())
+        };
+        // A reload under way may have read the row before it went, and would
+        // put the entry back after an `invalidate`. This one waits for it.
+        let forgotten = state.content_types().reload_from_db().await;
+        // Closing the session gives the lock back, before a panic below can.
+        let _ = sqlx::Connection::close(session).await;
+        drop(changing);
+        if let Err(e) = removed {
+            panic!("remove the shared content type {:?}: {e:?}", self.name);
+        }
+        if let Err(e) = forgotten {
+            panic!("take {:?} out of the registry: {e:?}", self.name);
+        }
+    }
+
+    /// Delete the row, asking again when a deadlock ended the statement.
+    async fn remove_type_row(&self, db: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+        let mut attempt = 1;
+        loop {
+            let removed = sqlx::query("DELETE FROM item_type WHERE type = $1")
                 .bind(self.name)
                 .execute(db)
                 .await;
-            let _ = sqlx::query("SELECT pg_advisory_unlock(hashtextextended($1, 0))")
-                .bind(self.users.advisory_key())
-                .execute(&mut session)
-                .await;
+            match removed {
+                Err(e) if ended_a_deadlock(&e) && attempt < DEADLOCK_ATTEMPTS => attempt += 1,
+                other => return other.map(|_| ()),
+            }
         }
-        let _ = sqlx::Connection::close(session).await;
     }
 
     /// Store the type and tell `app` of it.
@@ -226,15 +278,30 @@ impl SharedContentType {
             .await;
             match stored {
                 Ok(_) => break,
-                Err(e) if ended_a_deadlock(&e) && attempt < 5 => {}
+                Err(e) if ended_a_deadlock(&e) && attempt < DEADLOCK_ATTEMPTS => {}
                 Err(e) => panic!("store the shared content type {:?}: {e:?}", self.name),
             }
         }
-        app.state
-            .content_types()
-            .replace(self.name, self.label, Some("Fixture type"), settings)
-            .await
-            .ok();
+        for attempt in 1.. {
+            let told = app
+                .state
+                .content_types()
+                .replace(
+                    self.name,
+                    self.label,
+                    Some("Fixture type"),
+                    settings.clone(),
+                )
+                .await;
+            match told {
+                Ok(()) => break,
+                Err(e)
+                    if e.downcast_ref::<sqlx::Error>()
+                        .is_some_and(ended_a_deadlock)
+                        && attempt < DEADLOCK_ATTEMPTS => {}
+                Err(e) => panic!("register the shared content type {:?}: {e:?}", self.name),
+            }
+        }
     }
 }
 

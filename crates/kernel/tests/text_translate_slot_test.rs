@@ -41,6 +41,11 @@ const ACTION: &str = "_prefill=Prefill+with+machine+translation";
 /// test file that changes the AI settings (`SiteLock` "ai_settings").
 static TURN: common::SiteLock = common::SiteLock::new("ai_settings");
 
+/// The turn with `person`, which every test that puts the type back takes:
+/// where there was no such type, putting it back removes it. Always after
+/// [`TURN`].
+static PERSON_TURN: common::SiteLock = common::SiteLock::new("item_type:person");
+
 /// Take the turn and keep it until this test's cleanups have run, so the next
 /// test never starts before a plugin status is put back.
 async fn take_turn() {
@@ -895,6 +900,7 @@ fn a_field_the_editor_may_not_view_is_never_translated() {
             FieldDefinition::new("ssn", FieldType::Text { max_length: None }).label("SSN"),
             FieldDefinition::new("bio", FieldType::Text { max_length: None }).label("Bio"),
         ]});
+        PERSON_TURN.hold().await;
         app.restore_content_type_on_exit("person").await;
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, title_label, plugin, settings) \

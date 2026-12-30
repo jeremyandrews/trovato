@@ -238,8 +238,12 @@ fn a_shared_content_type_goes_with_its_last_user_in_any_process() {
             app.state.content_types().exists(name),
             "the app knows the type"
         );
-        shared.give_type_back(&app.db).await;
+        shared.give_type_back(&app.state).await;
         assert!(type_is_stored(app, name).await, "a user is left here");
+        assert!(
+            !free_elsewhere(name).await,
+            "a process that uses the type holds its lock"
+        );
 
         // Another process holds the type as the last user here goes.
         let mut other = advisory_session().await;
@@ -249,7 +253,7 @@ fn a_shared_content_type_goes_with_its_last_user_in_any_process() {
             .await
             .expect("ask for the lock");
         assert!(held, "two processes use the type at once");
-        shared.give_type_back(&app.db).await;
+        shared.give_type_back(&app.state).await;
         assert!(
             type_is_stored(app, name).await,
             "the last user here leaves the type to the other process"
@@ -262,15 +266,72 @@ fn a_shared_content_type_goes_with_its_last_user_in_any_process() {
             .await
             .expect("let the lock go");
         shared.take_type(app).await;
-        shared.give_type_back(&app.db).await;
+        shared.give_type_back(&app.state).await;
         assert!(
             !type_is_stored(app, name).await,
             "nobody uses the type any more"
+        );
+        assert!(
+            !app.state.content_types().exists(name),
+            "the app no longer lists a type that is gone"
         );
         assert!(
             free_elsewhere(name).await,
             "and nobody holds its lock any more"
         );
         other.close().await.ok();
+    });
+}
+
+/// A shared type that the app's registry refuses, or whose row an item still
+/// keeps, fails the test that asked rather than passing unnoticed.
+#[test]
+fn a_shared_content_type_says_what_it_could_not_do() {
+    run_test(async {
+        let app = shared_app().await;
+        let name: &'static str =
+            Box::leak(format!("b575cg_{}", &common::owned_name("")[13..]).into_boxed_str());
+        let shared: &'static SharedContentType = Box::leak(Box::new(
+            SharedContentType::shared_type_named(name, "B575cg refused"),
+        ));
+        let db = app.db.clone();
+        common::defer_cleanup(move || async move {
+            for remove in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                sqlx::query(remove)
+                    .bind(name)
+                    .execute(&db)
+                    .await
+                    .expect("remove what the test made");
+            }
+        });
+
+        let refused = tokio::spawn(async move {
+            shared
+                .use_type_with_settings(app, serde_json::json!({ "fields": [], "rules": 1 }))
+                .await;
+        })
+        .await;
+        assert!(refused.is_err(), "the registry takes no such rules");
+        shared.give_type_back(&app.state).await;
+        assert!(!type_is_stored(app, name).await, "the last user is gone");
+
+        shared.take_type(app).await;
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed) \
+             VALUES ($1, $2, 'left behind', $3, 1, 1, 1)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(name)
+        .bind(uuid::Uuid::nil())
+        .execute(&app.db)
+        .await
+        .expect("leave an item of the type");
+        let kept = tokio::spawn(async move { shared.give_type_back(&app.state).await }).await;
+        assert!(kept.is_err(), "an item keeps the row");
+        assert!(type_is_stored(app, name).await, "the row is still there");
+        assert!(free_elsewhere(name).await, "its lock is not");
     });
 }
