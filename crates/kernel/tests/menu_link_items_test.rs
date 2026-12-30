@@ -738,7 +738,7 @@ fn a_link_to_a_media_item_opens_it_to_nobody() {
                     let served = app
                         .state
                         .items()
-                        .servable_files_by_id(&[file], str::to_string, viewer)
+                        .servable_files_by_id(&[file], str::to_string, viewer, None)
                         .await
                         .expect("decide the file");
                     (checked, listed, served.contains_key(&file))

@@ -4,8 +4,9 @@
 {#- The media library, a grid. `list` is its filter and page
     (routes::admin_list); the text filter matches the file name. `media` holds
     each file's media item by the file's id: its title, its alternative text
-    (absent when nobody has said, empty when decorative) and whether the viewer
-    may edit it. -#}
+    (absent when nobody has said, empty when decorative) whether the viewer
+    may edit it, and where its translations are (absent for who may not
+    translate it). -#}
 
 {% block page_title %}{{ t(s="Media Library") }}{% endblock page_title %}
 
@@ -53,6 +54,7 @@
         </a>
         {% if item and item.editable %}
         <a href="/item/{{ item.id }}/edit" class="media-card__edit">{{ t(s="Edit {title}", title=item.title) }}</a>
+        {% if item.translations %}<a href="{{ item.translations }}" class="media-card__edit">{{ t(s="Translate {title}", title=item.title) }}</a>{% endif %}
         {% elif item %}
         <span class="media-card__edit">{{ item.title }}</span>
         {% endif %}

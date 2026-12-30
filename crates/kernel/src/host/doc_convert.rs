@@ -75,7 +75,7 @@ async fn convert_file(
         return Err(host_errors::ERR_NO_SERVICES);
     };
     let viewable = items
-        .servable_files_by_id(&[file_id], |uri| uri.to_string(), user)
+        .servable_files_by_id(&[file_id], |uri| uri.to_string(), user, None)
         .await
         .map_err(|e| {
             tracing::warn!(error = %e, "doc-convert: access check failed");

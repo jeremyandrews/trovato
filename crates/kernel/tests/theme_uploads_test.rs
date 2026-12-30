@@ -1464,6 +1464,7 @@ fn a_theme_image_is_no_more_attachable_or_visible_in_an_item_than_before() {
                 &[logo.file],
                 str::to_string,
                 &UserContext::anonymous(),
+                None,
             ),
         )
         .await

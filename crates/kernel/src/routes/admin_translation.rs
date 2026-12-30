@@ -1,7 +1,9 @@
 //! Admin routes for content translation management.
 //!
-//! Provides a side-by-side translation UI for translating content items
-//! into different languages.
+//! Provides a side-by-side translation UI for translating items into
+//! different languages. One screen serves every kind that is translated:
+//! content, media, tiles and menu links. What differs between them, who opens it
+//! and which page of the admin it is under, is in `translation_home`.
 
 use std::collections::HashSet;
 
@@ -31,9 +33,10 @@ use crate::state::AppState;
 use super::admin_form;
 use super::helpers::{
     PageId, render_admin_template, render_error, render_forbidden, render_not_found,
-    render_server_error, require_login, require_permission,
+    render_server_error, require_login,
 };
 use super::item::{self, CompareQuery, History, Offers};
+use super::translation_home::{self, Home};
 use crate::tap::UserContext;
 use crate::tools::ToolError;
 
@@ -340,7 +343,8 @@ fn kept_values(
 
 /// The form that removes the `lang` translation of item `id`. It asks first
 /// on the confirmation page (routes::admin_confirm), with the question and
-/// button its hidden fields carry, already translated.
+/// button its hidden fields carry, already translated; its own button says the
+/// same.
 fn delete_form_for(id: Uuid, lang: &str, question: String, label: String) -> crate::form::Form {
     crate::form::Form::new(TRANSLATION_DELETE_FORM_ID)
         .action(format!(
@@ -352,11 +356,11 @@ fn delete_form_for(id: Uuid, lang: &str, question: String, label: String) -> cra
         )
         .element(
             "_confirm_label",
-            FormElement::hidden().default_value(label).weight(1),
+            FormElement::hidden().default_value(label.clone()).weight(1),
         )
         .element(
             SUBMIT_NAME,
-            FormElement::submit("Remove this translation")
+            FormElement::submit(label)
                 .attribute("class", "button--danger")
                 .weight(10),
         )
@@ -370,22 +374,13 @@ async fn translation_list(
     session: Session,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "translate content").await {
-        Ok(user) => user,
+    // Who may translate the item is decided on the whole of it; the page gets it
+    // without the fields they may not see.
+    let (_, user_ctx, _) = match opened(&state, &session, id).await {
+        Ok(opened) => opened,
         Err(refusal) => return refusal,
     };
-
-    // `translate content` says this user translates; it does not say *what*.
-    // The seam decides that, and drops the fields they may not see before the
-    // item reaches the template context.
-    let user_ctx = super::helpers::admin_user_context(&state, &user).await;
-    let Some(item) = state
-        .items()
-        .load_for_view_filtered(id, &user_ctx, "view")
-        .await
-        .ok()
-        .flatten()
-    else {
+    let Some(item) = seen_item(&state, &user_ctx, id).await else {
         return render_not_found();
     };
 
@@ -459,7 +454,9 @@ async fn translation_list(
     );
     context.insert("item_id", &id.to_string());
     // `page--admin.html` reads `path` to mark the active admin menu entry.
-    context.insert("path", &format!("/admin/content/{id}/translate"));
+    let home = Home::of(&state, &user_ctx, &item).await;
+    context.insert("path", &home.place(&translation_home::languages_path(id)));
+    context.insert("original", &home.original);
 
     render_admin_template(
         &state,
@@ -478,8 +475,8 @@ async fn translation_edit(
     session: Session,
     Path((id, lang)): Path<(Uuid, String)>,
 ) -> Response {
-    let user = match require_permission(&state, &session, "translate content").await {
-        Ok(user) => user,
+    let (user, _, _) = match opened(&state, &session, id).await {
+        Ok(opened) => opened,
         Err(refusal) => return refusal,
     };
     Box::pin(render_translation_edit(
@@ -511,13 +508,7 @@ async fn render_translation_edit(
     // Same bar as the list, and the same field filtering: the side-by-side form
     // puts every field of the original on the page.
     let user_ctx = super::helpers::admin_user_context(state, user).await;
-    let Some(item) = state
-        .items()
-        .load_for_view_filtered(id, &user_ctx, "view")
-        .await
-        .ok()
-        .flatten()
-    else {
+    let Some(item) = seen_item(state, &user_ctx, id).await else {
         return render_not_found();
     };
 
@@ -632,6 +623,24 @@ async fn render_translation_edit(
         .iter()
         .filter(|field| !unseen.contains(&field.field_name))
         .collect();
+    // What a translation has no words for, named on the form that does not ask;
+    // not what the kernel writes, which nobody can change.
+    let mut same: Vec<String> = shown
+        .iter()
+        .filter(|field| !crate::content::media::is_system_field(field))
+        .filter_map(|field| match Part::of(field) {
+            Part::Shared => Some(field.label.clone()),
+            Part::Title => Some(translated(
+                UiMessage::new("{field} (address)").arg("field", field.label.clone()),
+            )),
+            Part::Whole => None,
+        })
+        .collect();
+    same.extend(
+        translation_home::shared_facts(item.kind)
+            .into_iter()
+            .map(&translated),
+    );
     // Whether readers get the words: by the type's workflow, or by a box.
     let workflow = state.items().moderation_workflow(&item.item_type).await;
     let drafted = stored.is_some_and(|words| words.is_draft(workflow.as_ref()));
@@ -753,8 +762,11 @@ async fn render_translation_edit(
     context.insert("machine_note", &machine_note);
     context.insert("machine_draft", &machine_draft);
     context.insert("delete_form", &delete_form_html);
+    context.insert("shared", &same.join(", "));
     // `page--admin.html` reads `path` to mark the active admin menu entry.
-    context.insert("path", &path);
+    let home = Home::of(state, &user_ctx, &item).await;
+    context.insert("path", &home.place(&path));
+    context.insert("original", &home.original);
 
     render_admin_template(
         state,
@@ -765,26 +777,50 @@ async fn render_translation_edit(
     .await
 }
 
-/// The item a translator writes a translation of, or removes one from: an
-/// item that exists and that this translator may view. Any other is a 404,
-/// the refusal a missing item produces.
-async fn translatable_item(
+/// The item whose translations the session's user opens, with that user, or the
+/// response that refuses it: every address of the screen that shows a form or
+/// takes one starts here.
+///
+/// Who may open it is the kind's to say ([`translation_home::may_open`]). An
+/// item that cannot be translated, or that this user may not view, gets the
+/// answer a missing one does: 404, or 403 for who does not translate content,
+/// who is told nothing about any item.
+async fn opened(
     state: &AppState,
-    user_ctx: &crate::tap::UserContext,
+    session: &Session,
     id: Uuid,
-) -> Result<Item, Response> {
-    let Some(item) = state.items().load_shown(id).await.ok().flatten() else {
-        return Err(render_not_found());
+) -> Result<(User, UserContext, Item), Response> {
+    let user = require_login(state, session).await?;
+    let user_ctx = super::helpers::admin_user_context(state, &user).await;
+    let refused = || render_forbidden("You do not have permission to translate this item.");
+    let items = state.items();
+    let found = items.load_original(id).await.ok().flatten();
+    let item = match found {
+        Some(item)
+            if items
+                .check_access(&item, "view", &user_ctx)
+                .await
+                .unwrap_or(false) =>
+        {
+            item
+        }
+        _ if user_ctx.can(crate::content::TRANSLATE_CONTENT) => return Err(render_not_found()),
+        _ => return Err(refused()),
     };
-    if !state
-        .items()
-        .check_access(&item, "view", user_ctx)
-        .await
-        .unwrap_or(false)
-    {
-        return Err(render_not_found());
+    if translation_home::may_open(state, &user_ctx, &item).await {
+        Ok((user, user_ctx, item))
+    } else {
+        Err(refused())
     }
-    Ok(item)
+}
+
+/// Item `id` as `user_ctx` may see it, without the fields they may not; `None`
+/// when they may not see it, or it is not translated.
+async fn seen_item(state: &AppState, user_ctx: &UserContext, id: Uuid) -> Option<Item> {
+    let items = state.items();
+    let item = items.load_original(id).await.ok().flatten()?;
+    let seen = items.filter_loaded(item, user_ctx, "view").await;
+    seen.ok().flatten()
 }
 
 /// Save a translation for one language.
@@ -800,19 +836,10 @@ async fn translation_save(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "translate content").await {
-        Ok(user) => user,
-        Err(refusal) => return refusal,
-    };
-
-    // The user, so the save can refuse a translated value for a field this
-    // user may not edit: a translation writes field values like any other save.
-    let user_ctx = super::helpers::admin_user_context(&state, &user).await;
-
-    // An item this translator may not view is not one they may write a
-    // translation onto, and the refusal is the one a missing item produces.
-    let item = match translatable_item(&state, &user_ctx, id).await {
-        Ok(item) => item,
+    // The user goes on to the save, which refuses a translated value for a field
+    // they may not edit: a translation writes field values like any other save.
+    let (user, user_ctx, item) = match opened(&state, &session, id).await {
+        Ok(opened) => opened,
         Err(refusal) => return refusal,
     };
 
@@ -1199,13 +1226,7 @@ async fn prefill(
 
     // What the provider is sent is the item as this editor may see it, the
     // same filtered view the form shows beside each box.
-    let Some(item) = state
-        .items()
-        .load_for_view_filtered(id, user_ctx, "view")
-        .await
-        .ok()
-        .flatten()
-    else {
+    let Some(item) = seen_item(state, user_ctx, id).await else {
         return render_not_found();
     };
     let content_type = state.content_types().get(&item.item_type);
@@ -1268,7 +1289,7 @@ async fn refuse_in_stage(
     // land on Live because a lookup failed.
     let message = match super::helpers::write_stage(state, user_ctx, session).await {
         Ok(None) => return None,
-        Ok(Some(stage)) => match state.items().load_shown(id).await {
+        Ok(Some(stage)) => match state.items().load_original(id).await {
             Ok(Some(item)) if item.stage_id == stage => return None,
             Ok(None) => return None,
             Ok(Some(_)) => {
@@ -1302,18 +1323,11 @@ async fn translation_delete(
     Form(pairs): Form<Vec<(String, String)>>,
 ) -> Response {
     let posted = PostedForm(pairs);
-    let user = match require_permission(&state, &session, "translate content").await {
-        Ok(user) => user,
+    // Removing a translation is a write to the item.
+    let (user, user_ctx, _) = match opened(&state, &session, id).await {
+        Ok(opened) => opened,
         Err(refusal) => return refusal,
     };
-
-    // The item is loaded for one reason: to ask the seam about it. Removing a
-    // translation is a write to an item, and an item this translator may not
-    // view is not theirs to write to.
-    let user_ctx = super::helpers::admin_user_context(&state, &user).await;
-    if let Err(refusal) = translatable_item(&state, &user_ctx, id).await {
-        return refusal;
-    }
 
     let form_state = match admin_form::check(
         &state,
@@ -1400,9 +1414,9 @@ async fn change_shown(
     user_ctx: &UserContext,
 ) -> serde_json::Value {
     let items = state.items();
-    // The form asks for the permission by name, its save for the right to
-    // translate this item.
-    let advice = if !user_ctx.can(crate::content::TRANSLATE_CONTENT)
+    // The form of content asks for the permission by name, its save for the
+    // right to translate this item.
+    let advice = if !translation_home::may_open(state, user_ctx, original).await
         || !items.may_translate(original, user_ctx).await
     {
         None
@@ -1473,8 +1487,12 @@ async fn language_history(
             "You do not have permission to translate this item.",
         )
     })?;
+    let home = Home::of(state, &user_ctx, &loaded.original).await;
+    let base = format!("/admin/content/{id}/translate/{lang}");
     let history = History {
-        base: format!("/admin/content/{id}/translate/{lang}"),
+        nav: home.place(&base),
+        may_open: translation_home::may_open(state, &user_ctx, &loaded.original).await,
+        base,
         current: loaded.current,
         waiting: loaded.waiting,
         revisions: loaded.versions.iter().map(|v| v.revision.clone()).collect(),
@@ -1525,8 +1543,7 @@ async fn translation_revisions(
         let shown = change_shown(&state, &history.item, &change, &user_ctx).await;
         more.insert("original_change", &shown);
     }
-    // The translation form asks for the permission by name.
-    if user_ctx.can(crate::content::TRANSLATE_CONTENT) {
+    if history.may_open {
         more.insert("local_tasks", &language_tasks(&history.base, true));
     }
     Box::pin(item::history_page(
@@ -1707,8 +1724,9 @@ async fn render_delete_for_good(
         Ok(html) => html,
         Err(response) => return response,
     };
+    let home = Home::of(state, user_ctx, &deletion.original).await;
     let mut context = tera::Context::new();
-    context.insert("path", &path);
+    context.insert("path", &home.place(&path));
     context.insert("item_id", &id);
     context.insert("item_title", &deletion.original.title);
     context.insert("language", lang);
@@ -1770,14 +1788,15 @@ async fn delete_for_good(
     match Box::pin(run).await {
         Ok(_) => {
             admin_form::submitted(&state, &account, &form_state, &posted).await;
+            let may_open = translation_home::may_open(&state, &user_ctx, &deletion.original).await;
             let msg = UiMessage::new(
                 "The {language} translation of {title} has been deleted, with all its versions.",
             )
             .arg("language", language_name(&state, &lang).await)
             .arg("title", deletion.original.title);
             flash::set(&session, flash::Level::Status, msg).await;
-            let to = if user_ctx.can(crate::content::TRANSLATE_CONTENT) {
-                format!("/admin/content/{id}/translate")
+            let to = if may_open {
+                translation_home::languages_path(id)
             } else {
                 super::helpers::item_landing(&state, &user_ctx, id).await
             };

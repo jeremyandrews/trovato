@@ -622,6 +622,8 @@ async fn list_moderated(
     let mut visible = std::collections::HashSet::new();
     // A draft of a language is for who may translate the item.
     let mut translatable = std::collections::HashSet::new();
+    // Of those, the ones whose form opens for the viewer.
+    let mut openable = std::collections::HashSet::new();
     for item in &items {
         if !allowed(&state, item, "view", &viewer).await {
             continue;
@@ -629,6 +631,9 @@ async fn list_moderated(
         visible.insert(item.id);
         if originals.contains(&item.id) && state.items().may_translate(item, &viewer).await {
             translatable.insert(item.id);
+            if super::translation_home::may_open(&state, &viewer, item).await {
+                openable.insert(item.id);
+            }
         }
     }
     let language_names = crate::models::Language::names(state.db()).await;
@@ -697,8 +702,7 @@ async fn list_moderated(
                     "language": language_names.get(&t.language).unwrap_or(&t.language),
                     "review": format!("{screens}/revisions/{}", t.version),
                     "revisions": format!("{screens}/revisions"),
-                    // The form asks for the permission by name.
-                    "edit": viewer.can(crate::content::TRANSLATE_CONTENT).then_some(screens),
+                    "edit": openable.contains(&t.item_id).then_some(screens),
                 });
                 (t.changed, row(&t.item_type, t.author_id, &t.state, more))
             }),
@@ -975,7 +979,15 @@ async fn render_content_form_page(
     if let Some(preview_html) = &preview_html {
         context.insert("preview_html", preview_html);
     }
-    context.insert("path", &path);
+    // A media item is changed under its own page of the admin.
+    let place = match item {
+        Some(item) => {
+            let home = super::translation_home::Home::of(state, user_ctx, item).await;
+            home.place(&path)
+        }
+        None => path.clone(),
+    };
+    context.insert("path", &place);
     // Where else the item is changed (B431): notices, never a refusal.
     if let Some(item) = item {
         let working = super::helpers::viewer_stage(state, user_ctx, session).await;
@@ -995,6 +1007,7 @@ async fn render_content_form_page(
     }
     if let Some(item) = item {
         let item_id = item.id;
+        let translations = super::translation_home::link(state, user_ctx, item).await;
         // Local task tabs for item edit pages (hardcoded + plugin-registered)
         context.insert(
             "local_tasks",
@@ -1008,6 +1021,9 @@ async fn render_content_form_page(
                         serde_json::json!({"title": "Edit", "path": &path, "active": true}),
                         serde_json::json!({"title": "Revisions", "path": format!("/item/{item_id}/revisions"), "active": false}),
                     ];
+                    if let Some(translations) = translations {
+                        tabs.insert(1, serde_json::json!({"title": "Translate", "path": translations, "active": false}));
+                    }
                     // Only content has a page to view.
                     if item.kind == crate::content::kind::CONTENT_CODE {
                         tabs.insert(0, serde_json::json!({"title": "View", "path": format!("/item/{item_id}"), "active": false}));

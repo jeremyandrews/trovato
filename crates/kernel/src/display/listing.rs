@@ -471,6 +471,8 @@ pub async fn render(
         }
     }
 
+    // The language its pictures are described in.
+    let words = crate::routes::gather::query_language(state, options.language);
     // What the lenses in use draw, across every row.
     let mut support = Support {
         image_styles: state.image_styles().is_some(),
@@ -481,7 +483,7 @@ pub async fn render(
     let mut trail = false;
     let mut link_sources: Vec<String> = Vec::new();
     let mut wanted = Vec::new();
-    support.media = crate::content::media_load::PageMedia::on(options.stage_ids);
+    support.media = crate::content::media_load::PageMedia::on(options.stage_ids, words.clone());
     let mut media: Vec<Uuid> = Vec::new();
     let mut media_rows: Vec<Uuid> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -557,7 +559,12 @@ pub async fn render(
         let storage = state.files().storage();
         match state
             .items()
-            .servable_files_by_id(&unresolved, |uri| storage.public_url(uri), viewer)
+            .servable_files_by_id(
+                &unresolved,
+                |uri| storage.public_url(uri),
+                viewer,
+                words.as_deref(),
+            )
             .await
         {
             Ok(files) => support.files.extend(files),

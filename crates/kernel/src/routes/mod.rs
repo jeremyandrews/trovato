@@ -115,6 +115,7 @@ mod template_script_tests;
 pub mod tenant_domain;
 pub mod theme_sheet;
 pub mod tile_admin;
+mod translation_home;
 pub mod two_factor;
 pub mod user_data_export;
 pub mod user_delete;

@@ -499,7 +499,7 @@ async fn inject_site_context_with_sections_boxed(
         None => crate::services::tile::PageTiles {
             active: state
                 .tiles()
-                .active_under(&state.theme().current_theme_name())
+                .of_page(state, &state.theme().current_theme_name(), &active_language)
                 .await
                 .unwrap_or_default(),
             ..Default::default()
