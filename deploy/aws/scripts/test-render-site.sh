@@ -165,6 +165,17 @@ if diff <(grep -v -e 'PLUGIN_OVERRIDES' -e '^  # ' "$WORK/over/trovato-rs/30-con
 else bad "an override changed more than its line"; fi
 if overrides '{"trovato-rs":"trovato groups"}' "$WORK/badover" trovato-rs; then bad "an override that is not plugin names is taken"; else ok "an override that is not plugin names is refused"; fi
 if overrides '{"trovato-rs":["trovato_groups"]}' "$WORK/badover" trovato-rs; then bad "an override as a list is taken"; else ok "an override written as a list is refused"; fi
+# A file that is empty, or an entry that is null, false or empty, stops the
+# render before anything is written, rather than drop the override; a file
+# with no entry for the site renders it with none.
+for bad_file in '' '   ' '[]' '{"network": null}' '{"network": false}' '{"network": ""}' '{"a": "x"} {"network": "trovato_groups"}'; do
+    rm -rf "$WORK/badover"
+    if overrides "$bad_file" "$WORK/badover" network; then bad "an overrides file of '$bad_file' is taken"
+    elif [[ -e "$WORK/badover/network/30-config.yaml" ]]; then bad "an overrides file of '$bad_file' wrote the config"
+    else ok "an overrides file of '$bad_file' stops the render before it writes"; fi
+done
+overrides '{"trovato-rs": "trovato_blog"}' "$WORK/noentry" network && ok "a file with no entry for the site renders it" || bad "a file with no entry for the site"
+lacks "and with no override" "$WORK/noentry/network/30-config.yaml" "PLUGIN_OVERRIDES"
 if PLUGIN_OVERRIDES_FILE="$WORK/absent.json" INSTALL_JSON="$off" SITES_DIR="$WORK/absent" \
     bash "$HERE/render-site.sh" network "111122223333.dkr.ecr.eu-south-1.amazonaws.com/trovato/network@$DIGEST" >"$WORK/route.out" 2>&1; then
     bad "a render with no overrides file goes on"

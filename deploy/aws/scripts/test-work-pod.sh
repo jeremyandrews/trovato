@@ -33,12 +33,15 @@ yaml_json() { # yaml_json <file>: each document of a block style manifest as one
             /^( *)(.*?)\s*$/; push @lines, [length $1, $2];
         }
         my $i = 0;
+        # A comment ends a value where " #" starts outside quotes, as in YAML.
         sub scalar_of {
             my $v = shift;
+            return JSON::PP::decode_json("[$1]")->[0] if $v =~ /^("(?:[^"\\]|\\.)*")(?:\s+#.*)?$/;
+            return $1 if $v =~ /^\x27([^\x27]*)\x27(?:\s+#.*)?$/;
+            die "unsupported: $v\n" if $v =~ /^["\x27]/;
+            $v =~ s/\s+#[^"\x27]*$//;
             return [map { scalar_of($_) } ($1 =~ /("(?:[^"\\]|\\.)*"|[^,\s][^,]*)/g)] if $v =~ /^\[(.*)\]$/;
             return {} if $v eq "{}";
-            return JSON::PP::decode_json("[$v]")->[0] if $v =~ /^"/;
-            return $1 if $v =~ /^\x27(.*)\x27$/;
             return $v + 0 if $v =~ /^-?\d+$/;
             return JSON::PP::true if $v eq "true";
             return JSON::PP::false if $v eq "false";
@@ -62,6 +65,7 @@ yaml_json() { # yaml_json <file>: each document of a block style manifest as one
             while ($i < @lines && $lines[$i][0] == $ind && $lines[$i][1] !~ /^-( |$)/) {
                 $lines[$i][1] =~ /^("[^"]*"|[^:]+):(?: (.*))?$/ or die "not a mapping: $lines[$i][1]\n";
                 my ($k, $v) = ($1, $2 // "");
+                $v = "" if $v =~ /^#/;
                 $k =~ s/^"(.*)"$/$1/;
                 $i++;
                 if ($v ne "") { $map{$k} = scalar_of($v) }
@@ -77,8 +81,31 @@ yaml_json() { # yaml_json <file>: each document of a block style manifest as one
         }
     ' "$1"
 }
-manifest_json() { yaml_json "$1"; }
-manifest_json "$HERE/../sites/network/50-deployment.yaml" >"$STATE/deployment.json"
+# The converter itself, on the syntax the manifests use, comments included:
+# what a YAML reader makes of it, written out by hand.
+cat >"$WORK/sample.yaml" <<'YAML'
+# a comment line
+kind: Pod # an inline comment
+metadata:
+  name: "a #b" # not part of the name
+  labels: # a comment where a mapping starts
+    app.kubernetes.io/name: trovato
+spec:
+  replicas: 2
+  flag: true
+  args: ["sleep", "60"]
+  empty: {}
+  list:
+    - name: one # its comment
+      value: 'q #r'
+    - plain
+---
+kind: Second
+YAML
+expected='{"kind":"Pod","metadata":{"labels":{"app.kubernetes.io/name":"trovato"},"name":"a #b"},"spec":{"args":["sleep","60"],"empty":{},"flag":true,"list":[{"name":"one","value":"q #r"},"plain"],"replicas":2}}
+{"kind":"Second"}'
+[[ "$(yaml_json "$WORK/sample.yaml")" == "$expected" ]] || { echo "FAIL the manifest converter: $(yaml_json "$WORK/sample.yaml" 2>&1)"; exit 1; }
+yaml_json "$HERE/../sites/network/50-deployment.yaml" >"$STATE/deployment.json"
 [[ "$(jq -r .kind "$STATE/deployment.json")" == Deployment ]] || { echo "FAIL the committed Deployment did not read"; exit 1; }
 # A server pod of that Deployment, for `stop` to refuse.
 jq '{apiVersion: "v1", kind: "Pod", metadata: {name: "trovato-7d9c6b5f4-x2x9q", labels: .spec.template.metadata.labels}, spec: .spec.template.spec}' \
@@ -95,12 +122,19 @@ case "$1 $2" in
 "create -f")
     cat >"$STATE/created.json"
     name="$(jq -r .metadata.name "$STATE/created.json")"
+    if [[ -n "${FAKE_NAME_TAKEN:-}" ]]; then
+        # Another run's pod has the name already.
+        jq '.metadata.labels["other-run"] = "yes"' "$STATE/created.json" >"$STATE/pods/$name.json"
+        echo "Error from server (AlreadyExists): pods \"$name\" already exists" >&2
+        exit 1
+    fi
     cp "$STATE/created.json" "$STATE/pods/$name.json" ;;
 wait\ *)
     [[ -z "${FAKE_NOT_READY:-}" ]] || { echo "error: timed out waiting for the condition" >&2; exit 1; }
     [[ -f "$STATE/pods/${3#pod/}.json" ]] || notfound "${3#pod/}" ;;
 "get pod")
     [[ -f "$STATE/pods/$3.json" ]] || notfound "$3"
+    [[ -z "${FAKE_WARN:-}" ]] || echo "Warning: v1 ComponentStatus is deprecated" >&2
     if [[ "$*" == *"-o json"* ]]; then cat "$STATE/pods/$3.json"; else echo "$3 0/1 Pending"; fi ;;
 "delete pod") rm -f "$STATE/pods/$3.json"; echo "$3" >>"$STATE/deleted" ;;
 exec\ *)
@@ -184,7 +218,7 @@ dep="$STATE/deployment.json"
 check() { # check <label> <jq test, with $dep the Deployment>
     if jq -e --slurpfile dep "$dep" "$2" "$pod" >/dev/null; then ok "$1"; else bad "$1"; fi
 }
-check "a Pod in the site's namespace, named as work pods are" '.kind == "Pod" and .metadata.namespace == "network" and (.metadata.name | test("^trovato-work-[0-9]{14}-[0-9a-f]{4}$"))'
+check "a Pod in the site's namespace, named as work pods are" '.kind == "Pod" and .metadata.namespace == "network" and (.metadata.name | test("^trovato-work-[0-9]{14}-[0-9a-f]{8}$"))'
 check "labelled trovato, component work" '.metadata.labels == {"app.kubernetes.io/name": "trovato", "app.kubernetes.io/component": "work"}'
 check "the servers' image" '.spec.containers[0].image == $dep[0].spec.template.spec.containers[0].image'
 check "their settings and Secret" '.spec.containers[0].envFrom == $dep[0].spec.template.spec.containers[0].envFrom'
@@ -203,9 +237,9 @@ selects() { # selects <selector JSON>: whether it selects the work pod
     jq -e --argjson s "$1" '.metadata.labels as $l | $s | to_entries | all(.value == $l[.key])' "$pod" >/dev/null
 }
 sites="$HERE/../sites/network"
-service="$(manifest_json "$sites/60-service.yaml" | jq -c .spec.selector)"
-budget="$(manifest_json "$sites/80-scaling.yaml" | jq -c 'select(.kind == "PodDisruptionBudget") | .spec.selector.matchLabels')"
-[[ "$(manifest_json "$sites/80-scaling.yaml" | jq -r 'select(.kind == "HorizontalPodAutoscaler") | .spec.scaleTargetRef.name')" == trovato ]] || bad "the autoscaler scales another Deployment"
+service="$(yaml_json "$sites/60-service.yaml" | jq -c .spec.selector)"
+budget="$(yaml_json "$sites/80-scaling.yaml" | jq -c 'select(.kind == "PodDisruptionBudget") | .spec.selector.matchLabels')"
+[[ "$(yaml_json "$sites/80-scaling.yaml" | jq -r 'select(.kind == "HorizontalPodAutoscaler") | .spec.scaleTargetRef.name')" == trovato ]] || bad "the autoscaler scales another Deployment"
 scaler="$(jq -c .spec.selector.matchLabels "$dep")"
 for s in "the Service:$service" "the autoscaler (the Deployment's selector):$scaler" "the disruption budget:$budget"; do
     selects "${s#*:}" && bad "${s%%:*} selects the work pod" || ok "${s%%:*} does not select it"
@@ -215,7 +249,7 @@ while read -r spread; do
 done < <(jq -c '.spec.template.spec.topologySpreadConstraints[].labelSelector.matchLabels' "$dep")
 selects '{"app.kubernetes.io/name":"trovato"}' && ok "(and the check does see a selector that matches the pod)" || bad "the selector check sees nothing"
 # The network policies select every pod of the site ({}): the same ways in and out as the servers.
-[[ "$(manifest_json "$HERE/../sites/network/90-network-policy.yaml" | jq -c .spec.podSelector | sort -u)" == "{}" ]] &&
+[[ "$(yaml_json "$HERE/../sites/network/90-network-policy.yaml" | jq -c .spec.podSelector | sort -u)" == "{}" ]] &&
     ok "the network policies hold it as they hold the servers" || bad "a network policy does not select every pod"
 grep -E ' exec ' "$STATE/kubectl.log" | grep -qv 'exec -i pod/trovato-work-' && bad "an exec went to a pod that is not a work pod" || ok "the command ran in the work pod"
 
@@ -223,7 +257,7 @@ grep -E ' exec ' "$STATE/kubectl.log" | grep -qv 'exec -i pod/trovato-work-' && 
 # pod, and stop removes it.
 : >"$STATE/deleted"
 if prefix="$(bash "$HERE/work-pod.sh" network start 2>"$WORK/log")" &&
-    [[ "$prefix" =~ ^kubectl\ --context\ trovato\ -n\ network\ exec\ -i\ pod/(trovato-work-[0-9]{14}-[0-9a-f]{4})\ --$ ]]; then
+    [[ "$prefix" =~ ^kubectl\ --context\ trovato\ -n\ network\ exec\ -i\ pod/(trovato-work-[0-9]{14}-[0-9a-f]{8})\ --$ ]]; then
     name="${BASH_REMATCH[1]}"
     ok "start prints the prefix of a waiting pod"
     read -r -a run <<<"$prefix"
@@ -241,12 +275,47 @@ fi
 if wp network stop trovato-7d9c6b5f4-x2x9q; then bad "stop removed a server"; else
     [[ -f "$STATE/pods/trovato-7d9c6b5f4-x2x9q.json" ]] && grep -q 'not a work pod' "$WORK/log" && ok "stop refuses a server" || bad "stop and a server"
 fi
-jq '.metadata.name = "trovato-work-20261230120000-abcd"' "$STATE/pods/trovato-7d9c6b5f4-x2x9q.json" >"$STATE/pods/trovato-work-20261230120000-abcd.json"
-if wp network stop trovato-work-20261230120000-abcd; then bad "stop removed a server named like a work pod"; else
-    [[ -f "$STATE/pods/trovato-work-20261230120000-abcd.json" ]] && grep -q 'is not a work pod' "$WORK/log" &&
+jq '.metadata.name = "trovato-work-20261230120000-abcdef01"' "$STATE/pods/trovato-7d9c6b5f4-x2x9q.json" >"$STATE/pods/trovato-work-20261230120000-abcdef01.json"
+if wp network stop trovato-work-20261230120000-abcdef01; then bad "stop removed a server named like a work pod"; else
+    [[ -f "$STATE/pods/trovato-work-20261230120000-abcdef01.json" ]] && grep -q 'is not a work pod' "$WORK/log" &&
         ok "stop refuses a server even under a work pod's name" || bad "stop and a disguised server"
 fi
-rm -f "$STATE/pods/trovato-work-20261230120000-abcd.json"
+rm -f "$STATE/pods/trovato-work-20261230120000-abcdef01.json"
+
+# 7b. A create the cluster refuses because the name is taken (another run's
+# pod): that pod is left alone, by run and by start.
+for mode in run start; do
+    : >"$STATE/deleted"
+    rm -f "$STATE"/pods/trovato-work-*.json
+    if [[ "$mode" == run ]]; then FAKE_NAME_TAKEN=1 wp network run version && status=0 || status=$?
+    else FAKE_NAME_TAKEN=1 wp network start && status=0 || status=$?; fi
+    [[ "$status" != 0 && ! -s "$STATE/deleted" && "$(work_pods)" == 1 ]] &&
+        ok "$mode: a name another run's pod has fails, and that pod is not removed" || bad "$mode and a name already taken"
+done
+rm -f "$STATE"/pods/trovato-work-*.json
+
+# 7c. stop of a work pod while kubectl warns on its standard error: removed.
+: >"$STATE/deleted"
+if name="$(bash "$HERE/work-pod.sh" network start 2>/dev/null | grep -oE 'trovato-work-[0-9]{14}-[0-9a-f]{8}')" &&
+    FAKE_WARN=1 wp network stop "$name" && [[ ! -f "$STATE/pods/$name.json" ]] && grep -q 'Warning' "$WORK/log"; then
+    ok "stop removes a work pod when kubectl also prints a warning, and shows it"
+else bad "stop with a warning"; fi
+
+# 7d. A password as an argument is refused before kubectl runs; the same
+# command with the password on standard input runs.
+for args in "user reset-password alice hunter2hunter2 --site trovato-rs" "user reset-password --site trovato-rs alice hunter2hunter2" \
+    "generate --admin-password hunter2hunter2" "generate --admin-password=hunter2hunter2"; do
+    : >"$STATE/kubectl.log"
+    # shellcheck disable=SC2086 # the words of the command, split on purpose
+    if wp network run $args; then bad "a password as an argument ran: $args"; else
+        [[ ! -s "$STATE/kubectl.log" ]] && grep -q 'never an argument' "$WORK/log" &&
+            ok "refused before kubectl: ${args%%hunter2*}..." || bad "the refusal of: $args"
+    fi
+done
+printf 'hunter2hunter2\n' | wp network run user reset-password alice --site trovato-rs &&
+    grep -qx 'args: user reset-password alice --site trovato-rs' "$WORK/log" &&
+    ok "user reset-password with the password on standard input runs" || bad "user reset-password on standard input"
+wp network run site item list trovato-rs alice && ok "a command that is not reset-password keeps its arguments" || bad "another command with two arguments"
 
 # 8. Usage: no command, a bad site, a bad deadline.
 wp network run && bad "run with no command" || ok "run with no command is refused"

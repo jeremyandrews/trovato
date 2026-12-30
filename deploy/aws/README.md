@@ -742,7 +742,9 @@ deploy/aws/scripts/work-pod.sh SITE stop NAME       # removes it; refuses any ot
 
 `run` passes standard input to the command, shows its output and exits with
 its status. A password goes on standard input, never in the arguments, which
-reach the Kubernetes API as a command line. To set a user's password:
+reach the Kubernetes API as a command line: `run` refuses a password after
+the user name of `user reset-password` and `--admin-password` (`generate`,
+which is not run on AWS). To set a user's password:
 
 ```sh
 read -rs -p 'Password: ' PW; echo
@@ -763,12 +765,16 @@ accounts through PostgreSQL, with the caches' counters in Valkey, which every
 server reads four times a second; files through S3; a search rebuild as a
 request in the database, which a server's cron carries out on the Pagefind
 volume. A plugin enabled or disabled is loaded at the servers' next restart.
-A file a command reads (`config import DIR`, `site static import DIR`) must be
-in the work pod: stage it in its `/tmp` through `start`'s prefix
-(`PREFIX mkdir /tmp/x`, then
-`tar -C DIR -cf - . | PREFIX tar -C /tmp/x -xf -`). A file a command writes
-(`config export`) is in the work pod's `/tmp` and goes with it: copy it out
-before `stop`. Two commands have no use on AWS, in a work pod as in a server:
+A file a command reads (`config import /tmp/x`,
+`site static import SITE /tmp/x`) must be in the work pod: stage it in its
+`/tmp` through `start`'s prefix (`PREFIX mkdir /tmp/x`, then
+`tar -C DIR -cf - . | PREFIX tar -C /tmp/x -xf -`). A command that writes
+files must be given a directory in the pod's `/tmp`, its own scratch space (the
+root file system is read only, and `/shared` is the servers' Pagefind volume):
+`PREFIX ./trovato config export /tmp/out`, which with no directory would
+write in `/app/config` and fail. The files go with the pod: copy them out
+before `stop` (`PREFIX tar -C /tmp/out -cf - . | tar -C DIR -xf -`). Two
+commands have no use on AWS, in a work pod as in a server:
 `plugin install` copies into the pod's own plugin directory, which no server
 reads (a plugin reaches the servers in the image), and `files migrate-to-s3`
 reads a local uploads directory, which a site on S3 never had.

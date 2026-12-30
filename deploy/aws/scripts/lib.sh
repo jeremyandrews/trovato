@@ -326,11 +326,14 @@ mail_route() {
 # its own (a trovato_ name outside /app/plugins), which load only when
 # PLUGIN_OVERRIDES names them: from the committed
 # deploy/aws/plugin-overrides.json, comma separated, or nothing for a site
-# with no entry. A file that cannot be read ends the script: taken for "none",
-# it would cost a site its plugins at the next apply.
+# with no entry. A file that cannot be read, is empty or is not one object,
+# or an entry that is not a string of names (null, false, ""), ends the
+# script: taken for "none", it would cost a site its plugins at the next apply.
 plugin_overrides() {
     local file="${PLUGIN_OVERRIDES_FILE:-$AWS_DIR/plugin-overrides.json}" names
-    names="$(jq -r --arg s "$1" '.[$s] // ""' "$file")" || die "could not read $file"
+    names="$(jq -rs --arg s "$1" 'if length != 1 or (.[0] | type) != "object" then error("not one JSON object")
+        elif (.[0] | has($s)) then .[0][$s] | if type == "string" and . != "" then . else error("\($s) is not plugin names") end
+        else "" end' "$file")" || die "could not read $file, or it is not one JSON object of plugin names"
     [[ -z "$names" || "$names" =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]] ||
         die "$1 in $file must be plugin names, comma separated, such as trovato_groups"
     printf '%s' "$names"
