@@ -142,8 +142,36 @@ A comment is an item of the kernel's type `comment` (kind
 `comment_thread` (`crate::content::comment_kind`) are its operations. A generic
 create refuses the type, because a comment needs its host; so does config import.
 `trovato import` takes comments as records of their own type. Comment items are Live only, are in no listing, and
-fire the comment taps, never the item taps. The type is not offered where
-content types are listed.
+fire the comment taps, never the item taps. A comment type is not offered where
+content types are listed: the content types screen lists it apart, as a
+comment type.
+
+A site may give comments fields of its own
+(`crate::content::comment_fields`):
+
+- A comment type is an item type of kind `comment`. `comment` is the one the
+  kernel ships; an administrator makes others at
+  **Structure > Content types**, and gives any of them fields and rules on the
+  screens a content type has.
+- `item_type.settings.comment_type` of a content type names the type of the
+  comments on its items, `comment` when it is absent. A name that is no comment
+  type is refused when the content type is saved, in the admin and by config
+  import. Changing it is for new comments: an older one keeps its type and its
+  fields, so one thread may hold comments of two types. A reply takes the type
+  its host names now, not its parent's.
+- The subject and the body keep their place, names and messages. The fields the
+  type adds come after the body, in the type's order, on the comment, reply,
+  edit and moderation forms, and are checked, limited to roles, drawn and
+  formatted as the fields of any item are.
+- `body`, `parent` and `tombstone` are the kernel's: they cannot be edited or
+  deleted there, and `parent` and `tombstone` are shown nowhere. A field may not
+  take the name of a control of the comment form (`subject`, `parent_id`,
+  `status` and the like), and a media, file or page builder field is not offered.
+- A required field added later is not asked of the comments made before it: an
+  edit that leaves it empty is saved.
+- A gather over comments drops a filter or a sort on a field its viewer may not
+  see. One that joins `item` and reads fields through the join finds no comment
+  of a type with such a field.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments

@@ -2051,6 +2051,25 @@ it out. A plugin without the key gets the payload it always got, with no
 - A comment fires `tap_item_insert`, `tap_item_update` and `tap_item_delete`,
   beside `tap_comment_insert`, `tap_comment_update` and `tap_comment_delete`.
 
+A comment tap gets the whole comment: `id`, `item_id`, `parent_id`, `author_id`,
+`subject`, `body`, `body_format`, `status`, `created`, `changed`, `tombstone` and
+`depth`. A site may add fields to its comments. When the comment has a value in
+one, the payload also has `fields`, an object of the values by field name:
+
+```rust
+#[plugin_tap]
+pub fn tap_comment_insert(comment: serde_json::Value) -> serde_json::Value {
+    if let Some(rating) = comment["fields"]["rating"].as_i64() {
+        // A comment with a rating.
+    }
+    serde_json::json!({})
+}
+```
+
+The names are the site's, so read one only where a setting of your plugin names
+it. The values are all there, those limited to a role too: do not show them to
+somebody without asking.
+
 ### Implementing Access Control
 
 ```rust

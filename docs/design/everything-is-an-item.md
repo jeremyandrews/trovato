@@ -1734,7 +1734,25 @@ every kind is an item.
    Depends on: 8. Split if the agent's first hour shows it will run over:
    the move of reads and writes is one part, erasure and spam a second.
 
-10. **Comment fields and forms (BG11k).**
+10. **Comment fields and forms (BG11k).** **Built (BG11p10):**
+    `crates/kernel/src/content/comment_fields.rs`,
+    `crates/kernel/src/routes/comment_fields.rs`, tests
+    `crates/kernel/tests/comment_fields_test.rs`. How it works is in
+    [Design-Content-Model.md](Design-Content-Model.md#comment-items). Decided on
+    the way:
+    - A content type names one comment type. A comment keeps the type it was
+      made with, and a reply takes the type its host names now.
+    - The subject and the body keep the elements and messages they had, so a
+      comment type without fields of its own gives the HTML it gave.
+    - A form with added fields is posted by the browser. The script that posts a
+      comment without leaving the page sends the subject and body alone, so it
+      leaves such a form to the browser.
+    - A field an older comment never had is not asked of its edit, though it is
+      required.
+    - The fields of a joined row are not decided one by one, so a gather that
+      reads fields through a join of `item` finds no comment of a type with a
+      field its viewer may not see.
+    - Files and media are not offered on a comment type.
     Scope: comment forms built by `FormBuilder` from the comment type (form
     ids kept); the field UI for comment types; `settings.comment_type` on
     content types; extra comment fields in the thread templates, the API JSON

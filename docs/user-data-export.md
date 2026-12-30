@@ -55,7 +55,7 @@ objects. Anything Trovato specific sits under a `trovato:` key.
 | `content`, `mediaType` | the body field, filtered to HTML; `text/html` | the body, filtered to HTML; `text/html` |
 | `attachment` | `Image` or `Document` entries whose `url` is the file's path in the archive, for each uploaded file the item references that the archive holds | not set |
 | `trovato:id`, `trovato:status`, `trovato:type`, `trovato:revision_id`, `trovato:language`, `trovato:fields` | item id, status, content type, current revision id, language, the raw field values | |
-| `trovato:id`, `trovato:item_id`, `trovato:parent_id`, `trovato:status` | | comment id, the item, the parent comment, the moderation state |
+| `trovato:id`, `trovato:item_id`, `trovato:parent_id`, `trovato:status`, `trovato:fields` | | comment id, the item, the parent comment, the moderation state, the raw values of the fields the comment type adds, when it has any |
 
 An attachment path is the one `manifest.json` gives. When a stored file could
 not be read, the manifest marks it missing and the item carries no attachment

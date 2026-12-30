@@ -304,6 +304,11 @@ GET /api/v1/item/{item_id}/comments?page=1&per_page=20&include=author
 }
 ```
 
+When the comment's type adds fields ([comment items](design/Design-Content-Model.md#comment-items)),
+the object also has `fields`, their values by field name, without those the
+caller may not see: `"fields": {"rating": 4}`. It is absent when there is
+nothing to show. This holds for every answer that carries a comment.
+
 ### Create Comment
 
 Requires authentication. `subject` is optional plain text (never a text
@@ -315,6 +320,12 @@ Content-Type: application/json
 
 {"subject": "Re: the article", "body": "Nice article!", "parent_id": null}
 ```
+
+`fields` holds the values of the fields the comment type of the item's content
+type adds: `{"body": "Nice article!", "fields": {"rating": 4}}`. A name the type
+does not add is a 400. A value that breaks a field's constraints is a 422 whose
+`details` name the field and the code (`required`, `min`, `max` and so on), as
+for an item, and a field the caller may not write is refused.
 
 **Response (201):** Comment object.
 
@@ -328,7 +339,8 @@ GET /api/v1/comment/{id}?include=author
 
 Requires authentication. Must be comment author or admin. `subject` absent
 leaves it unchanged; present (including `""`) replaces it, independently of
-`body` — a request can change one without the other.
+`body`, so a request can change one without the other. `fields` changes the fields
+it names and leaves the others as they are; `null` empties one.
 
 ```
 PUT /api/v1/comment/{id}
