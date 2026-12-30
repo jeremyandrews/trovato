@@ -3157,130 +3157,7 @@ temp_case "temp guard: a fixed path in a block comment passes" 0 '/* std::env::t
 temp_case "temp guard: a variable named temp_dir passes" 0 'let p = temp_dir.join("x");'
 }
 
-ci_tools_cases() {
-# ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
-# The cases are also the crate's unit tests (crates/ci-tools); here they run
-# through the binary, end to end. Built once, here, through
-# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
-# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
-
-# shellcheck source=scripts/ci-tools-bin.sh
-. "$ROOT/scripts/ci-tools-bin.sh"
-ci_tools_build
-reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
-reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
-expect "registries: the repository passes" 0 reg_bin
-expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
-expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
-expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
-expect "registries: a tagless one fails" 1 reg '        image: redis'
-expect "registries: library/ fails" 1 reg '        image: library/postgres:16'
-expect "registries: docker.io/ fails" 1 reg '        image: docker.io/library/postgres:16'
-expect "registries: index.docker.io fails" 1 reg '        image: index.docker.io/library/redis:7'
-expect "registries: a Docker Hub user image fails" 1 reg '        image: aquasec/trivy:0.76.2'
-expect "registries: a matrix entry fails" 1 reg '          - image: postgres:16'
-expect "registries: a job container fails" 1 reg '    container: node:20'
-expect "registries: a docker:// action fails" 1 reg '      - uses: docker://alpine:3.20'
-expect "registries: docker run fails" 1 reg '        run: docker run --rm -e A=b -v "$X":/x -p 1:2 postgres:16 psql'
-expect "registries: a continued docker run fails" 1 reg 'docker run --rm \
-  --name x \
-  redis:7 redis-server'
-expect "registries: docker pull fails" 1 reg 'if docker pull --quiet redis:7; then :; fi'
-expect "registries: docker container run fails" 1 reg 'docker container run -d redis:7'
-expect "registries: an IMAGE assignment fails" 1 reg 'TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"'
-expect "registries: docker.io text anywhere fails" 1 reg '        run: echo pulling docker.io/library/postgres:16'
-expect "registries: a build without BASE_REGISTRY fails" 1 reg '      - uses: docker/build-push-action@v6
-        with:
-          context: .'
-expect "registries: a build from Docker Hub fails" 1 reg '      - uses: docker/build-push-action@v6
-        with:
-          build-args: BASE_REGISTRY=docker.io/library'
-expect "registries: a build from the mirror passes" 0 reg '      - uses: docker/build-push-action@v6
-        with:
-          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
-      - run: true'
-expect "registries: a flow style image fails" 1 reg 'services: { redis: { image: redis:7 } }'
-expect "registries: a quoted key fails" 1 reg '  "image": "postgres:16"'
-expect "registries: a lower case *_image key fails" 1 reg '        pg_image: [postgres:16]'
-expect "registries: registry.hub.docker.com fails" 1 reg 'y: registry.hub.docker.com/library/redis:7'
-expect "registries: docker run after an assignment fails" 1 reg 'X=1 docker run redis:7'
-expect "registries: docker run under timeout fails" 1 reg 'timeout 60 docker run --rm redis:7'
-expect "registries: docker pull under nohup fails" 1 reg 'nohup docker pull redis:7'
-expect "registries: setup-buildx without a builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-      - run: true'
-expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: image=moby/buildkit:latest'
-expect "registries: a Docker Hub builder image outside the mirror fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: image=moby/buildkit:buildx-stable-1'
-expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver: docker'
-expect "registries: a value flag is not the image" 0 reg 'docker run --pids-limit 100 --rm public.ecr.aws/docker/library/redis:7'
-expect "registries: a Docker action Dockerfile passes" 0 reg '  image: Dockerfile'
-expect "registries: a second docker command on a line fails" 1 reg 'run: docker pull ghcr.io/example/app:1 && docker pull postgres:16'
-expect "registries: a block scalar image fails" 1 reg '    image: >-
-      postgres:16'
-expect "registries: a builder image in a driver-opts block fails" 1 reg '      - uses: docker/setup-buildx-action@v3
-        with:
-          driver-opts: |
-            image=moby/buildkit:latest'
-expect "registries: an image named http... fails" 1 reg 'IMAGE=httpd:2.4'
-expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=https://example.com/a/b'
-expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
-expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
-expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
-expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg17'
-expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
-expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
-expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
-expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
-
-# ── flake-gate --manifest-from with no git repository (B575by) ───────────────
-# As in the self hosted Build tests job, whose tree is a copy without .git.
-echo '{"reason":"compiler-artifact","manifest_path":"'"$ROOT"'/crates/kernel/Cargo.toml","package_id":"path+file://'"$ROOT"'/crates/kernel#trovato-kernel@0.1.0","target":{"kind":["test"],"name":"cluster_test"},"profile":{"test":true},"executable":"/t/cluster_test-1"}' > "$WORK/cargo.json"
-no_git_manifest() { (cd "${1:-$ROOT}" && GIT_DIR="$WORK/no-such-repository" "$FLAKE_GATE" --manifest-from "$WORK/cargo.json"); }
-expect "manifest: written from the checkout's root with no git repository" 0 no_git_manifest
-has "manifest: and names the test and its package's directory" "$WORK/out" "test trovato-kernel cluster_test /t/cluster_test-1 $ROOT/crates/kernel"
-expect "manifest: from a directory that is no checkout it fails" 1 no_git_manifest "$WORK"
-
-# ── ci-check-cache-env (B575an, B575az) ─────────────────────────────────────
-# The Flake gate's rust-cache step sees the CARGO and RUST
-# variables Build tests' does, or its key is one nothing saves. Each case
-# edits a copy of the real workflows with sed; one that changed nothing fails,
-# and so does one that fails for any reason but the finding it is for.
-
-# cache_env <name> <file> <sed expression> <finding>
-cache_env() {
-  local got=0
-  rm -rf "$WORK/cache-env"
-  mkdir -p "$WORK/cache-env/.github"
-  cp -R "$ROOT/.github/workflows" "$WORK/cache-env/.github/workflows"
-  cp "$ROOT/rust-toolchain.toml" "$WORK/cache-env/"
-  sed "$3" "$ROOT/$2" > "$WORK/cache-env/$2"
-  if cmp -s "$ROOT/$2" "$WORK/cache-env/$2"; then fail "cache env: $1: the edit changed nothing"; return; fi
-  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env" > "$WORK/out" 2>&1 || got=$?
-  if [ "$got" = 1 ] && grep -qF -- "$4" "$WORK/out"; then
-    pass "cache env: $1"
-  else
-    fail "cache env: $1 (exit $got, wanted 1 and: $4)"; sed 's/^/     /' "$WORK/out"
-  fi
-}
-gate_yml=.github/workflows/flake-gate.yml
-expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
-cache_env "the gate without RUST_TOOLCHAIN fails" "$gate_yml" '/^  RUST_TOOLCHAIN:/d' \
-  "variable RUST_TOOLCHAIN is not set for job flake-gate"
-cache_env "the gate with another toolchain fails" "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/' \
-  "variable RUST_TOOLCHAIN is \`1.0.0\` for job flake-gate"
-cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *toolchain:\) .*/\1 1.0.0/' \
-  "job flake-gate installs the toolchain \`1.0.0\`"
-cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
-  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for job flake-gate"
-cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
-  "rust-toolchain.toml's channel is \`1.0.0\`"
-expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
-
+drills_cases() {
 # ── rotate-postmark-token.sh and run-drill.sh (BG16e) ────────────────────────
 # Against stand-ins that keep the shared mail secret in a file, and give each
 # site's Secret the stored token once it was told to sync.
@@ -3406,6 +3283,131 @@ awk '{ for (i = 1; i <= n; i++) if (index($0, want[i]) && !at[i]) at[i] = NR }
 expect "runbook: a site is restored, cleaned, and only then opened" 0 test ! -s "$WORK/replay/order"
 grep -oE '^\*\*[0-9]+\.' "$ROOT/docs/deployment/restore-runbook.md" | head -n 8 | tr -dc '0-9' > "$WORK/replay/steps"
 expect "runbook: no step of it is missing" 0 test "$(cat "$WORK/replay/steps")" = 12345678
+}
+
+ci_tools_cases() {
+# ── ci-check-image-registries (B575g, in Rust since B575u) ──────────────────
+# The cases are also the crate's unit tests (crates/ci-tools); here they run
+# through the binary, end to end. Built once, here, through
+# scripts/ci-tools-bin.sh, so every case runs what this tree builds wherever
+# Cargo is configured to put it, and none pays for `cargo run` (B575ad).
+
+# shellcheck source=scripts/ci-tools-bin.sh
+. "$ROOT/scripts/ci-tools-bin.sh"
+ci_tools_build
+reg_bin() { "$CI_CHECK_IMAGE_REGISTRIES" "$@"; }
+reg() { printf '%s\n' "$1" > "$WORK/reg.yml"; reg_bin "$WORK/reg.yml"; }
+expect "registries: the repository passes" 0 reg_bin
+expect "registries: a missing file fails" 1 reg_bin "$WORK/no-such-file.yml"
+expect "registries: a bare official image fails" 1 reg '        image: postgres:16'
+expect "registries: a quoted one fails" 1 reg '        image: "redis:7"'
+expect "registries: a tagless one fails" 1 reg '        image: redis'
+expect "registries: library/ fails" 1 reg '        image: library/postgres:16'
+expect "registries: docker.io/ fails" 1 reg '        image: docker.io/library/postgres:16'
+expect "registries: index.docker.io fails" 1 reg '        image: index.docker.io/library/redis:7'
+expect "registries: a Docker Hub user image fails" 1 reg '        image: aquasec/trivy:0.76.2'
+expect "registries: a matrix entry fails" 1 reg '          - image: postgres:16'
+expect "registries: a job container fails" 1 reg '    container: node:20'
+expect "registries: a docker:// action fails" 1 reg '      - uses: docker://alpine:3.20'
+expect "registries: docker run fails" 1 reg '        run: docker run --rm -e A=b -v "$X":/x -p 1:2 postgres:16 psql'
+expect "registries: a continued docker run fails" 1 reg 'docker run --rm \
+  --name x \
+  redis:7 redis-server'
+expect "registries: docker pull fails" 1 reg 'if docker pull --quiet redis:7; then :; fi'
+expect "registries: docker container run fails" 1 reg 'docker container run -d redis:7'
+expect "registries: an IMAGE assignment fails" 1 reg 'TRIVY_IMAGE="aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb"'
+expect "registries: docker.io text anywhere fails" 1 reg '        run: echo pulling docker.io/library/postgres:16'
+expect "registries: a build without BASE_REGISTRY fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          context: .'
+expect "registries: a build from Docker Hub fails" 1 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=docker.io/library'
+expect "registries: a build from the mirror passes" 0 reg '      - uses: docker/build-push-action@v6
+        with:
+          build-args: BASE_REGISTRY=public.ecr.aws/docker/library
+      - run: true'
+expect "registries: a flow style image fails" 1 reg 'services: { redis: { image: redis:7 } }'
+expect "registries: a quoted key fails" 1 reg '  "image": "postgres:16"'
+expect "registries: a lower case *_image key fails" 1 reg '        pg_image: [postgres:16]'
+expect "registries: registry.hub.docker.com fails" 1 reg 'y: registry.hub.docker.com/library/redis:7'
+expect "registries: docker run after an assignment fails" 1 reg 'X=1 docker run redis:7'
+expect "registries: docker run under timeout fails" 1 reg 'timeout 60 docker run --rm redis:7'
+expect "registries: docker pull under nohup fails" 1 reg 'nohup docker pull redis:7'
+expect "registries: setup-buildx without a builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+      - run: true'
+expect "registries: a Docker Hub builder image fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:latest'
+expect "registries: a Docker Hub builder image outside the mirror fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1'
+expect "registries: the docker driver passes" 0 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker'
+expect "registries: a value flag is not the image" 0 reg 'docker run --pids-limit 100 --rm public.ecr.aws/docker/library/redis:7'
+expect "registries: a Docker action Dockerfile passes" 0 reg '  image: Dockerfile'
+expect "registries: a second docker command on a line fails" 1 reg 'run: docker pull ghcr.io/example/app:1 && docker pull postgres:16'
+expect "registries: a block scalar image fails" 1 reg '    image: >-
+      postgres:16'
+expect "registries: a builder image in a driver-opts block fails" 1 reg '      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=moby/buildkit:latest'
+expect "registries: an image named http... fails" 1 reg 'IMAGE=httpd:2.4'
+expect "registries: a URL assigned to an IMAGE name passes" 0 reg 'IMAGE_URL=https://example.com/a/b'
+expect "registries: the ECR Public mirror passes" 0 reg '        image: public.ecr.aws/docker/library/postgres:16'
+expect "registries: GHCR passes" 0 reg '        image: ghcr.io/aquasecurity/trivy:0.76.2'
+expect "registries: a local registry passes" 0 reg '        image: localhost:5000/postgres:16'
+expect "registries: an allowlisted image passes" 0 reg '        image: pgvector/pgvector:pg17'
+expect "registries: a variable passes" 0 reg '        image: ${{ matrix.image }}'
+expect "registries: a comment passes" 0 reg '        # image: postgres:16 was here'
+expect "registries: docker in a message passes" 0 reg 'echo "docker pull of the image failed" >&2'
+expect "registries: docker run of a variable passes" 0 reg 'docker run -d --name "$NAME" "$IMAGE" server /data'
+
+# ── flake-gate --manifest-from with no git repository (B575by) ───────────────
+# As in the self hosted Build tests job, whose tree is a copy without .git.
+echo '{"reason":"compiler-artifact","manifest_path":"'"$ROOT"'/crates/kernel/Cargo.toml","package_id":"path+file://'"$ROOT"'/crates/kernel#trovato-kernel@0.1.0","target":{"kind":["test"],"name":"cluster_test"},"profile":{"test":true},"executable":"/t/cluster_test-1"}' > "$WORK/cargo.json"
+no_git_manifest() { (cd "${1:-$ROOT}" && GIT_DIR="$WORK/no-such-repository" "$FLAKE_GATE" --manifest-from "$WORK/cargo.json"); }
+expect "manifest: written from the checkout's root with no git repository" 0 no_git_manifest
+has "manifest: and names the test and its package's directory" "$WORK/out" "test trovato-kernel cluster_test /t/cluster_test-1 $ROOT/crates/kernel"
+expect "manifest: from a directory that is no checkout it fails" 1 no_git_manifest "$WORK"
+
+# ── ci-check-cache-env (B575an, B575az) ─────────────────────────────────────
+# The Flake gate's rust-cache step sees the CARGO and RUST
+# variables Build tests' does, or its key is one nothing saves. Each case
+# edits a copy of the real workflows with sed; one that changed nothing fails,
+# and so does one that fails for any reason but the finding it is for.
+
+# cache_env <name> <file> <sed expression> <finding>
+cache_env() {
+  local got=0
+  rm -rf "$WORK/cache-env"
+  mkdir -p "$WORK/cache-env/.github"
+  cp -R "$ROOT/.github/workflows" "$WORK/cache-env/.github/workflows"
+  cp "$ROOT/rust-toolchain.toml" "$WORK/cache-env/"
+  sed "$3" "$ROOT/$2" > "$WORK/cache-env/$2"
+  if cmp -s "$ROOT/$2" "$WORK/cache-env/$2"; then fail "cache env: $1: the edit changed nothing"; return; fi
+  "$CI_CHECK_CACHE_ENV" "$WORK/cache-env" > "$WORK/out" 2>&1 || got=$?
+  if [ "$got" = 1 ] && grep -qF -- "$4" "$WORK/out"; then
+    pass "cache env: $1"
+  else
+    fail "cache env: $1 (exit $got, wanted 1 and: $4)"; sed 's/^/     /' "$WORK/out"
+  fi
+}
+gate_yml=.github/workflows/flake-gate.yml
+expect "cache env: the repository passes" 0 "$CI_CHECK_CACHE_ENV"
+cache_env "the gate without RUST_TOOLCHAIN fails" "$gate_yml" '/^  RUST_TOOLCHAIN:/d' \
+  "variable RUST_TOOLCHAIN is not set for job flake-gate"
+cache_env "the gate with another toolchain fails" "$gate_yml" 's/^  RUST_TOOLCHAIN:.*/  RUST_TOOLCHAIN: "1.0.0"/' \
+  "variable RUST_TOOLCHAIN is \`1.0.0\` for job flake-gate"
+cache_env "the gate installing another toolchain fails" "$gate_yml" 's/^\( *toolchain:\) .*/\1 1.0.0/' \
+  "job flake-gate installs the toolchain \`1.0.0\`"
+cache_env "a variable only Build tests' workflow has fails" .github/workflows/ci.yml 's/^  CARGO_INCREMENTAL: 0/&\
+  CARGO_NET_RETRY: 5/' "variable CARGO_NET_RETRY is not set for job flake-gate"
+cache_env "a channel the workflows do not repeat fails" rust-toolchain.toml 's/^channel = .*/channel = "1.0.0"/' \
+  "rust-toolchain.toml's channel is \`1.0.0\`"
+expect "cache env: a missing repository fails" 1 "$CI_CHECK_CACHE_ENV" "$WORK/no-such-directory"
 
 # ── ci-check-site-manifests ──────────────────────────────────────────────────
 # ci.yml skips deploy/aws/sites/ and nothing else but Markdown, and
@@ -4353,7 +4355,7 @@ not_logged "pin pr: does not touch merging" "pr merge"
 # Every group runs beside others, the longest started first, five at a time: a
 # macOS runner has three cores, the watchdog group nearly only waits, and many
 # more at once would stretch the seconds some cases allow a process.
-for group in watchdog ci_tools recipe one_pass run_again last deploy time_budgets workflow budget local_script; do
+for group in watchdog ci_tools recipe deploy last one_pass run_again drills time_budgets workflow budget local_script; do
   room 5
   in_background "$group"
 done
