@@ -61,14 +61,6 @@ const TARGETS: &[Target] = &[
         update: "UPDATE menu_link SET path = regexp_replace(path, $1, $2, 'gi') WHERE path ~* $1",
     },
     Target {
-        table: "tile",
-        column: "config",
-        optional: false,
-        count: "SELECT COUNT(*) FROM tile WHERE config::text ~* $1",
-        examples: "SELECT substring(config::text FROM '(?i)(.{0,30}' || $1 || '.{0,40})') FROM tile WHERE config::text ~* $1 ORDER BY id LIMIT $2",
-        update: "UPDATE tile SET config = regexp_replace(config::text, $1, $2, 'gi')::jsonb WHERE config::text ~* $1",
-    },
-    Target {
         table: "site_config",
         column: "value",
         optional: false,

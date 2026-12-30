@@ -168,10 +168,9 @@ stored pages.
 
 | Stored text | Rewritten as |
 | --- | --- |
-| `item.fields`, every field value of an item | a new revision, log message `Domain move: <old> to <new>`; the item's current fields change with it. A translation that was up to date with its item gets one too when the item's text changed, so that its translator is told of no change |
+| `item.fields`, every field value of an item, tiles among them | a new revision, log message `Domain move: <old> to <new>`; the item's current fields change with it. A translation that was up to date with its item gets one too when the item's text changed, so that its translator is told of no change |
 | `comment.body` | in place |
 | `menu_link.path` | in place |
-| `tile.config` | in place |
 | `site_config.value` | in place |
 | `redirect.destination`, where the redirects plugin's table exists | in place |
 

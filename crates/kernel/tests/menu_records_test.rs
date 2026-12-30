@@ -658,26 +658,15 @@ fn a_menu_in_use_is_not_deleted() {
             .execute(&app().db)
             .await
             .unwrap();
-        // On a stage a tile counts as well.
-        sqlx::query(
-            "UPDATE tile SET stage_id = $2 WHERE tenant_id = $1 AND machine_name = 'hours'",
-        )
-        .bind(a.tenant)
-        .bind(stage)
-        .execute(&app().db)
-        .await
-        .unwrap();
+        // A tile that is not shown, as one of a stage is not, counts as well.
+        common::tiles::change(&app().db, a.tenant, "hours", |tile| tile.stage_id = stage).await;
         let (page, tool) = delete().await;
         assert!(page.contains("The hours tile"), "{page}");
         let refused = format!("{:?}", tool.expect_err("a tile names it"));
         assert!(refused.contains("The hours tile"), "{refused}");
         assert!(record(a.tenant, "hours").await.is_some());
 
-        sqlx::query("DELETE FROM tile WHERE tenant_id = $1 AND machine_name = 'hours'")
-            .bind(a.tenant)
-            .execute(&app().db)
-            .await
-            .unwrap();
+        common::tiles::remove(&app().db, a.tenant, "hours").await;
         saved(
             &owner
                 .submit(&format!("{MENUS}/hours/delete"), MENU_DELETE_FORM, &[])
@@ -727,9 +716,9 @@ fn a_link_gives_its_menu_a_record() {
         );
         // A tile that shows a menu gives it a record too.
         sqlx::query(
-            "INSERT INTO tile (id, machine_name, label, region, tile_type, config, created, \
-             changed, tenant_id) VALUES (gen_random_uuid(), 'raw', 'Raw', 'sidebar', 'menu', \
-             '{\"menu_name\": \"shown\"}', 0, 0, $1)",
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+             tenant_id) VALUES (gen_random_uuid(), 'menu', 'Raw', \
+             '00000000-0000-0000-0000-000000000000', 1, 0, 0, '{\"menu\": \"shown\"}', $1)",
         )
         .bind(a.tenant)
         .execute(db)
@@ -1364,7 +1353,8 @@ fn menus_and_their_tiles_move_to_a_clean_site_unchanged() {
 
         // The tile's machine name is only free once A no longer holds it.
         sqlx::query(
-            "UPDATE tile SET machine_name = 'elsewhere' WHERE tenant_id = $1 AND machine_name = $2",
+            "UPDATE tile_placement SET machine_name = 'elsewhere' \
+             WHERE tenant_id = $1 AND machine_name = $2",
         )
         .bind(a.tenant)
         .bind(&tile)

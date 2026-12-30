@@ -483,18 +483,11 @@ goes to `/search`, which Part 9 explains.
 
 **The five data tiles.** Conferences This Month, CFPs Closing Soon, Topic Cloud,
 Recent Comments and Upcoming conferences show lists from the database, but they
-are `custom_html` tiles. `ritrovo_importer` rewrites their
-bodies on every cron run, from `plugins/ritrovo_importer/src/tiles.rs`:
-
-```rust
-        "UPDATE tile \
-            SET config = jsonb_build_object('body', $1::text, 'format', 'full_html'), \
-                tile_type = 'custom_html', \
-```
-
-If you edit the Body of one of these five on the tiles screen, the importer
-replaces it within one cron run, 30 seconds on your site. If you change its
-Type, the same run puts it back to `custom_html`.
+are `custom_html` tiles. `ritrovo_importer` was written to rewrite their
+bodies on every cron run, from `plugins/ritrovo_importer/src/tiles.rs`, by SQL of
+its own on a table named `tile`. Tiles are items now and that table is gone, so
+an importer from before the change logs an error there and the five tiles keep
+the text they have.
 
 The comment at the top of `tiles.rs` says this is needed because the kernel's
 `gather_query` tile "renders an empty `<div data-query-id>` that nothing ever

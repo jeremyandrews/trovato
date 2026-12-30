@@ -44,6 +44,94 @@ SELECT 'gather page', q.tenant_id, q.query_id
   WHERE r ->> 'path' = '/media';
 ```
 
+## Tiles are items: planned downtime
+
+**Who this affects:** every site. The upgrade needs planned downtime, and it
+cannot be undone by putting the old version back.
+
+**What changed:**
+
+- Every tile is an item of a tile type, and where it shows is a **placement**: a
+  region, a weight, whether it is shown, and its visibility. Both have the id the
+  tile had. Pages look the same, and the tile screens, the tile tools,
+  `trovato import` and `tile.*.yml` files work as before.
+- The table `tile` is gone. A plugin or a script with SQL of its own on `tile`
+  fails until it is changed. The published `ritrovo_importer` is one: it writes
+  the text of its five tiles there.
+- An empty list of paths or roles hid a tile everywhere, and hides it still: the
+  tile is there and not shown. If you turn it on, it has no such rule any more
+  and shows everywhere, so set the rule first.
+- `paths_exclude` beside `paths` was never read and is dropped, so nothing
+  changes on a page.
+- A tile that was on a stage other than Live was on no page. It is a Live tile
+  now, not shown.
+- A site may have 500 tiles. One with more keeps them all, and can add none.
+
+**Before you upgrade,** look for tiles that stop it: a visibility that is not an
+object, a rule of the wrong kind, more than 100 paths, a path over 255 bytes once
+its special characters (`\ * ? { } [ ]`) are escaped, or the id of an item.
+
+```sql
+SELECT t.id, t.machine_name, b.machine_name AS site, t.visibility
+FROM tile t JOIN tenant b ON b.id = t.tenant_id
+WHERE jsonb_typeof(t.visibility) IS DISTINCT FROM 'object'
+   OR EXISTS (SELECT 1 FROM item i WHERE i.id = t.id)
+   OR (t.visibility ? 'audience' AND jsonb_typeof(t.visibility->'audience') <> 'string')
+   OR EXISTS (SELECT 1 FROM unnest(ARRAY['paths', 'paths_exclude', 'roles', 'item_types']) k
+              WHERE t.visibility ? k AND
+                    (jsonb_typeof(t.visibility->k) <> 'array'
+                     OR jsonb_path_exists(t.visibility->k, 'strict $[*] ? (@.type() != "string")')))
+   OR jsonb_path_exists(t.visibility, 'lax $.paths[100]')
+   OR jsonb_path_exists(t.visibility, 'lax $.paths_exclude[100]')
+   OR EXISTS (SELECT 1 FROM unnest(ARRAY['paths', 'paths_exclude']) k,
+                             jsonb_path_query(t.visibility, ('lax $.' || k || '[*]')::jsonpath) p
+              WHERE octet_length(regexp_replace(p #>> '{}', '([\\*?{}[\]])', '\\\1', 'g')) > 255);
+```
+
+The release you run may have the table `tile_placement` already (0.106 and
+later). If it does, ask this too: a placement may have the id or the name of a
+tile.
+
+```sql
+SELECT t.id, t.machine_name, b.machine_name AS site, p.id AS placement
+FROM tile t JOIN tenant b ON b.id = t.tenant_id
+JOIN tile_placement p ON p.id = t.id
+  OR (p.tenant_id = t.tenant_id AND p.machine_name = t.machine_name
+      AND t.stage_id = '0193a5a0-0000-7000-8000-000000000001');
+```
+
+A row here may stop the upgrade, with "tile(s) cannot become items" and each
+tile's name, id, site and reason. Nothing is changed then, and the version you
+run keeps running. Change the tile or delete it, and start the upgrade again. The
+queries count every path as it is written, so a tile with a path twice, or one
+with encoded characters, may still fit.
+
+**What to do:** stop every server of the site, back up the database, and start
+the new version, which migrates before it serves. A database with
+10,000 tiles took about 7 seconds on a busy workstation. Tiles move
+10,000 at a time, and an upgrade that is interrupted goes on where it stopped
+when you start it again.
+
+**What the upgrade may say.** Each is a warning in the log that starts with "the
+tile", its name, its id and its site. None of them changes a page, but where the
+table says so.
+
+| The tile, or its rule or setting | What to do |
+|---|---|
+| "its list of paths let it on no page" (or "of roles") | Nothing, or delete the tile. It is kept and not shown |
+| "its paths_exclude was never read beside its paths" | Nothing. To have it, take out `paths`, or wait for the placement screen, which reads both |
+| "its paths rule … matched no page, since an address has such a character encoded" | Write the path percent encoded (`/caf%C3%A9`) if the tile should show there |
+| "its paths rule … has a character encoded that an address may hold as it is, and now matches both" | Look at the rule: `/a%2Fb` is now `/a/b` too, so a tile may show on one page more |
+| "its audience … was no rule", "its visibility has an unknown rule" | Nothing. It let everybody see the tile |
+| "its setting … is unknown and is dropped" | Nothing. No template of the kernel read it. A template of your own that did reads a field of the tile's type now |
+| "its setting … could not be read and is dropped, which draws it as it was drawn" | Choose the setting again on the tile's form if you want another |
+| "its setting … could not be read, so no page showed it" | Correct the setting on the tile's form and turn the tile on, or delete it |
+| "nothing draws a tile of the type …" | Nothing, or delete it. Its text is kept and not shown |
+| "it was on the stage …" | Turn it on if you want it on the site, or delete it |
+| "another tile of its site has its name: it is … now, and so are its HTML id, its CSS class and its own template" | Change your CSS or rename your template (`elements/tile--…`) if it was about this tile |
+
+A config import says the same of a `tile.*.yml` file from before the upgrade.
+
 ## Translations are items: planned downtime
 
 **Who this affects:** every site. A site with translations needs planned downtime,

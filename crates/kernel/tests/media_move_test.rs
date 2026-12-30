@@ -169,6 +169,26 @@ async fn account(pool: &PgPool, name: &str, tenant: Uuid) -> Uuid {
     id
 }
 
+/// A site as the release before the move made it: its roles, held by its
+/// owner. Today's `create_site` writes its tiles as items with placements,
+/// which that schema does not have.
+async fn site_before(pool: &PgPool, name: &str) -> Uuid {
+    let tenant = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2)")
+        .bind(tenant)
+        .bind(name)
+        .execute(pool)
+        .await
+        .unwrap();
+    let owner = account(pool, &format!("{name}_owner"), tenant).await;
+    let mut tx = pool.begin().await.unwrap();
+    trovato_kernel::services::site_roles::seed_site_in(&mut tx, tenant, owner)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    tenant
+}
+
 async fn site(pool: &PgPool, name: &str) -> Uuid {
     let owner = account(pool, &format!("{name}_owner"), NETWORK).await;
     trovato_kernel::services::tenant_service::create_site(pool, name, name, owner, None, None, None)
@@ -383,7 +403,7 @@ async fn checks_again(pool: &PgPool) -> Result<(), sqlx::Error> {
 async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
     let db = before_the_move("bg15f_move", true).await;
     let pool = db.pool();
-    let old_site = site(pool, "bg15f_before").await;
+    let old_site = site_before(pool, "bg15f_before").await;
     // As the release before the move made a site: no role of it has a media
     // permission, nor the author one for the type `media` of that schema, and
     // one of its own types is named like a permission's end.
@@ -996,7 +1016,7 @@ async fn every_permanent_file_moves_into_one_media_item_and_nothing_is_lost() {
 async fn the_move_makes_the_types_it_needs_and_leaves_a_sites_own_alone() {
     let db = before_the_move("bg15f_names", false).await;
     let pool = db.pool();
-    let tenant = site(pool, "bg15f_names").await;
+    let tenant = site_before(pool, "bg15f_names").await;
     let ann = account(pool, "bg15f_ann", NETWORK).await;
     // A content type of the site's own already uses one of the names, and a
     // hosted site has its own `audio`.

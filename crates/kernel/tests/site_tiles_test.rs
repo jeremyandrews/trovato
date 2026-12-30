@@ -126,7 +126,7 @@ async fn seed_site(label: &str) -> Site {
                  (SELECT id FROM users WHERE tenant_id = $1)",
             "DELETE FROM security_audit_log WHERE actor_id IN \
                  (SELECT id FROM users WHERE tenant_id = $1)",
-            "DELETE FROM tile WHERE tenant_id = $1",
+            common::tiles::REMOVE_OF_SITE,
             "DELETE FROM site_text_format WHERE tenant_id = $1",
             "DELETE FROM user_tenant_role WHERE tenant_id = $1",
             "DELETE FROM user_tenant WHERE tenant_id = $1",
@@ -237,7 +237,7 @@ async fn put(tenant: Uuid, name: &str, tile_type: &str, config: Value, visibilit
     .expect("put a tile");
     let (db, id) = (app().db.clone(), tile.id);
     defer_cleanup(move || async move {
-        let _ = sqlx::query("DELETE FROM tile WHERE id = $1")
+        let _ = sqlx::query(common::tiles::REMOVE)
             .bind(id)
             .execute(&db)
             .await;
@@ -246,12 +246,7 @@ async fn put(tenant: Uuid, name: &str, tile_type: &str, config: Value, visibilit
 }
 
 async fn row(tenant: Uuid, name: &str) -> Option<Tile> {
-    sqlx::query_as("SELECT * FROM tile WHERE tenant_id = $1 AND machine_name = $2")
-        .bind(tenant)
-        .bind(name)
-        .fetch_optional(&app().db)
-        .await
-        .expect("read the tile")
+    common::tiles::own(&app().db, tenant, name).await
 }
 
 /// Everything stored of a tile but which tile it is and when it was saved.
@@ -272,14 +267,8 @@ fn with(tile: &Tile, key: &str, value: Value) -> Value {
 
 /// The tiles made on `tenant` since it was created, besides those that draw the
 /// standard menus, which every site starts with.
-async fn count(tenant: Uuid) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM tile WHERE tenant_id = $1 AND id <> md5($1::text || ':' || machine_name)::uuid",
-    )
-        .bind(tenant)
-        .fetch_one(&app().db)
-        .await
-        .expect("count the tiles")
+async fn count(tenant: Uuid) -> usize {
+    common::tiles::made_on(&app().db, tenant).await.len()
 }
 
 /// A gather saved on `tenant`'s host, removed when the test ends: a site's
@@ -1086,6 +1075,36 @@ fn a_stored_value_no_longer_offered_is_kept() {
     run_test(async {
         let a = seed_site("bg151stale").await;
         let owner = Browser::sign_in(app(), &a.host, "owner").await;
+        // A tile type of the site's own, which the form does not offer.
+        let own = format!("gone_kind_{}", &Uuid::now_v7().simple().to_string()[20..]);
+        let (db, kind) = (app().db.clone(), own.clone());
+        defer_cleanup(move || async move {
+            for sql in [
+                "DELETE FROM item WHERE type = $1",
+                "DELETE FROM item_type WHERE type = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(&kind).execute(&db).await;
+            }
+        });
+        trovato_kernel::models::ItemType::create(
+            &app().db,
+            trovato_kernel::models::CreateItemType {
+                type_name: own.clone(),
+                label: own.clone(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: Some(json!({
+                    "has_page": false, "tile": { "renderer": "text" },
+                    "fields": [{ "field_name": "body", "field_type": "TextLong", "label": "Body",
+                                 "required": false, "cardinality": 1, "settings": {} }],
+                })),
+                kind: "tile".to_string(),
+            },
+        )
+        .await
+        .expect("a tile type of the site's own");
         for (name, kind, config, visibility, field, value) in [
             (
                 "old_gather",
@@ -1105,11 +1124,11 @@ fn a_stored_value_no_longer_offered_is_kept() {
             ),
             (
                 "old_type",
-                "gone_kind",
-                json!({ "anything": [1, 2] }),
+                own.as_str(),
+                json!({ "body": "<p>Kept</p>" }),
                 json!({ "item_types": ["gone_type"] }),
                 "tile_type",
-                "gone_kind",
+                own.as_str(),
             ),
         ] {
             let tile = put(a.tenant, name, kind, config, visibility).await;
@@ -1505,7 +1524,7 @@ fn the_networks_form_keeps_every_format_and_refuses_a_second_name() {
         error_at(&refused.body, "machine_name");
         let (db, cleanup) = (app().db.clone(), name.clone());
         defer_cleanup(move || async move {
-            let _ = sqlx::query("DELETE FROM tile WHERE machine_name = $1")
+            let _ = sqlx::query(common::tiles::REMOVE_NAMED)
                 .bind(cleanup)
                 .execute(&db)
                 .await;
