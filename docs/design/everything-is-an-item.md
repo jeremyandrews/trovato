@@ -1019,7 +1019,10 @@ and deletion with the account, the rule of the Kind step
   what is wrong is shown at once, each beside its field. Both are saved in one
   transaction (`ItemService::update_with_account`), so what is refused in one half
   changes nothing in the other, and plugins hear of it once, by `tap_user_update`. The
-  account's elements keep their names: no field of a profile can take one of them.
+  account's elements keep their names: no field of a profile can take one of them. A
+  post changes the fields it has an element of. The form marks a box or a list that may
+  post nothing (`_shown_<field>`), so one that was emptied is told from one a program
+  left out. A required field that is empty and stays empty refuses nothing.
 - The menus come before the account, and the account before the profile, in this save
   too. It holds the account from the start as its own update does, so two saves of one
   account take turns.

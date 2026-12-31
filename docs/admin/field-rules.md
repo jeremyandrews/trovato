@@ -47,10 +47,19 @@ pages that were kept for visitors too. A listing that filters or sorts people by
 leaves out, for a viewer who may not see that field, everybody but themselves.
 
 The six fields about notifications offer no choice: how somebody is told of things is
-always their own. People fill in their profile on their account page, `/user/profile`. A
+always their own. People fill in their profile on their account page, `/user/profile`,
+which says under each field who sees it, with "at most" where a limit of the field, or a
+plugin that decides field access, may keep it from more. A
 field cannot have a name that page has for the account: `name`, `mail`, `display_name`,
 `timezone`, `data_retention_days` or `current_password`, nor `title`, `status`, `log`,
 `op` or `fields`, nor one that starts with an underscore.
+
+A required field asks for its value from who fills it in or already did: a person who
+left it empty can still save the rest of that page.
+
+Only a field that everybody who may see the profile sees can have the rule `unique` (no
+two people with one value), and a public field with it tells anybody who edits a profile
+that a value is taken; a field that has the rule cannot be closed until the rule is gone.
 
 ## On a content type
 

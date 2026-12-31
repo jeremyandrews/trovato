@@ -2,7 +2,7 @@ A site chooses who sees each field of its people's profiles: everybody, members,
 
 The choice holds on pages, in listings with their filters, order and counts, in the API and MCP, and in other sites' listings, where a profile's fields stay hidden. A plugin can hide a field, not open it.
 
-A person's page shows their profile, and `/user/profile` edits it together with the account, in one save.
+A person's page shows their profile, and `/user/profile` edits it together with the account, in one save, and says under each field who sees it.
 
 Plugins can no longer mail a member who turned off "Notify me by email".
 

@@ -813,6 +813,9 @@ string (shown at the top of the form) or `{"field": "field_x", "message":
 "..."}` (shown beside that input). Any error refuses the save; nothing is
 written and the editor sees the form again with what they typed.
 
+`tap_form_alter` and `tap_form_validate` of `user_profile_form` get the values of the
+person's own profile, private ones included, as they get the account's.
+
 **`tap_form_ajax`** answers an element whose `ajax` callback names a trigger
 the kernel does not handle (the kernel's own is `add_{field}`, "Add another").
 `POST /system/ajax` checks the CSRF header, that the form was built for this
