@@ -14,6 +14,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 use axum::body::to_bytes;
@@ -29,9 +30,13 @@ use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::tap::UserContext;
 use uuid::Uuid;
 
-/// One count at a time: the menus are cached in the process, and a test that clears
-/// them makes another's page read them again.
-static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The two sites, made by the first test that needs them and used by every one that
+/// runs beside it. Held by one test at a time: the menus are cached in the process,
+/// and a test that clears them makes another's page read them again.
+static SITES: tokio::sync::Mutex<Option<Arc<[Site; 2]>>> = tokio::sync::Mutex::const_new(None);
+
+/// How many tests of this process use the sites or wait for them.
+static USERS: AtomicUsize = AtomicUsize::new(0);
 
 /// How many links a small menu and a large one hold.
 const SIZES: [usize; 2] = [3, 1_000];
@@ -234,6 +239,43 @@ async fn site(count: usize) -> Site {
     }
 }
 
+/// The turn of this test with the two sites, [`SIZES`] links to a menu, until its
+/// cleanups have run. The test that made them removes them, once no test is left
+/// that waits for them.
+async fn sites() -> Arc<[Site; 2]> {
+    USERS.fetch_add(1, Ordering::SeqCst);
+    // The turn the removal is made in, given back when it is done.
+    let removal = Arc::new(Mutex::new(None));
+    let last = Arc::clone(&removal);
+    defer_cleanup(move || async move {
+        last.lock().unwrap().take();
+        USERS.fetch_sub(1, Ordering::SeqCst);
+    });
+    let mut turn = SITES.lock().await;
+    let sites = match &*turn {
+        Some(sites) => Arc::clone(sites),
+        None => {
+            let sites = Arc::new([site(SIZES[0]).await, site(SIZES[1]).await]);
+            defer_cleanup(move || async move {
+                loop {
+                    let mut turn = SITES.lock().await;
+                    if USERS.load(Ordering::SeqCst) == 1 {
+                        *turn = None;
+                        *removal.lock().unwrap() = Some(turn);
+                        break;
+                    }
+                    drop(turn);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            });
+            *turn = Some(Arc::clone(&sites));
+            sites
+        }
+    };
+    common::hold_until_cleanup(turn);
+    sites
+}
+
 fn visitor() -> UserContext {
     let mut user = UserContext::anonymous();
     user.permissions.push("access content".to_string());
@@ -337,8 +379,7 @@ impl Site {
 #[test]
 fn menus_of_a_thousand_links_cost_what_menus_of_three_do() {
     run_test(async {
-        common::hold_until_cleanup(TURN.lock().await);
-        let sites = [site(SIZES[0]).await, site(SIZES[1]).await];
+        let sites = sites().await;
         let admin = UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()]);
         for (language, statements) in [("en", 2), ("it", 3)] {
             for viewer in [visitor(), admin.clone()] {
@@ -367,8 +408,7 @@ fn menus_of_a_thousand_links_cost_what_menus_of_three_do() {
 #[test]
 fn docs_cards_of_a_large_menu_cost_what_a_small_ones_do() {
     run_test(async {
-        common::hold_until_cleanup(TURN.lock().await);
-        let sites = [site(SIZES[0]).await, site(SIZES[1]).await];
+        let sites = sites().await;
         for language in ["en", "it"] {
             let mut runs = Vec::new();
             for (site, count) in sites.iter().zip(SIZES) {
@@ -393,10 +433,8 @@ const DOCS_CARDS: usize = 2;
 #[test]
 fn the_screens_of_a_large_menu_cost_what_a_small_ones_do() {
     run_test(async {
-        common::hold_until_cleanup(TURN.lock().await);
         let mut costs: Vec<Vec<(&str, Vec<String>)>> = Vec::new();
-        for count in SIZES {
-            let site = site(count).await;
+        for site in sites().await.iter() {
             let cookies = site.sign_in().await;
             let form = format!("/item/{}/edit", site.page);
             let mut screens = Vec::new();
