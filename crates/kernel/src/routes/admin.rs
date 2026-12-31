@@ -1168,7 +1168,7 @@ async fn render_comment_edit(
     let text =
         super::admin_nav::AdminText::for_page(state, &viewer, "/admin/content/comments").await;
     let form = comment_edit_form(&text, id, &values);
-    let fields = super::comment_fields::FieldForm::of_edit(state, &viewer, &comment).await;
+    let fields = super::comment_fields::FieldForm::of_edit(state, &viewer, &comment, posted).await;
     let form = fields.add_to(state, session, &viewer, form, posted).await;
     let saved = fields.state();
     let form_html =
@@ -1213,7 +1213,8 @@ async fn edit_comment_submit(
     };
     let user_ctx = admin_user_context(&state, &user).await;
     let values = CommentEditValues::posted(&posted);
-    let fields = super::comment_fields::FieldForm::of_edit(&state, &user_ctx, &comment).await;
+    let fields =
+        super::comment_fields::FieldForm::of_edit(&state, &user_ctx, &comment, Some(&posted)).await;
     let (extra, mut errors) =
         crate::routes::comment::form_problems(&state, &user_ctx, &fields, &posted, Some(id)).await;
     // A status the model does not recognise is a malformed submission, not a new

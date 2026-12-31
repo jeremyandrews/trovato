@@ -23,6 +23,7 @@
 //! locked row, so two concurrent saves, one clearing `title` and one clearing
 //! `body`, cannot both pass "at least one of title, body".
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -125,7 +126,8 @@ pub struct Titles<'a> {
 /// The rule checks of [`check_write`] ([`rules::check`]): `fields`,
 /// `titles.input` and `titles.status` are what the write stores, `previous`,
 /// `titles.stored` and `titles.stored_status` the item as stored (`None` on
-/// a create).
+/// a create). A stored value of [`TypeRules::unseen`] counts as missing, before and
+/// after a write that keeps it.
 fn check_rules(
     type_rules: &TypeRules,
     definitions: &[FieldDefinition],
@@ -133,7 +135,19 @@ fn check_rules(
     previous: Option<&Value>,
     titles: Titles<'_>,
 ) -> Vec<FieldValueError> {
-    let stored = previous.map(|fields| Values {
+    let (mut given, mut held) = (Cow::Borrowed(fields), previous.map(Cow::Borrowed));
+    if let Some(previous) = previous {
+        for name in &type_rules.unseen {
+            for map in [Some(&mut given), held.as_mut()].into_iter().flatten() {
+                if map.get(name) == previous.get(name)
+                    && let Some(map) = map.to_mut().as_object_mut()
+                {
+                    map.remove(name);
+                }
+            }
+        }
+    }
+    let stored = held.as_deref().map(|fields| Values {
         title: titles.stored.unwrap_or(titles.input),
         fields,
         status: titles.stored_status.or(titles.status),
@@ -143,7 +157,7 @@ fn check_rules(
         definitions,
         Values {
             title: titles.input,
-            fields,
+            fields: &given,
             status: titles.status,
         },
         stored,

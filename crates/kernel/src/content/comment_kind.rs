@@ -1811,7 +1811,7 @@ impl ItemService {
                     status: None,
                     stored_status: stored.as_ref().map(|i| i.status),
                 },
-                LinkTargets::Now(None),
+                LinkTargets::Now(Some(user)),
             )
             .await;
         match checked {

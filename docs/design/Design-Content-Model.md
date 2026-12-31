@@ -190,14 +190,21 @@ A site may give comments fields of its own
   an address is read there as any value is.
 - A comment saved by somebody who may not open an item it links to keeps the link:
   a field left out or cleared stays as it is, and a new value takes the place of the
-  link. So does a link to an item that is gone.
+  link. So does a link to an item that is gone. A form remembers which fields it left
+  empty for this, so one saved as it was drawn keeps the link although its writer may
+  open the item by then. No answer tells of the link: the rules across fields judge
+  the comment as its writer sees it, and the link sent as it is stored is a value like
+  any other.
 - A name a comment type has ever used for a `Link` is never another kind of field on
   that type, whatever its comments hold. The table `comment_link_name` remembers the
   names, and a trigger on the types writes and reads it, so the field screens, a
   config import, an adopted template, putting the type back as shipped, deleting a
   site's copy and plain SQL are refused alike, with a message that says so. A site's
-  type is held to its own names and those of the type every site reads, and that type
-  to every site's. The names go with their site, and with the last type of the name.
+  type is held to its own names and those of a type every site reads, and such a type
+  to every site's. A template is the main site's own type: its names are that site's,
+  and no other site minds them. The upgrade also remembers the names under which a
+  comment, or a past version of one, held a link to an item before. The names go with
+  their site, and when their site reads no type of that name any more.
 
 `CommentService` is a thin layer over these operations for the routes, the
 moderation screen, mail and votes. `comment`, the name of the table comments

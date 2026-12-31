@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::content::FieldMode;
 use crate::content::comment_fields;
 use crate::content::comment_kind::{CommentFields, CommentItem};
+use crate::content::constraints::is_empty;
 use crate::content::submission::{
     PostedForm, build_item_fields_with_kinds, permitted_text_formats,
 };
@@ -60,39 +61,55 @@ pub(crate) struct FieldForm {
     /// The fields, `None` when the type adds none.
     definition: Option<ContentTypeDefinition>,
     modes: HashMap<String, FieldMode>,
-    /// What the comment edited holds, without its links to items the viewer may not
-    /// open: the save keeps them.
+    /// What the comment edited holds, without the `withheld` fields.
     stored: Option<Map<String, Value>>,
+    /// The fields that hold a link to an item the viewer may not open, now or when the
+    /// form posted was drawn. One that comes back empty is no change.
+    withheld: Vec<String>,
 }
+
+/// The entry of a form's saved state that names its [`FieldForm::withheld`] fields.
+const WITHHELD: &str = "withheld_fields";
 
 impl FieldForm {
     /// The fields a new comment of `item_type` asks `viewer` for.
     pub(crate) async fn of_new(state: &AppState, viewer: &UserContext, item_type: &str) -> Self {
-        Self::open(state, viewer, item_type, None).await
+        Self::open(state, viewer, item_type, None, None).await
     }
 
-    /// The fields the edit form of `comment` shows `viewer`.
+    /// The fields the edit form of `comment` shows `viewer`, or showed them when it
+    /// was drawn as `posted`.
     pub(crate) async fn of_edit(
         state: &AppState,
         viewer: &UserContext,
         comment: &CommentItem,
+        posted: Option<&PostedForm>,
     ) -> Self {
-        let mut fields = Value::Object(comment.fields.clone());
-        if let Some(definition) = definition_of(state, &comment.item_type).await {
-            link_targets::hide(state.items(), viewer, &mut fields, &definition.fields).await;
-        }
-        let stored = fields.as_object().cloned();
-        Self::open(state, viewer, &comment.item_type, stored).await
+        let stored = Some(comment.fields.clone());
+        Self::open(state, viewer, &comment.item_type, stored, posted).await
     }
 
     async fn open(
         state: &AppState,
         viewer: &UserContext,
         item_type: &str,
-        stored: Option<Map<String, Value>>,
+        mut stored: Option<Map<String, Value>>,
+        posted: Option<&PostedForm>,
     ) -> Self {
         let mut definition = definition_of(state, item_type).await;
         let mut modes = HashMap::new();
+        let mut withheld = Vec::new();
+        if let (Some(definition), Some(stored)) = (&definition, &mut stored) {
+            let held = Value::Object(stored.clone());
+            withheld =
+                link_targets::hidden_in(state.items(), viewer, &definition.fields, &held).await;
+            if let Some(posted) = posted {
+                let mut drawn = drawn(state, viewer, posted).await;
+                let names = drawn.extra.remove(WITHHELD).unwrap_or_default();
+                withheld.extend(serde_json::from_value::<Vec<String>>(names).unwrap_or_default());
+            }
+            stored.retain(|name, _| !withheld.contains(name));
+        }
         if let Some(definition) = &mut definition {
             let names: Vec<String> = definition
                 .fields
@@ -131,6 +148,7 @@ impl FieldForm {
             definition,
             modes,
             stored,
+            withheld,
         }
     }
 
@@ -193,17 +211,17 @@ impl FieldForm {
     }
 
     /// What the form's saved state says of it, for the "Add another" of a field
-    /// that holds several values.
+    /// that holds several values, and for the save which fields were withheld.
     pub(crate) fn state(&self) -> HashMap<String, Value> {
-        self.definition
-            .iter()
-            .map(|_| {
-                (
-                    comment_fields::COMMENT_TYPE_SETTING.to_string(),
-                    Value::String(self.item_type.clone()),
-                )
-            })
-            .collect()
+        let mut state = HashMap::new();
+        if self.definition.is_some() {
+            let of_type = comment_fields::COMMENT_TYPE_SETTING.to_string();
+            state.insert(of_type, Value::String(self.item_type.clone()));
+        }
+        if !self.withheld.is_empty() {
+            state.insert(WITHHELD.to_string(), serde_json::json!(self.withheld));
+        }
+        state
     }
 
     /// The value `posted` gives each field the form offered to be filled in, a
@@ -225,17 +243,7 @@ impl FieldForm {
         // The fields as the form was built: one that is on the type since then
         // was not asked for, and is not read as left empty. A form that is not
         // this viewer's is refused as a whole after this.
-        let build_id = posted.get("_form_build_id").unwrap_or_default();
-        let rendered = state
-            .forms()
-            .recall(build_id, viewer.id)
-            .await
-            .map(
-                |FormState {
-                     rendered_fields, ..
-                 }| rendered_fields,
-            )
-            .unwrap_or_default();
+        let rendered = drawn(state, viewer, posted).await.rendered_fields;
         let offered: Vec<String> = definition
             .fields
             .iter()
@@ -258,6 +266,7 @@ impl FieldForm {
                     let value = built.remove(&name).unwrap_or(Value::Null);
                     (name, value)
                 })
+                .filter(|(name, value)| !self.withheld.contains(name) || !is_empty(Some(value)))
                 .collect(),
         ))
     }
@@ -276,6 +285,14 @@ impl FieldForm {
             }
         }
     }
+}
+
+/// What the server kept of the form `posted` when it was drawn for `viewer`; nothing
+/// when it is not theirs.
+async fn drawn(state: &AppState, viewer: &UserContext, posted: &PostedForm) -> FormState {
+    let build_id = posted.get("_form_build_id").unwrap_or_default();
+    let kept = state.forms().recall(build_id, viewer.id).await;
+    kept.unwrap_or_else(|| FormState::new("", build_id))
 }
 
 /// `form` with `elements` after its subject and body: whatever it has between

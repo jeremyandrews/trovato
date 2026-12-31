@@ -1081,7 +1081,7 @@ async fn update_comment(
     if let Some(status) = request.status {
         values["status"] = status.into();
     }
-    FieldForm::of_edit(&state, &user_ctx, &existing)
+    FieldForm::of_edit(&state, &user_ctx, &existing, None)
         .await
         .as_posted(&request.fields, &mut values);
     validate_json(&state, &user_ctx, "comment_edit", values).await?;
@@ -2072,7 +2072,7 @@ async fn render_edit_page(
         ),
     };
     let form = build_edit_form(comment, target, body, subject);
-    let fields = FieldForm::of_edit(state, viewer, comment).await;
+    let fields = FieldForm::of_edit(state, viewer, comment, posted).await;
     let form = fields.add_to(state, session, viewer, form, posted).await;
     let saved = fields.state();
     match super::admin_form::render_as_with(state, session, viewer, form, errors, saved).await {
@@ -2134,7 +2134,7 @@ async fn edit_submit(
     // The form always carries the field's full, current value rather than a
     // partial change, so an empty subject clears it.
     let subject_field = posted.get("subject").unwrap_or_default().to_string();
-    let fields = FieldForm::of_edit(&state, &viewer, &comment).await;
+    let fields = FieldForm::of_edit(&state, &viewer, &comment, Some(&posted)).await;
     let (values, errors) = form_problems(&state, &viewer, &fields, &posted, Some(id)).await;
     let form_state = match super::admin_form::check_as(
         &state,

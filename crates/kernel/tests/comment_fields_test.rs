@@ -4005,3 +4005,262 @@ fn a_save_of_a_comment_keeps_the_links_its_writer_is_not_shown() {
         assert_eq!(gated, Some(json!({})));
     });
 }
+
+/// A comment type with the Link field `see` and the texts `note` and `why`, under
+/// `rules`; a comment of an account on an item of its own; and an unpublished item the
+/// account may not open.
+struct Linked {
+    comments: String,
+    who: Uuid,
+    cookies: String,
+    comment: Uuid,
+    shut: Uuid,
+    link: Value,
+}
+
+impl Linked {
+    async fn new(app: &TestApp, rules: Value, more: &[&str]) -> Self {
+        let see = json!({ "field_name": "see", "field_type": "Link", "label": "See",
+                          "required": false, "cardinality": 1, "settings": {} });
+        let fields = [see, text("note", "Note"), text("why", "Why")];
+        let comments = comment_type(app, &fields).await;
+        let mut settings = comment_settings(&fields);
+        settings["rules"] = rules;
+        app.state
+            .content_types()
+            .replace(&comments, &comments, None, settings)
+            .await
+            .expect("the rules");
+        let host = host_of(
+            app,
+            &host_type(app, Some(&comments)).await,
+            "bg11p10 linked",
+        )
+        .await;
+        let shut = host_of(app, &host_type(app, None).await, "bg11p10 shut").await;
+        let held: Vec<&str> = COMMENTER.iter().chain(more).copied().collect();
+        let (who, cookies) = account(app, "bg11p10-linked", &held).await;
+        let comment = common::comments::Seed::new(host, who, "said")
+            .store(&app.db)
+            .await;
+        let linked = Self {
+            comments,
+            who,
+            cookies,
+            comment,
+            shut,
+            link: json!({ "target_item": shut, "title": "Merger with Acme" }),
+        };
+        linked.publish(app, 0).await;
+        linked
+    }
+
+    /// Show the item the link names to everybody, or to nobody.
+    async fn publish(&self, app: &TestApp, status: i16) {
+        let status = serde_json::from_value(json!({ "status": status })).unwrap();
+        let items = app.state.items();
+        items.update(self.shut, status, &admin()).await.unwrap();
+    }
+
+    /// Store `extra` beside the comment's text, and nothing else.
+    async fn hold(&self, app: &TestApp, extra: Value) {
+        sqlx::query(
+            "UPDATE item SET type = $2, \
+             fields = jsonb_build_object('body', fields -> 'body') || $3 WHERE id = $1",
+        )
+        .bind(self.comment)
+        .bind(&self.comments)
+        .bind(extra)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.items().invalidate(self.comment);
+    }
+
+    async fn fields(&self, app: &TestApp) -> Value {
+        sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+            .bind(self.comment)
+            .fetch_one(&app.db)
+            .await
+            .unwrap()
+    }
+}
+
+/// A link that was not shown when a form was drawn stays when the form is saved as it
+/// was drawn, though its writer may open the item by then: from the comment's own form
+/// and the moderator's, also when the form came back with an error in between. The form
+/// drawn next shows the link, and then clearing it takes it away.
+#[test]
+fn a_link_shown_only_after_the_form_was_drawn_is_not_cleared_by_it() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = Linked::new(
+            app,
+            json!([]),
+            &["administer comments", "access administration"],
+        )
+        .await;
+        let own = format!("/comment/{}/edit", s.comment);
+        let moderate = format!("/admin/content/comments/{}/edit", s.comment);
+        let post = async |uri: &str, form: &str, html: &str, pairs: &[(&str, &str)]| {
+            let body = encoded(common::form_fields(html, form), pairs);
+            let request = Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-forwarded-for", common::test_ip_for(&s.cookies))
+                .body(Body::from(body))
+                .unwrap();
+            send(app, &s.cookies, request).await
+        };
+        let untouched = [
+            ("body", "said"),
+            ("note", "n"),
+            ("see", ""),
+            ("see_title", ""),
+            ("status", "1"),
+        ];
+        let long = "x".repeat(400);
+        let wrong = [("subject", long.as_str()), ("see", ""), ("status", "1")];
+        let types = app.state.content_types();
+        let require = async |required: bool| {
+            let done = types.update_field(&s.comments, "see", "See", required, 1);
+            done.await.expect("required or not");
+        };
+        let mut lost = Vec::new();
+        for (uri, form) in [(&own, "comment_edit"), (&moderate, "comment_edit_form")] {
+            for (refused_first, required) in [(false, false), (true, false), (false, true)] {
+                require(required).await;
+                s.publish(app, 0).await;
+                s.hold(app, json!({ "see": s.link })).await;
+                let mut html = page(app, &s.cookies, uri).await;
+                assert!(!html.contains(&s.shut.to_string()), "{html}");
+                s.publish(app, 1).await;
+                if refused_first {
+                    html = post(uri, form, &html, &wrong).await.html;
+                    assert!(common::form_in(&html, form).is_some(), "{html}");
+                }
+                let status = post(uri, form, &html, &untouched).await.status;
+                let now = s.fields(app).await;
+                let saved = status == StatusCode::SEE_OTHER && now["note"] == json!("n");
+                if !saved || now["see"] != s.link {
+                    lost.push(format!(
+                        "{form}, refused first {refused_first}, required {required}: {status} {now}"
+                    ));
+                }
+            }
+            require(false).await;
+            s.hold(app, json!({ "see": s.link })).await;
+            let html = page(app, &s.cookies, uri).await;
+            assert!(html.contains("Merger with Acme"), "{html}");
+            let answer = post(uri, form, &html, &untouched).await;
+            assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+            assert_eq!(s.fields(app).await.get("see"), None, "{form}");
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    });
+}
+
+/// No answer to a save says that a comment holds a link its writer may not open: the
+/// rules across fields judge what the writer sees, and the link sent as it is stored is
+/// a guess like any other. A comment such a rule would refuse as it is stays editable.
+#[test]
+fn no_answer_to_a_save_tells_of_a_hidden_link() {
+    use trovato_kernel::content::field_limits::FieldLimits;
+    run_test(async {
+        let app = shared_app().await;
+        let rules = json!([
+            { "at_least_one": ["note", "see"] },
+            { "required_when": { "field": "why",
+                                 "when": { "field": "see", "not_empty": true } } },
+        ]);
+        let s = Linked::new(app, rules, &[]).await;
+        let raw = common::tool_token(app, s.who).await;
+        let uri = format!("/api/v1/comment/{}", s.comment);
+        let edit = format!("/comment/{}/edit", s.comment);
+        // The comment holds `held`, with the hidden link and without it: what each
+        // door answers to `sent`.
+        let answers = async |door: &str, held: &Value, sent: &Value| {
+            let mut told = Vec::new();
+            for with in [true, false] {
+                let mut held = held.clone();
+                if with {
+                    held["see"] = s.link.clone();
+                }
+                s.hold(app, held).await;
+                let mut sent = sent.clone();
+                let status = match door {
+                    "the API" => {
+                        let change = json!({ "fields": sent });
+                        let answer = send_json(app, &s.cookies, "PUT", &uri, &change).await;
+                        answer.status
+                    }
+                    "the form" => {
+                        let text = |name: &str| sent[name].as_str().unwrap_or_default().to_string();
+                        let (note, why) = (text("note"), text("why"));
+                        let pairs = [("body", "said"), ("note", &note), ("why", &why)];
+                        let answer =
+                            submit(app, &s.cookies, &edit, "comment_edit", &edit, &pairs).await;
+                        answer.status
+                    }
+                    _ => {
+                        sent["body"] = json!({ "value": "said", "format": "plain_text" });
+                        let input = json!({ "id": s.comment, "fields": sent });
+                        common::call_tool(app, &raw, "item_update", input).await.0
+                    }
+                };
+                if with {
+                    assert_eq!(s.fields(app).await["see"], s.link, "{door}: {sent}");
+                }
+                told.push(status);
+            }
+            told
+        };
+        let mut told = Vec::new();
+        for door in ["the API", "the form", "the tool"] {
+            for (held, sent, saves) in [
+                // The last value the writer sees goes.
+                (
+                    json!({ "note": "a" }),
+                    json!({ "note": null, "why": "b" }),
+                    false,
+                ),
+                // Nothing to give a reason for, as far as they see.
+                (
+                    json!({ "note": "a", "why": "b" }),
+                    json!({ "note": "a", "why": null }),
+                    true,
+                ),
+            ] {
+                let two = answers(door, &held, &sent).await;
+                let saved = |s: &StatusCode| *s == StatusCode::OK || *s == StatusCode::SEE_OTHER;
+                if two[0] != two[1] || saved(&two[0]) != saves {
+                    told.push(format!("{door}, {held} to {sent}: {two:?}"));
+                }
+            }
+            // Refused by a rule as it stands: it is saved for another field's change.
+            let two = answers(door, &json!({}), &json!({ "why": "c" })).await;
+            if two[0] != two[1] {
+                told.push(format!("{door}, a reason alone: {two:?}"));
+            }
+        }
+        s.hold(app, json!({ "see": s.link })).await;
+        let answer = send_json(app, &s.cookies, "PUT", &uri, &json!({ "body": "more" })).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
+
+        // Who may see the field and not change it.
+        let fixed = FieldLimits {
+            view: false,
+            edit: true,
+        };
+        app.state
+            .content_types()
+            .set_field_limits(&s.comments, &[("see".to_string(), fixed)])
+            .await
+            .expect("limit the field");
+        let guess = json!({ "note": "a", "see": s.link });
+        let two = answers("the tool", &json!({ "note": "a" }), &guess).await;
+        if two[0] != two[1] {
+            told.push(format!("a guess: {two:?}"));
+        }
+        assert!(told.is_empty(), "{told:#?}");
+    });
+}

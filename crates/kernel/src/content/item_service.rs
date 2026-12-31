@@ -5417,8 +5417,18 @@ impl ItemService {
             ));
         };
         let mut conn = self.inner.pool.acquire().await?;
-        let (definitions, type_rules, media, kind) =
+        let (definitions, mut type_rules, media, kind) =
             file_refs::load_type_checks(&mut conn, item_type, item).await?;
+        if let (LinkTargets::Now(Some(writer)), Some(stored)) = (links, previous)
+            && kind.as_deref() == Some(crate::content::kind::COMMENT_KIND)
+            && !type_rules.rules.is_empty()
+        {
+            // Not held while the decision takes one of its own.
+            drop(conn);
+            type_rules.unseen =
+                crate::display::link_targets::hidden_in(self, writer, &definitions, stored).await;
+            conn = self.inner.pool.acquire().await?;
+        }
         let kinds = self.field_kinds();
         field_value::canonicalize_field_values(fields, &definitions, previous, &kinds);
         // Decided before the check, which then answers for them as for ids that
@@ -7870,7 +7880,7 @@ impl ItemService {
     ///
     /// A comment's links to items the user may not open stay where they are left out
     /// or empty ([`Self::keep_hidden_links`]): the user was not shown them. Whether
-    /// they may write the field is judged by what they sent.
+    /// they may write the field is judged by what they sent, as if none was stored.
     ///
     /// **Refused, not silently dropped.** A client whose field is quietly
     /// discarded is told its save succeeded when part of it was thrown away. On
@@ -7898,8 +7908,10 @@ impl ItemService {
         };
         let stored_obj = stored.and_then(|v| v.as_object());
         let mut kept = submitted_obj.clone();
+        let mut hidden = Vec::new();
         if let Some(stored) = stored {
-            self.keep_hidden_links(user, item_type, stored, &mut kept)
+            hidden = self
+                .keep_hidden_links(user, item_type, stored, &mut kept)
                 .await;
         }
 
@@ -7941,7 +7953,7 @@ impl ItemService {
                 stored_obj.and_then(|o| o.get(name)),
             ) {
                 // Submitted unchanged: nothing is being written.
-                (Some(new), Some(old)) if new == old => {}
+                (Some(new), Some(old)) if new == old && !hidden.contains(name) => {}
                 // Submitted as anything else: a change to a denied field.
                 (Some(_), _) => refused.push(name.clone()),
                 // Not submitted: keep what is stored.
@@ -7960,21 +7972,23 @@ impl ItemService {
     }
 
     /// Put back into `sent`, for a comment type, the links of `stored` that `user` may
-    /// not open ([`crate::display::link_targets::keep_hidden`]).
+    /// not open ([`crate::display::link_targets::keep_hidden`]): the fields of them.
     pub(super) async fn keep_hidden_links(
         &self,
         user: &UserContext,
         item_type: &str,
         stored: &serde_json::Value,
         sent: &mut serde_json::Map<String, serde_json::Value>,
-    ) {
+    ) -> Vec<String> {
         if let Some(types) = self.inner.content_types.get()
             && types.kind_of(item_type) == crate::content::kind::COMMENT_KIND
             && let Ok(Some(definition)) = types.get_or_load(item_type).await
         {
             let fields = &definition.fields;
-            crate::display::link_targets::keep_hidden(self, user, fields, stored, sent).await;
+            return crate::display::link_targets::keep_hidden(self, user, fields, stored, sent)
+                .await;
         }
+        Vec::new()
     }
 
     /// Decide the `status` an item write may store, refusing a published state

@@ -96,22 +96,35 @@ pub(crate) async fn without_hidden(state: &AppState, viewer: &UserContext, item:
     let Some(definitions) = state.content_types().get(&item.item_type).map(|t| t.fields) else {
         return;
     };
-    hide(state.items(), viewer, &mut item.fields, &definitions).await;
+    let mut ids = BTreeSet::new();
+    named(&item.fields, &definitions, &mut ids);
+    if ids.is_empty() {
+        return;
+    }
+    let shown = viewable(state.items(), viewer, &ids).await;
+    drop_hidden(&mut item.fields, &definitions, &shown);
 }
 
-/// Take out of `fields` what [`without_hidden`] does.
-pub(crate) async fn hide(
+/// The `Link` fields of `fields` that hold a link to an item `viewer` may not view, or
+/// to none: all of them when the items cannot be read.
+pub(crate) async fn hidden_in(
     items: &ItemService,
     viewer: &UserContext,
-    fields: &mut Value,
     definitions: &[FieldDefinition],
-) {
+    fields: &Value,
+) -> Vec<String> {
     let mut ids = BTreeSet::new();
     named(fields, definitions, &mut ids);
-    if !ids.is_empty() {
-        let shown = viewable(items, viewer, &ids).await;
-        drop_hidden(fields, definitions, &shown);
+    if ids.is_empty() {
+        return Vec::new();
     }
+    let shown = viewable(items, viewer, &ids).await;
+    let mut seen = fields.clone();
+    drop_hidden(&mut seen, definitions, &shown);
+    link_fields(definitions)
+        .filter(|name| seen.get(name) != fields.get(name))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Which of the items `ids` `viewer` may view, in a fixed number of statements.
@@ -149,24 +162,23 @@ pub(crate) fn drop_hidden(
 /// Put back into `sent`, the fields a write gives, each link of `stored` to an item
 /// its writer may not open, or to none, where the write leaves the field out or
 /// empty: they were not shown it, so it says nothing of it. A list, which no
-/// definition allows, stays whole.
+/// definition allows, stays whole. The fields that hold such a link ([`hidden_in`]).
 pub(crate) async fn keep_hidden(
     items: &ItemService,
     writer: &UserContext,
     definitions: &[FieldDefinition],
     stored: &Value,
     sent: &mut Map<String, Value>,
-) {
-    let mut visible = stored.clone();
-    hide(items, writer, &mut visible, definitions).await;
-    for name in link_fields(definitions) {
+) -> Vec<String> {
+    let hidden = hidden_in(items, writer, definitions, stored).await;
+    for name in &hidden {
         if let Some(before) = stored.get(name)
-            && visible.get(name) != Some(before)
             && (before.is_array() || is_empty(sent.get(name)))
         {
-            sent.insert(name.to_string(), before.clone());
+            sent.insert(name.clone(), before.clone());
         }
     }
+    hidden
 }
 
 /// `fields` for a reader who is to know what `viewer` is shown and not what it

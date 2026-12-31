@@ -243,6 +243,9 @@ pub struct TypeRules {
     pub title: TitleConstraints,
     /// The title's label, which messages name it by.
     pub title_label: String,
+    /// The fields whose stored value the writer of an update is not shown. The rules
+    /// judge what they see, or the answer would tell of the value.
+    pub unseen: Vec<String>,
 }
 
 impl TypeRules {
@@ -282,6 +285,7 @@ impl TypeRules {
                 .filter(|l| !l.is_empty())
                 .unwrap_or("Title")
                 .to_string(),
+            unseen: Vec::new(),
         }
     }
 
