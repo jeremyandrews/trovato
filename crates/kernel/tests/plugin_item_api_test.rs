@@ -2165,6 +2165,14 @@ async fn no_answer_has_the_kernels_own_keys_of_a_menu_link() {
         .await
         .expect("a menu link");
     let id = link.id;
+    let cleanup = pool.clone();
+    common::defer_cleanup(move || async move {
+        sqlx::query("DELETE FROM item WHERE id = $1")
+            .bind(id)
+            .execute(&cleanup)
+            .await
+            .expect("remove the link");
+    });
     sqlx::query(
         "UPDATE item SET fields = fields || jsonb_build_object('_path', '/told', \
          '_plugin', 'trovato_blog', '_under', $1::text) WHERE id = $1",
@@ -2196,11 +2204,6 @@ async fn no_answer_has_the_kernels_own_keys_of_a_menu_link() {
         .fetch_one(&pool)
         .await
         .expect("the link");
-    sqlx::query("DELETE FROM item WHERE id = $1")
-        .bind(id)
-        .execute(&pool)
-        .await
-        .expect("remove the link");
     for (function, code, body) in answers {
         assert!(
             code > 0 && body.contains(&id.to_string()),

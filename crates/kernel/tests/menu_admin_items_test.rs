@@ -3069,6 +3069,94 @@ fn a_pages_form_does_not_undo_a_newer_change_of_its_link() {
     });
 }
 
+/// Nor one made between the form's last look at the link and its write: that is judged
+/// once the menu is held.
+#[test]
+fn a_pages_form_does_not_undo_a_change_made_while_it_waits_for_the_menu() {
+    const NOTICE: &str = "it was changed elsewhere while the form was open";
+    run_test(async {
+        let a = seed_site("bg15vwaits").await;
+        a.menu("side").await;
+        let page = a.page("About us", "/about", 1).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "About", "page": page }),
+            )
+            .await
+            .unwrap();
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        let first = stored(id).await.current_revision_id;
+        let owner = a.owner().await;
+        let form = format!("/admin/content/{page}/edit");
+        for touched in ["weight", "menu", "gone"] {
+            a.tool(
+                "menu_link_update",
+                json!({ "id": id, "title": format!("Before {touched}") }),
+            )
+            .await
+            .unwrap();
+            let shown = as_drawn(&owner.page(&form).await, "item_edit_page");
+            let sent = match touched {
+                "weight" => with(shown, &[("menu_weight", "7")]),
+                "menu" => with(shown, &[("menu_parent", "side:")]),
+                _ => without(shown, "menu_enabled"),
+            };
+
+            let mut other = app().db.begin().await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *other)
+                .await
+                .unwrap();
+            sqlx::query("SELECT 1 FROM menu WHERE name = 'main' AND tenant_id = $1 FOR UPDATE")
+                .bind(a.tenant)
+                .fetch_one(&mut *other)
+                .await
+                .expect("hold the menu");
+            let change = async {
+                let mut waits = false;
+                for _ in 0..500 {
+                    waits = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                         WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .bind(pid)
+                    .fetch_one(&app().db)
+                    .await
+                    .unwrap();
+                    if waits {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                sqlx::query(
+                    "UPDATE item SET title = 'Theirs', current_revision_id = $2 WHERE id = $1",
+                )
+                .bind(id)
+                .bind(first)
+                .execute(&mut *other)
+                .await
+                .expect("somebody else changes the link");
+                other.commit().await.unwrap();
+                waits
+            };
+            let (answer, waits) = tokio::join!(owner.post(&form, &sent), change);
+            assert!(waits, "{touched}: the save waits for the menu");
+            saved(&answer);
+            assert!(owner.page(&form).await.contains(NOTICE), "{touched}");
+            let after = stored(id).await;
+            assert_eq!(after.title, "Theirs", "{touched}");
+            assert_eq!(after.fields["weight"], json!(0), "{touched}");
+            let menu: String = sqlx::query_scalar("SELECT menu_name FROM item WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app().db)
+                .await
+                .unwrap();
+            assert_eq!(menu, "main", "{touched}");
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Fields nobody is asked for
 // ---------------------------------------------------------------------------
@@ -3108,6 +3196,8 @@ fn a_required_field_nobody_is_shown_is_not_asked_for() {
         let a = seed_site("bg15vreserved").await;
         a.link_field("mark", "Mark", "text", true).await;
         rename_field(&a, "mark", "found").await;
+        a.link_field("name", "Long title", "text", true).await;
+        rename_field(&a, "name", "title").await;
         let owner = a.owner().await;
         let add = format!("{MENUS}/main/add");
         saved(
@@ -3117,6 +3207,7 @@ fn a_required_field_nobody_is_shown_is_not_asked_for() {
         );
         let id = link_titled(&a, "One").await;
         assert_eq!(stored(id).await.fields.get("found"), None);
+        assert_eq!(stored(id).await.fields.get("title"), None);
         a.tool(
             "menu_link_update",
             json!({ "id": id, "fields": { "found": "by a tool" } }),
@@ -3205,7 +3296,14 @@ async fn exported(a: &Site, kinds: &[&str]) -> Files {
 }
 
 /// Import `files` into the site, all or none.
-async fn import(a: &Site, files: &Files) -> trovato_kernel::config_storage::yaml::ConfigOpResult {
+async fn import(a: &Site, files: &Files) -> config_yaml::ConfigOpResult {
+    try_import(a, files)
+        .await
+        .unwrap_or_else(|e| panic!("import {files:?}: {e:#}"))
+}
+
+/// [`import`], or why the files are refused.
+async fn try_import(a: &Site, files: &Files) -> anyhow::Result<config_yaml::ConfigOpResult> {
     let storage = DirectConfigStorage::new(app().db.clone());
     let dir = tempfile::tempdir().expect("a directory");
     for (name, content) in files {
@@ -3216,7 +3314,6 @@ async fn import(a: &Site, files: &Files) -> trovato_kernel::config_storage::yaml
         config_yaml::import_config(&storage, &app().db, dir.path(), false),
     )
     .await
-    .unwrap_or_else(|e| panic!("import {files:?}: {e:#}"))
 }
 
 /// A link that follows its page is written to its file so. The file of a set taken
@@ -3291,7 +3388,7 @@ fn an_export_says_that_a_link_follows_its_page() {
         assert_eq!(revisions().await, counted, "it is no change");
         assert!(drawn(&a, "main").await.contains(&"/who-we-are".to_string()));
 
-        // An address nobody else may have is refused as it was.
+        // A link led elsewhere follows its page again.
         a.tool("menu_link_update", json!({ "id": id, "path": "/moved" }))
             .await
             .unwrap();
@@ -3301,6 +3398,19 @@ fn an_export_says_that_a_link_follows_its_page() {
             was.fields,
             "the file is what is so"
         );
+
+        // Another link of the menu has the address by now.
+        a.tool("menu_link_update", json!({ "id": id, "path": "/moved" }))
+            .await
+            .unwrap();
+        a.link("main", "In the way", "/who-we-are", None).await;
+        let was = stored(id).await;
+        let refused = try_import(&a, &files)
+            .await
+            .expect_err("its address is taken");
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("already in this menu"), "{refused}");
+        assert_eq!(stored(id).await.fields, was.fields);
     });
 }
 
