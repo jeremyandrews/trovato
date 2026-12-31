@@ -1107,12 +1107,22 @@ async fn import_set(
             continue;
         };
         // Again, for the plugins as the set left them: a tap called meanwhile had
-        // loaded those of before.
+        // loaded those of before. Much is written by now, so a failure is these
+        // files' own.
         if entity_type == entity_types::LENS && !entities.is_empty() {
-            let enabled = plugin_config::enabled_after(pool, &[]).await?;
-            storage
-                .expect_lenses(&coming_lenses.names, &enabled)
-                .await?;
+            let prepared = match plugin_config::enabled_after(pool, &[]).await {
+                Ok(enabled) => storage.expect_lenses(&coming_lenses.names, &enabled).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = prepared {
+                for pe in entities {
+                    failures.push(ConfigImportFailure {
+                        filename: pe.filename.clone(),
+                        error: format!("not written: {e:#}"),
+                    });
+                }
+                continue;
+            }
         }
         // The taps a tag, a stage or a translation calls are loaded before the
         // first one is written; when they cannot be, those files are not

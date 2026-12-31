@@ -46,7 +46,10 @@ struct ComingItems {
     /// What was not stored as its file said
     /// ([`ConfigStorage::take_warnings`]).
     warnings: Vec<String>,
-    /// The names of the lenses it brings, which another of them may name.
+    /// The names of the lenses it brings, which another of them may name. One set
+    /// for a storage: only the command imports, one set at a time. Two imports at
+    /// once on one storage would need a set each, or the first to end takes away
+    /// the names the other brings too.
     lenses: std::collections::BTreeSet<String>,
 }
 
@@ -363,7 +366,8 @@ impl DirectConfigStorage {
     }
 
     /// The same storage, for a command: an import loads the looks and layouts the
-    /// enabled plugins declare before it checks a lens. A server has them.
+    /// enabled plugins declare before it checks a lens. A server has them. For one
+    /// import at a time (see `ComingItems::lenses`).
     pub fn for_command(mut self) -> Self {
         self.command = true;
         self
