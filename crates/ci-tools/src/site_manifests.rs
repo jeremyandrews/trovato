@@ -7,8 +7,9 @@
 //!
 //! * both of `ci.yml`'s filters (`push`, `pull_request`) start from every
 //!   file, exclude exactly Markdown and [`SITES`], and after that include
-//!   only Markdown files again, by name or as [`NOTES`]. An exclusion that is dropped, widened or
-//!   added is a finding: whatever else `ci.yml` skips, nothing checks;
+//!   only Markdown files again, by name or as [`NOTES`]. An exclusion that
+//!   is dropped, widened or added is a finding: whatever else `ci.yml` skips,
+//!   nothing checks;
 //! * `site-manifests.yml` runs on [`SITES`] for both events, narrowed by
 //!   nothing, and calls the infrastructure checks and the provenance check
 //!   without a condition.

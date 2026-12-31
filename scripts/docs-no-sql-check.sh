@@ -10,7 +10,9 @@
 # docs/design/no-sql-in-docs.md.
 #
 # Checked: docs/ (not docs/design/), README.md, INSTALL.md, UPGRADING.md, the
-# notes waiting for it in upgrading.d/ (not their README), demo/, every plugin's README.md and the README.md files under deploy/. Not CHANGELOG.md, which is history.
+# notes waiting for it in upgrading.d/ (not their README), demo/, every
+# plugin's README.md and the README.md files under deploy/. Not CHANGELOG.md,
+# which is history.
 #
 # A line that has to stay (a plugin author's install SQL, the kernel's own
 # migration contract, a one time Postgres setup step) is listed in

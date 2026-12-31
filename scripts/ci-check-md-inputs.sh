@@ -30,7 +30,7 @@ bad=0
 set -f # a path may end in *.md
 for path in $READ; do
   pattern=$(printf '%s' "$path" | sed 's/[.*]/\\&/g')
-  listed=$(printf '%s\n' "$TRIGGERS" | grep -cxE "[[:space:]]*- ['\"]?$pattern['\"]?" || true)
+  listed=$(printf '%s\n' "$TRIGGERS" | grep -cxE "[[:space:]]*- ['\"]?${pattern}['\"]?" || true)
   if [ "$listed" -lt 2 ]; then
     echo "::error file=$WORKFLOW::a test reads $path, so both trigger filters must list it (found in $listed)"
     bad=1

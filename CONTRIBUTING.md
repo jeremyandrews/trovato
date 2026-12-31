@@ -195,7 +195,7 @@ header, and `scripts/changelog-fold.sh` is what the release runs.
 
 A change that an operator has to know about before upgrading needs a note. Write
 it in its own file under `upgrading.d/`, not in `UPGRADING.md`, where the newest
-entry comes first and two branches that each add one conflict. This prints the
+entry comes first and two entries from two branches conflict. This prints the
 file's name:
 
 ```sh
