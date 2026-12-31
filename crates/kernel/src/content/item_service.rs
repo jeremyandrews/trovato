@@ -8487,13 +8487,13 @@ impl ItemService {
                     Ok(true) => {
                         outcome.revisions += 1;
                         self.invalidate(item_id);
-                        self.audit(
+                        let row = self.audit(
                             "delete_revision",
                             item_id,
                             Some(&system),
                             serde_json::json!({ "revision_id": revision_id, "reason": "retention" }),
-                        )
-                        .await;
+                        );
+                        crate::tenant_scope::for_job(site, row).await;
                     }
                     Ok(false) => failed_revisions.push(revision_id),
                     Err(error) => {

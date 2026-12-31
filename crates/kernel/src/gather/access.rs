@@ -197,7 +197,7 @@ impl std::error::Error for GatherDenied {}
 /// permission, whatever it declares, so a viewer refused when the gather runs
 /// is refused here first, with a 403 rather than a failed page.
 pub fn authorize_gather(viewer: &UserContext, query: &GatherQuery) -> Result<(), GatherDenied> {
-    let entity = super::types::gather_entity_table(&query.definition).map(|e| e.permission);
+    let entity = super::types::gather_entity_table(&query.definition).map(|e| e.permission_here());
     for permission in query.required_permission().into_iter().chain(entity) {
         if !viewer.can(permission) {
             return Err(denied(viewer, permission));

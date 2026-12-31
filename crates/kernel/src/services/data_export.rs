@@ -212,7 +212,49 @@ pub(crate) async fn plugin_data(context: &ExportContext<'_>, user_id: Uuid) -> P
         };
         errors.push(json!({"plugin": plugin, "error": reason}));
     }
+    add_rows_on_sites(context, user_id, &mut data, &mut errors).await;
     (data, errors)
+}
+
+/// Add to the audit log's data the rows the account left on sites as a network
+/// administrator. The rows themselves name nobody, so the plugin, which reads by
+/// account, does not find them; who left them is the kernel's own record, which
+/// no plugin reads. They are left out of an archive asked for on a site's own host:
+/// nobody is told there.
+async fn add_rows_on_sites(
+    context: &ExportContext<'_>,
+    user_id: Uuid,
+    data: &mut serde_json::Map<String, Value>,
+    errors: &mut Vec<Value>,
+) {
+    use crate::services::audit::AUDIT_LOG_PLUGIN;
+    let Some(Value::Array(sets)) = data.get_mut(AUDIT_LOG_PLUGIN) else {
+        return;
+    };
+    if crate::tenant_scope::write_tenant() != crate::models::tenant::DEFAULT_TENANT_ID {
+        return;
+    }
+    let rows: sqlx::Result<Vec<Value>> = sqlx::query_scalar(
+        "SELECT to_jsonb(e) FROM ( \
+           SELECT r.id, r.action, r.entity_type, n.entity_id, n.user_id, n.ip_address, \
+                  n.details, r.created \
+           FROM audit_network_actor n JOIN audit_log r ON r.id = n.row_id \
+           WHERE n.user_id = $1 ORDER BY r.created DESC, r.id) e",
+    )
+    .bind(user_id)
+    .fetch_all(&context.services.db)
+    .await;
+    match rows {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => sets.push(json!({"data_type": "audit_log", "records": rows})),
+        Err(error) => {
+            tracing::error!(%error, "failed to read a network administrator's rows on sites");
+            errors.push(json!({
+                "plugin": AUDIT_LOG_PLUGIN,
+                "error": "the rows left on sites could not be read",
+            }));
+        }
+    }
 }
 
 /// Write the version two document, fetching authored content one row at a time.

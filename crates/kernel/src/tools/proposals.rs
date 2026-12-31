@@ -160,6 +160,17 @@ impl Proposal {
         }
     }
 
+    /// [`Self::display_input`] as the row of `person`'s decision keeps it.
+    fn recorded_input(&self, state: &AppState, person: Uuid) -> audit::Input {
+        audit::Input::new(
+            declared_descriptor_of(state, &self.tool)
+                .as_ref()
+                .map(|tool| &tool.input_schema),
+            self.display_input(state),
+            Some(person),
+        )
+    }
+
     /// Whether `viewer` may see, apply and reject this proposal: the person
     /// who asked, or anyone holding [`REVIEW_PERMISSION`]. An Assistant
     /// proposal belongs to its conversation's owner alone.
@@ -199,7 +210,7 @@ pub struct NewProposal<'a> {
     pub tool: &'a str,
     pub input: &'a Value,
     /// The input as the audit row may keep it (sensitive values replaced).
-    pub audit_input: Value,
+    pub audit_input: audit::Input,
     pub principal: &'a Principal,
     pub channel: Channel,
     pub summary: &'a str,
@@ -686,7 +697,7 @@ pub async fn reject(
         credential_id: None,
         credential_kind: Credential::Session.kind().to_string(),
         oauth_client_id: None,
-        input: proposal.display_input(state),
+        input: proposal.recorded_input(state, person),
         outcome: "rejected".to_string(),
         proposal_id: Some(proposal.id),
         duration_ms: 0,
@@ -730,7 +741,7 @@ pub async fn discard_open(state: &AppState, conversation_id: Uuid, by: Uuid) -> 
             credential_id: None,
             credential_kind: Credential::Session.kind().to_string(),
             oauth_client_id: None,
-            input: proposal.display_input(state),
+            input: proposal.recorded_input(state, by),
             outcome: "rejected".to_string(),
             proposal_id: Some(proposal.id),
             duration_ms: 0,
