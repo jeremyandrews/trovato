@@ -7,15 +7,16 @@
 //! plugin's `tap_item_access` answer and no authorship reaches it:
 //!
 //! - **view**: the viewer may change the menus of the link's site, or the link
-//!   is enabled (published) and they may follow it: they may view the item it
-//!   names, or nothing the kernel knows closes its path to them
+//!   is enabled (published), on Live, and they may follow it: they may view the item
+//!   it names, or nothing the kernel knows closes its path to them
 //!   ([`crate::menu::navigation::viewer_may_follow`]).
 //! - **create, edit, update, delete**: the viewer may change the menus of the
 //!   link's site.
 //! - Any other operation is denied.
 //! - First of all, as for content: an item whose stage cannot be found is
 //!   denied, and one on an Internal stage is denied to the anonymous visitor.
-//!   (Menu links are Live only for now.)
+//!   A link on any other stage is one that is not published yet: only the people
+//!   who may change the menus see it, and nobody else its title.
 //!
 //! Who may change a site's menus is the holder of one permission, which depends
 //! on where the request is ([`crate::services::site_menu::permission_here`]):
@@ -56,7 +57,7 @@ pub fn step_link(facts: &AccessFacts) -> AccessDecision {
     };
     if has_permission(viewer, permission) {
         AccessDecision::allow(AccessStep::LinkAdminister)
-    } else if view && facts.item.published && facts.item.target_viewable {
+    } else if view && facts.item.published && facts.item.target_viewable && facts.stage.is_live() {
         AccessDecision::allow(AccessStep::LinkFollow)
     } else {
         AccessDecision::deny(AccessStep::LinkDeny)

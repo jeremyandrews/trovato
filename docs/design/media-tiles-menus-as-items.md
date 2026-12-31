@@ -846,7 +846,7 @@ needs it.
   exported as `menu.<name>.yml`. Every distinct `menu_name` has a row, a
   trigger on `menu_link` makes a missing one, and the item form offers the
   menus its type names in `settings.menus`. The checks of part 19 read
-  `max_depth` (a menu is never deeper than the 16 levels the renderer draws),
+  `max_depth` (a menu is never deeper than the 16 levels; the renderer draws 17),
   and a config import that lowers it below the menu's links is refused.
   Nothing reads `link_types` yet.
 - **An editor made link is an item** of a type of kind `menu_link` (kind 7).
@@ -2024,7 +2024,7 @@ store), BG11u (stages for non content kinds).
     - A stored loop, or a menu already deeper than it allows, never blocks a
       repair: a write that makes neither worse passes. A loop takes in no link
       that was not in it, and a link already too deep goes no deeper.
-    - A menu is never deeper than 16 levels, the most the renderer draws,
+    - A menu is never deeper than 16 levels (the renderer draws 17),
       whatever its `max_depth`, so every read is bounded; a config import that
       lowers `max_depth` below the menu's links is refused.
     - A parent is written as a hyphenated lower case UUID string, the one form
@@ -2040,7 +2040,7 @@ store), BG11u (stages for non content kinds).
       when parts 20 and 21 open them, and must test them then.
     Waits on: BG15s. Unblocks: BG15u.
 
-20. **Menu links move (BG15u).**
+20. **Menu links move (BG15u).** **Built.**
     Scope: its first commit, on the old code: `performance_test`'s seed gains
     three links and a second language page, and the fixture records today's
     counts. Then the `_incompatible_` move of [Upgrades](#upgrades);
@@ -2058,6 +2058,28 @@ store), BG11u (stages for non content kinds).
     (two menus of 1,000 links and two of 3 give equal statement lists).
     **Split if needed**: the recorded counts and the migration first;
     navigation from link items and the `MenuLinkService` switch second.
+    As built:
+    - The recorded counts came first in a pull request of their own; the move is one
+      more, since no half of it draws every menu.
+    - `models::MenuLink` keeps its shape over the items (`models::menu_link_store`),
+      so the screens, the item form, stages, config and navigation read what they
+      read before. [menus.md](menus.md#links-are-items) has the fields and the three
+      keys only the store writes: how a link was written (`_path`), the link of
+      another menu it is under (`_under`) and the plugin that owns it (`_plugin`).
+    - A link written as an address leads where that address leads, and is drawn as it
+      was written for as long as it leads somewhere, so no menu changed at the
+      upgrade. Only then does it follow the page it led to last. The database keeps
+      `target_item` that page, by a trigger on `url_alias`.
+    - A link cut out of a loop is kept and not shown: no link of a loop was ever
+      drawn.
+    - A menu deeper than it says keeps its links and gets the depth they need. An
+      import does the same, and takes more than 10,000 links and a parent in
+      another menu, each with a warning.
+    - The trigger that refused a loop went with the table. The menu's row lock and
+      the checks under it hold for every write of the kernel.
+    - A link on a stage other than Live is seen only by who may change the menus.
+    - The menu pages draw is still `menu::navigation`, with the same statements and
+      its cache; `menu::item_links` stays unused by pages.
     Waits on: BG15t. Unblocks: BG15v.
 
 21. **Menu admin, item form and deletion (BG15v).**

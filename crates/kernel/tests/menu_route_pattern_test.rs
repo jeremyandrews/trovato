@@ -157,7 +157,7 @@ async fn hosted_site(app: &TestApp, owner: Uuid) -> (String, Uuid) {
             "DELETE FROM site_config WHERE tenant_id = $1",
             "DELETE FROM url_alias WHERE tenant_id = $1",
             "DELETE FROM redirect WHERE tenant_id = $1",
-            "DELETE FROM menu_link WHERE tenant_id = $1",
+            "DELETE FROM item WHERE kind = 7 AND tenant_id = $1",
             "DELETE FROM item WHERE tenant_id = $1",
             "DELETE FROM item_revision WHERE tenant_id = $1",
             "DELETE FROM users WHERE tenant_id = $1",

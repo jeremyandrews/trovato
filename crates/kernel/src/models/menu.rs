@@ -1,8 +1,9 @@
 //! A menu: the record its links share a name with (BG100).
 //!
 //! The links are [`super::MenuLink`]s, joined by `menu_name`. Every menu with a
-//! link has a record; a trigger on `menu_link` makes the one that is missing,
-//! whatever wrote the link. Records are one site's, as links are: every
+//! link has a record: a write of a link makes the one that is missing
+//! (`menu_link_store::hold_menus`), and the database refuses a link that names
+//! none. Records are one site's, as links are: every
 //! statement here names the site of where it runs
 //! ([`crate::tenant_scope::write_tenant`]).
 
@@ -166,8 +167,7 @@ impl Menu {
         Ok(done.rows_affected() > 0)
     }
 
-    /// Store the record over the one here has, or as a new one: what a config
-    /// import does with a file. A `max_depth` lower than the record's is
+    /// Store the record over the one here has, or as a new one. A `max_depth` lower than the record's is
     /// refused while the menu holds links deeper than it, checked under the
     /// menu's lock, as every write of its links is ([`crate::content::menu_tree`]).
     ///
@@ -175,6 +175,25 @@ impl Menu {
     ///
     /// When it cannot be written, or a link is deeper than the new `max_depth`.
     pub async fn save(&self, pool: &PgPool) -> Result<()> {
+        self.store(pool, false).await.map(|_| ())
+    }
+
+    /// [`Self::save`], as a config import stores a file: links that were there
+    /// before a menu had a depth, or before the move of the links into items
+    /// raised it, may be deeper than the file says. The menu keeps the levels its
+    /// links need then, at most [`crate::content::menu_tree::DEPTH_LIMIT`], and
+    /// the answer says so.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be written.
+    pub(crate) async fn save_imported(&self, pool: &PgPool) -> Result<Option<String>> {
+        self.store(pool, true).await
+    }
+
+    /// Store the record. With `keep`, links deeper than it allows raise its
+    /// `max_depth`, and the answer says so; without, they are an error.
+    async fn store(&self, pool: &PgPool, keep: bool) -> Result<Option<String>> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
         let stored: Option<i32> = sqlx::query_scalar(
             "SELECT max_depth FROM menu WHERE tenant_id = $1 AND name = $2 FOR NO KEY UPDATE",
@@ -184,17 +203,27 @@ impl Menu {
         .fetch_optional(&mut *tx)
         .await
         .context("failed to lock a menu")?;
-        let limit = self
-            .max_depth
-            .clamp(1, crate::content::menu_tree::DEPTH_LIMIT);
-        if stored.is_some_and(|was| self.max_depth < was)
-            && crate::content::menu_tree::deeper_than(&mut tx, &self.name, limit).await?
-        {
-            anyhow::bail!(
-                "menu {}: its links go deeper than a max_depth of {}",
-                self.name,
-                self.max_depth
-            );
+        let most = crate::content::menu_tree::DEPTH_LIMIT;
+        let limit = self.max_depth.clamp(1, most);
+        let mut max_depth = self.max_depth;
+        let mut said = None;
+        if stored.is_some_and(|was| self.max_depth < was) {
+            let past = if keep { most } else { limit };
+            let levels = crate::content::menu_tree::levels(&mut tx, &self.name, past).await?;
+            if levels > limit && !keep {
+                anyhow::bail!(
+                    "menu {}: its links go deeper than a max_depth of {}",
+                    self.name,
+                    self.max_depth
+                );
+            }
+            if levels.min(most) > limit {
+                max_depth = levels.min(most);
+                said = Some(format!(
+                    "menu '{}': its links go deeper than a max_depth of {}, so it keeps {max_depth}",
+                    self.name, self.max_depth
+                ));
+            }
         }
         sqlx::query(
             "INSERT INTO menu (tenant_id, name, label, description, max_depth, link_types, \
@@ -207,14 +236,14 @@ impl Menu {
         .bind(&self.name)
         .bind(&self.label)
         .bind(&self.description)
-        .bind(self.max_depth)
+        .bind(max_depth)
         .bind(&self.link_types)
         .bind(&self.settings)
         .execute(&mut *tx)
         .await
         .context("failed to save a menu")?;
         tx.commit().await.context("failed to commit a menu")?;
-        Ok(())
+        Ok(said)
     }
 
     /// Change the label and description of the menu `name` of here; `false`
@@ -271,13 +300,9 @@ impl Menu {
         E: sqlx::PgExecutor<'e>,
     {
         sqlx::query_as(
-            "SELECT (SELECT count(*) FROM menu_link WHERE tenant_id = $1 AND menu_name = $2) \
-                 + (SELECT count(*) FROM item \
+            "SELECT (SELECT count(*) FROM item \
                     WHERE tenant_id = $1 AND menu_name = $2 AND kind = 7) AS links, \
-             ARRAY(SELECT s.label::text FROM menu_link l \
-                   JOIN category_tag s ON s.id = l.stage_id \
-                   WHERE l.tenant_id = $1 AND l.menu_name = $2 \
-                   UNION SELECT s.label::text FROM item i \
+             ARRAY(SELECT DISTINCT s.label::text FROM item i \
                    JOIN category_tag s ON s.id = i.stage_id \
                    WHERE i.tenant_id = $1 AND i.menu_name = $2 AND i.kind = 7 \
                    ORDER BY 1) AS stages, \
@@ -299,8 +324,7 @@ impl Menu {
 /// What uses a menu ([`Menu::uses`]).
 #[derive(Debug, sqlx::FromRow)]
 pub struct MenuUses {
-    /// How many links it has, in the `menu_link` table and as items
-    /// ([`crate::content::menu_link_kind`]) together.
+    /// How many links it has ([`crate::content::menu_link_kind`]).
     pub links: i64,
     /// The labels of the stages those links are on.
     pub stages: Vec<String>,
