@@ -8,3 +8,15 @@
 -- (`crates/kernel/src/plugin/field_guards.rs`). The previous release neither
 -- reads nor writes the column.
 ALTER TABLE plugin_status ADD COLUMN guards_fields BOOLEAN;
+
+-- One row while the static search index lacks the fields of a page because a
+-- plugin that guards them did not load or did not answer when the page was
+-- written (`crates/kernel/src/cron/pagefind.rs`). The first index run that can
+-- ask the plugin again builds the whole index and takes the row out.
+CREATE TABLE search_index_incomplete (
+    id            BOOLEAN     PRIMARY KEY DEFAULT true CHECK (id),
+    marked_at     TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    -- Not before: a plugin that keeps failing would have the whole index built
+    -- on every run.
+    rebuild_after TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);

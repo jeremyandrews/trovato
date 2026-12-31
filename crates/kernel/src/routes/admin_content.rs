@@ -882,6 +882,7 @@ async fn render_content_preview(
         state,
         user_ctx,
         content_type,
+        item,
         &title,
         fields,
         "/admin/content",

@@ -184,15 +184,32 @@ pub(crate) fn wants_preview(posted: &PostedForm) -> bool {
 
 /// The preview of a submission: its title and fields rendered as the item
 /// page renders them, above the form shown again. Nothing is saved.
+///
+/// A field `user` may not view is left out: the submission is built over what
+/// `item` stores, so it holds the ones the form did not show too.
+#[allow(clippy::too_many_arguments)] // The submission's parts and where it is shown.
 pub(crate) async fn render_preview(
     state: &AppState,
     user: &UserContext,
     content_type: &ContentTypeDefinition,
+    item: Option<&Item>,
     title: &str,
     fields: &Map<String, Value>,
     page_path: &str,
 ) -> String {
-    let fields = Value::Object(fields.clone());
+    let names: Vec<String> = fields.keys().cloned().collect();
+    let items = state.items();
+    let shown = match item {
+        Some(item) => items.accessible_fields_of(user, item, &names, "view").await,
+        None => {
+            items
+                .accessible_fields(user, &content_type.machine_name, &names, "view")
+                .await
+        }
+    };
+    let mut fields = fields.clone();
+    fields.retain(|name, _| shown.contains(name));
+    let fields = Value::Object(fields);
     let language = state.default_language();
     let fields_html = super::item::render_item_fields(
         state,

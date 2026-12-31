@@ -1000,6 +1000,7 @@ mod engine_tests {
             group: None,
             site_rule: None,
             plugins: None,
+            titles_only: false,
         }
     }
 

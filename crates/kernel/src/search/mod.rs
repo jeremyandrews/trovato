@@ -257,6 +257,10 @@ pub struct SearchVisibility {
     /// `tap_item_access`: the rows a plugin may decide, and who asks the
     /// plugins about them. `None` when no plugin answers.
     pub plugins: Option<PluginCheck>,
+    /// Only titles are matched, ranked and quoted: every field is hidden from
+    /// this viewer ([`crate::content::ItemService::hides_every_field`]), and the
+    /// search vector is made of them.
+    pub titles_only: bool,
 }
 
 /// The rows of a search a plugin's `tap_item_access` may decide, and how to
@@ -342,7 +346,22 @@ pub trait PluginJudge: Send + Sync {
 /// check, which logs it.
 pub const PLUGIN_REGION_LIMIT: i64 = 1_000;
 
+/// The start of every search predicate: the item's whole search vector.
+const VECTOR: &str = "search_vector";
+
+/// The words of the item's title alone, in place of [`VECTOR`].
+const TITLE_VECTOR: &str = "to_tsvector('english', COALESCE(item.title, ''))";
+
 impl SearchVisibility {
+    /// The words a row is matched on, as SQL.
+    fn vector(&self) -> &'static str {
+        if self.titles_only {
+            TITLE_VECTOR
+        } else {
+            VECTOR
+        }
+    }
+
     /// The `WHERE` clause both search statements share. `$1` is the query
     /// text, `$2` the stage list and `$3` the viewer's id for their own
     /// items (bound in every shape, read only by the ones that need it).
@@ -510,7 +529,8 @@ impl SearchVisibility {
         denied: usize,
         granted: usize,
     ) -> String {
-        let predicate = self.predicate();
+        // The vector is named once, first, by each shape of the predicate.
+        let predicate = self.predicate().replacen(VECTOR, self.vector(), 1);
         let predicate = if correction.is_empty() {
             predicate
         } else {
@@ -552,7 +572,7 @@ impl SearchVisibility {
             // raw input.
             AssertSqlSafe(format!(
                 "SELECT id, type, author_id, status, stage_id, kind{fields} FROM item \
-                 WHERE search_vector @@ to_tsquery('english', $1) \
+                 WHERE {vector} @@ to_tsquery('english', $1) \
                  AND stage_id = ANY($2){tenant} AND ({region}){ungoverned} \
                  AND {restriction} LIMIT $3",
                 // The statement without fields is the one search ran
@@ -564,6 +584,7 @@ impl SearchVisibility {
                     .as_deref()
                     .map(|f| format!(", COALESCE({f}, 'null'::jsonb) AS fields"))
                     .unwrap_or_default(),
+                vector = self.vector(),
                 region = plugins.region,
                 tenant = crate::tenant_scope::sql_filter("tenant_id"),
                 restriction = filter_sql(4, 5),
@@ -622,6 +643,7 @@ impl SearchVisibility {
             group: None,
             site_rule: None,
             plugins: None,
+            titles_only: false,
         }
     }
 }
@@ -1139,7 +1161,7 @@ impl SearchService {
                     id,
                     type,
                     title,
-                    ts_rank(search_vector, to_tsquery('english', $1))
+                    ts_rank({vector}, to_tsquery('english', $1))
                         * COALESCE(boost.factor, 1.0::real) AS rank,
                     ts_headline(
                         'english',
@@ -1158,7 +1180,12 @@ impl SearchService {
                 LIMIT $4 OFFSET $5
                 "#,
                 order = filter.sort.order_by(),
-                source = limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL),
+                vector = visibility.vector(),
+                source = if visibility.titles_only {
+                    snippet::TITLE_SQL.to_string()
+                } else {
+                    limited.snippet_source(snippet::SOURCE_SQL, snippet::TITLE_SQL)
+                },
                 options = snippet::HEADLINE_OPTIONS,
             )),
         )

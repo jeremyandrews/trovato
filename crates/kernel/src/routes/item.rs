@@ -911,7 +911,14 @@ async fn view_item(
     // content type, matching the prior output shape.
     let mut reverse_references: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
-    for ct in state.content_types().list_all().await {
+    // What names this item is a field of the referring one: none while every
+    // field is hidden.
+    let types = if state.items().hides_every_field(&user) {
+        Vec::new()
+    } else {
+        state.content_types().list_all().await
+    };
+    for ct in types {
         for field_def in &ct.fields {
             if !matches!(
                 field_def.field_type,
@@ -1849,6 +1856,7 @@ async fn submitted_fields(
                 state,
                 user,
                 content_type,
+                item,
                 &title,
                 &fields,
                 "/item",

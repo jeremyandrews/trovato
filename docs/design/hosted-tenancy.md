@@ -141,7 +141,7 @@ exported` (transient, drained or reissued: queues, outboxes, tokens, locks)
 or `catalogue hash` (code shipped, see "Catalogue definitions, templates and
 a site's own"). "Violation" names the entry under "Violations" below.
 
-**Counts.** 138 tables: 92 site, 22 both, 24 operator (audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 50 of them carry an
+**Counts.** 139 tables: 93 site, 22 both, 24 operator (search_index_incomplete, B663; audit_network_actor and audit_placing, S26; catalogue_split, S5; template_origin and catalogue_definition, S4; trovato_release, B552; ai_provider_key, B607; write_probe; menu, BG100; site_theme_revision and site_theme_live, themes part (o1); site_static_file, BG85h; item_kind, BG11 part 5a; item_aggregate and item_tag_index, BG11 part 7; item_tag_parent, BG11 part 12; the three inbound tables, B484a; gather_export_job, BG11 part 15; tile_placement, BG15 part 14, and `tile` gone, BG15 part 15; the three OAuth tables, B419g; image_set, B478h; `file_reference` gone, BG15 part 6b; `item_translation` a view since BG167; 114 and 82 when written; S3 added `item_embed_state`, which plugin `trovato_semantic` migration 003 creates beside `item_embed_status`). 50 of them carry an
 open violation (several share one). 32 violations in all, each with its
 part; BG56 (`8a094275`) closed V1, V2 and V4 and the mail link half of V30,
 S4 closed V6, S5 closed V7, and S26 closed V3 and V29, so 25 are open.
@@ -249,6 +249,7 @@ S4 closed V6, S5 closed V7, and S26 closed V3 and V29, so 25 are open.
 | `search_daily` | site | `tenant_id` | `tenant_id` | - | part 6 |
 | `search_field_config` | site | none | `tenant_id` | V14 | keyed by bundle, FK `item_type(type)` |
 | `search_index_file` | site | none | rebuilt | V16 | static index ledger |
+| `search_index_incomplete` | site | none | rebuilt | V16 | static index ledger |
 | `search_index_queue` | site | none | rebuilt | V16 | static index queue |
 | `search_index_state` | site | none | rebuilt | V16 | static index ledger |
 | `search_page` | site | none | rebuilt | V16 | static index ledger |

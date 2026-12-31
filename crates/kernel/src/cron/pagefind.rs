@@ -28,6 +28,7 @@ use crate::models::Item;
 use crate::models::Role;
 use crate::models::role::well_known::ANONYMOUS_ROLE_ID;
 use crate::models::stage::LIVE_STAGE_ID;
+use crate::plugin::field_guards;
 use crate::routes::helpers::html_escape;
 use crate::search::SearchSwitches;
 use crate::tap::UserContext;
@@ -261,7 +262,18 @@ impl super::search_update::DocumentSource for ItemDocuments<'_> {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        indexable_documents_for(self.pool, self.items, ids)
+        crate::shallow::shallow(async move {
+            let before = field_guards::unanswered();
+            let documents = indexable_documents_for(self.pool, self.items, ids).await?;
+            // Before the pages are published, so that no crash in between
+            // leaves an index without its fields and nobody to say so.
+            if self.items.field_guard_missing() {
+                mark_incomplete(self.pool, 0).await?;
+            } else if field_guards::unanswered() != before {
+                mark_incomplete(self.pool, RETRY_UNANSWERED_SECS).await?;
+            }
+            Ok(documents)
+        })
     }
 }
 
@@ -281,7 +293,14 @@ pub async fn maybe_rebuild_index(
     compaction_percent: f64,
 ) -> Result<bool> {
     let source = ItemDocuments { pool, items };
-    maybe_rebuild_index_with(pool, output_dir, &source, compaction_percent).await
+    maybe_rebuild(
+        pool,
+        output_dir,
+        &source,
+        compaction_percent,
+        Some(items.field_guard_missing()),
+    )
+    .await
 }
 
 /// [`maybe_rebuild_index`] over any document source.
@@ -296,6 +315,65 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
     output_dir: &Path,
     source: &S,
     compaction_percent: f64,
+) -> Result<bool> {
+    maybe_rebuild(pool, output_dir, source, compaction_percent, None).await
+}
+
+/// How long after a build a plugin did not answer for the next one waits.
+const RETRY_UNANSWERED_SECS: i64 = 600;
+
+/// Note that pages were just made without the fields a plugin guards, for a
+/// whole build in `retry_secs` or later ([`owed_build`]).
+async fn mark_incomplete(pool: &PgPool, retry_secs: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO search_index_incomplete (id, rebuild_after) \
+         VALUES (true, clock_timestamp() + make_interval(secs => $1)) \
+         ON CONFLICT (id) DO UPDATE \
+         SET marked_at = clock_timestamp(), rebuild_after = EXCLUDED.rebuild_after",
+    )
+    .bind(retry_secs as f64)
+    .execute(pool)
+    .await
+    .context("failed to note that the search index lacks fields")?;
+    Ok(())
+}
+
+/// The whole build the index is owed for a plugin that guards fields (B663),
+/// with why and the mark it settles.
+///
+/// While the plugin is missing (`missing`), one build takes out every field the
+/// index still holds from before. Once it answers again, one puts them back.
+async fn owed_build(
+    pool: &PgPool,
+    missing: bool,
+) -> Result<Option<(String, Option<chrono::DateTime<chrono::Utc>>)>> {
+    let mark: Option<(chrono::DateTime<chrono::Utc>, bool)> = sqlx::query_as(
+        "SELECT marked_at, rebuild_after <= clock_timestamp() FROM search_index_incomplete",
+    )
+    .fetch_optional(pool)
+    .await
+    .context("failed to read whether the search index lacks fields")?;
+    Ok(match (missing, mark) {
+        (true, None) => Some((
+            "a plugin that guards fields is missing: no field may be in the index".to_string(),
+            None,
+        )),
+        (false, Some((marked, true))) => Some((
+            "the plugins that guard fields answer again: their fields come back".to_string(),
+            Some(marked),
+        )),
+        _ => None,
+    })
+}
+
+/// [`maybe_rebuild_index_with`]. `guard_missing` is whether a plugin that guards
+/// fields is missing, `None` for a source that asks no plugin.
+async fn maybe_rebuild<S: super::search_update::DocumentSource>(
+    pool: &PgPool,
+    output_dir: &Path,
+    source: &S,
+    compaction_percent: f64,
+    guard_missing: Option<bool>,
 ) -> Result<bool> {
     // The plugin's table says whether the index is wanted at all, and carries
     // an operator's full rebuild request.
@@ -313,9 +391,17 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
             .await
             .context("failed to clear pagefind rebuild signal")?;
     }
+    let owed = match guard_missing {
+        Some(missing) => owed_build(pool, missing).await?,
+        None => None,
+    };
     let query_timestamp = chrono::Utc::now().timestamp();
     let options = super::search_update::RunOptions {
-        full_build: requested.then(|| "a full rebuild was requested".to_string()),
+        full_build: match (requested, &owed) {
+            (true, _) => Some("a full rebuild was requested".to_string()),
+            (false, Some((reason, _))) => Some(reason.clone()),
+            (false, None) => None,
+        },
         compaction_percent,
         ..super::search_update::RunOptions::default()
     };
@@ -331,6 +417,14 @@ pub async fn maybe_rebuild_index_with<S: super::search_update::DocumentSource>(
             .await
             .context("failed to keep the pagefind rebuild request")?;
         info!("the requested search index rebuild did not run; it is requested again");
+    }
+    // A page made without its fields during this build has marked it again.
+    if built && let Some((_, Some(marked))) = owed {
+        sqlx::query("DELETE FROM search_index_incomplete WHERE marked_at = $1")
+            .bind(marked)
+            .execute(pool)
+            .await
+            .context("failed to note that the search index is whole again")?;
     }
     match result {
         Ok(report) => {

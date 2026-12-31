@@ -6137,7 +6137,7 @@ impl ItemService {
             .filter(|(_, decisions)| {
                 body_names
                     .iter()
-                    .any(|name| !decisions.get(name.as_str()).copied().unwrap_or(true))
+                    .any(|name| !decisions.get(name.as_str()).copied().unwrap_or(false))
             })
             .map(|(r, _)| r.id)
             .collect();
@@ -6240,6 +6240,7 @@ impl ItemService {
                 group: None,
                 site_rule: None,
                 plugins: None,
+                titles_only: false,
             };
         }
 
@@ -6313,6 +6314,7 @@ impl ItemService {
             group,
             site_rule: Some(site_rule),
             plugins,
+            titles_only: self.hides_every_field(viewer),
         }
     }
 
@@ -7439,6 +7441,25 @@ impl ItemService {
         self.inner.dispatcher.registry().has_tap("tap_field_access")
     }
 
+    /// Whether an enabled plugin that guards fields did not load and runs here
+    /// ([`crate::plugin::field_guards`]).
+    pub fn field_guard_missing(&self) -> bool {
+        self.inner.dispatcher.runtime().guard_missing_here()
+    }
+
+    /// Whether every field of every type is hidden from `user`, as while a plugin
+    /// that guards fields is missing: what reads fields without asking about
+    /// each one asks this. In memory.
+    pub fn hides_every_field(&self, user: &UserContext) -> bool {
+        !user.is_admin() && self.field_guard_missing()
+    }
+
+    /// Whether a plugin may hide a field from `user`, one that did not load
+    /// included. In memory.
+    pub(crate) fn fields_may_be_hidden(&self, user: &UserContext) -> bool {
+        !user.is_admin() && (self.field_guard_missing() || self.field_access_is_decided())
+    }
+
     /// The field access blocks of the items `ids` for `user` (B485b): the
     /// groups holding each item and the viewer's roles there, read in one
     /// query. Empty when the decision cannot depend on them (an administrator,
@@ -7636,7 +7657,7 @@ impl ItemService {
         // for it too, so a missing one hides from it (what it reads feeds the
         // search indexes). Before the cache, which holds what plugins said
         // when all of them answered.
-        if self.inner.dispatcher.runtime().guard_missing_here() {
+        if self.field_guard_missing() {
             return field_names.iter().map(|f| (f.clone(), false)).collect();
         }
 
