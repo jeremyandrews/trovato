@@ -118,7 +118,9 @@ pub(crate) async fn category_page(
     viewer: &UserContext,
     tag_id: uuid::Uuid,
 ) -> Option<String> {
-    if !state.is_plugin_enabled("trovato_categories") || !TERM_LIST.iter().any(|p| viewer.can(p)) {
+    if !state.is_plugin_enabled(crate::plugin::names::CATEGORIES)
+        || !TERM_LIST.iter().any(|p| viewer.can(p))
+    {
         return None;
     }
     let tag = state.categories().get_tag(tag_id).await.ok().flatten()?;
