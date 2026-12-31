@@ -2217,7 +2217,32 @@ the wrong item. When the group facts cannot be read the block is sent with
 
 `item` is optional with a serde default: a plugin built before it existed
 still parses the input. A field a plugin leaves out of its result is
-`NoOpinion`, which the kernel treats as visible; any `Deny` wins. See
+`NoOpinion`, which the kernel treats as visible; any `Deny` wins.
+
+**No answer is not "no opinion".** "Visible" is what the kernel makes of a plugin
+that answered and said nothing of a field. Only the plugin knows which fields it
+guards, so when it cannot be asked the kernel hides all of them:
+
+- **An enabled plugin that implements this tap and did not load** (its module is
+  missing or broken, its manifest does not parse or was refused, two directories
+  hold it) hides **every field of every type** from everyone but administrators,
+  for viewing and editing, until it is repaired or disabled and the server
+  restarted. Titles, addresses, authors and dates stay. On a network it does so on
+  the sites that run the plugin. The kernel reads whether the plugin implements the
+  tap from its manifest, else from what it stored when the plugin last loaded, and
+  when neither says so it assumes it does.
+- **A plugin that fails while answering** (it traps, runs out of time or memory, or
+  returns nothing readable) hides every field asked about for that request. The
+  next request asks again.
+
+Saving an item meanwhile keeps the values its author cannot see and refuses a
+change to one. No cache keeps a page made without its fields. The static search
+index leaves the fields out and gets them back with cron once the plugins answer.
+The log says which plugin and why, and so do **Plugins** (`/admin/plugins`) and
+`trovato plugin list`. So return a result for every input you can parse, and
+answer `NoOpinion`, never a panic, for a type you do not know.
+
+See
 `plugins/trovato_field_access_ref` for the three rule patterns, including
 `group_role_rules`, and [Field tiers per group](groups.md#field-tiers-per-group).
 

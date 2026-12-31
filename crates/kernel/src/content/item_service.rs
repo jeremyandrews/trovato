@@ -437,7 +437,9 @@ pub struct FieldAccessGroup {
 ///
 /// Maps each requested field name to a [`FieldAccessResult`]. A field **absent**
 /// from `decisions` is treated as [`FieldAccessResult::NoOpinion`]. The kernel
-/// aggregates deny-wins across plugins with a fail-open default (design §2.3).
+/// aggregates deny-wins across the plugins that answered, and a field none of
+/// them denied is visible (design §2.3). A plugin that did not answer has no
+/// result: every field is then denied (B663).
 ///
 /// SYNC: An identical struct exists in `crates/plugin-sdk/src/types.rs`
 /// (`FieldAccessBatchResult`). Plugins serialize this; the kernel deserializes it.
@@ -499,7 +501,7 @@ fn field_access_denies(vote: &FieldAccessResult) -> bool {
 }
 
 /// Remove from a `fields` JSON object every key whose decision is `false`
-/// (denied). A key absent from `decisions` is kept (fail-open default). No-op if
+/// (denied). A key absent from `decisions` was not asked about and is kept. No-op if
 /// `fields` is not a JSON object. Pure — the field-filtering primitive the seam
 /// helpers share.
 fn apply_field_decisions(fields: &mut serde_json::Value, decisions: &HashMap<String, bool>) {
@@ -7624,13 +7626,15 @@ impl ItemService {
     }
 
     /// Decide access for a **batch** of fields in one `tap_field_access`
-    /// dispatch: deny-wins, fail-open. `item` is the group context of the item
+    /// dispatch: deny wins, and a field no plugin that answered denies is allowed.
+    /// A plugin that guards fields and did not load or did not answer denies
+    /// them all, uncached (B663). `item` is the group context of the item
     /// the decision is about, `None` for a decision about a type alone.
     ///
     /// Admin bypasses entirely. Cache-hit fields are served from the cache;
     /// the remaining (missed) fields are decided by a **single** batched
     /// dispatch whose result deny-wins-aggregates (see `aggregate_field_decisions`)
-    /// with a fail-open default, and **every** missed field's decision is written
+    /// and allows the rest, and **every** missed field's decision is written
     /// back to the cache in that one pass. Returns a decision for every field in
     /// `field_names`.
     ///
@@ -7805,7 +7809,7 @@ impl ItemService {
     /// Check if a user can access a specific field (view or edit).
     ///
     /// A one-element shim over [`Self::field_access_decisions`]: dispatches
-    /// `tap_field_access` deny-wins with a fail-open default, admin bypasses, and
+    /// `tap_field_access`, deny wins, admin bypasses, and
     /// the decision is cached per `(perm_hash, item_type, field_name, operation)`
     /// for 5 minutes.
     pub async fn check_field_access(
@@ -10137,7 +10141,7 @@ mod tests {
         let mut decisions = HashMap::new();
         decisions.insert("ssn".to_string(), false); // denied
         decisions.insert("salary".to_string(), true); // allowed
-        // "notes" absent from decisions ⇒ kept (fail-open default).
+        // "notes" absent from decisions ⇒ kept: it was not asked about.
         apply_field_decisions(&mut fields, &decisions);
         let obj = fields.as_object().unwrap();
         assert!(!obj.contains_key("ssn"), "denied field must be dropped");
