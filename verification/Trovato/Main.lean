@@ -229,12 +229,13 @@ def OriginalGrant (f : AccessFacts) (step : AccessStep) : Prop :=
     ∨ (step = .TranslationDelete ∧ f.operation = "delete" ∧ o.deletable = true))
 
 /-- When the menu link rule allows, either the viewer holds the permission the
-link names, or it is a view of an enabled link they may follow. -/
+link names, or it is a view of an enabled link on Live they may follow. -/
 theorem step_link_reads (f : AccessFacts) (h : (step_link f).allowed = true) :
     ((step_link f).step = .LinkAdminister ∧ ∃ perm, f.item.menu_permission = some perm
         ∧ has_permission f.viewer perm = true)
     ∨ ((step_link f).step = .LinkFollow ∧ f.operation = "view"
-        ∧ f.item.published = true ∧ f.item.target_viewable = true) := by
+        ∧ f.item.published = true ∧ f.item.target_viewable = true
+        ∧ f.stage.is_live = true) := by
   unfold step_link at h ⊢
   split at h
   · simp [AccessDecision.deny] at h
@@ -252,7 +253,7 @@ theorem step_link_reads (f : AccessFacts) (h : (step_link f).allowed = true) :
           split at h
           · rename_i hf; simp only [hf, ite_true]
             simp only [Bool.and_eq_true, beq_iff_eq] at hf
-            exact Or.inr ⟨rfl, hf.1.1, hf.1.2, hf.2⟩
+            exact Or.inr ⟨rfl, hf.1.1.1, hf.1.1.2, hf.1.2, hf.2⟩
           · simp [AccessDecision.deny] at h
 
 /-- When the tile rule allows, the step read a site permission the viewer
@@ -350,7 +351,8 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
     ∨ ((decide p g facts).step = .LinkAdminister ∧ ∃ perm, facts.item.menu_permission = some perm
         ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true)
     ∨ ((decide p g facts).step = .LinkFollow ∧ facts.operation = "view"
-        ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
+        ∧ facts.item.published = true ∧ facts.item.target_viewable = true
+        ∧ facts.stage.is_live = true)
     ∨ OriginalGrant facts (decide p g facts).step
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide p g facts).step perm
         ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true := by
@@ -381,7 +383,8 @@ theorem access_allowed_only_by_roles_and_scope (p : Principal) (g : RoleGrants) 
           ∧ ∃ perm, facts.item.menu_permission = some perm
           ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true)
       ∨ ((decide_item_access f).step = .LinkFollow ∧ facts.operation = "view"
-          ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
+          ∧ facts.item.published = true ∧ facts.item.target_viewable = true
+        ∧ facts.stage.is_live = true)
       ∨ OriginalGrant facts (decide_item_access f).step
       ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide_item_access f).step perm
           ∧ perm ∈ roleUnion p g ∧ p.inScope perm = true ∧ may p g perm = true :=
@@ -486,7 +489,8 @@ theorem anonymous_access_only_by_configured (t : Option (List Scope)) (g : RoleG
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .LinkAdminister
         ∧ ∃ perm, facts.item.menu_permission = some perm ∧ perm ∈ grantsOf g ANONYMOUS_ROLE_ID)
     ∨ ((decide ⟨.Anonymous, t⟩ g facts).step = .LinkFollow
-        ∧ facts.item.published = true ∧ facts.item.target_viewable = true)
+        ∧ facts.item.published = true ∧ facts.item.target_viewable = true
+        ∧ facts.stage.is_live = true)
     ∨ OriginalGrant facts (decide ⟨.Anonymous, t⟩ g facts).step
     ∨ ∃ perm, stepReads facts.operation facts.item.item_type (decide ⟨.Anonymous, t⟩ g facts).step perm
         ∧ perm ∈ grantsOf g ANONYMOUS_ROLE_ID := by

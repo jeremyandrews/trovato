@@ -1064,8 +1064,8 @@ fn deleting_a_link_its_own_parent_moves_its_children_to_the_top() {
 // Menu records
 // =============================================================================
 
-/// A menu's `max_depth` is not lowered below its links: a config import of
-/// the record is refused while a link is deeper, and changes nothing.
+/// A menu's `max_depth` is not lowered below its links: saving one that is
+/// shallower is refused while a link is deeper, and changes nothing.
 #[test]
 fn a_menu_is_not_made_shallower_than_its_links() {
     run_test(async {

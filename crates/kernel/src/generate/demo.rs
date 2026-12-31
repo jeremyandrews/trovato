@@ -769,22 +769,29 @@ pub async fn seed(
                 .apply(pool, tenant)
                 .await?;
             }
-            for (weight, link) in menu.link.iter().enumerate() {
-                sqlx::query(
-                    "INSERT INTO menu_link (id, menu_name, path, title, parent_id, weight, \
-                     created, changed, tenant_id) VALUES ($1, $2, $3, $4, $5, $6, 0, 0, $7)",
-                )
-                .bind(link_id(&link.path))
-                .bind(&menu.name)
-                .bind(&link.path)
-                .bind(&link.title)
-                .bind(link.parent.as_deref().map(link_id))
-                .bind(i32::try_from(weight)?)
-                .bind(tenant)
-                .execute(pool)
+            let links = menu
+                .link
+                .iter()
+                .enumerate()
+                .map(|(weight, link)| {
+                    Ok(crate::models::MenuLink {
+                        id: link_id(&link.path),
+                        menu_name: menu.name.clone(),
+                        path: link.path.clone(),
+                        title: link.title.clone(),
+                        parent_id: link.parent.as_deref().map(link_id),
+                        weight: i32::try_from(weight)?,
+                        hidden: false,
+                        plugin: crate::plugin::names::CORE.to_string(),
+                        stage_id: crate::models::stage::LIVE_STAGE_ID,
+                        created: 0,
+                        changed: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            crate::models::menu_link_store::add_set(pool, tenant, &menu.name, &links)
                 .await
                 .with_context(|| format!("the {} menu of {}", menu.name, site.machine_name))?;
-            }
         }
         crate::theme::default_tiles::place(pool, tenant, &site.tile).await?;
     }
