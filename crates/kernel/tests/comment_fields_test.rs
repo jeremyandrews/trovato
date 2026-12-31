@@ -4363,6 +4363,23 @@ fn an_empty_link_is_answered_alike_with_a_hidden_link_and_without() {
                     told.push(format!("{door}, required {required}, {see}: {two:?}"));
                 }
             }
+            // A new comment is asked for a field that has to be filled in.
+            let host: Uuid = sqlx::query_scalar("SELECT host_id FROM item WHERE id = $1")
+                .bind(s.comment)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            let new = format!("/api/v1/item/{host}/comments");
+            for see in &empties {
+                let sent = json!({ "body": "new", "fields": { "see": see } });
+                let answer = send_json(app, &s.cookies, "POST", &new, &sent).await;
+                if answer.status.is_success() == required {
+                    told.push(format!(
+                        "new, required {required}, {see}: {}",
+                        answer.status
+                    ));
+                }
+            }
         }
         assert!(told.is_empty(), "{told:#?}");
     });
