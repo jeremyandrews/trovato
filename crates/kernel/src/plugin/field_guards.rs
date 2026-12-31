@@ -176,7 +176,11 @@ fn manifest_says(discovery: &Discovery, plugin: &str) -> Option<bool> {
     }
     // One of several, one of them perhaps unreadable, is not the only one.
     let alone = others == 0
-        && discovery.refusal(plugin).is_none_or(|r| r.paths.len() == 1)
+        && discovery
+            .refused
+            .iter()
+            .filter(|r| r.plugin == plugin)
+            .all(|r| r.paths.iter().all(|path| path == dir))
         && discovery::manifests_in(dir).is_ok_and(|files| files.len() == 1);
     alone.then_some(false)
 }

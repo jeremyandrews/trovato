@@ -427,9 +427,42 @@ pub async fn ensure_database_migrated(database_url: &str) {
         trovato_kernel::db::run_migrations(&pool)
             .await
             .unwrap_or_else(|e| panic!("migrate the test database: {e}"));
+        if std::env::var("DATABASE_URL").is_ok_and(|shared| shared == database_url) {
+            record_plugins_that_guard_nothing(&pool).await;
+        }
         pool.close().await;
     }
     migrated.push(database_url.to_string());
+}
+
+/// Store, in the shared database, that a plugin nothing has loaded yet guards no
+/// field, which is what a load of it would store (B663).
+///
+/// Targets that share the database enable plugins for apps that load none, and
+/// an enabled plugin nothing is known of hides every field from everyone but
+/// administrators. The two reference plugins that do guard fields store that
+/// themselves when a target loads them. A database of a test's own keeps
+/// the kernel's rule whole: unknown counts as a guard.
+async fn record_plugins_that_guard_nothing(pool: &sqlx::PgPool) {
+    let set: bool = sqlx::query_scalar(
+        "SELECT column_default IS NOT NULL FROM information_schema.columns \
+         WHERE table_schema = current_schema() AND table_name = 'plugin_status' \
+           AND column_name = 'guards_fields'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the default of plugin_status.guards_fields");
+    if set {
+        return;
+    }
+    // One statement string, so both are one transaction.
+    sqlx::raw_sql(
+        "ALTER TABLE plugin_status ALTER COLUMN guards_fields SET DEFAULT false; \
+         UPDATE plugin_status SET guards_fields = false WHERE guards_fields IS NULL",
+    )
+    .execute(pool)
+    .await
+    .expect("store that the shared database's plugins guard no field");
 }
 
 /// Insert [`EXTRA_TEST_LANGUAGES`], idempotently, on a short-lived pool.

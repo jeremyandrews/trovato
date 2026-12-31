@@ -69,6 +69,8 @@ struct PluginRow {
     /// The stored status differs from what this server is running: the
     /// change waits for a restart.
     pending_restart: bool,
+    /// Why it is enabled and did not load on this server, else `None`.
+    failed: Option<String>,
     /// The plugin's state, as every listing shows one (`ListState`).
     state: super::admin_list::StateView,
     /// Whether the manifest declares at least one `[config.settings]` entry,
@@ -291,6 +293,22 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
     .collect();
     let set_up = |s: &status::PluginStatus| s.tap_install_called || holding.contains(&s.name);
 
+    // Enabled when this server started, and not running on it.
+    let failed_of = |name: &str, enabled: bool| {
+        state
+            .why_not_loaded(name)
+            .filter(|_| enabled)
+            .map(str::to_string)
+    };
+    let state_of = |failed: &Option<String>, installed: bool, enabled: bool| {
+        use super::admin_list::ListState;
+        match failed {
+            Some(_) => ListState::FailedToLoad,
+            None => ListState::of_plugin(installed, enabled),
+        }
+        .view()
+    };
+
     let live_tools = state.plugin_tools().live_names_by_plugin();
     let mut rows: Vec<PluginRow> = Vec::new();
 
@@ -304,6 +322,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             Some(_) => ("Disabled".to_string(), true),
             None => ("Not installed".to_string(), false),
         };
+        let failed = failed_of(name, status_str == "Enabled");
 
         rows.push(PluginRow {
             name: name.clone(),
@@ -314,8 +333,8 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             } else {
                 info.dependencies.join(", ")
             },
-            state: super::admin_list::ListState::of_plugin(is_installed, status_str == "Enabled")
-                .view(),
+            state: state_of(&failed, is_installed, status_str == "Enabled"),
+            failed,
             status: status_str,
             is_installed,
             set_up: status_map.get(name).is_some_and(|s| set_up(s)),
@@ -342,6 +361,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
             } else {
                 "Disabled"
             };
+            let failed = failed_of(&ps.name, status_str == "Enabled");
             rows.push(PluginRow {
                 name: ps.name.clone(),
                 description: if discovery.refusal(&ps.name).is_some() {
@@ -351,8 +371,8 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
                 },
                 version: ps.version.clone(),
                 dependencies: "?".to_string(),
-                state: super::admin_list::ListState::of_plugin(true, status_str == "Enabled")
-                    .view(),
+                state: state_of(&failed, true, status_str == "Enabled"),
+                failed,
                 status: status_str.to_string(),
                 is_installed: true,
                 set_up: set_up(ps),
@@ -381,6 +401,18 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
 
     let dropped = dropped_declarations(&state);
     let mut context = tera::Context::new();
+    context.insert(
+        "missing_guards",
+        &state
+            .plugin_runtime()
+            .missing_guards()
+            .iter()
+            .map(|guard| RefusedPlugin {
+                plugin: guard.plugin.clone(),
+                reason: guard.reason.clone(),
+            })
+            .collect::<Vec<_>>(),
+    );
     context.insert("refused", &refused_plugins(&state, &discovery));
     context.insert("dropped", &dropped);
     context.insert("undeclared", &undeclared_fields(&state).await);

@@ -1817,7 +1817,9 @@ mod tests {
         // `item_translation` is a view since BG167. S4 added `template_origin`
         // (site) and `catalogue_definition` (operator), S5 `catalogue_split`
         // (operator), S26 `audit_network_actor` and `audit_placing` (operator).
-        assert_eq!(count(TableKind::Site), 91);
+        // `search_index_incomplete` (B663) is a site table beside
+        // `search_index_queue`.
+        assert_eq!(count(TableKind::Site), 92);
         assert_eq!(count(TableKind::Both), 22);
         assert_eq!(count(TableKind::Operator), 24);
         assert_eq!(count(TableKind::Fixture), 10);

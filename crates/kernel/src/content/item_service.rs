@@ -4913,11 +4913,12 @@ impl ItemService {
         let prior_fields = draft_fields.as_ref().unwrap_or(&existing.fields);
         let block = self.field_access_block(existing.id, user).await;
         let gated_fields = self
-            .gate_field_writes_for(
+            .gate_draft_writes(
                 user,
                 &existing.item_type,
                 input.fields.as_ref(),
                 Some(&existing.fields),
+                draft_fields.as_ref(),
                 block.as_ref(),
             )
             .await?;
@@ -7643,6 +7644,22 @@ impl ItemService {
         operation: &str,
         item: Option<&FieldAccessItem>,
     ) -> HashMap<String, bool> {
+        self.answered_field_decisions(user, item_type, field_names, operation, item)
+            .await
+            .unwrap_or_else(|| field_names.iter().map(|f| (f.clone(), false)).collect())
+    }
+
+    /// [`Self::field_access_decisions_for`], or `None` when a plugin that guards
+    /// fields did not load or did not answer: nobody but an administrator may
+    /// then view or edit any of them.
+    async fn answered_field_decisions(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        field_names: &[String],
+        operation: &str,
+        item: Option<&FieldAccessItem>,
+    ) -> Option<HashMap<String, bool>> {
         let mut decisions = HashMap::with_capacity(field_names.len());
 
         // Admin bypass — every field is visible, no dispatch, no cache traffic.
@@ -7650,7 +7667,7 @@ impl ItemService {
             for name in field_names {
                 decisions.insert(name.clone(), true);
             }
-            return decisions;
+            return Some(decisions);
         }
 
         // The background principal is no administrator here: a plugin decides
@@ -7658,7 +7675,7 @@ impl ItemService {
         // search indexes). Before the cache, which holds what plugins said
         // when all of them answered.
         if self.field_guard_missing() {
-            return field_names.iter().map(|f| (f.clone(), false)).collect();
+            return None;
         }
 
         // The limits a site builder set (B531), decided in memory before any
@@ -7706,7 +7723,7 @@ impl ItemService {
         }
 
         if missing.is_empty() {
-            return decisions;
+            return Some(decisions);
         }
 
         // One batched dispatch for all missed fields.
@@ -7763,7 +7780,7 @@ impl ItemService {
         // nothing kept: the next request asks again.
         let Some(resolved) = resolved else {
             crate::plugin::field_guards::note_unanswered();
-            return field_names.iter().map(|f| (f.clone(), false)).collect();
+            return None;
         };
 
         // Batch-fill the cache for every missed field and merge into the result.
@@ -7775,7 +7792,7 @@ impl ItemService {
             decisions.insert(name.clone(), allowed);
         }
 
-        decisions
+        Some(decisions)
     }
 
     /// Check if a user can access a specific field (view or edit).
@@ -7904,6 +7921,23 @@ impl ItemService {
         stored: Option<&serde_json::Value>,
         item: Option<&FieldAccessItem>,
     ) -> Result<Option<serde_json::Value>, WriteDenied> {
+        self.gate_draft_writes(user, item_type, submitted, stored, None, item)
+            .await
+    }
+
+    /// [`Self::gate_field_writes_for`] of a save that continues a draft, whose
+    /// fields are `draft`. While a plugin that guards fields is missing or does
+    /// not answer, every field is one the user cannot see, so the draft's own
+    /// values are what the save keeps, not the published ones.
+    async fn gate_draft_writes(
+        &self,
+        user: &UserContext,
+        item_type: &str,
+        submitted: Option<&serde_json::Value>,
+        stored: Option<&serde_json::Value>,
+        draft: Option<&serde_json::Value>,
+        item: Option<&FieldAccessItem>,
+    ) -> Result<Option<serde_json::Value>, WriteDenied> {
         let Some(submitted) = submitted else {
             return Ok(None);
         };
@@ -7912,7 +7946,8 @@ impl ItemService {
             // layer stores it as it always did.
             return Ok(Some(submitted.clone()));
         };
-        let stored_obj = stored.and_then(|v| v.as_object());
+        let mut stored_obj = stored.and_then(|v| v.as_object());
+        let draft_obj = draft.and_then(|v| v.as_object());
 
         // The union of both key sets. A key only in the *stored* item has to be
         // decided too: its absence from the submission is what has to be copied
@@ -7927,14 +7962,27 @@ impl ItemService {
             return Ok(Some(submitted.clone()));
         }
 
-        let decisions = self
-            .field_access_decisions_for(user, item_type, &names, "edit", item)
-            .await;
+        let decisions = match self
+            .answered_field_decisions(user, item_type, &names, "edit", item)
+            .await
+        {
+            Some(decisions) => decisions,
+            None => {
+                if let Some(draft) = draft_obj {
+                    stored_obj = Some(draft);
+                    names = submitted_obj.keys().chain(draft.keys()).cloned().collect();
+                    names.sort_unstable();
+                    names.dedup();
+                }
+                HashMap::new()
+            }
+        };
 
         let mut out = submitted_obj.clone();
         let mut refused: Vec<String> = Vec::new();
         for name in &names {
-            // Every name has a decision; one without is not editable.
+            // Every name has a decision when the plugins answered; one without is
+            // not editable.
             if decisions.get(name).copied().unwrap_or(false) {
                 continue;
             }
