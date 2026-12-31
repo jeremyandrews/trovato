@@ -1993,10 +1993,11 @@ fn typed(form: &str, name: &str) -> Vec<String> {
     };
     let mut slots: Vec<(usize, String)> = Vec::new();
     let mut boxes = Vec::new();
+    let ticked = regex::Regex::new(r"\schecked[\s>]").unwrap();
     for tag in tags.find_iter(form).map(|m| m.as_str()) {
         let rest = tag.split_once(&format!(r#"name="{name}["#)).map(|(_, r)| r);
         let Some(rest) = rest else { continue };
-        let checked = regex::Regex::new(r"\schecked[\s>]").unwrap().is_match(tag);
+        let checked = ticked.is_match(tag);
         match rest.split(']').next().unwrap() {
             "" if checked => boxes.push(value(tag)),
             "" => {}
@@ -2124,6 +2125,7 @@ fn an_item_shown_again_keeps_several_values() {
             .await
             .expect("register the type");
         let boss = administrator(app).await;
+        let ids = regex::Regex::new(r#"<form id="([^"]+)""#).unwrap();
         for add in [
             format!("/item/add/{name}"),
             format!("/admin/content/add/{name}"),
@@ -2131,7 +2133,6 @@ fn an_item_shown_again_keeps_several_values() {
             for (wrong, button) in [(false, Some(("preview", "1"))), (true, None)] {
                 let html = page(app, &boss, &add).await;
                 let form_id = |html: &str| {
-                    let ids = regex::Regex::new(r#"<form id="([^"]+)""#).unwrap();
                     let mut ids = ids.captures_iter(html).map(|c| c[1].to_string());
                     ids.find(|id| {
                         common::form_in(html, id)
@@ -2182,8 +2183,8 @@ fn a_group_of_controls_says_what_it_is_of() {
             let form = common::form_in(&answer.html, "comment_form").expect("the form again");
             forms.push((name, form.to_string()));
         }
+        let divs = regex::Regex::new(r"(?s)<div\b[^>]*>").unwrap();
         for (name, form) in &forms {
-            let divs = regex::Regex::new(r"(?s)<div\b[^>]*>").unwrap();
             let labelled = format!(r#"aria-labelledby="label-{name}""#);
             let group = divs
                 .find_iter(form)
@@ -2553,5 +2554,23 @@ fn an_erased_comment_leaves_no_value_and_no_claim() {
         assert_eq!((claims().await, holds(&versions().await)), (0, 0));
         let answer = say(app, &other, host, &[("body", "Mine"), ("ticket", &second)]).await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.html);
+    });
+}
+
+/// Deleting a limited field asks with a word on what goes with it: the limit
+/// does, the values stay. An open field has nothing to say.
+#[test]
+fn deleting_a_limited_field_says_its_limit_goes() {
+    run_test(async {
+        let app = shared_app().await;
+        let mut shut = text("shut", "Shut");
+        shut["settings"] = json!({ "access": { "view": true } });
+        let comments = comment_type(app, &[shut, text("open", "Open")]).await;
+        let boss = administrator(app).await;
+        for (field, said) in [("shut", true), ("open", false)] {
+            let ask = format!("/admin/structure/types/{comments}/fields/{field}/delete");
+            let html = page(app, &boss, &ask).await;
+            assert_eq!(html.contains("limit goes with it"), said, "{field}: {html}");
+        }
     });
 }
