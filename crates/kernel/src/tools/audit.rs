@@ -14,6 +14,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::content::kind::PROFILE_TYPE;
 use crate::models::SiteConfig;
 use crate::models::tenant::DEFAULT_TENANT_ID;
 use crate::services::audit::{acting, bind_actor, sweep_network_actors};
@@ -168,6 +169,43 @@ fn bare(input: &Value, names: &HashSet<&str>, user: Option<Uuid>) -> Value {
     }
 }
 
+/// `input` as the row of a call about a person's profile keeps it: which item and
+/// language, and nothing that was written. A profile's values are for the person
+/// and who administers accounts, and a row is read by others.
+fn of_profile(input: &Value) -> Value {
+    let Value::Object(map) = input else {
+        return input.clone();
+    };
+    let kept = |key: &str, value: &Value| match value {
+        Value::String(text) => {
+            let tag = |c: char| c.is_ascii_alphanumeric() || c == '-';
+            Uuid::parse_str(text).is_ok()
+                || (key == "language" && text.len() <= 35 && text.chars().all(tag))
+                || (key == "content_type" && text == PROFILE_TYPE)
+        }
+        _ => false,
+    };
+    map.iter()
+        .map(|(key, value)| {
+            let value = if kept(key, value) {
+                value.clone()
+            } else {
+                Value::String(REDACTED.to_string())
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+/// The tools that are given values for the item their `id` names.
+const WRITE_VALUES: [&str; 2] = ["item_update", "item_translation_save"];
+
+/// The item a call names as the one it is about.
+fn named_item(input: &Value) -> Option<Uuid> {
+    let id = input.get("id").and_then(Value::as_str)?;
+    Uuid::parse_str(id).ok()
+}
+
 /// One row to write.
 #[derive(Debug, Clone)]
 pub struct Record {
@@ -190,11 +228,20 @@ pub struct Record {
 /// credential or proposal, and of a tool nobody has not the name it was called
 /// by, which is the caller's to choose. `audit_network_actor` has them all.
 ///
+/// A call that gives values keeps them only where its `id` names an item of
+/// this site (of any, on the main site) that is neither a profile nor a translation
+/// of one. So a profile's are kept for no reader (`of_profile`), also where the
+/// caller named the account in its place, or the profile is gone.
+///
 /// # Errors
 ///
 /// A database failure.
 pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
+    let item = named_item(&record.input.full);
+    let mut gives_values = WRITE_VALUES.contains(&record.tool.as_str());
     let Input { full, bare } = if record.input.full.to_string().len() > MAX_INPUT_BYTES {
+        // Nothing it was given is left.
+        gives_values = false;
         let marker = serde_json::json!({"_truncated": true});
         Input {
             full: marker.clone(),
@@ -203,13 +250,26 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     } else {
         record.input
     };
+    let makes_profile = record.tool == "item_create"
+        && full.get("content_type").and_then(Value::as_str) == Some(PROFILE_TYPE);
+    let (full, bare) = if makes_profile {
+        (of_profile(&full), of_profile(&bare))
+    } else {
+        (full, bare)
+    };
+    let (full_of_profile, bare_of_profile) = (of_profile(&full), of_profile(&bare));
     bind_actor(
         concat!(
             acting!(),
-            ", actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, entity_id, \
+            ", about AS MATERIALIZED (SELECT $20::bool AND NOT EXISTS (SELECT 1 FROM item i \
+                 WHERE i.id = $17::uuid \
+                   AND (i.tenant_id = $2::uuid OR $2::uuid = '0193a5a0-0001-7000-8000-000000000001') \
+                   AND i.kind <> 4 AND NOT (i.kind = 8 AND EXISTS ( \
+                       SELECT 1 FROM item o WHERE o.id = i.host_id AND o.kind = 4))) AS profile) \
+             , actor AS (INSERT INTO audit_network_actor (row_id, tenant_id, user_id, entity_id, \
                  details, credential_id, oauth_client_id, proposal_id) \
-               SELECT $1, $2, $3, $6::text, $12, $9::uuid, $11::text, $14::uuid \
-               FROM person WHERE network) \
+               SELECT $1, $2, $3, $6::text, CASE WHEN about.profile THEN $18::jsonb ELSE $12::jsonb END, $9::uuid, $11::text, $14::uuid \
+               FROM person, about WHERE network) \
              INSERT INTO tool_invocation (id, tenant_id, by_network, created, tool, effect, \
                  channel, user_id, credential_id, credential_kind, oauth_client_id, input, \
                  outcome, proposal_id, duration_ms) \
@@ -219,9 +279,10 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
                     CASE WHEN NOT network AND NOT stranger THEN $3 END, \
                     CASE WHEN NOT network THEN $9::uuid END, $10, \
                     CASE WHEN NOT network THEN $11::text END, \
-                    CASE WHEN network THEN $16 ELSE $12 END, $13, \
+                    CASE WHEN network AND about.profile THEN $19::jsonb WHEN network THEN $16::jsonb \
+                         WHEN about.profile THEN $18::jsonb ELSE $12::jsonb END, $13, \
                     CASE WHEN NOT network THEN $14::uuid END, $15 \
-             FROM person"
+             FROM person, about"
         ),
         Uuid::now_v7(),
         crate::tenant_scope::write_tenant(),
@@ -239,6 +300,10 @@ pub async fn write(pool: &PgPool, record: Record) -> Result<()> {
     .bind(record.proposal_id)
     .bind(record.duration_ms)
     .bind(bare)
+    .bind(item)
+    .bind(full_of_profile)
+    .bind(bare_of_profile)
+    .bind(gives_values)
     .execute(pool)
     .await
     .context("failed to write the tool invocation")?;

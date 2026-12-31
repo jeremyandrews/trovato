@@ -862,7 +862,7 @@ pub(crate) async fn edit_tag_item(
         expected,
         None,
         None,
-        false,
+        None,
     )
     .await
     .map_err(slug_refusal)?;
@@ -1324,6 +1324,7 @@ impl ItemService {
                 target_viewable: false,
                 original: None,
                 tile_permission: None,
+                account_active: false,
             },
             stage: crate::access::StageFacts::live(),
             groups: crate::access::GroupAccessFacts::none(),

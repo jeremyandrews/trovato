@@ -9,11 +9,14 @@
 //! else in the database reaches it.
 
 mod common;
+#[path = "common/profiles.rs"]
+mod profiles;
 
 use std::path::Path;
 use std::sync::Arc;
 
 use common::{TestApp, defer_cleanup, run_test, shared_app};
+use profiles::{forget_heard, heard_naming};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::content::ItemService;
@@ -67,7 +70,8 @@ async fn ensure_log(pool: &PgPool) {
 }
 
 /// Take what the fixture recorded of items of `item_type`: `(tap, payload)`,
-/// in the order the taps fired.
+/// in the order the taps fired. For a type of the test's own: every profile is of
+/// one type, so those are asked for by [`heard_naming`].
 async fn heard(pool: &PgPool, item_type: &str) -> Vec<(String, Value)> {
     heard_as_sent(pool, item_type)
         .await
@@ -306,7 +310,24 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
         common::ensure_translation_table(app);
         let items = content_plugin(app);
 
-        for kind in ["media", "tag", "form", "profile"] {
+        // A profile is made and deleted with its account; a save of it is an
+        // account's change (`profile_items_test.rs`) and no item tap.
+        let (account, profile) = person(app).await;
+        // The presave tap is given no id, so the title says whose save it is.
+        let title = format!("k5bt {}", Uuid::now_v7());
+        let change = json!({ "title": title, "fields": { "notify_push": true } });
+        let change = serde_json::from_value(change).unwrap();
+        let marks = [account.to_string(), profile.to_string(), title];
+        forget_heard(&app.db, &marks);
+        items
+            .update(profile, change, &admin())
+            .await
+            .expect("save the profile")
+            .expect("it is there");
+        let of_profiles = heard_naming(&app.db, &marks).await;
+        assert_eq!(taps(&of_profiles), ["user_update"]);
+
+        for kind in ["media", "tag", "form"] {
             let item_type = type_of(app, kind).await;
             if kind == "media" {
                 live_a_life(&items, &item_type).await;
@@ -344,6 +365,38 @@ fn a_plugin_that_names_no_kind_hears_of_content_alone() {
             }
         }
     });
+}
+
+/// An account of the test's own with its profile, removed when the test ends:
+/// `(account, profile)`.
+async fn person(app: &TestApp) -> (Uuid, Uuid) {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO users (id, name, pass, mail, status) \
+         VALUES ($1, 'k5bt_' || $1, '', $1 || '@example.invalid', 1)",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+    let pool = app.db.clone();
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await;
+    });
+    sqlx::query("SELECT create_profiles(ARRAY[$1])")
+        .bind(id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let profile = sqlx::query_scalar("SELECT id FROM item WHERE author_id = $1 AND kind = 4")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    (id, profile)
 }
 
 /// Create and delete one tag of `item_type`, a type of kind tag, in a category
@@ -484,6 +537,16 @@ fn naming_a_kind_asks_the_plugin_for_no_access_answer() {
         let items = service_from(app, &copy_naming(&["media", "tag", "form", "profile"]));
         let viewer = UserContext::authenticated(Uuid::now_v7(), vec!["access content".into()]);
         for kind in ["content", "media", "tag", "form", "profile"] {
+            if kind == "profile" {
+                let (account, id) = person(app).await;
+                let marks = [account.to_string(), id.to_string()];
+                forget_heard(&app.db, &marks);
+                let item = items.load(id).await.unwrap().unwrap();
+                assert!(!items.check_access(&item, "view", &viewer).await.unwrap());
+                let asked = heard_naming(&app.db, &marks).await;
+                assert!(asked.is_empty(), "{:?}", taps(&asked));
+                continue;
+            }
             let item_type = type_of(app, kind).await;
             let id = Uuid::now_v7();
             sqlx::query(

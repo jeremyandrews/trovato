@@ -116,6 +116,11 @@ impl AliasWrite {
         }
     }
 
+    /// Whether this may write an address of the item.
+    pub(crate) const fn addresses_change(&self) -> bool {
+        !matches!(self, Self::Keep | Self::Retain)
+    }
+
     /// Lock the menus of the links this write of item `id` can change, before the
     /// item's row: nothing when it leaves the address and the item `stays` on its
     /// stage. `false` when nothing is locked because the item has the address asked
@@ -129,7 +134,7 @@ impl AliasWrite {
         stays: bool,
         sure: bool,
     ) -> Result<bool> {
-        if stays && matches!(self, Self::Keep | Self::Retain) {
+        if stays && !self.addresses_change() {
             return Ok(true);
         }
         if stays && !sure && self.unchanged(conn, id).await?.is_some() {

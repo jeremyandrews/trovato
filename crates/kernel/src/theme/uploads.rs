@@ -1161,7 +1161,7 @@ async fn describe_media(
         None,
         None,
         None,
-        false,
+        None,
     )
     .await?;
     Ok(if written {

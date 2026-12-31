@@ -242,6 +242,20 @@ pub struct CreateItem {
     pub log: Option<String>,
 }
 
+/// What a save holds before its item's row, because another writer takes the two
+/// in that order: the other way round, each would wait for the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldFirst {
+    /// Nothing: the row is the first.
+    Nothing,
+    /// The menu of a menu link ([`crate::content::menu_tree`]).
+    Menu,
+    /// The account a profile is of: whoever deletes an account, or takes it over
+    /// for a site, holds it and then its profile
+    /// ([`crate::content::profile_kind`]).
+    Account(Uuid),
+}
+
 /// The version of a moderated item a save was decided on: its row, and the
 /// revision whose state the save leaves. Read without a lock, so the write
 /// checks it again once it holds the row ([`Item::unmoved`]).
@@ -918,6 +932,7 @@ impl Item {
             None,
             None,
             None,
+            HeldFirst::Nothing,
             None,
         )
         .await
@@ -949,17 +964,17 @@ impl Item {
     /// `File` values attach a media item each
     /// ([`crate::content::media::adopt_files`]).
     ///
-    /// The item row is locked as the transaction's first statement and the
-    /// update is built over it, not over a copy read earlier. With `check`,
+    /// The item row is locked as the transaction's first statement, but for what
+    /// `first` names, and the update is built over it, not over a copy read earlier. With `check`,
     /// the write is judged again over the locked row's title and fields
     /// ([`crate::content::item_checks::LockedCheck::run`]) and rolled back on
     /// a refusal.
     ///
-    /// With `link`, the item is a menu link, `link` is what its save asks for
-    /// besides, and its menu is locked before its row
-    /// ([`crate::content::menu_tree`]). Without, a menu link whose menu
-    /// another write holds is written again from the start with it. So is an item
-    /// whose address turns out to change once it is locked, the menus first.
+    /// With [`HeldFirst::Menu`], the item is a menu link, and its menu is locked
+    /// before its row ([`crate::content::menu_tree`]). Without, a menu link whose
+    /// menu another write holds is written again from the start with it. So is an
+    /// item whose address turns out to change once it is locked, the menus first.
+    /// `write` is what the save of a menu link asks for besides its fields.
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
     pub(crate) async fn update_with_file_refs(
         pool: &PgPool,
@@ -973,10 +988,11 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
+        first: HeldFirst,
         write: Option<&super::menu_link_store::LinkWrite>,
     ) -> Result<Option<Self>> {
         let mut input = input;
-        let mut link = write.is_some();
+        let mut link = first == HeldFirst::Menu;
         let mut sure = false;
         let (tx, found) = loop {
             let mut tx = pool.begin().await.context("failed to start transaction")?;
@@ -987,6 +1003,17 @@ impl Item {
             } else {
                 None
             };
+            // The menus of the links that go with the page, or that its new address
+            // leads here; then the account, as whoever deletes it takes the two.
+            let held = alias
+                .hold_menus(&mut tx, id, input.stage_id.is_none(), sure)
+                .await?;
+            if let HeldFirst::Account(account) = first {
+                crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
+                if alias.addresses_change() {
+                    crate::content::profile_kind::hold_language(&mut tx, account).await?;
+                }
+            }
             let written = Self::update_in(
                 &mut tx,
                 id,
@@ -1001,7 +1028,7 @@ impl Item {
                 expected,
                 menu.as_deref(),
                 write,
-                sure,
+                Some(held),
             )
             .await;
             match written {
@@ -1046,8 +1073,9 @@ impl Item {
     /// As [`Self::update_with_file_refs`], and [`RevisionChanged`]; the caller
     /// rolls back. Without `menu`, a menu link whose menu another write holds
     /// is `MenuNotHeld` (`content::menu_tree`), carrying `input` back. So is an
-    /// address the item no longer has once it is locked, unless the caller is `sure`
-    /// that it changes ([`AliasWrite::hold_menus`]).
+    /// address the item no longer has once it is locked. `held` is what
+    /// [`AliasWrite::hold_menus`] said when the caller asked it; it is asked here
+    /// when `None`.
     ///
     /// [`AliasWrite::hold_menus`]: crate::content::item_alias::AliasWrite::hold_menus
     #[allow(clippy::too_many_arguments)] // One write's every input; a struct would only rename them.
@@ -1065,16 +1093,21 @@ impl Item {
         expected: Option<Uuid>,
         menu: Option<&str>,
         write: Option<&super::menu_link_store::LinkWrite>,
-        sure: bool,
+        held: Option<bool>,
     ) -> Result<bool> {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
 
         // The menus of the links that go with the page, or that its new address
         // leads here, before the page.
-        let held = alias
-            .hold_menus(tx, id, input.stage_id.is_none(), sure)
-            .await?;
+        let held = match held {
+            Some(held) => held,
+            None => {
+                alias
+                    .hold_menus(tx, id, input.stage_id.is_none(), false)
+                    .await?
+            }
+        };
         let Some(current) = Self::lock_row(tx, id).await? else {
             return Ok(false);
         };
@@ -1625,6 +1658,7 @@ impl Item {
             None,
             None,
             &crate::content::item_alias::AliasWrite::Keep,
+            HeldFirst::Nothing,
         )
         .await
     }
@@ -1852,7 +1886,8 @@ impl Item {
     /// `alias` is written on the item's row in the same transaction, after
     /// those checks: the draft's address is the item's at once, as before
     /// addresses were revision values, and a refusal writes neither.
-    /// Returns the revision's id.
+    /// Of `first`, the account of a profile is held before the row; a menu link
+    /// has no drafts. Returns the revision's id.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_forward_revision_checked(
         pool: &PgPool,
@@ -1866,6 +1901,7 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
+        first: HeldFirst,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut sure = false;
@@ -1875,6 +1911,13 @@ impl Item {
                 .await
                 .context("failed to start a forward revision")?;
             let held = alias.hold_menus(&mut tx, id, true, sure).await?;
+            // After the menus, as whoever deletes the account takes them.
+            if let HeldFirst::Account(account) = first {
+                crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
+                if alias.addresses_change() {
+                    crate::content::profile_kind::hold_language(&mut tx, account).await?;
+                }
+            }
             // Only an item the request's site can see takes a revision.
             let Some(row) = Self::lock_row(&mut tx, id).await? else {
                 anyhow::bail!("item not found: {id}");
