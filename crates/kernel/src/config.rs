@@ -761,6 +761,10 @@ pub struct Config {
     /// Which providers fill each slot (`SLOT_MAIL_TRANSPORT`, `SLOT_MAIL_TRANSPORT_BULK`).
     /// Every slot on its built in provider unless the operator says otherwise.
     pub slots: crate::slots::SlotChoices,
+    /// The form ids an anonymous visitor must pass the human check on when a
+    /// plugin fills `form.human_check` (`HUMAN_CHECK_FORMS`, comma separated;
+    /// `services::human_check::DEFAULT_FORMS` when unset).
+    pub human_check_forms: Vec<String>,
     /// What the `file.scan` slot does with a scanner error and an oversize
     /// file, and the most bytes a scanner is handed (`FILE_SCAN_ON_ERROR`,
     /// `FILE_SCAN_OVERSIZE`, `FILE_SCAN_MAX_BYTES`; strict by default).
@@ -1356,6 +1360,11 @@ impl Config {
         // transport the operator did not choose.
         let slots = crate::slots::SlotChoices::from_settings(|k| get(k))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // The forms the human check guards: a malformed id is a hard error
+        // too, since a dropped one would leave that form unguarded.
+        let human_check_forms =
+            crate::services::human_check::forms_from_setting(get("HUMAN_CHECK_FORMS").as_deref())
+                .map_err(|e| anyhow::anyhow!("HUMAN_CHECK_FORMS: {e}"))?;
 
         // A value that is not one of the words, or a byte limit the plugins
         // cannot carry, is a hard error naming the setting and the most it may be.
@@ -1608,6 +1617,7 @@ impl Config {
             smtp_encryption,
             smtp_from_email,
             slots,
+            human_check_forms,
             file_scan,
             geocode_cache_days,
             site_url,

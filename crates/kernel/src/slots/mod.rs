@@ -68,6 +68,9 @@ pub const TEXT_TRANSLATE: &str = "text.translate";
 /// The file scan slot: every stored file is checked before it is visible.
 pub const FILE_SCAN: &str = "file.scan";
 
+/// The human check a marked form shows an anonymous visitor and verifies.
+pub const FORM_HUMAN_CHECK: &str = "form.human_check";
+
 /// The mail slots' failure rule: fall over only when the provider is certain it
 /// did not accept the message.
 const MAIL_FAILURE_RULE: &str = "services::mail_slot::ChainMailTransport::deliver";
@@ -143,6 +146,18 @@ pub const SLOTS: &[SlotDef] = &[
         failure_rule: "services::file_scan::FileScanService::scan",
         // A scanner is handed a file and answers a verdict: it reads no site
         // data and sends no mail.
+        forbidden_interfaces: &["db", "mail"],
+        default_from: None,
+    },
+    SlotDef {
+        id: FORM_HUMAN_CHECK,
+        tap: "tap_slot_form_human_check",
+        builtin: "builtin",
+        mode: Mode::One,
+        // Anything but `pass` refuses the submission; nothing falls over.
+        failure_rule: "services::human_check::HumanCheck::verify",
+        // A provider is handed a token and answers a verdict: it reads no
+        // site data and sends no mail.
         forbidden_interfaces: &["db", "mail"],
         default_from: None,
     },
@@ -522,6 +537,17 @@ mod tests {
         let e = parse_selection(MAIL_TRANSPORT, "builtin,builtin").unwrap_err();
         assert!(e.0.contains("named twice"), "{e}");
         assert!(parse_selection(MAIL_TRANSPORT, "plugin:a,plugin:a").is_err());
+    }
+
+    #[test]
+    fn human_check_is_a_one_slot_that_may_not_reach_the_database_or_mail() {
+        let def = slot(FORM_HUMAN_CHECK).unwrap();
+        assert_eq!(def.mode, Mode::One);
+        assert_eq!(def.tap, "tap_slot_form_human_check");
+        assert_eq!(def.setting(), "SLOT_FORM_HUMAN_CHECK");
+        assert_eq!(def.forbidden_interfaces, &["db", "mail"]);
+        let e = parse_selection(FORM_HUMAN_CHECK, "plugin:a,builtin").unwrap_err();
+        assert!(e.0.contains("exactly one provider"), "{e}");
     }
 
     #[test]

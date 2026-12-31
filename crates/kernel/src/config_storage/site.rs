@@ -169,7 +169,7 @@ fn holders_sql(entity_type: &str) -> Option<(&'static str, bool)> {
             ));
         }
         entity_types::MENU_LINK => {
-            "SELECT id::text, tenant_id FROM menu_link WHERE id::text = ANY($1)"
+            "SELECT id::text, tenant_id FROM item WHERE id::text = ANY($1) AND kind = 7"
         }
         _ => return None,
     };

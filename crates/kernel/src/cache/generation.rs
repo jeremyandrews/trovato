@@ -240,7 +240,7 @@ impl CacheKind {
             "gather_query" => CacheKind::Gather,
             "redirect" => CacheKind::Redirects,
             "locale_string" => CacheKind::Locale,
-            "menu" | "menu_link" | "url_alias" => CacheKind::Menus,
+            "menu" | "url_alias" => CacheKind::Menus,
             "text_format" => CacheKind::TextFormats,
             "site_config" => CacheKind::SiteConfig,
             "language" => CacheKind::Languages,
@@ -1182,7 +1182,7 @@ impl Generations {
 }
 
 /// The kind and site a stream entry's fields (`k`, kind; `t`, site) name.
-fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
+pub(crate) fn parse_entry(fields: &[String]) -> Option<(CacheKind, Uuid)> {
     let (mut kind, mut tenant) = (None, None);
     for pair in fields.chunks_exact(2) {
         match pair[0].as_str() {

@@ -2,9 +2,9 @@
 //! The pure item access rule (B401): hand written cases and the JSON shape
 //! of its facts.
 //!
-//! `tests/fixtures/access_cases.json` holds 114 cases (two added by B411, five
+//! `tests/fixtures/access_cases.json` holds 117 cases (two added by B411, five
 //! by the Kind step, fifteen by the media rule, twenty by the comment rule,
-//! fifteen by the tag rule, eleven by the menu link rule, nine by the tile
+//! fifteen by the tag rule, fourteen by the menu link rule, nine by the tile
 //! rule, ten by the translation rule),
 //! each a set of [`AccessFacts`] and the [`AccessDecision`] the rule must
 //! give, with a line saying why. A later model of the rule in a proof
@@ -45,7 +45,7 @@ fn cases() -> (serde_json::Value, Vec<Case>) {
 #[test]
 fn every_hand_written_case_gets_its_expected_answer() {
     let (_, cases) = cases();
-    assert_eq!(cases.len(), 114, "the fixture holds 114 cases");
+    assert_eq!(cases.len(), 117, "the fixture holds 117 cases");
     let mut names = std::collections::BTreeSet::new();
     let mut wrong = Vec::new();
     for case in &cases {
@@ -502,7 +502,7 @@ fn a_comment_is_decided_by_the_comment_rule_alone() {
 /// A menu link (kind 7) is decided by the menu link rule alone. Every case's
 /// facts are read as a link, by a viewer without the permission it names: the
 /// administrator is allowed, and anybody else may only view it, when it is
-/// enabled and they may follow it. With the permission they may view and change
+/// enabled, on Live, and they may follow it. With the permission they may view and change
 /// it. No content grant, group, authorship or plugin answer reaches it, the
 /// stage step holds for it as for content, and a link that names no permission
 /// is nobody's.
@@ -543,7 +543,11 @@ fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
                     .any(|p| Some(p.as_str()) == permission)
                 {
                     AccessStep::LinkAdminister
-                } else if facts.operation == "view" && published && target_viewable {
+                } else if facts.operation == "view"
+                    && published
+                    && target_viewable
+                    && facts.stage.machine_name() == Some("live")
+                {
                     AccessStep::LinkFollow
                 } else {
                     AccessStep::LinkDeny

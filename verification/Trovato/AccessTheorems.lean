@@ -434,11 +434,11 @@ def edits_links (f : AccessFacts) : Prop :=
     ∧ has_permission f.viewer permission = true
 
 /-- What opens a menu link: a view or one of the writes by who may change the
-site's menus, or a view of a published link by who may follow it. -/
+site's menus, or a view of a published link on Live by who may follow it. -/
 def link_open (f : AccessFacts) : Prop :=
   (edits_links f ∧ (f.operation = "view" ∨ f.operation ∈ LINK_WRITES))
   ∨ (f.operation = "view" ∧ f.item.published = true ∧ f.item.target_viewable = true
-      ∧ f.item.menu_permission.isSome = true)
+      ∧ f.item.menu_permission.isSome = true ∧ f.stage.is_live = true)
 
 /-- Every grant through which the menu link rule allows anything. -/
 theorem step_link_allowed (f : AccessFacts) (h : (step_link f).allowed = true) :
@@ -461,7 +461,7 @@ theorem step_link_allowed (f : AccessFacts) (h : (step_link f).allowed = true) :
         · split at h
           · rename_i hf
             simp only [Bool.and_eq_true, beq_iff_eq] at hf
-            exact Or.inr ⟨hf.1.1, hf.1.2, hf.2, by simp [hp]⟩
+            exact Or.inr ⟨hf.1.1.1, hf.1.1.2, hf.1.2, by simp [hp], hf.2⟩
           · simp [deny] at h
 
 /-- The steps the translation rule answers with. -/
@@ -2624,23 +2624,24 @@ theorem link_decided_by_its_rule (f : AccessFacts) (not_admin : f.viewer.admin =
 
 /-- A menu link is visible to a viewer only if the viewer is the administrator,
 or holds the permission that changes the menus of its site, or the link is
-enabled and they may follow it. -/
+enabled and on Live and they may follow it. -/
 theorem link_visible_only_if (f : AccessFacts) (link : f.item.kind = MENU_LINK_CODE)
     (allowed : (decide_item_access f).allowed = true) :
     f.viewer.admin = true ∨ edits_links f
-    ∨ (f.item.published = true ∧ f.item.target_viewable = true) := by
+    ∨ (f.item.published = true ∧ f.item.target_viewable = true
+        ∧ f.stage.is_live = true) := by
   cases ha : f.viewer.admin
   · right
     rw [link_decided_by_its_rule f ha link] at allowed
-    rcases step_link_allowed f allowed with ⟨h, _⟩ | ⟨_, h1, h2, _⟩
+    rcases step_link_allowed f allowed with ⟨h, _⟩ | ⟨_, h1, h2, _, h3⟩
     · exact Or.inl h
-    · exact Or.inr ⟨h1, h2⟩
+    · exact Or.inr ⟨h1, h2, h3⟩
   · left; rfl
 
-/-- Conversely, an enabled link of the site is shown to who may follow it, on a
-stage that is open to them. -/
+/-- Conversely, an enabled link of the site is shown to who may follow it,
+while it is on Live. -/
 theorem link_visible_when (f : AccessFacts) (view : f.operation = "view")
-    (link : f.item.kind = MENU_LINK_CODE) (found : f.stage ≠ .Missing)
+    (link : f.item.kind = MENU_LINK_CODE) (live : f.stage.is_live = true)
     (stage_open : ¬(stage_is_internal f.stage = true ∧ f.viewer.authenticated = false))
     (here : f.item.menu_permission.isSome = true)
     (enabled : f.item.published = true) (follow : f.item.target_viewable = true) :
@@ -2649,14 +2650,14 @@ theorem link_visible_when (f : AccessFacts) (view : f.operation = "view")
   · rw [link_decided_by_its_rule f ha link]
     have hm : f.stage.is_missing = false := by
       cases hs : f.stage with
-      | Missing => exact absurd hs found
+      | Missing => simp [hs, StageFacts.is_live] at live
       | Found _ _ => rfl
     have hi : (stage_is_internal f.stage && !f.viewer.authenticated) = false := by
       cases h1 : stage_is_internal f.stage <;> cases h2 : f.viewer.authenticated <;> simp_all
     obtain ⟨permission, hp⟩ := Option.isSome_iff_exists.mp here
     unfold step_link
-    simp only [hm, hi, view, hp, enabled, follow, Bool.or_false, Bool.false_eq_true, ite_false,
-      beq_self_eq_true, Bool.not_true, Bool.false_and, Bool.and_true, ite_true]
+    simp only [hm, hi, view, hp, enabled, follow, live, Bool.or_false, Bool.false_eq_true, ite_false,
+      beq_self_eq_true, Bool.not_true, Bool.false_and, Bool.and_true]
     split <;> rfl
   · have : step_bypass f = some (allow .Bypass) := by simp [step_bypass, ha]
     rw [decide_eq, this]; rfl

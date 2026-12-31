@@ -118,19 +118,23 @@ pub struct StagedMenuLink {
     pub id: Uuid,
     /// The path it links to.
     pub path: String,
-    /// Its parent link (`menu_link.parent_id`), if any.
+    /// Its parent link (the `parent` field of the link item), if any.
     #[serde(default)]
     pub parent: Option<Uuid>,
     /// The site the row is on (`tenant_id`); `None` in a snapshot recorded
     /// before rows named their site, which matches any site.
     #[serde(default)]
     pub tenant: Option<Uuid>,
+    /// The item it leads to (`menu_link_page`). `None` when that is the stage's
+    /// to say, by an address of its own, or nobody's.
+    #[serde(default)]
+    pub page: Option<Uuid>,
 }
 
 /// A menu link above one the stage holds that is not on the stage itself: a
 /// staged link's parent on Live, that link's own parent, and so on up. The
 /// database keeps every parent on Live or on the link's own stage (the
-/// `menu_link_parent` trigger), so `live` is false only for data from before
+/// `item_menu_link_stage` trigger), so `live` is false only for data from before
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParentLink {
@@ -259,6 +263,11 @@ pub struct LiveMenuLink {
     /// before rows named their site, which matches any site.
     #[serde(default)]
     pub tenant: Option<Uuid>,
+    /// The item it leads to (`menu_link_page`): of the items with its address, the
+    /// one the address leads to. `None` in a snapshot recorded before links named
+    /// it, where its path says.
+    #[serde(default)]
+    pub page: Option<Uuid>,
 }
 
 /// The newest Live revision of a config entity the stage also stages.
@@ -1148,12 +1157,13 @@ fn needed_by_skipped(
         }
         let through = by_path
             .get(link.path.as_str())
-            .filter(|_| through_alias(&link.path))
+            .filter(|_| link.page.is_none() && through_alias(&link.path))
             .into_iter()
             .flatten()
             .filter(|(tenant, _)| same_site(*tenant, link.tenant))
             .map(|(_, item)| *item);
-        for item in leads_to(&link.path).into_iter().chain(through) {
+        let named = page_of(link.page, &link.path).filter(|item| deleted.contains(item));
+        for item in named.into_iter().chain(through) {
             taken.entry(item).or_default().insert((1, link.id));
         }
     }
@@ -1200,13 +1210,15 @@ pub fn rows_of_kept_items(
             aliases
                 .iter()
                 .find(|(a, _)| {
-                    through_alias(&link.path)
+                    link.page.is_none()
+                        && through_alias(&link.path)
                         && a.alias == link.path
                         && same_site(a.tenant, link.tenant)
                 })
                 .map(|(_, item)| *item)
         };
-        if let Some(item) = kept_at(&link.path).or_else(through) {
+        let named = page_of(link.page, &link.path).filter(|item| kept.contains(item));
+        if let Some(item) = named.or_else(through) {
             rows.insert((MENU_LINK, link.id), item);
         }
     }
@@ -1227,6 +1239,12 @@ pub fn item_of_path(path: &str) -> Option<Uuid> {
     let rest = path.strip_prefix("/item/")?;
     let id = Uuid::parse_str(rest).ok()?;
     item_paths(id).contains(&path.to_string()).then_some(id)
+}
+
+/// The item a menu link leads to by itself: the `page` its row says it does, or the
+/// one its `path` names.
+fn page_of(page: Option<Uuid>, path: &str) -> Option<Uuid> {
+    page.or_else(|| item_of_path(path))
 }
 
 /// Every path [`item_of_path`] reads as item `id`: the canonical
@@ -1389,8 +1407,9 @@ fn links_of_aliases_that_stay(
 }
 
 /// What points at the deleted items: the aliases (Live and staged) whose
-/// source is a deleted item's path, and the menu links (Live and staged) to
-/// such a path or to one of those aliases. `Item::delete_in` removes the same.
+/// source is a deleted item's path, and the menu links (Live and staged) that lead
+/// to one of the items: by what their row says, and a link that says none by its
+/// path, such an item's or one of those aliases. `Item::delete_in` removes the same.
 /// A staged alias or menu link the resolution skips is left alone: Skip
 /// leaves it where it is, and it stays on its stage. A Live one it skips is
 /// never in the plan's cascade: the deletion of what it leads to is held
@@ -1424,22 +1443,23 @@ fn cascade_of_deletions(
         .live
         .menu_links
         .iter()
-        .map(|l| (l.id, l.tenant, l.path.as_str()))
+        .map(|l| (l.id, l.tenant, l.path.as_str(), l.page))
         .chain(
             snapshot
                 .menu_links
                 .iter()
                 .filter(|l| !menu_link_skipped(skipped, l.id))
-                .map(|l| (l.id, l.tenant, l.path.as_str())),
+                .map(|l| (l.id, l.tenant, l.path.as_str(), l.page)),
         )
-        .filter(|(_, tenant, path)| {
-            points_at_deleted(path)
-                || through_alias(path)
+        .filter(|(_, tenant, path, page)| {
+            page_of(*page, path).is_some_and(|item| deleted.contains(&item))
+                || page.is_none()
+                    && through_alias(path)
                     && alias_paths.iter().any(|(alias_tenant, alias)| {
                         alias == path && same_site(*alias_tenant, *tenant)
                     })
         })
-        .map(|(id, _, _)| id)
+        .map(|(id, _, _, _)| id)
         .collect();
     (aliases.into_iter().map(|(id, _, _)| id).collect(), links)
 }
@@ -1879,6 +1899,7 @@ mod tests {
                 source: format!("/item/{staged}"),
             }],
             menu_links: vec![StagedMenuLink {
+                page: None,
                 tenant: None,
                 id: link_id,
                 path: "/about".into(),
@@ -2011,16 +2032,19 @@ mod tests {
                 }],
                 menu_links: vec![
                     LiveMenuLink {
+                        page: None,
                         tenant: None,
                         id: link_to_item,
                         path: source.clone(),
                     },
                     LiveMenuLink {
+                        page: None,
                         tenant: None,
                         id: link_to_alias,
                         path: "/doomed".into(),
                     },
                     LiveMenuLink {
+                        page: None,
                         tenant: None,
                         id: unrelated_link,
                         path: "/contact".into(),
@@ -2070,11 +2094,13 @@ mod tests {
                 }],
                 menu_links: vec![
                     LiveMenuLink {
+                        page: None,
                         tenant: site_a,
                         id: link_a,
                         path: "/about".into(),
                     },
                     LiveMenuLink {
+                        page: None,
                         tenant: site_b,
                         id: link_b,
                         path: "/about".into(),
@@ -2110,6 +2136,7 @@ mod tests {
                 source: format!("/item/{elsewhere}"),
             }],
             menu_links: vec![StagedMenuLink {
+                page: None,
                 tenant: None,
                 id: link_id,
                 path: "/held".into(),
@@ -2175,6 +2202,7 @@ mod tests {
                 source: format!("/item/{doomed}"),
             }],
             menu_links: vec![StagedMenuLink {
+                page: None,
                 tenant: None,
                 id: link_id,
                 path: "/x".into(),
@@ -2224,18 +2252,21 @@ mod tests {
             stage_id: stage(),
             menu_links: vec![
                 StagedMenuLink {
+                    page: None,
                     tenant: None,
                     id: parent,
                     path: format!("/item/{}", item(5)),
                     parent: None,
                 },
                 StagedMenuLink {
+                    page: None,
                     tenant: None,
                     id: child,
                     path: "/contact".into(),
                     parent: Some(parent),
                 },
                 StagedMenuLink {
+                    page: None,
                     tenant: None,
                     id: grandchild,
                     path: "/contact".into(),
@@ -2272,6 +2303,7 @@ mod tests {
     fn a_menu_link_whose_parent_will_not_be_on_live_is_held() {
         let id = |n: u128| Uuid::from_u128(2000 + n);
         let link = |n: u128, parent: Option<u128>| StagedMenuLink {
+            page: None,
             tenant: None,
             id: id(n),
             path: format!("/page-{n}"),
@@ -2318,6 +2350,7 @@ mod tests {
             source: format!("/item/{of}"),
         };
         let link = |n: u128, path: String| LiveMenuLink {
+            page: None,
             tenant: None,
             id: row(n),
             path,
@@ -2406,6 +2439,7 @@ mod tests {
                 items: vec![live_item_row(named, 5), live_item_row(other, 20)],
                 aliases: vec![spelled],
                 menu_links: vec![LiveMenuLink {
+                    page: None,
                     tenant: None,
                     id: link,
                     path: format!("/item/{named}"),
@@ -2454,6 +2488,7 @@ mod tests {
                 source: format!("/item/{missing}"),
             }],
             menu_links: vec![StagedMenuLink {
+                page: None,
                 tenant: None,
                 id: link,
                 path: format!("/item/{named}"),
@@ -2526,6 +2561,7 @@ mod tests {
                 source: format!("/item/{kept}"),
             }],
             menu_links: vec![StagedMenuLink {
+                page: None,
                 tenant: None,
                 id: Uuid::from_u128(2000),
                 path: "/x".into(),
@@ -2566,6 +2602,7 @@ mod tests {
             item: None,
         }];
         on_live.live.menu_links = vec![LiveMenuLink {
+            page: None,
             tenant: None,
             id: Uuid::from_u128(2500),
             path: "/x".into(),
@@ -2851,6 +2888,7 @@ mod tests {
                     tenant: None,
                 }],
                 menu_links: vec![LiveMenuLink {
+                    page: None,
                     id: l,
                     path: format!("/item/{x}"),
                     tenant: None,
@@ -2980,6 +3018,7 @@ mod tests {
             tenant: None,
         });
         let link = |n: u128, path: &str, parent: Option<u128>| StagedMenuLink {
+            page: None,
             id: Uuid::from_u128(n),
             path: path.into(),
             parent: parent.map(Uuid::from_u128),
@@ -3259,6 +3298,7 @@ mod tests {
         for (n, (path, parent)) in raw.staged_links.iter().enumerate() {
             let parent = parent.map(parent_link);
             snapshot.menu_links.push(StagedMenuLink {
+                page: None,
                 tenant: None,
                 id: Uuid::from_u128(2000 + n as u128),
                 path: path.clone(),
@@ -3267,6 +3307,7 @@ mod tests {
         }
         for (n, path) in raw.live_links.iter().enumerate() {
             snapshot.live.menu_links.push(LiveMenuLink {
+                page: None,
                 tenant: None,
                 id: Uuid::from_u128(2500 + n as u128),
                 path: path.clone(),

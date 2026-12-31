@@ -125,6 +125,8 @@ pub fn compare_revisions(
         .chain(to.keys())
         .map(String::as_str)
         .filter(|n| !definitions.iter().any(|d| d.field_name == *n))
+        // How the kernel keeps a menu link, which is no text of it.
+        .filter(|n| !crate::models::menu_link_store::OWN_KEYS.contains(n))
         .collect();
     undeclared.sort_unstable();
     undeclared.dedup();
