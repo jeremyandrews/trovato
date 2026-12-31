@@ -50,7 +50,7 @@ const KINDS: &[Kind] = &[Kind {
              the comment types of every site for a listing over all of them among them",
         ),
         (
-            "crates/kernel/migrations/20270102120351_comment_link_names.sql",
+            "crates/kernel/migrations/20270102131627_comment_link_names.sql",
             7,
             "the trigger on both tables: each row is held to its own site's names of links, and a \
              deleted copy to the shared row its site reads then",
