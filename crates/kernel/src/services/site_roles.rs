@@ -372,7 +372,7 @@ pub(crate) struct RoleAdded {
 /// A role of the site as a write on it reads it, its label as
 /// [`Role::name`].
 const ROLE_COLUMNS: &str = "id, machine_name, COALESCE(local_name, machine_name) AS name, \
-     created, is_admin, requires_second_factor, tenant_id";
+     created, is_admin, requires_second_factor, second_factor_by_default, tenant_id";
 
 /// [`create_role_in`], counting the grants it wrote. A role it makes is
 /// labelled `label`, or its name when that is `None`; a role the site has

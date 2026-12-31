@@ -1989,7 +1989,8 @@ impl DirectConfigStorage {
     async fn load_role(&self, id: &str) -> Result<Option<ConfigEntity>> {
         let uuid = id.parse::<Uuid>().context("invalid role UUID")?;
         let row = sqlx::query_as::<_, crate::models::Role>(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(uuid)
@@ -2225,7 +2226,8 @@ impl DirectConfigStorage {
 
     async fn list_roles(&self, _filter: Option<&ConfigFilter>) -> Result<Vec<ConfigEntity>> {
         let rows: Vec<crate::models::Role> = sqlx::query_as(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE tenant_id IS NULL ORDER BY name",
         )
         .fetch_all(&self.pool)

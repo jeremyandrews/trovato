@@ -181,6 +181,10 @@ pub struct RoleOutput {
     pub is_admin: Option<bool>,
     /// Whether whoever holds it must have a second factor to sign in.
     pub requires_second_factor: bool,
+    /// Whether somebody ticked that on by hand, rather than the role having
+    /// it by default (B676): only then does deleting it take a person.
+    #[serde(skip)]
+    pub requires_factor_by_hand: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -212,6 +216,7 @@ pub async fn list(state: &AppState) -> anyhow::Result<Vec<RoleOutput>> {
             }
             out.push(RoleOutput {
                 requires_second_factor: found.role.requires_factor(),
+                requires_factor_by_hand: found.role.requires_factor_by_hand(),
                 id: found.role.id,
                 machine_name: found.role.machine_name,
                 label: found.role.name,
@@ -225,6 +230,7 @@ pub async fn list(state: &AppState) -> anyhow::Result<Vec<RoleOutput>> {
     for role in state.roles().list().await? {
         out.push(RoleOutput {
             requires_second_factor: role.requires_factor(),
+            requires_factor_by_hand: role.requires_factor_by_hand(),
             id: role.id,
             members: state.roles().member_count(role.id).await?,
             permissions: state.roles().get_permissions(role.id).await?,
@@ -466,8 +472,9 @@ fn require_administrator(ctx: &ToolContext, is_admin: Option<bool>) -> Result<()
 /// off the protection that is there for a stolen credential, or hold people
 /// back whom nobody meant to.
 ///
-/// Deleting a role that requires one takes the requirement off too, so that is
-/// a person's as well.
+/// Deleting a role whose requirement somebody ticked by hand takes it off too,
+/// so that is a person's as well. A role that has it by default (B676) is
+/// deleted as any role was before the default existed.
 fn require_person(ctx: &ToolContext, changes_it: bool) -> Result<(), ToolError> {
     if changes_it
         && (ctx.principal.credential != Credential::Session
@@ -942,7 +949,7 @@ pub async fn deletable(
     if !authority.covers_role(&role, &permissions) {
         return Err(ToolError::forbidden(DELETE_NOT_COVERED));
     }
-    if role.requires_factor() && !may_set_factor(authority) {
+    if role.requires_factor_by_hand() && !may_set_factor(authority) {
         return Err(ToolError::forbidden(DELETE_REQUIRES_FACTOR));
     }
     Ok(role)
@@ -983,7 +990,7 @@ fn role_delete() -> Tool {
             let state = &ctx.state;
             let authority = Authority::of_context(&ctx.user);
             let role = deletable(state, &authority, input.id).await?;
-            require_person(&ctx, role.requires_factor())?;
+            require_person(&ctx, role.requires_factor_by_hand())?;
             // Counted before the delete, which takes the assignments with it.
             let members = members(state, role.id).await.map_err(internal)?;
             let deleted = as_caller(&ctx, async {
@@ -1017,7 +1024,7 @@ fn role_delete() -> Tool {
     .with_describe(|ctx: ToolContext, input: DeleteInput| async move {
         let authority = Authority::of_context(&ctx.user);
         let role = deletable(&ctx.state, &authority, input.id).await?;
-        require_person(&ctx, role.requires_factor())?;
+        require_person(&ctx, role.requires_factor_by_hand())?;
         let members = members(&ctx.state, role.id).await.map_err(internal)?;
         Ok(Description {
             summary: format!(

@@ -666,6 +666,13 @@ pub struct Role {
     /// "not required".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_second_factor: Option<bool>,
+    /// Whether that requirement came by default (B676): from the migration
+    /// that made it the default, or because the role was made with it, rather
+    /// than ticked by hand on a role that did not have it. Read where it is
+    /// selected, `false` where it is not. Never part of a config file.
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub second_factor_by_default: bool,
     /// The site a site's own role belongs to (hosted tenancy part 8), `None`
     /// for a network role. Never part of a config file: a site's role is the
     /// site's, not configuration.
@@ -683,7 +690,8 @@ impl Role {
         id: Uuid,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE id = $1 AND tenant_id IS NULL",
         )
         .bind(id)
@@ -700,7 +708,8 @@ impl Role {
         machine_name: &str,
     ) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE machine_name = $1 AND tenant_id IS NULL",
         )
         .bind(machine_name)
@@ -716,7 +725,8 @@ impl Role {
     /// role is referred to.
     pub async fn find_by_name(pool: &PgPool, name: &str) -> Result<Option<Self>> {
         let role = sqlx::query_as::<_, Role>(
-            "SELECT id, machine_name, name, created, is_admin, requires_second_factor FROM roles \
+            "SELECT id, machine_name, name, created, is_admin, requires_second_factor, \
+             second_factor_by_default FROM roles \
              WHERE name = $1 AND tenant_id IS NULL",
         )
         .bind(name)
@@ -779,6 +789,13 @@ impl Role {
     /// Whether the role requires a second factor.
     pub fn requires_factor(&self) -> bool {
         self.requires_second_factor.unwrap_or(false)
+    }
+
+    /// Whether the role requires a second factor that somebody ticked by hand,
+    /// not one it has by default (B676): what only a person at the role's form
+    /// may take away by deleting the role, as before the default existed.
+    pub fn requires_factor_by_hand(&self) -> bool {
+        self.requires_factor() && !self.second_factor_by_default
     }
 
     /// Set whether a network role requires a second factor of whoever holds

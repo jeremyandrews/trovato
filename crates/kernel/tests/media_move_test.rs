@@ -86,22 +86,24 @@ async fn before_the_move(label: &str, default_types: bool) -> ScratchDb {
     let db = ScratchDb::create(label).await;
     let pool = db.pool();
     previous_release().await.run(pool).await.unwrap();
-    // The fixture makes its site with today's code, which reads this column.
-    // The upgrade adds it again, which changes nothing.
-    let column = std::fs::read_dir(migrations_dir())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            p.to_string_lossy()
-                .ends_with("_role_requires_second_factor.sql")
-        })
-        .expect("the migration that adds the column");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(
-        std::fs::read_to_string(column).unwrap(),
-    ))
-    .execute(pool)
-    .await
-    .unwrap();
+    // The fixture makes its site with today's code, which reads and writes
+    // these columns. The upgrade adds them again, which changes nothing.
+    for suffix in [
+        "_role_requires_second_factor.sql",
+        "_second_factor_by_default.sql",
+    ] {
+        let column = std::fs::read_dir(migrations_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(suffix))
+            .expect("the migration that adds the column");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(
+            std::fs::read_to_string(column).unwrap(),
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
     // The type as `tap_item_info` declared it and the registry stored it.
     item_type(
         pool,
