@@ -1176,10 +1176,11 @@ impl GatherService {
         field: &str,
         access: &FacetAccess,
     ) -> Option<(Option<Uuid>, String)> {
-        access.shareable().then(|| {
+        let (rows, shareable) = access.rows_by([field.strip_prefix("fields.").unwrap_or(field)]);
+        shareable.then(|| {
             (
                 crate::tenant_scope::tenant(),
-                format!("{what}::{item_type}::{field}::{}", access.rows()),
+                format!("{what}::{item_type}::{field}::{rows}"),
             )
         })
     }
@@ -1246,7 +1247,7 @@ impl GatherService {
 
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let indexed = self.field_served(item_type, jsonb_key, FieldKind::Text);
-        let rows = access.rows();
+        let (rows, _) = access.rows_by([jsonb_key]);
         let sql = if indexed {
             // A walk down the field's index, one step per distinct value: each
             // step finds the next value above the last that an item the viewer
@@ -1387,7 +1388,7 @@ impl GatherService {
         // are then the expressions the fields' indexes cover.
         let reader = self.item_reader(item_type, jsonb_key, FieldKind::Text);
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
-        let rows = access.rows();
+        let (rows, _) = access.rows_by(Self::facet_fields(jsonb_key, &eq_scope, &tag_scope));
 
         // With the field indexed and its whole option list known (no
         // more values than the cap), ask once per option whether any item in scope
@@ -1439,6 +1440,18 @@ impl GatherService {
             .await
             .context("failed to fetch faceted distinct values")?;
         Ok(Arc::new(Self::option_values(values)))
+    }
+
+    /// Every field a faceted option list reads: its `source`, and those its scope
+    /// narrows it by.
+    fn facet_fields<'a>(
+        source: &'a str,
+        eq_scope: &'a [(String, String)],
+        tag_scope: &'a [(String, Vec<String>)],
+    ) -> impl Iterator<Item = &'a str> {
+        let scoped = eq_scope.iter().map(|(key, _)| key.as_str());
+        let tagged = tag_scope.iter().map(|(key, _)| key.as_str());
+        std::iter::once(source).chain(scoped).chain(tagged)
     }
 
     /// The `AND …` conditions of a facet's scope, and the values bound to
@@ -1546,7 +1559,7 @@ impl GatherService {
         }
 
         let (scope, binds) = self.facet_scope_sql(item_type, &eq_scope, &tag_scope);
-        let rows = access.rows();
+        let (rows, _) = access.rows_by(Self::facet_fields(jsonb_key, &eq_scope, &tag_scope));
         let of_type = if item_type.is_empty() {
             "TRUE".to_string()
         } else {
@@ -2384,6 +2397,7 @@ impl GatherService {
                     items,
                     &viewer,
                     &mut rows,
+                    builder.definition().network_wide,
                     is_star,
                     &field_map,
                     &whole_fields_keys,
@@ -3147,6 +3161,13 @@ impl GatherService {
                     .map(|items| items.access_field_declarations())
                     .unwrap_or_default(),
             );
+        let builder = match self.item_access.get() {
+            Some(items) if builder.reads_a_profiles_fields() => {
+                let shown = items.shown_profile_fields(viewer).await;
+                builder.with_shown_profile_fields(shown.unwrap_or_default())
+            }
+            _ => builder,
+        };
         Ok((builder, tag_fields))
     }
 
@@ -3305,6 +3326,7 @@ impl GatherService {
             items,
             viewer,
             &mut visible,
+            builder.definition().network_wide,
             is_star,
             field_map,
             whole_fields_keys,
@@ -3483,6 +3505,7 @@ impl GatherService {
                 items,
                 viewer,
                 &mut visible,
+                builder.definition().network_wide,
                 is_star,
                 field_map,
                 whole_fields_keys,
@@ -3656,7 +3679,8 @@ impl GatherService {
     /// object. For explicit-field gathers, each row is rebuilt to only its
     /// originally-requested output keys minus denied dynamic fields. A
     /// projection of the whole `fields` column is filtered like `item.*`: its
-    /// nested object loses the denied keys.
+    /// nested object loses the denied keys. `every_site` says the rows may be of
+    /// other sites than the request's ([`QueryDefinition::network_wide`]).
     #[allow(clippy::too_many_arguments)] // Threaded query state; a struct would only obscure it.
     async fn apply_field_filtering(
         &self,
@@ -3664,6 +3688,7 @@ impl GatherService {
         items: &ItemService,
         viewer: &UserContext,
         page: &mut access::ItemRows,
+        every_site: bool,
         is_star: bool,
         field_map: &[(String, String)],
         whole_fields_keys: &[String],
@@ -3689,7 +3714,7 @@ impl GatherService {
             .items
             .iter()
             .map(|item| (item.id, item.item_type.as_str(), item.author_id));
-        let profiles = ItemService::profile_rows(&mut *db, rows, viewer).await;
+        let profiles = ItemService::profile_rows(&mut *db, rows, viewer, every_site).await;
         // A `false` decision means "drop this field".
         let decisions = items
             .field_access_decisions_page_on(db, viewer, &asked, "view", &profiles)

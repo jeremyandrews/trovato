@@ -196,9 +196,26 @@ pub enum AddFieldError {
         category: String,
     },
 
+    /// The type does not take such a field, or not this change of one.
+    #[error("{problem}")]
+    Refused {
+        /// Why, as the form shows it.
+        problem: String,
+    },
+
     /// Loading the content type, or writing the new field list, failed.
     #[error(transparent)]
-    Other(#[from] anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for AddFieldError {
+    fn from(e: anyhow::Error) -> Self {
+        match e.downcast::<CreateContentTypeError>() {
+            Ok(CreateContentTypeError::InvalidRules { problem }) => Self::Refused { problem },
+            Ok(other) => Self::Other(other.into()),
+            Err(e) => Self::Other(e),
+        }
+    }
 }
 
 /// Why a content type could not be created.
@@ -1032,6 +1049,23 @@ impl ContentTypeRegistry {
             })
             .map(|f| f.field_name)
             .collect())
+    }
+
+    /// The fields of the site's profile type whose visibility opens them to `viewer` in
+    /// somebody else's profile, read as [`Self::limited_fields`] reads the limits: from
+    /// the loaded definition, without counting a lookup.
+    pub(crate) async fn open_profile_fields(
+        &self,
+        viewer: &crate::tap::UserContext,
+    ) -> Result<HashSet<String>> {
+        let name = crate::content::kind::PROFILE_TYPE;
+        let def = match self.cached(name) {
+            Some(cached) => Some(cached),
+            None => self.get_or_load(name).await?,
+        };
+        Ok(def.map_or_else(HashSet::new, |def| {
+            crate::content::profile_kind::open_to(&def.fields, viewer)
+        }))
     }
 
     /// Get a content type by machine name with DB fallback on cache miss.

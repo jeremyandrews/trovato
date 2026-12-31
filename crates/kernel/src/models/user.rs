@@ -126,7 +126,7 @@ pub struct CreateUser {
 }
 
 /// Input for updating a user.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 pub struct UpdateUser {
     pub name: Option<String>,
     pub mail: Option<String>,

@@ -83,6 +83,17 @@ const PLAIN_ITEM_COLUMNS: [&str; 21] = [
 /// gather that names it. `item.*` does not bring it.
 const LAST_ACTIVITY: &str = "last_activity";
 
+/// What of the base item, beside [`PLAIN_ITEM_COLUMNS`], chooses or orders the rows of
+/// a gather ([`GatherQueryBuilder::steered_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SteeredBy {
+    /// These fields, each by its name: none, for a gather by plain columns.
+    Fields(std::collections::BTreeSet<String>),
+    /// Something that may hold what any field does: a search, a ranking, a column made
+    /// of the fields, a plugin's own operator.
+    Anything,
+}
+
 /// Query builder for Gather queries.
 pub struct GatherQueryBuilder {
     definition: QueryDefinition,
@@ -142,6 +153,10 @@ pub struct GatherQueryBuilder {
     /// The viewer's site rule, when the predicate must be exact
     /// ([`Self::with_site_rule`]).
     site_rule: Option<crate::access::sql::SiteRule>,
+
+    /// The fields of somebody else's profile the viewer is shown
+    /// ([`Self::with_shown_profile_fields`]).
+    shown_profile_fields: std::collections::HashSet<String>,
 }
 
 impl GatherQueryBuilder {
@@ -168,6 +183,7 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
+            shown_profile_fields: Default::default(),
         }
     }
 
@@ -192,6 +208,7 @@ impl GatherQueryBuilder {
             group_predicate: None,
             access_fields: std::collections::BTreeMap::new(),
             site_rule: None,
+            shown_profile_fields: Default::default(),
         }
     }
 
@@ -243,6 +260,18 @@ impl GatherQueryBuilder {
     /// access scan (B507).
     pub(crate) fn with_site_rule(mut self, rule: Option<crate::access::sql::SiteRule>) -> Self {
         self.site_rule = rule;
+        self
+    }
+
+    /// Set the fields the viewer is shown in a profile of the request's site that is not
+    /// their own (`ItemService::shown_profile_fields`), for a gather that lists profiles
+    /// and is steered by a field ([`Self::reads_a_profiles_fields`]). Without it such a
+    /// gather lists nobody else's.
+    pub(crate) fn with_shown_profile_fields(
+        mut self,
+        shown: std::collections::HashSet<String>,
+    ) -> Self {
+        self.shown_profile_fields = shown;
         self
     }
 
@@ -753,55 +782,103 @@ impl GatherQueryBuilder {
         self.add_profile_field_rule(query);
     }
 
-    /// Leave out the profiles whose fields the viewer is not shown, and the
-    /// translations of them, when the gather lists either and chooses or orders
-    /// its rows by a field: which rows match, their order and their number would
-    /// tell what the field holds. Every other row is filtered as before.
+    /// Leave out the profiles of which the viewer is not shown a field the gather
+    /// chooses or orders its rows by, and the translations of them, when it lists
+    /// either: which rows match, their order and their number would tell what the
+    /// field holds. Every other row is filtered as before.
     fn add_profile_field_rule(&self, query: &mut SelectStatement) {
+        use crate::content::profile_kind::{shown_fields, shown_open_fields};
         let lists = super::access::ListedKinds::of(&self.definition);
-        if (lists.profiles || lists.translations)
-            && self.steers_by_a_field()
-            && let Some(rule) = crate::content::profile_kind::shown_fields(self.viewer.as_ref())
-        {
+        if !(lists.profiles || lists.translations) {
+            return;
+        }
+        let rule = match self.steered_by() {
+            SteeredBy::Fields(names) if names.is_empty() => None,
+            SteeredBy::Fields(names)
+                if names.iter().all(|n| self.shown_profile_fields.contains(n)) =>
+            {
+                shown_open_fields(self.viewer.as_ref())
+            }
+            _ => shown_fields(self.viewer.as_ref()),
+        };
+        if let Some(rule) = rule {
             query.and_where(rule);
         }
     }
 
-    /// Whether a filter, a sort or a relationship reads the base item for
-    /// anything but the columns everybody who may open an item is shown
-    /// ([`PLAIN_ITEM_COLUMNS`]). A name that is not known counts, and so does
-    /// every operator that is not a comparison of a column: the tag, search and
-    /// plugin operators read a field, or what was made of the fields, whatever
-    /// name the filter gives, and so does the list a ranked filter became.
-    fn steers_by_a_field(&self) -> bool {
+    /// Whether the gather lists profiles or translations and chooses or orders them by a
+    /// field, so that which fields the viewer is shown matters to its rows.
+    pub(crate) fn reads_a_profiles_fields(&self) -> bool {
+        let lists = super::access::ListedKinds::of(&self.definition);
+        self.is_item_table()
+            && (lists.profiles || lists.translations)
+            && matches!(self.steered_by(), SteeredBy::Fields(names) if !names.is_empty())
+    }
+
+    /// What of the base item a filter, a sort or a relationship reads, but for the
+    /// columns everybody who may open an item is shown ([`PLAIN_ITEM_COLUMNS`]).
+    ///
+    /// Only what is certain to read one field is named as that field: a comparison or an
+    /// order of `fields.X`, and a tag operator, which reads the field of its name with
+    /// `fields.` before it or not. A name that is not known may hold anything, and so may
+    /// what the search and plugin operators read, whatever name the filter gives, and the
+    /// list a ranked filter became.
+    fn steered_by(&self) -> SteeredBy {
         let def = &self.definition;
         let on_base = |alias: Option<&str>| {
             alias.is_none_or(|a| !def.relationships.iter().any(|rel| rel.name == a))
         };
-        let reads = |name: &str| !PLAIN_ITEM_COLUMNS.contains(&name);
-        let filters = def.all_filters().into_iter().any(|f| {
-            on_base(f.table_alias.as_deref())
-                && !matches!(
-                    f.operator,
-                    FilterOperator::Exists | FilterOperator::NotExists
-                )
-                && (!f.operator.is_column_comparison() || reads(&f.field))
-                // One that is not answered is not in the statement.
-                && self.build_scoped_condition(f, None).is_some()
-        });
-        filters
-            || def.relevance_order.is_some()
-            || def
-                .sorts
-                .iter()
-                .any(|s| on_base(s.table_alias.as_deref()) && reads(&s.field))
-            || def.relationships.iter().any(|rel| {
-                (on_base(rel.local_table.as_deref()) && reads(&rel.local_field))
-                    || rel.conditions.iter().any(|c| {
-                        c.table_alias.as_deref().is_some_and(|a| on_base(Some(a)))
-                            && reads(&c.field)
-                    })
+        let governing = |path: &str| super::access::governing_field(path).to_string();
+        let column = |name: &str| match name.strip_prefix("fields.") {
+            _ if PLAIN_ITEM_COLUMNS.contains(&name) => None,
+            Some(path) => Some(Some(governing(path))),
+            None => Some(None),
+        };
+        // The field of each read, `None` in it for one that may be of any.
+        let filters = def
+            .all_filters()
+            .into_iter()
+            .filter(|f| {
+                on_base(f.table_alias.as_deref())
+                    && !matches!(
+                        f.operator,
+                        FilterOperator::Exists | FilterOperator::NotExists
+                    )
             })
+            .filter_map(|f| {
+                let read = match f.operator {
+                    FilterOperator::HasTag
+                    | FilterOperator::HasAnyTag
+                    | FilterOperator::HasAllTags
+                    | FilterOperator::HasTagOrDescendants => {
+                        let path = f.field.strip_prefix("fields.").unwrap_or(&f.field);
+                        Some(Some(governing(path)))
+                    }
+                    _ if f.operator.is_column_comparison() => column(&f.field),
+                    _ => Some(None),
+                };
+                // One that is not answered is not in the statement.
+                read.filter(|_| self.build_scoped_condition(f, None).is_some())
+            });
+        let sorts = def
+            .sorts
+            .iter()
+            .filter(|s| on_base(s.table_alias.as_deref()))
+            .filter_map(|s| column(&s.field));
+        let joined = def.relationships.iter().flat_map(|rel| {
+            let local = on_base(rel.local_table.as_deref())
+                .then(|| column(&rel.local_field))
+                .flatten();
+            let conditions = rel
+                .conditions
+                .iter()
+                .filter(|c| c.table_alias.as_deref().is_some_and(|a| on_base(Some(a))))
+                .filter_map(|c| column(&c.field));
+            local.into_iter().chain(conditions)
+        });
+        let ranked = def.relevance_order.is_some().then_some(None);
+        let read: Option<_> = filters.chain(sorts).chain(joined).chain(ranked).collect();
+        read.map_or(SteeredBy::Anything, SteeredBy::Fields)
     }
 
     /// Returns `true` when the base table is `"item"` — the only table

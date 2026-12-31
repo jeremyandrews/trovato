@@ -270,6 +270,7 @@ impl GatherService {
             items,
             &plan.viewer,
             &mut kept,
+            plan.builder.definition().network_wide,
             plan.is_star,
             &plan.field_map,
             &plan.whole_fields_keys,

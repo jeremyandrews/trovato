@@ -43,6 +43,21 @@
 //! would wait for that transaction, which waits for the plugin: the save is refused
 //! instead (`AccountHeld`).
 //!
+//! The form of an account holds its profile too, and saves both in one transaction:
+//! it holds the account as its own update does from the start, writes it, and then
+//! the profile (`AccountWrite`).
+//!
+//! # Who sees a field
+//!
+//! Each field of the type says by its setting `visibility` who is shown it besides the
+//! person and who administers accounts ([`Visibility`]). A field that does not say is
+//! private. The kernel's own fields always are. One function applies it,
+//! `ItemService::field_access_decisions_on`, before any limit of the site's and before
+//! any plugin is asked, so either can only take away. A gather that chooses or orders
+//! profiles by a field asks the same thing before it runs
+//! (`ItemService::shown_profile_fields`). Each site has its own profile type, so the
+//! row's site decides: a read that crosses sites shows no field of a profile of another.
+//!
 //! # Not content
 //!
 //! No form, tool, plugin or import makes, clones or deletes a profile
@@ -112,10 +127,82 @@ pub(crate) fn no_joined_profile(table: &str, alias: &str) -> Option<SimpleExpr> 
     }
 }
 
+/// The setting of a field of the profile type that says who sees it.
+pub const VISIBILITY: &str = "visibility";
+
+/// Who is shown a field of somebody else's profile, of those who may read the profile
+/// at all: the field's [`VISIBILITY`] setting. The person it is of and who administers
+/// accounts see every field ([`shows_fields_to`]).
+///
+/// This is the one place that decides it. Every read asks for a field through
+/// `ItemService::field_access_decisions_on`, and a gather chooses and orders its rows by
+/// a field only where [`shown_fields`] lets it, both by this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    /// Everybody who may read the profile.
+    Public,
+    /// Everybody of them who is signed in.
+    Members,
+    /// Nobody else.
+    Private,
+}
+
+impl Visibility {
+    /// Each, the most open first.
+    pub const ALL: [Self; 3] = [Self::Public, Self::Members, Self::Private];
+
+    /// The word the setting holds.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Members => "members",
+            Self::Private => "private",
+        }
+    }
+
+    /// The visibility `word` names.
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == word)
+    }
+
+    /// What a field's `settings` say: private when they say nothing, or what the kernel
+    /// does not know.
+    pub fn of(settings: &serde_json::Value) -> Self {
+        settings
+            .get(VISIBILITY)
+            .and_then(serde_json::Value::as_str)
+            .and_then(Self::parse)
+            .unwrap_or(Self::Private)
+    }
+
+    /// Whether `viewer`, who is not the person it is of, is shown the field.
+    fn shows(self, viewer: &UserContext) -> bool {
+        match self {
+            Self::Public => true,
+            Self::Members => viewer.authenticated && !viewer.is_background(),
+            Self::Private => false,
+        }
+    }
+}
+
+/// The fields of the profile type, given as its `definitions`, whose visibility opens
+/// them to `viewer` in somebody else's profile.
+pub(crate) fn open_to(
+    definitions: &[trovato_sdk::types::FieldDefinition],
+    viewer: &UserContext,
+) -> std::collections::HashSet<String> {
+    definitions
+        .iter()
+        .filter(|field| Visibility::of(&field.settings).shows(viewer))
+        .map(|field| field.field_name.clone())
+        .collect()
+}
+
 /// The rows of `item` whose fields `viewer` may be shown, as far as profiles go:
 /// no profile of another person, nor a translation of one. `None` when `viewer`
 /// is shown every profile's fields ([`shows_fields_to`]). For a statement whose
-/// rows, their order or their number say something of a field.
+/// rows, their order or their number say something of a field that is not open to
+/// them: see [`shown_open_fields`].
 pub(crate) fn shown_fields(viewer: Option<&UserContext>) -> Option<SimpleExpr> {
     if viewer.is_some_and(|v| shows_fields_to(PROFILE_TYPE, v, false)) {
         return None;
@@ -135,6 +222,14 @@ pub(crate) fn shown_fields(viewer: Option<&UserContext>) -> Option<SimpleExpr> {
     Some(profile.and(translation))
 }
 
+/// [`shown_fields`], for a statement that reads fields open to `viewer` alone: the
+/// profiles of the request's site besides, whose type was asked. A gather of every site
+/// lists others, each with a type of its own, and none of them is read by this one.
+pub(crate) fn shown_open_fields(viewer: Option<&UserContext>) -> Option<SimpleExpr> {
+    let here = column("item", "tenant_id").eq(crate::tenant_scope::write_tenant());
+    shown_fields(viewer).map(|rule| rule.or(here))
+}
+
 /// The fields the kernel made the profile type with: how an account is told of
 /// things.
 const NOTIFICATION_FIELDS: [&str; 6] = [
@@ -145,6 +240,40 @@ const NOTIFICATION_FIELDS: [&str; 6] = [
     "quiet_hours_start",
     "quiet_hours_end",
 ];
+
+/// Whether the field `name` of a profile is something the person says: any but the
+/// kernel's own, which say how an account is told of things. Those are set on the form
+/// (`/user/profile`) and are on no page.
+pub(crate) fn is_told_on_a_page(name: &str) -> bool {
+    !NOTIFICATION_FIELDS.contains(&name)
+}
+
+/// What `/user/profile` names its own elements, for the account and for the form: no
+/// field of a profile can have one of these names there, nor start with `_`.
+const FORM_NAMES: [&str; 11] = [
+    "name",
+    "mail",
+    "display_name",
+    "timezone",
+    "data_retention_days",
+    "current_password",
+    "op",
+    "title",
+    "status",
+    "log",
+    "fields",
+];
+
+/// Whether `name` is one the form of a profile keeps for its own elements.
+pub(crate) fn is_the_forms_own(name: &str) -> bool {
+    FORM_NAMES.contains(&name) || name.starts_with('_')
+}
+
+/// Whether the field `name` stands for yes until the person says otherwise, as a new
+/// profile has it: two of the ways a person is told of things.
+pub(crate) fn is_yes_until_told(name: &str) -> bool {
+    ["notify_email", "notify_site"].contains(&name)
+}
 
 /// How often a digest can be sent: the choices of `digest_frequency`.
 const DIGESTS: [&str; 4] = ["immediately", "daily", "weekly", "never"];
@@ -195,6 +324,29 @@ pub(crate) fn refuse_changing_own_fields(
     let of = |fields: &[serde_json::Value], name: &str| {
         fields.iter().find(|f| f["field_name"] == name).cloned()
     };
+    for field in &incoming {
+        let name = field["field_name"].as_str().unwrap_or_default();
+        let settings = &field["settings"];
+        let said = settings.get(VISIBILITY);
+        let known = said.is_none_or(|v| v.as_str().and_then(Visibility::parse).is_some());
+        // One that is stored already is private, and in the way of no other change.
+        let as_stored = || of(&stored, name).is_some_and(|f| f["settings"].get(VISIBILITY) == said);
+        if !known && !as_stored() {
+            anyhow::bail!(
+                "field '{name}' of the item type '{PROFILE_TYPE}' has the {VISIBILITY} {}, which is \
+                 none of public, members and private",
+                settings[VISIBILITY]
+            );
+        }
+        // One it has already stays, though the form leaves it out: only a new one is
+        // refused.
+        if of(&stored, name).is_none() && is_the_forms_own(name) {
+            anyhow::bail!(
+                "a field of the item type '{PROFILE_TYPE}' cannot be named '{name}': the form a \
+                 profile is edited on has one of that name for the account"
+            );
+        }
+    }
     for name in NOTIFICATION_FIELDS {
         let Some(held) = of(&stored, name) else {
             continue;
@@ -202,14 +354,13 @@ pub(crate) fn refuse_changing_own_fields(
         let kept = of(&incoming, name).is_some_and(|now| {
             now["field_type"] == held["field_type"]
                 && now["cardinality"].as_i64().unwrap_or(1) == 1
-                && now["settings"]["visibility"] == held["settings"]["visibility"]
+                && Visibility::of(&now["settings"]) == Visibility::of(&held["settings"])
                 && holds_to(name, &now["settings"])
         });
         if !kept {
             anyhow::bail!(
-                "field '{name}' of the item type '{PROFILE_TYPE}' is the kernel's own: a file can \
-                 add fields beside it, and cannot drop it, change its type, let it hold more or \
-                 change who sees it"
+                "field '{name}' of the item type '{PROFILE_TYPE}' is the kernel's own: it \
+                 cannot be dropped, made another type, made to hold more or shown to more people"
             );
         }
     }
@@ -265,6 +416,24 @@ pub async fn id_of<'e>(db: impl sqlx::PgExecutor<'e>, account: Uuid) -> Result<O
     .fetch_optional(db)
     .await
     .context("failed to read the account's profile")
+}
+
+/// Whether `account` is to be told of things by mail: unless its profile says not. One
+/// that never said, or has no profile, is.
+///
+/// # Errors
+///
+/// A failed read.
+pub(crate) async fn wants_mail(db: &PgPool, account: Uuid) -> Result<bool> {
+    let refused: bool = sqlx::query_scalar(AssertSqlSafe(crate::tenant_scope::scoped_sql(
+        "SELECT EXISTS (SELECT 1 FROM item WHERE author_id = $1 AND kind = 4 \
+         AND fields->'notify_email' = 'false'::jsonb /*TENANT*/)",
+    )))
+    .bind(account)
+    .fetch_one(db)
+    .await
+    .context("failed to read whether the account wants mail")?;
+    Ok(!refused)
 }
 
 /// The id of `account`'s profile, for its owner about to edit it: made now when
@@ -449,6 +618,13 @@ impl std::error::Error for AccountHeld {}
 /// [`AccountHeld`] when it waits longer than [`HOLD_WAIT`], or an account moves to
 /// another site meanwhile; a failed statement. The caller rolls back.
 pub(crate) async fn hold_accounts(conn: &mut PgConnection, accounts: &[Uuid]) -> Result<()> {
+    hold(conn, accounts, false).await
+}
+
+/// [`hold_accounts`]; with `to_change`, the accounts are held as their own update holds
+/// them, from the start: two saves that each held one to refer to it and then wrote it
+/// would wait for each other.
+async fn hold(conn: &mut PgConnection, accounts: &[Uuid], to_change: bool) -> Result<()> {
     let told = |e: sqlx::Error| match e.as_database_error().and_then(|d| d.code()) {
         // lock_not_available
         Some(code) if code == "55P03" => anyhow::Error::from(AccountHeld),
@@ -470,9 +646,11 @@ pub(crate) async fn hold_accounts(conn: &mut PgConnection, accounts: &[Uuid]) ->
     .fetch_all(&mut *conn)
     .await
     .map_err(told)?;
-    let on: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT tenant_id FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
-    )
+    let on: Vec<Uuid> = sqlx::query_scalar(if to_change {
+        "SELECT tenant_id FROM users WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+    } else {
+        "SELECT tenant_id FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE"
+    })
     .bind(accounts)
     .fetch_all(&mut *conn)
     .await
@@ -488,6 +666,60 @@ pub(crate) async fn hold_accounts(conn: &mut PgConnection, accounts: &[Uuid]) ->
     Ok(())
 }
 
+/// What a save of a profile writes of the account it is of, in the profile's own
+/// transaction and before the profile (`/user/profile` holds both in one form).
+pub struct AccountWrite<'a> {
+    /// What writes an account.
+    pub(crate) users: &'a crate::services::user::UserService,
+    /// The account.
+    pub(crate) id: Uuid,
+    /// What of it is written.
+    input: crate::models::UpdateUser,
+    /// Who saves.
+    pub(crate) actor: &'a UserContext,
+    written: parking_lot::Mutex<Option<crate::services::user::AccountUpdate>>,
+}
+
+impl<'a> AccountWrite<'a> {
+    /// A save by `actor` of `input` in the account `id`.
+    pub fn new(
+        users: &'a crate::services::user::UserService,
+        id: Uuid,
+        input: crate::models::UpdateUser,
+        actor: &'a UserContext,
+    ) -> Self {
+        Self {
+            users,
+            id,
+            input,
+            actor,
+            written: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Hold the account as [`hold_accounts`] does, and write it. A save that is made
+    /// again writes it again.
+    ///
+    /// # Errors
+    ///
+    /// As [`hold_accounts`], and [`AccountHeld`] when the account is gone.
+    pub(crate) async fn write_in(&self, conn: &mut PgConnection) -> Result<()> {
+        hold(conn, &[self.id], true).await?;
+        let written = self
+            .users
+            .update_in(conn, self.id, self.input.clone(), self.actor)
+            .await?
+            .ok_or(AccountHeld)?;
+        *self.written.lock() = Some(written);
+        Ok(())
+    }
+
+    /// What the last [`Self::write_in`] wrote, for whoever has committed it.
+    pub(crate) fn written(&self) -> Option<crate::services::user::AccountUpdate> {
+        self.written.lock().take()
+    }
+}
+
 /// Whether `item` is `viewer`'s own profile.
 pub(crate) fn is_own(item: &Item, viewer: &UserContext) -> bool {
     item.kind == PROFILE_CODE && viewer.authenticated && item.author_id == viewer.id
@@ -495,8 +727,8 @@ pub(crate) fn is_own(item: &Item, viewer: &UserContext) -> bool {
 
 /// Whether `viewer` may be shown every field of a profile of the type
 /// `item_type`: the person it is of (`own`), and who administers accounts.
-/// Anyone else who may view the profile is shown no field of it, until a field's
-/// own visibility says otherwise.
+/// Anyone else who may view the profile is shown the fields whose own [`Visibility`]
+/// opens them, and no other.
 pub(crate) fn shows_fields_to(item_type: &str, viewer: &UserContext, own: bool) -> bool {
     item_type != PROFILE_TYPE || own || viewer.is_admin() || viewer.can(ADMINISTER_USERS)
 }
@@ -532,6 +764,62 @@ mod tests {
             false
         ));
         assert!(shows_fields_to("page", &reader, false));
+    }
+
+    #[test]
+    fn a_visibility_opens_a_field_to_whom_it_names() {
+        let member = UserContext::authenticated(Uuid::now_v7(), Vec::new());
+        let visitor = UserContext::anonymous();
+        for (settings, to_visitor, to_member) in [
+            (json!({ "visibility": "public" }), true, true),
+            (json!({ "visibility": "members" }), false, true),
+            (json!({ "visibility": "private" }), false, false),
+            // What it does not say, or nobody knows, is private.
+            (json!({}), false, false),
+            (json!({ "visibility": "Public" }), false, false),
+            (json!({ "visibility": true }), false, false),
+            (json!({ "visibility": null }), false, false),
+            (Value::Null, false, false),
+        ] {
+            let visibility = Visibility::of(&settings);
+            let shown = [&visitor, &member].map(|v| visibility.shows(v));
+            assert_eq!(shown, [to_visitor, to_member], "{settings}");
+        }
+        for visibility in Visibility::ALL {
+            assert_eq!(Visibility::parse(visibility.as_str()), Some(visibility));
+        }
+    }
+
+    /// What a write of the type says of a field that people made: one of the three
+    /// words, or nothing, and a name the form of an account does not have.
+    #[test]
+    fn a_field_says_who_sees_it_in_a_word_the_kernel_knows() {
+        let type_with = |name: &str, settings: Value| {
+            json!({ "fields": [{ "field_name": name, "field_type": "TextLong",
+                "cardinality": 1, "settings": settings }] })
+        };
+        let none = json!({ "fields": [] });
+        let write = |name: &str, settings: Value| {
+            refuse_changing_own_fields(&none, &type_with(name, settings)).map_err(|e| e.to_string())
+        };
+        write("field_town", json!({})).expect("private");
+        write("field_town", json!({ "visibility": "members" })).expect("a word it knows");
+        for odd in [
+            json!("everybody"),
+            json!("Public"),
+            json!(null),
+            json!(true),
+        ] {
+            let refused = write("field_town", json!({ "visibility": odd })).unwrap_err();
+            assert!(refused.contains("'field_town'"), "{refused}");
+        }
+        for name in FORM_NAMES.into_iter().chain(["_token"]) {
+            let refused = write(name, json!({})).unwrap_err();
+            assert!(refused.contains(name), "{refused}");
+        }
+        // What is stored already is in the way of no other change, and opens nothing.
+        let odd = type_with("timezone", json!({ "visibility": "everybody" }));
+        refuse_changing_own_fields(&odd, &odd).expect("it was there");
     }
 
     #[test]

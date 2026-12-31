@@ -244,16 +244,45 @@ pub struct CreateItem {
 
 /// What a save holds before its item's row, because another writer takes the two
 /// in that order: the other way round, each would wait for the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeldFirst {
+#[derive(Clone, Copy)]
+pub(crate) enum HeldFirst<'a> {
     /// Nothing: the row is the first.
     Nothing,
     /// The menu of a menu link ([`crate::content::menu_tree`]).
     Menu,
     /// The account a profile is of: whoever deletes an account, or takes it over
     /// for a site, holds it and then its profile
-    /// ([`crate::content::profile_kind`]).
-    Account(Uuid),
+    /// ([`crate::content::profile_kind`]). With what the save writes of the account
+    /// itself, when it does.
+    Account(
+        Uuid,
+        Option<&'a crate::content::profile_kind::AccountWrite<'a>>,
+    ),
+}
+
+impl HeldFirst<'_> {
+    /// Take the account of a profile, or write it, and then the profile's language when
+    /// `addresses` says that its address changes; nothing for another item. `writer` is
+    /// who saves. The caller holds the menus.
+    async fn hold_account(
+        self,
+        tx: &mut sqlx::PgConnection,
+        writer: Uuid,
+        addresses: bool,
+    ) -> Result<()> {
+        use crate::content::profile_kind::{hold_accounts, hold_language};
+        let Self::Account(account, written) = self else {
+            return Ok(());
+        };
+        match written {
+            Some(written) => written.write_in(tx).await?,
+            None => hold_accounts(tx, &[account, writer]).await?,
+        }
+        if addresses {
+            hold_language(tx, account).await?;
+        }
+        Ok(())
+    }
 }
 
 /// The version of a moderated item a save was decided on: its row, and the
@@ -303,7 +332,7 @@ impl std::fmt::Display for RevisionChanged {
 impl std::error::Error for RevisionChanged {}
 
 /// Input for updating an item.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateItem {
     pub title: Option<String>,
     pub status: Option<i16>,
@@ -971,10 +1000,10 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         adoption: Option<crate::content::media::Adoption<'_>>,
         expected: Option<Uuid>,
-        first: HeldFirst,
+        first: HeldFirst<'_>,
     ) -> Result<Option<Self>> {
         let mut input = input;
-        let mut link = first == HeldFirst::Menu;
+        let mut link = matches!(first, HeldFirst::Menu);
         let mut sure = false;
         let (tx, found) = loop {
             let mut tx = pool.begin().await.context("failed to start transaction")?;
@@ -990,12 +1019,9 @@ impl Item {
             let held = alias
                 .hold_menus(&mut tx, id, input.stage_id.is_none(), sure)
                 .await?;
-            if let HeldFirst::Account(account) = first {
-                crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
-                if alias.addresses_change() {
-                    crate::content::profile_kind::hold_language(&mut tx, account).await?;
-                }
-            }
+            first
+                .hold_account(&mut tx, author_id, alias.addresses_change())
+                .await?;
             let written = Self::update_in(
                 &mut tx,
                 id,
@@ -1870,7 +1896,7 @@ impl Item {
         check: Option<&crate::content::item_checks::LockedCheck>,
         expected: Option<Uuid>,
         alias: &crate::content::item_alias::AliasWrite,
-        first: HeldFirst,
+        first: HeldFirst<'_>,
     ) -> Result<Uuid> {
         let revision_id = Uuid::now_v7();
         let mut sure = false;
@@ -1881,12 +1907,9 @@ impl Item {
                 .context("failed to start a forward revision")?;
             let held = alias.hold_menus(&mut tx, id, true, sure).await?;
             // After the menus, as whoever deletes the account takes them.
-            if let HeldFirst::Account(account) = first {
-                crate::content::profile_kind::hold_accounts(&mut tx, &[account, author_id]).await?;
-                if alias.addresses_change() {
-                    crate::content::profile_kind::hold_language(&mut tx, account).await?;
-                }
-            }
+            first
+                .hold_account(&mut tx, author_id, alias.addresses_change())
+                .await?;
             // Only an item the request's site can see takes a revision.
             let Some(row) = Self::lock_row(&mut tx, id).await? else {
                 anyhow::bail!("item not found: {id}");

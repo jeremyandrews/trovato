@@ -33,12 +33,42 @@ pub struct FacetAccess {
     rows: String,
     /// Whether an option list read under this rule may be cached.
     shareable: bool,
+    /// What else holds where profiles or translations are listed to a viewer who is not
+    /// shown every field of them.
+    profiles: Option<ProfileFacets>,
+}
+
+/// The rows of profiles, and of translations, an option may come from: by which fields
+/// the list reads, as the results of a gather do
+/// (`GatherQueryBuilder::add_profile_field_rule`).
+#[derive(Debug, Clone)]
+struct ProfileFacets {
+    /// The fields of somebody else's profile the viewer is shown.
+    shown: std::collections::HashSet<String>,
+    /// ` AND ...` for a list that reads these alone.
+    open: String,
+    /// ` AND ...` for any other.
+    closed: String,
 }
 
 impl FacetAccess {
-    /// The conditions an option query adds, each led by ` AND `.
-    pub(super) fn rows(&self) -> &str {
-        &self.rows
+    /// The conditions an option query that reads `fields`, by their paths below
+    /// `fields.`, adds, each led by ` AND `; and whether its list may be kept.
+    ///
+    /// One drawn from somebody else's profile is not: it would offer a value the person
+    /// changed, or one of an account that was blocked, until it ran out.
+    pub(super) fn rows_by<'a>(&self, fields: impl IntoIterator<Item = &'a str>) -> (String, bool) {
+        let Some(profiles) = &self.profiles else {
+            return (self.rows.clone(), self.shareable);
+        };
+        let mut fields = fields.into_iter().map(super::access::governing_field);
+        let open = fields.all(|name| profiles.shown.contains(name));
+        let rule = if open {
+            &profiles.open
+        } else {
+            &profiles.closed
+        };
+        (format!("{}{rule}", self.rows), self.shareable && !open)
     }
 
     /// This rule without the items of `types`: those on which a field an
@@ -122,6 +152,7 @@ impl GatherService {
             return Ok(FacetAccess {
                 rows: " AND FALSE".to_string(),
                 shareable: false,
+                profiles: None,
             });
         }
         let mut visibility = match self.item_service() {
@@ -225,13 +256,29 @@ impl GatherService {
         }
         rows.push_str(&format!(" AND ({rule})"));
         // An option is the value of a field: a profile gives its own only to
-        // who is shown its fields, and so do the translations of it.
-        if (lists.profiles || lists.translations)
-            && let Some(shown) = crate::content::profile_kind::shown_fields(Some(viewer))
-        {
-            rows.push_str(&format!(" AND ({})", crate::group::rules::render(shown)));
-        }
-        Ok(FacetAccess { rows, shareable })
+        // who is shown that field, and so do the translations of it.
+        let profiles = if lists.profiles || lists.translations {
+            use crate::content::profile_kind::{shown_fields, shown_open_fields};
+            let shown = match self.item_service() {
+                Some(items) => items.shown_profile_fields(viewer).await,
+                None => None,
+            };
+            let rule = |sql| format!(" AND ({})", crate::group::rules::render(sql));
+            shown_fields(Some(viewer))
+                .zip(shown_open_fields(Some(viewer)))
+                .map(|(closed, open)| ProfileFacets {
+                    shown: shown.unwrap_or_default(),
+                    open: rule(open),
+                    closed: rule(closed),
+                })
+        } else {
+            None
+        };
+        Ok(FacetAccess {
+            rows,
+            shareable,
+            profiles,
+        })
     }
 }
 
@@ -252,14 +299,16 @@ mod tests {
         let access = FacetAccess {
             rows: " AND TRUE".to_string(),
             shareable: true,
+            profiles: None,
         };
-        assert_eq!(access.without_types(&[]).rows(), " AND TRUE");
+        let rows = |access: FacetAccess| access.rows_by(["topic"]).0;
+        assert_eq!(rows(access.without_types(&[])), " AND TRUE");
         assert_eq!(
-            access.without_types(&["page", "post"]).rows(),
+            rows(access.without_types(&["page", "post"])),
             " AND TRUE AND item.type NOT IN ('page', 'post')"
         );
         assert_eq!(
-            access.without_types(&["page", "x' OR 'a"]).rows(),
+            rows(access.without_types(&["page", "x' OR 'a"])),
             " AND TRUE AND FALSE"
         );
     }
