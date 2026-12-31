@@ -936,6 +936,118 @@ fn feed_title(query: &GatherQuery) -> String {
         .unwrap_or_else(|| query.label.clone())
 }
 
+/// The gather as its feed fetches it. An item gather that lists its columns
+/// is fetched without them, as a page drawn through a lens fetches it
+/// (`crate::display::spread::fetched`): each entry is drawn from its whole
+/// item, its type, fields and text format, so it does not depend on which
+/// columns the gather lists (B664). Its includes go too, since no entry
+/// prints them. Filters, sorts, the size, the stage and item and field
+/// access are the gather's own. A gather over another table, over a record
+/// type, or with a summary clause (grouped, aggregated or distinct rows) is
+/// fetched as it is.
+fn entry_query(mut query: GatherQuery) -> GatherQuery {
+    if crate::display::spread::rows_are_items(&query)
+        && query.definition.record_type.is_none()
+        && !query.definition.fields.is_empty()
+    {
+        query.definition.fields.clear();
+        query.definition.includes.clear();
+    }
+    query
+}
+
+/// Elements a feed reader has no use for: what only works on the site
+/// (scripts, forms and their controls, inert templates) or styles the page
+/// around it. Removed from an entry's content with what they hold.
+const SITE_ONLY_ELEMENTS: &str =
+    "script, style, form, button, input, select, textarea, template, noscript, link, meta";
+
+/// An entry's HTML as a feed reader can use it, outside the site.
+///
+/// Every address in it (`href`, `src`, `poster`, each `srcset` candidate) is
+/// made absolute against the entry's own `link`, which is built from the
+/// site's address: `/files/a.png` and `#notes` mean the same in a reader as on
+/// the item page. Markup that only works on the site
+/// ([`SITE_ONLY_ELEMENTS`]), event handler attributes and `javascript:`
+/// links are removed, so nothing in the content runs or submits anything
+/// from a reader. The text format has already sanitized the content as the
+/// item page shows it; this changes nothing a visitor reads.
+///
+/// Content that cannot be rewritten (lol_html refuses it) is dropped rather
+/// than sent with its relative addresses: the entry keeps its summary.
+fn for_reader(html: &str, link: &str) -> Option<String> {
+    use lol_html::{RewriteStrSettings, element, rewrite_str};
+
+    let base = url::Url::parse(link).ok()?;
+    let absolute = |value: &str| -> Option<String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        base.join(value).ok().map(String::from)
+    };
+    let srcset = |value: &str| -> String {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty())
+            .map(|candidate| {
+                let (address, descriptor) = candidate
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((candidate, ""));
+                let address = absolute(address).unwrap_or_else(|| address.to_string());
+                match descriptor.trim() {
+                    "" => address,
+                    descriptor => format!("{address} {descriptor}"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![
+                element!(SITE_ONLY_ELEMENTS, |el| {
+                    el.remove();
+                    Ok(())
+                }),
+                element!("*", |el| {
+                    let handlers: Vec<String> = el
+                        .attributes()
+                        .iter()
+                        .map(|a| a.name())
+                        .filter(|name| name.starts_with("on"))
+                        .collect();
+                    for name in handlers {
+                        el.remove_attribute(&name);
+                    }
+                    for name in ["href", "src", "poster"] {
+                        let Some(value) = el.get_attribute(name) else {
+                            continue;
+                        };
+                        if value
+                            .trim()
+                            .get(..11)
+                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+                        {
+                            el.remove_attribute(name);
+                        } else if let Some(address) = absolute(&value) {
+                            el.set_attribute(name, &address)?;
+                        }
+                    }
+                    if let Some(value) = el.get_attribute("srcset") {
+                        el.set_attribute("srcset", &srcset(&value))?;
+                    }
+                    Ok(())
+                }),
+            ],
+            ..RewriteStrSettings::default()
+        },
+    )
+    .ok()
+}
+
 /// Execute the query as this viewer and render the result as RSS or Atom.
 ///
 /// `segments` are the request's path arguments, empty for a feed that takes
@@ -983,10 +1095,17 @@ async fn serve_feed(
         format!("public, max-age={ANONYMOUS_MAX_AGE_SECS}")
     };
 
+    let Some(stored) = state.gather().get_query(&config.query_id) else {
+        tracing::error!(query_id = %config.query_id, "the feed's gather query is gone");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to build feed").into_response();
+    };
+    // The gather's own item type, for rows that do not carry theirs: what
+    // the `feed` lens is resolved for, and what its version is read for.
+    let item_type = stored.definition.item_type.clone();
     let params = ExecuteParams::new(1, LIVE_STAGE_ID.to_string(), url_args);
-    let mut result = match crate::routes::gather::execute_query_only(
+    let mut result = match crate::routes::gather::execute_gather_only(
         &state,
-        &config.query_id,
+        entry_query(stored),
         params,
         None,
         viewer.clone(),
@@ -1056,12 +1175,6 @@ async fn serve_feed(
     // the document, so an alias write that changes it must change the ETag
     // and, through `home_path_changed`, `Last-Modified`.
     let (home_path, home_path_changed) = resolve_home_path(&state, config, &filled).await;
-    // The gather's own item type, for rows that do not carry theirs: what
-    // the `feed` lens is resolved for, and what its version is read for.
-    let item_type = state
-        .gather()
-        .get_query(&config.query_id)
-        .and_then(|query| query.definition.item_type);
     let validators = Validators::compute(
         config,
         format,
@@ -1365,13 +1478,18 @@ impl Entry {
             .iter()
             .filter_map(|id| terms.get(id).cloned())
             .collect();
+        // Read outside the site: its addresses absolute, against the entry's
+        // own link, and nothing in it that only works on the site.
+        let content_html = text
+            .content_html
+            .and_then(|html| for_reader(&html, &link));
 
         Entry {
             id,
             title,
             link,
             summary: text.summary,
-            content_html: text.content_html,
+            content_html,
             published: created,
             updated,
             author: item_meta.and_then(|m| m.author.clone()),
@@ -2829,5 +2947,103 @@ mod tests {
             feed.paths.push("/blog/tag/{user}/feed.xml".to_string());
         }
         let _router = build_feed_router(&[q]);
+    }
+
+    /// B664: a full entry is read outside the site, so every address in it
+    /// is absolute, against the entry's own link, and nothing that only
+    /// works on the site is left.
+    #[test]
+    fn content_is_made_for_a_reader() {
+        let link = "https://example.org/blog/a-post";
+        let html = concat!(
+            "<p><a href=\"/about\">About</a> <a href=\"#notes\">Notes</a> ",
+            "<a href=\"other\">Other</a> <a href=\"https://elsewhere.test/x\">Away</a> ",
+            "<a href=\"mailto:a@example.org\">Mail</a> <a href=\"javascript:alert(1)\">Bad</a></p>",
+            "<img src=\"/files/a.png\" srcset=\"/files/a.png 1x, /files/a@2x.png 2x\" alt=\"A\" onerror=\"alert(1)\">",
+            "<video src=\"/files/v.mp4\" poster=\"/files/v.jpg\"></video>",
+            "<pre><code>let x = 1;</code></pre><button class=\"copy\">Copy</button>",
+            "<script>alert(1)</script><form action=\"/vote\"><input name=\"q\"></form>",
+            "<p>Text with ]]&gt; inside.</p>",
+        );
+        let read = for_reader(html, link).expect("rewritten");
+        for wanted in [
+            "href=\"https://example.org/about\"",
+            "href=\"https://example.org/blog/a-post#notes\"",
+            "href=\"https://example.org/blog/other\"",
+            "href=\"https://elsewhere.test/x\"",
+            "href=\"mailto:a@example.org\"",
+            "src=\"https://example.org/files/a.png\"",
+            "srcset=\"https://example.org/files/a.png 1x, https://example.org/files/a@2x.png 2x\"",
+            "src=\"https://example.org/files/v.mp4\"",
+            "poster=\"https://example.org/files/v.jpg\"",
+            "<pre><code>let x = 1;</code></pre>",
+            "<p>Text with ]]&gt; inside.</p>",
+            ">Bad</a>",
+        ] {
+            assert!(read.contains(wanted), "{wanted} in {read}");
+        }
+        for unwanted in [
+            "javascript:",
+            "onerror",
+            "<script",
+            "alert(1)",
+            "<form",
+            "<input",
+            "<button",
+            "Copy",
+            "=\"/",
+            "=\"#",
+        ] {
+            assert!(!read.contains(unwanted), "{unwanted} in {read}");
+        }
+    }
+
+    /// B664: an item gather is fetched for its feed without the columns it
+    /// lists, so each entry is drawn from its whole item; every other gather
+    /// is fetched as it is.
+    #[test]
+    fn a_feed_fetches_whole_items_whatever_columns_its_gather_lists() {
+        let gather = |definition: serde_json::Value| -> GatherQuery {
+            serde_json::from_value(serde_json::json!({
+                "query_id": "q",
+                "label": "Q",
+                "definition": definition,
+                "display": {},
+                "plugin": "core"
+            }))
+            .unwrap()
+        };
+        let listed = serde_json::json!([{ "field_name": "id" }, { "field_name": "title" }]);
+        let fetched = entry_query(gather(serde_json::json!({
+            "base_table": "item",
+            "fields": listed,
+            "filters": [{ "field": "status", "operator": "equals", "value": 1 }],
+            "sorts": [{ "field": "created", "direction": "desc", "nulls": null }],
+        })));
+        assert!(fetched.definition.fields.is_empty());
+        assert_eq!(fetched.definition.filters.len(), 1, "its filters stay");
+        assert_eq!(fetched.definition.sorts.len(), 1, "its order stays");
+
+        for kept in [
+            serde_json::json!({ "base_table": "users", "fields": listed }),
+            serde_json::json!({ "base_table": "item", "record_type": "r", "fields": listed }),
+            serde_json::json!({
+                "base_table": "item",
+                "fields": listed,
+                "distinct": true
+            }),
+            serde_json::json!({
+                "base_table": "item",
+                "fields": listed,
+                "group_by": ["type"]
+            }),
+        ] {
+            let query = gather(kept.clone());
+            assert_eq!(
+                entry_query(query.clone()).definition.fields.len(),
+                query.definition.fields.len(),
+                "{kept}"
+            );
+        }
     }
 }

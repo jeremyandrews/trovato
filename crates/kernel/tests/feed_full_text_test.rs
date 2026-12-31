@@ -119,6 +119,12 @@ impl Fixture {
     /// posts have, and `field_private`, which only a role nobody here holds
     /// may view.
     async fn post_type(&self, what: &str) -> String {
+        self.post_type_limiting(what, "field_private").await
+    }
+
+    /// [`Self::post_type`], with `limited` the field only a role nobody here
+    /// holds may view.
+    async fn post_type_limiting(&self, what: &str, limited: &str) -> String {
         let name = self.name(what);
         let fields = vec![
             FieldDefinition::new("body", FieldType::TextLong).label("Body"),
@@ -133,7 +139,7 @@ impl Fixture {
             .set_field_limits(
                 &name,
                 &[(
-                    "field_private".to_string(),
+                    limited.to_string(),
                     FieldLimits {
                         view: true,
                         edit: false,
@@ -503,9 +509,20 @@ fn nothing_the_visitor_may_not_see_reaches_the_feed() {
     run_test(async {
         let fix = Fixture::new().await;
         let post_type = fix.post_type("x").await;
+        // A type whose body itself only a role nobody here holds may view.
+        let closed_type = fix.post_type_limiting("y", "body").await;
         let created = chrono::Utc::now().timestamp();
         fix.post(&post_type, "Open", 1, created, Uuid::nil(), BODY)
             .await;
+        fix.post(
+            &closed_type,
+            "Closed body",
+            1,
+            created - 10,
+            Uuid::nil(),
+            &format!("<p>{PRIVATE_MARKER} in the body.</p>"),
+        )
+        .await;
         fix.post(
             &post_type,
             &format!("Draft {UNPUBLISHED_MARKER}"),
@@ -554,7 +571,7 @@ fn nothing_the_visitor_may_not_see_reaches_the_feed() {
         for listed in [true, false] {
             let what = if listed { "listed" } else { "whole" };
             let (path, feed) = fix.feed(what, None);
-            let query = fix.gather(what, &[&post_type], listed, feed);
+            let query = fix.gather(what, &[&post_type, &closed_type], listed, feed);
             fix.register(&query).await;
             for (fetched, body) in both(fix.app, &query, &path).await {
                 for marker in [PRIVATE_MARKER, UNPUBLISHED_MARKER, GROUPED_MARKER] {
@@ -564,11 +581,20 @@ fn nothing_the_visitor_may_not_see_reaches_the_feed() {
                     );
                 }
                 let found = entries(&body);
-                assert_eq!(found.len(), 1, "{what} {fetched}: the open post: {body}");
+                assert_eq!(found.len(), 2, "{what} {fetched}: the open posts: {body}");
+                assert!(found[0].0.starts_with("Open"), "{what} {fetched}: {body}");
                 assert_full(
                     &format!("{what} {fetched}"),
                     found[0].2.as_deref(),
                     &fix.site_url(),
+                );
+                assert!(
+                    found[1].0.starts_with("Closed body"),
+                    "{what} {fetched}: {body}"
+                );
+                assert!(
+                    found[1].2.is_none(),
+                    "{what} {fetched}: a body the visitor may not view is no content: {body}"
                 );
             }
         }

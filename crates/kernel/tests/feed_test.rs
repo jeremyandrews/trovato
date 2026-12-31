@@ -626,15 +626,29 @@ fn an_entry_carries_its_creator_categories_summary_and_a_uuid_id() {
             rss.contains("<description>Opening &amp; lorem lorem"),
             "the body, stripped and escaped once: {rss}"
         );
-        assert!(!rss.contains("&lt;p&gt;"), "no markup in a summary: {rss}");
+        // The summaries alone: the feed names no `full_content`, so each entry
+        // also carries its body, markup and all, as its content (B664).
+        let summaries: Vec<&str> = rss
+            .split("<description>")
+            .skip(2)
+            .filter_map(|rest| rest.split("</description>").next())
+            .collect();
+        assert_eq!(summaries.len(), 2, "{rss}");
+        assert!(
+            summaries.iter().all(|s| !s.contains("&lt;p&gt;")),
+            "no markup in a summary: {rss}"
+        );
         assert!(
             rss.contains("<description>A hand-written teaser.</description>"),
             "the summary field wins over the body: {rss}"
         );
-        assert!(!rss.contains("Not this."), "{rss}");
         assert!(
-            !rss.contains("content:encoded>"),
-            "full_content is off: {rss}"
+            summaries.iter().all(|s| !s.contains("Not this.")),
+            "{rss}"
+        );
+        assert!(
+            rss.contains("<content:encoded>"),
+            "a feed without the setting carries the full text: {rss}"
         );
 
         cleanup(
