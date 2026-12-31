@@ -191,6 +191,23 @@ CI's `Changelog Fragment` job fails a pull request that changes anything under
 `changelog.d/README.md` has the full format, including the optional `Category:`
 header, and `scripts/changelog-fold.sh` is what the release runs.
 
+## Upgrade notes
+
+A change that an operator has to know about before upgrading needs a note. Write
+it in its own file under `upgrading.d/`, not in `UPGRADING.md`, where the newest
+entry comes first and two entries from two branches conflict. This prints the
+file's name:
+
+```sh
+echo "upgrading.d/$(date -u +%Y%m%d%H%M)-$(git rev-parse --abbrev-ref HEAD | tr / -).md"
+```
+
+The file is the entry as it should read in `UPGRADING.md`: a `## ` title and its
+text. [upgrading.d/README.md](upgrading.d/README.md) says what goes in it, and
+the release moves it into `UPGRADING.md` with `scripts/upgrading-fold.sh`. An
+entry added to `UPGRADING.md` by hand still passes, with a warning from
+`scripts/changelog-check.sh`. Correct an entry that is already there in place.
+
 ## Adding a kernel migration
 
 Create the file with the helper, never by hand:
@@ -278,15 +295,19 @@ not fit in a row:
   `main`. It never fails the job.
 - **Append only files.** In `.config/slow-tests.txt` keep both sides' lines.
   In `.config/ci-budgets.txt` the last `suite` line is the baseline: keep
-  `main`'s lines and put yours after them. The suite gate reads only the
-  last, and when the merged suite is over it, its message gives the line to
-  add. In `crates/kernel/migrations/` a merge never conflicts, but a
+  `main`'s last. A pull request may lower a number there and never raises one
+  to get itself merged; only the owner approves that, on the line itself
+  ([docs/testing-ci.md](docs/testing-ci.md#fixing-a-red-gate)). In `crates/kernel/migrations/` a merge never conflicts, but a
   migration of yours may no longer sort last; the Version Step job says so,
   and `./scripts/new-migration.sh --renumber` moves it
   ([above](#adding-a-kernel-migration)).
-- **Hand written lists.** `UPGRADING.md` puts the newest entry first, so every
-  branch adds at the same line: keep both, yours above. In
-  `docs/admin/inventory.md` keep both sides' rows;
+- **An upgrade note of yours in `UPGRADING.md`.** New notes go in
+  `upgrading.d/` ([above](#upgrade-notes)). If your branch still has its entry
+  in `UPGRADING.md` and conflicts there, copy the entry to a file in
+  `upgrading.d/` and take `main`'s file
+  (`git checkout origin/main -- UPGRADING.md`). It does not conflict again. If
+  your branch also corrects an entry that `main` has, make that edit again.
+- **Hand written lists.** In `docs/admin/inventory.md` keep both sides' rows;
   `the_inventory_lists_every_admin_route_once_in_the_group_the_registry_gives_it`
   checks the kernel table's rows against the routes (the per group counts
   above the table are checked by nothing). `crates/kernel/src/main.rs`,

@@ -29,6 +29,7 @@ on:
       - '!deploy/aws/sites/**'
       - 'KNOWN-ISSUES.md'
       - 'UPGRADING.md'
+      - 'upgrading.d/*.md'
       - 'docs/admin/inventory.md'
       - 'docs/design/tools-coverage.md'
       - 'docs/plugin-capabilities.md'
@@ -44,6 +45,7 @@ on:
       - '!deploy/aws/sites/**'
       - 'KNOWN-ISSUES.md'
       - 'UPGRADING.md'
+      - 'upgrading.d/*.md'
       - 'docs/admin/inventory.md'
       - 'docs/design/tools-coverage.md'
       - 'docs/plugin-capabilities.md'
@@ -92,6 +94,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # Git gives up on a transfer that has nearly stopped, under 1000 bytes a
+  # second for 60 seconds, so actions/checkout's own retry starts again; one
+  # stalled for 20 to 40 minutes until the job was cancelled (B575ch).
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   # The pinned toolchain version, kept in lock-step with rust-toolchain.toml's
@@ -209,6 +216,12 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 origin "$BASE"
           "$CI_CHECK_PENDING_LIST" FETCH_HEAD
+      # No change raises a time limit, the suite's baseline or its cap to get
+      # itself merged (.config/ci-budgets.txt, B575ch), unless the owner
+      # approved it on the new line. The script fetches the one commit it
+      # compares with.
+      - name: No time limit is raised without the owner's approval
+        run: ./scripts/ci-check-budget-raises.sh
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -887,8 +900,10 @@ jobs:
           cp target/nextest/ci/junit.xml "$RUNNER_TEMP/junit-bins.xml"
           exit "$rc"
 
-      # The per-test budget: no test over 30 s unless .config/slow-tests.txt
-      # says why, each unit test timed by nextest's JUnit report. Both reports
+      # The per-test budget: a test over 30 s warns unless
+      # .config/slow-tests.txt says why, and fails over 60 s, or over 33 s when
+      # the change touches the test's file (scripts/ci-time-limits.sh), each
+      # unit test timed by nextest's JUnit report. Both reports
       # are passed whether or not they exist: the script fails on a missing
       # one, which would otherwise leave its tests out of the budget.
       - name: Slow test budget
@@ -1269,11 +1284,12 @@ jobs:
           PASS_TIME_FILE: target/ci-timings/pass-2.time
         run: ./scripts/ci-test-shard.sh
 
-      # The place of the second pass on a run of one (B575bx): each target that
-      # is over its slow test, target or drift budget on the only pass runs
-      # again on the same database, and every target does when the shard is over
-      # its own, so that a budget judges it by the faster of two passes, as on
-      # `main`. Most runs run nothing here.
+      # The place of the second pass on a run of one (B575bx): each target whose
+      # test or total would fail the run on the only pass runs again on the
+      # same database, and every target does when the shard is over its wall
+      # ceiling, so that a budget judges it by the faster of two passes, as on
+      # `main`. What only warns runs nothing (B575ch), and most runs run nothing
+      # here.
       - name: Run again what is over a budget
         id: again
         if: ${{ !cancelled() && steps.pass1.outcome == 'success' && steps.passes.outputs.passes == '1' }}
@@ -1386,14 +1402,16 @@ jobs:
           fi
           echo "shared conference fixture is unique — no contamination from this shard."
 
-      # The per-test budget: no test over 30 s unless .config/slow-tests.txt
-      # says why. Integration tests are timed one by one by libtest (see
+      # The per-test budget: a test over 30 s warns unless
+      # .config/slow-tests.txt says why, and fails over twice its limit, or
+      # over a tenth above it when the change touches the test's file
+      # (B575ch, scripts/ci-time-limits.sh). Integration tests are timed one by one by libtest (see
       # scripts/ci-test-shard.sh); the Unit and Doc tests jobs hold their own
       # tests to it. An integration test is held to the
       # budget by its faster pass, divided by its target's calibration, so one
-      # slow pass on a busy runner does not fail it; and its slower pass alone
-      # fails at three times the budget, so a test that is only slow on a
-      # database that has been used once is caught too.
+      # slow pass on a busy runner does not count against it; and its slower
+      # pass alone fails at three times the budget, so a test that is only slow
+      # on a database that has been used once is caught too.
       #
       # Every report a shard should have is passed whether or not it exists,
       # and the script fails on a missing or empty one: a report that went
@@ -1408,9 +1426,10 @@ jobs:
 
       # The per target budget: each integration target's tests, their own
       # times in the faster pass doubled and divided by the target's
-      # calibration (the slower pass alone fails over the limit), against `target` in
+      # calibration (or the slower pass alone, when that is more), against `target` in
       # .config/ci-budgets.txt or its `@target` line in
-      # .config/slow-tests.txt. A target can stay under 30 s a test and still
+      # .config/slow-tests.txt. Over it warns, and fails by the slow test
+      # budget's two lines. A target can stay under 30 s a test and still
       # grow by a minute a run from many tests (field_index_test reached 146
       # to 174 s that way before B396).
       #
@@ -1423,11 +1442,11 @@ jobs:
       # The per shard budget: this shard's two integration passes against
       # `shard` in .config/ci-budgets.txt, with its ten most expensive
       # targets. Since B219 a pass builds nothing, so the budget is its
-      # tests and the script's setup. The gate reports rather than fails a
-      # shard over budget that restored no exact cache, which excused the
-      # dependency build a pass used to include. A pass compiles nothing
-      # now, so a cold cache (Build tests') cannot slow it: the shard
-      # records `true`, and an overrun always fails.
+      # tests and the script's setup. Over it warns (B575ch); what fails is
+      # `shard_wall`, the wall time. The gate only reports a shard over that
+      # one too when it restored no exact cache, which excused the dependency
+      # build a pass used to include. A pass compiles nothing now, so a cold
+      # cache (Build tests') cannot slow it: the shard records `true`.
       - name: Shard time budget
         if: ${{ !cancelled() && (steps.pass2.outcome == 'success' || (steps.passes.outputs.passes == '1' && steps.again.outcome == 'success')) }}
         run: |
@@ -1448,11 +1467,12 @@ jobs:
 
   # The budgets only the whole suite can see, after every Test shard
   # (scripts/ci-time-budgets.sh, .config/ci-budgets.txt): each target's
-  # measured time against its weight in .config/ci-test-weights.txt, so the
-  # partition never goes stale, and the suite's total against its baseline,
-  # so added test time is a written decision. On a pull request they fail; on
-  # a push to `main`, which the pull request already passed, they warn. The
-  # job summary shows each shard and the suite against their budgets.
+  # measured time against its weight in .config/ci-test-weights.txt, which
+  # only ever warns that the partition is stale, and the suite's total, which
+  # warns from 5% over its baseline and fails over `suite_cap`. The same on a
+  # pull request, on `main` and on a dispatched run (B575ch). The job summary
+  # shows each shard and the suite against their budgets, and what is over a
+  # limit without blocking.
   test-budgets:
     name: Test time budgets
     needs: test
@@ -1467,7 +1487,6 @@ jobs:
         # pipefail, so the summary step fails when the script does.
         shell: bash
     env:
-      REPORT_ONLY: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && '1' || '' }}
       SHARDS: ${{ needs.test.outputs.count }}
     steps:
       - uses: actions/checkout@v5

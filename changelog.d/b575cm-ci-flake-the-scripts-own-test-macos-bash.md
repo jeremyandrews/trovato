@@ -1,0 +1,1 @@
+CI: the test of the warning that the script tests are slow no longer fails by chance. The warning names three groups and settled equal times by name in reverse, which could leave out the one still running; that one now comes first, and the test no longer depends on real time.

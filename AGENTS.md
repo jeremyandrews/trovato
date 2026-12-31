@@ -25,6 +25,8 @@ CI, so trust them over your memory of the API.
 - `templates/` and `static/`: Tera templates and assets.
 - `docs/`: everything else; `docs/design/` holds the design records.
 - `changelog.d/`: one changelog fragment per pull request.
+- `upgrading.d/`: one file per upgrade note, until a release folds them into
+  `UPGRADING.md`.
 - `scripts/`: the local gate and the CI scripts.
 
 ## Commands
@@ -126,8 +128,9 @@ never a hand merge. The detail is in
 | `crates/kernel/tests/fixtures/performance_counts/` | generated | Take `main`'s, then `TROVATO_BLESS_COUNTS=1 cargo test -p trovato-kernel --test performance_test -- --test-threads=1`. |
 | `crates/kernel/tests/fixtures/stock_gather_sql.txt` | generated | Take `main`'s, then `UPDATE_GOLDEN=1 cargo test -p trovato-kernel --test gather_stock_sql_test`. |
 | `Cargo.lock` | generated | Take `main`'s, then `cargo update --workspace`. |
-| `.config/slow-tests.txt`, `.config/ci-budgets.txt` | append only | Keep both sides' lines; in `.config/ci-budgets.txt` the newest `suite` line stays last. |
-| `UPGRADING.md` | hand written | Keep both entries, yours first: the newest is at the top. |
+| `.config/slow-tests.txt`, `.config/ci-budgets.txt` | append only | Keep both sides' lines; in `.config/ci-budgets.txt` `main`'s newest `suite` line stays last, and no number is raised ([rule](#hard-rules)). |
+| `upgrading.d/` | append only | Cannot conflict: a new upgrade note is a file of its own ([rule](CONTRIBUTING.md#upgrade-notes)). |
+| `UPGRADING.md` | hand written | Move your branch's own entry to a note in `upgrading.d/`, then take `main`'s ([rule](CONTRIBUTING.md#when-you-merge-main)). |
 | `docs/admin/inventory.md` | hand written | Keep both sides' rows, then `cargo test -p trovato-kernel --lib admin_design_tests`. |
 | `docs/cli-reference.md`, `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`, `crates/kernel/tests/tenant_isolation_test.rs` | hand written | Keep both sides: each pull request adds its own command, field or rows. Then `cargo build`. |
 | `crates/kernel/src/tenant_scope/inventory.rs` | hand written | Keep both sides' entries, sorted by name, then `cargo test -p trovato-kernel --lib inventory`. |
@@ -147,6 +150,9 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
 - Every pull request adds one fragment under `changelog.d/`, never an edit to
   `CHANGELOG.md`, and writes `none` in it when no entry is needed
   ([CONTRIBUTING.md](CONTRIBUTING.md#changelog-entries)).
+- A change that an operator has to know about before upgrading adds a note under
+  `upgrading.d/`, never an entry in `UPGRADING.md`
+  ([CONTRIBUTING.md](CONTRIBUTING.md#upgrade-notes)).
 - A test owns whatever it creates and removes it, registering cleanup with
   `common::defer_cleanup` where it creates the thing, because the suite runs
   twice against one database ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).
@@ -160,6 +166,16 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
   would outlast the slowest Test shard), two processes at once, shuffled,
   before it can merge
   ([docs/testing-ci.md](docs/testing-ci.md#tests-that-never-flake)).
+- A test, target or suite over its time limit warns. A pull request at most 10%
+  over a limit merges, its own tests included, and a separate follow-up pull
+  request makes the tests faster; a test or target whose file it adds or changes
+  fails above that, and any other at twice its limit
+  ([docs/testing-ci.md](docs/testing-ci.md#the-budgets)).
+- No pull request raises the suite's baseline, its cap or another number in
+  `.config/ci-budgets.txt` to get itself merged. Only the owner may, with
+  `approved by the owner <date>` on the new line. An agent never writes that
+  phrase on its own: over the cap, make tests faster, or stop and ask
+  ([docs/testing-ci.md](docs/testing-ci.md#fixing-a-red-gate)).
 - A kernel migration is created with `./scripts/new-migration.sh <name>`, never
   named by hand; when its version collides or no longer sorts after `main`'s,
   renumber your branch's own file with `--renumber`, never one already on `main`

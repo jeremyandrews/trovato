@@ -181,6 +181,7 @@ const NO_THEME_DIRS: &[&str] = &[
     "crates/kernel-test-common/src/",
     "deploy/",
     "docs/",
+    "upgrading.d/",
     "verification/",
 ];
 
@@ -198,6 +199,7 @@ const RELEASE_IMAGE_FILES: &[&str] = &[
     "deploy/aws/scripts/restore-files.sh",
     "deploy/aws/scripts/restore-site.sh",
     "deploy/aws/scripts/test-restore-drill.sh",
+    "scripts/ci-changed-files.sh",
     "scripts/ci-check-image-contents.sh",
     "scripts/ci-cluster-image.sh",
     "scripts/ci-cluster-source.sh",
@@ -206,6 +208,7 @@ const RELEASE_IMAGE_FILES: &[&str] = &[
     "scripts/ci-slow-tests.sh",
     "scripts/ci-start-minio.sh",
     "scripts/ci-time-budgets.sh",
+    "scripts/ci-time-limits.sh",
     "scripts/docker-recipe-manifests.pl",
     "scripts/test-compose-database.sh",
     "tests/theme-a11y/scripts/unpack-kernel.sh",
@@ -963,6 +966,7 @@ mod tests {
         assert_eq!(
             answers(&[
                 "changelog.d/b365-file-scan-test-time.md",
+                "upgrading.d/202612310000-a-note.md",
                 "crates/kernel/tests/file_scan_slot_test.rs",
                 "crates/kernel/tests/fixtures/access_cases.json",
                 "crates/kernel-test-common/src/lib.rs",

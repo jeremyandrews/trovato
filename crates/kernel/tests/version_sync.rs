@@ -17,6 +17,8 @@
 //! Historically this was a fifteen row checklist in `docs/design/version-map.md`,
 //! executed by hand, and two of those rows were "every one of the manifests".
 
+mod upgrade_notes;
+
 use std::path::{Path, PathBuf};
 
 /// The repository root, from this crate's manifest directory.
@@ -239,24 +241,54 @@ fn the_previous_release_is_one_step_below_this_version() {
     );
 }
 
-/// `UPGRADING.md` says which releases are rollback floors. An entry above the
-/// first release heading belongs to the version being built.
+/// The upgrade notes say which releases are rollback floors. An entry above the
+/// first release heading of `UPGRADING.md`, or still in `upgrading.d/`, belongs
+/// to the version being built.
 #[test]
 fn the_binary_knows_every_rollback_floor_the_upgrade_notes_name() {
-    let mut release = version().to_string();
+    assert_eq!(
+        trovato_kernel::release::ROLLBACK_FLOORS,
+        rollback_floors(&upgrade_notes::all(), version()),
+        "run scripts/sync-version.sh"
+    );
+}
+
+/// The releases that `notes` name as rollback floors, oldest first, read as
+/// `scripts/sync-version.sh` reads them.
+fn rollback_floors(notes: &str, building: &str) -> Vec<String> {
+    let mut release = building.to_string();
     let mut floors = Vec::new();
-    for line in read("UPGRADING.md").lines() {
-        if let Some(heading) = line.strip_prefix("## v") {
+    let mut code = false;
+    for line in notes.lines() {
+        if line.trim_start_matches(' ').starts_with("```") {
+            code = !code;
+        } else if code {
+            continue;
+        } else if let Some(heading) = line.strip_prefix("## v")
+            && heading.starts_with(|c: char| c.is_ascii_digit())
+        {
             release = heading.split_whitespace().next().unwrap().to_string();
         } else if line == "Rollback floor: yes" {
             floors.insert(0, release.clone());
         }
     }
     floors.dedup();
+    floors
+}
+
+/// A title that only starts with a "v" is no release, and what a code block
+/// shows is an example.
+#[test]
+fn a_floor_belongs_to_the_release_heading_above_it() {
+    let shipped = "## v2.9.0 — 2026-01-01\n\nRollback floor: yes\n";
+    let title = "## version checks\n\nRollback floor: yes\n";
+    let example = "## Example\n\n```md\n## v2.10.0 — 2026-01-02\n\nRollback floor: yes\n```\n";
+    let floors = |notes: &str| rollback_floors(notes, "2.11.0");
+    assert_eq!(floors(&format!("{title}\n{shipped}")), ["2.9.0", "2.11.0"]);
+    assert_eq!(floors(&format!("{example}\n{shipped}")), ["2.9.0"]);
     assert_eq!(
-        trovato_kernel::release::ROLLBACK_FLOORS,
-        floors,
-        "run scripts/sync-version.sh"
+        floors(&format!("{example}\n{title}\n{shipped}")),
+        ["2.9.0", "2.11.0"]
     );
 }
 
