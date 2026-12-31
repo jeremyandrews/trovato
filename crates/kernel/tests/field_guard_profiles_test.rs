@@ -568,3 +568,230 @@ fn the_form_says_at_most_while_a_guard_is_missing() {
         }
     });
 }
+
+/// What was typed while the guard failed is saved from the form that was shown again, and
+/// what another tab changed meanwhile is not put back with it.
+#[test]
+fn a_withheld_save_is_made_later_with_no_old_value() {
+    run_test(async {
+        let (site, mut app) = profile_site("b663_later").await;
+        let to = (PROFILE_FORM, PROFILE_PAGE);
+        let (_, profile, _, cookies) = person(&app, "later").await;
+        let one = page(&app, PROFILE_PAGE, &cookies).await;
+        let two = page(&app, PROFILE_PAGE, &cookies).await;
+        let typed = [("notify_email", "1"), (FLAG, "")];
+        let said = post_form(&app, &cookies, &two, to, &typed).await;
+        assert!(said.contains("Profile updated successfully."), "{said}");
+        app = Box::pin(guard_is(&site, app, Guard::Traps)).await;
+        let said = post_form(&app, &cookies, &one, to, &[(TOWN, "Typedtown")]).await;
+        assert!(said.contains("Your account was saved."), "{said}");
+        app = Box::pin(guard_is(&site, app, Guard::Whole)).await;
+        let said = post_form(&app, &cookies, &said, to, &[]).await;
+        assert!(said.contains("Profile updated successfully."), "{said}");
+        let now = stored(&app, profile).await;
+        assert_eq!(now[TOWN], "Typedtown");
+        assert_eq!(now["notify_email"], true, "of the other tab");
+        assert_eq!(now[FLAG], false, "of the other tab");
+    });
+}
+
+/// Let the guard trap when it is asked about a name with a `z` and about nothing else.
+async fn guard_traps_at_z(site: &Site, app: &TestApp) {
+    site.guard_mode("zz").await;
+    app.state.items().flush_field_access_cache();
+}
+
+/// A guard that answers about what was typed and fails about something else that is
+/// stored: the person is told, and nothing that was emptied comes back as if it had been
+/// saved.
+#[test]
+fn a_guard_that_fails_about_another_field_keeps_nobody_from_their_account() {
+    run_test(async {
+        let (site, app) = profile_site("b663_other").await;
+        let to = (PROFILE_FORM, PROFILE_PAGE);
+        app.state
+            .content_types()
+            .add_field("profile", "field_year", "Year", "integer")
+            .await
+            .unwrap();
+        // One emptied value is an empty text, the other no value at all.
+        for (field, typed) in [(TOWN, "Typedtown"), (TOWN, ""), ("field_year", "")] {
+            site.guard_mode("ok").await;
+            app.state.items().flush_field_access_cache();
+            let (id, profile, _, cookies) = person(&app, "other").await;
+            sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+                .bind(profile)
+                .bind(json!({ "field_zoo": "kept", "field_year": 1999 }))
+                .execute(&app.db)
+                .await
+                .unwrap();
+            app.state.items().invalidate(profile);
+            let html = page(&app, PROFILE_PAGE, &cookies).await;
+            guard_traps_at_z(&site, &app).await;
+            let before = stored(&app, profile).await;
+            assert_ne!(held(&html, field).as_deref(), Some(typed), "the control");
+            let sent = [(field, typed), ("display_name", "Ada")];
+            let said = post_form(&app, &cookies, &html, to, &sent).await;
+            assert!(
+                said.contains("Your account was saved."),
+                "{typed:?}: {said}"
+            );
+            assert_eq!(held(&said, field).as_deref(), Some(typed), "{said}");
+            assert_eq!(stored(&app, profile).await, before, "{typed:?}");
+            let name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+            assert_eq!(name, "Ada", "{typed:?}");
+        }
+    });
+}
+
+/// The guard begins to fail between the form's own question and the save's: another save
+/// has the profile hold more while this one waits for its turn, and it is asked again.
+#[test]
+fn a_guard_that_fails_during_the_save_keeps_nobody_from_their_account() {
+    run_test(async {
+        let (site, app) = profile_site("b663_during").await;
+        let to = (PROFILE_FORM, PROFILE_PAGE);
+        let (id, profile, _, cookies) = person(&app, "during").await;
+        let html = page(&app, PROFILE_PAGE, &cookies).await;
+        guard_traps_at_z(&site, &app).await;
+        let mut gate = app.db.begin().await.unwrap();
+        let held_by: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(id)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let meanwhile = async {
+            let hangs = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(held_by)
+                .fetch_one(site.pool())
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                assert!(std::time::Instant::now() < hangs, "nobody waits");
+                tokio::task::yield_now().await;
+            }
+            // A version of its own, as a save makes.
+            let revision = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created) \
+                 SELECT $2, id, author_id, title, status, fields || '{\"field_zoo\": \"kept\"}', \
+                        created FROM item WHERE id = $1",
+            )
+            .bind(profile)
+            .bind(revision)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE item SET fields = fields || '{\"field_zoo\": \"kept\"}', \
+                 current_revision_id = $2 WHERE id = $1",
+            )
+            .bind(profile)
+            .bind(revision)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+            gate.commit().await.unwrap();
+            app.state.items().invalidate(profile);
+        };
+        let sent = [(TOWN, "Typedtown"), ("display_name", "Ada")];
+        let (said, ()) = tokio::join!(
+            Box::pin(post_form(&app, &cookies, &html, to, &sent)),
+            Box::pin(meanwhile)
+        );
+        assert!(said.contains("Your account was saved."), "{said}");
+        assert_eq!(held(&said, TOWN).as_deref(), Some("Typedtown"), "{said}");
+        let now = stored(&app, profile).await;
+        assert_eq!(now[TOWN], OPEN);
+        assert_eq!(now["field_zoo"], "kept");
+        let name: String = sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(name, "Ada");
+    });
+}
+
+/// The type of a profile is read when it is not in memory: a gather steered by what may
+/// be any field still asks the guard, and keeps the person's own from them.
+#[test]
+fn a_gather_asks_about_profiles_whose_type_is_not_in_memory() {
+    run_test(async {
+        let (site, app) = profile_site("b663_cold").await;
+        let (ada, profile, _, own) = person(&app, "cold").await;
+        let sorts = json!({ "sorts": [{ "field": "fields", "direction": "asc" }] });
+        people(&app, "by_any", &[ada], sorts).await;
+        let listed = async |cookies: &str| {
+            app.state.content_types().invalidate("profile");
+            let text = page(&app, "/api/v1/query/by_any/execute", cookies).await;
+            text.contains(&profile.to_string())
+        };
+        assert!(listed(&own).await, "the control");
+        site.guard_mode("trap").await;
+        app.state.items().flush_field_access_cache();
+        assert!(!listed(&own).await);
+    });
+}
+
+/// A gather of the translations of other content asks nobody about profiles: a guard that
+/// fails about those alone hides nothing on it.
+#[test]
+fn a_gather_of_translations_asks_only_of_what_it_lists() {
+    run_test(async {
+        let (site, app) = profile_site("b663_others").await;
+        let types = app.state.content_types();
+        types
+            .add_field("profile", "field_zoo", "Zoo", "text")
+            .await
+            .unwrap();
+        types
+            .set_field_setting("profile", "field_zoo", "visibility", json!("public"))
+            .await
+            .unwrap();
+        let note = field_guard_site::make_note(&app, "A note").await;
+        let words = json!({ field_guard_site::PUBLIC: { "value": OPEN } });
+        common::translate(&app.db, note, "it", "Una nota", words).await;
+        let (_, profile, _, own) = person(&app, "others").await;
+        let field = format!("fields.{}", field_guard_site::PUBLIC);
+        let definition = {
+            json!({ "base_table": "item", "kinds": ["translation"], "filters": [],
+                "sorts": [{ "field": "fields", "direction": "asc" }],
+                "fields": [{ "field_name": "id" }, { "field_name": field, "label": "Open" }] })
+        };
+        let query = serde_json::from_value(json!({
+            "query_id": "words", "label": "words", "plugin": "core", "definition": definition,
+            "display": { "items_per_page": 10 }, "created": 0, "changed": 0,
+        }))
+        .unwrap();
+        app.state.gather().register_query(query).await.unwrap();
+        let shows = async || {
+            app.state.items().flush_field_access_cache();
+            let text = page(&app, "/api/v1/query/words/execute", &own).await;
+            assert!(
+                text.contains("Una nota") || text.contains("\"id\""),
+                "{text}"
+            );
+            text.contains(OPEN)
+        };
+        assert!(shows().await, "the control");
+        guard_traps_at_z(&site, &app).await;
+        assert!(shows().await, "no profile has a translation");
+        common::translate(&app.db, profile, "it", "Profilo", json!({ TOWN: "Ergens" })).await;
+        assert!(!shows().await, "one of a profile may be among them now");
+    });
+}

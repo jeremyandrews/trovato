@@ -478,26 +478,6 @@ async fn text(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// Merge `patch` into the definition of the field `name` of the site's profile type.
-async fn redefine(site: &ProfileSite, name: &str, patch: Value) {
-    sqlx::query(
-        "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields}', ( \
-           SELECT jsonb_agg(CASE f->>'field_name' WHEN $2 THEN f || $3 ELSE f END) \
-           FROM jsonb_array_elements(settings->'fields') f)) \
-         WHERE tenant_id = $1 AND type = 'profile'",
-    )
-    .bind(site.site.tenant)
-    .bind(name)
-    .bind(patch)
-    .execute(&site.app.db)
-    .await
-    .unwrap();
-    let types = site.app.state.content_types();
-    site.within(types.reload_site(site.site.tenant))
-        .await
-        .unwrap();
-}
-
 /// Post `sent` and no more, with the token and the state of the form on `html`.
 async fn post_only(
     site: &ProfileSite,
@@ -538,7 +518,8 @@ fn what_is_not_posted_of_the_profile_stays_as_it_is() {
     run_test(async {
         let site = ProfileSite::new("pfpart").await;
         site.add_field("field_langs", "private").await;
-        redefine(&site, "field_langs", json!({ "cardinality": -1 })).await;
+        site.redefine("field_langs", json!({ "cardinality": -1 }))
+            .await;
         let ada = site.person("pfpart").await;
         site.tell(&ada, json!({ "field_langs": ["Dutch", "Drents"] }))
             .await;
@@ -692,7 +673,7 @@ fn a_part_that_is_not_posted_stays_as_it_is() {
             ("field_about", "TextLong"),
         ] {
             site.add_field(name, "private").await;
-            redefine(&site, name, json!({ "field_type": kind })).await;
+            site.redefine(name, json!({ "field_type": kind })).await;
         }
         let ada = site.person("pfbits").await;
         site.tell(
@@ -824,8 +805,7 @@ fn a_field_of_sections_nobody_filled_in_stops_no_other_change() {
     run_test(async {
         let site = ProfileSite::new("pfsect").await;
         site.add_field("field_runs", "private").await;
-        redefine(
-            &site,
+        site.redefine(
             "field_runs",
             json!({
                 "field_type": { "Compound": { "allowed_types": ["run"], "min_items": 2,
@@ -875,8 +855,7 @@ fn a_refused_form_shows_the_boxes_as_they_were_ticked() {
     run_test(async {
         let site = ProfileSite::new("pftick").await;
         site.add_field("field_days", "private").await;
-        redefine(
-            &site,
+        site.redefine(
             "field_days",
             json!({ "field_type": "List", "cardinality": -1, "settings": {
                 "visibility": "private", "allowed_values": [
@@ -961,13 +940,13 @@ fn a_required_field_never_filled_in_stops_no_other_change() {
     run_test(async {
         let site = ProfileSite::new("pfreq").await;
         site.add_field("field_langs", "private").await;
-        redefine(
-            &site,
+        site.redefine(
             "field_langs",
             json!({ "cardinality": -1, "required": true }),
         )
         .await;
-        redefine(&site, "field_town", json!({ "required": true })).await;
+        site.redefine("field_town", json!({ "required": true }))
+            .await;
         let ada = site.newcomer("pfreq").await;
         let (_, _, html) = site.get(&ada.cookies, PAGE).await;
         let form = common::form_in(&html, FORM).unwrap();
@@ -1011,7 +990,8 @@ fn a_required_field_never_filled_in_stops_no_other_change() {
 fn a_required_field_never_filled_in_does_not_stop_a_new_password() {
     run_test(async {
         let site = ProfileSite::new("pfpass").await;
-        redefine(&site, "field_town", json!({ "required": true })).await;
+        site.redefine("field_town", json!({ "required": true }))
+            .await;
         let bert = site.newcomer("pfpass").await;
         let hash = async || -> String {
             sqlx::query_scalar("SELECT pass FROM users WHERE id = $1")
@@ -1082,7 +1062,8 @@ fn the_form_says_who_sees_each_field() {
         let site = ProfileSite::new("pfsays").await;
         // One that a site had before the profile stopped taking new ones.
         site.add_field("field_photo", "private").await;
-        redefine(&site, "field_photo", json!({ "field_type": "Media" })).await;
+        site.redefine("field_photo", json!({ "field_type": "Media" }))
+            .await;
         let ada = site.person("pfsays").await;
         let (_, _, html) = site.get(&ada.cookies, PAGE).await;
         for (name, says) in [

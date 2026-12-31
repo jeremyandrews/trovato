@@ -179,6 +179,26 @@ impl ProfileSite {
         self.show_to(name, json!(visibility)).await.expect(name);
     }
 
+    /// Merge `patch` into the definition of the field `name` of the site's profiles.
+    pub async fn redefine(&self, name: &str, patch: Value) {
+        sqlx::query(
+            "UPDATE site_item_type SET settings = jsonb_set(settings, '{fields}', ( \
+               SELECT jsonb_agg(CASE f->>'field_name' WHEN $2 THEN f || $3 ELSE f END) \
+               FROM jsonb_array_elements(settings->'fields') f)) \
+             WHERE tenant_id = $1 AND type = 'profile'",
+        )
+        .bind(self.site.tenant)
+        .bind(name)
+        .bind(patch)
+        .execute(&self.app.db)
+        .await
+        .unwrap();
+        let types = self.app.state.content_types();
+        self.within(types.reload_site(self.site.tenant))
+            .await
+            .unwrap();
+    }
+
     /// Store who is shown the field `name`.
     pub async fn show_to(&self, name: &str, visibility: Value) -> anyhow::Result<()> {
         let types = self.app.state.content_types();

@@ -592,3 +592,109 @@ fn a_closed_field_cannot_be_unique() {
             .expect_err("closed again");
     });
 }
+
+/// Whether the site's stored profile type says it is moderated.
+async fn moderated(site: &ProfileSite) -> bool {
+    let said: Option<bool> = sqlx::query_scalar(
+        "SELECT (settings->>'moderation')::boolean FROM item_type_of($1, 'profile')",
+    )
+    .bind(site.site.tenant)
+    .fetch_one(&site.app.db)
+    .await
+    .unwrap();
+    said.unwrap_or(false)
+}
+
+/// Nobody publishes a profile: the type offers no moderation and takes none, by the
+/// form, the registry or a file. One that has it already is as one without: people save
+/// their account and profile, and its own file goes back in.
+#[test]
+fn a_profile_is_never_moderated() {
+    const EDIT: &str = "/admin/structure/types/profile/edit";
+    const TYPE_FORM: &str = "content_type_form";
+    run_test(async {
+        let site = ProfileSite::new("pfmod").await;
+        let types = site.app.state.content_types();
+        let owner = site.owner().await;
+        let why = |said: &str| said.contains("profile") && said.contains("moderated");
+
+        let (_, _, html) = site.get(&owner.cookies, EDIT).await;
+        assert!(html.contains(r#"name="comment_mode""#), "{html}");
+        assert!(!html.contains(r#"name="moderation"#), "{html}");
+        let (_, _, page) = site
+            .get(&owner.cookies, "/admin/structure/types/page/edit")
+            .await;
+        assert!(page.contains(r#"name="moderation""#), "{page}");
+        let (_, _, html) = site
+            .submit(
+                &owner.cookies,
+                EDIT,
+                TYPE_FORM,
+                EDIT,
+                &[("moderation", "1")],
+            )
+            .await;
+        assert!(why(&html), "{html}");
+        assert!(!moderated(&site).await);
+        let on = types.update("profile", "Profile", None, json!({ "moderation": true }));
+        let refused = site.within(on).await.expect_err("by the registry");
+        assert!(why(&format!("{refused:#}")), "{refused:#}");
+        assert!(!moderated(&site).await);
+        let file = file_of(&site, |f| {
+            f["settings"]
+                .as_mapping_mut()
+                .unwrap()
+                .insert("moderation".into(), true.into());
+        })
+        .await;
+        let refused = import(&site, file.path()).await.expect_err("by a file");
+        assert!(why(&format!("{refused:#}")), "{refused:#}");
+        assert!(!moderated(&site).await);
+
+        // One that has it, as a release before could leave it.
+        sqlx::query(
+            "UPDATE site_item_type SET settings = settings || '{\"moderation\": true}' \
+             WHERE tenant_id = $1 AND type = 'profile'",
+        )
+        .bind(site.site.tenant)
+        .execute(&site.app.db)
+        .await
+        .unwrap();
+        site.within(types.reload_site(site.site.tenant))
+            .await
+            .unwrap();
+        let ada = site.person("pfmod").await;
+        for town in ["Assen", "Gieten"] {
+            let typed = [("field_town", town), ("display_name", town)];
+            let (_, _, html) = site
+                .submit(
+                    &ada.cookies,
+                    "/user/profile",
+                    "user_profile_form",
+                    "/user/profile",
+                    &typed,
+                )
+                .await;
+            assert!(html.contains("Profile updated successfully."), "{html}");
+            assert_eq!(site.stored(&ada).await["field_town"], town);
+        }
+        let status: i16 = sqlx::query_scalar("SELECT status FROM item WHERE id = $1")
+            .bind(ada.profile)
+            .fetch_one(&site.app.db)
+            .await
+            .unwrap();
+        assert_eq!(status, 1);
+        let same = file_of(&site, |_| {}).await;
+        import(&site, same.path()).await.expect("its own file");
+        assert!(moderated(&site).await, "as it was");
+
+        // Any other save of the type is not refused for it.
+        site.within(types.update("profile", "Profile", None, json!({ "moderation": true })))
+            .await
+            .expect("what it has already");
+        let (status, _, html) = site
+            .submit(&owner.cookies, EDIT, TYPE_FORM, EDIT, &[])
+            .await;
+        assert!(status.is_redirection(), "{html}");
+    });
+}
