@@ -1253,6 +1253,8 @@ fn a_gather_tells_nothing_of_a_limited_field() {
                 for cookies in [&s.outsider.1, ""] {
                     let all = page(app, cookies, &run).await;
                     assert!(!all.contains(&s.word), "{typed}: {all}");
+                    let listed: Value = serde_json::from_str(&all).unwrap();
+                    assert_eq!(listed["total"], json!(2), "both are listed, {typed}");
                     let guess = page(app, cookies, &asked).await;
                     assert!(!guess.contains(&s.word), "{typed}: {guess}");
                     let miss = page(app, cookies, &format!("{run}?fields.mood=qqqq")).await;
@@ -1490,6 +1492,82 @@ fn a_gather_answers_the_same_whatever_a_limited_field_holds() {
                     before[viewer][n],
                     after[n]
                 );
+            }
+        }
+    });
+}
+
+/// A plugin's gather over a table of its own, joined to the comments, gives no
+/// comment of a type that hides from the viewer a field it reads: not in a
+/// `RIGHT` join either, which keeps the rows its condition refuses.
+#[test]
+fn a_plugins_own_table_joins_no_hidden_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let table = format!("bg11p10_{}", suffix());
+        let (db, owned) = (app.db.clone(), table.clone());
+        defer_cleanup(move || async move {
+            let drop = format!("DROP TABLE IF EXISTS {owned}");
+            let _ = sqlx::query(sqlx::AssertSqlSafe(drop)).execute(&db).await;
+        });
+        for sql in [
+            format!("CREATE TABLE {table} (id uuid, about uuid)"),
+            format!(
+                "INSERT INTO {table} VALUES (gen_random_uuid(), '{}')",
+                s.comment
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let ask = async |viewer: Option<UserContext>, join: &str, field: &str| {
+            let definition = serde_json::from_value(json!({
+                "base_table": table, "stage_aware": false,
+                "relationships": [{ "name": "said", "target_table": "item", "join_type": join,
+                                    "local_field": "about", "foreign_field": "id" }],
+                "filters": [{ "field": "host_id", "table_alias": "said", "operator": "equals",
+                              "value": s.host }],
+                "fields": [{ "field_name": field, "table_alias": "said", "label": "told" }]
+            }))
+            .unwrap();
+            let context = trovato_kernel::gather::QueryContext {
+                viewer,
+                ..Default::default()
+            };
+            let scope = trovato_kernel::gather::PluginScope {
+                own_base: true,
+                own_tables: vec![table.clone()],
+            };
+            let live = [trovato_kernel::models::stage::LIVE_STAGE_ID];
+            let answer = app
+                .state
+                .gather()
+                .execute_for_plugin(&definition, 1, 50, &live, &context, &scope)
+                .await
+                .expect("the plugin's gather");
+            (answer.total, json!(answer.items).to_string())
+        };
+        let outsider = || {
+            let held = COMMENTER.iter().map(|p| (*p).to_string()).collect();
+            Some(UserContext::authenticated(s.outsider.0, held))
+        };
+        // A right join gives every comment on the item, an inner one the row's.
+        for (join, comments) in [("inner", 1), ("right", 2)] {
+            let (total, told) = ask(Some(admin()), join, "fields.mood").await;
+            assert_eq!(total, comments, "{join}: {told}");
+            assert!(told.contains(&s.word), "{join}: {told}");
+            for viewer in [outsider(), Some(UserContext::anonymous()), None] {
+                let (total, told) = ask(viewer.clone(), join, "fields.mood").await;
+                assert_eq!(
+                    (total, told.contains(&s.word)),
+                    (0, false),
+                    "{join}: {told}"
+                );
+                // What reads no hidden field finds them.
+                assert_eq!(ask(viewer, join, "fields.body").await.0, comments, "{join}");
             }
         }
     });

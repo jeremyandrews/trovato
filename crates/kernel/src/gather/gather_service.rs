@@ -3117,11 +3117,13 @@ impl GatherService {
                 .relationships
                 .iter()
                 .any(|rel| rel.target_table.eq_ignore_ascii_case("item"));
-        let hidden_comment_fields = match &context.viewer {
-            Some(viewer) if reaches_comments && !plain_rows => {
-                self.hidden_comment_fields(viewer).await?
-            }
-            _ => Default::default(),
+        // A plugin's own table joined to `item` too, whose rows no pass filters.
+        let hidden_comment_fields = if reaches_comments {
+            let nobody = UserContext::anonymous();
+            self.hidden_comment_fields(context.viewer.as_ref().unwrap_or(&nobody))
+                .await?
+        } else {
+            Default::default()
         };
         let mut builder = GatherQueryBuilder::new_with_stages(builder_def, stage_ids.to_vec());
         if let Some(scope) = tenant_filter {
