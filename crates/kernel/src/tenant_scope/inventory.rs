@@ -1797,9 +1797,9 @@ mod tests {
         // BG15 part 15, and `item_tag_parent` (BG11 part 12) is a site table too;
         // `item_translation` is a view since BG167. S4 added `template_origin`
         // (site) and `catalogue_definition` (operator), S5 `catalogue_split`
-        // (operator).
+        // (operator). `comment_link_name` (BG11 part 10) is a both table.
         assert_eq!(count(TableKind::Site), 91);
-        assert_eq!(count(TableKind::Both), 22);
+        assert_eq!(count(TableKind::Both), 23);
         assert_eq!(count(TableKind::Operator), 22);
         assert_eq!(count(TableKind::Fixture), 10);
     }
