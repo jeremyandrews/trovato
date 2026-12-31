@@ -5,9 +5,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// The repository root, from this crate's manifest directory.
+/// The repository root, from this crate's manifest directory, as the shared
+/// fixture's `project_root` finds it.
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    let crate_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string());
+    Path::new(&crate_dir).join("../..")
 }
 
 fn read(path: &Path) -> String {
