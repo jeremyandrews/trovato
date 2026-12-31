@@ -1512,6 +1512,8 @@ fn an_erased_network_administrator_is_forgotten_on_every_site() {
     run_test(async {
         let site = seed_site("bg57s26gone").await;
         let boss = network_admin().await;
+        // One who stays: the last administrator there is cannot be deleted.
+        network_admin().await;
         let entity = format!("e{}", suffix());
         site.record(
             Some(boss.id),
