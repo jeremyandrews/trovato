@@ -502,7 +502,7 @@ fn a_comment_is_decided_by_the_comment_rule_alone() {
 /// A menu link (kind 7) is decided by the menu link rule alone. Every case's
 /// facts are read as a link, by a viewer without the permission it names: the
 /// administrator is allowed, and anybody else may only view it, when it is
-/// enabled and they may follow it. With the permission they may view and change
+/// enabled, on Live, and they may follow it. With the permission they may view and change
 /// it. No content grant, group, authorship or plugin answer reaches it, the
 /// stage step holds for it as for content, and a link that names no permission
 /// is nobody's.
@@ -543,7 +543,11 @@ fn a_menu_link_is_decided_by_the_menu_link_rule_alone() {
                     .any(|p| Some(p.as_str()) == permission)
                 {
                     AccessStep::LinkAdminister
-                } else if facts.operation == "view" && published && target_viewable {
+                } else if facts.operation == "view"
+                    && published
+                    && target_viewable
+                    && facts.stage.machine_name() == Some("live")
+                {
                     AccessStep::LinkFollow
                 } else {
                     AccessStep::LinkDeny
