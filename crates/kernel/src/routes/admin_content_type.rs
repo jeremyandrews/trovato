@@ -3073,6 +3073,21 @@ async fn edit_field_submit(
             "Choose who sees this field.",
         ));
     }
+    if type_name == PROFILE_TYPE {
+        let mut next = field.settings.clone();
+        if let Some(constraints) = &constraints {
+            next["constraints"] = constraints.clone();
+        }
+        if let Some(chosen) = &visibility {
+            next[profile_kind::VISIBILITY] = chosen.as_str().into();
+        }
+        if profile_kind::makes_closed_unique(Some(&field.settings), &next) {
+            errors.push(ValidationError::field(
+                profile_kind::VISIBILITY,
+                profile_kind::UNIQUE_AND_CLOSED,
+            ));
+        }
+    }
 
     // What readers would no longer be shown is named first, and hidden only
     // when the person says so.

@@ -281,6 +281,23 @@ const DIGESTS: [&str; 4] = ["immediately", "daily", "weekly", "never"];
 /// The pattern of a time of day, the two quiet hours'.
 const TIME_OF_DAY: &str = "([01][0-9]|2[0-3]):[0-5][0-9]";
 
+/// Why a field of a profile that not everybody sees cannot be unique, and what to do.
+pub(crate) const UNIQUE_AND_CLOSED: &str = "Only a field that everybody who may see the profile \
+     sees can be unique: a refused value tells whoever typed it that somebody has it. Take the \
+     unique rule away, or let everybody who may see the profile see the field.";
+
+/// Whether the settings `next` make a field unique that not everybody sees, by either of
+/// the two, which the settings it has, `stored`, did not already.
+pub(crate) fn makes_closed_unique(
+    stored: Option<&serde_json::Value>,
+    next: &serde_json::Value,
+) -> bool {
+    let is = |settings: &serde_json::Value| {
+        super::unique::is_declared(settings) && Visibility::of(settings) != Visibility::Public
+    };
+    is(next) && !stored.is_some_and(is)
+}
+
 /// Whether the settings of the kernel's field `name` still hold it to what the
 /// kernel reads from it: a time of day, or one of the digests. A file may leave out
 /// a digest, call one something else, and add a constraint.
@@ -302,7 +319,8 @@ fn holds_to(name: &str, settings: &serde_json::Value) -> bool {
 /// Refuse to replace the `stored` settings of the profile type with `incoming`,
 /// a config file's, when that names a field twice, or drops one of the kernel's
 /// own fields, changes what it holds, lets it hold more or lets more people see
-/// it. Fields beside them are the site's.
+/// it, or makes a field unique that not everybody sees. Fields beside them are the
+/// site's.
 pub(crate) fn refuse_changing_own_fields(
     stored: &serde_json::Value,
     incoming: &serde_json::Value,
@@ -338,9 +356,17 @@ pub(crate) fn refuse_changing_own_fields(
                 settings[VISIBILITY]
             );
         }
+        let held = of(&stored, name);
+        if makes_closed_unique(held.as_ref().map(|f| &f["settings"]), settings) {
+            anyhow::bail!(
+                "field '{name}' of the item type '{PROFILE_TYPE}' cannot be unique as it is shown. \
+                 {}",
+                UNIQUE_AND_CLOSED.trim_end_matches('.')
+            );
+        }
         // One it has already stays, though the form leaves it out: only a new one is
         // refused.
-        if of(&stored, name).is_none() && is_the_forms_own(name) {
+        if held.is_none() && is_the_forms_own(name) {
             anyhow::bail!(
                 "a field of the item type '{PROFILE_TYPE}' cannot be named '{name}': the form a \
                  profile is edited on has one of that name for the account"
@@ -623,7 +649,8 @@ pub(crate) async fn hold_accounts(conn: &mut PgConnection, accounts: &[Uuid]) ->
 
 /// [`hold_accounts`]; with `to_change`, the accounts are held as their own update holds
 /// them, from the start: two saves that each held one to refer to it and then wrote it
-/// would wait for each other.
+/// would wait for each other. No stronger: what refers to the account, as the version of
+/// an item somebody saves does, goes on, and may have what the profile refers to.
 async fn hold(conn: &mut PgConnection, accounts: &[Uuid], to_change: bool) -> Result<()> {
     let told = |e: sqlx::Error| match e.as_database_error().and_then(|d| d.code()) {
         // lock_not_available
@@ -647,7 +674,7 @@ async fn hold(conn: &mut PgConnection, accounts: &[Uuid], to_change: bool) -> Re
     .await
     .map_err(told)?;
     let on: Vec<Uuid> = sqlx::query_scalar(if to_change {
-        "SELECT tenant_id FROM users WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+        "SELECT tenant_id FROM users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE"
     } else {
         "SELECT tenant_id FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE"
     })
