@@ -13,10 +13,15 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use common::{TestApp, extract_cookies, form_in, run_test};
 use serde_json::{Value, json};
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 use trovato_kernel::content::field_limits::FieldLimits;
 use trovato_kernel::middleware::TenantResolution;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
@@ -255,6 +260,70 @@ impl Site {
         app().state.items().invalidate(id);
     }
 
+    /// A field the site gives its links.
+    async fn link_field(&self, name: &str, label: &str, kind: &str, required: bool) {
+        let types = app().state.content_types();
+        tenant_scope::scope(scope_of(self.tenant), async {
+            types
+                .add_field("menu_link", name, label, kind)
+                .await
+                .expect("add a field to links");
+            types
+                .update_field("menu_link", name, label, required, 1)
+                .await
+                .expect("say whether it is required");
+        })
+        .await;
+    }
+
+    /// `links` links in `menu`, the top ones ten and the rest under them, each to a
+    /// page of its own.
+    async fn many_links(&self, menu: &str, links: i32) {
+        let mut tx = app().db.begin().await.unwrap();
+        for insert in [
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                               stage_id, language, item_group_id, tenant_id) \
+             SELECT md5($1 || 'p' || n)::uuid, 'page', 'Page ' || n, $3, 1, 1, 1, '{}', $4, 'en', \
+                    md5($1 || 'p' || n)::uuid, $5 FROM generate_series(1, $2) n",
+            "INSERT INTO item (id, type, kind, menu_name, title, author_id, status, created, changed, \
+                               fields, stage_id, language, item_group_id, tenant_id) \
+             SELECT md5($1 || n)::uuid, 'menu_link', 7, $1, 'Link ' || n, $3, 1, 1, 1, \
+                    jsonb_build_object('link', jsonb_build_object('target_item', md5($1 || 'p' || n)::uuid), \
+                                       'weight', n) \
+                    || CASE WHEN n > 10 THEN jsonb_build_object('parent', md5($1 || (n % 10 + 1))::uuid) \
+                            ELSE '{}' END, \
+                    $4, 'en', md5($1 || n)::uuid, $5 FROM generate_series(1, $2) n",
+        ] {
+            sqlx::query(insert)
+                .bind(menu)
+                .bind(links)
+                .bind(self.owner)
+                .bind(LIVE_STAGE_ID)
+                .bind(self.tenant)
+                .execute(&mut *tx)
+                .await
+                .expect("store many links");
+        }
+        tx.commit().await.unwrap();
+        sqlx::query("ANALYZE item")
+            .execute(&app().db)
+            .await
+            .unwrap();
+    }
+
+    /// Let the field `name` of the site's links hold any number of values.
+    async fn many_values(&self, name: &str) {
+        tenant_scope::scope(
+            scope_of(self.tenant),
+            app()
+                .state
+                .content_types()
+                .update_field("menu_link", name, name, false, -1),
+        )
+        .await
+        .expect("let the field hold several values");
+    }
+
     /// Limit who may change the fields `names` of the site's links.
     async fn limit_link_fields(&self, names: &[&str]) {
         let limits: Vec<(String, FieldLimits)> = names
@@ -295,6 +364,27 @@ async fn call(tenant: Uuid, user: Uuid, name: &str, input: Value) -> Result<Valu
     )
     .await
     .map(Invoked::into_value)
+}
+
+/// `run`'s own result, and the number of statements it sent.
+async fn statements_of<T>(run: impl Future<Output = T>) -> (T, usize) {
+    struct Statements(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Statements {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "sqlx::query" {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    common::scoped_subscribers_see_every_callsite();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Statements(seen.clone()));
+    let result = run.with_subscriber(subscriber).await;
+    (result, seen.load(Ordering::Relaxed))
 }
 
 /// The number of levels a menu's record allows.
@@ -1163,5 +1253,1163 @@ fn one_address_given_to_two_links_at_once_is_kept_by_one() {
                 "{path}: {first:?} {second:?}"
             );
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The form of a link
+// ---------------------------------------------------------------------------
+
+/// The keys of a link only the kernel reads.
+const OWN_KEYS: [&str; 3] = ["_path", "_under", "_plugin"];
+
+/// A field a site gave its links is on their form and in the tools, is checked as
+/// a field is, and is kept by every other way a link is written.
+#[test]
+fn a_field_the_site_added_is_on_the_form_of_a_link() {
+    run_test(async {
+        let a = seed_site("bg15vfield").await;
+        a.link_field("badge", "Badge", "text", false).await;
+        a.link_field("rank", "Rank", "integer", true).await;
+        let page = a.page("About us", "/about", 1).await;
+        let owner = a.owner().await;
+        let add = format!("{MENUS}/main/add");
+        let html = owner.page(&add).await;
+        let form = form_in(&html, LINK_FORM).unwrap();
+        for name in ["badge", "rank"] {
+            assert!(form.contains(&format!("name=\"{name}\"")), "{name}: {form}");
+        }
+        for name in ["expanded", "description"] {
+            assert!(
+                !form.contains(&format!("name=\"{name}\"")),
+                "nothing draws {name}, so no form asks for it"
+            );
+        }
+
+        // Each refusal is at its field, and what was typed is kept.
+        let at = format!("/item/{page}");
+        let answer = owner
+            .submit(
+                &add,
+                LINK_FORM,
+                &[
+                    ("title", "About"),
+                    ("path", &at),
+                    ("badge", "New"),
+                    ("rank", "first"),
+                ],
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert!(error_at(&answer.body, "rank").is_some(), "{}", answer.body);
+        let form = form_in(&answer.body, LINK_FORM).unwrap();
+        for (name, typed) in [("title", "About"), ("path", &at), ("badge", "New")] {
+            assert_eq!(
+                common::input_value_in(form, name).as_deref(),
+                Some(typed),
+                "{name} is kept"
+            );
+        }
+        let answer = owner
+            .submit(&add, LINK_FORM, &[("title", "About"), ("path", &at)])
+            .await;
+        assert!(
+            error_at(&answer.body, "rank").is_some(),
+            "a field that has to be filled in is asked for: {}",
+            answer.body
+        );
+        saved(
+            &owner
+                .submit(
+                    &add,
+                    LINK_FORM,
+                    &[
+                        ("title", "About"),
+                        ("path", &at),
+                        ("badge", "New"),
+                        ("rank", "1"),
+                    ],
+                )
+                .await,
+        );
+        let id = link_titled(&a, "About").await;
+        let made = stored(id).await.fields;
+        assert_eq!((&made["badge"], &made["rank"]), (&json!("New"), &json!(1)));
+
+        // The form shows them again, and changes one without the other.
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let html = owner.page(&edit).await;
+        let form = form_in(&html, LINK_FORM).unwrap();
+        assert_eq!(
+            common::input_value_in(form, "badge").as_deref(),
+            Some("New")
+        );
+        saved(
+            &owner
+                .submit(
+                    &edit,
+                    LINK_FORM,
+                    &[
+                        ("title", "About"),
+                        ("path", &at),
+                        ("badge", ""),
+                        ("rank", "2"),
+                    ],
+                )
+                .await,
+        );
+        let changed = stored(id).await.fields;
+        // An emptied text is stored empty, as an item's is.
+        assert_eq!(
+            (&changed["badge"], &changed["rank"]),
+            (&json!(""), &json!(2))
+        );
+
+        // A post that only says what the form of before said leaves them alone.
+        a.tool("menu_link_update", json!({ "id": id, "title": "Us" }))
+            .await
+            .expect("rename it");
+        assert_eq!(stored(id).await.fields, changed);
+
+        // The form of the page changes its link and keeps them.
+        let item_form = format!("/admin/content/{page}/edit");
+        let html = owner.page(&item_form).await;
+        let mut fields = hidden(&html, "item_edit_page");
+        for (name, value) in [
+            ("title", "About us"),
+            ("_menu_rendered", "1"),
+            ("_menu_link", &id.to_string()),
+            ("menu_enabled", "1"),
+            ("menu_title", "All about us"),
+            ("menu_parent", "main:"),
+            ("menu_weight", "5"),
+        ] {
+            fields.push((name.to_string(), value.to_string()));
+        }
+        saved(&owner.post(&item_form, &fields).await);
+        let after = stored(id).await;
+        assert_eq!(after.title, "All about us");
+        assert_eq!(after.fields["rank"], json!(2));
+        assert_eq!(after.fields["weight"], json!(5));
+    });
+}
+
+/// The tools take the fields a site added by name, and only those.
+#[test]
+fn the_link_tools_take_the_fields_the_site_added() {
+    run_test(async {
+        let a = seed_site("bg15vtoolfield").await;
+        a.link_field("badge", "Badge", "text", false).await;
+        let made = a
+            .tool(
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "One", "path": "/one", "fields": { "badge": "New" } }),
+            )
+            .await
+            .expect("add a link with a value for the field");
+        let id: Uuid = serde_json::from_value(made["id"].clone()).unwrap();
+        assert_eq!(stored(id).await.fields["badge"], json!("New"));
+        for fields in [
+            json!({ "link": { "uri": "/two" } }),
+            json!({ "_path": "/two" }),
+            json!({ "_plugin": "blog" }),
+            json!({ "nothing": 1 }),
+        ] {
+            let refused = a
+                .tool("menu_link_update", json!({ "id": id, "fields": fields }))
+                .await;
+            assert!(
+                matches!(refused, Err(ToolError::InvalidInput { .. })),
+                "{fields}: {refused:?}"
+            );
+        }
+        a.tool(
+            "menu_link_update",
+            json!({ "id": id, "fields": { "badge": null } }),
+        )
+        .await
+        .expect("take the value away");
+        assert_eq!(
+            stored(id).await.fields,
+            json!({ "link": { "uri": "/one" }, "weight": 0 })
+        );
+    });
+}
+
+/// A field the editor may not see is not on the form, and a save keeps it.
+#[test]
+fn a_field_the_editor_may_not_see_is_absent_and_kept() {
+    run_test(async {
+        let a = seed_site("bg15vsecret").await;
+        a.link_field("note_inside", "Note inside", "text", false)
+            .await;
+        let id = a.link("main", "Said", "/said", None).await;
+        a.tool(
+            "menu_link_update",
+            json!({ "id": id, "fields": { "note_inside": "between ourselves" } }),
+        )
+        .await
+        .expect("fill in the field");
+        a.limit_link_fields(&["note_inside"]).await;
+        let (_, keeper) = a.member("keeper", &["administer site menus"]).await;
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let html = keeper.page(&edit).await;
+        assert!(!html.contains("note_inside"), "{html}");
+        assert!(!html.contains("between ourselves"));
+        let mut fields = hidden(&html, LINK_FORM);
+        fields.extend(revision_of(&html));
+        for (name, value) in [
+            ("title", "Said again"),
+            ("path", "/said"),
+            ("note_inside", "mine"),
+        ] {
+            fields.push((name.to_string(), value.to_string()));
+        }
+        saved(&keeper.post(&edit, &fields).await);
+        let after = stored(id).await;
+        assert_eq!(after.title, "Said again");
+        assert_eq!(after.fields["note_inside"], json!("between ourselves"));
+    });
+}
+
+/// No screen shows a key only the kernel reads, nor what it holds.
+#[test]
+fn no_screen_shows_the_kernels_own_keys_of_a_link() {
+    run_test(async {
+        let a = seed_site("bg15vprivate").await;
+        a.page("Kept", "/kept", 1).await;
+        let id = a.link("main", "Kept", "/kept", None).await;
+        let other = a.link("footer", "Other", "/other", None).await;
+        sqlx::query(
+            "UPDATE item SET fields = fields || jsonb_build_object('_under', $2::text) WHERE id = $1",
+        )
+        .bind(id)
+        .bind(other.to_string())
+        .execute(&app().db)
+        .await
+        .unwrap();
+        app().state.items().invalidate(id);
+        let owner = a.owner().await;
+        for path in [
+            format!("{MENUS}/main"),
+            format!("{MENUS}/main/{id}/edit"),
+            format!("{MENUS}/main/{id}/delete"),
+        ] {
+            let html = owner.page(&path).await;
+            for key in OWN_KEYS {
+                assert!(!html.contains(&format!("\"{key}\"")), "{key} at {path}");
+            }
+            assert!(!html.contains(&other.to_string()), "{path}");
+        }
+    });
+}
+
+/// Loops are refused at the parent, with what was typed kept, and the form says
+/// what hiding a link does.
+#[test]
+fn a_loop_is_refused_at_the_parent() {
+    run_test(async {
+        let a = seed_site("bg15vloop").await;
+        let chain = a.chain("main", 3).await;
+        let owner = a.owner().await;
+        let edit = format!("{MENUS}/main/{}/edit", chain[0]);
+        let below = chain[2].to_string();
+        let html = owner.page(&edit).await;
+        let form = form_in(&html, LINK_FORM).unwrap();
+        assert!(!form.contains(&below), "a link under it is not offered");
+        assert!(
+            form.contains("A hidden link is not shown, and neither are the links under it."),
+            "{form}"
+        );
+        let answer = owner
+            .submit(
+                &edit,
+                LINK_FORM,
+                &[
+                    ("title", "Top"),
+                    ("path", "/top"),
+                    ("parent_id", &below),
+                    ("weight", "6"),
+                ],
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        let said = error_at(&answer.body, "parent_id").expect("an error at the parent");
+        assert!(said.contains("its own ancestor"), "{said}");
+        let form = form_in(&answer.body, LINK_FORM).unwrap();
+        for (name, typed) in [("title", "Top"), ("path", "/top"), ("weight", "6")] {
+            assert_eq!(common::input_value_in(form, name).as_deref(), Some(typed));
+        }
+    });
+}
+
+/// "Add another" on a field with several values answers whoever may change the
+/// menus, and nobody else with a form of theirs.
+#[test]
+fn a_field_with_several_values_takes_another_on_the_form() {
+    run_test(async {
+        let a = seed_site("bg15vmany").await;
+        a.link_field("tone", "Tones", "text", false).await;
+        a.many_values("tone").await;
+        let id = a.link("main", "Many", "/many", None).await;
+        let owner = a.owner().await;
+        for path in [
+            format!("{MENUS}/main/add"),
+            format!("{MENUS}/main/{id}/edit"),
+        ] {
+            let html = owner.page(&path).await;
+            let form = form_in(&html, LINK_FORM).unwrap();
+            assert!(form.contains("name=\"tone[0]\""), "{form}");
+            let token =
+                common::input_value_in(form, "_ajax_token").expect("a token for the script");
+            let answer = owner
+                .send(
+                    Request::post("/system/ajax")
+                        .header("content-type", "application/json")
+                        .header("X-CSRF-Token", token),
+                    json!({
+                        "form_build_id": common::form_build_id(&html, LINK_FORM),
+                        "trigger": "add_tone",
+                        "values": {},
+                    })
+                    .to_string(),
+                )
+                .await;
+            assert_eq!(answer.status, StatusCode::OK, "{path}: {}", answer.body);
+            assert!(answer.body.contains("tone[1]"), "{path}: {}", answer.body);
+        }
+        saved(
+            &owner
+                .submit(
+                    &format!("{MENUS}/main/{id}/edit"),
+                    LINK_FORM,
+                    &[
+                        ("title", "Many"),
+                        ("path", "/many"),
+                        ("tone[0]", "low"),
+                        ("tone[1]", "high"),
+                    ],
+                )
+                .await,
+        );
+        assert_eq!(stored(id).await.fields["tone"], json!(["low", "high"]));
+    });
+}
+
+/// A field of a link cannot take the name of a control its form has already.
+#[test]
+fn a_links_field_does_not_take_the_name_of_a_control_of_its_form() {
+    run_test(async {
+        let a = seed_site("bg15vnames").await;
+        for name in ["path", "parent_id", "hidden", "page", "revision", "link"] {
+            let refused = tenant_scope::scope(
+                scope_of(a.tenant),
+                app()
+                    .state
+                    .content_types()
+                    .add_field("menu_link", name, "Mine", "text"),
+            )
+            .await;
+            assert!(refused.is_err(), "{name}");
+        }
+    });
+}
+
+/// The menus' list leads to the fields of links, for whoever may open them.
+#[test]
+fn the_menus_lead_to_the_fields_of_links() {
+    run_test(async {
+        let a = seed_site("bg15vfieldlink").await;
+        let to = "href=\"/admin/structure/types/menu_link/fields\"";
+        let owner = a.owner().await;
+        let opens = owner
+            .get("/admin/structure/types/menu_link/fields")
+            .await
+            .status
+            == StatusCode::OK;
+        assert_eq!(owner.page(MENUS).await.contains(to), opens);
+        let (_, keeper) = a.member("keeper", &["administer site menus"]).await;
+        assert!(!keeper.page(MENUS).await.contains(to));
+        let admin = Browser::sign_in(NETWORK_HOST, &a.network_admin().await).await;
+        assert!(admin.page(MENUS).await.contains(to));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A page chosen by its title
+// ---------------------------------------------------------------------------
+
+/// Give a page another address, as its form does.
+async fn move_page(a: &Site, page: Uuid, address: &str) {
+    tenant_scope::scope(scope_of(a.tenant), async {
+        let db = &app().db;
+        for old in UrlAlias::find_all_by_source(db, &format!("/item/{page}"))
+            .await
+            .unwrap()
+        {
+            let change =
+                serde_json::from_value(json!({ "alias": address })).expect("an address change");
+            app()
+                .state
+                .aliases()
+                .update(old.id, change)
+                .await
+                .expect("give the page another address");
+        }
+    })
+    .await;
+}
+
+/// The links of the menu `menu` as drawn, without the front page: their addresses.
+async fn drawn(a: &Site, menu: &str) -> Vec<String> {
+    tenant_scope::scope(
+        scope_of(a.tenant),
+        trovato_kernel::models::MenuLink::find_by_menu_and_stage(&app().db, menu, LIVE_STAGE_ID),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|link| link.path)
+    .filter(|path| path != "/")
+    .collect()
+}
+
+/// Without a script a page is found with a button, chosen from what was found, and
+/// saved. The link then leads to the page at whatever address it has.
+#[test]
+fn a_page_is_found_chosen_and_followed() {
+    run_test(async {
+        let a = seed_site("bg15vpick").await;
+        let page = a.page("Opening hours", "/hours", 1).await;
+        a.page("Opening night", "/night", 1).await;
+        a.page("Contact", "/contact", 1).await;
+        let owner = a.owner().await;
+        let add = format!("{MENUS}/main/add");
+        let revisions = "SELECT count(*) FROM item WHERE tenant_id = $1 AND kind = 7";
+        let count = || async {
+            sqlx::query_scalar::<_, i64>(revisions)
+                .bind(a.tenant)
+                .fetch_one(&app().db)
+                .await
+                .unwrap()
+        };
+        let before = count().await;
+
+        let html = owner.page(&add).await;
+        let form = form_in(&html, LINK_FORM).unwrap();
+        let first = form.find("type=\"submit\"").expect("a button");
+        assert!(
+            form[first..].starts_with("type=\"submit\" name=\"op\""),
+            "Enter saves, and does not search"
+        );
+        let mut fields = hidden(&html, LINK_FORM);
+        for (name, value) in [
+            ("title", "When we are open"),
+            ("leads", "page"),
+            ("page", ""),
+            ("page_autocomplete", "opening"),
+            ("path", "/kept-too"),
+            ("weight", "3"),
+            ("find_pages", "1"),
+        ] {
+            fields.push((name.to_string(), value.to_string()));
+        }
+        let answer = owner.post(&add, &fields).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        assert_eq!(count().await, before, "a search stores nothing");
+        let form = form_in(&answer.body, LINK_FORM).unwrap();
+        assert!(!form.contains("There is a problem"), "{form}");
+        for (name, typed) in [
+            ("title", "When we are open"),
+            ("page_autocomplete", "opening"),
+            ("path", "/kept-too"),
+            ("weight", "3"),
+        ] {
+            assert_eq!(
+                common::input_value_in(form, name).as_deref(),
+                Some(typed),
+                "{name} is kept"
+            );
+        }
+        assert!(
+            form.contains("Opening hours (") && form.contains("/hours)"),
+            "{form}"
+        );
+        assert!(form.contains("Opening night ("));
+        assert!(!form.contains("Contact ("));
+        let choice = format!("name=\"found\" value=\"{page}\"");
+        assert!(form.contains(&choice), "{form}");
+
+        let mut fields = hidden(&answer.body, LINK_FORM);
+        let page_id = page.to_string();
+        for (name, value) in [
+            ("title", "When we are open"),
+            ("leads", "page"),
+            ("page", ""),
+            ("page_autocomplete", "opening"),
+            ("found", &page_id),
+            ("path", "/kept-too"),
+            ("weight", "3"),
+        ] {
+            fields.push((name.to_string(), value.to_string()));
+        }
+        saved(&owner.post(&add, &fields).await);
+        let id = link_titled(&a, "When we are open").await;
+        assert_eq!(
+            stored(id).await.fields,
+            json!({ "link": { "target_item": page }, "weight": 3 })
+        );
+        assert_eq!(drawn(&a, "main").await, ["/hours"]);
+        move_page(&a, page, "/opening-times").await;
+        assert_eq!(
+            drawn(&a, "main").await,
+            ["/opening-times"],
+            "it follows the page"
+        );
+
+        // Its form opens on the page, and a save of its text leaves where it leads.
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let html = owner.page(&edit).await;
+        let form = form_in(&html, LINK_FORM).unwrap();
+        assert_eq!(
+            common::input_value_in(form, "page").as_deref(),
+            Some(page_id.as_str())
+        );
+        assert_eq!(
+            common::input_value_in(form, "page_autocomplete").as_deref(),
+            Some("Opening hours")
+        );
+        let mut fields = hidden(&html, LINK_FORM);
+        fields.extend(revision_of(&html));
+        for (name, value) in [
+            ("title", "Open"),
+            ("leads", "page"),
+            ("page", page_id.as_str()),
+            ("page_autocomplete", "Opening hours"),
+            ("weight", "3"),
+        ] {
+            fields.push((name.to_string(), value.to_string()));
+        }
+        saved(&owner.post(&edit, &fields).await);
+        assert_eq!(
+            stored(id).await.fields,
+            json!({ "link": { "target_item": page }, "weight": 3 })
+        );
+    });
+}
+
+/// The choice decides which of the two is stored, and a link written by an address
+/// follows its page once its editor picks the page.
+#[test]
+fn the_choice_decides_where_a_link_leads() {
+    run_test(async {
+        let a = seed_site("bg15vchoice").await;
+        let page = a.page("About us", "/about", 1).await;
+        let page_id = page.to_string();
+        let id = a.link("main", "About", "/about", None).await;
+        assert_eq!(stored(id).await.fields["_path"], json!("/about"));
+        let owner = a.owner().await;
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let html = owner.page(&edit).await;
+        assert_eq!(
+            common::input_value_in(form_in(&html, LINK_FORM).unwrap(), "path").as_deref(),
+            Some("/about"),
+            "it opens on the path as written"
+        );
+        let both = |leads: &'static str| {
+            let (owner, edit, page_id) = (&owner, &edit, &page_id);
+            async move {
+                owner
+                    .submit(
+                        edit,
+                        LINK_FORM,
+                        &[
+                            ("title", "About"),
+                            ("leads", leads),
+                            ("page", page_id),
+                            ("page_autocomplete", "About us"),
+                            ("path", "/elsewhere"),
+                        ],
+                    )
+                    .await
+            }
+        };
+        saved(&both("page").await);
+        assert_eq!(
+            stored(id).await.fields,
+            json!({ "link": { "target_item": page }, "weight": 0 })
+        );
+        saved(&both("path").await);
+        assert_eq!(
+            stored(id).await.fields["link"],
+            json!({ "uri": "/elsewhere" })
+        );
+
+        // One link to a page in a menu, however it is written.
+        let other = a.link("main", "Again", "/about", None).await;
+        let refused = both("page").await;
+        assert_eq!(refused.status, StatusCode::OK);
+        assert!(
+            refused
+                .body
+                .contains("A link with this path is already in this menu."),
+            "{}",
+            refused.body
+        );
+        a.tool("menu_link_delete", json!({ "id": other }))
+            .await
+            .unwrap();
+
+        // The tools take the one or the other.
+        a.tool("menu_link_update", json!({ "id": id, "page": page }))
+            .await
+            .unwrap();
+        assert_eq!(
+            stored(id).await.fields["link"],
+            json!({ "target_item": page })
+        );
+        let refused = a
+            .tool(
+                "menu_link_update",
+                json!({ "id": id, "page": page, "path": "/x" }),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ToolError::InvalidInput { .. })),
+            "{refused:?}"
+        );
+    });
+}
+
+/// A page the editor may not view is not found, and its id is refused as the id of no
+/// page is. A link that leads to one already keeps it.
+#[test]
+fn a_page_the_editor_may_not_view_is_neither_found_nor_taken() {
+    run_test(async {
+        let a = seed_site("bg15vunseen").await;
+        let secret = a.page("Merger plans", "/merger", 0).await;
+        let b = seed_site("bg15vunseenb").await;
+        let theirs = b.page("Merger elsewhere", "/theirs", 1).await;
+        let (keeper_id, keeper) = a.member("keeper", &["administer site menus"]).await;
+        let add = format!("{MENUS}/main/add");
+        let found = keeper
+            .submit(
+                &add,
+                LINK_FORM,
+                &[
+                    ("title", "X"),
+                    ("leads", "page"),
+                    ("page_autocomplete", "merger"),
+                    ("find_pages", "1"),
+                ],
+            )
+            .await;
+        assert_eq!(found.status, StatusCode::OK);
+        assert!(!found.body.contains("Merger plans"));
+        assert!(!found.body.contains("Merger elsewhere"));
+        assert!(found.body.contains("No page you may see"), "{}", found.body);
+        let listed = keeper
+            .page(&format!("{MENUS}/main/pages?type=&q=merger&limit=10"))
+            .await;
+        assert_eq!(listed, "[]");
+
+        let mut answers = Vec::new();
+        for id in [secret, theirs, Uuid::now_v7()] {
+            let refused = keeper
+                .submit(
+                    &add,
+                    LINK_FORM,
+                    &[("title", "X"), ("leads", "page"), ("page", &id.to_string())],
+                )
+                .await;
+            assert_eq!(refused.status, StatusCode::OK);
+            assert!(!refused.body.contains("Merger"), "{}", refused.body);
+            let at = refused
+                .body
+                .find("id=\"error-page\"")
+                .expect("an error at the page");
+            answers.push(refused.body[at..at + 160].to_string());
+            let tool = call(
+                a.tenant,
+                keeper_id,
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "X", "page": id }),
+            )
+            .await;
+            assert!(
+                matches!(tool, Err(ToolError::InvalidInput { .. })),
+                "{tool:?}"
+            );
+        }
+        assert!(
+            answers[0].contains("Choose a page from the list."),
+            "{}",
+            answers[0]
+        );
+        assert!(
+            answers.iter().all(|answer| *answer == answers[0]),
+            "{answers:?}"
+        );
+
+        // Led there by its address, which anybody may write.
+        let id = a.link("main", "Soon", "/merger", None).await;
+        call(
+            a.tenant,
+            keeper_id,
+            "menu_link_update",
+            json!({ "id": id, "page": secret }),
+        )
+        .await
+        .expect("the page the link leads to already");
+        let edit = format!("{MENUS}/main/{id}/edit");
+        let html = keeper.page(&edit).await;
+        assert!(!html.contains("Merger"), "{html}");
+        assert!(
+            html.contains("a page you may not see, at /merger"),
+            "{html}"
+        );
+        let mut fields = hidden(&html, LINK_FORM);
+        for (name, value) in [
+            ("title", "Later"),
+            ("leads", "page"),
+            ("page", &secret.to_string()),
+            ("page_autocomplete", ""),
+        ] {
+            fields.push((name.to_string(), value.to_string()));
+        }
+        saved(&keeper.post(&edit, &fields).await);
+        let after = stored(id).await;
+        assert_eq!(after.title, "Later");
+        assert_eq!(after.fields["link"], json!({ "target_item": secret }));
+    });
+}
+
+/// Words typed over the title of the page chosen are a search, though nobody pressed
+/// the button: the link is not saved to the page of before.
+#[test]
+fn words_typed_over_a_chosen_page_are_a_search() {
+    run_test(async {
+        let a = seed_site("bg15vretype").await;
+        let page = a.page("About us", "/about", 1).await;
+        let next = a.page("Archive", "/archive", 1).await;
+        let owner = a.owner().await;
+        let add = format!("{MENUS}/main/add");
+        let answer = owner
+            .submit(
+                &add,
+                LINK_FORM,
+                &[
+                    ("title", "X"),
+                    ("leads", "page"),
+                    ("page", &page.to_string()),
+                    ("page_autocomplete", "arch"),
+                ],
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert!(
+            answer.body.contains("Choose a page from the list."),
+            "{}",
+            answer.body
+        );
+        assert!(
+            answer
+                .body
+                .contains(&format!("name=\"found\" value=\"{next}\""))
+        );
+        assert!(!answer.body.contains(&page.to_string()), "{}", answer.body);
+    });
+}
+
+/// A search offers the first twenty and says when there are more. The search reads
+/// the title index, whatever the size of the site.
+#[test]
+fn a_search_offers_twenty_and_says_when_there_are_more() {
+    run_test(async {
+        let a = seed_site("bg15vmanyp").await;
+        for n in 1..=23 {
+            a.page(&format!("Room {n}"), &format!("/room-{n}"), 1).await;
+        }
+        let owner = a.owner().await;
+        let list = |typed: &'static str| {
+            let owner = &owner;
+            async move {
+                let body = owner
+                    .page(&format!(
+                        "{MENUS}/main/pages?type=&q={}",
+                        urlencoding::encode(typed)
+                    ))
+                    .await;
+                let found: Vec<Value> = serde_json::from_str(&body).expect("a list");
+                found
+                    .iter()
+                    .map(|page| page["title"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let rooms = list("room").await;
+        assert_eq!(rooms.len(), 20);
+        assert_eq!(
+            rooms[..3],
+            ["Room 1", "Room 2", "Room 3"],
+            "as people count"
+        );
+        assert_eq!(
+            list("ROOM 2").await,
+            ["Room 2", "Room 20", "Room 21", "Room 22", "Room 23"]
+        );
+        assert_eq!(list("room %").await, Vec::<String>::new());
+        assert_eq!(list("room 7").await, ["Room 7"]);
+        let answer = owner
+            .submit(
+                &format!("{MENUS}/main/add"),
+                LINK_FORM,
+                &[
+                    ("leads", "page"),
+                    ("page_autocomplete", "room"),
+                    ("find_pages", "1"),
+                ],
+            )
+            .await;
+        assert_eq!(answer.body.matches("name=\"found\"").count(), 20);
+        assert!(
+            answer.body.contains("The first 20 pages"),
+            "{}",
+            answer.body
+        );
+        let empty = owner
+            .submit(
+                &format!("{MENUS}/main/add"),
+                LINK_FORM,
+                &[("leads", "page"), ("find_pages", "1")],
+            )
+            .await;
+        assert!(empty.body.contains("title first."), "{}", empty.body);
+    });
+}
+
+/// The list of pages is for those who may change the menus.
+#[test]
+fn only_who_may_change_the_menus_searches_for_a_links_page() {
+    run_test(async {
+        let a = seed_site("bg15vsearchers").await;
+        let path = format!("{MENUS}/main/pages?type=&q=home");
+        let (_, editor) = a.member("editor", &["edit any content"]).await;
+        assert_eq!(editor.get(&path).await.status, StatusCode::FORBIDDEN);
+        assert_ne!(
+            Browser::anonymous(&a.host).get(&path).await.status,
+            StatusCode::OK
+        );
+        let (_, keeper) = a.member("keeper", &["administer site menus"]).await;
+        assert_eq!(keeper.get(&path).await.status, StatusCode::OK);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The page of a menu
+// ---------------------------------------------------------------------------
+
+/// The row of the link `id` on its menu's page.
+fn row_of(html: &str, id: Uuid) -> &str {
+    let at = html
+        .find(&format!("id=\"row-{id}\""))
+        .unwrap_or_else(|| panic!("no row for {id}: {html}"));
+    let start = html[..at].rfind("<tr").expect("a row");
+    &html[start..start + html[start..].find("</tr>").expect("the row's end")]
+}
+
+/// The page of a menu says where each link leads: by the page's title to who may view
+/// the page, and else by the address the menu prints, on Live and on a stage.
+#[test]
+fn the_page_of_a_menu_says_where_each_link_leads() {
+    run_test(async {
+        let a = seed_site("bg15vtree").await;
+        let shown = a.page("About the museum", "/about", 1).await;
+        let draft = a.page("Merger plans", "/merger", 0).await;
+        let staged = a.page("Next season", "/next", 1).await;
+        let stage = common::create_test_stage(app(), "bg15vtree").await;
+        a.to_stage(staged, stage).await;
+        let about = a.link("main", "About", "/about", None).await;
+        let merger = a.link("main", "Soon", "/merger", Some(about)).await;
+        let next = a.link("main", "Later", "/next", None).await;
+        let away = a
+            .link("main", "Friends", "https://example.org/", None)
+            .await;
+        a.tool("menu_link_update", json!({ "id": away, "hidden": true }))
+            .await
+            .unwrap();
+        for id in [shown, draft, staged] {
+            app().state.items().invalidate(id);
+        }
+
+        let (_, keeper) = a.member("keeper", &["administer site menus"]).await;
+        let html = keeper.page(&format!("{MENUS}/main")).await;
+        let row = row_of(&html, about);
+        assert!(
+            row.contains("About the museum") && row.contains("/about"),
+            "{row}"
+        );
+        assert!(!row.contains("may not see"), "{row}");
+        for (id, title, address) in [
+            (merger, "Merger plans", "/merger"),
+            (next, "Next season", "/next"),
+        ] {
+            let row = row_of(&html, id);
+            assert!(row.contains(address), "{row}");
+            assert!(row.contains("A page you may not see"), "{row}");
+            assert!(!html.contains(title), "{title}");
+        }
+        assert!(
+            row_of(&html, merger).contains(">About<"),
+            "its parent is named"
+        );
+        let row = row_of(&html, away);
+        assert!(
+            row.contains("https://example.org/") && row.contains("Hidden"),
+            "{row}"
+        );
+        assert!(!row.contains("may not see"), "{row}");
+        let delete = keeper.page(&format!("{MENUS}/main/{merger}/delete")).await;
+        assert!(delete.contains("A page you may not see") && delete.contains("/merger"));
+        assert!(!delete.contains("Merger plans"));
+
+        // Its owner may view every page of the site.
+        let owner = a.owner().await;
+        let html = owner.page(&format!("{MENUS}/main")).await;
+        assert!(row_of(&html, merger).contains("Merger plans"), "{html}");
+        let delete = owner.page(&format!("{MENUS}/main/{about}/delete")).await;
+        assert!(delete.contains("About the museum"), "{delete}");
+    });
+}
+
+/// A menu's page sends as many statements for a thousand links as for ten, and reads
+/// the links by their menu.
+#[test]
+fn a_menu_of_a_thousand_links_reads_no_more_than_one_of_ten() {
+    run_test(async {
+        let a = seed_site("bg15vsize").await;
+        a.menu("small").await;
+        a.menu("large").await;
+        for (menu, links) in [("small", 10), ("large", 1000)] {
+            a.many_links(menu, links).await;
+        }
+        let owner = a.owner().await;
+        let read = async |path: String| {
+            // Once for what is read once.
+            owner.page(&path).await;
+            let (answer, statements) = statements_of(owner.get(&path)).await;
+            assert_eq!(answer.status, StatusCode::OK, "{path}");
+            statements
+        };
+        let link_in = |menu: &'static str, n: i32| async move {
+            sqlx::query_scalar::<_, Uuid>("SELECT md5($1 || $2::int)::uuid")
+                .bind(menu)
+                .bind(n)
+                .fetch_one(&app().db)
+                .await
+                .unwrap()
+        };
+        let first = link_in("large", 7).await;
+        let small = link_in("small", 7).await;
+        for (of_ten, of_a_thousand) in [
+            (format!("{MENUS}/small"), format!("{MENUS}/large")),
+            (format!("{MENUS}/small/add"), format!("{MENUS}/large/add")),
+            (
+                format!("{MENUS}/small/{small}/edit"),
+                format!("{MENUS}/large/{first}/edit"),
+            ),
+            (
+                format!("{MENUS}/small/{small}/delete"),
+                format!("{MENUS}/large/{first}/delete"),
+            ),
+        ] {
+            let (ten, thousand) = (read(of_ten).await, read(of_a_thousand.clone()).await);
+            assert!(ten > 0, "statements are counted");
+            assert_eq!(ten, thousand, "{of_a_thousand}");
+        }
+        let html = owner.page(&format!("{MENUS}/large")).await;
+        assert!(html.contains("Page 1</"), "a page's title: {html}");
+
+        let mut tx = app().db.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN SELECT id, menu_name, path, title, parent_id, weight, hidden, plugin, \
+                    stage_id, created, changed, target_id \
+             FROM {} menu_link WHERE menu_name = 'large' AND stage_id = '{LIVE_STAGE_ID}' \
+               AND tenant_id = '{}' ORDER BY weight ASC, title ASC, id ASC",
+            trovato_kernel::models::menu_link_store::LINK_ROWS,
+            a.tenant
+        )))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("idx_item_menu_links"), "{plan}");
+    });
+}
+
+/// Nobody reads, changes or guesses the links of another site's menu.
+#[test]
+fn a_links_screens_answer_nothing_about_another_site() {
+    run_test(async {
+        let a = seed_site("bg15visoa").await;
+        let b = seed_site("bg15visob").await;
+        b.page("Their page", "/their-page", 1).await;
+        let theirs = b.link("main", "Their link", "/their-page", None).await;
+        let owner = a.owner().await;
+        let html = owner.page(&format!("{MENUS}/main")).await;
+        assert!(!html.contains("Their link"));
+        for path in [
+            format!("{MENUS}/main/{theirs}/edit"),
+            format!("{MENUS}/main/{theirs}/delete"),
+        ] {
+            assert_eq!(
+                owner.get(&path).await.status,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+            let said = owner.get(&path).await.body;
+            assert!(
+                !said.contains("Their") && !said.contains("their-page"),
+                "{said}"
+            );
+        }
+        for (tool, input) in [
+            ("menu_link_update", json!({ "id": theirs, "title": "Mine" })),
+            ("menu_link_delete", json!({ "id": theirs })),
+            (
+                "menu_link_create",
+                json!({ "menu_name": "main", "title": "Under", "path": "/x", "parent_id": theirs.to_string() }),
+            ),
+        ] {
+            assert!(a.tool(tool, input).await.is_err(), "{tool}");
+        }
+        assert_eq!(stored(theirs).await.title, "Their link");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The menu settings of a page's own form
+// ---------------------------------------------------------------------------
+
+/// The fields that ask for a link in `menu` on the form of a page.
+fn menu_settings(menu: &str, shown: Option<Uuid>) -> Vec<(String, String)> {
+    [
+        ("_menu_rendered", "1".to_string()),
+        (
+            "_menu_link",
+            shown.map(|id| id.to_string()).unwrap_or_default(),
+        ),
+        ("menu_enabled", "1".to_string()),
+        ("menu_title", String::new()),
+        ("menu_parent", format!("{menu}:")),
+        ("menu_weight", "0".to_string()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect()
+}
+
+/// A link made on a page's form leads to the page, at the address it has and at the
+/// next one. One written with the page's id before stays as it was written.
+#[test]
+fn a_link_made_on_a_pages_form_follows_the_page() {
+    run_test(async {
+        let a = seed_site("bg15vitem").await;
+        let page = a.page("About us", "/about", 1).await;
+        let owner = a.owner().await;
+        let form = format!("/admin/content/{page}/edit");
+        let save = async |shown: Option<Uuid>, title: &str| {
+            let html = owner.page(&form).await;
+            let mut fields = hidden(&html, "item_edit_page");
+            fields.push(("title".to_string(), title.to_string()));
+            fields.extend(menu_settings("main", shown));
+            saved(&owner.post(&form, &fields).await);
+        };
+        save(None, "About us").await;
+        let id = link_titled(&a, "About us").await;
+        assert_eq!(
+            stored(id).await.fields,
+            json!({ "link": { "target_item": page }, "weight": 0 })
+        );
+        assert_eq!(drawn(&a, "main").await, ["/about"]);
+        move_page(&a, page, "/who-we-are").await;
+        assert_eq!(drawn(&a, "main").await, ["/who-we-are"]);
+
+        // As the form wrote one before.
+        let old = json!({ "link": { "target_item": page }, "_path": format!("/item/{page}"), "weight": 0 });
+        sqlx::query("UPDATE item SET fields = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&old)
+            .execute(&app().db)
+            .await
+            .unwrap();
+        app().state.items().invalidate(id);
+        save(Some(id), "Who we are").await;
+        let after = stored(id).await;
+        assert_eq!(after.title, "Who we are");
+        assert_eq!(after.fields, old);
+    });
+}
+
+/// The form of a page names the links written with its address, which are not its own,
+/// and reads them with the links it reads anyway.
+#[test]
+fn the_form_of_a_page_names_the_links_written_with_its_address() {
+    run_test(async {
+        let a = seed_site("bg15vnote").await;
+        let page = a.page("About us", "/about", 1).await;
+        let other = a.page("Contact", "/contact", 1).await;
+        let owner = a.owner().await;
+        let form = format!("/admin/content/{page}/edit");
+        let read = async || {
+            owner.page(&form).await;
+            let (answer, statements) = statements_of(owner.get(&form)).await;
+            assert_eq!(answer.status, StatusCode::OK);
+            (answer.body, statements)
+        };
+        a.link("main", "Other", "/contact", None).await;
+        let (html, before) = read().await;
+        assert!(!html.contains("This page is also in"), "{html}");
+        let id = a.link("main", "About", "/about", None).await;
+        let (html, after) = read().await;
+        assert!(
+            html.contains("This page is also in Main") && html.contains("as a link to /about."),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!("href=\"{MENUS}/main/{id}/edit\"")),
+            "{html}"
+        );
+        let form_html = form_in(&html, "item_edit_page").unwrap();
+        assert_eq!(
+            common::input_value_in(form_html, "_menu_link")
+                .as_deref()
+                .unwrap_or_default(),
+            "",
+            "it is not the form's own"
+        );
+        assert!(before > 0);
+        assert_eq!(before, after, "the note costs no statement");
+
+        // A save of the page leaves it alone.
+        let mut fields = hidden(&html, "item_edit_page");
+        fields.push(("title".to_string(), "About us".to_string()));
+        fields.push(("_menu_rendered".to_string(), "1".to_string()));
+        fields.push(("_menu_link".to_string(), String::new()));
+        let kept = stored(id).await;
+        saved(&owner.post(&form, &fields).await);
+        assert_eq!(stored(id).await.fields, kept.fields);
+
+        // Nobody who may not change the menus reads of it.
+        let (_, editor) = a
+            .member("editor", &["edit any page content", "edit any content"])
+            .await;
+        let answer = editor.get(&form).await;
+        assert!(!answer.body.contains("This page is also in"));
+        let _ = other;
     });
 }
