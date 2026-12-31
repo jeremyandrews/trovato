@@ -451,11 +451,9 @@ async fn lens_lock() -> sqlx::PgConnection {
     let mut conn = sqlx::PgConnection::connect(&database_url)
         .await
         .expect("a lock connection");
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(LENS_LOCK)
-        .execute(&mut conn)
-        .await
-        .expect("take the lens lock");
+    // Asked for, not waited for in a statement: whoever holds it may be starting
+    // an app with the stock plugins, which builds an index.
+    common::wait_for_key(&mut conn, LENS_LOCK).await;
     conn
 }
 

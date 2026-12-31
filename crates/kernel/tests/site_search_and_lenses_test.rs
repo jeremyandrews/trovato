@@ -23,10 +23,12 @@ use common::{TestApp, extract_cookies, form_fields, run_test};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::cache::generation::{CacheKind, bump_tenant};
+use trovato_kernel::cache::page;
 use trovato_kernel::config_storage::DirectConfigStorage;
 use trovato_kernel::config_storage::yaml as config_yaml;
 use trovato_kernel::display::store;
 use trovato_kernel::middleware::TenantResolution;
+use trovato_kernel::middleware::edge_cache::DEFAULT_TAG_HEADER;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
 use trovato_kernel::models::tenant::DEFAULT_TENANT_ID;
 use trovato_kernel::models::{CreateItem, ItemType, User};
@@ -327,6 +329,12 @@ async fn visit(site: &Site, path: &str) -> String {
 
 /// A page of `site` as a visitor sees it, and what the page cache did.
 async fn visit_cached(site: &Site, path: &str) -> (String, Option<String>) {
+    let (body, cache, _) = visit_tagged(site, path).await;
+    (body, cache)
+}
+
+/// [`visit_cached`], and the tags a purge of the page would name.
+async fn visit_tagged(site: &Site, path: &str) -> (String, Option<String>, Vec<String>) {
     let response = app()
         .request(
             Request::get(path)
@@ -343,12 +351,21 @@ async fn visit_cached(site: &Site, path: &str) -> (String, Option<String>) {
         .get(PAGE_CACHE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let tags = response
+        .headers()
+        .get(DEFAULT_TAG_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split([' ', ','])
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect();
     let bytes = to_bytes(response.into_body(), 8 * 1024 * 1024)
         .await
         .unwrap();
     let body = String::from_utf8_lossy(&bytes).into_owned();
     assert_eq!(status, StatusCode::OK, "{} {path}: {body}", site.host);
-    (body, cache)
+    (body, cache, tags)
 }
 
 /// The titles a visitor of `site` finds by `word`, best first.
@@ -774,23 +791,21 @@ async fn vectors(tenant: Uuid, kind: &str) -> BTreeMap<Uuid, String> {
     .collect()
 }
 
-/// How often a purge of every page, or of every page that lists items, was asked
-/// for by any test that uses this Redis. Both reach every site: an item saved
-/// anywhere clears the listings and search pages of all.
-async fn shared_purges() -> Vec<Option<String>> {
+/// How often each of `tags` was purged, by any test that uses this Redis.
+async fn purges(tags: &BTreeSet<String>) -> BTreeMap<String, Option<String>> {
     let mut redis = app()
         .state
         .redis()
         .get_multiplexed_async_connection()
         .await
         .expect("connect to Redis");
-    redis::cmd("HMGET")
-        .arg(trovato_kernel::cache::page::TAGS_KEY)
-        .arg("site")
-        .arg("items")
+    let counts: Vec<Option<String>> = redis::cmd("HMGET")
+        .arg(page::TAGS_KEY)
+        .arg(tags.iter().collect::<Vec<_>>())
         .query_async(&mut redis)
         .await
-        .expect("read the purges")
+        .expect("read the purges");
+    tags.iter().cloned().zip(counts).collect()
 }
 
 /// A change of a weight or a lens clears the cached pages of its own site that
@@ -817,16 +832,21 @@ fn a_change_reaches_the_pages_and_the_index_of_its_own_site_alone() {
         }
         for changed in 0..sites.len() {
             for lens in [true, false] {
-                // Another test may purge pages of every site meanwhile, which says
-                // nothing about this change: then it is made again. A change that
-                // did so itself would do it each time, and end at the bound.
+                // Another test may purge pages of the main site or of every site
+                // meanwhile, which says nothing about this change: then it is made
+                // again. A change that did so itself would do it each time, and end
+                // at the bound. What names a site or the type of this test, no
+                // other test purges.
                 let mut others_purged = 0;
                 for weight in ['B', 'C'].into_iter().cycle() {
-                    let purges = shared_purges().await;
-                    let seen = change_and_look(&sites, &paths, &kind, changed, lens, weight).await;
-                    if shared_purges().await != purges {
+                    let (seen, purged) =
+                        change_and_look(&sites, &paths, &kind, changed, lens, weight).await;
+                    if !purged.is_empty() {
                         others_purged += 1;
-                        assert!(others_purged < 50, "every change purges every page");
+                        assert!(
+                            others_purged < 50,
+                            "every change of site {changed} (lens: {lens}) purges {purged:?}"
+                        );
                         continue;
                     }
                     let expected: Vec<Seen> = (0..sites.len())
@@ -862,7 +882,9 @@ struct Seen {
 }
 
 /// The site numbered `changed` changes its lens or its weight of `kind`: what
-/// that did to each of `sites`, whose item page and search page are in `paths`.
+/// that did to each of `sites`, whose item page and search page are in `paths`, and
+/// the tags purged meanwhile that are on a page of another site and that another
+/// test may purge.
 async fn change_and_look(
     sites: &[Site],
     paths: &[[String; 2]],
@@ -870,7 +892,7 @@ async fn change_and_look(
     changed: usize,
     lens: bool,
     weight: char,
-) -> Vec<Seen> {
+) -> (Vec<Seen>, Vec<String>) {
     settle().await;
     let tenants: Vec<Uuid> = sites.iter().map(|s| s.tenant).collect();
     sqlx::query(
@@ -880,15 +902,37 @@ async fn change_and_look(
     .execute(&app().db)
     .await
     .unwrap();
-    let mut cached = Vec::new();
     let mut before = Vec::new();
-    for (site, paths) in sites.iter().zip(paths) {
-        let path = &paths[usize::from(!lens)];
-        visit_cached(site, path).await;
-        cached.push(visit_cached(site, path).await.1.as_deref() == Some("hit"));
-    }
     for tenant in &tenants {
         before.push(vectors(*tenant, kind).await);
+    }
+    // Every page is stored, and none was purged since the counts were read. A page
+    // is not stored when anything at all is purged while it is drawn.
+    let mut cached = Vec::new();
+    let mut counted = BTreeMap::new();
+    for _ in 0..200 {
+        let mut shared = BTreeSet::new();
+        for (n, (site, paths)) in sites.iter().zip(paths).enumerate() {
+            let path = &paths[usize::from(!lens)];
+            let (.., tags) = visit_tagged(site, path).await;
+            assert!(tags.iter().any(|tag| tag == "site"), "{path}: {tags:?}");
+            if n != changed {
+                shared.extend(tags);
+            }
+        }
+        // Those of the sites and the type this test made are its own.
+        shared.retain(|tag| {
+            !tag.contains(kind) && !tenants[1..].iter().any(|t| tag.contains(&t.to_string()))
+        });
+        counted = purges(&shared).await;
+        cached.clear();
+        for (site, paths) in sites.iter().zip(paths) {
+            let answer = visit_cached(site, &paths[usize::from(!lens)]).await.1;
+            cached.push(answer.as_deref() == Some("hit"));
+        }
+        if cached.iter().all(|hit| *hit) {
+            break;
+        }
     }
     if lens {
         set_lens(&sites[changed], kind, "full", "second").await;
@@ -896,18 +940,27 @@ async fn change_and_look(
         set_weight(&sites[changed], kind, "first", weight).await;
     }
     settle().await;
+    let mut after = Vec::new();
+    for (site, paths) in sites.iter().zip(paths) {
+        after.push(visit_cached(site, &paths[usize::from(!lens)]).await.1);
+    }
+    let now = purges(&counted.keys().cloned().collect()).await;
+    let purged = now
+        .into_iter()
+        .filter(|(tag, count)| counted[tag] != *count)
+        .map(|(tag, _)| tag)
+        .collect();
     let mut seen = Vec::new();
     for (n, (site, paths)) in sites.iter().zip(paths).enumerate() {
-        let after = visit_cached(site, &paths[usize::from(!lens)]).await.1;
         seen.push(Seen {
             was_cached: cached[n],
-            still_cached: after.as_deref() == Some("hit"),
+            still_cached: after[n].as_deref() == Some("hit"),
             drawn_anew: visit(site, &paths[0]).await.contains("vermilion"),
             queued: queued(site, kind).await > 0,
             indexed_again: vectors(tenants[n], kind).await != before[n],
         });
     }
-    seen
+    (seen, purged)
 }
 
 /// A lens another server saved for one site is drawn here once its bump

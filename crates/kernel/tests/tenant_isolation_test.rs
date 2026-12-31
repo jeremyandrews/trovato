@@ -4346,11 +4346,11 @@ fn job_app() -> &'static TestApp {
                 // copy of this binary on the database: another copy's start
                 // would remove it before this app had read it.
                 let mut turn = pool.acquire().await.expect("a connection for the turn");
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(JOB_TURN_KEY)
-                    .execute(&mut *turn)
-                    .await
-                    .expect("take the job fixture's turn");
+                // Asked for, not waited for in a statement: its holder's start
+                // waits for the migration lock, which another start may hold
+                // while it builds the audit log's index.
+                let key = common::key_of(&mut turn, JOB_TURN_KEY).await;
+                common::wait_for_key(&mut turn, key).await;
                 trovato_kernel::plugin::status::install_plugin(&pool, JOB_PLUGIN, "1.0.0")
                     .await
                     .expect("enable the fixture");
@@ -9246,11 +9246,9 @@ fn plugins_app() -> &'static TestApp {
                 // rows a test holding PLUGIN_TURN_KEY in another process
                 // (the flake gate's other lane) is using: wait for its turn.
                 let mut turn = pool.acquire().await.expect("a connection for the turn");
-                sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
-                    .bind(PLUGIN_TURN_KEY)
-                    .execute(&mut *turn)
-                    .await
-                    .expect("take the plugin turn");
+                // Asked for, as the job fixture's turn is.
+                let key = common::key_of(&mut turn, PLUGIN_TURN_KEY).await;
+                common::wait_for_key(&mut turn, key).await;
                 for plugin in [ROUTES_PLUGIN, FORMS_PLUGIN] {
                     trovato_kernel::plugin::status::install_plugin(&pool, plugin, "1.0.0")
                         .await
@@ -13517,49 +13515,71 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                 .await
                 .expect("move the item onto its site");
         }
-        // Both sites' items cached, as their own sites' requests do.
+        // A site made for an account that was free clears every site's items (its
+        // own came with it), and tests that hold no turn make such sites. That
+        // says nothing about this write: then it is made again. A write that
+        // cleared the whole kind itself would do it each time, and end at the bound.
         let items = app.state.items();
-        items.clear_local();
-        common::settle_cache_generations().await;
-        for (item, tenant) in [(item_a, site_a), (item_b, site_b)] {
-            tenant_scope::scope(scope_of(tenant), async {
-                assert!(items.load(item).await.unwrap().is_some());
-            })
-            .await;
-        }
-
-        // Both rows change under the cache.
-        for item in [item_a, item_b] {
-            sqlx::query("UPDATE item SET title = 'bg62 changed' WHERE id = $1")
-                .bind(item)
-                .execute(&app.db)
-                .await
-                .unwrap();
-        }
-
-        // A write on site A: its bump drops site A's entries on this server's
-        // poller and every other server's, and no one else's.
-        // Only the bump, as another server's write sends it: the entry on this
-        // server goes only if the poller applies the site's clear, and site B's
-        // only if it does not clear the whole kind.
-        trovato_kernel::cache::generation::bump_tenant(
-            trovato_kernel::cache::generation::CacheKind::Items,
-            site_a,
-        );
-        common::settle_cache_generations().await;
-
+        let whole_kind = || {
+            trovato_kernel::cache::generation::current(
+                app.state.redis(),
+                trovato_kernel::cache::generation::CacheKind::Items,
+            )
+        };
         let title = |item, tenant| async move {
             tenant_scope::scope(scope_of(tenant), async {
                 items.load(item).await.unwrap().unwrap().title
             })
             .await
         };
-        assert_eq!(title(item_a, site_a).await, "bg62 changed", "A is fresh");
-        assert_eq!(
-            title(item_b, site_b).await,
-            "bg62 site b item",
-            "B is still served from its cache"
-        );
+        let retitle = |item, title: &'static str| async move {
+            sqlx::query("UPDATE item SET title = $2 WHERE id = $1")
+                .bind(item)
+                .bind(title)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        for round in 1.. {
+            retitle(item_a, "bg62 site a item").await;
+            retitle(item_b, "bg62 site b item").await;
+            // Both sites' items cached, as their own sites' requests do.
+            let cleared = whole_kind().await;
+            items.clear_local();
+            common::settle_cache_generations().await;
+            assert_eq!(title(item_a, site_a).await, "bg62 site a item");
+            assert_eq!(title(item_b, site_b).await, "bg62 site b item");
+
+            // Both rows change under the cache.
+            retitle(item_a, "bg62 changed").await;
+            retitle(item_b, "bg62 changed").await;
+
+            // A write on site A: its bump drops site A's entries on this server's
+            // poller and every other server's, and no one else's.
+            // Only the bump, as another server's write sends it: the entry on this
+            // server goes only if the poller applies the site's clear, and site B's
+            // only if it does not clear the whole kind.
+            trovato_kernel::cache::generation::bump_tenant(
+                trovato_kernel::cache::generation::CacheKind::Items,
+                site_a,
+            );
+            common::settle_cache_generations().await;
+
+            let after = (title(item_a, site_a).await, title(item_b, site_b).await);
+            if whole_kind().await != cleared {
+                assert!(
+                    round < 40,
+                    "every write on site A clears every site's items"
+                );
+                continue;
+            }
+            assert_eq!(after.0, "bg62 changed", "A is fresh");
+            assert_eq!(
+                after.1, "bg62 site b item",
+                "B is still served from its cache"
+            );
+            break;
+        }
     });
 }
 
