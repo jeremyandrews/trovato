@@ -464,6 +464,14 @@ pub async fn reconcile_with(
     Ok(out)
 }
 
+/// The body of the copy trigger in place.
+async fn installed_trigger(conn: &mut sqlx::PgConnection) -> Result<Option<String>> {
+    sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE proname = 'trovato_item_filter_values'")
+        .fetch_optional(conn)
+        .await
+        .context("reading the copy trigger")
+}
+
 /// Install the trigger body that copies `copied`'s fields, unless the one in
 /// place already does. Returns whether it changed.
 async fn install_trigger(
@@ -471,19 +479,25 @@ async fn install_trigger(
     copied: &[(String, Vec<(String, FieldKind)>)],
 ) -> Result<bool> {
     let body = field_sql::trigger_body_sql(copied);
-    let current: Option<String> = sqlx::query_scalar(
-        "SELECT prosrc FROM pg_proc WHERE proname = 'trovato_item_filter_values'",
-    )
-    .fetch_optional(pool)
-    .await
-    .context("reading the copy trigger")?;
+    let current = installed_trigger(&mut *pool.acquire().await?).await?;
     if current.as_deref() == Some(body.as_str()) {
         return Ok(false);
     }
+    // Two servers replacing one function at once is an error (`tuple concurrently
+    // updated`), so they take turns, and the later one looks again.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(209, 1)")
+        .execute(&mut *tx)
+        .await
+        .context("waiting to install the copy trigger")?;
+    if installed_trigger(&mut tx).await?.as_deref() == Some(body.as_str()) {
+        return Ok(false);
+    }
     sqlx::query(AssertSqlSafe(field_sql::trigger_function_sql(copied)))
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .context("installing the copy trigger")?;
+    tx.commit().await.context("installing the copy trigger")?;
     Ok(true)
 }
 
@@ -597,13 +611,51 @@ async fn drop_one(
     let result = async {
         sqlx::query(AssertSqlSafe(drop)).execute(&mut *conn).await?;
         if let Some(sql) = stats {
-            sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await?;
+            drop_statistics(&mut conn, sql).await?;
         }
         anyhow::Ok(())
     }
     .await;
     let _ = sqlx::query(DDL_UNLOCK_SQL).execute(&mut *conn).await;
     result
+}
+
+/// How often [`drop_statistics`] tries, half a second apart, before the drop is left for a
+/// later run.
+const DROP_STATISTICS_TRIES: u32 = 60;
+
+/// Run `sql`, a `DROP STATISTICS` of statistics on `item`, while nothing reads the table.
+///
+/// The planner lists a table's statistics and then reads each, under a lock that `DROP
+/// STATISTICS` does not wait for: a query between the two steps fails with `cache lookup
+/// failed for statistics object`. So this takes the lock every reader conflicts with. A
+/// reader that comes while it waits for one waits behind it, so it waits 200 ms at most and
+/// then lets them by before it asks again.
+async fn drop_statistics(conn: &mut sqlx::PgConnection, sql: String) -> Result<()> {
+    use sqlx::Connection as _;
+
+    for _ in 0..DROP_STATISTICS_TRIES {
+        let mut tx = conn.begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '200ms'")
+            .execute(&mut *tx)
+            .await?;
+        let locked = sqlx::query("LOCK TABLE item IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await;
+        match locked {
+            Ok(_) => {
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
+                return Ok(tx.commit().await?);
+            }
+            // lock_not_available
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => {
+                tx.rollback().await?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    anyhow::bail!("the item table was never free to drop a field's statistics")
 }
 
 /// Seconds after a failed build before [`reconcile`] queues it again: a

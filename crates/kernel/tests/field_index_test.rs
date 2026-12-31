@@ -991,6 +991,98 @@ async fn drains_at_once_build_every_index() {
     assert!(field_index::missing(&site.pool).await.unwrap().is_empty());
 }
 
+/// Servers that reconcile at once take turns to install the copy trigger. Before they did,
+/// all but one failed with `tuple concurrently updated`.
+#[tokio::test]
+async fn reconciling_at_once_installs_the_trigger() {
+    let site = site("field_index_trigger_together").await;
+    let types = site.types.list();
+    let used = HashSet::new();
+    for round in 0..10 {
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION trovato_item_filter_values() RETURNS trigger \
+             LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; /* {round} */ $$"
+        )))
+        .execute(&site.pool)
+        .await
+        .unwrap();
+        let at_once = || field_index::reconcile_with(&site.pool, &types, &used);
+        let (a, b, c, d) = tokio::join!(at_once(), at_once(), at_once(), at_once());
+        let changed = [a, b, c, d].map(|r| r.unwrap().trigger_changed);
+        let changed = changed.iter().filter(|changed| **changed).count();
+        assert_eq!(changed, 1, "one server installs it, round {round}");
+    }
+}
+
+/// A field's statistics are dropped while no other statement reads `item`. A statement being
+/// planned holds no more than the table's weakest lock, which `DROP STATISTICS` does not
+/// wait for, and it failed with `cache lookup failed for statistics object` when they went
+/// between two of its steps. Waiting for it holds nobody else up for long.
+#[tokio::test]
+async fn statistics_are_dropped_beside_no_reader() {
+    let site = site("field_index_stats_drop").await;
+    site.build_indexes().await;
+    let (field, index): (String, String) = sqlx::query_as(
+        "SELECT field_name, index_name FROM item_field_index f WHERE item_type = $1 \
+         AND EXISTS (SELECT 1 FROM pg_statistic_ext WHERE stxname = \
+         replace(f.index_name, 'item_fx_', 'item_fs_')) ORDER BY field_name LIMIT 1",
+    )
+    .bind(TYPE)
+    .fetch_one(&site.pool)
+    .await
+    .unwrap();
+    let there = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM pg_statistic_ext WHERE stxname = $1")
+            .bind(index.replace("item_fx_", "item_fs_"))
+            .fetch_one(&site.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(there().await, 1);
+    // The index's own drop waits for the reader below by itself, so it is gone before.
+    sqlx::query(AssertSqlSafe(format!("DROP INDEX {index}")))
+        .execute(&site.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE item_field_index SET state = 'dropping', requested = 0, started = NULL \
+         WHERE item_type = $1 AND field_name = $2",
+    )
+    .bind(TYPE)
+    .bind(&field)
+    .execute(&site.pool)
+    .await
+    .unwrap();
+
+    let mut reader = site.pool.begin().await.unwrap();
+    sqlx::query("SELECT count(*) FROM item WHERE false")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    let pool = site.pool.clone();
+    let drain = tokio::spawn(async move { field_index::drain_with(&pool, 0).await });
+    let mut slowest = Duration::ZERO;
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        let started = std::time::Instant::now();
+        sqlx::query("SELECT count(*) FROM item WHERE false")
+            .execute(&site.pool)
+            .await
+            .unwrap();
+        slowest = slowest.max(started.elapsed());
+        assert_eq!(there().await, 1, "dropped beside a reader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!drain.is_finished(), "it waits for the reader");
+    assert!(
+        slowest < Duration::from_secs(1),
+        "a page waited {slowest:?}"
+    );
+    reader.commit().await.unwrap();
+    assert_eq!(drain.await.unwrap().unwrap(), 1);
+    assert_eq!(there().await, 0);
+}
+
 /// When the content type cache has no entry for a type, Gather still reads
 /// each field by its kind, from the copy: a number range compares numbers and
 /// uses the field's index.
