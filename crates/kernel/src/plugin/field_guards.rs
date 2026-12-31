@@ -15,8 +15,9 @@
 //! The answer is held in memory with the plugins themselves, so it changes as
 //! they do: on the next start.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 use sqlx::PgPool;
 
@@ -43,10 +44,31 @@ pub struct MissingGuard {
 /// How many times a guard was asked and did not answer, in this process.
 static UNANSWERED: AtomicU64 = AtomicU64::new(0);
 
-/// Note that a guard was asked about fields and did not answer, so the
-/// response being made lacks fields it would have the next time.
-pub(crate) fn note_unanswered() {
+/// The plugins [`note_unanswered`] was told of, for the plugin page.
+static SILENT: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
+
+/// Note that `plugins` were asked about fields and did not answer, so the
+/// response being made lacks fields it would have the next time. Why each did
+/// not was logged as its call failed.
+pub(crate) fn note_unanswered(plugins: &[String]) {
     UNANSWERED.fetch_add(1, Ordering::SeqCst);
+    tracing::error!(
+        ?plugins,
+        "a plugin that guards fields did not answer: every field of this request is hidden from \
+         everyone but administrators"
+    );
+    let known = |silent: &BTreeSet<String>| plugins.iter().all(|p| silent.contains(p));
+    if !known(&SILENT.read().unwrap_or_else(PoisonError::into_inner)) {
+        let mut silent = SILENT.write().unwrap_or_else(PoisonError::into_inner);
+        silent.extend(plugins.iter().cloned());
+    }
+}
+
+/// The plugins that guard fields and, at least once since this server started,
+/// were asked and did not answer, by name.
+pub fn silent() -> Vec<String> {
+    let silent = SILENT.read().unwrap_or_else(PoisonError::into_inner);
+    silent.iter().cloned().collect()
 }
 
 /// The count [`note_unanswered`] raises. A response made while it moved is

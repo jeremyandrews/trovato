@@ -28,9 +28,11 @@ pub const TYPE: &str = "guarded_note";
 pub const PRIVATE: &str = "private_note";
 /// A field the guard says nothing about.
 pub const PUBLIC: &str = "public_note";
+/// The field a feed and a summary are made of. The guard says nothing about it.
+pub const BODY: &str = "body";
 /// What the private field holds: it must never reach a visitor.
 pub const SECRET: &str = "Zyzzyvasecret";
-/// What the public field holds.
+/// What the public field and the body hold.
 pub const OPEN: &str = "Quokkaopen";
 
 /// The guard's module.
@@ -70,6 +72,8 @@ pub struct Site {
     _root: tempfile::TempDir,
     /// `PLUGINS_DIR`.
     pub plugins: PathBuf,
+    /// The connections of the server started last.
+    running: std::sync::Mutex<Option<sqlx::PgPool>>,
 }
 
 impl Drop for Site {
@@ -103,6 +107,8 @@ impl Site {
               "label": "Private note", "required": false, "cardinality": 1, "settings": {} },
             { "field_name": PUBLIC, "field_type": { "Text": { "max_length": null } },
               "label": "Public note", "required": false, "cardinality": 1, "settings": {} },
+            { "field_name": BODY, "field_type": "TextLong",
+              "label": "Body", "required": false, "cardinality": 1, "settings": {} },
         ]);
         sqlx::query(
             "INSERT INTO item_type (type, label, description, has_title, plugin, settings) \
@@ -117,6 +123,7 @@ impl Site {
             db: Some(db),
             _root: root,
             plugins,
+            running: std::sync::Mutex::new(None),
         }
     }
 
@@ -159,7 +166,7 @@ impl Site {
             .expect("enable the plugin");
     }
 
-    /// Start a server, as a restart does.
+    /// Start a server, as a restart does: the one before it is stopped.
     pub async fn start(&self) -> TestApp {
         self.start_with(|_| {}).await
     }
@@ -169,14 +176,24 @@ impl Site {
         &self,
         customize: impl FnOnce(&mut trovato_kernel::config::Config),
     ) -> TestApp {
+        // The server before this one is gone, and its background tasks would
+        // hold its connections for the life of the process.
+        let before = self.running.lock().unwrap().take();
+        if let Some(before) = before {
+            before.close().await;
+        }
         let (url, plugins) = (self.url(), self.plugins.clone());
-        Box::pin(TestApp::with_config(move |config| {
+        let app = Box::pin(TestApp::with_config(move |config| {
             config.database_url = url;
             config.plugins_dirs = vec![plugins];
             config.database_max_connections = 5;
             customize(config);
         }))
-        .await
+        .await;
+        *self.running.lock().unwrap() = Some(app.db.clone());
+        let pool = app.db.clone();
+        common::defer_cleanup(move || async move { pool.close().await });
+        app
     }
 
     /// Make the guard answer (`ok`), trap (`trap`) or never return (`spin`).
@@ -222,6 +239,7 @@ pub async fn make_note(app: &TestApp, title: &str) -> Uuid {
                 fields: Some(json!({
                     PRIVATE: { "value": SECRET },
                     PUBLIC: { "value": OPEN },
+                    BODY: { "value": OPEN, "format": "plain_text" },
                 })),
                 stage_id: Some(LIVE_STAGE_ID),
                 language: Some("en".to_string()),

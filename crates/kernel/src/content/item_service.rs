@@ -7740,6 +7740,7 @@ impl ItemService {
         };
 
         // `None`: a plugin that was asked did not answer, or could not be asked.
+        let mut silent: Vec<String> = Vec::new();
         let resolved = match serde_json::to_string(&input) {
             Ok(input_json) if item.is_some() && input_json.len() > FIELD_ACCESS_INPUT_MAX_BYTES => {
                 // The block made the input too large for a handler built
@@ -7762,6 +7763,12 @@ impl ItemService {
                 .await;
                 // A plugin that trapped or ran out of time cast no vote, and
                 // only it knows which fields it would have hidden.
+                silent.extend(
+                    outcomes
+                        .iter()
+                        .filter(|outcome| outcome.output.is_none())
+                        .map(|outcome| outcome.plugin_name.clone()),
+                );
                 outcomes
                     .into_iter()
                     .map(crate::tap::HandlerOutcome::ok)
@@ -7779,7 +7786,7 @@ impl ItemService {
         // Every field of this request, those a cache answered included, and
         // nothing kept: the next request asks again.
         let Some(resolved) = resolved else {
-            crate::plugin::field_guards::note_unanswered();
+            crate::plugin::field_guards::note_unanswered(&silent);
             return None;
         };
 

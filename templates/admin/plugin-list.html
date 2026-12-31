@@ -22,6 +22,18 @@
     <p>{{ t(s="Repair the plugin and restart the server. Or disable it below and restart the server: its rules then stop, and the fields it hid are shown to everyone who may see the content.") }}</p>
 </div>
 {% endif %}
+{% if silent_guards | length > 0 %}
+<div class="notice notice--error" role="alert" id="plugin-silent-guards">
+    <p><strong class="notice__label">{{ t(s="A plugin that decides who may see fields has failed to answer since this server started.") }}</strong>
+    {{ t(s="Each time it fails, every field of that page is hidden from everyone but administrators. The server log says why it failed.") }}</p>
+    <ul>
+        {% for plugin in silent_guards %}
+        <li><code>{{ plugin }}</code></li>
+        {% endfor %}
+    </ul>
+    <p>{{ t(s="Repair the plugin and restart the server. Or disable it below and restart the server: its rules then stop, and the fields it hid are shown to everyone who may see the content.") }}</p>
+</div>
+{% endif %}
 <p class="plugin-restart-notice" id="plugin-restart-notice" role="note">{{ t(s=restart_notice) }}</p>
 {% if raw_sql_count > 0 %}
 <p class="plugin-raw-sql-note" id="plugin-raw-sql-note">
