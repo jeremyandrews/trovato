@@ -247,6 +247,14 @@ pub struct Reconciled {
     pub trigger_changed: bool,
 }
 
+/// Another server installed a copy trigger while this one waited to.
+#[derive(Debug, thiserror::Error)]
+#[error("the copy trigger changed meanwhile")]
+struct TriggerChanged;
+
+/// How often [`reconcile`] reads the fields before it leaves them to the next run.
+const RECONCILE_TRIES: u32 = 5;
+
 /// Rewrite the copy trigger if the marked fields changed, queue a build for
 /// every marked field without a ready, valid index, and a drop for every
 /// index whose field is no longer marked or no longer exists.
@@ -255,19 +263,26 @@ pub async fn reconcile(
     types: &ContentTypeRegistry,
     gather: &GatherService,
 ) -> Result<Reconciled> {
-    // Both registries are caches whose entries expire, and their lists hold
-    // only the entries still cached. Read from an expired cache, every field
-    // would look unmarked: every index queued to drop, and the copy trigger
-    // rewritten to copy nothing. So reconcile from the database.
-    types
-        .reload_from_db()
-        .await
-        .context("reloading content types to reconcile field indexes")?;
-    gather
-        .reload_from_db()
-        .await
-        .context("reloading gathers to reconcile field indexes")?;
-    reconcile_with(pool, &types.list(), &fields_used_by_gathers(gather)).await
+    let mut tries = 1;
+    loop {
+        // Both registries are caches whose entries expire, and their lists hold
+        // only the entries still cached. Read from an expired cache, every field
+        // would look unmarked: every index queued to drop, and the copy trigger
+        // rewritten to copy nothing. So reconcile from the database.
+        types
+            .reload_from_db()
+            .await
+            .context("reloading content types to reconcile field indexes")?;
+        gather
+            .reload_from_db()
+            .await
+            .context("reloading gathers to reconcile field indexes")?;
+        let done = reconcile_with(pool, &types.list(), &fields_used_by_gathers(gather)).await;
+        match done {
+            Err(e) if e.is::<TriggerChanged>() && tries < RECONCILE_TRIES => tries += 1,
+            done => return done,
+        }
+    }
 }
 
 /// What a row of `item_field_index` asks for: a field's index, or a type's
@@ -496,8 +511,10 @@ async fn install_trigger(
         return Ok(false);
     }
     // `copied` was read before the wait. Another body than the one seen then may copy a
-    // field `copied` does not name yet: the next run reads the fields again.
-    anyhow::ensure!(now == current, "the copy trigger changed meanwhile");
+    // field `copied` does not name yet, so the fields are to be read again.
+    if now != current {
+        return Err(TriggerChanged.into());
+    }
     sqlx::query(AssertSqlSafe(field_sql::trigger_function_sql(copied)))
         .execute(&mut *tx)
         .await
