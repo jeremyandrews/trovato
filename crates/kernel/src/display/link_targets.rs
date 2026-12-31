@@ -149,6 +149,13 @@ pub(crate) fn drop_unseen(
     shown: &HashSet<Uuid>,
 ) {
     drop_hidden(fields, definitions, shown);
+    drop_misplaced(fields, definitions);
+}
+
+/// The second half of [`drop_unseen`], which asks nothing of the viewer: take out
+/// of the fields of a comment every link to an item under a field that is no
+/// `Link`. For what reads a comment as an item, whose links are as stored.
+pub(crate) fn drop_misplaced(fields: &mut Value, definitions: &[FieldDefinition]) {
     let others = definitions
         .iter()
         .filter(|d| !matches!(d.field_type, FieldType::Link))
@@ -159,13 +166,15 @@ pub(crate) fn drop_unseen(
 /// `fields` for a reader who is to know what `viewer` is shown and not what it
 /// leads to: each link to an item has the text a page prints, its own or else the
 /// item's title in the item's own language, and no item. One to an item `viewer`
-/// may not view, or to none, is taken out.
+/// may not view, or to none, is taken out, and so is one under a field that is no
+/// `Link` ([`drop_misplaced`]): the fields are a comment's.
 pub(crate) async fn as_texts(
     items: &ItemService,
     viewer: &UserContext,
     fields: &mut Value,
     definitions: &[FieldDefinition],
 ) {
+    drop_misplaced(fields, definitions);
     let mut ids = BTreeSet::new();
     named(fields, definitions, &mut ids);
     let titles: HashMap<Uuid, String> = if ids.is_empty() {

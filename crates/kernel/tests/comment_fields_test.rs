@@ -2963,6 +2963,8 @@ fn a_plugin_is_told_the_values_everybody_is_shown() {
                 field("links", json!("Link"), true),
                 field("link", json!("Link"), false),
                 field("near", json!({ "RecordReference": host_name }), false),
+                field("was", json!("Link"), false),
+                field("were", json!("Link"), true),
             ],
         )
         .await;
@@ -2986,12 +2988,27 @@ fn a_plugin_is_told_the_values_everybody_is_shown() {
             ],
             "link": { "target_item": shut, "title": "Merger with Acme" },
             "near": open,
+            "was": { "target_item": shut, "title": "Merger with Acme" },
+            "were": [{ "target_item": open, "title": "Open to all" },
+                     { "uri": "https://example.com/", "title": "Away" }],
         } });
         let uri = format!("/api/v1/item/{host}/comments");
         let boss = administrator(app).await;
         let answer = send_json(app, &boss, "POST", &uri, &payload).await;
         assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
         let id: Uuid = answer.json()["id"].as_str().unwrap().parse().unwrap();
+        // Two of its fields are made again as another type; it is saved after.
+        let types = app.state.content_types();
+        for name in ["was", "were"] {
+            types.delete_field(&comments, name).await.unwrap();
+            types
+                .add_field(&comments, name, name, "text")
+                .await
+                .unwrap();
+        }
+        let one = format!("/api/v1/comment/{id}");
+        let answer = send_json(app, &boss, "PUT", &one, &json!({ "body": "said again" })).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.html);
         let key = format!("plugin.{PLUGIN}.c.{}", id.simple());
         let (pool, owned) = (app.db.clone(), key.clone());
         defer_cleanup(move || async move {
@@ -3017,9 +3034,118 @@ fn a_plugin_is_told_the_values_everybody_is_shown() {
                 "links": [{ "title": "Open to all" }, { "title": "bg11p10 open" },
                           { "uri": "https://example.com/casino", "title": "Play" }],
                 "link": null,
+                "was": null,
+                "were": [{ "title": "Open to all" },
+                         { "uri": "https://example.com/", "title": "Away" }],
             }),
             "{calls}"
         );
+        // Nothing decides who may see a link under a field that is none.
+        let after = &calls[1]["payload"]["public_fields"];
+        assert_eq!(after["mood"], json!("glad"), "{calls}");
+        assert_eq!(after["was"], Value::Null, "{calls}");
+        assert_eq!(
+            after["were"],
+            json!([{ "uri": "https://example.com/", "title": "Away" }]),
+            "{calls}"
+        );
+    });
+}
+
+/// The first comment of `s`, everybody now seeing its mood, holds in its field
+/// `was` what a `Link` stored before the field was made again as text, and in
+/// `were` a list with one: what the links say, which nobody is to be told.
+async fn leave_links(app: &TestApp, s: &Secret) -> String {
+    use trovato_kernel::content::field_limits::FieldLimits;
+    let word = format!("merger{}", suffix());
+    let types = app.state.content_types();
+    let open = FieldLimits {
+        view: false,
+        edit: false,
+    };
+    types
+        .set_field_limits(&s.comments, &[("mood".to_string(), open)])
+        .await
+        .expect("no limit");
+    for name in ["was", "were"] {
+        types
+            .add_field(&s.comments, name, name, "text")
+            .await
+            .expect("a field");
+    }
+    let link = json!({ "target_item": s.host, "title": word });
+    sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+        .bind(s.comment)
+        .bind(json!({ "was": link, "were": ["a line", link] }))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.state.items().invalidate(s.comment);
+    word
+}
+
+/// A link left under a field that is of another type now is not in a comment read
+/// as an item, by a tool or a plugin, in its past versions, or in the form that
+/// edits it.
+#[test]
+fn a_comment_read_as_an_item_has_no_link_left_under_another_field() {
+    run_test(async {
+        let app = shared_app().await;
+        let s = secret(app).await;
+        let word = leave_links(app, &s).await;
+        sqlx::query(
+            "INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, \
+             tenant_id) SELECT $2, id, author_id, title, status, fields, 1, tenant_id FROM item \
+             WHERE id = $1",
+        )
+        .bind(s.comment)
+        .bind(Uuid::now_v7())
+        .execute(&app.db)
+        .await
+        .unwrap();
+        let items = app.state.items();
+        let read = async || items.load(s.comment).await.unwrap().expect("the comment");
+        let mut told = Vec::new();
+        let mut one = read().await;
+        items.filter_item_fields(&mut one, &admin(), "view").await;
+        // What `get-item` and `query-items` give a plugin.
+        let many = items
+            .filter_page_for_view(vec![read().await], &admin(), "view", 1)
+            .await;
+        let batch = items
+            .filter_viewable(vec![read().await], &admin(), "view")
+            .await;
+        let past = items
+            .load_revisions(
+                s.comment,
+                trovato_kernel::content::RevisionSelection::All,
+                &admin(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the versions of a comment"));
+        for (what, given) in [
+            ("one", json!(one)),
+            ("a page", json!(many)),
+            ("a batch", json!(batch)),
+            ("the versions", json!(past.revisions)),
+        ] {
+            assert!(given.to_string().contains("a line"), "{what}: {given}");
+            if given.to_string().contains(&word) {
+                told.push(format!("{what}: {given}"));
+            }
+        }
+        let boss = administrator(app).await;
+        for uri in [
+            format!("/comment/{}/edit", s.comment),
+            format!("/item/{}/revisions", s.comment),
+        ] {
+            let answer = get(app, &boss, &uri).await;
+            assert_eq!(answer.status, StatusCode::OK, "{uri}: {}", answer.html);
+            if answer.html.contains(&word) {
+                told.push(format!("{uri}: {}", answer.html));
+            }
+        }
+        assert!(told.is_empty(), "told: {told:#?}");
     });
 }
 

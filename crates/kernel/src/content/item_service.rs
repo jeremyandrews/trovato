@@ -8456,6 +8456,29 @@ impl ItemService {
             .field_access_decisions_of(user, item, &field_names, operation)
             .await;
         apply_field_decisions(&mut item.fields, &decisions);
+        self.drop_misplaced_links(item.kind, &item.item_type, &mut item.fields)
+            .await;
+    }
+
+    /// Take out of `fields`, of an item of `kind` and `item_type`, the links left
+    /// under a field that is of another type now, when it is a comment
+    /// ([`crate::display::link_targets::drop_misplaced`]). Content keeps them.
+    async fn drop_misplaced_links(
+        &self,
+        kind: i16,
+        item_type: &str,
+        fields: &mut serde_json::Value,
+    ) {
+        if kind != crate::content::kind::COMMENT_CODE || !fields.to_string().contains("target_item")
+        {
+            return;
+        }
+        // Of a type that cannot be read the added fields are withheld already.
+        if let Some(types) = self.inner.content_types.get()
+            && let Ok(Some(definition)) = types.get_or_load(item_type).await
+        {
+            crate::display::link_targets::drop_misplaced(fields, &definition.fields);
+        }
     }
 
     /// Hydrated-item seam (Story 3.2 AC-2): load an item, enforce **item-level**
@@ -8726,6 +8749,8 @@ impl ItemService {
             if let Some(decisions) = by_id.get(&item.id) {
                 apply_field_decisions(&mut item.fields, decisions);
             }
+            self.drop_misplaced_links(item.kind, &item.item_type, &mut item.fields)
+                .await;
         }
     }
 
@@ -9013,6 +9038,8 @@ impl ItemService {
                 if let Some(fields) = revision.fields.as_object_mut() {
                     fields.retain(|name, _| visible.contains(name));
                 }
+                self.drop_misplaced_links(item.kind, &item.item_type, &mut revision.fields)
+                    .await;
             }
         }
 
