@@ -40,9 +40,10 @@ site's rows, as before, with a new Site column and filter.
 - **Migrations.** Two columns are added to each table, and one index to each is built
   without blocking writes. The audit log's index is built by the plugin's migration, so
   with a plugins directory of the release before there is none, and the site's report is
-  slow on a large log until the new directory is migrated. If a build is interrupted,
-  the next run says so: run `DROP INDEX CONCURRENTLY idx_audit_log_site;` (or
-  `idx_tool_invocation_site`), then migrate again.
+  slow on a large log until the new directory is migrated. If the build of either
+  index, `idx_audit_log_site` or `idx_tool_invocation_site`, is interrupted, clear what
+  it left as `docs/deployment/upgrades.md` says for a concurrent index build, and
+  migrate again. For the plugin's index the next run prints the command.
 - **Plugins of your own.** On a site's own host the kernel now refuses, with the error
   `table-not-declared`, a plugin's SQL or structured call that writes `audit_log`, or
   that reads or writes `tool_invocation`, `erased_account` or `audit_network_actor`. A

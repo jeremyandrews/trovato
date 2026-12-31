@@ -45,6 +45,11 @@ const MIGRATION: &str = "_site_owner_audit_trail.sql";
 
 static APP: std::sync::OnceLock<TestApp> = std::sync::OnceLock::new();
 
+/// Held by a test that runs the placing job: the job reads every row there is,
+/// so two at once, each with its own time since when accounts have a site, would
+/// place each other's rows.
+static PLACING: common::SiteLock = common::SiteLock::new("audit_placing");
+
 /// A `host` mode app.
 fn app() -> &'static TestApp {
     APP.get_or_init(|| {
@@ -1730,6 +1735,7 @@ async fn comment_on(site: &Site, item: &str) -> String {
 #[test]
 fn a_row_from_before_its_account_had_a_site_is_not_placed() {
     run_test(async {
+        PLACING.hold().await;
         let (a, b) = (seed_site("bg57s26was").await, seed_site("bg57s26new").await);
         let on_a = item_on(&a).await;
         created_ago(a.tenant, 7_200).await;
@@ -1822,6 +1828,7 @@ async fn item_on(site: &Site) -> String {
 #[test]
 fn an_older_row_is_placed_only_when_its_site_is_certain() {
     run_test(async {
+        PLACING.hold().await;
         let (a, b) = (seed_site("bg57s26old").await, seed_site("bg57s26two").await);
         let boss = network_admin().await;
         let (on_a, on_b) = (item_on(&a).await, item_on(&b).await);

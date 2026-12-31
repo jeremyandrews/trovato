@@ -71,8 +71,8 @@ outside what the kernel can delete from.
   a live database, save its `erased_account` table with your database's own
   dump tool, and load it back after the restore, before you run the command.
   When the backup is of a release whose ledger did not name the site yet, run
-  `ALTER TABLE erased_account ADD COLUMN IF NOT EXISTS tenant_id uuid;` before
-  you load it back; `deploy/aws/scripts/restore-site.sh` does that itself.
+  `trovato migrate` on the restored database before you load it back;
+  `deploy/aws/scripts/restore-site.sh` needs no such step.
   If the live database is already lost, no copy of the later entries exists:
   take a separate, frequent dump of only the `erased_account` table (it holds
   bare ids, each with the site the account was of, so it is small and holds no
