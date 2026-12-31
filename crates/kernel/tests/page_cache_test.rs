@@ -838,14 +838,42 @@ fn a_server_with_other_static_files_does_not_serve_the_stored_page() {
 // --- an account that is blocked or opened again ---
 
 /// Whether a listing of profiles shows an account's depends on the account's
-/// state, so a change of it evicts the listings, as a save of an item does.
-/// Another change of the account leaves them.
+/// state, so a change of it evicts the listings of profiles, and of translations,
+/// which may be of one. Every other listing stays: a site where people sign up
+/// all day keeps its cache. Another change of the account leaves them all.
 #[test]
-fn a_blocked_account_evicts_the_listings() {
+fn a_blocked_account_evicts_the_listings_of_profiles_alone() {
     run_test(async {
         TEST_SERIAL.hold().await;
         MAINTENANCE.hold_shared().await;
         let app = app_with_page_cache(300).await;
+        let mut paths = Vec::new();
+        for (kinds, evicted) in [
+            (serde_json::json!(["profile"]), true),
+            (serde_json::json!(["content", "profile"]), true),
+            (serde_json::json!(["translation"]), true),
+            (serde_json::json!(["content"]), false),
+        ] {
+            let id = format!("bg11p14_{}", &Uuid::now_v7().simple().to_string()[16..]);
+            let query = serde_json::from_value(serde_json::json!({
+                "query_id": id, "label": "Listing", "description": null, "plugin": "core",
+                "created": 0, "changed": 0,
+                "definition": { "base_table": "item", "kinds": kinds },
+                "display": { "items_per_page": 5 },
+            }))
+            .expect("a gather");
+            app.state.gather().register_query(query).await.unwrap();
+            let (db, owned) = (app.db.clone(), id.clone());
+            common::defer_cleanup(move || async move {
+                let _ = sqlx::query("DELETE FROM gather_query WHERE query_id = $1")
+                    .bind(owned)
+                    .execute(&db)
+                    .await;
+            });
+            paths.push((unique(&format!("/it/gather/{id}")), evicted));
+        }
+        // The front page's, which is no saved gather.
+        paths.push((unique("/it/"), false));
         let name = common::username("bg11p14_blocked");
         let id = app
             .state
@@ -870,35 +898,32 @@ fn a_blocked_account_evicts_the_listings() {
                 .execute(&db)
                 .await;
         });
-        let path = unique("/it/");
         drain(&app).await;
-        for (what, input, evicts) in [
+        for (what, input, changes) in [
             (
                 "its time zone",
                 serde_json::json!({ "timezone": "Europe/Rome" }),
                 false,
             ),
             ("blocked", serde_json::json!({ "status": 0 }), true),
-            ("opened again", serde_json::json!({ "status": 1 }), true),
+            ("opened", serde_json::json!({ "status": 1 }), true),
         ] {
-            get(&app, &path).await;
-            assert_eq!(
-                marker(&get(&app, &path).await).as_deref(),
-                Some("hit"),
-                "{what}"
-            );
+            for (path, _) in &paths {
+                get(&app, path).await;
+                let stored = marker(&get(&app, path).await);
+                assert_eq!(stored.as_deref(), Some("hit"), "{what}: {path}");
+            }
             app.state
                 .users()
                 .update(id, serde_json::from_value(input).unwrap(), &admin())
                 .await
                 .expect(what);
             drain(&app).await;
-            let now = if evicts { "miss" } else { "hit" };
-            assert_eq!(
-                marker(&get(&app, &path).await).as_deref(),
-                Some(now),
-                "{what}"
-            );
+            for (path, evicted) in &paths {
+                let now = if changes && *evicted { "miss" } else { "hit" };
+                let stored = marker(&get(&app, path).await);
+                assert_eq!(stored.as_deref(), Some(now), "{what}: {path}");
+            }
         }
     });
 }
