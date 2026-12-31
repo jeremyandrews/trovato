@@ -346,9 +346,10 @@ fn menu_link_create() -> Tool {
     Tool::new(
         MENU_LINK_CREATE,
         "Add a menu link",
-        "Add a link to a menu of this site, on the live site. The title and the path are \
-         required. The path is a path of this site beginning with one slash, or a whole address \
-         beginning with https://, http://, mailto: or tel:.",
+        "Add a link to a menu of this site, on the live site. A title is required, and a path or \
+         a page. The path is a path of this site beginning with one slash, or a whole address \
+         beginning with https://, http://, mailto: or tel:. The link follows a page at \
+         whatever address it has.",
         Effect::Write,
         ADMINISTER_MENUS,
         |ctx: ToolContext, input: LinkCreateInput| async move {
@@ -412,7 +413,9 @@ fn menu_link_update() -> Tool {
         MENU_LINK_UPDATE,
         "Change a menu link",
         "Change a link in a menu of this site: its text, where it leads, the link it nests \
-         under, its weight, whether it is hidden, or a field this site added. A field left out stays as it is. The link \
+         under, its weight, whether it is hidden, or a field this site added. A field left out \
+         stays as it is, and so does where the link leads when the path is the one it has \
+         already, unless as_written is true. The link \
          stays in its menu. A link a plugin owns cannot be changed.",
         Effect::Write,
         ADMINISTER_MENUS,

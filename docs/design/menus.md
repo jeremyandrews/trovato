@@ -107,7 +107,12 @@ many links there are. `menu::item_links` draws one menu for one viewer; no page
 uses it yet.
 
 A config export writes each link as `menu_link.<id>.yml`, in the form it had before
-links were items, so a set from before the upgrade loads after it. An import keeps
+links were items, so a set from before the upgrade loads after it. A link that follows
+its page says `path: /item/<id of the page>` and `follows_page: true`, so the file leads
+to the page whatever address the page has when it is read. An import with that key makes
+a link that follows the page, and changes nothing about a link that does so already.
+Where the page is not there, and in a release that does not know the key, the link is
+written with `/item/<id>`, as one without the key is. An import keeps
 what such a set holds: a link under one of another menu, a menu of more than
 10,000 links, one deeper than its `max_depth` and two links of the set that are drawn
 with one path are taken with a warning. A path that a link outside the set has is
@@ -152,9 +157,12 @@ site's Live stage that the editor may view.
 **No screen tells a title its reader may not see.** The menu's page, a link's form and
 the page that confirms a delete name the page a link leads to only to who may view it
 (`menu_edit::pages_shown`). Everybody else reads the address, which every visitor of the
-menu can read too, and "A page you may not see". A page's id is refused with the same words
-whether the page is not there or may not be viewed. A link that leads to such a page
-already keeps it.
+menu can read too. "A page you may not see" is said beside it only of a link that follows
+a page. Of a link written as an address it would tell that a page has the address. A
+search for a page says the same sentence whatever it found or left out. A page's id is
+refused with the same words whether the page is not there or may not be viewed. A link
+that follows such a page already keeps it. One that only leads there by an address may
+not be made to follow it by an editor who may not view the page.
 
 ## How a link is saved
 
@@ -165,7 +173,19 @@ may save is the menus' rule ([below](#who-edits-menus)), whatever permissions on
 somebody has.
 
 A form carries the revision it was opened at. When somebody saved the link meanwhile, the save is
-refused and says so. For a tool the `revision` is optional.
+refused and says so. For a tool the `revision` is optional. The menu settings of an item's
+form carry the link as it was shown. When nobody touched them, the save leaves the link as
+it is now. When somebody did, and the link was saved, moved to another menu or deleted
+meanwhile, the item is saved, the menu is not, and the form says so.
+
+An address equal to the one a link is drawn with, was written with or was shown with on
+its form is no change, so a link keeps following its page when the page got another address
+while the form was open. To write an address for good, choose "A path or web address"
+on the form. A tool says `as_written` for the same.
+
+A save asks for a required field of a link only where its writer is shown one: not for a
+field that a limit keeps from them, nor for one with the name of a control of the form. The
+tools set the latter in `fields`.
 
 The menu settings of an item's form, stages, config and imports write links without the
 taps of an item. A field that is required and was added later is asked for
@@ -181,6 +201,11 @@ free of loops under the lock on the menu; the forms and the menu tools refuse su
 parent at its field and an import names the file. How a publish, an undo and an
 item's move to another stage keep them is in
 [stage-workflow.md](stage-workflow.md), section 9.
+
+A form offers the links of its menu on Live and, for a link on a stage, on that stage. A
+link from before links were items can be under one of another menu, and goes when that one
+is hidden. The forms offer "As it is now, under a link that is not in this menu" for it,
+without the other link's name, and leave it there until somebody chooses another place.
 
 ## Who edits menus
 

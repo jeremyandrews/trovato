@@ -1,1 +1,11 @@
-The menu screens and tools save a link as the item it is: fields added to menu links are on its form, a page is picked by its title and followed when its address changes, a menu's levels are set on its form, and a link may lead to a `tel:` number.
+The menu screens and tools save a menu link as the item it is.
+
+Fields a site adds to its menu links are on the form of a link.
+
+A link's page is picked by its title, and the link follows it when its address changes.
+
+How many levels a menu may have is set on the menu's form.
+
+A menu link may lead to a `tel:` number.
+
+A config export says which links follow their page, and an import keeps that.
