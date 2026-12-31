@@ -616,6 +616,44 @@ pub(crate) async fn hold_menus(
     Ok(())
 }
 
+/// One end of `account` at a time: each way it is deleted or leaves its site takes this
+/// first. They hold the menus and the account in more than one order, as one of them
+/// tells the plugins between the two, and nothing else asks for this lock.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn begin_end_of(
+    conn: &mut sqlx::PgConnection,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(9407, hashtext($1::text))")
+        .bind(account)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Hold the menus of the links that go with `account`, and then all of the account. Not
+/// the account first, nor a part of it: a writer of a link holds its menu and then
+/// refers to the account, and whoever refers to it may still change it.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn hold_whole(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    begin_end_of(tx, account).await?;
+    hold_menus(tx, account).await?;
+    sqlx::query("SELECT 1 FROM users WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn erase(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,

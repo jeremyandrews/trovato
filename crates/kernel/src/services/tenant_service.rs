@@ -202,17 +202,15 @@ async fn adopt_account(
     tenant: Uuid,
 ) -> Result<bool> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
-    // The menus of the links to its profile, whose addresses move with it, before the
-    // account, as every writer of both takes them.
-    super::user_erasure::hold_menus(tx, source).await?;
     // The whole account first, holding nothing of it: whoever holds a reference
     // to it may change it before they are done, and would wait for the update
     // below while it waits for them (`users_site_change_waits`).
-    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
-        .bind(source)
-        .execute(&mut **tx)
+    super::user_erasure::hold_whole(tx, source)
         .await
         .context("failed to hold the owner's account")?;
+    // Its profile's address does not go along, so what led there on the site it leaves
+    // would lead nowhere.
+    let links = crate::content::profile_kind::LinksTo::read(tx, source).await?;
     crate::content::profile_kind::hold_language(tx, source).await?;
     let moved = sqlx::query(
         "UPDATE users SET tenant_id = $2 \
@@ -235,6 +233,7 @@ async fn adopt_account(
     .rows_affected()
         > 0;
     if moved {
+        links.delete(tx).await?;
         sqlx::query("DELETE FROM user_tenant WHERE user_id = $1 AND tenant_id = $2")
             .bind(source)
             .bind(DEFAULT_TENANT_ID)

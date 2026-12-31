@@ -35,6 +35,8 @@
 //! whoever writes a link holds its menu, and then refers to an account), for each of
 //! these. What writes an address of a profile, or the profile again on another site,
 //! holds its language between the account and the profile (`hold_language`).
+//! Before all of them, one end of an account waits for another
+//! (`services::user_erasure::begin_end_of`).
 //!
 //! The wait for the account has a limit (`HOLD_WAIT`). A plugin that is told of
 //! something while a transaction holds the whole account, and saves the profile then,
@@ -291,6 +293,57 @@ pub async fn for_editing(pool: &PgPool, account: Uuid) -> Result<Option<Uuid>> {
     id_of(&mut *conn, account).await
 }
 
+/// The menu links that lead to an account's profile, on the site it is on.
+pub(crate) struct LinksTo {
+    links: Vec<Uuid>,
+    site: Option<Uuid>,
+}
+
+impl LinksTo {
+    /// Find those of `account`, before its profile goes or is on another site. The
+    /// caller holds their menus.
+    ///
+    /// # Errors
+    ///
+    /// A failed statement.
+    pub(crate) async fn read(conn: &mut PgConnection, account: Uuid) -> Result<Self> {
+        let (profiles, paths, site): (Vec<Uuid>, Vec<String>, Option<Uuid>) = sqlx::query_as(
+            "SELECT COALESCE(array_agg(DISTINCT i.id), '{}'), \
+                    COALESCE(array_agg(DISTINCT p.path::text), '{}'), \
+                    (SELECT tenant_id FROM users WHERE id = $1) \
+             FROM item i CROSS JOIN LATERAL (SELECT '/item/' || i.id AS path \
+                 UNION SELECT a.alias FROM url_alias a WHERE a.item_id = i.id) p \
+             WHERE i.author_id = $1 AND i.kind = 4",
+        )
+        .bind(account)
+        .fetch_one(&mut *conn)
+        .await
+        .context("failed to read what leads to the profile")?;
+        let among = crate::models::menu_link_store::Among {
+            tenant: site,
+            ..Default::default()
+        };
+        let links =
+            crate::models::menu_link_store::leading_to(conn, &profiles, &paths, among).await?;
+        Ok(Self {
+            links: links.into_iter().map(|link| link.id).collect(),
+            site,
+        })
+    }
+
+    /// Delete them.
+    ///
+    /// # Errors
+    ///
+    /// A failed statement.
+    pub(crate) async fn delete(self, conn: &mut PgConnection) -> Result<()> {
+        for link in self.links {
+            crate::models::menu_link_store::delete(&mut *conn, link, self.site).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Hold the language `account`'s profile is written in, before the profile, for a write
 /// that refers to it anew: an address, or the profile written again on another site. The
 /// deletion of a language holds it and then moves its profiles.
@@ -313,8 +366,8 @@ pub(crate) async fn hold_language(conn: &mut PgConnection, account: Uuid) -> Res
 /// Delete `account`'s profile, with its versions, translations and references,
 /// and what else counted it: before the account's posts are handed to somebody
 /// else or deleted, so that none of that ever reads it. On whatever site the
-/// account is: the caller holds the menus of the links to it
-/// ([`crate::services::user_erasure::hold_menus`]), which go too, and then its row.
+/// account is: the caller holds it, and the menus of the links to its
+/// profile, which go too (`services::user_erasure::hold_whole`).
 ///
 /// # Errors
 ///
@@ -344,20 +397,7 @@ pub(crate) async fn delete_of(
     if ids.is_empty() {
         return Ok(());
     }
-    let paths: Vec<String> = sqlx::query_scalar(
-        "SELECT '/item/' || p FROM unnest($1::uuid[]) p \
-         UNION SELECT alias FROM url_alias WHERE item_id = ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(&mut **conn)
-    .await
-    .context("failed to read the profile's addresses")?;
-    let site: Option<Uuid> = sqlx::query_scalar("SELECT tenant_id FROM users WHERE id = $1")
-        .bind(account)
-        .fetch_optional(&mut **conn)
-        .await
-        .context("failed to read the account's site")?;
-    crate::models::MenuLink::delete_to_in(conn, &ids, &paths, site).await?;
+    LinksTo::read(conn, account).await?.delete(conn).await?;
     sqlx::query("DELETE FROM url_alias WHERE item_id = ANY($1)")
         .bind(&ids)
         .execute(&mut **conn)

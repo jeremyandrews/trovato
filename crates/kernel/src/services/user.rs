@@ -920,6 +920,7 @@ impl UserService {
             .await?
             .refuse_losing(&mut tx, id, "deleting this account")
             .await?;
+        super::user_erasure::begin_end_of(&mut tx, id).await?;
         // A service account (`system`, `deleted user`, the anonymous marker) is
         // refused by what it is, read with the lock, never by its id.
         // Not the whole lock yet: a writer of a new item of the account's may hold a
@@ -964,12 +965,8 @@ impl UserService {
         // Before the first item row this deletion locks, and not before the plugins
         // are told: one that changes a link of these menus would wait for this
         // transaction, which waits for it.
-        super::user_erasure::hold_menus(&mut tx, id).await?;
-        // Now the whole lock: no new item of the account's from here.
-        sqlx::query("SELECT 1 FROM users WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        // Then the whole lock: no new item of the account's from here.
+        super::user_erasure::hold_whole(&mut tx, id).await?;
         super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
         // The person's profile goes whatever becomes of their posts, and before
         // these are handed on.

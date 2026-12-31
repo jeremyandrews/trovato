@@ -2807,10 +2807,7 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
             let machine = format!("bg11p14b-{}", &Uuid::now_v7().simple().to_string()[16..]);
             let made =
                 tenant_service::create_site(&app.db, "Taker", &machine, id, None, None, None).await;
-            made.map(|made| {
-                remove_site(app, made.tenant.id);
-                Some((made.tenant.id, made.owner_id))
-            })
+            made.map(|made| Some((made.tenant.id, made.owner_id)))
         })
     };
     // What either waits for the profile in.
@@ -2847,6 +2844,10 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
     gate.rollback().await.unwrap();
     let (write, gone) = (write.await.unwrap(), gone.await.unwrap());
     let gone = gone.unwrap_or_else(|e| panic!("{what}: the account: {e:#}"));
+    // Here and not in the task: a cleanup belongs to the thread that asks for it.
+    if let Some((site, _)) = gone {
+        remove_site(app, site);
+    }
     if write_first {
         let written = *write
             .as_ref()
@@ -3209,7 +3210,13 @@ async fn save_at(app: &TestApp, id: Uuid, profile: Uuid, address: &str) -> anyho
 fn the_menus_of_links_to_a_profile_are_held_before_its_account() {
     run_test(async {
         let app = shared_app().await;
-        for way in ["a save", "deleted by the row", "imported", "adopted"] {
+        for way in [
+            "a save",
+            "deleted",
+            "deleted by the row",
+            "imported",
+            "adopted",
+        ] {
             let id = person(app, "bg11p14_menus").await;
             let profile = one_profile(&app.db, id, way).await;
             let menu = menu_with(app, &[format!("/item/{profile}")]).await;
@@ -3222,16 +3229,23 @@ fn the_menus_of_links_to_a_profile_are_held_before_its_account() {
                 .unwrap();
             let run = tokio::spawn(async move {
                 match way {
-                    "a save" => save_at(app, id, profile, &format!("/ada-{id}")).await,
+                    "a save" => save_at(app, id, profile, &format!("/ada-{id}"))
+                        .await
+                        .map(|()| None),
+                    "deleted" => {
+                        let sessions = app.state.session_registry();
+                        let gone = app.state.users().delete(id, &admin(), sessions).await;
+                        gone.map(|_| None)
+                    }
                     "deleted by the row" => trovato_kernel::models::User::delete(&app.db, id)
                         .await
-                        .map(|_| ()),
+                        .map(|_| None),
                     "imported" => {
                         let line =
                             json!({ "type": "delete", "kind": "user", "id": id }).to_string();
                         trovato_kernel::import::import(&app.state, line.as_bytes(), false)
                             .await
-                            .map(|_| ())
+                            .map(|_| None)
                     }
                     _ => {
                         let machine = format!("bg11p14m-{}", &id.simple().to_string()[16..]);
@@ -3239,7 +3253,7 @@ fn the_menus_of_links_to_a_profile_are_held_before_its_account() {
                             &app.db, "Taker", &machine, id, None, None, None,
                         )
                         .await
-                        .map(|made| remove_site(app, made.tenant.id))
+                        .map(|made| Some(made.tenant.id))
                     }
                 }
             });
@@ -3247,15 +3261,83 @@ fn the_menus_of_links_to_a_profile_are_held_before_its_account() {
                 waits_for(&app.db, &run, held, "menu").await,
                 "{way}: it waits for the menu"
             );
-            sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE NOWAIT")
+            // As the link it writes refers to the account.
+            sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE NOWAIT")
                 .bind(id)
                 .execute(&mut *gate)
                 .await
                 .unwrap_or_else(|e| panic!("{way}: it holds the account: {e}"));
             gate.rollback().await.unwrap();
-            run.await
+            let site: Option<Uuid> = run
+                .await
                 .unwrap()
                 .unwrap_or_else(|e| panic!("{way}: {e:#}"));
+            if let Some(site) = site {
+                remove_site(app, site);
+            }
+            let links: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM item WHERE kind = 7 AND menu_name = $1")
+                    .bind(&menu)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                links,
+                i64::from(way == "a save"),
+                "{way}: the link to the profile"
+            );
+        }
+    });
+}
+
+/// Two ends of one account at once: it is deleted on its screen, which holds the account
+/// while it tells the plugins and then takes the menus, while an import deletes it or a
+/// new site takes it over, which take the menus first. One waits for the other from its
+/// start, so neither is ended as a deadlock.
+#[test]
+fn two_ends_of_an_account_take_turns() {
+    run_test(async {
+        let app = shared_app().await;
+        for way in ["imported", "adopted"] {
+            let id = person(app, "bg11p14_ends").await;
+            let profile = one_profile(&app.db, id, way).await;
+            let menu = menu_with(app, &[format!("/item/{profile}")]).await;
+            let mut gate = app.db.begin().await.unwrap();
+            let held = backend(&mut gate).await;
+            sqlx::query("SELECT 1 FROM menu WHERE name = $1 FOR NO KEY UPDATE")
+                .bind(&menu)
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+            let run = tokio::spawn(async move {
+                if way == "imported" {
+                    let line = json!({ "type": "delete", "kind": "user", "id": id }).to_string();
+                    return trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+                        .await
+                        .map(|_| None);
+                }
+                let machine = format!("bg11p14e-{}", &id.simple().to_string()[16..]);
+                tenant_service::create_site(&app.db, "Taker", &machine, id, None, None, None)
+                    .await
+                    .map(|made| Some(made.tenant.id))
+            });
+            let first = waiter(&app.db, &run, &[held], "menu")
+                .await
+                .expect("the first waits for the menu");
+            let screen = tokio::spawn(async move {
+                let sessions = app.state.session_registry();
+                app.state.users().delete(id, &admin(), sessions).await
+            });
+            let second = waiter(&app.db, &screen, &[held, first], "").await;
+            assert!(second.is_some(), "{way}: the second waits too");
+            gate.rollback().await.unwrap();
+            let (run, screen) = (run.await.unwrap(), screen.await.unwrap());
+            if let Ok(Some(site)) = &run {
+                remove_site(app, *site);
+            }
+            run.unwrap_or_else(|e| panic!("{way}: {e:#}"));
+            screen.unwrap_or_else(|e| panic!("{way}, the screen: {e:#}"));
+            nothing_left(&app.db, id, profile).await;
         }
     });
 }
@@ -3269,9 +3351,8 @@ fn a_profiles_language_is_held_before_the_profile() {
     run_test(async {
         let app = shared_app().await;
         for way in ["a save", "adopted"] {
-            let id = person(app, "bg11p14_lang").await;
-            let profile = one_profile(&app.db, id, way).await;
-            let language = format!("x{}", &id.simple().to_string()[26..]);
+            let language = format!("x{}", &Uuid::now_v7().simple().to_string()[26..]);
+            // Before the account's, so that it runs after: the profile refers to it.
             let (db, old) = (app.db.clone(), language.clone());
             defer_cleanup(move || async move {
                 let _ = sqlx::query("DELETE FROM language WHERE id = $1")
@@ -3279,6 +3360,8 @@ fn a_profiles_language_is_held_before_the_profile() {
                     .execute(&db)
                     .await;
             });
+            let id = person(app, "bg11p14_lang").await;
+            let profile = one_profile(&app.db, id, way).await;
             sqlx::query("INSERT INTO language (id, label) VALUES ($1, 'Old')")
                 .bind(&language)
                 .execute(&app.db)
@@ -3299,12 +3382,14 @@ fn a_profiles_language_is_held_before_the_profile() {
                 .unwrap();
             let run = tokio::spawn(async move {
                 if way == "a save" {
-                    return save_at(app, id, profile, &format!("/ada-{id}")).await;
+                    return save_at(app, id, profile, &format!("/ada-{id}"))
+                        .await
+                        .map(|()| None);
                 }
                 let machine = format!("bg11p14g-{}", &id.simple().to_string()[16..]);
                 tenant_service::create_site(&app.db, "Taker", &machine, id, None, None, None)
                     .await
-                    .map(|made| remove_site(app, made.tenant.id))
+                    .map(|made| Some(made.tenant.id))
             });
             assert!(
                 waits_for(&app.db, &run, held, "").await,
@@ -3316,9 +3401,13 @@ fn a_profiles_language_is_held_before_the_profile() {
                 .await
                 .unwrap_or_else(|e| panic!("{way}: it holds the profile: {e}"));
             gate.rollback().await.unwrap();
-            run.await
+            let site: Option<Uuid> = run
+                .await
                 .unwrap()
                 .unwrap_or_else(|e| panic!("{way}: {e:#}"));
+            if let Some(site) = site {
+                remove_site(app, site);
+            }
         }
     });
 }
