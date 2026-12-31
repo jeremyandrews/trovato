@@ -311,7 +311,7 @@ impl Want {
 /// [`reconcile`] over the given content types, with `used` the fields
 /// registered gathers filter or sort on.
 ///
-/// For tests: the caller read them before its [`turn`].
+/// For tests: the caller read them before its turn.
 pub async fn reconcile_with(
     pool: &PgPool,
     types: &[ContentTypeDefinition],
