@@ -18,6 +18,7 @@ implements = [
     "tap_item_update",
     "tap_item_update_index",
     "tap_item_view",
+    "tap_user_update",
 ]
 weight = 0
 

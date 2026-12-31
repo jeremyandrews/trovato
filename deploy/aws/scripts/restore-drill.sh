@@ -397,8 +397,9 @@ echo "restored in $took s (target $RTO_SECS s)"
 
 # ── the checks ──────────────────────────────────────────────────────────────
 tenant="$(sql -c "SELECT id FROM tenant ORDER BY created, id LIMIT 1")"
-# The newest published items, until one is open to an anonymous reader (a type
-# may be closed to them); an error page on the way is a failure of its own.
+# The newest published content, until one is open to an anonymous reader (a type
+# may be closed to them); an error page on the way is a failure of its own. Content
+# alone: the profiles of new accounts, and comments, are items without such a page.
 page="" broken=""
 while read -r id; do
     [[ -n "$id" ]] || continue
@@ -407,9 +408,9 @@ while read -r id; do
         200) page="/item/$id"; break ;;
         5*|000) broken="$broken /item/$id ($code)" ;;
     esac
-done < <(sql -v tenant="$tenant" <<<"SELECT id FROM item WHERE status = 1 AND tenant_id = :'tenant' ORDER BY changed DESC, id LIMIT 50")
+done < <(sql -v tenant="$tenant" <<<"SELECT id FROM item WHERE kind = 0 AND status = 1 AND tenant_id = :'tenant' ORDER BY changed DESC, id LIMIT 50")
 [[ -z "$broken" ]] || bad "pages with an error:$broken"
-if [[ -n "$page" ]]; then ok "public page $page"; else bad "public page: none of the 50 newest published items is open to an anonymous reader"; fi
+if [[ -n "$page" ]]; then ok "public page $page"; else bad "public page: none of the 50 newest published content items is open to an anonymous reader"; fi
 
 # Files an anonymous reader must be refused, served to an administrator byte
 # for byte as the bucket holds them.

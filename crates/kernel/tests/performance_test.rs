@@ -1575,11 +1575,12 @@ fn the_generated_site_is_what_was_asked_for() {
         assert_eq!(
             count(
                 "SELECT count(*) FROM item_revision r JOIN item i ON i.id = r.item_id \
-                 WHERE i.kind NOT IN (6, 7)"
+                 WHERE i.kind NOT IN (4, 6, 7)"
             )
             .await,
             // One of each post, one of each comment, and one of each tag, which
-            // is an item since BG11 part 13, beside the menu tiles' and links'.
+            // is an item since BG11 part 13, beside the menu tiles' and
+            // links' and the profiles, below.
             i64::try_from(options.items + options.comments + options.tags).unwrap()
         );
         assert_eq!(
@@ -1588,6 +1589,16 @@ fn the_generated_site_is_what_was_asked_for() {
         );
         assert_eq!(
             count("SELECT count(*) FROM users WHERE name LIKE 'gen\\_user\\_%'").await,
+            i64::try_from(options.users).unwrap()
+        );
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM item i JOIN users u ON u.id = i.author_id \
+                 WHERE i.kind = 4 AND u.name LIKE 'gen\\_user\\_%' AND \
+                 (SELECT count(*) FROM item_revision r WHERE r.item_id = i.id) = 1"
+            )
+            .await,
+            // A profile each, of one version.
             i64::try_from(options.users).unwrap()
         );
         // Ids come from the seed and the row number.
@@ -1609,7 +1620,8 @@ fn the_generated_site_is_what_was_asked_for() {
 
         // Every generated row is what the seed gives, not just its id: a
         // digest of the posts, their revisions and the comments, against the
-        // one recorded when the generator was written.
+        // one recorded when the generator was written. (A profile is made
+        // by the database with its account, its id drawn then.)
         let digest = |sql: &'static str| async move {
             sqlx::query_scalar::<_, String>(sql)
                 .fetch_one(db)
@@ -1630,7 +1642,7 @@ fn the_generated_site_is_what_was_asked_for() {
             digest(
                 "SELECT md5(string_agg(concat_ws('|', id, item_id, author_id, title, fields, \
                  created), ',' ORDER BY id)) FROM item_revision \
-                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 2, 6, 7))"
+                 WHERE item_id IN (SELECT id FROM item WHERE kind NOT IN (1, 2, 4, 6, 7))"
             )
             .await,
             REVISION_DIGEST,

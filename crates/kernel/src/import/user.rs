@@ -282,6 +282,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
         .execute(&mut *run.tx)
         .await
         .context("failed to insert the user")?;
+        crate::content::profile_kind::create_in(&mut run.tx, &[r.id]).await?;
     }
     if run.tenant != crate::models::tenant::DEFAULT_TENANT_ID {
         // An account of a site is a member of it.
@@ -372,6 +373,7 @@ pub(crate) async fn import_user(run: &mut Run<'_>, r: UserRecord) -> Result<Outc
 pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> {
     require_id(id, "id")?;
     refuse_other_tenant(run, id).await?;
+    crate::services::user_erasure::hold_whole(&mut run.tx, id).await?;
     let stored: Option<i16> =
         sqlx::query_scalar("SELECT status FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE")
             .bind(id)
@@ -382,6 +384,8 @@ pub(crate) async fn delete_user(run: &mut Run<'_>, id: Uuid) -> Result<Outcome> 
     if stored.is_none() {
         return Ok(Outcome::Unchanged);
     }
+    // Its own profile is no reference to it: it goes with the account.
+    crate::content::profile_kind::delete_of(&mut run.tx, id).await?;
     // The last active holder of an administrator role is refused by
     // `User::delete_in` itself, with its reason, as it is on every path.
     for (table, column, what) in USER_REFERENCES {

@@ -204,6 +204,12 @@ fn page(title: &str, body: String) -> ApiResponse {
     ApiResponse::themed(title, format!("<div class=\"group-page\">{body}</div>"))
 }
 
+/// A page titled with the site's data (a group's name), which the kernel
+/// shows as it is rather than looking it up as interface text.
+fn data_page(title: &str, body: String) -> ApiResponse {
+    page(title, body).with_data_title()
+}
+
 fn not_found() -> ApiResponse {
     ApiResponse::themed_with_status(404, s::NOT_FOUND, format!("<p>{}</p>", s::NOT_FOUND))
 }
@@ -676,7 +682,7 @@ fn overview(request: &ApiRequest) -> ApiResponse {
     body.push_str(&format!(
         "<p><a href=\"/item/{id}\">Open the group item</a></p>"
     ));
-    page(&title, body)
+    data_page(&title, body)
 }
 
 fn content(request: &ApiRequest) -> ApiResponse {
@@ -755,7 +761,7 @@ fn content(request: &ApiRequest) -> ApiResponse {
             .map(|t| json!([t, t]))
             .collect();
         if !options.is_empty() {
-            return page(&title, body).with_form(json!({
+            return data_page(&title, body).with_form(json!({
                 "form_id": "trovato_groups_create",
                 "action": format!("/group/{id}/create"),
                 "title": "Create content in this group",
@@ -769,7 +775,7 @@ fn content(request: &ApiRequest) -> ApiResponse {
             }));
         }
     }
-    page(&title, body)
+    data_page(&title, body)
 }
 
 fn members(request: &ApiRequest) -> ApiResponse {
@@ -876,7 +882,7 @@ fn members(request: &ApiRequest) -> ApiResponse {
     body.push_str(&pager(&next, current, list["total"].as_i64().unwrap_or(0)));
     let title = text(&info, "title");
     if admin && text(&info, "join_policy") == "closed" {
-        return page(&title, body).with_form(json!({
+        return data_page(&title, body).with_form(json!({
             "form_id": "trovato_groups_add_member",
             "action": format!("/group/{id}/add-member"),
             "title": "Add a member",
@@ -889,7 +895,7 @@ fn members(request: &ApiRequest) -> ApiResponse {
         }));
     }
     if admin && text(&info, "join_policy") == "invite" {
-        return page(&title, body).with_form(json!({
+        return data_page(&title, body).with_form(json!({
             "form_id": "trovato_groups_invite",
             "action": format!("/group/{id}/invite"),
             "title": "Invite a member",
@@ -901,7 +907,7 @@ fn members(request: &ApiRequest) -> ApiResponse {
             }
         }));
     }
-    page(&title, body)
+    data_page(&title, body)
 }
 
 // ─── Actions ─────────────────────────────────────────────────────────
@@ -1179,7 +1185,7 @@ fn type_edit(request: &ApiRequest) -> ApiResponse {
         .as_i64()
         .map(|m| m.to_string())
         .unwrap_or_default();
-    page(
+    data_page(
         &format!("Group type {}", text(&t, "label")),
         format!(
             "<p><a href=\"/admin/structure/group-types/{n}/roles\">Roles of this type</a> \
@@ -1349,7 +1355,7 @@ fn roles(request: &ApiRequest) -> ApiResponse {
         "save".into(),
         json!({"type": "submit", "value": "Save roles", "weight": 10}),
     );
-    page(
+    data_page(
         &format!("Roles of {}", text(&t, "label")),
         format!(
             "<p>Outsiders are signed in or anonymous visitors who are not members; insiders \

@@ -148,6 +148,7 @@ fn rust_schema() -> Schema {
             target_viewable: true,
             original: Some(OriginalFacts::default()),
             tile_permission: Some("administer site tiles".to_string()),
+            account_active: true,
         },
         stage: StageFacts::live(),
         groups: read.clone(),
@@ -231,7 +232,7 @@ fn rust_schema() -> Schema {
                 CommentPluginDeny, CommentDeny, TagSiteWide, TagAdminister, TagTermPermission,
                 TagOwnerPermission, TagOwnerGrant, TagOwnerDeny, TagDeny, LinkAdminister, LinkFollow, LinkDeny,
                 TileAdminister, TileDeny, TranslationPublished, TranslationEdit, TranslationTranslate, TranslationDelete,
-                TranslationDeny,
+                TranslationDeny, ProfileOwn, ProfileAdminister, ProfileView, ProfileDeny,
             )
             .iter()
             .map(name)
