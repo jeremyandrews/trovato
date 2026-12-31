@@ -991,24 +991,19 @@ out. Say `kind = 0`, which is content, as in `WHERE type = 'blog' AND kind = 0`.
 
 ### Types renamed to several names
 
-An older copy of the script may have given the types of two sites two names, while one
-group type of the network was for both. **Before you run the script again, check every
-site where it was run**: write down the new name each site chose, and look for each in
-what the query above prints. A site whose groups are empty is not printed, and the
-script does not wait for it: see to those sites first, as each case below says.
+The script of an earlier build of this release renamed a type `translation` and left the
+group types behind. Where it gave the types of several sites several names, and one
+group type of the network was for them all, do this before you run the script again:
 
-- **A group type that only lists the old name** gets each new name beside the others:
-  run the script once for each site, with that site's new name: first for the
-  sites whose groups are empty, then for those that are printed. The old name stays on
-  the list, and the query goes on printing the group type, until the last is done.
-- **A group type that has the old name** can take one new name only. The script stops,
-  names every type whose groups have no group type, and changes nothing. Give
-  every type but one a copy of the group type under its own name, those of the sites
-  whose groups are empty too, and then run the script for the one that is left: its run
-  is what takes the old name away. To make a copy, take
-  [`scripts/upgrade/copy-group-type.sql`](scripts/upgrade/copy-group-type.sql) from the
-  new release, put the two names in its `SET LOCAL` lines, and run it once for each:
-  `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f copy-group-type.sql`.
+1. Write down the new name each site chose. The query above does not print a site whose
+   groups are empty, so look at every site where the script was run.
+2. For every name **but one**, take
+   [`scripts/upgrade/copy-group-type.sql`](scripts/upgrade/copy-group-type.sql) from the
+   new release, put the name in its `SET LOCAL` line, and run it:
+   `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f copy-group-type.sql`. The type gets a copy
+   of the group type `translation`, and its place on every list that has `translation`.
+3. Run the rename script for the name that is left, with its site. That takes the old
+   name away, and the query prints nothing more of it.
 
 ## The development database role is not a superuser
 

@@ -98,7 +98,9 @@ BEGIN
                           AND (o.tenant_id IS NULL OR o.tenant_id = i.tenant_id));
     IF several THEN
         RAISE EXCEPTION 'the group type "%" can be renamed to "%" only, and there are groups with no group type of the types %', old, new, whose
-            USING HINT = 'Give each of the other types a copy of the group type under its own name first, as UPGRADING.md says under "Types renamed to several names", then run this again. Nothing was changed.';
+            USING HINT = CASE old
+                WHEN 'translation' THEN 'See to each of the other types first, as UPGRADING.md says under "Types renamed to several names", then run this again. Nothing was changed.'
+                ELSE 'An earlier copy of this script renamed types named "translation" and left their group type behind. Put that right first, as UPGRADING.md says under "Translations get an item type named", then run this again. Nothing was changed.' END;
     END IF;
     -- An earlier copy of this script renamed the type, and left the group type, or
     -- the old name in what a group type holds: that alone is done, below.

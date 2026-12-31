@@ -204,21 +204,16 @@ fn rename(old: &str, new: &str, site: &str) -> String {
     sql
 }
 
-/// The script of the upgrade notes that copies the group type `old` as `new`.
-fn copy_of(old: &str, new: &str) -> String {
+/// The script of the upgrade notes that gives the type `new` what the network's group
+/// types had for `translation`.
+fn copy_for(new: &str) -> String {
     let script = "scripts/upgrade/copy-group-type.sql";
-    let mut sql = std::fs::read_to_string(common::project_root().join(script)).unwrap();
-    for (line, now) in [
-        ("copy.old = 'translation';", format!("copy.old = '{old}';")),
-        (
-            "copy.new = 'article_translation';",
-            format!("copy.new = '{new}';"),
-        ),
-    ] {
-        assert_eq!(sql.matches(line).count(), 1, "{line}");
-        sql = sql.replace(line, &now);
-    }
-    sql
+    let notes = upgrade_notes::all();
+    assert!(notes.contains(script), "the notes name the script");
+    let sql = std::fs::read_to_string(common::project_root().join(script)).unwrap();
+    let line = "copy.new = 'article_translation';";
+    assert_eq!(sql.matches(line).count(), 1, "{line}");
+    sql.replace(line, &format!("copy.new = '{new}';"))
 }
 
 /// Who opens the item `id` of the database `db`, asked of the kernel as an
@@ -1051,91 +1046,155 @@ fn two_new_names_are_both_listed_after_the_upgrade() {
 
 /// A group type of the network that was for the groups of two types, which an
 /// older copy of the script gave two names, can have one of them only: the script
-/// stops, names both and says what to do, and the script the notes name does it.
+/// stops, names both and changes nothing. For the name `profile`, which no older
+/// copy knew, it says that the rename of `translation` comes first.
 #[test]
 fn a_group_type_of_types_with_two_new_names_is_not_given_to_one() {
     run_test(async {
-        let (scratch, one, two) = two_sites(PROFILES).await;
-        let db = scratch.pool();
-        run(db, &a_group_type(None, "profile", "page")).await;
-        for (site, name) in [(one, "people"), (two, "members")] {
-            run(db, &a_type(Some(site), name)).await;
-            run(db, &a_group(site, name, "page")).await;
-        }
-        let open = texts(db, &check_query("profile")).await.join("\n");
-        for name in ["profile", "people", "members"] {
-            assert!(open.contains(name), "{name}: {open}");
-        }
-        let was = all_of_it(db).await;
-        for (new, site) in [("people", "one"), ("members", "two"), ("people", "")] {
-            let told = attempt(db, &rename("profile", new, site))
-                .await
-                .expect_err("one name for two");
-            for name in [
-                "\"people\" of the site \"one\"",
-                "\"members\" of the site \"two\"",
-            ] {
-                assert!(told.contains(name), "{told}");
-            }
-            assert_eq!(all_of_it(db).await, was, "nothing is changed");
-        }
-        run(db, &copy_of("profile", "members")).await;
-        // A name that is taken, or a group type nobody has, is refused.
-        for (old, new, says) in [
-            ("profile", "members", "already"),
-            ("nothing", "other", "no group type named"),
+        for (old, before, says) in [
+            (
+                "translation",
+                TRANSLATIONS,
+                "Types renamed to several names",
+            ),
+            ("profile", PROFILES, "Put that right first"),
         ] {
-            let told = attempt(db, &copy_of(old, new)).await.expect_err("no copy");
-            assert!(told.contains(says), "{told}");
+            let (scratch, one, two) = two_sites(before).await;
+            let db = scratch.pool();
+            run(db, &a_group_type(None, old, "page")).await;
+            for (site, name) in [(one, "people"), (two, "members")] {
+                run(db, &a_type(Some(site), name)).await;
+                run(db, &a_group(site, name, "page")).await;
+            }
+            let open = texts(db, &check_query(old)).await.join("\n");
+            for name in [old, "people", "members"] {
+                assert!(open.contains(name), "{name}: {open}");
+            }
+            let was = all_of_it(db).await;
+            for (new, site) in [("people", "one"), ("members", "two"), ("people", "")] {
+                let (told, hint) = refusal(db, &rename(old, new, site)).await;
+                for name in [
+                    "\"people\" of the site \"one\"",
+                    "\"members\" of the site \"two\"",
+                ] {
+                    assert!(told.contains(name), "{told}");
+                }
+                assert!(hint.contains(says), "{hint}");
+                assert_eq!(all_of_it(db).await, was, "nothing is changed");
+            }
         }
-        run(db, &rename("profile", "people", "one")).await;
-        assert_eq!(
-            texts(db, "SELECT machine_name FROM group_type ORDER BY 1").await,
-            ["members", "people"]
-        );
-        assert!(texts(db, &check_query("profile")).await.is_empty());
     });
 }
 
-/// The site `two` of two new names has groups that hold nothing, so no query and no
-/// run of the script sees it. Done first, as the notes say, it is not left behind:
-/// in a list its name stays, and a group type of the old name gives it a copy. The
-/// second holds also when the groups of no site hold anything.
-#[test]
-fn a_site_whose_groups_are_empty_is_not_left_behind() {
-    run_test(async {
-        let (scratch, one, two) = two_sites(PROFILES).await;
-        let db = scratch.pool();
-        run(db, &a_group_type(None, "club", "profile")).await;
-        run(db, &a_type(None, "club")).await;
-        for (site, name) in [(one, "people"), (two, "members")] {
-            run(db, &a_type(Some(site), name)).await;
-        }
-        run(db, &a_group(one, "club", "people")).await;
-        run(db, &rename("profile", "members", "two")).await;
-        run(db, &rename("profile", "people", "one")).await;
-        assert_eq!(texts(db, LISTED).await, ["members", "people"]);
-        assert!(texts(db, &check_query("profile")).await.is_empty());
+/// The message and the hint with which the database `db` refuses `sql`.
+async fn refusal(db: &PgPool, sql: &str) -> (String, String) {
+    use sqlx::Connection;
+    let mut own = sqlx::PgConnection::connect_with(&db.connect_options())
+        .await
+        .unwrap();
+    let error = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+        .execute(&mut own)
+        .await
+        .expect_err("a refusal");
+    let _ = own.close().await;
+    let error = error.into_database_error().expect("the database's");
+    let error = error.downcast_ref::<sqlx::postgres::PgDatabaseError>();
+    (
+        error.message().to_string(),
+        error.hint().unwrap_or_default().to_string(),
+    )
+}
 
-        for filled in [true, false] {
-            let (scratch, one, two) = two_sites(PROFILES).await;
+/// Three sites whose types an older copy of the script gave three names, done as
+/// the notes say: the script that copies for every name but one, and the rename for
+/// the last. Each name has the group type and its place on both lists that had the
+/// old one, whichever groups hold something, if any do, and whichever name is last;
+/// before the upgrade and after it.
+#[test]
+fn types_with_several_new_names_each_have_what_the_old_one_had() {
+    const EACH: [&str; 3] = ["members", "people", "staff"];
+    run_test(async {
+        for (filled, last, upgraded) in [
+            (&EACH[..], 0, false),
+            (&EACH[..1], 1, false),
+            (&EACH[..1], 0, true),
+            (&[], 2, false),
+        ] {
+            let what = format!("filled: {filled:?}, last: {last}, upgraded: {upgraded}");
+            let (scratch, one, two) = two_sites(TRANSLATIONS).await;
             let db = scratch.pool();
-            run(db, &a_group_type(None, "profile", "page")).await;
-            for (site, name) in [(one, "people"), (two, "members")] {
+            let three = Uuid::now_v7();
+            run(
+                db,
+                &format!(
+                    "INSERT INTO tenant (id, name, machine_name) \
+                     VALUES ('{three}', 'Three', 'three')"
+                ),
+            )
+            .await;
+            if upgraded {
+                migrate(db, None).await.expect("the upgrade");
+            }
+            // What the older copy left: the types renamed, no group type with them.
+            for list in ["club", "team"] {
+                run(db, &a_type(None, list)).await;
+                run(db, &a_group_type(None, list, "translation")).await;
+            }
+            run(db, &a_group_type(None, "translation", "page")).await;
+            let sites = [("one", one), ("two", two), ("three", three)];
+            for (name, (_, site)) in EACH.into_iter().zip(sites) {
                 run(db, &a_type(Some(site), name)).await;
+                if filled.contains(&name) {
+                    run(db, &a_group(site, name, "page")).await;
+                    run(db, &a_group(site, "club", name)).await;
+                }
             }
-            if filled {
-                run(db, &a_group(one, "people", "page")).await;
+
+            for (at, name) in EACH.into_iter().enumerate() {
+                if at != last {
+                    run(db, &copy_for(name)).await;
+                }
             }
-            run(db, &copy_of("profile", "members")).await;
-            run(db, &rename("profile", "people", "one")).await;
-            assert_eq!(
-                texts(db, "SELECT machine_name FROM group_type ORDER BY 1").await,
-                ["members", "people"],
-                "filled: {filled}"
+            run(db, &rename("translation", EACH[last], sites[last].0)).await;
+
+            assert!(
+                texts(db, &check_query("translation")).await.is_empty(),
+                "{what}"
             );
-            assert!(texts(db, &check_query("profile")).await.is_empty());
+            let group_types = "SELECT machine_name FROM group_type \
+                               WHERE machine_name NOT IN ('club', 'team') ORDER BY 1";
+            assert_eq!(texts(db, group_types).await, EACH, "{what}");
+            for list in ["club", "team"] {
+                let on = texts(db, &LISTED.replace("club", list)).await;
+                assert_eq!(on, EACH, "{list}, {what}");
+            }
         }
+    });
+}
+
+/// The script that copies takes no name that would leave groups without rules
+/// unnoticed: one no type has, and the kernel's own. Nor does it do a thing twice,
+/// or where nothing has the old name.
+#[test]
+fn a_group_type_is_copied_for_a_type_there_is_and_once() {
+    run_test(async {
+        let (scratch, one, _) = two_sites(TRANSLATIONS).await;
+        let db = scratch.pool();
+        run(db, &a_type(Some(one), "members")).await;
+        let none = "no group type of the network";
+        let refused = async |name: &str, says: &str| {
+            let was = all_of_it(db).await;
+            let told = attempt(db, &copy_for(name)).await.expect_err("no copy");
+            assert!(told.contains(says), "{name}: {told}");
+            assert_eq!(all_of_it(db).await, was, "{name}: nothing is changed");
+        };
+        refused("members", none).await;
+        run(db, &a_group_type(None, "translation", "page")).await;
+        for name in ["memebers", "translation", "profile", "comment", "Members"] {
+            refused(name, "no site has a type of its own").await;
+        }
+        run(db, &copy_for("members")).await;
+        refused("members", none).await;
     });
 }
 
