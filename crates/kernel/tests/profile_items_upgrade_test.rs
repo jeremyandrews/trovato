@@ -1289,23 +1289,32 @@ fn a_copy_leaves_a_sites_own_group_type_of_the_name() {
     });
 }
 
-/// Only a group type of the network governs the main site, so its type gets no copy
-/// that the kernel would not read where another site has the name for itself.
+/// Only a group type of the network governs the main site. Where a site has the name
+/// for itself, the other sites get a copy and the main site gets none, which the
+/// kernel would not read: the query goes on printing its groups.
 #[test]
 fn the_main_site_is_given_no_group_type_of_a_sites_own() {
     run_test(async {
-        let (scratch, _, two) = two_sites(TRANSLATIONS).await;
+        let (scratch, one, two) = two_sites(TRANSLATIONS).await;
         let db = scratch.pool();
         run(db, &a_group_type(None, "translation", "page")).await;
         run(db, &a_group_type(Some(two), "people", "page")).await;
         run(db, &a_type(None, "people")).await;
-        run(db, &a_group(DEFAULT_TENANT_ID, "people", "page")).await;
-        let was = all_of_it(db).await;
-        let (told, _) = refusal(db, &copy_for("people")).await;
-        assert!(told.contains("the main site has a type"), "{told}");
-        assert_eq!(all_of_it(db).await, was, "nothing is changed");
+        for site in [DEFAULT_TENANT_ID, one] {
+            run(db, &a_group(site, "people", "page")).await;
+        }
+        run(db, &copy_for("people")).await;
+        let held = "SELECT t.machine_name FROM group_type g JOIN tenant t ON t.id = g.tenant_id \
+                    WHERE g.machine_name = 'people' AND t.machine_name IN ('one', 'two', 'default') \
+                    ORDER BY 1";
+        assert_eq!(texts(db, held).await, ["one", "two"]);
         let open = texts(db, &check_query("translation")).await.join("\n");
         assert!(open.contains("people"), "{open}");
+
+        let was = all_of_it(db).await;
+        let (told, _) = refusal(db, &copy_for("people")).await;
+        assert!(told.contains("the main site can have none"), "{told}");
+        assert_eq!(all_of_it(db).await, was, "nothing is changed");
     });
 }
 

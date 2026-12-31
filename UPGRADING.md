@@ -1009,8 +1009,9 @@ sites, do this before you run any script again, **also when a site still has its
 3. Run the rename script for the name that is left, with its site, or with none where
    several sites have that name or still have a type `translation`: those get one name.
    Where a group type of a site's own is still printed, run it for that site too. If no
-   name could be left, because a site has a group type of its own for each, leave this
-   step out: the group type `translation` stays, is printed, and governs nothing.
+   name could be left, because a site has a group type of its own for each, leave out
+   the rename for the network: its group type `translation` stays, is printed, and
+   governs nothing.
 4. Run `trovato cache clear`, when the site is running.
 
 If you find another name after that, run the copy script for it with the name of step 3

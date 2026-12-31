@@ -23,6 +23,8 @@ DECLARE
     new CONSTANT TEXT := current_setting('copy.new');
     made BIGINT;
     own  BOOLEAN;  -- a site has a group type of the new name for itself
+    main CONSTANT UUID := '0193a5a0-0001-7000-8000-000000000001';
+    main_left BOOLEAN;  -- the main site has the type and can have no copy
     listed BIGINT;
     whose TEXT;
 BEGIN
@@ -47,13 +49,11 @@ BEGIN
     -- Then the network can have none of that name, and each other site with the type
     -- gets a copy for itself.
     own := EXISTS (SELECT 1 FROM group_type WHERE machine_name = new AND tenant_id IS NOT NULL);
-    IF own AND EXISTS (SELECT 1 FROM group_type WHERE machine_name = old AND tenant_id IS NULL)
+    -- Not the main site, which reads group types of the network alone.
+    main_left := own AND EXISTS (SELECT 1 FROM group_type WHERE machine_name = old AND tenant_id IS NULL)
        AND EXISTS (SELECT 1 FROM item_type WHERE type = new
                    UNION ALL
-                   SELECT 1 FROM site_item_type WHERE type = new AND tenant_id = '0193a5a0-0001-7000-8000-000000000001') THEN
-        RAISE EXCEPTION 'a site has a group type "%" of its own, and the main site has a type of that name, which only a group type of the network can govern', new
-            USING HINT = 'The main site''s groups of that type have no rules until the other site gives up its group type of the name: delete it there, with its groups in mind, and run this again. Nothing was changed.';
-    END IF;
+                   SELECT 1 FROM site_item_type WHERE type = new AND tenant_id = main);
     UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
             SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))
             FROM jsonb_array_elements(config -> 'content_types') x(v) WHERE v ->> 'item_type' = old))
@@ -66,7 +66,7 @@ BEGIN
         FROM group_type g
         JOIN (SELECT NULL::uuid WHERE NOT own
               UNION ALL
-              SELECT t.id FROM tenant t WHERE own AND EXISTS (
+              SELECT t.id FROM tenant t WHERE own AND t.id <> main AND EXISTS (
                   SELECT 1 FROM site_item_type i WHERE i.tenant_id = t.id AND i.type = new
                   UNION ALL
                   SELECT 1 FROM item_type i WHERE i.type = new)) s(id)
@@ -74,7 +74,10 @@ BEGIN
                            AND (o.tenant_id IS NULL OR o.tenant_id = s.id))
         WHERE g.machine_name = old AND g.tenant_id IS NULL;
     GET DIAGNOSTICS made = ROW_COUNT;
-    IF made + listed = 0 THEN
+    IF made + listed = 0 AND main_left THEN
+        RAISE EXCEPTION 'a site has a group type "%" of its own, so the main site can have none for its type of that name', new
+            USING HINT = 'If the query of UPGRADING.md prints groups of the main site, they have no rules: what is private in them is open. Nothing was changed.';
+    ELSIF made + listed = 0 THEN
         RAISE EXCEPTION 'no group type of the network has or lists "%" and not "%" too', old, new;
     END IF;
     IF made > 0 AND own THEN
@@ -84,6 +87,9 @@ BEGIN
     END IF;
     IF listed > 0 THEN
         RAISE NOTICE 'group types that list "%" beside "%" now: %', new, old, listed;
+    END IF;
+    IF main_left THEN
+        RAISE WARNING 'the main site has a type "%" too and can have no copy, since a site has a group type of the name for itself: if the query of UPGRADING.md prints groups of the main site, what is private in them is open', new;
     END IF;
 END $$;
 COMMIT;
