@@ -3744,17 +3744,16 @@ async fn second_site(pool: &PgPool) -> Uuid {
 async fn menu_link_at(pool: &PgPool, tenant: Uuid, path: &str) -> Uuid {
     let id = Uuid::now_v7();
     let now = chrono::Utc::now().timestamp();
-    sqlx::query(
-        "INSERT INTO menu_link (id, path, title, created, changed, tenant_id) \
-         VALUES ($1, $2, 'B413 link', $3, $3, $4)",
+    common::menu_links::put(
+        pool,
+        &[common::menu_links::Link {
+            id,
+            created: now,
+            changed: now,
+            ..common::menu_links::Link::new(tenant, "main", path, "B413 link")
+        }],
     )
-    .bind(id)
-    .bind(path)
-    .bind(now)
-    .bind(tenant)
-    .execute(pool)
-    .await
-    .unwrap();
+    .await;
     id
 }
 
@@ -3780,11 +3779,13 @@ async fn item_delete_leaves_another_sites_menu_link_at_the_same_path() {
     let ran = run_in(&db.url(), &work, &["item", "delete", &id.to_string()]).await;
     assert_eq!(ran.code, Some(0), "{}", ran.all());
 
-    let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM menu_link WHERE path = $1")
-        .bind(&path)
-        .fetch_all(db.pool())
-        .await
-        .unwrap();
+    let left: Vec<Uuid> = sqlx::query_scalar(common::menu_links::sql(
+        "SELECT id FROM {links} l WHERE path = $1",
+    ))
+    .bind(&path)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
     assert!(
         !left.contains(&own),
         "the item's own site's link went with it"

@@ -762,7 +762,8 @@ proptest! {
         if d.allowed {
             prop_assert_eq!(d.step, AccessStep::LinkFollow);
             prop_assert!(
-                op == "view" && here && target_viewable && f.item.published,
+                op == "view" && here && target_viewable && f.item.published
+                    && f.stage.machine_name() == Some("live"),
                 "{f:?} -> {d:?}"
             );
         } else {

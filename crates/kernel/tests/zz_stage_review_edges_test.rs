@@ -172,20 +172,26 @@ async fn insert_alias(pool: &PgPool, stage: Uuid, source: &str) -> Uuid {
 
 async fn insert_link(pool: &PgPool, stage: Uuid, path: &str, parent: Option<Uuid>) -> Uuid {
     let id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO menu_link (id, menu_name, path, title, parent_id, stage_id, created, changed) \
-         VALUES ($1, 'main', $2, 'B429 edge link', $3, $4, 1000, 1000)",
+    common::menu_links::put(
+        pool,
+        &[common::menu_links::Link {
+            id,
+            parent_id: parent,
+            stage_id: stage,
+            created: 1000,
+            changed: 1000,
+            ..common::menu_links::Link::new(
+                trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+                "main",
+                path,
+                "B429 edge link",
+            )
+        }],
     )
-    .bind(id)
-    .bind(path)
-    .bind(parent)
-    .bind(stage)
-    .execute(pool)
-    .await
-    .expect("create menu link");
+    .await;
     let pool = pool.clone();
     defer_cleanup(move || async move {
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(id)
             .execute(&pool)
             .await
@@ -425,7 +431,7 @@ fn a_staged_menu_link_edited_after_the_review_makes_it_stale() {
             .review(stage, &operator(), &skip_default())
             .await
             .expect("review");
-        sqlx::query("UPDATE menu_link SET title = 'B429 edge renamed' WHERE id = $1")
+        sqlx::query("UPDATE item SET title = 'B429 edge renamed' WHERE id = $1")
             .bind(link)
             .execute(&app.db)
             .await
@@ -443,7 +449,7 @@ fn a_staged_menu_link_edited_after_the_review_makes_it_stale() {
             stale.review.menu_links.first().map(|l| l.title.as_str()),
             Some("B429 edge renamed")
         );
-        assert_eq!(stage_of(&app.db, "menu_link", link).await, Some(stage));
+        assert_eq!(stage_of(&app.db, "item", link).await, Some(stage));
         assert_eq!(stage_of(&app.db, "item", item).await, Some(stage));
     });
 }
@@ -666,14 +672,11 @@ fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
             None,
         )
         .await;
-        let mut tx = common::triggers::begin_without_triggers(&app.db, &["menu_link"]).await;
-        sqlx::query("UPDATE menu_link SET parent_id = $2 WHERE id = $1")
-            .bind(child)
-            .bind(parent)
-            .execute(&mut *tx)
+        let mut tx = common::triggers::begin_without_triggers(&app.db, &["item"]).await;
+        common::menu_links::hang(&mut *tx, child, Some(parent))
             .await
             .unwrap();
-        common::triggers::commit_with_triggers(tx, &["menu_link"]).await;
+        common::triggers::commit_with_triggers(tx, &["item"]).await;
         let key = format!("menu_link:{parent}");
 
         for preview in [true, false] {
@@ -696,14 +699,15 @@ fn discarding_a_staged_menu_link_with_a_live_child_is_refused() {
                 "{err:#}"
             );
         }
-        let row: (Option<Uuid>, i64) =
-            sqlx::query_as("SELECT parent_id, changed FROM menu_link WHERE id = $1")
-                .bind(child)
-                .fetch_one(&app.db)
-                .await
-                .unwrap();
+        let row: (Option<Uuid>, i64) = sqlx::query_as(common::menu_links::sql(
+            "SELECT parent_id, changed FROM {links} l WHERE id = $1",
+        ))
+        .bind(child)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
         assert_eq!(row, (Some(parent), 1000), "the Live child is unchanged");
-        assert_eq!(stage_of(&app.db, "menu_link", parent).await, Some(stage));
+        assert_eq!(stage_of(&app.db, "item", parent).await, Some(stage));
     });
 }
 

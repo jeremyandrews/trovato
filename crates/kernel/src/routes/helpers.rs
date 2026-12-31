@@ -481,7 +481,7 @@ async fn inject_site_context_with_sections_boxed(
     // theme has always had keeps its shape; `menus_by_name` and
     // `menus_by_parent` are the same links as trees.
     //
-    // `main_menu_owned` says whether the site has a `menu_link` main menu at
+    // `main_menu_owned` says whether the site has a `main` menu of its own at
     // all, which is what decides that the plugin menu is not drawn. Without it
     // a viewer who may follow none of the links would get the plugin menu the
     // site replaced, rather than the site's menu with nothing in it.

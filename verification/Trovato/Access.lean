@@ -540,6 +540,12 @@ def StageFacts.is_missing : StageFacts → Bool
   | .Missing => true
   | .Found .. => false
 
+/-- `StageFacts::is_live` (`crates/kernel/src/access/decide.rs`): the Live stage,
+by its machine name, which no other stage has. -/
+def StageFacts.is_live : StageFacts → Bool
+  | .Missing => false
+  | .Found name _ => name == "live"
+
 /-- The update and delete branches of `step_media`: `administer media`, the
 operation's any permission, or its own permission for the signed in author. -/
 def media_write (facts : AccessFacts) (any own_permission : String) : AccessDecision :=
@@ -688,7 +694,7 @@ which decides a menu link in place of the Kind step's deny (BG15 part 18). The
 stage step holds first, as for content. Then only a view and the writes of
 `LINK_WRITES` are known operations; a link that names no permission, one of a
 site the request is not on, is nobody's; the holder of the permission it names
-may do any of them; and a published link is seen by who may follow it. -/
+may do any of them; and a published link on Live is seen by who may follow it. -/
 def step_link (facts : AccessFacts) : AccessDecision :=
   if facts.stage.is_missing || (stage_is_internal facts.stage && !facts.viewer.authenticated) then
     deny .LinkDeny
@@ -700,6 +706,7 @@ def step_link (facts : AccessFacts) : AccessDecision :=
     | some permission =>
       if has_permission facts.viewer permission then allow .LinkAdminister
       else if facts.operation == "view" && facts.item.published && facts.item.target_viewable
+          && facts.stage.is_live
       then allow .LinkFollow
       else deny .LinkDeny
 

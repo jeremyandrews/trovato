@@ -242,7 +242,7 @@ fn the_active_main_menu_link_is_marked_as_the_current_page() {
             &html[active_at..tag_end]
         );
 
-        sqlx::query("DELETE FROM menu_link WHERE id = $1")
+        sqlx::query("DELETE FROM item WHERE kind = 7 AND id = $1")
             .bind(link.id)
             .execute(&app.db)
             .await

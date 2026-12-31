@@ -1237,8 +1237,8 @@ Sizes are hours of agent work, by the measure of the plans this one builds on.
     an item's page another, for the item's own words.
     Still to do:
     - **Menu links** have the screen, its access and their place in the admin, and
-      no tab: the menu screens and every page read the `menu_link` table until its
-      rows become items (BG15 part 20). That part adds the link to
+      no tab yet. Their rows are items since BG15 part 20, which changed no
+      screen; the new menu screens (BG15 part 21) add the link to
       `languages_path` beside each row, and the menus of
       `menu::item_links` show the translated text already.
     - **Tags** wait for their move (BG11 part 13). It gives them a line in

@@ -922,11 +922,14 @@ impl UserService {
             .await?;
         // A service account (`system`, `deleted user`, the anonymous marker) is
         // refused by what it is, read with the lock, never by its id.
-        let found: Option<(Option<String>, Uuid)> =
-            sqlx::query_as("SELECT service_kind, tenant_id FROM users WHERE id=$1 FOR UPDATE")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        // Not the whole lock yet: a writer of a new item of the account's may hold a
+        // menu and wait for its share of this row, while this waits for the menu.
+        let found: Option<(Option<String>, Uuid)> = sqlx::query_as(
+            "SELECT service_kind, tenant_id FROM users WHERE id=$1 FOR NO KEY UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let Some((service, site)) = found else {
             return Ok(false);
         };
@@ -958,6 +961,15 @@ impl UserService {
 
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
+        // Before the first item row this deletion locks, and not before the plugins
+        // are told: one that changes a link of these menus would wait for this
+        // transaction, which waits for it.
+        super::user_erasure::hold_menus(&mut tx, id).await?;
+        // Now the whole lock: no new item of the account's from here.
+        sqlx::query("SELECT 1 FROM users WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
         // The person's profile goes whatever becomes of their posts, and before
         // these are handed on.

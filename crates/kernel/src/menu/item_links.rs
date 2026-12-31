@@ -1,6 +1,6 @@
 //! Menus made of menu link items (BG15 part 18), beside the ones of
-//! [`super::navigation`] that pages draw from the `menu_link` table: no page
-//! draws these yet.
+//! [`super::navigation`] that pages draw from the same items: no page draws these
+//! yet.
 //!
 //! [`load`] reads the enabled and disabled links of the named menus with what
 //! decides each, in a number of statements that does not depend on how many

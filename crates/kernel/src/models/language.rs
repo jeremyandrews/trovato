@@ -174,6 +174,21 @@ impl Language {
 
         let mut tx = pool.begin().await.context("failed to start transaction")?;
 
+        // Another default leads the links to an address two pages share elsewhere:
+        // their menus before any language, as [`Self::delete`] locks them.
+        if is_default {
+            let shared: Vec<(uuid::Uuid, String)> =
+                sqlx::query_as("SELECT site, address FROM menu_addresses_shared()")
+                    .fetch_all(&mut *tx)
+                    .await
+                    .context("failed to read the addresses pages share")?;
+            let shared: Vec<(uuid::Uuid, &str)> = shared
+                .iter()
+                .map(|(site, address)| (*site, address.as_str()))
+                .collect();
+            super::menu_link_store::hold_menus_of_links_to(&mut tx, &[], &[], &shared).await?;
+        }
+
         // If unsetting is_default, ensure this wouldn't orphan the site (no default left).
         // FOR UPDATE locks prevent concurrent upserts from racing past the check.
         if !is_default {
@@ -231,6 +246,10 @@ impl Language {
         .context("failed to upsert language")?;
 
         tx.commit().await.context("failed to commit transaction")?;
+        if is_default {
+            crate::menu::invalidate_config_menus();
+            crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
+        }
 
         Ok(lang)
     }
@@ -245,10 +264,25 @@ impl Language {
     /// no content of the language's: one that was made while this was the default
     /// moves to the present one.
     ///
+    /// The language of a menu link and of a tile says nothing (each has its words in
+    /// every language), so theirs is the default from then on.
+    ///
     /// All checks and the delete run in a single transaction with
     /// `FOR UPDATE` to prevent TOCTOU races.
     pub async fn delete(pool: &PgPool, id: &str) -> Result<bool> {
         let mut tx = pool.begin().await.context("failed to start transaction")?;
+
+        // The menus of its links before the language and the links, as every writer
+        // of links locks them (`content::menu_tree`).
+        sqlx::query(
+            "SELECT 1 FROM menu m WHERE (m.tenant_id, m.name) IN \
+             (SELECT l.tenant_id, l.menu_name FROM item l WHERE l.language = $1 AND l.kind = 7) \
+             ORDER BY m.tenant_id, m.name FOR NO KEY UPDATE OF m",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to lock the menus of a language's links")?;
 
         // Lock the row and check if it's the default
         let is_default: Option<bool> =
@@ -263,6 +297,15 @@ impl Language {
             Some(false) => {}
             None => return Ok(false),
         }
+
+        sqlx::query(
+            "UPDATE item SET language = COALESCE((SELECT id FROM language WHERE is_default), 'en') \
+             WHERE language = $1 AND kind IN (6, 7)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .context("failed to give links and tiles the default language")?;
 
         // Check for referencing items. A profile is not one: it moves, below.
         let (item_count, translations): (i64, i64) = sqlx::query_as(
@@ -315,6 +358,7 @@ impl Language {
             .context("failed to delete language")?;
 
         tx.commit().await.context("failed to commit transaction")?;
+        crate::cache::generation::bump(crate::cache::generation::CacheKind::Items);
 
         Ok(result.rows_affected() > 0)
     }

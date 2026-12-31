@@ -6,8 +6,8 @@ import Trovato.StagePublishTheorems
 Two theorems about the state a publish writes to: every step finds what it
 refers to already there, and no reference on Live dangles afterwards that did
 not before. Both hold of any database the snapshot was read from (`Reads`) that
-keeps the menu rules (`MenuRules`), which the trigger `menu_link_parent`
-enforces for every writer.
+keeps the menu rules (`MenuRules`), one of which the trigger
+`item_menu_link_stage` enforces for every writer, and the other the menu lock.
 -/
 
 namespace Trovato.StagePublish
@@ -30,9 +30,13 @@ def PathLive (db : Db) (path : String) : Prop := ∀ x, item_of_path path = some
 def Up (t : Uuid → Option LinkRow) (i p : Uuid) : Prop := ∃ row, t i = some row ∧ row.parent = some p
 
 /-- The two rules every writer of a menu link keeps: a link's parent is on Live
-or on the link's own stage, and no link is above itself. Enforced by the
-deferred constraint trigger `menu_link_parent`
-(`crates/kernel/migrations/20270101000854_menu_link_parent_rule.sql`), and
+or on the link's own stage, and no link is above itself. The first is
+enforced by the deferred constraint trigger `item_menu_link_stage`
+(`crates/kernel/migrations/20270102131531_incompatible_menu_links_into_items_checks.sql`),
+the second by the kernel, whose every write of a link checks the tree while it
+holds the lock on the menu (`crates/kernel/src/models/menu_link_store.rs`,
+`crates/kernel/src/content/menu_tree.rs`): a menu link is an item, and a write
+to `item` past the kernel can store a loop. Both are
 checked first, with an answer a person can act on, by `may_hang_under`
 (`crates/kernel/src/models/menu_link.rs`) and `validate_menu_link_parents`
 (config import). -/

@@ -597,11 +597,31 @@ async fn release_translations(
     Ok(())
 }
 
+/// Lock the menus of the links an erasure of `account` changes, before it locks an
+/// item (`menu_link_store::hold_menus_of_links_to`): those that lead to one of its
+/// pages, those it wrote, and those that name a file of its. At once for the whole
+/// erasure, which takes the pages in batches and holds each batch to its end.
+pub(crate) async fn hold_menus(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let items: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM item WHERE author_id=$1 \
+         UNION SELECT media_id FROM file_managed WHERE owner_id=$1 AND media_id IS NOT NULL",
+    )
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?;
+    crate::models::menu_link_store::hold_menus_of_links_to(tx, &items, &[], &[]).await?;
+    Ok(())
+}
+
 pub(crate) async fn erase(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
     service: Option<(&crate::content::ItemService, &crate::tap::UserContext)>,
 ) -> anyhow::Result<Impact> {
+    hold_menus(tx, id).await?;
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     let hosts = crate::content::comment_kind::hold_hosts_of_author(tx, id).await?;
@@ -645,24 +665,22 @@ pub(crate) async fn erase(
                 .notify_account_item_deletes(tx, &items, actor)
                 .await?;
         }
-        // Promote surviving links through every deleted ancestor. The nearest
-        // surviving parent is the one repeated single link deletes would leave.
-        sqlx::query(
-            "WITH RECURSIVE paths AS (
-               SELECT tenant_id,'/item/' || id AS path FROM item WHERE id=ANY($1)
-             ), gone AS (
-               SELECT m.id,m.parent_id FROM menu_link m WHERE EXISTS (
-                 SELECT 1 FROM paths p WHERE m.tenant_id=p.tenant_id AND (m.path=p.path OR EXISTS
-                   (SELECT 1 FROM url_alias a WHERE a.source=p.path AND a.alias=m.path AND a.tenant_id=p.tenant_id)))
-             ), ancestry AS (
-               SELECT id,parent_id FROM gone
-               UNION SELECT a.id,g.parent_id FROM ancestry a JOIN gone g ON a.parent_id=g.id
-             ), promoted AS (
-               UPDATE menu_link child SET parent_id=a.parent_id,changed=extract(epoch FROM now())::bigint
-               FROM ancestry a WHERE child.parent_id=a.id AND NOT EXISTS
-                  (SELECT 1 FROM gone WHERE id=child.id OR id=a.parent_id)
-             ) DELETE FROM menu_link WHERE id IN (SELECT id FROM gone)",
-        ).bind(&ids).execute(&mut **tx).await?;
+        // The links to them go, those under one to the link it was under. By
+        // site: an address is another page on another one.
+        let paths: Vec<(uuid::Uuid, Vec<uuid::Uuid>, Vec<String>)> = sqlx::query_as(
+            "SELECT i.tenant_id, array_agg(DISTINCT i.id), \
+                    array_agg(DISTINCT '/item/' || i.id) \
+                    || COALESCE(array_agg(DISTINCT a.alias::text) FILTER (WHERE a.alias IS NOT NULL), '{}') \
+             FROM item i LEFT JOIN url_alias a \
+                  ON a.source = '/item/' || i.id AND a.tenant_id = i.tenant_id \
+             WHERE i.id = ANY($1) GROUP BY i.tenant_id ORDER BY i.tenant_id",
+        )
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (site, items, paths) in &paths {
+            crate::models::MenuLink::delete_to_in(tx, items, paths, Some(*site)).await?;
+        }
         sqlx::query("DELETE FROM url_alias a USING item i WHERE i.id=ANY($1) AND a.tenant_id=i.tenant_id AND a.source='/item/' || i.id")
             .bind(&ids).execute(&mut **tx).await?;
         let freed = crate::aggregate::release_everywhere(tx, &ids).await?;

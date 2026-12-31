@@ -11,6 +11,7 @@ mod common;
 mod profiles;
 mod upgrade_notes;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::run_test;
@@ -40,6 +41,35 @@ async fn migrate(db: &PgPool, limit: Option<i64>) -> Result<(), sqlx::migrate::M
     done
 }
 
+/// A scratch database with the kernel's migrations before the version `limit`, as the
+/// release before left it. Each `limit` is migrated once in a process and copied for
+/// every test, which runs the upgrade itself on its copy.
+async fn the_kernel_before(label: &str, limit: i64) -> trovato_test_utils::ScratchDb {
+    static RUN: tokio::sync::OnceCell<trovato_test_utils::ScratchRun> =
+        tokio::sync::OnceCell::const_new();
+    static BEFORE: tokio::sync::Mutex<BTreeMap<i64, String>> =
+        tokio::sync::Mutex::const_new(BTreeMap::new());
+    let run = RUN
+        .get_or_init(trovato_test_utils::ScratchRun::begin_scratch_run)
+        .await;
+    let template = {
+        let mut made = BEFORE.lock().await;
+        match made.get(&limit) {
+            Some(template) => template.clone(),
+            None => {
+                let db = trovato_test_utils::ScratchDb::create(&run.scratch_label("before")).await;
+                migrate(db.pool(), Some(limit))
+                    .await
+                    .expect("the kernel before");
+                let template = db.keep_until_exit().await;
+                made.insert(limit, template.clone());
+                template
+            }
+        }
+    };
+    trovato_test_utils::ScratchDb::create_from_template(&run.scratch_label(label), &template).await
+}
+
 /// The upgrade itself: it stops at a type of the name `profile`, the network's
 /// or a site's, and says so; the script `UPGRADING.md` names renames it, with its
 /// items; and then the upgrade goes on and makes a profile for the accounts there
@@ -54,9 +84,8 @@ fn the_name_is_freed(label: &'static str, taken: &'static str) {
                 .and_then(|name| name.split_once('_')?.0.parse().ok())
                 .expect("the migration");
         {
-            let scratch = trovato_test_utils::ScratchDb::create(label).await;
+            let scratch = the_kernel_before(label, version).await;
             let db = scratch.pool();
-            migrate(db, Some(version)).await.expect("the kernel before");
             let (account, item) = (Uuid::now_v7(), Uuid::now_v7());
             sqlx::query(
                 "INSERT INTO users (id, name, pass, mail, status) \
@@ -246,9 +275,8 @@ fn renamed_groups_stay_private(old: &'static str, before: &'static str, own: boo
             {
                 let before = version_of(before);
                 let what = format!("{old}, a site's own: {own}");
-                let scratch = trovato_test_utils::ScratchDb::create("bg11p14_ren").await;
+                let scratch = the_kernel_before("bg11p14_ren", before).await;
                 let db = scratch.pool();
-                migrate(db, Some(before)).await.expect("the kernel before");
                 let (site, other) = ("rooms-site", Uuid::now_v7());
                 let tenant = if own {
                     Uuid::now_v7()
@@ -475,11 +503,12 @@ fn renaming_a_sites_translation_type_keeps_its_groups_private() {
 #[test]
 fn a_group_type_left_behind_is_renamed_after_its_type() {
     run_test(async {
-        let scratch = trovato_test_utils::ScratchDb::create("bg11p14_left").await;
+        let scratch = the_kernel_before(
+            "bg11p14_left",
+            version_of("_profile_items_type_and_rules.sql"),
+        )
+        .await;
         let db = scratch.pool();
-        migrate(db, Some(version_of("_profile_items_type_and_rules.sql")))
-            .await
-            .expect("the kernel before");
         sqlx::raw_sql(
             "INSERT INTO item_type (type, label, plugin, settings, kind) \
              VALUES ('rooms', 'Rooms', 'core', '{\"fields\": []}', 'content'); \
@@ -514,11 +543,12 @@ fn a_group_type_left_behind_is_renamed_after_its_type() {
 #[test]
 fn a_main_sites_type_is_renamed_with_every_copy() {
     run_test(async {
-        let scratch = trovato_test_utils::ScratchDb::create("bg11p14_copies").await;
+        let scratch = the_kernel_before(
+            "bg11p14_copies",
+            version_of("_profile_items_type_and_rules.sql"),
+        )
+        .await;
         let db = scratch.pool();
-        migrate(db, Some(version_of("_profile_items_type_and_rules.sql")))
-            .await
-            .expect("the kernel before");
         let (site, account) = (Uuid::now_v7(), Uuid::now_v7());
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "INSERT INTO tenant (id, name, machine_name) VALUES ('{site}', 'One', 'one'); \
@@ -654,11 +684,8 @@ fn check_query(old: &str) -> String {
 /// A scratch database with the kernel before the migration `before`, and two
 /// sites, `one` and `two`.
 async fn two_sites(before: &str) -> (trovato_test_utils::ScratchDb, Uuid, Uuid) {
-    let scratch = trovato_test_utils::ScratchDb::create("bg11p14_two").await;
+    let scratch = the_kernel_before("bg11p14_two", version_of(before)).await;
     let db = scratch.pool();
-    migrate(db, Some(version_of(before)))
-        .await
-        .expect("the kernel before");
     let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
     run(
         db,

@@ -4495,6 +4495,141 @@
     }
   },
   {
+    "name": "staged_link_hidden_from_who_may_follow_it",
+    "why": "A link on a stage is hidden from a signed in viewer who may view the page it names: its title is not public until it is published.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "access content"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "review",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "link_on_a_public_stage_hidden_from_visitors",
+    "why": "The same on a stage anyone may preview: only Live opens a link to who may follow it.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "authenticated": false,
+        "admin": false,
+        "background": false,
+        "permissions": [],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": true,
+        "kind": 7,
+        "menu_permission": "administer menus",
+        "target_viewable": true
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "preview",
+        "visibility": "public"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": false,
+      "step": "link_deny"
+    }
+  },
+  {
+    "name": "staged_link_seen_by_a_menu_editor",
+    "why": "The holder of the permission that changes the site's menus sees its staged links too.",
+    "facts": {
+      "operation": "view",
+      "viewer": {
+        "id": "00000000-0000-7000-8000-000000000007",
+        "authenticated": true,
+        "admin": false,
+        "background": false,
+        "permissions": [
+          "administer site menus"
+        ],
+        "site_roles": []
+      },
+      "item": {
+        "id": "00000000-0000-7000-8000-000000000001",
+        "item_type": "menu_link",
+        "author_id": "00000000-0000-7000-8000-000000000009",
+        "published": false,
+        "kind": 7,
+        "menu_permission": "administer site menus"
+      },
+      "stage": {
+        "kind": "found",
+        "machine_name": "review",
+        "visibility": "internal"
+      },
+      "groups": {
+        "kind": "read",
+        "own_type": null,
+        "own_standing": {
+          "membership": "not_member",
+          "roles": []
+        },
+        "listed_as_content": false,
+        "groups": []
+      },
+      "plugins": []
+    },
+    "expected": {
+      "allowed": true,
+      "step": "link_administer"
+    }
+  },
+  {
     "name": "no_content_grant_changes_a_link",
     "why": "No grant on content reaches a menu link, not one named for its type.",
     "facts": {
