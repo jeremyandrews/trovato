@@ -31,7 +31,7 @@
 //! So does a write of a page that changes links with it, before the page's row
 //! ([`hold_menus_of_links_to`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -138,15 +138,40 @@ pub(crate) struct LeadsTo {
 
 /// How much of a write is checked with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Checks {
+pub(crate) enum Checks<'a> {
     /// Everything a person's write must keep.
     All,
     /// None: what a publish deleted is put back as it was.
     Restoring,
-    /// A path that is taken: the tree of a whole set of links is judged when all
-    /// of them are stored ([`settle_menus`]), and their references are written
-    /// then ([`write_references`]).
-    OfASet,
+    /// A path that a link outside the `set` has: the tree of a whole set of links is
+    /// judged when all of them are stored ([`settle_menus`]), and their references are
+    /// written then ([`write_references`]). Two of the set may be drawn with one path
+    /// ([`drawn_alike`]), as two links to one page can come to be.
+    OfASet {
+        set: &'a HashSet<Uuid>,
+        /// The menu of the link's parent, on the link's site, when the caller has
+        /// read it.
+        parent_menu: Option<&'a str>,
+    },
+}
+
+impl Checks<'_> {
+    /// Whether the link is one of a set, whose references and tree come after it.
+    fn of_a_set(self) -> bool {
+        matches!(self, Self::OfASet { .. })
+    }
+
+    /// Whether a link `id` may have the path of one that is stored.
+    fn may_share(self, id: Uuid) -> bool {
+        matches!(self, Self::OfASet { set, .. } if set.contains(&id))
+    }
+
+    fn parent_menu(&self) -> Option<&str> {
+        match self {
+            Self::OfASet { parent_menu, .. } => *parent_menu,
+            _ => None,
+        }
+    }
 }
 
 /// A write of a link of `tenant`, run in that site's scope whatever the
@@ -310,25 +335,30 @@ fn set_or_remove(fields: &mut Value, key: &str, value: Option<Value>) {
     }
 }
 
-/// Put `parent` in the `fields` of a link of `menu`: a link of the same menu in
-/// [`PARENT`], one of another menu of its site in [`UNDER`].
+/// Put `parent`, which is in the menu `of` when that is known, in the `fields` of a
+/// link of `menu`: a link of the same menu in [`PARENT`], one of another menu of its
+/// site in [`UNDER`].
 async fn put_parent(
     conn: &mut PgConnection,
     fields: &mut Value,
     link: (Uuid, Uuid, &str),
     parent: Option<Uuid>,
+    of: Option<&str>,
 ) -> Result<()> {
     let (id, tenant, menu) = link;
     let mut keys = (None, None);
     if let Some(parent) = parent {
-        let of: Option<String> = sqlx::query_scalar(
-            "SELECT menu_name FROM item WHERE id = $1 AND kind = 7 AND tenant_id = $2",
-        )
-        .bind(parent)
-        .bind(tenant)
-        .fetch_optional(conn)
-        .await
-        .context("failed to look up a link's parent")?;
+        let of: Option<String> = match of {
+            Some(of) => Some(of.to_string()),
+            None => sqlx::query_scalar(
+                "SELECT menu_name FROM item WHERE id = $1 AND kind = 7 AND tenant_id = $2",
+            )
+            .bind(parent)
+            .bind(tenant)
+            .fetch_optional(conn)
+            .await
+            .context("failed to look up a link's parent")?,
+        };
         match of {
             Some(of) if of == menu => keys.0 = Some(json!(parent)),
             Some(_) => keys.1 = Some(json!(parent)),
@@ -340,21 +370,22 @@ async fn put_parent(
     Ok(())
 }
 
-/// Whether the menu `menu` of `tenant` has a link on `stage`, other than `id`,
-/// that is drawn with `path`, which leads to `target`.
+/// Whether another link of the menu of `link`, on its stage, is drawn with its path,
+/// which leads to `target`: one that `checks` lets have the same does not count.
 async fn path_is_taken(
     conn: &mut PgConnection,
     tenant: Uuid,
     link: &MenuLink,
     target: Option<Uuid>,
+    checks: Checks<'_>,
 ) -> Result<bool> {
-    sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT 1 FROM ",
+    let having: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "SELECT m.id FROM ",
         links!(),
         " m WHERE m.id IN ",
         leading_to!(),
         " AND m.id <> $3 AND m.tenant_id = $4 AND m.menu_name = $5 AND m.stage_id = $6 \
-         AND m.path = $1)"
+         AND m.path = $1"
     ))
     .bind(&link.path)
     .bind(target)
@@ -362,9 +393,58 @@ async fn path_is_taken(
     .bind(tenant)
     .bind(&link.menu_name)
     .bind(link.stage_id)
-    .fetch_one(conn)
+    .fetch_all(conn)
     .await
-    .context("failed to look for a link with this path")
+    .context("failed to look for a link with this path")?;
+    Ok(having.into_iter().any(|id| !checks.may_share(id)))
+}
+
+/// Say which of the menus `names` of `tenant` have links on one stage that are drawn
+/// with one path, one of the `stored` among them.
+pub(crate) async fn drawn_alike(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    names: &[&str],
+    stored: &[Uuid],
+) -> Result<Vec<String>> {
+    let alike: Vec<(String, String, Vec<Uuid>)> = sqlx::query_as(concat!(
+        "SELECT menu_name, path, array_agg(id ORDER BY weight, id) FROM ",
+        links!(),
+        " l WHERE tenant_id = $1 AND menu_name = ANY($2) \
+         GROUP BY menu_name, stage_id, path HAVING count(*) > 1 AND bool_or(id = ANY($3)) \
+         ORDER BY menu_name, path"
+    ))
+    .bind(tenant)
+    .bind(names)
+    .bind(stored)
+    .fetch_all(conn)
+    .await
+    .context("failed to look for links with one path")?;
+    Ok(alike
+        .into_iter()
+        .map(|(menu, path, ids)| {
+            let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+            format!(
+                "menu '{menu}': the links {} are all drawn with the path {path}; all are kept",
+                ids.join(", ")
+            )
+        })
+        .collect())
+}
+
+/// How many links a set stores before the planner is told of them.
+const MANY: usize = 1_000;
+
+/// Tell the planner of the `stored` links of a set, when they are many, for the
+/// statements over all of them that follow.
+pub(crate) async fn told_of(conn: &mut PgConnection, stored: usize) -> Result<()> {
+    if stored >= MANY {
+        sqlx::query("ANALYZE item")
+            .execute(conn)
+            .await
+            .context("failed to count the links stored")?;
+    }
+    Ok(())
 }
 
 /// Refuse the links `ids`, gone to another stage, when one of them is written with
@@ -446,7 +526,7 @@ pub(crate) async fn insert(
     tenant: Uuid,
     link: &MenuLink,
     leads: Option<LeadsTo>,
-    checks: Checks,
+    checks: Checks<'_>,
 ) -> Result<()> {
     refuse_too_long(link)?;
     let held: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM item WHERE id = $1)")
@@ -466,7 +546,9 @@ pub(crate) async fn insert(
         Some(leads) => leads,
         None => leads_to(&mut *conn, tenant, &link.path).await?,
     };
-    if checks != Checks::Restoring && path_is_taken(&mut *conn, tenant, link, leads.target).await? {
+    if checks != Checks::Restoring
+        && path_is_taken(&mut *conn, tenant, link, leads.target, checks).await?
+    {
         return Err(PathTaken.into());
     }
     let mut fields = json!({ WEIGHT: link.weight });
@@ -476,15 +558,24 @@ pub(crate) async fn insert(
         &mut fields,
         (link.id, tenant, &link.menu_name),
         link.parent_id,
+        checks.parent_menu(),
     )
     .await?;
     put_owner(&mut fields, &link.plugin);
-    let revision = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
-                           stage_id, language, item_group_id, tenant_id, menu_name) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
-                 COALESCE((SELECT id FROM language WHERE is_default), 'en'), $1, $10, $11)",
+        "WITH made AS ( \
+             INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
+                               stage_id, language, item_group_id, tenant_id, menu_name, \
+                               current_revision_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+                     COALESCE((SELECT id FROM language WHERE is_default), 'en'), $1, $10, $11, \
+                     $12) \
+             RETURNING *) \
+         INSERT INTO item_revision \
+             (id, item_id, author_id, title, status, fields, created, log, tenant_id, \
+              retention_days) \
+         SELECT current_revision_id, id, author_id, title, status, fields, changed, \
+                'Initial revision', tenant_id, retention_days FROM made",
     )
     .bind(link.id)
     .bind(MENU_LINK_TYPE)
@@ -497,11 +588,11 @@ pub(crate) async fn insert(
     .bind(link.stage_id)
     .bind(tenant)
     .bind(&link.menu_name)
+    .bind(Uuid::now_v7())
     .execute(&mut *conn)
     .await
     .context("failed to store a menu link")?;
-    revise(&mut *conn, link.id, revision, Some("Initial revision")).await?;
-    if checks != Checks::OfASet {
+    if !checks.of_a_set() {
         let menu = (checks == Checks::All).then_some(link.menu_name.as_str());
         on_site(
             tenant,
@@ -540,7 +631,7 @@ pub(crate) async fn store(
     conn: &mut PgConnection,
     before: &StoredLink,
     link: &MenuLink,
-    checks: Checks,
+    checks: Checks<'_>,
 ) -> Result<bool> {
     let was = &before.link;
     let tenant = before.tenant_id;
@@ -560,7 +651,7 @@ pub(crate) async fn store(
         leads.put(&mut fields);
         leads.target
     };
-    if placed && path_is_taken(&mut *conn, tenant, link, target).await? {
+    if placed && path_is_taken(&mut *conn, tenant, link, target, checks).await? {
         return Err(PathTaken.into());
     }
     if link.weight != was.weight {
@@ -576,6 +667,7 @@ pub(crate) async fn store(
             &mut fields,
             (link.id, tenant, &link.menu_name),
             link.parent_id,
+            checks.parent_menu(),
         )
         .await?;
     }
@@ -600,10 +692,12 @@ pub(crate) async fn store(
     .await
     .context("failed to change a menu link")?;
     if revised {
-        revise(&mut *conn, link.id, Uuid::now_v7(), None).await?;
+        revise(&mut *conn, link.id).await?;
     }
     if link.stage_id != was.stage_id {
         crate::content::references::move_rows(&mut *conn, &[link.id], was.stage_id, link.stage_id)
+            .await?;
+        crate::stage::hosted::move_with(&mut *conn, &[link.id], was.stage_id, link.stage_id)
             .await?;
     }
     if checks == Checks::All
@@ -612,7 +706,7 @@ pub(crate) async fn store(
     {
         refuse_loop(&mut *conn, link.id, parent, tenant).await?;
     }
-    if checks != Checks::OfASet {
+    if !checks.of_a_set() {
         let judged = checks == Checks::All;
         on_site(
             tenant,
@@ -646,24 +740,18 @@ fn target_in(fields: &Value) -> Option<Uuid> {
     crate::content::field_value::link_target(fields.get(LINK)?)
 }
 
-/// Give the item `id` the revision `revision` of what it is now.
-async fn revise(
-    conn: &mut PgConnection,
-    id: Uuid,
-    revision: Uuid,
-    log: Option<&str>,
-) -> Result<()> {
+/// Give the item `id` a revision of what it is now.
+async fn revise(conn: &mut PgConnection, id: Uuid) -> Result<()> {
     sqlx::query(
         "WITH made AS (INSERT INTO item_revision \
-             (id, item_id, author_id, title, status, fields, created, log, tenant_id, retention_days) \
-             SELECT $2, i.id, i.author_id, i.title, i.status, i.fields, i.changed, $3, \
+             (id, item_id, author_id, title, status, fields, created, tenant_id, retention_days) \
+             SELECT $2, i.id, i.author_id, i.title, i.status, i.fields, i.changed, \
                     i.tenant_id, i.retention_days \
              FROM item i WHERE i.id = $1 RETURNING id) \
          UPDATE item SET current_revision_id = made.id FROM made WHERE item.id = $1",
     )
     .bind(id)
-    .bind(revision)
-    .bind(log)
+    .bind(Uuid::now_v7())
     .execute(conn)
     .await
     .context("failed to store a revision of a menu link")?;
@@ -690,6 +778,7 @@ async fn keep_under(conn: &mut PgConnection, tenant: Uuid, ids: &[Uuid]) -> Resu
             &mut fields,
             (one.link.id, tenant, &one.link.menu_name),
             one.link.parent_id,
+            None,
         )
         .await?;
         if fields == one.fields {
@@ -702,7 +791,7 @@ async fn keep_under(conn: &mut PgConnection, tenant: Uuid, ids: &[Uuid]) -> Resu
             .execute(&mut *conn)
             .await
             .context("failed to keep a link under another")?;
-        revise(&mut *conn, one.link.id, Uuid::now_v7(), None).await?;
+        revise(&mut *conn, one.link.id).await?;
         write_references(&mut *conn, &[one.link.id]).await?;
     }
     Ok(())
@@ -798,9 +887,10 @@ pub(crate) async fn settle_menus(
         }
         if deepest > menu_tree::DEPTH_LIMIT.unsigned_abs() as usize {
             said.push(format!(
-                "menu '{name}': its links are {deepest} levels deep; those deeper than {} are kept \
-                 and not drawn",
-                menu_tree::DEPTH_LIMIT
+                "menu '{name}': its links are {deepest} levels deep, more than the {} a menu may \
+                 have; all are kept, and those deeper than {} are not drawn",
+                menu_tree::DEPTH_LIMIT,
+                menu_tree::DEPTH_LIMIT + 1
             ));
         }
         if i64::try_from(links.len()).unwrap_or(i64::MAX) > menu_tree::MAX_LINKS {
@@ -832,9 +922,14 @@ pub(crate) async fn add_set(
         .await
         .context("failed to start storing links")?;
     hold_menus(&mut tx, tenant, &[name]).await?;
+    let checks = Checks::OfASet {
+        set: &HashSet::new(),
+        parent_menu: None,
+    };
     for link in links {
-        insert(&mut tx, tenant, link, None, Checks::OfASet).await?;
+        insert(&mut tx, tenant, link, None, checks).await?;
     }
+    told_of(&mut tx, links.len()).await?;
     let ids: Vec<Uuid> = links.iter().map(|link| link.id).collect();
     write_references(&mut tx, &ids).await?;
     settle_menus(&mut tx, tenant, &[name]).await?;

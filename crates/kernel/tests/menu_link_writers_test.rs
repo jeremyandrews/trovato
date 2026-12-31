@@ -75,24 +75,45 @@ fn an_import_takes_a_links_translations_to_its_stage() {
 #[test]
 fn a_deleted_link_is_no_longer_in_the_item_cache() {
     run_test(async {
-        let site = own_site("bg15u-del-cache").await;
-        let app = host_app();
-        let link = link(&site, "/cached").await;
+        // This app listens to what the servers tell each other; the `host` mode one
+        // does not.
+        let app = common::shared_app().await;
+        let site = trovato_kernel::tenant_scope::Scope {
+            tenant: trovato_kernel::models::tenant::DEFAULT_TENANT_ID,
+            network_host: false,
+        };
+        let menu = format!("m{}", Uuid::now_v7().simple());
+        common::defer_menu_cleanup(&app.db, &menu);
+        let link = trovato_kernel::tenant_scope::scope(
+            site,
+            app.state.menu_links().create(CreateMenuLink {
+                menu_name: Some(menu),
+                path: "/cached".to_string(),
+                title: "Cached".to_string(),
+                parent_id: None,
+                weight: None,
+                hidden: None,
+                plugin: None,
+                stage_id: None,
+            }),
+        )
+        .await
+        .expect("make a link");
         let read = || async {
-            site.within(app.state.items().load(link.id))
+            trovato_kernel::tenant_scope::scope(site, app.state.items().load(link.id))
                 .await
                 .expect("read the link's item")
         };
+        let told =
+            || trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(20));
+        assert!(told().await, "the servers are told of the link");
         assert!(read().await.is_some());
         assert!(
-            site.within(app.state.menu_links().delete(link.id))
+            trovato_kernel::tenant_scope::scope(site, app.state.menu_links().delete(link.id))
                 .await
                 .expect("delete the link")
         );
-        assert!(
-            trovato_kernel::cache::generation::settled(std::time::Duration::from_secs(20)).await,
-            "the servers are told"
-        );
+        assert!(told().await, "the servers are told of the delete");
         assert!(read().await.is_none(), "the deleted link is still read");
     });
 }
@@ -127,12 +148,12 @@ fn a_language_that_only_links_and_tiles_have_can_be_deleted() {
         });
         let link = link(&site, "/of-a-language").await;
         let page = Uuid::now_v7();
-        for (id, kind) in [(page, "page"), (Uuid::now_v7(), "tile")] {
+        for (id, kind) in [(page, "page"), (Uuid::now_v7(), "menu")] {
             sqlx::query(
                 "INSERT INTO item (id, type, title, author_id, status, created, changed, fields, \
                                    stage_id, language, item_group_id, tenant_id) \
                  SELECT $1, t.type, 'Of a language', $2, 1, 0, 0, '{}', $3, $4, $1, $5 \
-                 FROM item_type t WHERE t.type = $6 OR (t.kind = 6 AND $6 = 'tile') LIMIT 1",
+                 FROM item_type t WHERE t.type = $6 LIMIT 1",
             )
             .bind(id)
             .bind(Uuid::nil())

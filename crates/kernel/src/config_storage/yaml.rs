@@ -958,6 +958,15 @@ async fn import_set(
         }
     }
 
+    // The links of the set, those it finds stored as they are too: two of them may
+    // be drawn with one path.
+    let set_links: Vec<Uuid> = parsed
+        .get(entity_types::MENU_LINK)
+        .into_iter()
+        .flatten()
+        .filter_map(|pe| pe.entity.id().parse().ok())
+        .collect();
+
     if site.is_some() || skip_unchanged {
         drop_unchanged(storage, pool, &mut parsed, &mut result).await?;
     }
@@ -1096,6 +1105,7 @@ async fn import_set(
         // has to be one, not each step on the way to it.
         let mut menu_links = Vec::new();
         if entity_type == entity_types::MENU_LINK {
+            storage.expect_items(&set_links);
             let links: Vec<&MenuLink> = ordered.iter().filter_map(|pe| menu_link_of(pe)).collect();
             match storage.save_menu_links(&links).await {
                 Ok(saved) => menu_links = saved,

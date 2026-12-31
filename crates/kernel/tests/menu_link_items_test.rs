@@ -2340,8 +2340,9 @@ async fn fill_with_targets(site: &Site, menu: &str, count: i32, item_type: &str,
 }
 
 /// What an import runs for each link of a set beyond the first few: its place, its
-/// target, its path, and one that stores it with its first revision.
-const STATEMENTS_A_LINK: usize = 6;
+/// parent, whether its id is taken, its target, its path, one that stores it with its
+/// first revision, and the end of its savepoint.
+const STATEMENTS_A_LINK: usize = 7;
 
 /// A set of links is stored by a few statements each, and the planner is told of
 /// them once when there are many: it plans for an empty table otherwise.

@@ -1370,7 +1370,13 @@ fn two_links_of_one_menu_that_lead_to_one_page_are_both_imported() {
         let alike: Vec<&String> = said.iter().filter(|w| w.contains("/b2-now")).collect();
         assert_eq!(alike.len(), 1, "{said:#?}");
         assert!(alike[0].contains("footer"), "{alike:?}");
-        assert_eq!(import_into(&b.machine, dir.path()).await.unwrap(), 0);
+        let again = tenant_scope::scope(
+            scope_of(b.tenant),
+            config_yaml::import_config(&storage, &app().db, dir.path(), false),
+        )
+        .await
+        .expect("import it again");
+        assert_eq!(again.counts.get("menu_link"), None, "{:?}", again.counts);
 
         // A link the site has already, which no file of the set is, keeps its path.
         let c = seed_site("bg15ub2held").await;

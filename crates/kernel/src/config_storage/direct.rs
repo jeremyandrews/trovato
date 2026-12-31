@@ -2472,6 +2472,7 @@ impl DirectConfigStorage {
     async fn save_menu_link(
         conn: &mut sqlx::PgConnection,
         link: &crate::models::MenuLink,
+        set: &std::collections::HashSet<Uuid>,
         said: &mut Vec<String>,
     ) -> Result<()> {
         let before =
@@ -2486,6 +2487,7 @@ impl DirectConfigStorage {
             return Err(menu_link_store::HeldElsewhere(link.id).into());
         }
         let mut link = link.clone();
+        let mut parent_menu = None;
         if let Some(parent) = link.parent_id {
             let of: Option<(Uuid, String)> =
                 sqlx::query_as("SELECT tenant_id, menu_name FROM item WHERE id = $1 AND kind = 7")
@@ -2502,20 +2504,29 @@ impl DirectConfigStorage {
                     ));
                     link.parent_id = None;
                 }
-                Some((_, menu)) if menu != link.menu_name => said.push(format!(
-                    "menu link {} \"{}\": its parent {parent} is in the menu \"{menu}\", so it is \
-                     drawn at the top of its own menu, \"{}\"",
-                    link.id, link.title, link.menu_name
-                )),
-                _ => {}
+                Some((_, menu)) => {
+                    if menu != link.menu_name {
+                        said.push(format!(
+                            "menu link {} \"{}\": its parent {parent} is in the menu \"{menu}\", \
+                             so it is drawn at the top of its own menu, \"{}\"",
+                            link.id, link.title, link.menu_name
+                        ));
+                    }
+                    parent_menu = Some(menu);
+                }
+                None => {}
             }
         }
+        let checks = Checks::OfASet {
+            set,
+            parent_menu: parent_menu.as_deref(),
+        };
         match before {
             Some(before) => {
                 link.created = before.link.created;
-                menu_link_store::store(conn, &before, &link, Checks::OfASet).await?;
+                menu_link_store::store(conn, &before, &link, checks).await?;
             }
-            None => menu_link_store::insert(conn, tenant, &link, None, Checks::OfASet).await?,
+            None => menu_link_store::insert(conn, tenant, &link, None, checks).await?,
         }
         Ok(())
     }
@@ -2814,6 +2825,10 @@ impl ConfigStorage for DirectConfigStorage {
             .await
             .context("failed to start saving menu links")?;
         let menus = Self::hold_menus_of(&mut tx, links).await?;
+        // Those of the import's whole set too, which has left out what is stored
+        // as it is.
+        let mut set = self.coming().ids.as_ref().clone();
+        set.extend(links.iter().map(|link| link.id));
         let mut said = Vec::new();
         let mut stored = Vec::with_capacity(links.len());
         let mut saved = Vec::with_capacity(links.len());
@@ -2822,7 +2837,7 @@ impl ConfigStorage for DirectConfigStorage {
             let mut one = sqlx::Acquire::begin(&mut tx)
                 .await
                 .context("failed to start saving a menu link")?;
-            let result = Self::save_menu_link(&mut one, link, &mut said)
+            let result = Self::save_menu_link(&mut one, link, &set, &mut said)
                 .await
                 .context("failed to save menu link");
             match result {
@@ -2837,10 +2852,12 @@ impl ConfigStorage for DirectConfigStorage {
             }
             saved.push(result);
         }
+        menu_link_store::told_of(&mut tx, stored.len()).await?;
         menu_link_store::write_references(&mut tx, &stored).await?;
         for (site, names) in &menus {
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
             said.extend(menu_link_store::settle_menus(&mut tx, *site, &names).await?);
+            said.extend(menu_link_store::drawn_alike(&mut tx, *site, &names, &stored).await?);
         }
         tx.commit().await.context("failed to save the menu links")?;
         for site in menus.keys() {
