@@ -1,11 +1,14 @@
-//! What the tests of profiles ask of a database. Included with `#[path]` by
-//! `profile_items_test`, `profile_items_upgrade_test` and `item_taps_by_kind_test`.
+//! What the tests of profiles ask of a database, and what they make in it. Included with `#[path]` by
+//! `profile_items_test`, `profile_waits_test`, `profile_items_upgrade_test` and `item_taps_by_kind_test`.
 
 #![allow(dead_code)]
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use trovato_kernel::models::stage::LIVE_STAGE_ID;
+use trovato_kernel::models::{CreateUser, UpdateItem};
+use trovato_kernel::tap::UserContext;
+use trovato_kernel_test_common::{TestApp, defer_cleanup};
 use uuid::Uuid;
 
 /// The profiles of account `id`: each with its site.
@@ -116,4 +119,166 @@ pub fn forget_heard(db: &PgPool, marks: &[String]) {
             .execute(&db)
             .await;
     });
+}
+
+pub const PASSWORD: &str = "test-password-123";
+
+pub fn admin() -> UserContext {
+    UserContext::administrator(Uuid::nil(), vec!["administer site".to_string()])
+}
+
+/// The account `id` itself, holding nothing.
+pub fn owner(id: Uuid) -> UserContext {
+    UserContext::authenticated(id, Vec::new())
+}
+
+pub fn input(name: &str) -> CreateUser {
+    CreateUser {
+        name: name.to_string(),
+        password: PASSWORD.to_string(),
+        mail: format!("{name}@example.com"),
+        display_name: String::new(),
+    }
+}
+
+/// Remove the account `name`, and what it wrote, when the test ends.
+pub fn forget(app: &TestApp, name: &str) {
+    let (db, name) = (app.db.clone(), name.to_string());
+    defer_cleanup(move || async move {
+        for sql in [
+            "DELETE FROM item WHERE author_id IN (SELECT id FROM users WHERE name = $1)",
+            "DELETE FROM users WHERE name = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(&name).execute(&db).await;
+        }
+    });
+}
+
+/// An active account of the test's own, made as an administrator makes one.
+pub async fn person(app: &TestApp, prefix: &str) -> Uuid {
+    let name = trovato_kernel_test_common::username(prefix);
+    forget(app, &name);
+    let made = app
+        .state
+        .users()
+        .create(input(&name), &admin(), "admin")
+        .await;
+    made.expect("make an account").id
+}
+
+pub fn remove_site(app: &TestApp, tenant: Uuid) {
+    let db = app.db.clone();
+    defer_cleanup(move || async move {
+        for sql in trovato_kernel_test_common::own_site::SITE_ROWS {
+            let _ = sqlx::query(*sql).bind(tenant).execute(&db).await;
+        }
+    });
+}
+
+pub fn change(fields: Value) -> UpdateItem {
+    UpdateItem {
+        title: None,
+        status: None,
+        promote: None,
+        sticky: None,
+        fields: Some(fields),
+        log: None,
+        stage_id: None,
+        author_id: None,
+        created: None,
+    }
+}
+
+/// Neither the account nor anything of its profile is in the database.
+pub async fn nothing_left(db: &PgPool, id: Uuid, profile: Uuid) {
+    let left: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT 'users', count(*) FROM users WHERE id = $1 \
+         UNION ALL SELECT 'items by the account', count(*) FROM item WHERE author_id = $1 \
+         UNION ALL SELECT 'versions by it', count(*) FROM item_revision WHERE author_id = $1 \
+         UNION ALL SELECT 'the profile', count(*) FROM item WHERE id = $2 \
+         UNION ALL SELECT 'its versions', count(*) FROM item_revision WHERE item_id = $2 \
+         UNION ALL SELECT 'its translations', count(*) FROM item WHERE host_id = $2 \
+         UNION ALL SELECT 'its references', count(*) FROM item_reference \
+           WHERE source_id = $2 OR target_id = $2 \
+         UNION ALL SELECT 'its values', count(*) FROM item_unique WHERE item_id = $2 \
+         UNION ALL SELECT 'its addresses', count(*) FROM url_alias \
+           WHERE source IN ('/item/' || $2::text, '/user/' || $1::text) \
+         UNION ALL SELECT 'its counts', count(*) FROM item_aggregate \
+           WHERE key IN ($1::text, $2::text) \
+         UNION ALL SELECT 'its place in the search queue', count(*) FROM search_index_queue \
+           WHERE item_id = $2",
+    )
+    .bind(id)
+    .bind(profile)
+    .fetch_all(db)
+    .await
+    .unwrap();
+    let left: Vec<_> = left.into_iter().filter(|(_, n)| *n > 0).collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+/// A database of its own with a second site and, as the previous release writes
+/// them, `accounts` accounts with no profile.
+pub async fn unhealed(
+    prefix: &str,
+    accounts: i32,
+) -> (trovato_test_utils::ScratchDb, Uuid, Vec<Uuid>) {
+    let db = trovato_kernel_test_common::migrated_db::migrated_scratch_db(prefix).await;
+    let site = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenant (id, name, machine_name) VALUES ($1, 'Second', 'second')")
+        .bind(site)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO users (id, name, pass, mail, status) \
+         SELECT ('0193a5a0-2222-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'late_' || n, \
+                '', '', 1 FROM generate_series(1, $1) n RETURNING id",
+    )
+    .bind(accounts)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    (db, site, ids)
+}
+pub const HEAL: &str = "SELECT create_profiles(ARRAY[$1::uuid])";
+
+/// A menu of the test's own with a link written with each of `paths`.
+pub async fn menu_with(app: &TestApp, paths: &[String]) -> String {
+    let menu = format!("bg11p14-{}", &Uuid::now_v7().simple().to_string()[16..]);
+    trovato_kernel_test_common::defer_menu_cleanup(&app.db, &menu);
+    let (db, name) = (app.db.clone(), menu.clone());
+    defer_cleanup(move || async move {
+        let _ = sqlx::query("DELETE FROM item WHERE kind = 7 AND menu_name = $1")
+            .bind(name)
+            .execute(&db)
+            .await;
+    });
+    for path in paths {
+        let link = trovato_kernel::models::CreateMenuLink {
+            menu_name: Some(menu.clone()),
+            path: path.clone(),
+            title: "Ada".to_string(),
+            parent_id: None,
+            weight: None,
+            hidden: None,
+            plugin: None,
+            stage_id: None,
+        };
+        trovato_kernel::models::MenuLink::create(&app.db, link)
+            .await
+            .expect("a link");
+    }
+    menu
+}
+
+/// The profile saved with the address `address`, by its owner.
+pub async fn save_at(app: &TestApp, id: Uuid, profile: Uuid, address: &str) -> anyhow::Result<()> {
+    let alias = trovato_kernel::content::item_alias::AliasWrite::Set(address.to_string());
+    let words = change(json!({ "digest_frequency": "daily" }));
+    app.state
+        .items()
+        .update_addressed(profile, words, None, None, alias, &owner(id))
+        .await
+        .map(|saved| assert!(saved.is_some()))
 }
