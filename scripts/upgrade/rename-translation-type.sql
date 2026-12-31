@@ -5,6 +5,13 @@
 -- It does the same for a type `profile`, the kernel's own from the release after:
 -- UPGRADING.md, "Every account has a profile item".
 --
+-- A group type is named by the item type of its groups, so the group type of the
+-- name is renamed with it: under another name its rules would reach none of its
+-- groups, and a private one would be open to everybody. Where that cannot be
+-- done the script stops, says why, and changes nothing. A type that an earlier
+-- copy of this script renamed without its group type is put right by running
+-- this one with the same names.
+--
 -- Put the old name, the new one and the site in the three SET LOCAL lines of a
 -- copy, and run the copy once for each type to rename:
 --
@@ -29,6 +36,7 @@ DECLARE
     of   CONSTANT TEXT := current_setting('rename.site');
     site UUID;  -- NULL: the network's type, so every site's rows
     n    BIGINT;
+    groups BIGINT;
 BEGIN
     IF old NOT IN ('translation', 'profile') THEN
         RAISE EXCEPTION 'this renames a type named "translation" or "profile", not "%"', old;
@@ -39,6 +47,34 @@ BEGIN
     IF of <> '' THEN
         SELECT id INTO STRICT site FROM tenant WHERE machine_name = of;
     END IF;
+    -- The group type of the name goes with the type, or the groups lose their
+    -- rules. One of the network governs the groups of every site, so it goes with
+    -- a site's type only where no other site has groups of the name.
+    IF site IS NOT NULL
+       AND EXISTS (SELECT 1 FROM group_type WHERE machine_name = old AND tenant_id IS NULL)
+       AND EXISTS (SELECT 1 FROM site_item_type WHERE type = old AND tenant_id <> site) THEN
+        RAISE EXCEPTION 'the group type "%" is the network''s and governs the groups of other sites too: renamed for the site "%" alone, its groups there or those of the others would lose their rules', old, of
+            USING HINT = 'Rename or delete the type of that name on the other sites by hand first, with their groups in mind; nothing was changed.';
+    END IF;
+    IF EXISTS (SELECT 1 FROM group_type
+               WHERE machine_name = new AND (site IS NULL OR tenant_id IS NULL OR tenant_id = site)) THEN
+        RAISE EXCEPTION 'there is a group type named "%" already', new;
+    END IF;
+    UPDATE group_type SET machine_name = new
+        WHERE machine_name = old AND (site IS NULL OR tenant_id IS NULL OR tenant_id = site);
+    GET DIAGNOSTICS groups = ROW_COUNT;
+    -- An earlier copy of this script renamed the type and left the group type.
+    IF groups > 0
+       AND NOT EXISTS (SELECT 1 FROM item_type WHERE type = old AND kind = 'content')
+       AND NOT EXISTS (SELECT 1 FROM site_item_type
+                       WHERE type = old AND (site IS NULL OR tenant_id = site))
+       AND (EXISTS (SELECT 1 FROM item_type WHERE type = new)
+            OR EXISTS (SELECT 1 FROM site_item_type
+                       WHERE type = new AND (site IS NULL OR tenant_id = site))) THEN
+        RAISE NOTICE 'the group type "%" is now "%", as its type is already', old, new;
+        RETURN;
+    END IF;
+
     IF EXISTS (SELECT 1 FROM item_type WHERE type = new)
        OR EXISTS (SELECT 1 FROM site_item_type
                   WHERE type = new AND (site IS NULL OR tenant_id = site)) THEN
@@ -129,7 +165,18 @@ BEGIN
                 THEN jsonb_set(v, '{item_type}', to_jsonb(new)) ELSE v END ORDER BY i)
             FROM jsonb_array_elements(config -> 'content_types') WITH ORDINALITY x(v, i)))
         WHERE config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
-          AND (site IS NULL OR tenant_id = site);
+          AND (site IS NULL OR tenant_id = site
+               OR (tenant_id IS NULL AND NOT EXISTS (SELECT 1 FROM site_item_type WHERE type = old)));
+    -- A group type of the network that still holds another site's type of the old
+    -- name holds this one beside it, or its groups here lose what they hold.
+    IF site IS NOT NULL THEN
+        UPDATE group_type SET config = jsonb_set(config, '{content_types}', (config -> 'content_types') || (
+                SELECT jsonb_agg(jsonb_set(v, '{item_type}', to_jsonb(new)))
+                FROM jsonb_array_elements(config -> 'content_types') x(v) WHERE v ->> 'item_type' = old))
+            WHERE tenant_id IS NULL
+              AND config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', old))
+              AND NOT config -> 'content_types' @> jsonb_build_array(jsonb_build_object('item_type', new));
+    END IF;
 
     -- The pattern of its addresses and its weight in search.
     UPDATE site_config SET value = (value - old) || jsonb_build_object(new, value -> old)

@@ -41,6 +41,11 @@ BEGIN
     IF taken IS NOT NULL THEN
         RAISE EXCEPTION 'the item type `profile` and the kind of that name are the kernel''s own from this release, and this site has: %. UPGRADING.md, "Every account has a profile item", says how to rename it', taken;
     END IF;
+    SELECT string_agg(COALESCE(tenant_id::text, 'the network'), ', ' ORDER BY tenant_id) INTO taken
+    FROM group_type WHERE machine_name = 'profile';
+    IF taken IS NOT NULL THEN
+        RAISE EXCEPTION 'the name `profile` is the kernel''s own from this release, and there is a group type of that name of: %. UPGRADING.md, "Every account has a profile item", says how to rename it', taken;
+    END IF;
     SELECT string_agg(tenant_id::text, ', ' ORDER BY tenant_id) INTO taken
     FROM site_item_type WHERE type = 'profile';
     IF taken IS NOT NULL THEN
@@ -122,8 +127,8 @@ CREATE TRIGGER item_type_one_profile
 -- Asked twice, also by two sessions at once, it makes one: the second waits for
 -- the first at `idx_item_profile_author`.
 --
--- A profile is as old as its account, so the ones an upgrade makes are not the
--- newest items of the site.
+-- A profile is as old as its account, to the second and never ahead of it, so
+-- the ones an upgrade makes are not the newest items of the site.
 --
 -- The accounts are held until the caller commits, as a reference to them holds
 -- them, by a statement of its own, so what is read after it is what is so: a
@@ -143,7 +148,7 @@ BEGIN
     WITH wanted AS (
         SELECT u.id AS account, u.tenant_id, translation_new_id() AS item,
                translation_new_id() AS revision,
-               extract(epoch FROM LEAST(u.created, clock_timestamp()))::bigint AS at
+               floor(extract(epoch FROM LEAST(u.created, clock_timestamp())))::bigint AS at
         FROM users u
         WHERE u.id = ANY (p_accounts) AND u.service_kind IS NULL
           AND u.id <> '00000000-0000-0000-0000-000000000000'
@@ -269,7 +274,10 @@ CREATE TRIGGER tenant_profiles_deleted
 
 -- An account that moves to another site waits for whoever is making its profile
 -- (`create_profiles` holds the account as a reference does, which an update of
--- `tenant_id` alone does not wait for), so the profile is there to follow it.
+-- `tenant_id` alone does not wait for), so the profile is there to follow it. The
+-- kernel holds the account whole before it moves it (`adopt_account`), as every
+-- statement that moves one should: this is for the ones that do not, the release
+-- before's among them, and by then the update holds a part of the account.
 CREATE FUNCTION users_site_change_waits() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM 1 FROM users WHERE id = NEW.id FOR UPDATE;

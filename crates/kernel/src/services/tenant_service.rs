@@ -198,6 +198,14 @@ pub async fn create_site_with_new_owner(
 /// seeded network membership goes with the move.
 async fn adopt_account(tx: &mut sqlx::PgConnection, source: Uuid, tenant: Uuid) -> Result<bool> {
     use crate::models::tenant::DEFAULT_TENANT_ID;
+    // The whole account first, holding nothing of it: whoever holds a reference
+    // to it may change it before they are done, and would wait for the update
+    // below while it waits for them (`users_site_change_waits`).
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+        .bind(source)
+        .execute(&mut *tx)
+        .await
+        .context("failed to hold the owner's account")?;
     let moved = sqlx::query(
         "UPDATE users SET tenant_id = $2 \
          WHERE id = $1 AND tenant_id = $3 AND service_kind IS NULL \

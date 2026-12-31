@@ -2510,9 +2510,14 @@ fn a_group_holds_no_profile() {
         let line = json!({ "type": "relationship", "id": Uuid::now_v7(), "group_id": group,
             "item_id": profile, "created": 1 })
         .to_string();
-        trovato_kernel::import::import(&app.state, line.as_bytes(), false)
+        let error = trovato_kernel::import::import(&app.state, line.as_bytes(), false)
             .await
             .expect_err("a relationship record of a profile");
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("a profile belongs to its account"),
+            "{error}"
+        );
     });
 }
 
@@ -2602,7 +2607,7 @@ fn a_profile_is_as_old_as_its_account() {
             .unwrap();
         for id in ids {
             let (account, created, changed, version): (i64, i64, i64, i64) = sqlx::query_as(
-                "SELECT extract(epoch FROM u.created)::bigint, i.created, i.changed, r.created \
+                "SELECT floor(extract(epoch FROM u.created))::bigint, i.created, i.changed, r.created \
                  FROM users u JOIN item i ON i.author_id = u.id AND i.kind = 4 \
                  JOIN item_revision r ON r.id = i.current_revision_id WHERE u.id = $1",
             )
@@ -2686,5 +2691,638 @@ fn a_language_that_cannot_go_leaves_the_profiles_alone() {
             .await
             .unwrap();
         assert_eq!(language, "en");
+    });
+}
+
+// =============================================================================
+// Found by the third review
+// =============================================================================
+
+/// A `RIGHT` join keeps the rows its condition refuses. From a table that is not
+/// `item`, no rule about the listed row takes a profile out again, so the join
+/// itself has to.
+#[test]
+fn a_right_join_from_another_table_reaches_no_profile() {
+    run_test(async {
+        let app = shared_app().await;
+        let id = person(app, "bg11p14_right").await;
+        let profile = one_profile(&app.db, id, "the account").await;
+        let words = common::translate(&app.db, profile, "it", "Profilo", json!({})).await;
+        let page = page_by(app, id, "BG11p14 right").await;
+        let table = format!("bg11p14_{}", &Uuid::now_v7().simple().to_string()[16..]);
+        let (db, owned) = (app.db.clone(), table.clone());
+        defer_cleanup(move || async move {
+            let drop = format!("DROP TABLE IF EXISTS {owned}");
+            let _ = sqlx::query(sqlx::AssertSqlSafe(drop)).execute(&db).await;
+        });
+        let create = format!("CREATE TABLE {table} (id uuid, about uuid)");
+        sqlx::query(sqlx::AssertSqlSafe(create))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        for (target, named, on) in [
+            ("item", "id", "id"),
+            ("item_translation", "item_id", "item_id"),
+        ] {
+            for name in ["p", "original"] {
+                let definition = json!({ "base_table": table, "stage_aware": false,
+                    "relationships": [{ "name": name, "target_table": target, "join_type": "right",
+                        "local_field": "about", "foreign_field": on }],
+                    "filters": [{ "field": named, "table_alias": name, "operator": "in",
+                        "value": [profile, words, page] }] });
+                let result = app
+                    .state
+                    .gather()
+                    .execute_for_plugin(
+                        &serde_json::from_value(definition.clone()).unwrap(),
+                        1,
+                        50,
+                        &[LIVE_STAGE_ID],
+                        &trovato_kernel::gather::QueryContext {
+                            viewer: Some(admin()),
+                            ..Default::default()
+                        },
+                        &trovato_kernel::gather::PluginScope {
+                            own_base: true,
+                            own_tables: vec![table.clone()],
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("{definition}: {e:#}"));
+                // The page, which is no profile, and has no translation.
+                let pages = u64::from(target == "item");
+                assert_eq!(result.total, pages, "{target} as {name}");
+            }
+        }
+    });
+}
+
+/// The options drawn from translations hold back a profile's by the rule for the
+/// fields itself. The rule for the item admits no translation today, so no answer
+/// shows that: the rule is read from what the options are drawn by.
+#[test]
+fn the_options_of_translations_name_the_rule_of_a_profiles_fields() {
+    run_test(async {
+        let app = shared_app().await;
+        let rule = "the original";
+        for (kinds, viewer, held_back) in [
+            (json!(["translation"]), holding(&[READS]), true),
+            (json!(["profile"]), holding(&[READS]), true),
+            (json!(["content"]), holding(&[READS]), false),
+            (
+                json!(["translation"]),
+                holding(&["administer users"]),
+                false,
+            ),
+        ] {
+            let definition =
+                serde_json::from_value(json!({ "base_table": "item", "kinds": kinds })).unwrap();
+            let access = app
+                .state
+                .gather()
+                .facet_access(&definition, &viewer, &[LIVE_STAGE_ID])
+                .await
+                .unwrap();
+            assert_eq!(
+                format!("{access:?}").contains(rule),
+                held_back,
+                "{kinds}: {access:?}"
+            );
+        }
+    });
+}
+
+/// Until the session `pid` waits for a lock, whoever has it.
+async fn blocked(db: &PgPool, pid: i32) {
+    loop {
+        let waits: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+            .bind(pid)
+            .fetch_one(db)
+            .await
+            .unwrap();
+        if waits {
+            return;
+        }
+    }
+}
+
+/// A site that is deleted while a profile is being made on it waits for the
+/// profile, whichever step the making has reached: the site is held before the
+/// account, as its deletion takes them.
+#[test]
+fn a_site_that_goes_waits_for_a_profile_half_made() {
+    run_test(async {
+        let (db, site, ids) = unhealed("bg11p14_half", 1).await;
+        let pool = db.pool();
+        sqlx::query(MOVE)
+            .bind(ids[0])
+            .bind(site)
+            .execute(pool)
+            .await
+            .unwrap();
+        // Nobody writes an item meanwhile, so the making stops at its insert,
+        // with the account held.
+        let mut other = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE item IN SHARE MODE")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let mut making = pool.acquire().await.unwrap();
+        let maker = backend(&mut making).await;
+        let id = ids[0];
+        let made =
+            tokio::spawn(async move { sqlx::query(HEAL).bind(id).execute(&mut *making).await });
+        blocked(pool, maker).await;
+        let mut going = pool.acquire().await.unwrap();
+        let goer = backend(&mut going).await;
+        let gone = tokio::spawn(async move {
+            sqlx::query("DELETE FROM tenant WHERE id = $1")
+                .bind(site)
+                .execute(&mut *going)
+                .await
+        });
+        blocked(pool, goer).await;
+        other.rollback().await.unwrap();
+        made.await.unwrap().expect("the profile is made");
+        gone.await.unwrap().expect("and the site goes after it");
+        assert!(profiles(pool, id).await.is_empty(), "with the profile");
+    });
+}
+
+/// A site that takes an account over waits for whoever is at work on the
+/// account, holding nothing of it: that session may still change the account.
+#[test]
+fn a_site_that_takes_an_account_over_does_not_deadlock_with_its_change() {
+    run_test(async {
+        let db = common::migrated_db::migrated_scratch_db("bg11p14_adopt").await;
+        let pool = db.pool();
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (id, name, pass, mail, status) \
+             VALUES ('0193a5a0-3333-7000-8000-000000000001', 'free', '', '', 1) RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(HEAL).bind(id).execute(pool).await.unwrap();
+        let mut first = pool.begin().await.unwrap();
+        let holder = backend(&mut first).await;
+        // What a reference to the account takes, then a change of it.
+        sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(id)
+            .execute(&mut *first)
+            .await
+            .unwrap();
+        let second = pool.clone();
+        let run = tokio::spawn(async move {
+            tenant_service::create_site(&second, "Taker", "taker", id, None, None, None).await
+        });
+        assert!(waits_for(pool, &run, holder).await, "it waits");
+        sqlx::query("UPDATE users SET access = now() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *first)
+            .await
+            .expect("the account is free to change");
+        first.commit().await.unwrap();
+        let made = run.await.unwrap().expect("the site is made");
+        assert_eq!(made.owner_id, id, "and has the account");
+        assert_eq!(profiles(pool, id).await[0].1, made.tenant.id);
+    });
+}
+
+/// The profile is no newer than its account, to the second it is kept in: a
+/// date rounded up would be one that has not come.
+#[test]
+fn a_profile_is_never_dated_ahead() {
+    run_test(async {
+        let (db, _, ids) = unhealed("bg11p14_ahead", 2).await;
+        let pool = db.pool();
+        for (id, at) in [(ids[0], 1_400_000_000.9_f64), (ids[1], 1_400_000_000.1)] {
+            sqlx::query("UPDATE users SET created = to_timestamp($2) WHERE id = $1")
+                .bind(id)
+                .bind(at)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query(HEAL).bind(id).execute(pool).await.unwrap();
+            let created: i64 =
+                sqlx::query_scalar("SELECT created FROM item WHERE author_id = $1 AND kind = 4")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(created, 1_400_000_000, "{at}");
+        }
+    });
+}
+
+/// A file may add a field to the profile type and say more of the kernel's
+/// own, and may not loosen them: not by a second field of the name, nor by a
+/// constraint left out or widened.
+#[test]
+fn an_import_loosens_none_of_the_kernels_profile_fields() {
+    run_test(async {
+        let app = shared_app().await;
+        let stored = ItemType::find_by_type(&app.db, "profile")
+            .await
+            .unwrap()
+            .unwrap();
+        let at = |name: &str| {
+            let fields = stored.settings["fields"].as_array().unwrap();
+            fields.iter().position(|f| f["field_name"] == name).unwrap()
+        };
+        let (digest, start) = (at("digest_frequency"), at("quiet_hours_start"));
+        let changed = |change: &dyn Fn(&mut Value)| {
+            let mut item_type = stored.clone();
+            change(&mut item_type.settings["fields"]);
+            item_type
+        };
+        let mut refused = vec![
+            (
+                "a second of the name",
+                changed(&|fields| {
+                    let mut again = fields[start].clone();
+                    again["settings"]["visibility"] = json!("public");
+                    fields.as_array_mut().unwrap().push(again);
+                }),
+            ),
+            (
+                "no pattern",
+                changed(&|fields| {
+                    fields[start]["settings"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("constraints");
+                }),
+            ),
+            (
+                "a null pattern",
+                changed(&|fields| {
+                    fields[start]["settings"]["constraints"]["pattern"] = Value::Null;
+                }),
+            ),
+            (
+                "a wider pattern",
+                changed(&|fields| {
+                    fields[start]["settings"]["constraints"]["pattern"] = json!(".*");
+                }),
+            ),
+            (
+                "one more choice",
+                changed(&|fields| {
+                    fields[digest]["settings"]["allowed_values"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({ "key": "hourly", "label": "Hourly" }));
+                }),
+            ),
+            (
+                "any choice",
+                changed(&|fields| {
+                    fields[digest]["settings"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("allowed_values");
+                }),
+            ),
+            (
+                "several values",
+                changed(&|fields| fields[digest]["cardinality"] = json!(-1)),
+            ),
+        ];
+        refused.push((
+            "a second of a site's own name",
+            changed(&|fields| {
+                let own = json!({ "field_name": "field_about", "label": "About",
+                "field_type": { "Text": { "max_length": null } }, "required": false,
+                "cardinality": 1, "settings": {} });
+                fields.as_array_mut().unwrap().extend([own.clone(), own]);
+            }),
+        ));
+        for (what, item_type) in refused {
+            let entity = trovato_kernel::config_storage::ConfigEntity::ItemType(item_type);
+            let error = app.state.config_storage().save(&entity).await;
+            let error = format!("{:#}", error.expect_err(what));
+            assert!(
+                error.contains("the kernel's own") || error.contains("twice"),
+                "{what}: {error}"
+            );
+        }
+        let after = ItemType::find_by_type(&app.db, "profile")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.settings, stored.settings);
+        // The type's own file, as it was exported.
+        let entity = trovato_kernel::config_storage::ConfigEntity::ItemType(stored);
+        let saved = app.state.config_storage().save(&entity).await;
+        saved.expect("it holds what the kernel made");
+    });
+}
+
+/// The version of the kernel migration whose name ends in `suffix`.
+fn version_of(suffix: &str) -> i64 {
+    std::fs::read_dir(common::project_root().join("crates/kernel/migrations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with(suffix))
+        .and_then(|name| name.split_once('_')?.0.parse().ok())
+        .expect("the migration")
+}
+
+/// The rename script of the upgrade notes, for the type `old` of `site`.
+fn rename(old: &str, new: &str, site: &str) -> String {
+    let script = "scripts/upgrade/rename-translation-type.sql";
+    let mut sql = std::fs::read_to_string(common::project_root().join(script)).unwrap();
+    for (line, now) in [
+        (
+            "rename.old = 'translation';",
+            format!("rename.old = '{old}';"),
+        ),
+        (
+            "rename.new = 'article_translation';",
+            format!("rename.new = '{new}';"),
+        ),
+        ("rename.site = '';", format!("rename.site = '{site}';")),
+    ] {
+        assert!(sql.contains(line), "{line}");
+        sql = sql.replace(line, &now);
+    }
+    sql
+}
+
+/// Who opens the item `id` of the database `db`, asked of the kernel as an
+/// outsider holding `access content`.
+async fn outsider_opens(db: &PgPool, id: Uuid) -> bool {
+    use trovato_kernel::plugin::{PluginConfig, PluginRuntime};
+    use trovato_kernel::tap::{RequestServices, TapDispatcher, TapRegistry};
+    let runtime = Arc::new(PluginRuntime::new(&PluginConfig::default()).unwrap());
+    let registry = Arc::new(TapRegistry::from_plugins(&runtime));
+    let dispatcher = Arc::new(TapDispatcher::new(runtime, registry));
+    let services = RequestServices::for_background(db.clone(), None, None, reqwest::Client::new());
+    let items = trovato_kernel::content::ItemService::new(
+        db.clone(),
+        dispatcher,
+        services,
+        std::time::Duration::from_secs(60),
+        Default::default(),
+    );
+    let item = items.load(id).await.unwrap().expect("the item");
+    items
+        .check_access(&item, "view", &holding(&["access content"]))
+        .await
+        .unwrap()
+}
+
+/// A group type is named by the type of its groups. When the script renames the
+/// type it renames the group type too, so a private group and what it holds stay
+/// closed; and where it cannot, it says so and changes nothing.
+#[test]
+fn a_renamed_type_keeps_its_groups_private() {
+    run_test(async {
+        for (old, before) in [
+            ("profile", version_of("_profile_items_type_and_rules.sql")),
+            ("translation", version_of("_translation_items.sql")),
+        ] {
+            for own in [false, true] {
+                let what = format!("{old}, a site's own: {own}");
+                let scratch = trovato_test_utils::ScratchDb::create("bg11p14_ren").await;
+                let db = scratch.pool();
+                migrate(db, Some(before)).await.expect("the kernel before");
+                let (site, other) = ("rooms-site", Uuid::now_v7());
+                let tenant = if own {
+                    Uuid::now_v7()
+                } else {
+                    DEFAULT_TENANT_ID
+                };
+                for (id, name) in [(tenant, site), (other, "other-site")] {
+                    sqlx::query(
+                        "INSERT INTO tenant (id, name, machine_name) VALUES ($1, $2, $2) \
+                         ON CONFLICT (id) DO NOTHING",
+                    )
+                    .bind(id)
+                    .bind(name)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                }
+                let owner = own.then_some(tenant);
+                let run = async |sql: &str| {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                        .execute(db)
+                        .await
+                };
+                // On a connection of its own, which a refusal leaves in a failed
+                // transaction.
+                let attempt = async |sql: String| {
+                    use sqlx::Connection;
+                    let mut own = sqlx::PgConnection::connect_with(&db.connect_options())
+                        .await
+                        .unwrap();
+                    let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                        .execute(&mut own)
+                        .await;
+                    let _ = own.close().await;
+                    done
+                };
+                let types = |name: &str| {
+                    if own {
+                        format!(
+                            "INSERT INTO site_item_type (tenant_id, type, label, settings) \
+                             VALUES ('{tenant}', '{name}', 'Rooms', '{{\"fields\": []}}')"
+                        )
+                    } else {
+                        format!(
+                            "INSERT INTO item_type (type, label, plugin, settings, kind) \
+                             VALUES ('{name}', 'Rooms', 'core', '{{\"fields\": []}}', 'content')"
+                        )
+                    }
+                };
+                run(&types(old)).await.unwrap();
+                let private = json!({ "visibility": "private", "governs": ["view", "update", "delete"],
+                    "content_types": [{ "item_type": "page", "cardinality": 1 }] });
+                let rules = private.to_string();
+                // One of the name, and one that holds items of the type.
+                for (name, config, owner) in [
+                    (old, private.clone(), owner),
+                    (
+                        "club",
+                        json!({ "visibility": "private", "governs": ["view"],
+                        "content_types": [{ "item_type": old, "cardinality": 1 }] }),
+                        None,
+                    ),
+                ] {
+                    sqlx::query(
+                        "INSERT INTO group_type (machine_name, label, config, created, changed, tenant_id) \
+                         VALUES ($1, 'Rooms', $2, 1, 1, $3)",
+                    )
+                    .bind(name)
+                    .bind(config)
+                    .bind(owner)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                }
+                run(
+                    "INSERT INTO item_type (type, label, plugin, settings, kind) \
+                     VALUES ('club', 'Club', 'core', '{\"fields\": []}', 'content')",
+                )
+                .await
+                .unwrap();
+                let mut items = Vec::new();
+                for item_type in [old, "page", "club", old, "page"] {
+                    let id = Uuid::now_v7();
+                    sqlx::query(
+                        "INSERT INTO item (id, type, title, status, author_id, created, changed, \
+                         stage_id, fields, tenant_id) VALUES ($1, $2, 'Kept', 1, $3, 1, 1, $4, '{}', $5)",
+                    )
+                    .bind(id)
+                    .bind(item_type)
+                    .bind(Uuid::nil())
+                    .bind(LIVE_STAGE_ID)
+                    .bind(tenant)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                    items.push(id);
+                }
+                let [group, page, club, held, free] = items[..] else {
+                    unreachable!()
+                };
+                for (of, target) in [(group, page), (club, held)] {
+                    sqlx::query(
+                        "INSERT INTO group_relationship (id, group_id, kind, target_type, target_id, \
+                         created, tenant_id) VALUES ($1, $2, 'content', 'item', $3, 1, $4)",
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(of)
+                    .bind(target)
+                    .bind(tenant)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                }
+                let of = if own { site } else { "" };
+                let named = async || -> Vec<(String, String)> {
+                    sqlx::query_as(
+                        "SELECT machine_name, config ->> 'visibility' FROM group_type ORDER BY 1",
+                    )
+                    .fetch_all(db)
+                    .await
+                    .unwrap()
+                };
+
+                // A group type of the new name is in the way.
+                run(
+                    "INSERT INTO group_type (machine_name, label, config, created, changed) \
+                     VALUES ('rooms', 'Taken', '{}', 1, 1)",
+                )
+                .await
+                .unwrap();
+                let error = attempt(rename(old, "rooms", of))
+                    .await
+                    .expect_err("the name is taken");
+                assert!(error.to_string().contains("group type"), "{what}: {error}");
+                run("DELETE FROM group_type WHERE machine_name = 'rooms'")
+                    .await
+                    .unwrap();
+                if own {
+                    // The network's group type governs every site's groups of the
+                    // name, so it cannot be renamed for one of them.
+                    let owned_by = async |tenant: &str| {
+                        run(&format!(
+                            "DELETE FROM group_type WHERE machine_name = '{old}'; \
+                             INSERT INTO group_type (machine_name, label, config, created, \
+                                                     changed, tenant_id) \
+                             VALUES ('{old}', 'Rooms', '{rules}', 1, 1, {tenant})"
+                        ))
+                        .await
+                        .unwrap();
+                    };
+                    owned_by("NULL").await;
+                    run(&format!(
+                        "INSERT INTO site_item_type (tenant_id, type, label, settings) \
+                         VALUES ('{other}', '{old}', 'Rooms', '{{\"fields\": []}}')"
+                    ))
+                    .await
+                    .unwrap();
+                    let error = attempt(rename(old, "rooms", of))
+                        .await
+                        .expect_err("the group type is every site's");
+                    assert!(error.to_string().contains("group type"), "{what}: {error}");
+                    owned_by(&format!("'{tenant}'")).await;
+                }
+
+                attempt(rename(old, "rooms", of))
+                    .await
+                    .expect("rename the type");
+                let private = |name: &str| (name.to_string(), "private".to_string());
+                assert_eq!(named().await, [private("club"), private("rooms")], "{what}");
+                let lists: Value = sqlx::query_scalar(
+                    "SELECT config -> 'content_types' FROM group_type WHERE machine_name = 'club'",
+                )
+                .fetch_one(db)
+                .await
+                .unwrap();
+                // The network's group type still holds the other site's type.
+                let mut held_types = vec![json!({ "item_type": "rooms", "cardinality": 1 })];
+                if own {
+                    held_types.insert(0, json!({ "item_type": old, "cardinality": 1 }));
+                }
+                assert_eq!(lists, json!(held_types), "{what}");
+                sqlx::query("DELETE FROM site_item_type WHERE tenant_id = $1")
+                    .bind(other)
+                    .execute(db)
+                    .await
+                    .unwrap();
+                migrate(db, None).await.expect("the upgrade goes on");
+                for (id, of, opens) in [
+                    (group, "the group", false),
+                    (page, "its page", false),
+                    (held, "one held", false),
+                    (free, "a page in no group", true),
+                ] {
+                    let opened = on(tenant, outsider_opens(db, id)).await;
+                    assert_eq!(opened, opens, "{what}: {of}");
+                }
+            }
+        }
+    });
+}
+
+/// A group type whose type was renamed before the script knew of group types
+/// stops the upgrade to profiles, and the script run again renames it alone.
+#[test]
+fn a_group_type_left_behind_is_renamed_after_its_type() {
+    run_test(async {
+        let scratch = trovato_test_utils::ScratchDb::create("bg11p14_left").await;
+        let db = scratch.pool();
+        migrate(db, Some(version_of("_profile_items_type_and_rules.sql")))
+            .await
+            .expect("the kernel before");
+        sqlx::raw_sql(
+            "INSERT INTO item_type (type, label, plugin, settings, kind) \
+             VALUES ('rooms', 'Rooms', 'core', '{\"fields\": []}', 'content'); \
+             INSERT INTO group_type (machine_name, label, config, created, changed) \
+             VALUES ('profile', 'Rooms', '{\"visibility\": \"private\"}', 1, 1)",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+        let e = migrate(db, None).await.expect_err("the upgrade stops");
+        let told = format!("{:#}", anyhow::Error::from(e));
+        assert!(
+            told.contains("group type") && told.contains("UPGRADING.md"),
+            "{told}"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rename("profile", "rooms", "")))
+            .execute(db)
+            .await
+            .expect("rename the group type");
+        migrate(db, None).await.expect("the upgrade goes on");
+        let names: Vec<String> = sqlx::query_scalar("SELECT machine_name FROM group_type")
+            .fetch_all(db)
+            .await
+            .unwrap();
+        assert_eq!(names, ["rooms"]);
     });
 }
