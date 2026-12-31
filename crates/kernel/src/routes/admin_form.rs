@@ -282,20 +282,26 @@ async fn check_as_boxed(
         .await;
     match result {
         Ok((form_state, ())) => Ok(form_state),
-        Err(ProcessError::Csrf) => Err(Err(render_error(
+        Err(refused) => Err(to_show_again(refused)),
+    }
+}
+
+/// The errors a refused submission is shown again with, or the answer to one that cannot
+/// be: its form has expired.
+pub(crate) fn to_show_again(refused: ProcessError) -> Result<Vec<ValidationError>, Response> {
+    match refused {
+        ProcessError::Csrf => Err(render_error(
             "Invalid or expired form token. Please try again.",
-        ))),
-        Err(ProcessError::Invalid(errors)) => {
+        )),
+        ProcessError::Invalid(errors)
             if errors
                 .iter()
-                .any(|e| e.field.is_none() && e.message == crate::form::FORM_EXPIRED)
-            {
-                Err(Err(render_error(
-                    "The form has expired. Reload the page and try again.",
-                )))
-            } else {
-                Err(Ok(errors))
-            }
+                .any(|e| e.field.is_none() && e.message == crate::form::FORM_EXPIRED) =>
+        {
+            Err(render_error(
+                "The form has expired. Reload the page and try again.",
+            ))
         }
+        ProcessError::Invalid(errors) => Ok(errors),
     }
 }

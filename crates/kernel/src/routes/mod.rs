@@ -122,6 +122,7 @@ pub mod two_factor;
 pub mod user_data_export;
 pub mod user_delete;
 pub mod user_profile;
+mod user_profile_form;
 pub mod votes;
 pub mod web_tool;
 pub mod webauthn;

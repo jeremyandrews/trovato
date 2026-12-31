@@ -311,7 +311,7 @@ async fn autocomplete_terms(
             let Ok(id) = id.parse::<Uuid>() else {
                 return Vec::new();
             };
-            let Ok(Some(item)) = state.items().load_shown(id).await else {
+            let Ok(Some(item)) = state.items().load_on_a_form(id, user).await else {
                 return Vec::new();
             };
             if item.item_type != item_type
@@ -344,18 +344,18 @@ async fn autocomplete_terms(
         names.push(rule.owner_field.clone());
     }
     // Decided on the item's own group context when the form edits one.
-    let block = match &existing {
-        Some(item) => state.items().field_access_block(item.id, user).await,
-        None => None,
+    let items = state.items();
+    let (may_view, may_edit) = match &existing {
+        Some(item) => items.field_access_to_edit(user, item, &names).await,
+        None => (
+            items
+                .field_access_decisions(user, item_type, &names, "view")
+                .await,
+            items
+                .field_access_decisions(user, item_type, &names, "edit")
+                .await,
+        ),
     };
-    let may_view = state
-        .items()
-        .field_access_decisions_for(user, item_type, &names, "view", block.as_ref())
-        .await;
-    let may_edit = state
-        .items()
-        .field_access_decisions_for(user, item_type, &names, "edit", block.as_ref())
-        .await;
     let editable = |name: &str| {
         may_view.get(name).copied().unwrap_or(true) && may_edit.get(name).copied().unwrap_or(true)
     };

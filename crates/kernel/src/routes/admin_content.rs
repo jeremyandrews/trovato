@@ -1199,7 +1199,7 @@ async fn add_content_submit(
 /// the form can fix: a write gate ([`crate::content::WriteDenied`]) or the
 /// field value check ([`crate::content::InvalidFieldValues`]), each value's
 /// error beside its field. `None` for any other failure.
-fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>> {
+pub(crate) fn write_refusal(e: &anyhow::Error) -> Option<Vec<crate::form::ValidationError>> {
     if let Some(denied) = e.downcast_ref::<crate::content::WriteDenied>() {
         return Some(vec![crate::form::ValidationError::form(denied.to_string())]);
     }
