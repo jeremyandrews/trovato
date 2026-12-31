@@ -1,7 +1,7 @@
 ## Feeds carry the full text by default
 
 **Who this affects:** every site with an RSS or Atom feed whose owner wants
-readers to see only the summary. That includes the blog's feeds
+readers to see only the summary. That includes the `trovato_blog` plugin's feeds
 (`/blog/feed.xml` and the feeds of each author and tag).
 
 **What changed:** a feed that does not name `full_content` now carries each
