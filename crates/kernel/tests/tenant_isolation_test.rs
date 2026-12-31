@@ -13546,49 +13546,57 @@ fn a_write_on_one_site_leaves_another_sites_cached_item_in_place() {
                 .await
                 .expect("move the item onto its site");
         }
-        // Both sites' items cached, as their own sites' requests do.
+        // Another test, of this process or of another on this Redis, may clear the
+        // whole kind at any moment. So this goes in rounds: a round in which B is
+        // still served from its cache had no such clear, and A's entry went by A's
+        // own bump. Did a site's bump clear the whole kind, no round would end so.
         let items = app.state.items();
-        items.clear_local();
-        common::settle_cache_generations().await;
-        for (item, tenant) in [(item_a, site_a), (item_b, site_b)] {
-            tenant_scope::scope(scope_of(tenant), async {
-                assert!(items.load(item).await.unwrap().is_some());
-            })
-            .await;
-        }
-
-        // Both rows change under the cache.
-        for item in [item_a, item_b] {
-            sqlx::query("UPDATE item SET title = 'bg62 changed' WHERE id = $1")
-                .bind(item)
-                .execute(&app.db)
-                .await
-                .unwrap();
-        }
-
-        // A write on site A: its bump drops site A's entries on this server's
-        // poller and every other server's, and no one else's.
-        // Only the bump, as another server's write sends it: the entry on this
-        // server goes only if the poller applies the site's clear, and site B's
-        // only if it does not clear the whole kind.
-        trovato_kernel::cache::generation::bump_tenant(
-            trovato_kernel::cache::generation::CacheKind::Items,
-            site_a,
-        );
-        common::settle_cache_generations().await;
-
         let title = |item, tenant| async move {
             tenant_scope::scope(scope_of(tenant), async {
                 items.load(item).await.unwrap().unwrap().title
             })
             .await
         };
-        assert_eq!(title(item_a, site_a).await, "bg62 changed", "A is fresh");
-        assert_eq!(
-            title(item_b, site_b).await,
-            "bg62 site b item",
-            "B is still served from its cache"
-        );
+        let retitle = |item, title: &'static str| async move {
+            sqlx::query("UPDATE item SET title = $2 WHERE id = $1")
+                .bind(item)
+                .bind(title)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        };
+        let mut b_kept = false;
+        for _ in 0..10 {
+            // Both sites' items cached, as their own sites' requests do.
+            retitle(item_a, "bg62 site a item").await;
+            retitle(item_b, "bg62 site b item").await;
+            items.clear_local();
+            common::settle_cache_generations().await;
+            assert_eq!(title(item_a, site_a).await, "bg62 site a item");
+            assert_eq!(title(item_b, site_b).await, "bg62 site b item");
+
+            // Both rows change under the cache.
+            retitle(item_a, "bg62 changed").await;
+            retitle(item_b, "bg62 changed").await;
+
+            // A write on site A: its bump drops site A's entries on this server's
+            // poller and every other server's, and no one else's.
+            // Only the bump, as another server's write sends it: the entry on this
+            // server goes only if the poller applies the site's clear, and site B's
+            // only if it does not clear the whole kind.
+            trovato_kernel::cache::generation::bump_tenant(
+                trovato_kernel::cache::generation::CacheKind::Items,
+                site_a,
+            );
+            common::settle_cache_generations().await;
+
+            assert_eq!(title(item_a, site_a).await, "bg62 changed", "A is fresh");
+            if title(item_b, site_b).await == "bg62 site b item" {
+                b_kept = true;
+                break;
+            }
+        }
+        assert!(b_kept, "B is still served from its cache");
     });
 }
 
