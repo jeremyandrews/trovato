@@ -293,7 +293,8 @@ pub async fn for_editing(pool: &PgPool, account: Uuid) -> Result<Option<Uuid>> {
     id_of(&mut *conn, account).await
 }
 
-/// The menu links that lead to an account's profile, on the site it is on.
+/// The menu links that lead to an account's profile, on the site it is on: by the
+/// profile's own path, by an address of it or by the person's page, `/user/{id}`.
 pub(crate) struct LinksTo {
     links: Vec<Uuid>,
     site: Option<Uuid>,
@@ -309,7 +310,7 @@ impl LinksTo {
     pub(crate) async fn read(conn: &mut PgConnection, account: Uuid) -> Result<Self> {
         let (profiles, paths, site): (Vec<Uuid>, Vec<String>, Option<Uuid>) = sqlx::query_as(
             "SELECT COALESCE(array_agg(DISTINCT i.id), '{}'), \
-                    COALESCE(array_agg(DISTINCT p.path::text), '{}'), \
+                    array_append(COALESCE(array_agg(DISTINCT p.path::text), '{}'), '/user/' || $1), \
                     (SELECT tenant_id FROM users WHERE id = $1) \
              FROM item i CROSS JOIN LATERAL (SELECT '/item/' || i.id AS path \
                  UNION SELECT a.alias FROM url_alias a WHERE a.item_id = i.id) p \

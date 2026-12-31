@@ -1347,14 +1347,19 @@ where
         .await
         .unwrap();
 
-        // Links to it, by its own path and by an address it was given.
+        // Links to it, by its own path, by an address it was given and by the person's page.
         let address = format!("/ada-{id}");
         save_at(app, id, profile, &address)
             .await
             .expect("give it an address");
         let menu = menu_with(
             app,
-            &[format!("/item/{profile}"), address, "/about".to_string()],
+            &[
+                format!("/item/{profile}"),
+                address,
+                format!("/user/{id}"),
+                "/about".to_string(),
+            ],
         )
         .await;
 
@@ -3219,7 +3224,12 @@ fn the_menus_of_links_to_a_profile_are_held_before_its_account() {
         ] {
             let id = person(app, "bg11p14_menus").await;
             let profile = one_profile(&app.db, id, way).await;
-            let menu = menu_with(app, &[format!("/item/{profile}")]).await;
+            // A deletion finds it by the person's page too.
+            let path = match way {
+                "a save" => format!("/item/{profile}"),
+                _ => format!("/user/{id}"),
+            };
+            let menu = menu_with(app, &[path]).await;
             let mut gate = app.db.begin().await.unwrap();
             let held = backend(&mut gate).await;
             sqlx::query("SELECT 1 FROM menu WHERE name = $1 FOR NO KEY UPDATE")
