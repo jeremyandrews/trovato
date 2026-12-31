@@ -1325,6 +1325,10 @@ fn a_gather_of_comments_beside_profiles_keeps_both_rules() {
         manage.push("administer users");
         let (_, manager) = account(app, "bg11p10-users", &manage).await;
         let chief = administrator(app).await;
+        // One who may open the profile, and is not shown its fields.
+        let mut open = COMMENTER.to_vec();
+        open.push("access user profiles");
+        let (_, opener) = account(app, "bg11p10-opens", &open).await;
 
         let listed = json!({
             "base_table": "item", "kinds": ["comment", "profile"],
@@ -1339,7 +1343,7 @@ fn a_gather_of_comments_beside_profiles_keeps_both_rules() {
             let total: Value = serde_json::from_str(&answer).unwrap();
             (total["total"].clone(), answer)
         };
-        for cookies in ["", &s.outsider.1, &s.reader.1, &manager] {
+        for cookies in ["", &s.outsider.1, &s.reader.1, &opener, &manager] {
             let miss = found(cookies, "qqqq").await;
             assert_eq!(miss.0, json!(0), "{miss:?}");
             if cookies != manager {
