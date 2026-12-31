@@ -1,12 +1,15 @@
 //! Build account archives on disk and publish their bounded volumes through the file store.
 
 use crate::{
+    content::ItemService,
     file::FileStorage,
-    models::{Role, SiteConfig, User},
+    models::{Role, SiteConfig, User, tenant::DEFAULT_TENANT_ID},
+    permissions::PermissionService,
     services::{
         email::{EmailService, NewMail},
         session_registry::SessionRegistry,
     },
+    tenant_scope,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{
+    collections::{HashMap, HashSet},
     io::{Seek, Write},
     sync::Arc,
 };
@@ -132,8 +136,82 @@ fn item_object(
     object
 }
 
+/// The fields a person may see of those their comments hold beside a comment's
+/// own, by the site and the type of the comment.
+pub(crate) type ViewableFields = HashMap<(Uuid, String), HashSet<String>>;
+
+/// Decide what `user` may see of the fields their comments hold: once for each
+/// type, with their own roles on the site the comments are on, whoever asked for
+/// the export and whatever runs it.
+///
+/// Asked before the export takes its connection. What cannot be decided is not in
+/// the answer, which withholds it, and is logged by name.
+pub(crate) async fn viewable_fields(
+    pool: &PgPool,
+    items: Option<Arc<ItemService>>,
+    permissions: &PermissionService,
+    user: &User,
+) -> ViewableFields {
+    let mut viewable = ViewableFields::new();
+    let held =
+        sqlx::query_as::<_, (Uuid, String, Vec<String>)>(crate::models::comment::EXPORT_FIELDS_SQL)
+            .bind(user.id)
+            .bind(tenant_scope::tenant())
+            .fetch_all(pool)
+            .await;
+    let held = match held {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::error!(error = %e, user_id = %user.id, "the added fields of comments are left out of a data export");
+            return viewable;
+        }
+    };
+    for (site, item_type, names) in held {
+        let decide = async {
+            let items = items.as_ref().context("no item service")?;
+            let viewer = permissions.user_context_fresh(user).await?;
+            items
+                .viewable_added_fields(&viewer, &item_type, &names)
+                .await
+        };
+        // A job over every site of a hosted install is in no site's scope.
+        let decided = if tenant_scope::current().is_none() && crate::background_fair::hosted() {
+            let scope = tenant_scope::Scope {
+                tenant: site,
+                network_host: site == DEFAULT_TENANT_ID,
+            };
+            tenant_scope::scope(scope, decide).await
+        } else {
+            decide.await
+        };
+        match decided {
+            Ok(fields) => {
+                viewable.insert((site, item_type), fields);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, user_id = %user.id, item_type, "the added fields of a comment type are left out of a data export");
+            }
+        }
+    }
+    viewable
+}
+
+/// What the comment `row` holds in the fields its type adds that are among
+/// `viewable`; `None` for nothing.
+fn fields_shown(row: &Value, viewable: &ViewableFields) -> Option<Value> {
+    let site = row["tenant_id"].as_str()?.parse().ok()?;
+    let may = viewable.get(&(site, row["type"].as_str()?.to_string()))?;
+    let shown: serde_json::Map<String, Value> = row["fields"]
+        .as_object()?
+        .iter()
+        .filter(|(name, _)| may.contains(*name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    (!shown.is_empty()).then_some(Value::Object(shown))
+}
+
 /// Shape one authored comment as an ActivityStreams 2.0 `Note`.
-fn comment_object(row: &Value, base: &str, profile: &str) -> Value {
+fn comment_object(row: &Value, base: &str, profile: &str, viewable: &ViewableFields) -> Value {
     let id = row["id"].as_str().unwrap_or_default();
     let item = row["item_id"].as_str().unwrap_or_default();
     let reply = match row["parent_id"].as_str() {
@@ -157,10 +235,10 @@ fn comment_object(row: &Value, base: &str, profile: &str) -> Value {
     if let Some(subject) = row["subject"].as_str().filter(|s| !s.is_empty()) {
         object["name"] = json!(subject);
     }
-    // What the comment holds in the fields its type adds, whoever put it there
-    // and whoever may see it: all of it, as with the raw values of their items.
-    if row["fields"].is_object() {
-        object["trovato:fields"] = row["fields"].clone();
+    // What the comment holds in the fields its type adds, whoever put it there:
+    // those the person may see. An item gives every field it stores.
+    if let Some(fields) = fields_shown(row, viewable) {
+        object["trovato:fields"] = fields;
     }
     object
 }
@@ -221,11 +299,14 @@ pub(crate) async fn plugin_data(context: &ExportContext<'_>, user_id: Uuid) -> P
 }
 
 /// Write the version two document, fetching authored content one row at a time.
+/// `viewable` is what [`viewable_fields`] decided for `user`.
+#[allow(clippy::too_many_arguments)] // Each is one thing the document holds.
 pub(crate) async fn write_document(
     conn: &mut sqlx::PgConnection,
     sessions: &SessionRegistry,
     base_url: &str,
     plugins: PluginData,
+    viewable: &ViewableFields,
     unavailable: &std::collections::HashSet<Uuid>,
     user: &User,
     out: &mut (impl Write + Send),
@@ -327,7 +408,7 @@ pub(crate) async fn write_document(
             let object = if field == "items" {
                 item_object(&row, base, &profile, &files, unavailable)
             } else if field == "comments" {
-                comment_object(&row, base, &profile)
+                comment_object(&row, base, &profile, viewable)
             } else {
                 row
             };
@@ -369,6 +450,8 @@ pub struct ArchiveWorker {
     pub dispatcher: Arc<crate::tap::TapDispatcher>,
     /// Host services a plugin's export call reaches.
     pub tap_services: crate::tap::RequestServices,
+    /// What the account of an archive may do, for the fields of its comments.
+    pub permissions: PermissionService,
 }
 
 impl ArchiveWorker {
@@ -458,6 +541,18 @@ impl ArchiveWorker {
     }
 
     async fn process(&self, id: Uuid, owner: Uuid, attempt: i32) -> Result<()> {
+        // Before the attempt is locked, so it takes no second connection.
+        let account = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id=$1")
+            .bind(owner)
+            .fetch_optional(&self.pool)
+            .await?;
+        let viewable = match account {
+            Some(user) => {
+                let items = self.tap_services.item_service();
+                Box::pin(viewable_fields(&self.pool, items, &self.permissions, &user)).await
+            }
+            None => ViewableFields::new(),
+        };
         let Some(mut tx) = self.lock_attempt(id, attempt).await? else {
             return Ok(());
         };
@@ -466,7 +561,7 @@ impl ArchiveWorker {
             .fetch_optional(&mut *tx)
             .await?
             .context("export owner disappeared")?;
-        let archive = Box::pin(self.build(&mut tx, &user)).await;
+        let archive = Box::pin(self.build(&mut tx, &user, &viewable)).await;
         let (file, missing) = match archive {
             Ok(archive) => archive,
             Err(e) => {
@@ -593,6 +688,7 @@ impl ArchiveWorker {
         &self,
         conn: &mut sqlx::PgConnection,
         user: &User,
+        viewable: &ViewableFields,
     ) -> Result<(std::fs::File, i64)> {
         let deflate = SimpleFileOptions::default()
             .large_file(true)
@@ -659,6 +755,7 @@ impl ArchiveWorker {
             &self.sessions,
             &base,
             plugins,
+            viewable,
             &unavailable,
             user,
             &mut document,
@@ -766,4 +863,29 @@ pub(crate) async fn queue_account_parts(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What nothing was decided about is withheld: another type's or site's
+    /// decision does not stand in for it.
+    #[test]
+    fn a_comment_whose_type_was_not_decided_gives_no_added_field() {
+        let site = Uuid::now_v7();
+        let row = json!({ "tenant_id": site, "type": "review", "fields": { "mood": "glad" } });
+        let mood = HashSet::from(["mood".to_string()]);
+        let decided = |site, name: &str| HashMap::from([((site, name.to_string()), mood.clone())]);
+        for viewable in [
+            ViewableFields::new(),
+            decided(site, "comment"),
+            decided(Uuid::now_v7(), "review"),
+        ] {
+            let object = comment_object(&row, "", "", &viewable);
+            assert_eq!(object.get("trovato:fields"), None, "{viewable:?}");
+        }
+        let object = comment_object(&row, "", "", &decided(site, "review"));
+        assert_eq!(object["trovato:fields"], json!({ "mood": "glad" }));
+    }
 }

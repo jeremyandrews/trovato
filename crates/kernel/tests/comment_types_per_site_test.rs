@@ -989,3 +989,116 @@ fn a_network_whose_comment_is_a_content_type_goes_on_as_before() {
         db.drop_at_exit();
     });
 }
+
+/// The export document of an archive `writer` asked for on site `tenant`, or of
+/// every site.
+async fn archive_of(writer: Uuid, tenant: Option<Uuid>) -> Value {
+    use trovato_kernel::services::data_export::ArchiveWorker;
+    let app = app();
+    let storage = app.state.files().storage().clone();
+    let worker = ArchiveWorker {
+        pool: app.db.clone(),
+        storage: storage.clone(),
+        sessions: app.state.session_registry().clone(),
+        mail: None,
+        site_url: format!("https://{NETWORK_HOST}"),
+        domains: app.state.tenant_domains().clone(),
+        part_max: 64 * 1024 * 1024,
+        retention_hours: 1,
+        dispatcher: app.state.tap_dispatcher().clone(),
+        tap_services: app.state.tap_services().clone(),
+        permissions: app.state.permissions().clone(),
+    };
+    let job = Uuid::now_v7();
+    sqlx::query("INSERT INTO data_export_job (id, user_id, tenant_id) VALUES ($1, $2, $3)")
+        .bind(job)
+        .bind(writer)
+        .bind(tenant)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    worker.run().await.expect("write the archive");
+    let (status, parts): (String, Value) =
+        sqlx::query_as("SELECT status, parts FROM data_export_job WHERE id = $1")
+            .bind(job)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "ready");
+    let uri = parts[0]["uri"].as_str().unwrap();
+    let mut stream = storage.read_stream(uri, None).await.unwrap().stream;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = tokio_stream::StreamExt::next(&mut stream).await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    storage.delete(uri).await.unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    serde_json::from_reader(archive.by_name("export.json").unwrap()).unwrap()
+}
+
+/// An archive is decided as the person, on the site their comment is on, whether
+/// the job names that site or none: what a role there shows them is in it, and
+/// what the site limits is not, though the job runs as nobody.
+#[test]
+fn an_archive_asks_each_site_what_its_writer_may_see() {
+    use trovato_kernel::content::field_limits::permission;
+    run_test(async {
+        let app = app();
+        let (hosts, comments) = templates().await;
+        let (granted, shut) = (seed_site("p10grant").await, seed_site("p10shut").await);
+        let types = app.state.content_types();
+        for site in [&granted, &shut] {
+            let limit = FieldLimits {
+                view: true,
+                edit: true,
+            };
+            site.on(types.set_field_limits(&comments, &[("mood".to_string(), limit)]))
+                .await
+                .expect("limit the mood");
+        }
+        sqlx::query(
+            "INSERT INTO role_permissions (role_id, permission) SELECT id, $2 FROM roles \
+             WHERE tenant_id = $1 AND machine_name = 'authenticated'",
+        )
+        .bind(granted.tenant)
+        .bind(permission("view", &comments, "mood"))
+        .execute(&app.db)
+        .await
+        .unwrap();
+        app.state.permissions().invalidate_all();
+        for (site, sees) in [(&Site::main(), true), (&granted, true), (&shut, false)] {
+            let name = type_name("writer");
+            app.create_test_user(&name, PASSWORD, &format!("{name}@{BASE_DOMAIN}"))
+                .await;
+            let writer: Uuid =
+                sqlx::query_scalar("UPDATE users SET tenant_id = $2 WHERE name = $1 RETURNING id")
+                    .bind(&name)
+                    .bind(site.tenant)
+                    .fetch_one(&app.db)
+                    .await
+                    .unwrap();
+            site.comment(&hosts, json!({ "mood": "glad" }))
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE item SET author_id = $1, fields = fields || '{\"gone\": \"of old\"}' \
+                 WHERE kind = 1 AND type = $2 AND tenant_id = $3",
+            )
+            .bind(writer)
+            .bind(&comments)
+            .bind(site.tenant)
+            .execute(&app.db)
+            .await
+            .unwrap();
+            for tenant in [None, Some(site.tenant)] {
+                let export = archive_of(writer, tenant).await;
+                let mine = export["comments"].as_array().unwrap();
+                assert_eq!(mine.len(), 1, "{export}");
+                let given = mine[0].get("trovato:fields");
+                let glad = json!({ "mood": "glad" });
+                let what = format!("{}, job of {tenant:?}", site.machine);
+                assert_eq!(given, sees.then_some(&glad), "{what}");
+            }
+        }
+    });
+}

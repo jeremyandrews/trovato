@@ -55,11 +55,12 @@ objects. Anything Trovato specific sits under a `trovato:` key.
 | `content`, `mediaType` | the body field, filtered to HTML; `text/html` | the body, filtered to HTML; `text/html` |
 | `attachment` | `Image` or `Document` entries whose `url` is the file's path in the archive, for each uploaded file the item references that the archive holds | not set |
 | `trovato:id`, `trovato:status`, `trovato:type`, `trovato:revision_id`, `trovato:language`, `trovato:fields` | item id, status, content type, current revision id, language, the raw field values | |
-| `trovato:id`, `trovato:item_id`, `trovato:parent_id`, `trovato:status`, `trovato:fields` | | comment id, the item, the parent comment, the moderation state, the raw values of the fields the comment type adds, when it has any |
+| `trovato:id`, `trovato:item_id`, `trovato:parent_id`, `trovato:status`, `trovato:fields` | | comment id, the item, the parent comment, the moderation state, the raw values of the fields the comment type adds that the person may see, when it has any |
 
-`trovato:fields` holds every value stored with what the account wrote, for items and
-comments alike. A limit on who may see a field is not asked, and a value whose field
-was deleted from its type is there too: it is the person's own data.
+For an item, `trovato:fields` holds every value stored with it. For a comment it
+holds the fields its type adds that the person may see, as on the comment's page:
+a field limited to roles they do not hold is not in it, whoever filled it in, and
+neither is a value whose field was deleted from the type.
 
 An attachment path is the one `manifest.json` gives. When a stored file could
 not be read, the manifest marks it missing and the item carries no attachment

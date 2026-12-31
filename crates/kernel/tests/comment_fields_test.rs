@@ -3084,3 +3084,64 @@ fn every_value_of_a_field_is_drawn_and_an_empty_one_is_not() {
         assert!(!html.contains("MARKS"), "{html}");
     });
 }
+
+// =============================================================================
+// A person's own data export
+// =============================================================================
+
+/// The writer of a comment is given, in the export of their own data, what the
+/// pages show them of it: not a field limited to others that a moderator filled
+/// in, nor a value whose field is gone. One whose role may see the field has it.
+#[test]
+fn a_persons_export_gives_what_they_may_see_of_their_comments() {
+    run_test(async {
+        let app = shared_app().await;
+        let made = secret_in(app, "shut").await;
+        app.state
+            .content_types()
+            .add_field(&made.comments, "open", "Open", "text")
+            .await
+            .expect("give the type an open field");
+        for ((who, cookies), sees) in [(&made.outsider, false), (&made.reader, true)] {
+            for held in [
+                json!({ "shut": "between us", "open": "for all", "gone": "of old" }),
+                json!({ "shut": "between us", "gone": "of old" }),
+            ] {
+                let id = common::comments::Seed::new(made.host, *who, "in my words")
+                    .store(&app.db)
+                    .await;
+                sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+                    .bind(id)
+                    .bind(&made.comments)
+                    .bind(&held)
+                    .execute(&app.db)
+                    .await
+                    .unwrap();
+                let _ = app
+                    .state
+                    .rate_limiter()
+                    .reset("data_export", &who.to_string())
+                    .await;
+                let export = get(app, cookies, "/user/data-export.json").await;
+                assert_eq!(export.status, StatusCode::OK, "{}", export.html);
+                assert_eq!(export.html.contains("between us"), sees, "{}", export.html);
+                assert!(!export.html.contains("of old"), "{}", export.html);
+                let export = export.json();
+                let mine = export["comments"].as_array().unwrap().iter();
+                let mine = mine
+                    .filter(|c| c["trovato:id"] == json!(id))
+                    .collect::<Vec<_>>();
+                assert_eq!(mine.len(), 1, "{export}");
+                assert!(mine[0]["content"].as_str().unwrap().contains("in my words"));
+                let mut may = held.as_object().unwrap().clone();
+                may.remove("gone");
+                if !sees {
+                    may.remove("shut");
+                }
+                let given = mine[0].get("trovato:fields").cloned();
+                // A comment with nothing to show says nothing of fields.
+                assert_eq!(given, (!may.is_empty()).then_some(Value::Object(may)));
+            }
+        }
+    });
+}

@@ -169,6 +169,7 @@ async fn export_with_names(app: &TestApp, owner: Uuid) -> (Value, Vec<String>) {
         retention_hours: 1,
         dispatcher: app.state.tap_dispatcher().clone(),
         tap_services: app.state.tap_services().clone(),
+        permissions: app.state.permissions().clone(),
     };
     let job = Uuid::now_v7();
     sqlx::query("INSERT INTO data_export_job(id,user_id) VALUES($1,$2)")

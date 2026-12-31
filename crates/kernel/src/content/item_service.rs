@@ -184,7 +184,7 @@ pub(super) struct ItemServiceInner {
     /// The loaded content types, whose fields carry the limits a site builder
     /// set (B531). Set once by `AppState`; a service built without it knows no
     /// limit.
-    content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
+    pub(super) content_types: std::sync::OnceLock<crate::content::ContentTypeRegistry>,
     /// Whether a path is open to a viewer ([`ItemService::set_path_gate`]).
     path_gate: std::sync::OnceLock<PathGate>,
     /// The file store, which a media item's source reads an image's

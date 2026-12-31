@@ -62,7 +62,7 @@ use uuid::Uuid;
 use super::comment_fields;
 use super::comment_settings::{CommentMode, CommentSettings, MAX_PER_PAGE, effective_mode};
 use super::item_checks::{LinkTargets, Titles};
-use super::item_service::ItemService;
+use super::item_service::{FieldAccessItem, ItemService};
 use super::kind::{COMMENT_CODE, COMMENT_KIND, stands_alone};
 use crate::aggregate::{self, ALL, COMMENTS, Delta, PUBLIC};
 use crate::models::comment::{CommentStatus, normalize_subject};
@@ -2791,6 +2791,40 @@ impl ItemService {
             Vec::new()
         });
         visitor
+    }
+
+    /// Those of `names` that a comment of the type `item_type` adds and `viewer`
+    /// may view, by the decision its pages ask, for the type and not for one
+    /// comment: a name the type has no field of is not among them. An error is a
+    /// type that cannot be read.
+    pub(crate) async fn viewable_added_fields(
+        &self,
+        viewer: &UserContext,
+        item_type: &str,
+        names: &[String],
+    ) -> Result<HashSet<String>> {
+        let types = self.inner.content_types.get().context("no item types")?;
+        let adds = types
+            .get_or_load(item_type)
+            .await?
+            .and_then(comment_fields::extra_definition)
+            .map(|definition| definition.fields)
+            .unwrap_or_default();
+        let names: Vec<String> = names
+            .iter()
+            .filter(|name| adds.iter().any(|f| f.field_name == **name))
+            .cloned()
+            .collect();
+        // What a page sends for a comment, which is in no group: a rule that
+        // needs a role in one denies.
+        let block = FieldAccessItem { groups: Vec::new() };
+        let may = self
+            .field_access_decisions_for(viewer, item_type, &names, "view", Some(&block))
+            .await;
+        Ok(names
+            .into_iter()
+            .filter(|name| may.get(name) == Some(&true))
+            .collect())
     }
 
     /// What a visitor who is not signed in is shown of the fields `added` that
