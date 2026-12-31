@@ -334,8 +334,8 @@ fn a_plugin_only_narrows_what_a_visibility_gives() {
             let decided = site
                 .within(items.field_access_decisions(&viewer, "profile", &names, "view"))
                 .await;
-            assert_eq!(decided["field_town"], false, "{who}: the plugin denies it");
-            assert_eq!(decided["field_diary"], false, "{who}: the plugin allows it");
+            assert!(!decided["field_town"], "{who}: the plugin denies it");
+            assert!(!decided["field_diary"], "{who}: the plugin allows it");
             let (item, _) = site
                 .within(items.load_for_view(ada.profile, &viewer))
                 .await
