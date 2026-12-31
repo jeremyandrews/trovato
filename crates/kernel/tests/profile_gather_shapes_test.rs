@@ -39,6 +39,9 @@ struct Shape {
     args: Vec<(String, String)>,
     /// Whether it may be refused: a column that a comparison cannot read.
     may_fail: bool,
+    /// For a shape that reaches another item, which no gather lets be a profile,
+    /// the way it does: seen to read a field of a page instead.
+    reaches: Option<String>,
 }
 
 /// The kinds a gather can name.
@@ -154,6 +157,7 @@ fn filtered(tag: Uuid, shapes: &mut Vec<Shape>) {
                     exposed,
                     args,
                     may_fail,
+                    reaches: None,
                 });
             };
             let base = json!({ "base_table": "item", "kinds": kinds });
@@ -221,6 +225,7 @@ fn sorted(shapes: &mut Vec<Shape>) {
                     exposed: json!({}),
                     args: vec![],
                     may_fail: false,
+                    reaches: None,
                 });
             }
         }
@@ -243,24 +248,26 @@ const NAMES: [&str; 10] = [
 ];
 
 /// A gather that reaches another item in every way there is, with the field
-/// read as a condition, a filter, a sort or a column.
+/// read as a condition, a filter, a sort or a column, or as what is joined on.
 fn related(tag: Uuid, shapes: &mut Vec<Shape>) {
-    let reads = [
-        json!({ "field": "fields.digest_frequency", "operator": "equals", "value": "aaa" }),
-        json!({ "field": "language", "operator": "has_tag", "value": tag }),
-    ];
     for (i, kinds) in kinds().into_iter().enumerate() {
+        let base = json!({ "base_table": "item", "kinds": kinds });
         for (n, name) in NAMES.into_iter().enumerate() {
             // Every kind under a plain name, the widest listing under all.
             if n > 0 && i < 4 {
                 continue;
             }
-            for (at, (target, local, foreign)) in [
+            for (at, on) in [
                 ("item", "author_id", "author_id"),
                 ("item_translation", "id", "item_id"),
                 ("item", "tenant_id", "tenant_id"),
                 ("item", "id", "host_id"),
                 ("item_translation", "tenant_id", "tenant_id"),
+                // Columns that hold what the fields do, on both sides.
+                ("item", "fields", "fields"),
+                ("item", "filter_values", "filter_values"),
+                ("item", "search_vector", "search_vector"),
+                ("item_translation", "fields", "fields"),
             ]
             .into_iter()
             .enumerate()
@@ -270,80 +277,261 @@ fn related(tag: Uuid, shapes: &mut Vec<Shape>) {
                 if n > 1 && at > 1 {
                     continue;
                 }
-                for mode in ["inner", "left", "right", "exists", "not_exists", "nested"] {
-                    for read in &reads {
-                        let mut to = json!({ "name": name, "target_table": target,
-                            "local_field": local, "foreign_field": foreign });
-                        let semi = matches!(mode, "exists" | "not_exists" | "nested");
-                        if semi {
-                            to["mode"] = json!("exists");
-                        } else {
-                            to["join_type"] = json!(mode);
-                        }
-                        let mut definition = json!({ "base_table": "item", "kinds": kinds });
-                        match mode {
-                            "not_exists" => {
-                                definition["filters"] = json!([{ "field": name, "operator": "not_exists", "value": null }]);
-                                definition["relationships"] = json!([to]);
-                            }
-                            "nested" => {
-                                to["local_table"] = json!("outer_one");
-                                definition["relationships"] = json!([
-                                    { "name": "outer_one", "target_table": "item", "mode": "exists",
-                                      "local_field": "tenant_id", "foreign_field": "tenant_id" },
-                                    to]);
-                            }
-                            _ => definition["relationships"] = json!([to]),
-                        }
-                        let mut add = |what: &str, definition: Value| {
-                            shapes.push(Shape {
-                                place: "relationship",
-                                group: format!("{mode} {target} as {name}"),
-                                label: format!("{what}: {definition}"),
-                                definition,
-                                exposed: json!({}),
-                                args: vec![],
-                                // A condition compares columns alone.
-                                may_fail: read["operator"] != "equals",
-                            });
-                        };
-                        let last = definition["relationships"].as_array().unwrap().len() - 1;
-                        let mut conditioned = definition.clone();
-                        conditioned["relationships"][last]["conditions"] = json!([read]);
-                        add("condition", conditioned);
-                        if semi || read["operator"] != "equals" {
-                            continue;
-                        }
-                        let mut through = definition.clone();
-                        let mut filter = read.clone();
-                        filter["table_alias"] = json!(name);
-                        through["filters"] = json!([filter]);
-                        add("filter", through);
-                        let mut by = definition.clone();
-                        by["sorts"] = json!([{ "field": "fields.digest_frequency",
-                            "table_alias": name, "direction": "asc" }]);
-                        add("sort", by);
-                        let mut shown = definition.clone();
-                        shown["fields"] = json!([{ "field_name": "id" },
-                            { "field_name": "id", "table_alias": name, "label": "beside" },
-                            { "field_name": "fields.digest_frequency", "table_alias": name,
-                              "label": "theirs" }]);
-                        // Rows of one item are in no order of their own.
-                        shown["sorts"] = json!([{ "field": "id", "direction": "asc" },
-                            { "field": "id", "table_alias": name, "direction": "asc" }]);
-                        if target == "item" {
-                            add("columns", shown);
-                        }
-                        // Read where the count and the last comment are worked out.
-                        for column in ["comment_count", "last_activity"] {
-                            let mut by = definition.clone();
-                            by["sorts"] = json!([{ "field": column, "table_alias": name,
-                                "direction": "asc" }]);
-                            if target == "item" {
-                                add(column, by);
-                            }
-                        }
-                    }
+                reach(tag, &base, "", name, on, shapes);
+            }
+        }
+    }
+}
+
+/// The category of a test whose tag is `tag`.
+fn category_of(tag: Uuid) -> String {
+    format!("shapes_{}", &tag.simple().to_string()[8..])
+}
+
+/// A gather of records, the terms of a category, that reaches an item.
+fn recorded(tag: Uuid, shapes: &mut Vec<Shape>) {
+    let base = json!({ "record_type": "category_term", "filters": [
+        { "field": "category", "operator": "equals", "value": category_of(tag) }] });
+    for name in NAMES {
+        for target in ["item", "item_translation"] {
+            let on = (target, "tenant_id", "tenant_id");
+            reach(tag, &base, "records, ", name, on, shapes);
+        }
+    }
+}
+
+/// The gathers over `base` that reach the table of `on` by its two columns.
+fn reach(
+    tag: Uuid,
+    base: &Value,
+    from: &str,
+    name: &str,
+    on: (&str, &str, &str),
+    shapes: &mut Vec<Shape>,
+) {
+    let (target, local, foreign) = on;
+    // Joined on what the fields are: the join itself reads them.
+    let by_fields = !foreign.ends_with("id");
+    let reads = [
+        json!({ "field": "fields.digest_frequency", "operator": "equals", "value": "aaa" }),
+        json!({ "field": "language", "operator": "has_tag", "value": tag }),
+    ];
+    let filtered = |definition: &Value, filter: Value| {
+        let mut filters = definition["filters"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        filters.push(filter);
+        let mut definition = definition.clone();
+        definition["filters"] = json!(filters);
+        definition
+    };
+    for mode in ["inner", "left", "right", "exists", "not_exists", "nested"] {
+        for read in &reads {
+            let mut to = json!({ "name": name, "target_table": target,
+                "local_field": local, "foreign_field": foreign });
+            let semi = matches!(mode, "exists" | "not_exists" | "nested");
+            if semi {
+                to["mode"] = json!("exists");
+            } else {
+                to["join_type"] = json!(mode);
+            }
+            let mut definition = base.clone();
+            match mode {
+                "not_exists" => {
+                    let none = json!({ "field": name, "operator": "not_exists", "value": null });
+                    definition = filtered(&definition, none);
+                    definition["relationships"] = json!([to]);
+                }
+                "nested" => {
+                    to["local_table"] = json!("outer_one");
+                    definition["relationships"] = json!([
+                        { "name": "outer_one", "target_table": "item", "mode": "exists",
+                          "local_field": "tenant_id", "foreign_field": "tenant_id" },
+                        to]);
+                }
+                _ => definition["relationships"] = json!([to]),
+            }
+            let mut add = |what: &str, definition: Value| {
+                shapes.push(Shape {
+                    place: "relationship",
+                    group: format!("{from}{mode} {target} on {local} as {name}"),
+                    label: format!("{what}: {definition}"),
+                    definition,
+                    exposed: json!({}),
+                    args: vec![],
+                    // A condition compares columns alone, and not every column
+                    // can be compared.
+                    may_fail: read["operator"] != "equals" || by_fields,
+                    reaches: Some(format!("{from}{mode}, {what}")),
+                });
+            };
+            if by_fields && read["operator"] == "equals" {
+                add("joined on it", definition.clone());
+            }
+            let last = definition["relationships"].as_array().unwrap().len() - 1;
+            let mut conditioned = definition.clone();
+            conditioned["relationships"][last]["conditions"] = json!([read]);
+            add("condition", conditioned);
+            if semi || read["operator"] != "equals" {
+                continue;
+            }
+            let mut filter = read.clone();
+            filter["table_alias"] = json!(name);
+            add("filter", filtered(&definition, filter));
+            let mut by = definition.clone();
+            by["sorts"] = json!([{ "field": "fields.digest_frequency",
+                "table_alias": name, "direction": "asc" }]);
+            if !from.is_empty() {
+                // One record has a row for each item it reaches: they are told
+                // apart by the item, which also orders those of one value.
+                let key = if target == "item" { "id" } else { "item_id" };
+                by["fields"] = json!([{ "field_name": "id" },
+                    { "field_name": key, "table_alias": name, "label": "beside" }]);
+                let next = json!({ "field": key, "table_alias": name, "direction": "asc" });
+                by["sorts"].as_array_mut().unwrap().push(next);
+            }
+            add("sort", by);
+            if target != "item" {
+                continue;
+            }
+            let mut shown = definition.clone();
+            shown["fields"] = json!([{ "field_name": "id" },
+                { "field_name": "id", "table_alias": name, "label": "beside" },
+                { "field_name": "fields.digest_frequency", "table_alias": name,
+                  "label": "theirs" }]);
+            // Rows of one item are in no order of their own.
+            shown["sorts"] = json!([{ "field": "id", "direction": "asc" },
+                { "field": "id", "table_alias": name, "direction": "asc" }]);
+            add("columns", shown);
+            // Read where the count and the last comment are worked out.
+            for column in ["comment_count", "last_activity"] {
+                let mut by = definition.clone();
+                by["sorts"] = json!([{ "field": column, "table_alias": name,
+                    "direction": "asc" }]);
+                add(column, by);
+            }
+        }
+    }
+}
+
+/// The places of [`included`].
+const INCLUDED: [&str; 4] = [
+    "included filter",
+    "included order",
+    "included by its field",
+    "including by its field",
+];
+
+/// A gather with another in it: the field read by a filter or the order of the
+/// inner one, or by what the two are matched on, on either side.
+fn included(tag: Uuid, shapes: &mut Vec<Shape>) {
+    let hidden = "fields.digest_frequency";
+    let content = json!({ "base_table": "item" });
+    for kinds in kinds() {
+        let listing = json!({ "base_table": "item", "kinds": kinds });
+        let mut add = |place, outer: &Value, inner: Value, on: (&str, &str), singular: bool| {
+            let by_id = json!([{ "field": "id", "direction": "asc" }]);
+            let mut definition = outer.clone();
+            definition["sorts"] = by_id.clone();
+            definition["includes"] = json!({ "within": { "definition": inner,
+                "parent_field": on.0, "child_field": on.1, "singular": singular } });
+            // And one level further in.
+            let mut deeper = content.clone();
+            deeper["sorts"] = by_id;
+            deeper["includes"] = json!({ "outer": { "definition": definition,
+                "parent_field": "author_id", "child_field": "author_id" } });
+            for definition in [definition, deeper] {
+                shapes.push(Shape {
+                    place,
+                    group: format!("{place}, one alone: {singular}"),
+                    label: definition.to_string(),
+                    definition,
+                    exposed: json!({}),
+                    args: vec![],
+                    may_fail: false,
+                    reaches: None,
+                });
+            }
+        };
+        for singular in [false, true] {
+            for read in [
+                json!({ "field": hidden, "operator": "equals", "value": "aaa" }),
+                json!({ "field": "language", "operator": "has_tag", "value": tag }),
+            ] {
+                let mut inner = listing.clone();
+                inner["filters"] = json!([read]);
+                let by = ("author_id", "author_id");
+                add(INCLUDED[0], &content, inner, by, singular);
+            }
+            for direction in ["asc", "desc"] {
+                let mut inner = listing.clone();
+                inner["sorts"] = json!([{ "field": hidden, "direction": direction }]);
+                add(
+                    INCLUDED[1],
+                    &content,
+                    inner,
+                    ("stage_id", "stage_id"),
+                    singular,
+                );
+            }
+            let by = ("title", hidden);
+            add(INCLUDED[2], &content, listing.clone(), by, singular);
+            let by = (hidden, "title");
+            add(INCLUDED[3], &listing, content.clone(), by, singular);
+        }
+    }
+}
+
+/// A filter that a plugin ranks the items for. No test has the service that turns
+/// its words into a vector, so none ranks an item here: it is refused, or lists
+/// nothing, and says no more of a field it names.
+fn ranked(_: Uuid, shapes: &mut Vec<Shape>) {
+    for kinds in kinds() {
+        for operator in [
+            json!("semantic_similarity"),
+            json!({ "ranked": "trovato_semantic" }),
+        ] {
+            for field in [
+                "fields.digest_frequency",
+                "digest_frequency",
+                "fields",
+                "id",
+            ] {
+                let filter = json!({ "field": field, "operator": operator, "value": "aaa" });
+                let base = json!({ "base_table": "item", "kinds": kinds });
+                let mut fixed = base.clone();
+                fixed["filters"] = json!([filter]);
+                let mut asked = base.clone();
+                asked["filters"] = json!([{ "field": field, "operator": operator,
+                    "value": null, "exposed": true }]);
+                let mut grouped = base.clone();
+                grouped["filter_groups"] = json!([{ "conjunction": "or", "filters": [filter,
+                    { "field": "title", "operator": "equals", "value": "First" }] }]);
+                let mut conditioned = base.clone();
+                conditioned["relationships"] = json!([{ "name": "p", "target_table": "item",
+                    "local_field": "author_id", "foreign_field": "author_id",
+                    "conditions": [filter] }]);
+                let mut inner = json!({ "base_table": "item" });
+                inner["includes"] = json!({ "within": { "definition": fixed,
+                    "parent_field": "author_id", "child_field": "author_id" } });
+                for (place, definition, exposed) in [
+                    ("fixed", fixed, json!({})),
+                    ("exposed", asked, json!({ field: "aaa" })),
+                    ("grouped", grouped, json!({})),
+                    ("condition", conditioned, json!({})),
+                    ("included", inner, json!({})),
+                ] {
+                    shapes.push(Shape {
+                        place: "ranked",
+                        group: format!("ranked by {operator}, {place}"),
+                        label: definition.to_string(),
+                        definition,
+                        exposed,
+                        args: vec![],
+                        may_fail: true,
+                        reaches: None,
+                    });
                 }
             }
         }
@@ -388,8 +576,8 @@ async fn answers(
     let mut all = Vec::new();
     for shape in shapes {
         let read = answer(app, shape, reader).await;
-        // No relationship reaches a profile, for anybody.
-        let control = if shape.place == "relationship" {
+        // No relationship reaches a profile, for anybody: see `seen_to_read`.
+        let control = if shape.reaches.is_some() {
             None
         } else {
             answer(app, shape, manager).await.ok()
@@ -477,8 +665,9 @@ async fn site(app: &TestApp, prefix: &str) -> (Uuid, Uuid) {
 }
 
 /// A site with two people, a page by each, their profiles and a translation of
-/// each: the site, and the profile and translation whose fields change.
-async fn world(app: &TestApp, prefix: &str) -> (Uuid, Vec<Uuid>) {
+/// each: the site, the profile and translation whose
+/// fields change, and the page of the same person with its translation.
+async fn world(app: &TestApp, prefix: &str) -> (Uuid, Vec<Uuid>, Vec<Uuid>) {
     let (tenant, one) = site(app, prefix).await;
     let two = Uuid::now_v7();
     sqlx::query(
@@ -495,13 +684,14 @@ async fn world(app: &TestApp, prefix: &str) -> (Uuid, Vec<Uuid>) {
         .execute(&app.db)
         .await
         .unwrap();
-    let mut changing = Vec::new();
+    let (mut changing, mut pages) = (Vec::new(), Vec::new());
     for (account, title) in [(one, "First"), (two, "Second")] {
+        let page = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id) \
              VALUES ($1, 'page', $2, $3, 1, 1, 1, $4)",
         )
-        .bind(Uuid::now_v7())
+        .bind(page)
         .bind(title)
         .bind(account)
         .bind(tenant)
@@ -517,11 +707,51 @@ async fn world(app: &TestApp, prefix: &str) -> (Uuid, Vec<Uuid>) {
         let fields = json!({ "digest_frequency": "mmm", "deep": { "er": "mmm" } });
         let words = common::translate(&app.db, profile, "it", "Profilo", fields.clone()).await;
         hide(&app.db, &[profile, words], &fields).await;
+        let said = common::translate(&app.db, page, "it", title, fields.clone()).await;
         if account == one {
             changing = vec![profile, words];
+            pages = vec![page, said];
         }
     }
-    (tenant, changing)
+    (tenant, changing, pages)
+}
+
+/// That the shapes that reach another item do read its fields, though it is never
+/// a profile: each way there is among `shapes` gives `viewer` another answer once
+/// the fields of a page they may read, and of its translation, are others.
+async fn seen_to_read(
+    app: &TestApp,
+    shapes: &[Shape],
+    pages: &[Uuid],
+    states: &[Value],
+    viewer: &UserContext,
+) {
+    // Listings of content under a plain name, and of records.
+    let asked: Vec<&Shape> = shapes
+        .iter()
+        .filter(|s| s.reaches.is_some() && s.group.ends_with(" as p"))
+        .filter(|s| s.definition["kinds"].as_array().is_none_or(Vec::is_empty))
+        .collect();
+    let mut given = Vec::new();
+    for state in &states[..2] {
+        hide(&app.db, pages, state).await;
+        let mut answers = Vec::new();
+        for shape in &asked {
+            answers.push(answer(app, shape, viewer).await.ok());
+        }
+        given.push(answers);
+    }
+    let mut ways: BTreeMap<&str, bool> = BTreeMap::new();
+    for (i, shape) in asked.iter().enumerate() {
+        let way = shape.reaches.as_deref().unwrap();
+        // Neither of these is a field.
+        if way.ends_with("comment_count") || way.ends_with("last_activity") {
+            continue;
+        }
+        *ways.entry(way).or_default() |= given[0][i].is_some() && given[0][i] != given[1][i];
+    }
+    let blind: Vec<_> = ways.iter().filter(|(_, read)| !**read).collect();
+    assert!(blind.is_empty(), "no shape reads a field here: {blind:?}");
 }
 
 async fn hide(db: &PgPool, items: &[Uuid], fields: &Value) {
@@ -557,6 +787,21 @@ fn no_order_or_option_of_a_gather_says_what_a_hidden_field_holds() {
 }
 
 #[test]
+fn no_gather_within_a_gather_says_what_a_hidden_field_holds() {
+    say_nothing(included, &INCLUDED);
+}
+
+#[test]
+fn no_ranked_filter_says_what_a_hidden_field_holds() {
+    say_nothing(ranked, &[]);
+}
+
+#[test]
+fn no_gather_of_records_says_what_a_hidden_field_holds() {
+    say_nothing(recorded, &[]);
+}
+
+#[test]
 fn no_join_of_a_gather_says_what_a_hidden_field_holds() {
     let made = |tag, shapes: &mut Vec<Shape>| {
         related(tag, shapes);
@@ -580,7 +825,7 @@ fn no_existence_a_gather_asks_for_says_what_a_hidden_field_holds() {
 fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str]) {
     run_test(async move {
         let app = shared_app().await;
-        let (tenant, changing) = world(app, "bg11p14s").await;
+        let (tenant, changing, pages) = world(app, "bg11p14s").await;
         let (tag, other) = (Uuid::now_v7(), Uuid::now_v7());
         // Before and after the other person's in every order, and none.
         let states = [
@@ -590,6 +835,37 @@ fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str])
                 "language": [other], "title": [other], "type": [other] }),
             json!({}),
         ];
+        for sql in [
+            "INSERT INTO category (id, label, hierarchy, tenant_id) VALUES ($1, 'Shapes', 0, $2)",
+            "INSERT INTO category_tag (id, category_id, label, weight, created, changed, \
+             tenant_id) VALUES (gen_random_uuid(), $1, 'One', 0, 1, 1, $2)",
+        ] {
+            sqlx::query(sql)
+                .bind(category_of(tag))
+                .bind(tenant)
+                .execute(&app.db)
+                .await
+                .unwrap();
+        }
+        let (db, category) = (app.db.clone(), category_of(tag));
+        defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM category WHERE id = $1")
+                .bind(category)
+                .execute(&db)
+                .await;
+        });
+        // What the first of them would be matched with, by its title or its fields.
+        sqlx::query(
+            "INSERT INTO item (id, type, title, author_id, status, created, changed, tenant_id, \
+             fields) SELECT $1, type, 'aaa', author_id, 1, 1, 1, tenant_id, $3 \
+             FROM item WHERE id = $2",
+        )
+        .bind(Uuid::now_v7())
+        .bind(pages[0])
+        .bind(&states[0])
+        .execute(&app.db)
+        .await
+        .unwrap();
         let viewer = |more: &[&str]| {
             let mut held = vec!["access content", "access user profiles"];
             held.extend(more);
@@ -693,5 +969,7 @@ fn say_nothing(make: fn(Uuid, &mut Vec<Shape>), places: &'static [&'static str])
             assert!(differ, "{operator}: no shape reads a field");
         }
         assert_ne!(managed_offers[0], managed_offers[1], "the options");
+        let seen = seen_to_read(app, &shapes, &pages, &states, &manager);
+        on(tenant, seen).await;
     });
 }
