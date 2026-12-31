@@ -132,11 +132,11 @@ pub const VISIBILITY: &str = "visibility";
 
 /// Who is shown a field of somebody else's profile, of those who may read the profile
 /// at all: the field's [`VISIBILITY`] setting. The person it is of and who administers
-/// accounts see every field ([`shows_fields_to`]).
+/// accounts see every field (`shows_fields_to`).
 ///
 /// This is the one place that decides it. Every read asks for a field through
 /// `ItemService::field_access_decisions_on`, and a gather chooses and orders its rows by
-/// a field only where [`shown_fields`] lets it, both by this.
+/// a field only where `shown_fields` lets it, both by this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
     /// Everybody who may read the profile.
