@@ -21,13 +21,19 @@
 //! hands the account's posts to somebody else. A trigger does the same for any
 //! other statement that deletes the account.
 //!
-//! # The account before the profile
+//! # The site, the account, the profile
 //!
-//! Whoever writes both the account and its profile holds the account's row first:
-//! its deletion, a site that takes it over, the trigger on its site. So a save of
-//! a profile, or of a translation of one, holds the account before the profile
-//! too (`hold_accounts`), though it only refers to it; a save of any other item
-//! asks for nothing more.
+//! A deletion of an account, a site that takes one over and the trigger on its site
+//! hold the account's row and then its profile, and a deletion of a site holds the
+//! site before both. So a save of a profile, or of a translation of one, holds the
+//! site and the account before the profile too (`hold_accounts`), though it only
+//! refers to them; a save of any other item asks for nothing more. Not every writer
+//! keeps to this order: a vote and `trovato domain rewrite-links` lock an item
+//! before an account.
+//!
+//! That wait has a limit (`HOLD_WAIT`). A deletion tells the plugins while it holds
+//! the account, and one that saves the profile then would wait for the deletion,
+//! which waits for the plugin: the save is refused instead (`AccountHeld`).
 //!
 //! # Not content
 //!
@@ -307,35 +313,75 @@ pub(crate) async fn delete_of(conn: &mut PgConnection, account: Uuid) -> Result<
     Ok(())
 }
 
-/// Hold the account of a profile, and the `writer`'s, before the profile's row is
-/// locked: a version refers to both. Whoever ends an account where it is (its
-/// deletion, a site that takes it over) holds the account and then its profile, so
-/// a write that took them the other way round could wait for it while it waits.
+/// How long a save of a profile waits for what [`hold_accounts`] holds.
+const HOLD_WAIT: &str = "5s";
+
+/// A save of a profile gave up waiting for its account, or found it on another
+/// site: somebody is changing or deleting it. Nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountHeld;
+
+impl std::fmt::Display for AccountHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the profile's account is being changed or deleted; try again")
+    }
+}
+
+impl std::error::Error for AccountHeld {}
+
+/// Hold the account of a profile and the `writer`'s, and before them their sites,
+/// ahead of the profile's row: a version refers to all of them. Whoever ends an
+/// account or a site where it is takes them in that order, so a write that took
+/// them the other way round could wait for it while it waits.
 ///
 /// # Errors
 ///
-/// A failed statement.
+/// [`AccountHeld`] when it waits longer than [`HOLD_WAIT`], or an account moves to
+/// another site meanwhile; a failed statement. The caller rolls back.
 pub(crate) async fn hold_accounts(
     conn: &mut PgConnection,
     account: Uuid,
     writer: Uuid,
 ) -> Result<()> {
-    sqlx::query("SELECT 1 FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE")
-        .bind([account, writer])
-        .execute(conn)
+    let told = |e: sqlx::Error| match e.as_database_error().and_then(|d| d.code()) {
+        // lock_not_available
+        Some(code) if code == "55P03" => anyhow::Error::from(AccountHeld),
+        _ => anyhow::Error::from(e).context("failed to hold the profile's account"),
+    };
+    let accounts = [account, writer];
+    let (before, _): (String, String) = sqlx::query_as(
+        "SELECT b.was, set_config('lock_timeout', $1, true) \
+         FROM (SELECT current_setting('lock_timeout') AS was OFFSET 0) b",
+    )
+    .bind(HOLD_WAIT)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(told)?;
+    let sites: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM tenant WHERE id IN (SELECT tenant_id FROM users WHERE id = ANY($1)) \
+         ORDER BY id FOR KEY SHARE",
+    )
+    .bind(accounts)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(told)?;
+    let on: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT tenant_id FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+    )
+    .bind(accounts)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(told)?;
+    if on.iter().any(|site| !sites.contains(site)) {
+        return Err(AccountHeld.into());
+    }
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(before)
+        .execute(&mut *conn)
         .await
-        .context("failed to hold the profile's account")?;
+        .map_err(told)?;
     Ok(())
 }
-
-/// [`hold_accounts`] within the statement that locks the item `$1`, for a write
-/// by `$2` that does not know whether the item is a profile: a CTE named
-/// `accounts`, which that statement must read in its `WHERE`, so that it is done
-/// before the row is locked. It holds nothing of any other item.
-pub(crate) const HOLD_ACCOUNTS_CTE: &str = "accounts AS (SELECT u.id FROM users u \
-     WHERE u.id IN (SELECT a.id FROM item p, unnest(ARRAY[p.author_id, $2::uuid]) a(id) \
-                    WHERE p.id = $1 AND p.kind = 4) \
-     ORDER BY u.id FOR KEY SHARE OF u)";
 
 /// Whether `item` is `viewer`'s own profile.
 pub(crate) fn is_own(item: &Item, viewer: &UserContext) -> bool {

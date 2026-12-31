@@ -174,6 +174,7 @@ fn write_error_code(e: &anyhow::Error) -> i32 {
     }
     if e.downcast_ref::<crate::models::item::RevisionChanged>()
         .is_some()
+        || e.is::<crate::content::profile_kind::AccountHeld>()
     {
         return host_errors::ERR_ITEM_CHANGED;
     }

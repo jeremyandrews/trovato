@@ -2030,28 +2030,48 @@ async fn until<T>(what: &str, mut asked: impl AsyncFnMut() -> Option<T>) -> T {
     }
 }
 
-/// The session that waits for a lock one of `holders` has, and is none of them:
-/// the one of `run`. `None` when `run` ended without.
-async fn waiter<T>(db: &PgPool, run: &tokio::task::JoinHandle<T>, holders: &[i32]) -> Option<i32> {
-    until("a session waiting for the lock", async || {
+/// The session that waits for a lock one of `holders` has, in a statement that
+/// says `says`: the one of `run`, not any other on a shared database. `None` when
+/// `run` ended without.
+async fn waiter<T>(
+    db: &PgPool,
+    run: &tokio::task::JoinHandle<T>,
+    holders: &[i32],
+    says: &str,
+) -> Option<i32> {
+    until(&format!("a wait for the lock by `{says}`"), async || {
         let ended = run.is_finished();
+        // As who signed in: the role a session takes sees no other's statement.
+        let mut asking = db.begin().await.unwrap();
+        sqlx::raw_sql("SET LOCAL ROLE NONE")
+            .execute(&mut *asking)
+            .await
+            .unwrap();
         let found: Option<i32> = sqlx::query_scalar(
             "SELECT pid FROM pg_stat_activity WHERE datname = current_database() \
-             AND pid <> ALL($1) AND pg_blocking_pids(pid) && $1 LIMIT 1",
+             AND pid <> ALL($1) AND pg_blocking_pids(pid) && $1 \
+             AND position($2 IN query) > 0 LIMIT 1",
         )
         .bind(holders)
-        .fetch_optional(db)
+        .bind(says)
+        .fetch_optional(&mut *asking)
         .await
         .unwrap();
+        asking.rollback().await.unwrap();
         found.map(Some).or(ended.then_some(None))
     })
     .await
 }
 
-/// Until `run` waits for a lock `holder` has: whether it does. `false` when it
-/// ended without.
-async fn waits_for<T>(db: &PgPool, run: &tokio::task::JoinHandle<T>, holder: i32) -> bool {
-    waiter(db, run, &[holder]).await.is_some()
+/// Until `run` waits for a lock `holder` has, in a statement that says `says`:
+/// whether it does. `false` when it ended without.
+async fn waits_for<T>(
+    db: &PgPool,
+    run: &tokio::task::JoinHandle<T>,
+    holder: i32,
+    says: &str,
+) -> bool {
+    waiter(db, run, &[holder], says).await.is_some()
 }
 
 /// A database of its own with a second site and, as the previous release writes
@@ -2108,7 +2128,8 @@ fn a_profile_made_while_its_account_moves_is_on_the_accounts_site() {
                     async move { sqlx::query(MOVE).bind(id).bind(site).execute(&second).await },
                 )
             };
-            let waited = waits_for(pool, &run, holder).await;
+            let says = if moves_first { HEAL } else { MOVE };
+            let waited = waits_for(pool, &run, holder, says).await;
             first.commit().await.unwrap();
             run.await.unwrap().expect("the second one");
             assert_eq!(
@@ -2164,7 +2185,7 @@ fn a_profile_made_while_its_account_or_site_goes_goes_too() {
                 tokio::spawn(async move { sqlx::query(sql).bind(key).execute(&second).await })
             };
             assert!(
-                waits_for(pool, &run, holder).await,
+                waits_for(pool, &run, holder, if goes_first { HEAL } else { sql }).await,
                 "{sql}, first: {goes_first}"
             );
             first.commit().await.unwrap();
@@ -2199,7 +2220,7 @@ fn the_backfill_waits_holding_nothing() {
                 .await
         });
         assert!(
-            waits_for(pool, &run, holder).await,
+            waits_for(pool, &run, holder, "profiles_for_accounts").await,
             "it waits for the account"
         );
         // The accounts on both sides of it: refused at once if they are held.
@@ -2500,7 +2521,7 @@ fn a_language_that_cannot_go_leaves_the_profiles_alone() {
             tokio::spawn(
                 async move { trovato_kernel::models::Language::delete(&deleting, "xx").await },
             );
-        let waited = waits_for(pool, &run, holder).await;
+        let waited = waits_for(pool, &run, holder, "item").await;
         other.rollback().await.unwrap();
         let error = run.await.unwrap().expect_err("a page is written in it");
         assert!(error.to_string().contains("1 item(s)"), "{error:#}");
@@ -2651,7 +2672,7 @@ fn a_tests_administrator_is_not_removed_while_an_account_is_deleted() {
             .unwrap();
         let pool = db.pool().clone();
         let run = tokio::spawn(async move { common::remove_account(&pool, "nobody").await });
-        let waited = waits_for(db.pool(), &run, holder).await;
+        let waited = waits_for(db.pool(), &run, holder, "pg_advisory_xact_lock").await;
         guard.commit().await.unwrap();
         run.await.unwrap().unwrap();
         assert!(waited, "removed beside a deletion under way");
@@ -2701,7 +2722,7 @@ fn a_site_that_loses_its_role_meanwhile_stops_no_group_type() {
             trovato_kernel::services::site_templates::give_item_types(&pool, &["club".to_string()])
                 .await
         });
-        assert!(waits_for(db.pool(), &run, holder).await);
+        assert!(waits_for(db.pool(), &run, holder, "role_permissions").await);
         removal.commit().await.unwrap();
         assert_eq!(run.await.unwrap().expect("the sites' types"), 1);
     });
@@ -2772,6 +2793,11 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
             })
         })
     };
+    // What either waits for the profile in.
+    let ends = match goes {
+        Goes::Adopted => "UPDATE users",
+        Goes::Deleted => "FROM item",
+    };
     let mut gate = app.db.begin().await.unwrap();
     let held = backend(&mut gate).await;
     sqlx::query("SELECT 1 FROM item WHERE id = $1 FOR UPDATE")
@@ -2781,16 +2807,20 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
         .unwrap();
     let (write, gone) = if write_first {
         let write = writing();
-        let first = waiter(&app.db, &write, &[held]).await.expect("it waits");
+        let first = waiter(&app.db, &write, &[held], "FROM item")
+            .await
+            .expect("it waits");
         let gone = going();
-        let second = waiter(&app.db, &gone, &[held, first]).await;
+        let second = waiter(&app.db, &gone, &[held, first], "users").await;
         assert!(second.is_some(), "{what}: the second waits too");
         (write, gone)
     } else {
         let gone = going();
-        let first = waiter(&app.db, &gone, &[held]).await.expect("it waits");
+        let first = waiter(&app.db, &gone, &[held], ends)
+            .await
+            .expect("it waits");
         let write = writing();
-        let second = waiter(&app.db, &write, &[held, first]).await;
+        let second = waiter(&app.db, &write, &[held, first], "users").await;
         assert!(second.is_some(), "{what}: the second waits too");
         (write, gone)
     };
@@ -2829,6 +2859,197 @@ async fn a_write_beside(writes: Writes, goes: Goes, write_first: bool) {
         let weekly = digest.as_deref() == Some("weekly");
         assert_eq!(weekly, write.is_ok(), "{what}: {digest:?}");
     }
+}
+
+/// An app on a database of its own, with a site whose owner has a profile: the
+/// site, the owner and the profile.
+async fn a_sites_profile(
+    prefix: &str,
+) -> (trovato_test_utils::ScratchDb, &'static TestApp, [Uuid; 3]) {
+    let own = common::migrated_db::migrated_scratch_db(prefix).await;
+    let app = TestApp::with_config(|config| config.database_url = own.url()).await;
+    let made = tenant_service::create_site_with_new_owner(
+        &app.db,
+        "Second",
+        "second",
+        "owner",
+        "owner@example.com",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("make a site");
+    let profile = one_profile(&app.db, made.owner_id, "the owner").await;
+    (
+        own,
+        Box::leak(Box::new(app)),
+        [made.tenant.id, made.owner_id, profile],
+    )
+}
+
+/// The owner's save of the profile, or of a translation of it, on its site.
+fn saving(
+    app: &'static TestApp,
+    [site, id, profile]: [Uuid; 3],
+    translates: bool,
+) -> tokio::task::JoinHandle<anyhow::Result<bool>> {
+    tokio::spawn(async move {
+        let items = app.state.items();
+        if translates {
+            let by = UserContext::administrator(id, Vec::new());
+            let made = on(
+                site,
+                items.save_translation(profile, "it", "P", &json!({}), &by),
+            )
+            .await;
+            return made.map(|_| true);
+        }
+        let words = change(json!({ "digest_frequency": "weekly" }));
+        let saved = on(site, items.update(profile, words, &owner(id))).await;
+        saved.map(|item| item.is_some())
+    })
+}
+
+/// A plugin told of a deletion in progress may save the profile of who leaves,
+/// and the deletion waits for the plugin: a wait the database knows nothing of.
+/// The save gives up with a refusal, and the deletion goes on.
+#[test]
+fn a_save_the_accounts_deletion_waits_for_is_refused() {
+    run_test(async {
+        let (_own, app, of) = a_sites_profile("bg11p14_tap").await;
+        let [_, id, profile] = of;
+        // As `delete_account` has it while it tells the plugins.
+        let mut deletion = app.db.begin().await.unwrap();
+        sqlx::query("SELECT service_kind FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *deletion)
+            .await
+            .unwrap();
+        for translates in [false, true] {
+            let save = saving(app, of, translates);
+            until("the end of the save", async || {
+                save.is_finished().then_some(())
+            })
+            .await;
+            let error = save.await.unwrap().expect_err("the account is held");
+            let told = format!("{error:#}");
+            assert!(
+                told.contains("account is being changed or deleted"),
+                "translates: {translates}: {told}"
+            );
+        }
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&mut *deletion)
+            .await
+            .expect("the deletion goes on");
+        deletion.commit().await.unwrap();
+        nothing_left(&app.db, id, profile).await;
+    });
+}
+
+/// The limit is for the account alone: what a save waits for after it, it waits
+/// for as every save does.
+#[test]
+fn a_profile_save_waits_for_the_rest_as_any_save_does() {
+    run_test(async {
+        let (_own, app, of) = a_sites_profile("bg11p14_put").await;
+        sqlx::raw_sql(
+            "CREATE TABLE limits (said TEXT); \
+             CREATE FUNCTION tell_limit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO limits VALUES (current_setting('lock_timeout')); RETURN NEW; END $$; \
+             CREATE TRIGGER tells_limit BEFORE INSERT ON item_revision \
+             FOR EACH ROW EXECUTE FUNCTION tell_limit()",
+        )
+        .execute(&app.db)
+        .await
+        .unwrap();
+        for translates in [false, true] {
+            assert!(saving(app, of, translates).await.unwrap().expect("a save"));
+        }
+        let usual: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        let limits: Vec<String> = sqlx::query_scalar("SELECT DISTINCT said FROM limits")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(limits, [usual]);
+    });
+}
+
+/// A profile saved while the row of its site is deleted, which takes the site,
+/// then its items, then its accounts: before the save begins, between what it
+/// holds first and the profile, and between the profile and its new version. The
+/// two wait for each other, and nothing of the site is left.
+#[test]
+fn a_profile_save_and_the_deletion_of_its_site_wait_for_each_other() {
+    run_test(async {
+        for translates in [false, true] {
+            for (nth, stops) in [
+                "SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE",
+                "SELECT 1 FROM item WHERE author_id = $1 FOR UPDATE",
+                "LOCK TABLE item_revision IN SHARE MODE",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (_own, app, of) = a_sites_profile("bg11p14_site").await;
+                let what = format!("translates: {translates}, {stops}");
+                let [site, id, _] = of;
+                let mut gate = app.db.begin().await.unwrap();
+                let held = backend(&mut gate).await;
+                let stop = sqlx::query(stops);
+                let stop = if stops.contains("$1") {
+                    stop.bind(id)
+                } else {
+                    stop
+                };
+                stop.execute(&mut *gate).await.unwrap();
+                let deleting = || {
+                    tokio::spawn(async move {
+                        sqlx::query("DELETE FROM tenant WHERE id = $1")
+                            .bind(site)
+                            .execute(&app.db)
+                            .await
+                    })
+                };
+                let gone_says = "DELETE FROM tenant";
+                let (save, gone) = if nth == 0 {
+                    // The profile is deleted, and the account waited for.
+                    let gone = deleting();
+                    let first = waiter(&app.db, &gone, &[held], gone_says).await;
+                    let first = first.expect("the deletion waits");
+                    let save = saving(app, of, translates);
+                    let second = waiter(&app.db, &save, &[first], "").await;
+                    assert!(second.is_some(), "{what}: the save waits");
+                    (save, gone)
+                } else {
+                    let save = saving(app, of, translates);
+                    let first = waiter(&app.db, &save, &[held], "item").await;
+                    let first = first.expect("the save waits");
+                    let gone = deleting();
+                    let second = waiter(&app.db, &gone, &[held, first], gone_says).await;
+                    assert!(second.is_some(), "{what}: the deletion waits");
+                    (save, gone)
+                };
+                gate.rollback().await.unwrap();
+                let (save, gone) = (save.await.unwrap(), gone.await.unwrap());
+                gone.unwrap_or_else(|e| panic!("{what}: the site: {e:#}"));
+                match save {
+                    Ok(saved) => assert_eq!(saved, nth > 0, "{what}"),
+                    // Of a profile that is gone there is nothing to translate.
+                    Err(e) => {
+                        let told = format!("{e:#}");
+                        assert!(nth == 0 && !told.contains("deadlock"), "{what}: {told}");
+                    }
+                }
+                assert!(profiles(&app.db, id).await.is_empty(), "{what}");
+            }
+        }
+    });
 }
 
 /// A profile saved while a site takes its account over, by its owner and by who
@@ -2938,7 +3159,7 @@ fn a_site_that_takes_an_account_over_does_not_deadlock_with_its_change() {
         let run = tokio::spawn(async move {
             tenant_service::create_site(&second, "Taker", "taker", id, None, None, None).await
         });
-        assert!(waits_for(pool, &run, holder).await, "it waits");
+        assert!(waits_for(pool, &run, holder, "users").await, "it waits");
         sqlx::query("UPDATE users SET access = now() WHERE id = $1")
             .bind(id)
             .execute(&mut *first)

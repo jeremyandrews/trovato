@@ -3287,17 +3287,35 @@ impl ItemService {
             fields: serde_json::Value,
             current_revision_id: Option<Uuid>,
         }
-        // Of a profile, its account and the writer's first, as a save of one does.
-        let held: Option<Held> = sqlx::query_as(AssertSqlSafe(format!(
-            "WITH {} SELECT language, kind, type, title, fields, current_revision_id FROM item \
-             WHERE id = $1 AND (SELECT count(*) FROM accounts) >= 0 FOR NO KEY UPDATE",
-            super::profile_kind::HOLD_ACCOUNTS_CTE
-        )))
-        .bind(write.item_id)
-        .bind(write.author)
-        .fetch_optional(&mut *conn)
-        .await
-        .context("failed to hold the translated item")?;
+        let hold = |profiles: bool| {
+            sqlx::query_as::<_, Held>(
+                "SELECT language, kind, type, title, fields, current_revision_id FROM item \
+                 WHERE id = $1 AND (kind <> 4 OR $2) FOR NO KEY UPDATE",
+            )
+            .bind(write.item_id)
+            .bind(profiles)
+        };
+        let mut held = hold(false)
+            .fetch_optional(&mut *conn)
+            .await
+            .context("failed to hold the translated item")?;
+        if held.is_none() {
+            // Of a profile, its account and the writer's first, as a save of one does.
+            let account: Option<Uuid> =
+                sqlx::query_scalar("SELECT author_id FROM item WHERE id = $1 AND kind = 4")
+                    .bind(write.item_id)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .context("failed to read whose profile is translated")?;
+            if let Some(account) = account {
+                super::profile_kind::hold_accounts(conn, account, write.author.unwrap_or(account))
+                    .await?;
+                held = hold(true)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .context("failed to hold the translated profile")?;
+            }
+        }
         let stored =
             translation_drafts::read_in_work(conn, write.item_id, write.language, true).await?;
         let nothing = TranslationWritten {
