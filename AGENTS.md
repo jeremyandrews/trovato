@@ -25,6 +25,8 @@ CI, so trust them over your memory of the API.
 - `templates/` and `static/`: Tera templates and assets.
 - `docs/`: everything else; `docs/design/` holds the design records.
 - `changelog.d/`: one changelog fragment per pull request.
+- `upgrading.d/`: one file per upgrade note, until a release folds them into
+  `UPGRADING.md`.
 - `scripts/`: the local gate and the CI scripts.
 
 ## Commands
@@ -127,7 +129,8 @@ never a hand merge. The detail is in
 | `crates/kernel/tests/fixtures/stock_gather_sql.txt` | generated | Take `main`'s, then `UPDATE_GOLDEN=1 cargo test -p trovato-kernel --test gather_stock_sql_test`. |
 | `Cargo.lock` | generated | Take `main`'s, then `cargo update --workspace`. |
 | `.config/slow-tests.txt`, `.config/ci-budgets.txt` | append only | Keep both sides' lines; in `.config/ci-budgets.txt` `main`'s newest `suite` line stays last, and no number is raised ([rule](#hard-rules)). |
-| `UPGRADING.md` | hand written | Keep both entries, yours first: the newest is at the top. |
+| `upgrading.d/` | append only | Cannot conflict: a new upgrade note is a file of its own ([rule](CONTRIBUTING.md#upgrade-notes)). |
+| `UPGRADING.md` | hand written | Move your branch's own entry to a note in `upgrading.d/`, then take `main`'s ([rule](CONTRIBUTING.md#when-you-merge-main)). |
 | `docs/admin/inventory.md` | hand written | Keep both sides' rows, then `cargo test -p trovato-kernel --lib admin_design_tests`. |
 | `docs/cli-reference.md`, `crates/kernel/src/main.rs`, `crates/kernel/src/state.rs`, `crates/kernel/tests/tenant_isolation_test.rs` | hand written | Keep both sides: each pull request adds its own command, field or rows. Then `cargo build`. |
 | `crates/kernel/src/tenant_scope/inventory.rs` | hand written | Keep both sides' entries, sorted by name, then `cargo test -p trovato-kernel --lib inventory`. |
@@ -147,6 +150,9 @@ changes a bot owned file by hand (`crates/ci-tools/src/shared_files.rs`).
 - Every pull request adds one fragment under `changelog.d/`, never an edit to
   `CHANGELOG.md`, and writes `none` in it when no entry is needed
   ([CONTRIBUTING.md](CONTRIBUTING.md#changelog-entries)).
+- A change that an operator has to know about before upgrading adds a note under
+  `upgrading.d/`, never an entry in `UPGRADING.md`
+  ([CONTRIBUTING.md](CONTRIBUTING.md#upgrade-notes)).
 - A test owns whatever it creates and removes it, registering cleanup with
   `common::defer_cleanup` where it creates the thing, because the suite runs
   twice against one database ([CONTRIBUTING.md](CONTRIBUTING.md#the-local-gate-is-stronger-than-ci)).

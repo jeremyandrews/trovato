@@ -11,6 +11,11 @@ be rolled back by image: stop every server, run `trovato migrate`, then start
 the new release. From 1.0.0 on there is no such release and no downtime path;
 see [no downtime from 1.0.0](#from-100-every-change-is-staged).
 
+A build of `main` has changes that are not released yet. Their notes are in
+[upgrading.d/](../../upgrading.d/), one file each. Read those as well, oldest
+first by the time in the name, wherever this page says to read the release's
+`UPGRADING.md` entry.
+
 ## On one server: nothing changes
 
 With the default settings (`MIGRATE_ON_START` unset, or `true`):
@@ -76,7 +81,7 @@ a migration Job, the Deployment (`MIGRATE_ON_START=false`, liveness on
    If it fails, read `kubectl logs job/trovato-migrate-0.107.1`. A failed
    migration rolls back its own transaction and the old pods are unaffected.
    The exception is a concurrent index build (a `-- no-transaction`
-   migration): if it fails it leaves an INVALID index, and every retry fails
+   migration, the kernel's or a plugin's): if it fails it leaves an INVALID index, and every retry fails
    with "already exists" until you run `DROP INDEX CONCURRENTLY <name>;`
    (the name is in the error); then rerun the Job.
    A statement that cannot get its table lock within one second is cancelled

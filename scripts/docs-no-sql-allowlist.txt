@@ -3,6 +3,7 @@
 #
 #   <path> | <text the line contains> | <why it stays>
 #
+# An entry for UPGRADING.md also covers the notes in upgrading.d/.
 # Every entry must still match a line, so a fixed doc takes its entry with it.
 # The text is a fixed substring and allows any flagged line in that file that
 # contains it, so keep it specific to the one line it is for.
@@ -20,6 +21,7 @@ UPGRADING.md | ALTER TABLE item DROP COLUMN teaser; | Same migration contract ex
 UPGRADING.md | a plain or unique `CREATE INDEX` on a table | Same migration contract: names what a kernel migration may do, not an instruction to run
 UPGRADING.md | `DROP INDEX CONCURRENTLY`, like a concurrent build | Same migration contract
 UPGRADING.md | the fix is `DROP INDEX CONCURRENTLY <name>;` by hand | Recovery from a kernel migration's failed concurrent index build, not a setting; there is no trovato command for it yet (audit G6)
+docs/plugin-development.md | whose only statement is `CREATE INDEX CONCURRENTLY <name> ON ...` | Says what a file of a plugin's own migrations holds, not an instruction to run it
 docs/cli-reference.md | that a `CREATE INDEX CONCURRENTLY` | Says why a command waits: names what a kernel migration runs, not an instruction
 docs/deployment/upgrades.md | until you run `DROP INDEX CONCURRENTLY <name>;` | Same failed index build recovery as UPGRADING.md (audit G6)
 docs/alignment/intentional-divergences.md | add fields without ALTER TABLE | Prose about the storage design; names SQL to say Trovato avoids it

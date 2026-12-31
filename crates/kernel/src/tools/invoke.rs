@@ -288,9 +288,13 @@ async fn invoke_in_origin_boxed(
             credential_kind: principal.credential.kind().to_string(),
             oauth_client_id: principal.credential.oauth_client_id().map(str::to_string),
             // Without a schema nothing can be told sensitive: store no input.
-            input: tool.map_or_else(
-                || serde_json::json!({}),
-                |t| audit::redact(t.input_schema_ref(), &input),
+            input: audit::Input::new(
+                tool.map(|t| t.input_schema_ref()),
+                tool.map_or_else(
+                    || serde_json::json!({}),
+                    |t| audit::redact(t.input_schema_ref(), &input),
+                ),
+                principal.user_id,
             ),
             outcome: outcome.to_string(),
             proposal_id,
@@ -577,7 +581,11 @@ async fn propose<'r>(
             id,
             tool: tool.name(),
             input,
-            audit_input: audit::redact(tool.input_schema_ref(), input),
+            audit_input: audit::Input::new(
+                Some(tool.input_schema_ref()),
+                audit::redact(tool.input_schema_ref(), input),
+                principal.user_id,
+            ),
             principal: &principal,
             channel,
             summary: &description.summary,

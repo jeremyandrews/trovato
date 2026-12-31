@@ -9,8 +9,10 @@
 # `trovato` command or a config YAML file; the audit behind this is
 # docs/design/no-sql-in-docs.md.
 #
-# Checked: docs/ (not docs/design/), README.md, INSTALL.md, UPGRADING.md,
-# demo/, every plugin's README.md and the README.md files under deploy/. Not CHANGELOG.md, which is history.
+# Checked: docs/ (not docs/design/), README.md, INSTALL.md, UPGRADING.md, the
+# notes waiting for it in upgrading.d/ (not their README), demo/, every
+# plugin's README.md and the README.md files under deploy/. Not CHANGELOG.md,
+# which is history.
 #
 # A line that has to stay (a plugin author's install SQL, the kernel's own
 # migration contract, a one time Postgres setup step) is listed in
@@ -20,7 +22,10 @@
 #
 # matched by path and a fixed substring, so moving the line keeps it allowed
 # and changing it makes it fail again. An entry no line matches any more
-# fails too, so the list cannot grow stale.
+# fails too, so the list cannot grow stale. An entry for UPGRADING.md also
+# covers a note in upgrading.d/, which a release folds into that file
+# (scripts/upgrading-fold.sh); an entry that names the note itself is refused,
+# because the fold would leave it stale.
 #
 #   ./scripts/docs-no-sql-check.sh           check this checkout (from anywhere in it)
 #   ./scripts/docs-no-sql-check.sh <dir>     check another tree (a main export)
@@ -38,6 +43,7 @@ while IFS= read -r f; do files+=("$f"); done < <(
         find demo -name '*.md' 2>/dev/null || true
         find plugins -mindepth 2 -maxdepth 2 -name README.md 2>/dev/null || true
         find deploy -name README.md 2>/dev/null || true
+        find upgrading.d -name '*.md' -not -path upgrading.d/README.md 2>/dev/null || true
         for f in README.md INSTALL.md UPGRADING.md; do
             if [[ -f "$f" ]]; then echo "$f"; fi
         done
@@ -63,6 +69,10 @@ if [[ -f "$ALLOW" ]]; then
             echo "docs-no-sql: allow list entry needs '<path> | <text> | <reason>', none of them empty: $entry" >&2
             exit 2
         fi
+        if [[ "$path" == upgrading.d/* ]]; then
+            echo "docs-no-sql: a release folds $path into UPGRADING.md; name UPGRADING.md instead: $entry" >&2
+            exit 2
+        fi
         allow_paths+=("$path")
         allow_texts+=("$text")
     done < "$ALLOW"
@@ -72,11 +82,13 @@ for _ in "${allow_paths[@]+"${allow_paths[@]}"}"; do used+=(0); done
 
 found=0
 for f in "${files[@]+"${files[@]}"}"; do
+    allow_as="$f"
+    case "$f" in upgrading.d/*) allow_as=UPGRADING.md ;; esac
     while IFS= read -r hit; do
         line="${hit#*:}"
         allowed=0
         for i in "${!allow_paths[@]}"; do
-            if [[ "${allow_paths[$i]}" == "$f" && "$line" == *"${allow_texts[$i]}"* ]]; then
+            if [[ "${allow_paths[$i]}" == "$allow_as" && "$line" == *"${allow_texts[$i]}"* ]]; then
                 allowed=1
                 used[i]=1
             fi
