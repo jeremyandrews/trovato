@@ -165,7 +165,48 @@ if [ ! -r "$WEIGHTS" ]; then
   exit 1
 fi
 
-PLAN=$(printf '%s\n' "$ALL" | awk -v n="$TOTAL_SHARDS" -v wf="$WEIGHTS" -v cov="${COVERAGE_OFFSETS:-}" '
+# `<target> <source>` for every kernel target that can be a module of the
+# bundle: an identifier for a name and a `.rs` file for a source.
+BUNDLEABLE=$(printf '%s\n' "$METADATA" \
+  | jq -r '.packages[] | select(.name == "trovato-kernel") | .targets[]
+           | select(.kind[] == "test") | "\(.name) \(.src_path)"' \
+  | awk '$1 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && $2 ~ /\.rs$/ && NF == 2')
+
+# GROUPS OF SMALL TARGETS (B575ci). .config/ci-test-groups.txt names targets
+# that run together in one process and share one app; docs/testing-ci.md says
+# which may. A group is one unit here: one shard, one bundle, one process. It
+# costs the partition its members' weights, which are measured in the group and
+# so hold its one app start once, and one `@per_target`. A target the file does
+# not name runs as it always did.
+#
+# GROUP_TARGETS=0 runs each member in a process of its own again, on the same
+# shard and from the same bundle, so the two can be timed from one commit.
+# TEST_GROUPS is the file (not GROUPS, which is bash's own variable).
+TEST_GROUPS="${TEST_GROUPS:-$ROOT/.config/ci-test-groups.txt}"
+GROUP_TARGETS="${GROUP_TARGETS:-1}"
+case "$GROUP_TARGETS" in 0 | 1) ;; *) echo "::error::GROUP_TARGETS is 1 (groups on) or 0 (off): '$GROUP_TARGETS'"; exit 1 ;; esac
+if [ ! -r "$TEST_GROUPS" ]; then
+  echo "::error::cannot read the target groups file $TEST_GROUPS"
+  exit 1
+fi
+# GROUPED: `<target> <group>` for every entry, each checked: a name that is no
+# target would otherwise be a target silently out of its group.
+GROUPED=$(ALL="$ALL" BUNDLEABLE="$BUNDLEABLE" awk '
+  BEGIN {
+    n = split(ENVIRON["ALL"], r, "\n"); for (i = 1; i <= n; i++) { split(r[i], f, " "); real[f[1] "::" f[2]] = 1 }
+    n = split(ENVIRON["BUNDLEABLE"], r, "\n"); for (i = 1; i <= n; i++) { split(r[i], f, " "); fits["trovato-kernel::" f[1]] = 1 }
+  }
+  function no(why) { printf "::error::%s:%d: %s\n", FILENAME, FNR, why > "/dev/stderr"; bad = 1 }
+  { sub(/#.*/, "") }
+  !NF { next }
+  NF != 2 || $2 !~ /^[A-Za-z0-9_]+$/ { no("an entry is `<package>::<target> <group>`: " $0); next }
+  !($1 in real) { no($1 " is no integration target"); next }
+  !($1 in fits) { no($1 " is not in the kernel'\''s bundle, so it cannot share a process"); next }
+  $1 in seen { no($1 " is named twice"); next }
+  { seen[$1] = 1; t = $1; sub(/^.*::/, "", t); print t, $2 }
+  END { exit bad }' "$TEST_GROUPS") || exit 1
+
+PLAN=$(printf '%s\n' "$ALL" | GROUPED="$GROUPED" awk -v n="$TOTAL_SHARDS" -v wf="$WEIGHTS" -v cov="${COVERAGE_OFFSETS:-}" '
   BEGIN {
     dflt = 10; per = 0
     while ((getline line < wf) > 0) {
@@ -178,22 +219,31 @@ PLAN=$(printf '%s\n' "$ALL" | awk -v n="$TOTAL_SHARDS" -v wf="$WEIGHTS" -v cov="
       else if (f[1] ~ /^@coverage_shard[0-9]+$/) { if (cov == "1") extra[substr(f[1], 16) + 0] = f[2] + 0 }
       else w[f[1]] = f[2] + 0
     }
+    k = split(ENVIRON["GROUPED"], r, "\n")
+    for (i = 1; i <= k; i++) if (split(r[i], f, " ") == 2) group["trovato-kernel::" f[1]] = f[2]
   }
-  { pkg[NR] = $1; tgt[NR] = $2; key = $1 "::" $2; cost[NR] = ((key in w) ? w[key] : dflt) + per }
+  # cost is of a unit: a target, or a group, held by its first member (unit).
+  {
+    pkg[NR] = $1; tgt[NR] = $2; key = $1 "::" $2; own[NR] = ((key in w) ? w[key] : dflt)
+    unit[NR] = NR
+    if (key in group) { if (group[key] in first) unit[NR] = first[group[key]]; else first[group[key]] = NR }
+    cost[unit[NR]] += own[NR] + (unit[NR] == NR ? per : 0)
+  }
   END {
     for (s = 1; s <= n; s++) load[s] = base[s] + extra[s]
-    for (i = 1; i <= NR; i++) done[i] = 0
+    for (i = 1; i <= NR; i++) done[i] = (unit[i] != i)
     for (k = 1; k <= NR; k++) {
       best = 0
       for (i = 1; i <= NR; i++)
         if (!done[i] && (best == 0 || cost[i] > cost[best])) best = i
+      if (best == 0) break
       done[best] = 1
       to = 1
       for (s = 2; s <= n; s++) if (load[s] < load[to]) to = s
       load[to] += cost[best]
       shard[best] = to
     }
-    for (i = 1; i <= NR; i++) print shard[i], pkg[i], tgt[i], cost[i]
+    for (i = 1; i <= NR; i++) print shard[unit[i]], pkg[i], tgt[i], own[i]
     for (s = 1; s <= n; s++) printf "@load %d %d\n", s, load[s]
   }')
 
@@ -357,12 +407,6 @@ BUNDLE_NAME="ci_shard_bundle_$SHARD"
 # Where the kernel package is; its tests' own checks (scripts/ci-scripts-test.sh)
 # point it elsewhere.
 KERNEL_DIR="${KERNEL_DIR:-$ROOT/crates/kernel}"
-# `<target> <source>` for every kernel target that can be a module of the
-# bundle: an identifier for a name and a `.rs` file for a source.
-BUNDLEABLE=$(printf '%s\n' "$METADATA" \
-  | jq -r '.packages[] | select(.name == "trovato-kernel") | .targets[]
-           | select(.kind[] == "test") | "\(.name) \(.src_path)"' \
-  | awk '$1 ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && $2 ~ /\.rs$/ && NF == 2')
 if [ "$BUNDLE" = 1 ]; then
   SPLIT=$(printf '%s\n' "$MINE" | BUNDLEABLE="$BUNDLEABLE" awk '
     BEGIN { n = split(ENVIRON["BUNDLEABLE"], r, "\n"); for (i = 1; i <= n; i++) { split(r[i], f, " "); src[f[1]] = f[2] } }
@@ -378,8 +422,9 @@ STASH_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/ci-bundle/$SHARD"
 mkdir -p "$STASH_DIR"
 
 # BUNDLE_PARTS, PREBUILD only: how many bundles the kernel's targets are
-# split into, round robin in name order, as ci_shard_bundle_all_1 to _N (one,
-# the default, is ci_shard_bundle_all). rustc checks one crate on one core,
+# split into, each target or group to the bundle with the fewest targets so far,
+# in name order (round robin, but for the groups), as ci_shard_bundle_all_1 to
+# _N (one, the default, is ci_shard_bundle_all). rustc checks one crate on one core,
 # so one bundle of every target is minutes of a single core while the
 # others idle; a few parts compile side by side. A fixed number, not the
 # shard count: the build must not depend on how the tests are shared out.
@@ -393,7 +438,19 @@ fi
 if [ "$PARTS" = 1 ]; then
   PARTOF=$(printf '%s\n' "$BUNDLED" | awk -v b="$BUNDLE_NAME" 'NF { print $1, b }')
 else
-  PARTOF=$(printf '%s\n' "$BUNDLED" | awk -v b="$BUNDLE_NAME" -v n="$PARTS" 'NF { print $1, b "_" (k++ % n) + 1 }')
+  PARTOF=$(printf '%s\n' "$BUNDLED" | GROUPED="$GROUPED" awk -v b="$BUNDLE_NAME" -v n="$PARTS" '
+    BEGIN { k = split(ENVIRON["GROUPED"], r, "\n"); for (i = 1; i <= k; i++) if (split(r[i], f, " ") == 2) group[f[1]] = f[2] }
+    NF { t[++c] = $1; u[c] = ($1 in group) ? "group " group[$1] : $1; size[u[c]]++ }
+    END {
+      for (i = 1; i <= c; i++) {
+        if (!(u[i] in part)) {
+          to = 1
+          for (p = 2; p <= n; p++) if (held[p] + 0 < held[to] + 0) to = p
+          part[u[i]] = to; held[to] += size[u[i]]
+        }
+        print t[i], b "_" part[u[i]]
+      }
+    }')
 fi
 BUNDLES=$(printf '%s\n' "$PARTOF" | awk 'NF { print $2 }' | sort -u)
 
@@ -552,6 +609,49 @@ run_bundled() {
     | awk -v p="test $t::" '{ if (index($0, p) == 1) $0 = "test " substr($0, length(p) + 1); print; fflush() }'
 }
 
+# RUNS: what the shard's bundled targets run as, one process a line: `<group>
+# <target>...`, or `- <target>` for a target on its own. A group runs where its
+# first target would have; one left with a single target (ONLY) is no group, and
+# with the groups off none is.
+RUNS=$(printf '%s\n' "$BUNDLED" | GROUPED="$GROUPED" awk -v on="$GROUP_TARGETS" '
+  BEGIN { k = split(ENVIRON["GROUPED"], r, "\n"); for (i = 1; i <= k; i++) if (split(r[i], f, " ") == 2) group[f[1]] = f[2] }
+  !NF { next }
+  { g = (on && ($1 in group)) ? group[$1] : "-"; if (g != "-" && (g in at)) { all[at[g]] = all[at[g]] " " $1; many[at[g]] = 1; next }
+    all[++n] = $1; name[n] = g; if (g != "-") at[g] = n }
+  END { for (i = 1; i <= n; i++) print (many[i] ? name[i] : "-"), all[i] }')
+
+# run_group <group> <target>...: the tests of all these targets in one process,
+# so they share one app, each target reported as run_bundled reports it
+# (scripts/ci-test-group.awk, which also fails the group when a listed test did
+# not report). The process has the same threads as any target's.
+run_group() {
+  local g=$1 t names="" bin="" b
+  shift
+  echo "group $g: $# targets in one process: $*"
+  for t in "$@"; do
+    if [ ! -r "$STASH_DIR/names/$t" ]; then
+      echo "::error::no test list for $t in the bundle"
+      return 1
+    fi
+    b=$(cat "$STASH_DIR/owner/$t")
+    if [ -n "$bin" ] && [ "$b" != "$bin" ]; then
+      echo "::error::group $g is in more than one bundle, so it cannot share a process: build it with the same $TEST_GROUPS"
+      return 1
+    fi
+    bin=$b
+    names="$names $(tr '\n' ' ' < "$STASH_DIR/names/$t")"
+  done
+  if [ -z "$(printf '%s' "$names" | tr -d ' ')" ]; then
+    # Nothing to select: `--exact` with no names would run every test.
+    for t in "$@"; do run_bundled "$t" || return 1; done
+    return 0
+  fi
+  # shellcheck disable=SC2086 # one argument per test name
+  (cd "$KERNEL_DIR" && env RUSTC_BOOTSTRAP=1 CARGO_MANIFEST_DIR="$KERNEL_DIR" CARGO="$(command -v cargo)" \
+    "$bin" --exact $names -Z unstable-options --report-time 2>&1) \
+    | GROUP="$g" MEMBERS="$*" TESTS="$names" awk -v threads="$RUST_TEST_THREADS" -f "$ROOT/scripts/ci-test-group.awk"
+}
+
 if [ -n "$BUNDLED" ]; then
   # owner/<target>: the bundle that holds it. Built here, the one bundle;
   # prebuilt, the manifest's `module` line, which every bundled target of
@@ -633,9 +733,14 @@ EOF
     # shellcheck disable=SC2086
     cargo test --no-fail-fast --workspace $REST_FLAGS -- -Z unstable-options --report-time 2>&1 || failed=1
   fi
-  for t in $BUNDLED; do
-    run_bundled "$t" || failed=1
-  done
+  # On descriptor 3, so a test's own standard input is what it was.
+  while read -r g members <&3; do
+    [ -n "$members" ] || continue
+    # shellcheck disable=SC2086 # one argument per target
+    if [ "$g" = - ]; then run_bundled "$members"; else run_group "$g" $members; fi || failed=1
+  done 3<<EOF
+$RUNS
+EOF
   exit "$failed"
 } | MINE="$MINE" awk -v targets="$TIMINGS_FILE" -v tests="$TEST_TIMINGS_FILE" -f "$ROOT/scripts/ci-test-timings.awk" || RESULT=1
 echo "::endgroup::"
