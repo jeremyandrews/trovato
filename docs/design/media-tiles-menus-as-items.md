@@ -1696,7 +1696,7 @@ store), BG11u (stages for non content kinds).
    `main`.
    Waits on: BG15h. Unblocks: BG15m.
 
-9. **Media add, edit, delete and bulk delete (BG15j).**
+9. **Media add, edit, delete and bulk delete (BG15j).** **Built.**
    Scope: the add type chooser and forms, edit, delete with the usage refusal
    and the forced delete, the "used in" list by keyset with the access check,
    bulk delete with its confirmation, `media_uses` in `item_aggregate`; edge
@@ -1712,6 +1712,24 @@ store), BG11u (stages for non content kinds).
    **Split if needed**: add and edit first; delete, the forced delete, bulk
    delete and "used in" second.
    Waits on: BG15h, BG11h. Unblocks: image crop centre (with BG15m).
+   As built, in one pull request, without the split: the forms are
+   `admin_content`'s under the library's addresses (`/admin/content/media/add`
+   and `/add/{type}`, `/{id}/edit` with "used in" below the form); delete and
+   bulk delete are `crates/kernel/src/routes/media_admin.rs`, each delete the
+   `media_delete` tool over `content::media_usage::delete`. The two checks are
+   `SELECT 1 ... LIMIT 1` probes (an `EXISTS` hides its `Limit` node), one of
+   the partial index `item_reference_published` and one of the primary key,
+   both Index Only Scans at production statistics, and carry no site filter:
+   the media item is read on the site first, and its rows are its site's. A
+   refusal names up to ten users the actor may view; "used in" reads twenty
+   rows a page and says how many it hid only to `administer media`.
+   `media_uses` counts every `item_reference` row naming the media item, moved
+   by each statement that writes the rows (`references::write`, `move_rows`,
+   `drop_stage`, `rewrite`, the menu links' references, and a delete's
+   `release`), and is recounted by `trovato aggregates rebuild media_uses`. A
+   media edit queues the purge of its users' item tags, everything past 1,000
+   uses, through the edge cache's own queue. The generic delete screens send a
+   media item to its own.
 
 10. **The Media field and its formatter (BG15k).** **Built.**
     Scope: `FieldType::Media` (SDK addition) and `File` marked deprecated;
