@@ -4973,3 +4973,116 @@ pub enum TextTranslateResponse {
         message: String,
     },
 }
+
+// ---- Provider slot `form.human_check` (`tap_slot_form_human_check`, B317a) ---
+//
+// A plugin the operator chose for the `form.human_check` slot describes the
+// challenge a marked form shows an anonymous visitor, and verifies the token
+// the challenge posts back. One tap, two operations:
+//
+//   #[plugin_tap]
+//   pub fn tap_slot_form_human_check(request: HumanCheckRequest) -> serde_json::Value {
+//       match request {
+//           HumanCheckRequest::Describe { .. } => serde_json::to_value(description()),
+//           HumanCheckRequest::Verify { token, .. } => serde_json::to_value(verdict(&token)),
+//       }
+//       .unwrap_or_default()
+//   }
+//
+// The description is data the kernel validates; no markup of the plugin's
+// reaches the page. A description the kernel refuses, and any answer to
+// `verify` other than `pass`, refuses the submission.
+
+/// Wire version of the `form.human_check` request.
+pub const HUMAN_CHECK_REQUEST_VERSION: u32 = 1;
+
+/// Input to `tap_slot_form_human_check`, discriminated by `op`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum HumanCheckRequest {
+    /// Describe the widget: answer a [`HumanCheckDescription`].
+    Describe {
+        /// Wire version, `1`.
+        v: u32,
+    },
+    /// Verify a token: answer a [`HumanCheckVerdict`].
+    Verify {
+        /// Wire version, `1`.
+        v: u32,
+        /// What the visitor's browser posted in the described `token_field`.
+        token: String,
+        /// The visitor's address, as the kernel resolved it.
+        client_address: String,
+        /// The form being submitted.
+        form_id: String,
+    },
+}
+
+/// The answer to `describe`: the widget a marked form shows.
+///
+/// The kernel refuses the whole description, and every marked form then
+/// refuses its submissions, unless: `script` is one `https://` URL;
+/// `element.tag` is `div` and its attributes are `class` and `data-*` only;
+/// `token_field` is 1 to 64 of `[A-Za-z0-9_-]` and does not start with `_`;
+/// and every CSP source is a bare `https://host[:port]` origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanCheckDescription {
+    /// The challenge script, loaded `async defer`, without an integrity hash.
+    pub script: String,
+    /// The element the script fills.
+    pub element: HumanCheckElement,
+    /// The posted field the script writes the token into.
+    pub token_field: String,
+    /// The sources the page's policy must allow.
+    pub csp: HumanCheckCsp,
+}
+
+/// The element of a [`HumanCheckDescription`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanCheckElement {
+    /// Always `div`.
+    pub tag: String,
+    /// `class` and `data-*` attributes only.
+    #[serde(default)]
+    pub attributes: std::collections::BTreeMap<String, String>,
+}
+
+/// The policy sources of a [`HumanCheckDescription`]: bare `https` origins.
+/// They are added once, when the server starts; a provider whose sources
+/// change needs a restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanCheckCsp {
+    /// Added to `script-src`.
+    #[serde(default)]
+    pub script_src: Vec<String>,
+    /// Added to `frame-src`.
+    #[serde(default)]
+    pub frame_src: Vec<String>,
+    /// Added to `connect-src`.
+    #[serde(default)]
+    pub connect_src: Vec<String>,
+}
+
+/// The answer to `verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanCheckVerdict {
+    /// What the provider decided.
+    pub result: HumanCheckResult,
+    /// For `fail`, the words shown beside the widget (shortened and escaped
+    /// by the kernel); for `error`, a note for the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// What a provider decided about a token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanCheckResult {
+    /// A human: the submission goes on.
+    Pass,
+    /// Not shown to be a human: refused with the provider's message.
+    Fail,
+    /// The provider could not tell: refused, and the visitor is asked to try
+    /// again.
+    Error,
+}

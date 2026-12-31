@@ -139,15 +139,15 @@ fn replaces(tile: &Tile) -> impl Iterator<Item = &'static str> + '_ {
         .map(|menu| menu.tile)
 }
 
-/// For a read of `menu_link` made in no site's scope: `sql` with a condition
-/// at the marker `/*SEEDED*/` that leaves out the links other sites were
+/// For a read of the menu links (`models::menu_link_store`) made in no site's
+/// scope: `sql` with a condition at the marker `/*SEEDED*/` that leaves out the links other sites were
 /// seeded with. Such a read (a page of an install not in `host` mode, an
 /// export of the network) is of every tenant's rows, and every site there ever
 /// was has a link to `/`: a single site would draw them all, and an export
 /// could not be loaded anywhere. In a scope, which already reads one site's
 /// rows, the marker is dropped.
 pub(crate) fn without_seeded_links(sql: &str) -> String {
-    without_seeded(sql, "':main_menu:' || path")
+    without_seeded(sql, "':main_menu:' || written_path")
 }
 
 /// [`without_seeded_links`] for a read of `tile`: every standard menu's tile
@@ -253,7 +253,7 @@ impl Replacement {
         // them where they are: those are no menu of this site's.
         let brings_links: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM unnest($2::uuid[]) AS brought (id) \
-             WHERE NOT EXISTS (SELECT 1 FROM menu_link m \
+             WHERE NOT EXISTS (SELECT 1 FROM item m \
                                WHERE m.id = brought.id AND m.tenant_id <> $1))",
         )
         .bind(site)
@@ -272,10 +272,12 @@ impl Replacement {
         .await
         .context("failed to read whose tiles these are")?;
         if brings_links {
-            let seeded: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM menu_link WHERE tenant_id = $1 AND menu_name = 'main' \
-                 AND id = md5($1::text || ':main_menu:' || path)::uuid AND id <> ALL($2)",
-            )
+            let seeded: Vec<Uuid> = sqlx::query_scalar(concat!(
+                "SELECT id FROM ",
+                crate::models::menu_link_store::links!(),
+                " menu_link WHERE tenant_id = $1 AND menu_name = 'main' \
+                 AND id = md5($1::text || ':main_menu:' || written_path)::uuid AND id <> ALL($2)",
+            ))
             .bind(site)
             .bind(&kept)
             .fetch_all(&mut *tx)

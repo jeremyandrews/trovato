@@ -189,6 +189,90 @@ impl SecurityHeaders {
     }
 }
 
+/// The directives [`SecurityHeaders::with_sources`] may extend.
+pub const EXTENDABLE_DIRECTIVES: &[&str] = &["script-src", "frame-src", "connect-src"];
+
+impl SecurityHeaders {
+    /// The same headers with `sources` added to `directive` of every policy
+    /// they send, for a kernel feature that loads from another origin on
+    /// every page (the human check provider, `services::human_check`). The one
+    /// function for this: a later feature adding sources calls it too.
+    ///
+    /// Only a directive of [`EXTENDABLE_DIRECTIVES`] is extended; `frame-src`,
+    /// absent from the default policy, is created as `'self'` plus the
+    /// sources. Only a bare `https://host[:port]` origin is added
+    /// (`human_check::is_bare_https_origin`): never `'unsafe-inline'`, a
+    /// wildcard or a scheme alone. Any other source is dropped with a warning.
+    /// No sources leaves the policy byte for byte as it was.
+    ///
+    /// Resolved once at startup: sources that change need a restart.
+    pub fn with_sources(mut self, directive: &str, sources: &[String]) -> Self {
+        if !EXTENDABLE_DIRECTIVES.contains(&directive) {
+            tracing::warn!(directive, "refused to extend a policy directive");
+            return self;
+        }
+        let mut kept: Vec<&str> = Vec::new();
+        for source in sources {
+            if !crate::services::human_check::is_bare_https_origin(source) {
+                tracing::warn!(directive, source = %source, "refused a policy source that is not a bare https origin");
+            } else if !kept.contains(&source.as_str()) {
+                kept.push(source);
+            }
+        }
+        if kept.is_empty() {
+            return self;
+        }
+        let add = |policy: &HeaderValue| {
+            // Every source is ASCII and checked above, so the value is valid;
+            // were it not, the page would keep the narrower policy, which is
+            // safe.
+            policy
+                .to_str()
+                .ok()
+                .map(|p| add_sources(p, directive, &kept))
+                .and_then(|p| HeaderValue::from_str(&p).ok())
+                .unwrap_or_else(|| policy.clone())
+        };
+        self.csp = add(&self.csp);
+        self.csp_same_origin = add(&self.csp_same_origin);
+        self.csp_map = add(&self.csp_map);
+        self.csp_same_origin_map = add(&self.csp_same_origin_map);
+        self
+    }
+}
+
+/// `policy` with `sources` appended to `directive`, which is created as
+/// `'self'` plus them when absent (before a `report-uri`, if there is one). A
+/// source already there is not added twice.
+fn add_sources(policy: &str, directive: &str, sources: &[&str]) -> String {
+    let mut directives: Vec<String> = policy
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+        .collect();
+    let named = |d: &str| d == directive || d.starts_with(&format!("{directive} "));
+    match directives.iter_mut().find(|d| named(d)) {
+        Some(existing) => {
+            for source in sources {
+                if !existing.split_whitespace().any(|s| s == *source) {
+                    existing.push(' ');
+                    existing.push_str(source);
+                }
+            }
+        }
+        None => {
+            let created = format!("{directive} 'self' {}", sources.join(" "));
+            let at = directives
+                .iter()
+                .position(|d| d.starts_with("report-uri"))
+                .unwrap_or(directives.len());
+            directives.insert(at, created);
+        }
+    }
+    directives.join("; ")
+}
+
 /// The policy's image sources, which a map page extends.
 const IMG_SRC: &str = "img-src 'self' data:";
 
@@ -696,6 +780,85 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+        );
+    }
+
+    /// No sources leave every policy byte for byte as it was.
+    #[test]
+    fn no_sources_change_nothing() {
+        let plain = SecurityHeaders::default();
+        let same = SecurityHeaders::default()
+            .with_sources("script-src", &[])
+            .with_sources("frame-src", &[])
+            .with_sources("connect-src", &["https://*.evil.test".to_string()]);
+        assert_eq!(plain.csp, same.csp);
+        assert_eq!(plain.csp, DEFAULT_CSP);
+        assert_eq!(plain.csp_same_origin, same.csp_same_origin);
+        assert_eq!(plain.csp_map, same.csp_map);
+    }
+
+    /// A source joins its directive in every policy; `frame-src` is created
+    /// with `'self'`; nothing but a bare https origin is ever added.
+    #[test]
+    fn sources_join_their_directives_and_only_bare_https_origins() {
+        let origin = "https://challenges.example.com".to_string();
+        let security = SecurityHeaders::default()
+            .with_tile_origin(Some(OSM))
+            .with_sources("script-src", std::slice::from_ref(&origin))
+            .with_sources(
+                "frame-src",
+                &[
+                    origin.clone(),
+                    origin.clone(),
+                    "'unsafe-inline'".to_string(),
+                    "https:".to_string(),
+                    "*".to_string(),
+                ],
+            )
+            .with_sources("connect-src", &["https://api.example.com".to_string()])
+            .with_sources("style-src", std::slice::from_ref(&origin));
+        for policy in [
+            &security.csp,
+            &security.csp_same_origin,
+            &security.csp_map,
+            &security.csp_same_origin_map,
+        ] {
+            let p = policy.to_str().unwrap();
+            assert!(
+                p.contains(&format!("script-src 'self' 'wasm-unsafe-eval' {origin};")),
+                "{p}"
+            );
+            assert!(p.contains(&format!("frame-src 'self' {origin}")), "{p}");
+            assert!(
+                p.contains("connect-src 'self' https://api.example.com;"),
+                "{p}"
+            );
+            assert!(
+                p.contains("style-src 'self';"),
+                "style-src is not extended: {p}"
+            );
+            assert!(!p.contains("unsafe-inline"), "{p}");
+            assert!(!p.contains('*'), "{p}");
+            assert_eq!(p.matches(origin.as_str()).count(), 2, "{p}");
+        }
+        assert!(
+            security
+                .csp_map
+                .to_str()
+                .unwrap()
+                .contains(&format!("img-src 'self' data: {OSM}"))
+        );
+    }
+
+    /// A created `frame-src` goes before a `report-uri`.
+    #[test]
+    fn a_created_frame_src_goes_before_the_report_uri() {
+        let security = from_map(&[("CSP_REPORT_URI", "/csp-report")])
+            .with_sources("frame-src", &["https://challenges.example.com".to_string()]);
+        let p = security.csp.to_str().unwrap().to_string();
+        assert!(
+            p.ends_with("frame-src 'self' https://challenges.example.com; report-uri /csp-report"),
+            "{p}"
         );
     }
 

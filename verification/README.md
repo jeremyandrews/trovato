@@ -172,8 +172,8 @@ to the rule by `crates/kernel/tests/access_agreement_test.rs`.
     link rule alone (`link_decided_by_its_rule`). It is visible only to the
     administrator, a holder of the permission the link names
     (`menu_permission`, the one that changes the menus of its site), or a viewer
-    who may follow it (`target_viewable`) when it is enabled
-    (`link_visible_only_if`), and on a stage the viewer may read those facts are
+    who may follow it (`target_viewable`) when it is enabled and on Live
+    (`link_visible_only_if`), and on Live those facts are
     enough (`link_visible_when`). Only the holder of that permission and the
     administrator change it (`link_changed_only_by_menu_editors`), and a link of
     another site, which names no permission, is closed to everybody but the
@@ -712,7 +712,7 @@ modeled: only the step from scope to permissions.
   operation on a comment that no plugin denies (`CommentPluginGrant`), or the
   menu link rule granted the holder of the permission the link names, which one
   of the principal's roles grants within its token's scope (`LinkAdminister`),
-  or a view of an enabled link to who may follow it (`LinkFollow`), or the
+  or a view of an enabled link on Live to who may follow it (`LinkFollow`), or the
   translation rule granted what the viewer may do with the original
   (`OriginalGrant`: a view of a published translation, `TranslationPublished`,
   the view and the writes to who may edit it, `TranslationEdit`, the deletion to
@@ -829,9 +829,12 @@ all of it.
   (`crates/kernel/src/stage/execute.rs`) read, under the locks that keep it so
   until the commit.
 - **The menu is a tree, and a link's parent is on Live or on the link's own
-  stage** (`MenuRules`). The constraint trigger `menu_link_parent` (migration
-  `20270101000854_menu_link_parent_rule`) enforces it for every writer. Data
-  from before that migration may break it; the plan then holds the links back,
+  stage** (`MenuRules`). The constraint trigger `item_menu_link_stage`
+  (migration `20270102131531_incompatible_menu_links_into_items_checks`)
+  enforces the second half for every writer. The first half, no loop, is kept by
+  the kernel: each of its writes of a link holds the lock on the menu and checks
+  the tree (`crates/kernel/src/content/menu_tree.rs`). Data
+  from before that rule may break it; the plan then holds the links back,
   which the differential test covers, and the theorems say nothing of it.
 - **A row is one row** (`Storable`): on one stage, read once, with an alias path
   that starts with a slash (`normalize_path` in

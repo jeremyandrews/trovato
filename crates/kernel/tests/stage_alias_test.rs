@@ -231,7 +231,7 @@ impl Owned {
                 "DELETE FROM stage_item_revision WHERE stage_id = ANY($1)",
                 "DELETE FROM stage_deletion WHERE stage_id = ANY($1)",
                 "DELETE FROM url_alias WHERE stage_id = ANY($1)",
-                "DELETE FROM menu_link WHERE stage_id = ANY($1)",
+                "DELETE FROM item WHERE kind = 7 AND stage_id = ANY($1)",
                 "DELETE FROM item WHERE stage_id = ANY($1)",
                 "DELETE FROM stage_publish WHERE stage_id = ANY($1)",
                 "DELETE FROM stage_config WHERE tag_id = ANY($1)",

@@ -178,7 +178,7 @@ it.
 | Tile visibility (roles, paths, audience, content types) | admin | `crates/kernel/src/models/tile.rs` | yes: tile ...0009.yml (roles, paths_exclude) | P3.5 |
 | Menus admin (tree editing of menu links) | admin | `crates/kernel/src/routes/admin_menu.rs` | yes: demo/config/menu_link.*.yml | P3.5 |
 | Menu links filtered by access and localized with the language prefix | user | `crates/kernel/src/menu/navigation.rs` | yes: menu_link.*.yml on an en/it site | P7.5 |
-| Menu links stored as items (`ItemService::create_menu_link`, `menu::item_links`) | developer | `crates/kernel/src/content/menu_link_kind.rs` | no | not taught: no page draws them yet |
+| Menu links stored as items (`ItemService::create_menu_link`, `menu::item_links`) | developer | `crates/kernel/src/content/menu_link_kind.rs` | no | not taught: the menu screens make them |
 | `Link` field values that name an item (`target_item`) | developer | `crates/kernel/src/display/link_targets.rs` | no | not taught: Ritrovo has no `Link` field |
 | Template menu variables (`menus_by_name`, `menus_by_parent`, `menus_tree`) and caching | developer | `crates/kernel/src/menu/navigation.rs` | no | not taught: Ritrovo's page.html reads `main_menu` and `menus` instead |
 | Stock page.html navigation (dropdowns, mobile menu button) | user | `static/js/site-nav.js` | no (ritrovo page--front.html overrides) | not taught: Ritrovo's page.html replaces the stock navigation |

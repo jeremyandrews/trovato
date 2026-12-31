@@ -1,0 +1,17 @@
+[package]
+name = "test_human_check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "B317a test fixture: a form.human_check provider that verifies against a mock"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+trovato-sdk = { path = "../../crates/plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }

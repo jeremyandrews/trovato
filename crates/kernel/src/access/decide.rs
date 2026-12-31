@@ -1237,6 +1237,11 @@ impl StageFacts {
         }
     }
 
+    /// Whether it is the Live stage, by its machine name, which no other stage has.
+    pub fn is_live(&self) -> bool {
+        self.machine_name() == Some("live")
+    }
+
     /// The facts of a stage row.
     pub fn of(stage: &crate::models::stage::Stage) -> Self {
         Self::found(stage.machine_name.clone(), stage.visibility)
