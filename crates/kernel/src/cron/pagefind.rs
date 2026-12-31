@@ -28,7 +28,6 @@ use crate::models::Item;
 use crate::models::Role;
 use crate::models::role::well_known::ANONYMOUS_ROLE_ID;
 use crate::models::stage::LIVE_STAGE_ID;
-use crate::plugin::field_guards;
 use crate::routes::helpers::html_escape;
 use crate::search::SearchSwitches;
 use crate::tap::UserContext;
@@ -263,13 +262,13 @@ impl super::search_update::DocumentSource for ItemDocuments<'_> {
         Self: 'async_trait,
     {
         crate::shallow::shallow(async move {
-            let before = field_guards::unanswered();
+            let before = self.items.unanswered_field_guards();
             let documents = indexable_documents_for(self.pool, self.items, ids).await?;
             // Before the pages are published, so that no crash in between
             // leaves an index without its fields and nobody to say so.
             if self.items.field_guard_missing() {
                 mark_incomplete(self.pool, 0).await?;
-            } else if field_guards::unanswered() != before {
+            } else if self.items.unanswered_field_guards() != before {
                 mark_incomplete(self.pool, RETRY_UNANSWERED_SECS).await?;
             }
             Ok(documents)

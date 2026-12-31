@@ -136,7 +136,8 @@ pub async fn page_cache_lookup(
         response.extensions_mut().insert(FieldsWithheld);
         return response;
     }
-    let unanswered = crate::plugin::field_guards::unanswered();
+    let runtime = state.plugin_runtime().clone();
+    let unanswered = runtime.unanswered();
     let ttl = state.runtime().page_cache.ttl_secs;
     let mut response = if ttl == 0 {
         next.run(request).await
@@ -145,7 +146,7 @@ pub async fn page_cache_lookup(
         // of every request, which the nested front page probe stacks twice.
         Box::pin(lookup_enabled(state, request, next, ttl)).await
     };
-    if crate::plugin::field_guards::unanswered() != unanswered {
+    if runtime.unanswered() != unanswered {
         response.extensions_mut().remove::<PendingStore>();
         response.extensions_mut().insert(FieldsWithheld);
     }

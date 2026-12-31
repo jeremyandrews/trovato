@@ -7450,6 +7450,12 @@ impl ItemService {
         self.inner.dispatcher.runtime().guard_missing_here()
     }
 
+    /// How often a plugin that guards fields was asked and did not answer
+    /// ([`crate::plugin::PluginRuntime::unanswered`]).
+    pub(crate) fn unanswered_field_guards(&self) -> u64 {
+        self.inner.dispatcher.runtime().unanswered()
+    }
+
     /// Whether every field of every type is hidden from `user`, as while a plugin
     /// that guards fields is missing: what reads fields without asking about
     /// each one asks this. In memory.
@@ -7790,7 +7796,7 @@ impl ItemService {
         // Every field of this request, those a cache answered included, and
         // nothing kept: the next request asks again.
         let Some(resolved) = resolved else {
-            crate::plugin::field_guards::note_unanswered(&silent);
+            self.inner.dispatcher.runtime().note_unanswered(&silent);
             return None;
         };
 

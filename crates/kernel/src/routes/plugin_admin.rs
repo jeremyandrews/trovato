@@ -401,7 +401,7 @@ async fn list_plugins(State(state): State<AppState>, session: Session) -> Respon
 
     let dropped = dropped_declarations(&state);
     let mut context = tera::Context::new();
-    context.insert("silent_guards", &crate::plugin::field_guards::silent());
+    context.insert("silent_guards", &state.plugin_runtime().silent_guards());
     context.insert(
         "missing_guards",
         &state

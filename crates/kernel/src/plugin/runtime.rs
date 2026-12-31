@@ -423,6 +423,8 @@ pub struct PluginRuntime {
     /// Enabled plugins that may guard fields and did not load
     /// ([`super::field_guards`]).
     pub(super) missing_guards: Vec<super::field_guards::MissingGuard>,
+    /// Those that loaded and failed to answer.
+    pub(super) unanswered: super::field_guards::Unanswered,
     /// Resolved per-`Store` resource bounds (WASM-4), copied from the
     /// [`PluginConfig`] at construction and stamped into each call's
     /// [`PluginState::limiter`] on the dispatch hot path.
@@ -453,6 +455,7 @@ impl PluginRuntime {
             plugins: HashMap::new(),
             load_errors: Vec::new(),
             missing_guards: Vec::new(),
+            unanswered: super::field_guards::Unanswered::default(),
             limits: config.limits,
         })
     }

@@ -41,40 +41,15 @@ pub struct MissingGuard {
     pub reason: String,
 }
 
-/// How many times a guard was asked and did not answer, in this process.
-static UNANSWERED: AtomicU64 = AtomicU64::new(0);
-
-/// The plugins [`note_unanswered`] was told of, for the plugin page.
-static SILENT: RwLock<BTreeSet<String>> = RwLock::new(BTreeSet::new());
-
-/// Note that `plugins` were asked about fields and did not answer, so the
-/// response being made lacks fields it would have the next time. Why each did
-/// not was logged as its call failed.
-pub(crate) fn note_unanswered(plugins: &[String]) {
-    UNANSWERED.fetch_add(1, Ordering::SeqCst);
-    tracing::error!(
-        ?plugins,
-        "a plugin that guards fields did not answer: every field of this request is hidden from \
-         everyone but administrators"
-    );
-    let known = |silent: &BTreeSet<String>| plugins.iter().all(|p| silent.contains(p));
-    if !known(&SILENT.read().unwrap_or_else(PoisonError::into_inner)) {
-        let mut silent = SILENT.write().unwrap_or_else(PoisonError::into_inner);
-        silent.extend(plugins.iter().cloned());
-    }
-}
-
-/// The plugins that guard fields and, at least once since this server started,
-/// were asked and did not answer, by name.
-pub fn silent() -> Vec<String> {
-    let silent = SILENT.read().unwrap_or_else(PoisonError::into_inner);
-    silent.iter().cloned().collect()
-}
-
-/// The count [`note_unanswered`] raises. A response made while it moved is
-/// not shared: it may hide fields for a failure that has passed.
-pub(crate) fn unanswered() -> u64 {
-    UNANSWERED.load(Ordering::SeqCst)
+/// The guards that were asked about fields and did not answer, since this server
+/// started. Held by its [`PluginRuntime`], so one server's failures are not
+/// another's.
+#[derive(Default)]
+pub(crate) struct Unanswered {
+    /// How many times it happened.
+    times: AtomicU64,
+    /// Which plugins, for the plugin page.
+    plugins: RwLock<BTreeSet<String>>,
 }
 
 /// Whether a loaded plugin guards fields.
@@ -87,6 +62,41 @@ fn lists_tap(info: &super::PluginInfo) -> bool {
 }
 
 impl PluginRuntime {
+    /// Note that `plugins` were asked about fields and did not answer, so the
+    /// response being made lacks fields it would have the next time. Why each did
+    /// not was logged as its call failed.
+    pub(crate) fn note_unanswered(&self, plugins: &[String]) {
+        self.unanswered.times.fetch_add(1, Ordering::SeqCst);
+        tracing::error!(
+            ?plugins,
+            "a plugin that guards fields did not answer: every field of this request is hidden \
+             from everyone but administrators"
+        );
+        let silent = &self.unanswered.plugins;
+        let known = {
+            let silent = silent.read().unwrap_or_else(PoisonError::into_inner);
+            plugins.iter().all(|plugin| silent.contains(plugin))
+        };
+        if !known {
+            let mut silent = silent.write().unwrap_or_else(PoisonError::into_inner);
+            silent.extend(plugins.iter().cloned());
+        }
+    }
+
+    /// The plugins that guard fields and, at least once since this server
+    /// started, were asked and did not answer, by name.
+    pub fn silent_guards(&self) -> Vec<String> {
+        let silent = &self.unanswered.plugins;
+        let silent = silent.read().unwrap_or_else(PoisonError::into_inner);
+        silent.iter().cloned().collect()
+    }
+
+    /// The count [`Self::note_unanswered`] raises. A response made while it moved
+    /// is not shared: it may hide fields for a failure that has passed.
+    pub(crate) fn unanswered(&self) -> u64 {
+        self.unanswered.times.load(Ordering::SeqCst)
+    }
+
     /// The enabled plugins that may guard fields and did not load, by name.
     pub fn missing_guards(&self) -> &[MissingGuard] {
         &self.missing_guards
@@ -234,6 +244,23 @@ mod tests {
             .as_slice()
             .into();
         manifest_says(&discovery::discover_blocking(&path), plugin)
+    }
+
+    #[test]
+    fn one_servers_unanswered_guards_are_not_anothers() {
+        // A small pool: each engine reserves its whole pool of address space.
+        let config = super::super::PluginConfig {
+            max_instances: 1,
+            ..Default::default()
+        };
+        let one = PluginRuntime::new(&config).unwrap();
+        let two = PluginRuntime::new(&config).unwrap();
+        one.note_unanswered(&["g".to_string()]);
+        one.note_unanswered(&["g".to_string()]);
+        assert_eq!(one.unanswered(), 2);
+        assert_eq!(one.silent_guards(), ["g"]);
+        assert_eq!(two.unanswered(), 0);
+        assert!(two.silent_guards().is_empty());
     }
 
     #[test]
