@@ -660,6 +660,21 @@ fn media_filter_count_page_and_empty_states() {
             "the link clears the filter"
         );
 
+        // The name search: a word of one item's name lists that item, not
+        // the others.
+        let (status, html) = get(
+            app,
+            &cookies,
+            &format!("/admin/content/media?q={tag}+picture"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = media_rows(&html);
+        assert!(
+            rows.contains(&picture) && !rows.contains(&paper),
+            "a word of the name lists that item alone: {rows:?}"
+        );
+
         for n in 1..=51 {
             media_item(
                 app,
