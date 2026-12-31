@@ -398,3 +398,60 @@ fn a_read_of_the_item_types_is_the_sites() {
     assert_eq!(read("SELECT item_type FROM doc_ingest_mapping"), Ok(None));
     assert!(read("WITH item_type AS (SELECT 1) SELECT * FROM item_type").is_err());
 }
+
+/// What [`scope_categories`] makes of `sql`.
+fn of_categories(sql: &str) -> Option<String> {
+    match scope_categories(sql, site()).expect("not refused") {
+        Scoped::Unchanged => None,
+        Scoped::Rewritten { sql, .. } => Some(sql),
+    }
+}
+
+#[test]
+fn off_a_site_host_only_the_categories_are_one_sites() {
+    let main = format!("'{}'::UUID", site());
+    // Any other table is left as it was, whatever it is called.
+    for other in [
+        "SELECT id FROM item WHERE category_id = 'topics'",
+        "SELECT label FROM category_tag WHERE category_id = 'topics'",
+        "UPDATE item SET title = 'category' WHERE id = $1",
+        "TABLE item",
+    ] {
+        assert_eq!(of_categories(other), None, "{other}");
+    }
+    let joined =
+        of_categories("SELECT i.id FROM item AS i LEFT JOIN category AS c ON c.id = i.category_id")
+            .expect("rewritten");
+    assert!(
+        joined.contains(&format!("AND c.tenant_id = {main}")),
+        "{joined}"
+    );
+    assert!(!joined.contains("i.tenant_id"), "{joined}");
+    let inserted = of_categories(
+        "INSERT INTO category (id, label) VALUES ('a', 'A') ON CONFLICT (id) DO NOTHING",
+    )
+    .expect("rewritten");
+    assert!(inserted.contains("(id, label, tenant_id)"), "{inserted}");
+    assert!(inserted.contains(&main), "{inserted}");
+    assert!(
+        inserted.contains("ON CONFLICT(id, tenant_id)"),
+        "{inserted}"
+    );
+    for write in [
+        "UPDATE category SET label = 'A' WHERE id = 'a'",
+        "DELETE FROM category WHERE id = 'a'",
+    ] {
+        let write = of_categories(write).expect("rewritten");
+        assert!(
+            write.contains(&format!("category.tenant_id = {main}")),
+            "{write}"
+        );
+    }
+    for refused in [
+        "TABLE category",
+        "WITH category AS (SELECT 1 AS id) SELECT id FROM category",
+        "UPDATE category SET tenant_id = $1",
+    ] {
+        assert!(scope_categories(refused, site()).is_err(), "{refused}");
+    }
+}

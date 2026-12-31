@@ -49,6 +49,59 @@ impl Category {
     }
 }
 
+/// Why a category is not made or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CategoryRefused {
+    /// The site has a category of this machine name.
+    Exists(String),
+    /// The category of the workflow stages, on a site's own host: the stages are
+    /// the main site's.
+    Stages,
+}
+
+impl CategoryRefused {
+    /// [`Self::Stages`] when `id` is the stages' category and this request is on
+    /// a site's own host.
+    ///
+    /// # Errors
+    ///
+    /// That refusal.
+    pub fn if_stages_of_a_site(id: &str) -> Result<(), Self> {
+        if id == "stages" && crate::tenant_scope::on_site_host() {
+            return Err(Self::Stages);
+        }
+        Ok(())
+    }
+
+    /// What the insert of the category `id` answers for `e`: [`Self::Exists`] when
+    /// the site got one of the name meanwhile.
+    pub(crate) fn on_insert(e: sqlx::Error, id: &str) -> anyhow::Error {
+        let taken = e
+            .as_database_error()
+            .is_some_and(|d| d.constraint() == Some("category_pkey"));
+        if taken {
+            Self::Exists(id.to_string()).into()
+        } else {
+            anyhow::Error::new(e).context("failed to create category")
+        }
+    }
+}
+
+impl std::fmt::Display for CategoryRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exists(id) => write!(f, "A category with ID '{id}' already exists."),
+            Self::Stages => write!(
+                f,
+                "This category holds the workflow stages, which are the main site's: \
+                 it cannot be changed or deleted here."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CategoryRefused {}
+
 /// A tag within a category.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Tag {
@@ -67,7 +120,7 @@ pub struct Tag {
     /// URL-friendly slug for route lookups (e.g. "rust", "ai-data").
     ///
     /// Used by gather route aliases to resolve path segments to tag UUIDs.
-    /// Must be unique within a category when set.
+    /// Unique within its site's category when set.
     pub slug: Option<String>,
 
     /// Sort weight within its level.
@@ -147,14 +200,14 @@ pub struct UpdateTag {
 }
 
 impl Category {
-    /// Find a category by ID.
+    /// The category `id` of this request's site, of the main site outside a
+    /// request.
     pub async fn find_by_id(pool: &PgPool, id: &str) -> Result<Option<Self>> {
-        // Another site's vocabulary does not exist here; the network's are
-        // every site's.
+        // Another site's category of the name is another category.
         let category = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
              FROM category WHERE id = $1{}",
-            crate::tenant_scope::sql_filter_shared("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .bind(id)
         .fetch_optional(pool)
@@ -164,12 +217,28 @@ impl Category {
         Ok(category)
     }
 
-    /// List all categories ordered by weight.
+    /// The category of the tag item `tag`, on the tag's own site; `None` for a
+    /// tag this request's site does not have.
+    pub(crate) async fn of_tag(pool: &PgPool, tag: Uuid) -> Result<Option<Self>> {
+        sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
+            "SELECT c.id, c.label, c.description, c.hierarchy, c.weight, c.owner_type, c.owner_id \
+             FROM item i JOIN category c ON c.id = i.category_id AND c.tenant_id = i.tenant_id \
+             WHERE i.id = $1{}",
+            crate::tenant_scope::sql_filter("i.tenant_id")
+        )))
+        .bind(tag)
+        .fetch_optional(pool)
+        .await
+        .context("failed to fetch a tag's category")
+    }
+
+    /// The categories of this request's site by weight, of the main site outside
+    /// a request.
     pub async fn list(pool: &PgPool) -> Result<Vec<Self>> {
         let categories = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
              FROM category WHERE 1=1{} ORDER BY weight, label",
-            crate::tenant_scope::sql_filter_shared("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .fetch_all(pool)
         .await
@@ -178,7 +247,13 @@ impl Category {
         Ok(categories)
     }
 
-    /// Create a new category.
+    /// Create a category of this request's site, of the main site outside a
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// [`CategoryRefused::Exists`] when the site has one of the name; or a
+    /// statement's failure.
     pub async fn create(pool: &PgPool, input: CreateCategory) -> Result<Self> {
         sqlx::query(
             r#"
@@ -194,15 +269,21 @@ impl Category {
         .bind(crate::tenant_scope::write_tenant())
         .execute(pool)
         .await
-        .context("failed to create category")?;
+        .map_err(|e| CategoryRefused::on_insert(e, &input.id))?;
 
         Self::find_by_id(pool, &input.id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("failed to fetch created category"))
     }
 
-    /// Update a category.
+    /// Update a category of this request's site, of the main site outside a
+    /// request. `None` when the site has none of the name.
+    ///
+    /// # Errors
+    ///
+    /// [`CategoryRefused::Stages`] on a site's own host; or a statement's failure.
     pub async fn update(pool: &PgPool, id: &str, input: UpdateCategory) -> Result<Option<Self>> {
+        CategoryRefused::if_stages_of_a_site(id)?;
         let Some(current) = Self::find_by_id(pool, id).await? else {
             return Ok(None);
         };
@@ -218,7 +299,7 @@ impl Category {
             SET label = $1, description = $2, hierarchy = $3, weight = $4
             WHERE id = $5{}
             "#,
-            crate::tenant_scope::sql_filter("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .bind(&label)
         .bind(&description)
@@ -228,8 +309,7 @@ impl Category {
         .execute(pool)
         .await
         .context("failed to update category")?;
-        // A shared vocabulary reads on a site host but is the network's to
-        // change: nothing was updated, so nothing is reported as updated.
+        // Deleted meanwhile.
         if updated.rows_affected() == 0 {
             return Ok(None);
         }
@@ -250,7 +330,7 @@ impl Category {
         sqlx::query_as::<_, (String, String)>(AssertSqlSafe(format!(
             "SELECT DISTINCT owner_type, owner_id FROM category \
              WHERE owner_type IS NOT NULL AND owner_id IS NOT NULL{}",
-            crate::tenant_scope::sql_filter_shared("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .fetch_all(pool)
         .await
@@ -271,7 +351,7 @@ impl Category {
                 OR (owner_type, owner_id) IN \
                    (SELECT * FROM unnest($1::text[], $2::text[]))){} \
              ORDER BY weight, label",
-            crate::tenant_scope::sql_filter_shared("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .bind(owner_types)
         .bind(owner_ids)
@@ -285,7 +365,7 @@ impl Category {
         sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT id, label, description, hierarchy, weight, owner_type, owner_id \
              FROM category WHERE owner_type = $1 AND owner_id = $2{} ORDER BY weight, label",
-            crate::tenant_scope::sql_filter_shared("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .bind(owner_type)
         .bind(owner_id)
@@ -296,10 +376,11 @@ impl Category {
 
     /// Give a vocabulary an owner, or make it site-wide with `None`.
     pub async fn set_owner(pool: &PgPool, id: &str, owner: Option<(&str, &str)>) -> Result<()> {
+        CategoryRefused::if_stages_of_a_site(id)?;
         let (owner_type, owner_id) = owner.unzip();
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE category SET owner_type = $1, owner_id = $2 WHERE id = $3{}",
-            crate::tenant_scope::sql_filter("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .bind(owner_type)
         .bind(owner_id)
@@ -310,11 +391,12 @@ impl Category {
         Ok(())
     }
 
-    /// Check if a category exists.
+    /// Whether this request's site (the main site outside a request) has the
+    /// category `id`.
     pub async fn exists(pool: &PgPool, id: &str) -> Result<bool> {
         let exists: bool = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT EXISTS(SELECT 1 FROM category WHERE id = $1{})",
-            crate::tenant_scope::sql_filter_shared("tenant_id")
+            crate::tenant_scope::sql_filter_tenant_strict("tenant_id")
         )))
         .bind(id)
         .fetch_one(pool)
@@ -343,6 +425,12 @@ impl Tag {
     /// shares (hosted tenancy part 2). Empty outside a `host` request.
     fn sql_filter(prefix: &str) -> String {
         crate::tenant_scope::sql_filter_tag(prefix)
+    }
+
+    /// [`Self::sql_filter`] for a read of the tags of one category: outside a
+    /// `host` request too it is one site's, the main site's.
+    fn sql_filter_of_category(prefix: &str) -> String {
+        crate::tenant_scope::sql_filter_tag_of_category(prefix)
     }
 
     /// Find a tag by ID: a tag item, or a workflow stage.
@@ -393,7 +481,7 @@ impl Tag {
                AND (id = ANY($2) OR slug = ANY($3) \
                     OR lower(label) IN (SELECT lower(l) FROM unnest($4::text[]) AS l)){} \
              ORDER BY label, id",
-            Self::sql_filter("")
+            Self::sql_filter_of_category("")
         )))
         .bind(category_id)
         .bind(ids)
@@ -413,7 +501,7 @@ impl Tag {
     ) -> Result<Option<Self>> {
         let tag = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT {TAG_COLUMNS} FROM {TAGS} WHERE category_id = $1 AND slug = $2{}",
-            Self::sql_filter("")
+            Self::sql_filter_of_category("")
         )))
         .bind(category_id)
         .bind(slug)
@@ -428,7 +516,7 @@ impl Tag {
     pub async fn list_by_category(pool: &PgPool, category_id: &str) -> Result<Vec<Self>> {
         let tags = sqlx::query_as::<_, Self>(AssertSqlSafe(format!(
             "SELECT {TAG_COLUMNS} FROM {TAGS} WHERE category_id = $1{} ORDER BY weight, label, id",
-            Self::sql_filter("")
+            Self::sql_filter_of_category("")
         )))
         .bind(category_id)
         .fetch_all(pool)
@@ -496,7 +584,7 @@ impl Tag {
             FROM primary_occ
             ORDER BY sort_path
             "#,
-            tenant = Self::sql_filter("t.")
+            tenant = Self::sql_filter_of_category("t.")
         )))
         .bind(category_id)
         .fetch_all(pool)
@@ -571,7 +659,7 @@ impl Tag {
             WHERE t.category_id = $1 AND h.parent_id IS NULL{}
             ORDER BY t.weight, t.label
             "#,
-            Self::sql_filter("t.")
+            Self::sql_filter_of_category("t.")
         )))
         .bind(category_id)
         .fetch_all(pool)
@@ -886,13 +974,16 @@ impl Tag {
         Ok(true)
     }
 
-    /// Delete the category `category_id`, when it is this request's site's,
-    /// and every tag of it, in one transaction, each tag as [`Self::delete`]
-    /// deletes one: a category of the network takes the tags sites added to
-    /// it too, as the cascade of its rows did. The ids of the tags deleted;
-    /// `None`, with nothing changed, when the site has no such category of
-    /// its own.
+    /// Delete the category `category_id` of this request's site (of the main site
+    /// outside a request) and every tag that site has in it, in one transaction,
+    /// each tag as [`Self::delete`] deletes one. The ids of the tags deleted;
+    /// `None`, with nothing changed, when the site has no such category.
+    ///
+    /// # Errors
+    ///
+    /// [`CategoryRefused::Stages`] on a site's own host; or a statement's failure.
     pub async fn delete_category(pool: &PgPool, category_id: &str) -> Result<Option<Vec<Uuid>>> {
+        CategoryRefused::if_stages_of_a_site(category_id)?;
         let Some(gone) =
             crate::content::tag_kind::delete_tag_items(pool, TagDelete::Category(category_id))
                 .await?
@@ -977,7 +1068,7 @@ impl Tag {
     pub async fn count_by_category(pool: &PgPool, category_id: &str) -> Result<i64> {
         let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {TAGS} WHERE category_id = $1{}",
-            Self::sql_filter("")
+            Self::sql_filter_of_category("")
         )))
         .bind(category_id)
         .fetch_one(pool)

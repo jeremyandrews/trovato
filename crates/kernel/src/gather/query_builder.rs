@@ -179,6 +179,16 @@ impl GatherQueryBuilder {
         self
     }
 
+    /// The table the definition reads.
+    pub(super) fn base_table(&self) -> &str {
+        &self.definition.base_table
+    }
+
+    /// Whether the definition lists every site's rows on the network host.
+    pub(super) fn network_wide(&self) -> bool {
+        self.definition.network_wide
+    }
+
     /// Set the tenant ID for multi-tenant query filtering.
     pub fn with_tenant(mut self, tenant_id: Uuid) -> Self {
         self.tenant_id = Some(tenant_id);
@@ -187,8 +197,7 @@ impl GatherQueryBuilder {
     }
 
     /// Restrict joins onto per site tables to `tenant_id`'s rows (and the
-    /// shared ones a site sees: the network's vocabularies, the workflow
-    /// stages) without filtering the base table.
+    /// workflow stages, which every site sees) without filtering the base table.
     pub fn with_join_tenant(mut self, tenant_id: Uuid) -> Self {
         self.join_tenant_id = Some(tenant_id);
         self
@@ -1170,25 +1179,53 @@ impl GatherQueryBuilder {
     }
 
     /// What a site sees of a per site table a relationship reaches: its own
-    /// rows, plus what a site shares (the network's vocabularies and the
-    /// workflow stages, as the category models read them). `None` without a
-    /// tenant, or for a table that is not per site. Applied to joins and to
-    /// `exists` subqueries alike.
+    /// rows, and of the tags the workflow stages too, which every site shares.
+    /// Without a tenant only a relationship from or to `category` is limited
+    /// ([`Self::category_of_the_row`]). `None` for a table that is not per
+    /// site. Applied to joins and to `exists` subqueries alike.
     fn tenant_visibility(&self, rel: &QueryRelationship) -> Option<Cond> {
-        let tid = self.join_tenant_id?;
+        let Some(tid) = self.join_tenant_id else {
+            return self.category_of_the_row(rel);
+        };
         if !crate::tenant_scope::gathers_per_site(&rel.target_table) {
             return None;
         }
         let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
         Some(match rel.target_table.as_str() {
-            "category" => Cond::any()
-                .add(tenant_col.clone().eq(tid))
-                .add(tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)),
             "category_tag" => Cond::any()
                 .add(tenant_col.eq(tid))
                 .add(Expr::col((Alias::new(&rel.name), Alias::new("category_id"))).eq("stages")),
             _ => Cond::all().add(tenant_col.eq(tid)),
         })
+    }
+
+    /// Every site may have a category of one machine name, so a relationship
+    /// that names one, or leads from one, stays on the site of the row it
+    /// starts from; on the main site's when that row names no site.
+    fn category_of_the_row(&self, rel: &QueryRelationship) -> Option<Cond> {
+        let local = rel
+            .local_table
+            .as_deref()
+            .unwrap_or(&self.definition.base_table);
+        // The name is another relationship's, or the base table's.
+        let local_table = self
+            .definition
+            .relationships
+            .iter()
+            .find(|r| r.name == local)
+            .map_or(local, |r| r.target_table.as_str());
+        let per_site = crate::tenant_scope::is_per_site_table;
+        let names_category = rel.target_table == "category"
+            || (local_table == "category" && per_site(&rel.target_table));
+        if !names_category {
+            return None;
+        }
+        let tenant_col = Expr::col((Alias::new(&rel.name), Alias::new("tenant_id")));
+        Some(Cond::all().add(if per_site(local_table) {
+            tenant_col.equals((Alias::new(local), Alias::new("tenant_id")))
+        } else {
+            tenant_col.eq(crate::models::tenant::DEFAULT_TENANT_ID)
+        }))
     }
 
     /// The account the viewer's private rows are matched against; `None`

@@ -373,22 +373,30 @@ fn refusal(code: &'static str, message: &str) -> anyhow::Error {
     InvalidFieldValues(vec![FieldValueError::coded(PARENT, code, message)]).into()
 }
 
+/// A relation of every statement that locks a category for a tag write: it
+/// waits for the statements deleting sites
+/// ([`crate::models::ItemType::wait_for_site_deletions`]), and no row is locked
+/// before it answered, since rows are locked last. A statement deleting a site
+/// takes every category of it, so a write that held one and waited for another
+/// row of the site would stand in its way. `OFFSET 0` keeps it a subquery.
+const AFTER_SITE_DELETIONS: &str =
+    "(SELECT pg_advisory_xact_lock_shared(96, 1) OFFSET 0) site_deletions";
+
 /// Lock the category of the tag item `id` (`FOR NO KEY UPDATE`) and read its
 /// `hierarchy`, with the tag's category and site. `None` when the row has no
-/// category, or one its site does not see.
+/// category.
 async fn lock_category_of(
     conn: &mut PgConnection,
     id: Uuid,
 ) -> Result<Option<(String, Uuid, i16)>> {
     sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT c.id, i.tenant_id, c.hierarchy FROM item i \
-         JOIN category c ON c.id = i.category_id \
-              AND (c.tenant_id = i.tenant_id OR c.tenant_id = $2) \
+        "SELECT c.id, i.tenant_id, c.hierarchy FROM {AFTER_SITE_DELETIONS} \
+         CROSS JOIN item i \
+         JOIN category c ON c.id = i.category_id AND c.tenant_id = i.tenant_id \
          WHERE i.id = $1{} FOR NO KEY UPDATE OF c",
         crate::tenant_scope::sql_filter("i.tenant_id")
     )))
     .bind(id)
-    .bind(DEFAULT_TENANT_ID)
     .fetch_optional(conn)
     .await
     .context("failed to lock the tag's category")
@@ -561,22 +569,22 @@ async fn write_edges(
     Ok(())
 }
 
-/// Lock category `id`, the first statement of a tag write. `FOR NO KEY
-/// UPDATE`, which two tag writes of one category cannot both hold, and which
-/// lets a row that names the category (a tag of `category_tag`) be written
-/// meanwhile.
-async fn lock_category(conn: &mut PgConnection, id: &str) -> Result<()> {
-    sqlx::query(
-        "SELECT 1 FROM category WHERE id = $1 AND (tenant_id = $2 OR tenant_id = $3) \
-         FOR NO KEY UPDATE",
-    )
+/// Lock category `id` of this request's site (of the main site outside a
+/// request), the first statement of a tag write: `false` when it has none, or
+/// has none any more. `FOR NO KEY UPDATE`, which two tag writes of one category
+/// cannot both hold, and which lets a row that names the category (a tag of
+/// `category_tag`) be written meanwhile.
+async fn lock_category(conn: &mut PgConnection, id: &str) -> Result<bool> {
+    let found: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT 1 FROM {AFTER_SITE_DELETIONS} CROSS JOIN category c \
+         WHERE c.id = $1 AND c.tenant_id = $2 FOR NO KEY UPDATE OF c"
+    )))
     .bind(id)
     .bind(crate::tenant_scope::write_tenant())
-    .bind(DEFAULT_TENANT_ID)
-    .execute(conn)
+    .fetch_optional(conn)
     .await
     .context("failed to lock the category")?;
-    Ok(())
+    Ok(found.is_some())
 }
 
 /// A slug the unique index refused, as the `unique` refusal of the `slug`
@@ -754,7 +762,10 @@ pub(crate) async fn insert_tag_item(
     choose_slug: bool,
 ) -> Result<()> {
     let mut tx = pool.begin().await.context("failed to start a tag")?;
-    lock_category(&mut tx, category_id).await?;
+    if !lock_category(&mut tx, category_id).await? {
+        // Deleted since the caller read it.
+        return Err(TagRefused::CategoryNotFound.into());
+    }
     let has_slug = fields
         .get(SLUG)
         .and_then(Value::as_str)
@@ -893,7 +904,7 @@ impl TagsDeleted {
     /// tag does.
     pub(crate) async fn announce(&self, pool: &sqlx::PgPool) {
         // The category service's tag lists read the tag items: every server's.
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
+        crate::gather::category_service::bump_site();
         crate::menu::invalidate_config_menus();
         for tag in &self.tags {
             crate::gather::term_taps::deleted(*tag).await;
@@ -922,13 +933,12 @@ pub(crate) enum TagDelete<'a> {
 /// ([`Item::delete_in`]). The `tagged` count of a tag goes with it. An id
 /// that is not a tag item is left alone.
 ///
-/// A category is deleted only when it is this request's site's own (as
-/// [`Category::delete`] deletes one), and its tags of every site go with it,
-/// as the cascade of its rows took them before tags were items: each in its
-/// own site's scope, so what goes with it (its addresses, its menu links) is
-/// that site's. Its tags are read under its lock, which every write of a new
+/// A category is this request's site's own, the main site's outside a request,
+/// and that site's tags in it go with it, each in the site's scope, so what goes
+/// with a tag (its addresses, its menu links) is that site's. Another site's
+/// category of the name keeps its tags. Its tags are read under its lock, which every write of a new
 /// tag waits for, so none made meanwhile goes with the category's row alone.
-/// Nothing changes when the category is not the site's.
+/// Nothing changes when the site has no such category.
 ///
 /// `None` when nothing was deleted: no such tag, and no such category. The
 /// caller announces what went ([`TagsDeleted::announce`]) after this
@@ -947,38 +957,32 @@ pub(crate) async fn delete_tag_items(
     if let TagDelete::Tag(id) = what {
         tags.push((id, crate::tenant_scope::current()));
     }
+    let tenant = crate::tenant_scope::write_tenant();
     if let TagDelete::Category(category) = what {
-        let own: Option<i32> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT 1 FROM category WHERE id = $1{} FOR NO KEY UPDATE",
-            crate::tenant_scope::sql_filter("tenant_id")
-        )))
-        .bind(category)
-        .fetch_optional(&mut *tx)
-        .await
-        .context("failed to lock the category")?;
-        if own.is_none() {
+        if !lock_category(&mut tx, category).await? {
             return Ok(None);
         }
         // A statement of its own: what the writer that held the lock committed
         // is in its snapshot.
-        let of_category: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT id, tenant_id FROM item WHERE category_id = $1 AND kind = 2 ORDER BY id",
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM item WHERE category_id = $1 AND tenant_id = $2 AND kind = 2 \
+             ORDER BY id",
         )
         .bind(category)
+        .bind(tenant)
         .fetch_all(&mut *tx)
         .await
         .context("failed to read the category's tags")?;
         // The menus of every link that goes with a tag, before the first tag's row: a
         // save of a link holds its menu when it takes a share of its tag's.
-        let ids: Vec<Uuid> = of_category.iter().map(|(id, _)| *id).collect();
         crate::models::menu_link_store::hold_menus_of_links_to(&mut tx, &ids, &[], &[]).await?;
-        tags.extend(of_category.into_iter().map(|(id, tenant)| {
-            let scope = crate::tenant_scope::Scope {
-                tenant,
-                network_host: tenant == DEFAULT_TENANT_ID,
-            };
-            (id, Some(scope))
-        }));
+        // The site's own scope outside a request too, so what goes with a tag
+        // (its addresses, its menu links) is that site's.
+        let scope = crate::tenant_scope::Scope {
+            tenant,
+            network_host: tenant == DEFAULT_TENANT_ID,
+        };
+        tags.extend(ids.into_iter().map(|id| (id, Some(scope))));
     }
     let mut gone = TagsDeleted::default();
     let mut left = BTreeSet::new();
@@ -1001,15 +1005,13 @@ pub(crate) async fn delete_tag_items(
     }
     let category_gone = match what {
         TagDelete::Category(category) => {
-            sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM category WHERE id = $1{}",
-                crate::tenant_scope::sql_filter("tenant_id")
-            )))
-            .bind(category)
-            .execute(&mut *tx)
-            .await
-            .context("failed to delete the category")?
-            .rows_affected()
+            sqlx::query("DELETE FROM category WHERE id = $1 AND tenant_id = $2")
+                .bind(category)
+                .bind(tenant)
+                .execute(&mut *tx)
+                .await
+                .context("failed to delete the category")?
+                .rows_affected()
                 > 0
         }
         TagDelete::Tag(_) => false,
@@ -1073,7 +1075,7 @@ pub(crate) async fn create_kernel_tag(
         "SELECT c.tag_type FROM category c \
          JOIN LATERAL item_type_of($2, c.tag_type) y ON y.kind = 'tag' \
          WHERE c.id = $1{}",
-        crate::tenant_scope::sql_filter_shared("c.tenant_id")
+        crate::tenant_scope::sql_filter_tenant_strict("c.tenant_id")
     )))
     .bind(&new.category_id)
     // The type as the request's site reads it.
@@ -1267,32 +1269,14 @@ impl ItemService {
         let Some(category) = Category::find_by_id(&self.inner.pool, id).await? else {
             return Ok(None);
         };
-        let tag_type: String = sqlx::query_scalar(
-            "SELECT tag_type FROM category WHERE id = $1 AND (tenant_id = $2 OR tenant_id = $3)",
-        )
-        .bind(id)
-        .bind(crate::tenant_scope::write_tenant())
-        .bind(DEFAULT_TENANT_ID)
-        .fetch_one(&self.inner.pool)
-        .await
-        .context("failed to read the category's tag type")?;
+        let tag_type: String =
+            sqlx::query_scalar("SELECT tag_type FROM category WHERE id = $1 AND tenant_id = $2")
+                .bind(id)
+                .bind(crate::tenant_scope::write_tenant())
+                .fetch_one(&self.inner.pool)
+                .await
+                .context("failed to read the category's tag type")?;
         Ok(Some((category, tag_type)))
-    }
-
-    /// The category of the tag item `id` on this request's site; `None` for
-    /// a row with none.
-    async fn category_of(&self, id: Uuid) -> Result<Option<String>> {
-        Ok(
-            sqlx::query_scalar::<_, Option<String>>(AssertSqlSafe(format!(
-                "SELECT category_id FROM item WHERE id = $1{}",
-                crate::tenant_scope::sql_filter("tenant_id")
-            )))
-            .bind(id)
-            .fetch_optional(&self.inner.pool)
-            .await
-            .context("failed to read a tag's category")?
-            .flatten(),
-        )
     }
 
     /// Whether `user` may do `operation` on the tags of `category`, by the tag
@@ -1414,14 +1398,11 @@ impl ItemService {
         facts: &mut crate::access::AccessFacts,
         owner_key: Option<&str>,
     ) -> Result<()> {
-        let category = match self.category_of(item.id).await? {
-            Some(id) => Category::find_by_id(&self.inner.pool, &id).await?,
-            None => None,
-        };
+        let category = Category::of_tag(&self.inner.pool, item.id).await?;
         match category {
             Some(category) => self.owner_facts(&category, user, facts, owner_key).await,
-            // A tag whose category its site does not see is closed: as an
-            // owned one with no answer and no permission.
+            // A tag with no category is closed: as an owned one with no answer
+            // and no permission.
             None => facts.item.tag_owned = true,
         }
         Ok(())
@@ -1561,7 +1542,7 @@ impl ItemService {
         )
         .await?;
         // The category service's tag lists read the tag items: every server's.
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
+        crate::gather::category_service::bump_site();
         crate::gather::term_taps::item_inserted(&self.inner.pool, id).await;
         self.tag(id).await?.context("the tag just made is gone")
     }
@@ -1619,7 +1600,7 @@ impl ItemService {
                 }
                 Ok(Some(())) => {
                     // The category service's tag lists read the tag items: every server's.
-                    crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
+                    crate::gather::category_service::bump_site();
                     crate::gather::term_taps::item_updated(&self.inner.pool, id).await;
                     return self.tag(id).await;
                 }
@@ -1763,7 +1744,7 @@ impl ItemService {
         )
         .await?;
         // The category service's tag lists read the tag items: every server's.
-        crate::cache::generation::bump(crate::cache::generation::CacheKind::Categories);
+        crate::gather::category_service::bump_site();
         crate::gather::term_taps::item_updated(&self.inner.pool, id).await;
         self.load(id).await
     }
