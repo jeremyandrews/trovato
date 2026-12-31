@@ -8,6 +8,8 @@
 //! process's lenses. Requires Postgres and Redis.
 
 mod common;
+// Its plugins are not used here.
+#[allow(dead_code)]
 #[path = "common/install.rs"]
 mod install;
 
