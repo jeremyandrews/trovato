@@ -130,7 +130,7 @@ pub struct MediaWidget {
     pub help: Option<&'static str>,
     /// The line saying there may be more than is listed, escaped, and where a
     /// search for older media goes on
-    /// ([`crate::content::media_choices::Place::token`]).
+    /// (`crate::content::media_choices::Place::token`).
     pub older: Option<(String, String)>,
     /// The words last searched for.
     pub words: String,

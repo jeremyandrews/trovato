@@ -6,7 +6,7 @@
 //! `ItemService` takes the media item through its own create (the media rule's
 //! gate, the presave tap, the type's rules, the source's metadata), so it is
 //! published, or refused for want of an alternative text, as one made in the
-//! library is and whatever the item's own status, and [`NewMedia::write`]
+//! library is and whatever the item's own status, and `NewMedia::write`
 //! writes it as the first thing in the item's transaction. An item that is not
 //! saved leaves no media item.
 

@@ -195,9 +195,9 @@ impl ItemService {
         Ok(rows.into_iter().map(|row| (row.id, row.into())).collect())
     }
 
-    /// The newest [`NEWEST`] media items of `types` (every type when none) that
+    /// The newest `NEWEST` media items of `types` (every type when none) that
     /// `editor` may use and that hold `words` (any, when empty), past `after`.
-    /// One statement, which examines at most [`EXAMINED`] rows.
+    /// One statement, which examines at most `EXAMINED` rows.
     ///
     /// # Errors
     ///

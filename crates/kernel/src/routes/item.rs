@@ -190,7 +190,7 @@ pub struct ItemSubmission {
     /// Published flag.
     pub status: Option<i16>,
     /// Dynamic content fields, from a JSON body. A form body leaves this
-    /// `None` and carries [`Self::posted`] instead.
+    /// `None` and carries [`field@Self::posted`] instead.
     pub fields: Option<serde_json::Value>,
     /// Every pair of a form body and the files sent with it, for the forms
     /// pipeline; `None` on JSON.

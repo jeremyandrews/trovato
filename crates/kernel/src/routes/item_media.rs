@@ -4,13 +4,13 @@
 //! A form that offers an upload is sent in parts ([`ItemPost`]). "Find media"
 //! and "Show older" are submit buttons of the same form: the form comes back
 //! with everything that was typed, one field's select listing what was found
-//! ([`searches`]). What each field listed is kept in the form's state, on the
+//! (`searches`). What each field listed is kept in the form's state, on the
 //! server, so a form shown again for any reason lists the same media.
 //!
-//! An upload is checked with the rest of the submission ([`Pending::of`]),
-//! stored just before the save ([`store`]) and made a media item in the save's
+//! An upload is checked with the rest of the submission (`Pending::of`),
+//! stored just before the save (`store`) and made a media item in the save's
 //! own transaction ([`crate::content::media_uploads`]). The file of a save that
-//! is refused is taken away again ([`discard`]).
+//! is refused is taken away again (`discard`).
 
 use std::collections::HashMap;
 
