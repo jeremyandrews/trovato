@@ -146,6 +146,7 @@ mod tests {
             json::<Vec<crate::routes::flash::Message>>,
         ),
         ("form-state.json", json::<crate::form::FormState>),
+        ("form-state-comment.json", json::<crate::form::FormState>),
         ("gather-export-job.json", gather_export_job),
         ("gather-export-job-unnumbered.json", gather_export_job),
         ("gather-export-parts.json", |s| {

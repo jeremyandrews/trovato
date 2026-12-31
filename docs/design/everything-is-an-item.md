@@ -1788,7 +1788,9 @@ every kind is an item.
 10. **Comment fields and forms (BG11k).** **Built (BG11p10):**
     `crates/kernel/src/content/comment_fields.rs`,
     `crates/kernel/src/routes/comment_fields.rs`, tests
-    `crates/kernel/tests/comment_fields_test.rs` and
+    `crates/kernel/tests/comment_fields_test.rs`,
+    `crates/kernel/tests/comment_fields_access_test.rs`,
+    `crates/kernel/tests/comment_field_links_test.rs` and
     `crates/kernel/tests/comment_types_per_site_test.rs`. How it works is in
     [Design-Content-Model.md](Design-Content-Model.md#comment-items). Decided on
     the way:
