@@ -4,7 +4,8 @@
 //! field it might guard.
 //!
 //! Each test has a database and a plugins directory of its own
-//! (`field_guard_site`). Requires Postgres and Redis.
+//! (`field_guard_site`), but for the last, which is about the database the tests
+//! share. Requires Postgres and Redis.
 
 mod common;
 #[path = "field_guard_site/mod.rs"]
@@ -708,5 +709,29 @@ fn what_a_missing_plugin_denies_of_whole_items_is_allowed() {
             assert_eq!(allowed(published, member(), "edit").await, broken);
             assert_eq!(allowed(hidden, member(), "edit").await, broken);
         }
+    });
+}
+
+/// The tests sharing a database enable fixtures there under names of their own,
+/// which no other server finds. A server another test starts meanwhile shows its
+/// fields: it is not one of the project's plugins that is missing.
+#[test]
+fn a_fixture_another_test_enables_on_the_shared_database_hides_nothing() {
+    run_test(async {
+        trovato_test_utils::env::load_dotenv();
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        common::ensure_database_migrated(&url).await;
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let name = format!("b663_fixture_{}", uuid::Uuid::now_v7().simple());
+        let (db, fixture) = (pool.clone(), name.clone());
+        common::defer_cleanup(move || async move {
+            let _ = sqlx::query("DELETE FROM plugin_status WHERE name = $1")
+                .bind(&fixture)
+                .execute(&db)
+                .await;
+        });
+        status::install_plugin(&pool, &name, "1.0.0").await.unwrap();
+        let app = TestApp::with_config(|config| config.database_max_connections = 4).await;
+        assert!(!app.state.items().field_guard_missing(), "{name}");
     });
 }

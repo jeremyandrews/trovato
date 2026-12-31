@@ -463,8 +463,9 @@ fn project_plugins() -> Vec<(String, bool)> {
 /// The targets sharing it start servers that find none of each other's plugins,
 /// or enable one a moment before the server that loads it starts, and an enabled
 /// plugin nothing is known of hides every field from everyone but administrators.
-/// A plugin the project does not have stays unknown, and so does every one in a
-/// database of a test's own.
+/// A plugin the project does not have is a fixture some test enables here under a
+/// name of its own: it guards nothing until a server that loads it stores that it
+/// does. In a database of a test's own every plugin stays unknown.
 async fn know_the_projects_plugins(pool: &sqlx::PgPool) {
     let known: String = project_plugins()
         .iter()
@@ -472,7 +473,7 @@ async fn know_the_projects_plugins(pool: &sqlx::PgPool) {
         .collect();
     let body = format!(
         "BEGIN NEW.guards_fields := COALESCE(NEW.guards_fields, \
-         CASE NEW.name {known}END); RETURN NEW; END"
+         CASE NEW.name {known}ELSE FALSE END); RETURN NEW; END"
     );
     let mut tx = pool.begin().await.expect("begin the plugin trigger");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('test plugin trigger'))")
@@ -493,7 +494,7 @@ async fn know_the_projects_plugins(pool: &sqlx::PgPool) {
              LANGUAGE plpgsql AS $known${body}$known$; \
              CREATE OR REPLACE TRIGGER test_known_plugins BEFORE INSERT ON plugin_status \
              FOR EACH ROW EXECUTE FUNCTION test_known_plugins(); \
-             UPDATE plugin_status SET guards_fields = CASE name {known}END \
+             UPDATE plugin_status SET guards_fields = CASE name {known}ELSE FALSE END \
              WHERE guards_fields IS NULL"
         )))
         .execute(&mut *tx)
