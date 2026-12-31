@@ -534,6 +534,10 @@ async fn clear_and_bump_tables<'a>(tables: impl IntoIterator<Item = &'a str>) {
         .into_iter()
         .filter_map(CacheKind::for_table)
         .collect();
+    // A write of an address leads the link items written with it somewhere else.
+    if kinds.contains(&CacheKind::Menus) {
+        kinds.push(CacheKind::Items);
+    }
     // Two tables of one kind are one bump.
     kinds.sort_by_key(|kind| kind.as_str());
     kinds.dedup();

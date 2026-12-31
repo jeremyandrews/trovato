@@ -14,7 +14,7 @@ use super::review::{
     StaleReview,
 };
 use super::{ConflictResolution, PublishResult, StageService, execute, undo};
-use crate::models::menu_link_store::links;
+use crate::models::menu_link_store::{Among, hold_menus_of_links_to, leading_to};
 use crate::models::stage::{LIVE_STAGE_ID, Stage};
 use crate::tap::UserContext;
 
@@ -509,6 +509,10 @@ impl StageService {
                  nothing on it is discarded on its own. Nothing was discarded.",
             ));
         }
+        // The menus of the links that go with a staged item, before the item.
+        if let DiscardTarget::Item(id) = &target {
+            hold_menus_of_links_to(&mut tx, &[*id], &[]).await?;
+        }
         // A pending revision's item row first, as a stage or Live save of it
         // locks it: the release of what the revision alone held reads what
         // the item's other holders hold, and a save of the item must not
@@ -782,17 +786,14 @@ async fn discard_set(
             preview.aliases = aliases.iter().map(|(id, _)| *id).collect();
             let mut paths = sources;
             paths.extend(aliases.into_iter().map(|(_, alias)| alias));
-            preview.menu_links = stage_ids(
-                format!(
-                    "SELECT id FROM {} menu_link WHERE stage_id = $1 AND path = ANY($2) \
-                     ORDER BY id{lock_clause}",
-                    links!()
-                ),
-                paths,
-            )
-            .fetch_all(&mut **tx)
-            .await
-            .context("failed to find the staged menu links")?;
+            let among = Among {
+                stage: Some(stage_id),
+                lock,
+                ..Default::default()
+            };
+            let links = leading_to(tx, &[*id], &paths, among).await?;
+            preview.menu_links = links.into_iter().map(|link| link.id).collect();
+            preview.menu_links.sort_unstable();
         }
         DiscardTarget::Revision(id) => {
             // By its primary key (stage, item): one row, whatever the stage holds.

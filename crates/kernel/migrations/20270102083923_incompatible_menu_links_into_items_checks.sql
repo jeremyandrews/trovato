@@ -65,6 +65,191 @@ CREATE FUNCTION menu_link_written(fields JSONB) RETURNS TEXT LANGUAGE sql IMMUTA
     SELECT COALESCE(fields->>'_path', fields->'link'->>'uri')
 $$;
 
+-- The menu links by the address they are written with: whether a menu has a link
+-- with an address already, asked of every link that is written, and the links an
+-- address leads somewhere else when it changes hands. A link to a page is found by
+-- its reference besides. An address is indexed by its hash, since it may be longer
+-- than an index entry holds. By site first: every site has a link to `/`.
+--
+-- Built here, in the file's transaction, and not CONCURRENTLY in one of its own:
+-- the site is stopped meanwhile, and a concurrent build that is broken off leaves
+-- an index that stops the next start.
+CREATE INDEX idx_item_menu_link_written
+    ON item (tenant_id, (md5(COALESCE(fields->>'_path', fields->'link'->>'uri')))) WHERE kind = 7;
+
+-- ---------------------------------------------------------------------------
+-- Which page a link leads to
+-- ---------------------------------------------------------------------------
+
+-- The page a link of `site` with these `fields` leads to: the one its written
+-- address leads to, and when that leads nowhere the one it led to last, its
+-- `target_item`. NULL when it leads to no page, also when its address leads to
+-- something that is none. `menu_links_lead` keeps `target_item` the same page;
+-- every delete of a page asks this.
+CREATE FUNCTION menu_link_page(site UUID, fields JSONB) RETURNS UUID LANGUAGE sql STABLE AS $$
+    SELECT COALESCE(
+        menu_link_target(site, menu_link_written(fields)),
+        CASE WHEN fields->'link'->>'target_item' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              AND NOT EXISTS (SELECT 1 FROM url_alias a
+                              WHERE a.tenant_id = site AND a.alias = menu_link_written(fields)
+                                AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001')
+             THEN (fields->'link'->>'target_item')::uuid END)
+$$;
+
+-- The links written with one of the `addresses`, each of the site beside it, that
+-- lead to another page than their fields say, and that page: `were` is where the
+-- address led until now, if to a page, which a link follows when nobody has the
+-- address any more.
+CREATE FUNCTION menu_links_astray(sites UUID[], addresses TEXT[], were UUID[])
+RETURNS TABLE (id UUID, written TEXT, page UUID)
+LANGUAGE sql STABLE AS $$
+    SELECT l.id, g.address, led.page
+    FROM unnest(sites, addresses, were) AS g(site, address, was)
+    JOIN item l ON l.kind = 7 AND l.tenant_id = g.site
+         AND md5(COALESCE(l.fields->>'_path', l.fields->'link'->>'uri')) = md5(g.address)
+         AND menu_link_written(l.fields) = g.address
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(menu_link_page(l.tenant_id, l.fields),
+                        CASE WHEN g.was IS NOT NULL
+                              AND NOT EXISTS (SELECT 1 FROM url_alias a
+                                              WHERE a.tenant_id = g.site AND a.alias = g.address
+                                                AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001')
+                             THEN menu_link_target(g.site, '/item/' || g.was) END) AS page) led
+    WHERE l.fields->'link'->>'target_item' IS DISTINCT FROM led.page::text
+$$;
+
+-- Point those links at their pages, in the transaction that changed the addresses:
+-- their menus are locked first, as every writer of a link locks them, then the
+-- links, and each gets a revision and its reference. `changed` stays: nobody
+-- edited the link.
+CREATE FUNCTION menu_links_lead(sites UUID[], addresses TEXT[], were UUID[]) RETURNS VOID
+LANGUAGE plpgsql AS $$
+DECLARE
+    links UUID[];
+BEGIN
+    SELECT array_agg(a.id ORDER BY a.id) INTO links FROM menu_links_astray(sites, addresses, were) a;
+    IF links IS NULL THEN
+        RETURN;
+    END IF;
+    PERFORM 1 FROM menu m
+    WHERE EXISTS (SELECT 1 FROM item l WHERE l.id = ANY (links)
+                  AND l.tenant_id = m.tenant_id AND l.menu_name = m.name)
+    ORDER BY m.tenant_id, m.name FOR NO KEY UPDATE OF m;
+    PERFORM 1 FROM item l WHERE l.id = ANY (links) ORDER BY l.id FOR NO KEY UPDATE;
+    -- Read again, now that nobody else writes them.
+    WITH led AS MATERIALIZED (
+        SELECT a.id, a.page,
+               CASE WHEN a.page IS NULL
+                    THEN (l.fields - '_path') || jsonb_build_object('link', jsonb_build_object('uri', a.written))
+                    ELSE l.fields || jsonb_build_object('link', jsonb_build_object('target_item', a.page),
+                                                        '_path', a.written) END AS fields
+        FROM menu_links_astray(sites, addresses, were) a JOIN item l ON l.id = a.id
+    ), made AS (
+        INSERT INTO item_revision (id, item_id, author_id, title, status, fields, created, log,
+                                   tenant_id, retention_days)
+        SELECT gen_random_uuid(), l.id, l.author_id, l.title, l.status, led.fields,
+               EXTRACT(EPOCH FROM NOW())::BIGINT, 'Its address leads somewhere else', l.tenant_id,
+               l.retention_days
+        FROM led JOIN item l ON l.id = led.id
+        RETURNING id, item_id, fields
+    ), stored AS (
+        UPDATE item l SET fields = made.fields, current_revision_id = made.id
+        FROM made WHERE l.id = made.item_id
+    ), gone AS (
+        DELETE FROM item_reference r USING led
+        WHERE r.source_id = led.id AND r.field = 'link' AND r.target_id IS DISTINCT FROM led.page
+    )
+    INSERT INTO item_reference (target_id, source_id, field, stage_id, source_live_published, tenant_id)
+    SELECT led.page, l.id, 'link', l.stage_id,
+           l.stage_id = '0193a5a0-0000-7000-8000-000000000001' AND l.status = 1, l.tenant_id
+    FROM led JOIN item l ON l.id = led.id WHERE led.page IS NOT NULL
+    ON CONFLICT DO NOTHING;
+END;
+$$;
+
+-- Every writer of an address, whichever it is: a page's save, the address screens,
+-- a publish, an import, a page's delete, which takes its addresses along, and a
+-- plugin's own SQL. Only an address on Live leads a link anywhere.
+CREATE FUNCTION url_alias_leads_menu_links() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    live CONSTANT UUID := '0193a5a0-0000-7000-8000-000000000001';
+    sites UUID[];
+    addresses TEXT[];
+    were UUID[];
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        SELECT array_agg(n.tenant_id), array_agg(n.alias), array_agg(NULL::uuid)
+        INTO sites, addresses, were
+        FROM (SELECT DISTINCT tenant_id, alias FROM now_rows WHERE stage_id = live) n;
+    ELSIF TG_OP = 'DELETE' THEN
+        SELECT array_agg(o.tenant_id), array_agg(o.alias), array_agg(o.item_id)
+        INTO sites, addresses, were
+        FROM (SELECT DISTINCT ON (tenant_id, alias) tenant_id, alias, item_id
+              FROM old_rows WHERE stage_id = live
+              ORDER BY tenant_id, alias,
+                       (language = (SELECT g.id FROM language g WHERE g.is_default)) DESC,
+                       created DESC, id DESC) o;
+    ELSE
+        SELECT array_agg(c.tenant_id), array_agg(c.alias), array_agg(c.item_id)
+        INTO sites, addresses, were
+        FROM (SELECT DISTINCT ON (r.tenant_id, r.alias) r.tenant_id, r.alias, r.item_id
+              FROM (SELECT o.tenant_id, o.alias, o.stage_id, o.item_id, o.language, o.created,
+                           o.id, o.source, 1 AS was FROM old_rows o
+                    UNION ALL
+                    SELECT n.tenant_id, n.alias, n.stage_id, NULL, n.language, n.created,
+                           n.id, n.source, 0 FROM now_rows n) r
+              -- A row the statement left as it was, but for what leads nowhere.
+              WHERE r.stage_id = live
+                AND NOT EXISTS (SELECT 1 FROM old_rows o JOIN now_rows n ON n.id = o.id
+                                WHERE o.id = r.id
+                                  AND (o.tenant_id, o.alias, o.stage_id, o.source, o.language, o.created)
+                                    = (n.tenant_id, n.alias, n.stage_id, n.source, n.language, n.created))
+              ORDER BY r.tenant_id, r.alias, r.was DESC,
+                       (r.language = (SELECT g.id FROM language g WHERE g.is_default)) DESC,
+                       r.created DESC, r.id DESC) c;
+    END IF;
+    IF sites IS NOT NULL THEN
+        PERFORM menu_links_lead(sites, addresses, were);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER url_alias_leads_inserted AFTER INSERT ON url_alias
+    REFERENCING NEW TABLE AS now_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION url_alias_leads_menu_links();
+CREATE TRIGGER url_alias_leads_updated AFTER UPDATE ON url_alias
+    REFERENCING OLD TABLE AS old_rows NEW TABLE AS now_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION url_alias_leads_menu_links();
+CREATE TRIGGER url_alias_leads_deleted AFTER DELETE ON url_alias
+    REFERENCING OLD TABLE AS old_rows
+    FOR EACH STATEMENT EXECUTE FUNCTION url_alias_leads_menu_links();
+
+-- Of two pages with one address it is the default language's a link leads to, so
+-- another default leads such a link to the other page.
+CREATE FUNCTION default_language_leads_menu_links() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    sites UUID[];
+    addresses TEXT[];
+    were UUID[];
+BEGIN
+    SELECT array_agg(s.tenant_id), array_agg(s.alias), array_agg(NULL::uuid)
+    INTO sites, addresses, were
+    FROM (SELECT a.tenant_id, a.alias
+          FROM (SELECT DISTINCT l.tenant_id, menu_link_written(l.fields) AS address FROM item l
+                WHERE l.kind = 7) w
+          JOIN url_alias a ON a.tenant_id = w.tenant_id AND a.alias = w.address
+          WHERE a.stage_id = '0193a5a0-0000-7000-8000-000000000001'
+          GROUP BY a.tenant_id, a.alias HAVING count(DISTINCT a.source) > 1) s;
+    IF sites IS NOT NULL THEN
+        PERFORM menu_links_lead(sites, addresses, were);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER language_default_leads_menu_links AFTER UPDATE OF is_default ON language
+    FOR EACH ROW WHEN (NEW.is_default AND NOT OLD.is_default)
+    EXECUTE FUNCTION default_language_leads_menu_links();
+
 -- As `menu_link_has_a_menu` did (20261231144623_menu_records.sql): people and
 -- files are answered by `menu::link_path`, and whatever else writes a link may
 -- not give it a scheme that can run a script, or a control character, which a

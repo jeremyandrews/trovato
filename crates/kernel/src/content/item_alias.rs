@@ -102,6 +102,37 @@ fn or_refused(error: anyhow::Error, alias: &str) -> anyhow::Error {
     if taken(&error) { refused(alias) } else { error }
 }
 
+impl AliasWrite {
+    /// The addresses it may give the item: one, or, made from a title, that and the
+    /// suffixed forms tried after it.
+    fn addresses(&self) -> Vec<String> {
+        match self {
+            Self::Keep | Self::Retain | Self::Clear => Vec::new(),
+            Self::Set(alias) => vec![alias.clone()],
+            Self::Auto(base) => std::iter::once(base.clone())
+                .chain((1..AUTO_SUFFIXES).map(|n| format!("{base}-{n}")))
+                .collect(),
+        }
+    }
+
+    /// Lock the menus of the links this write of item `id` can change, before the
+    /// item's row: nothing when it leaves the address, and the item stays `on` its
+    /// stage.
+    pub(crate) async fn hold_menus(
+        &self,
+        conn: &mut PgConnection,
+        id: Uuid,
+        stays: bool,
+    ) -> Result<()> {
+        if stays && matches!(self, Self::Keep | Self::Retain) {
+            return Ok(());
+        }
+        let addresses = self.addresses();
+        let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
+        crate::models::menu_link_store::hold_menus_of_links_to(conn, &[id], &addresses).await
+    }
+}
+
 /// The item a write is for, as its locked row has it.
 #[derive(Debug, Clone, Copy)]
 pub struct Holder<'a> {

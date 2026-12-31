@@ -932,6 +932,8 @@ impl UserService {
 
         let actor = actor_of(acting_user).filter(|a| *a != id);
         let by = if actor.is_some() { "admin" } else { "self" };
+        // Before the first item row this deletion locks.
+        super::user_erasure::hold_menus(&mut tx, id).await?;
         super::user_erasure::plugin_rows(&mut tx, id, &requests).await?;
         let item_service = self.inner.tap_services.item_service();
         if reassign {

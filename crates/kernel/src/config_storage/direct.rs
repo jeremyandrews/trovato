@@ -2680,7 +2680,9 @@ impl DirectConfigStorage {
             ConfigEntity::PluginStatus(p) => self.save_plugin_status(p).await,
             ConfigEntity::PluginRow(r) => plugin_config::save_row(&self.pool, r).await,
         };
-        if navigation {
+        if matches!(entity, ConfigEntity::UrlAlias(_)) {
+            crate::models::MenuLink::led();
+        } else if navigation {
             crate::menu::invalidate_config_menus();
         }
         saved
@@ -2734,7 +2736,9 @@ impl DirectConfigStorage {
             entity_types::PLUGIN_STATUS => plugin_config::delete_status(&self.pool, id).await,
             _ => Err(anyhow::anyhow!("unknown entity type: {entity_type}")),
         };
-        if navigation {
+        if entity_type == entity_types::URL_ALIAS {
+            crate::models::MenuLink::led();
+        } else if navigation {
             crate::menu::invalidate_config_menus();
         }
         deleted

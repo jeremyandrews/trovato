@@ -1034,6 +1034,9 @@ impl Item {
         let now = chrono::Utc::now().timestamp();
         let revision_id = Uuid::now_v7();
 
+        // The menus of the links that go with the page, or that its new address
+        // leads here, before the page.
+        alias.hold_menus(tx, id, input.stage_id.is_none()).await?;
         let Some(current) = Self::lock_row(tx, id).await? else {
             return Ok(false);
         };
@@ -1806,6 +1809,7 @@ impl Item {
             .begin()
             .await
             .context("failed to start a forward revision")?;
+        alias.hold_menus(&mut tx, id, true).await?;
         // Only an item the request's site can see takes a revision.
         let Some(row) = Self::lock_row(&mut tx, id).await? else {
             anyhow::bail!("item not found: {id}");

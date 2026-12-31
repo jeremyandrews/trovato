@@ -7,9 +7,10 @@
 //! write of the item changes ([`keep_own_keys`]), hold the rest:
 //!
 //! - [`WRITTEN`]: how a link to a page was written, `/about` or `/item/{id}`.
-//!   It is drawn so for as long as it leads to that page, and by the page's
-//!   address after that. A link to a page without it is drawn by the page's
-//!   address.
+//!   The link leads where that address leads, whichever page has it, and is drawn
+//!   so. Only when it leads nowhere does the link follow the page it led to last,
+//!   and is drawn by that page's address. A link to a page without it is drawn by
+//!   the page's address.
 //! - [`UNDER`]: the link of another menu it is under, from before links were
 //!   items. Such a link is drawn at the top of its own menu, and goes when that
 //!   one is hidden or closed to the viewer.
@@ -20,7 +21,15 @@
 //! `tenant_id`. `20270102081034_incompatible_menu_links_into_items.sql` made the
 //! items of the links there were; `menu_move_test` holds the two together.
 //!
+//! `menu_link_page(site, fields)` is the page a link leads to. The page its
+//! fields name is that one: a trigger on `url_alias` points the links again in the
+//! transaction that changes a Live address (`menu_links_lead`), so a reader needs
+//! no more than the fields, and a delete of a page, which must not take a link
+//! that leads elsewhere, asks the function ([`leading_to`]).
+//!
 //! Every write locks the menus it touches first ([`crate::content::menu_tree`]).
+//! So does a write of a page that changes links with it, before the page's row
+//! ([`hold_menus_of_links_to`]).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -58,8 +67,7 @@ macro_rules! links {
                 WHEN l.own_path = '/item/' || l.target_id \
                   OR EXISTS (SELECT 1 FROM url_alias a \
                              WHERE a.tenant_id = l.tenant_id AND a.alias = l.own_path \
-                               AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001' \
-                               AND a.source = '/item/' || l.target_id) THEN l.own_path \
+                               AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001') THEN l.own_path \
                 ELSE COALESCE((SELECT a.alias FROM url_alias a \
                                WHERE a.source = '/item/' || l.target_id \
                                  AND a.tenant_id = l.tenant_id \
@@ -88,14 +96,13 @@ pub(crate) use links;
 /// [`links!`], for a statement of a test or a tool of the workspace.
 pub const LINK_ROWS: &str = links!();
 
-/// The links of the site `$4` that may lead to the path `$1` or to the item `$2`,
-/// by the indexes of both.
+/// The links of the site `$4` that may be drawn with the path `$1`, which leads to
+/// the item `$2`: written so, or to that item, by the indexes of both.
 macro_rules! leading_to {
     () => {
         "(SELECT i.id FROM item i \
            WHERE i.kind = 7 AND i.tenant_id = $4 \
-           AND md5(COALESCE(i.fields->'link'->>'target_item', i.fields->'link'->>'uri')) \
-               IN (md5($1), md5($2::uuid::text)) \
+           AND md5(COALESCE(i.fields->>'_path', i.fields->'link'->>'uri')) = md5($1) \
           UNION SELECT r.source_id FROM item_reference r \
            WHERE r.target_id = $2 AND r.field = 'link' AND r.tenant_id = $4)"
     };
@@ -244,6 +251,42 @@ async fn leads_to(conn: &mut PgConnection, tenant: Uuid, path: &str) -> Result<L
     })
 }
 
+/// Where a link written `written` leads that led to `target` last.
+async fn page_of(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    target: Option<Uuid>,
+    written: String,
+) -> Result<LeadsTo> {
+    let mut leads = LeadsTo {
+        target,
+        written: Some(written),
+    };
+    let mut fields = json!({});
+    leads.put(&mut fields);
+    leads.target = sqlx::query_scalar("SELECT menu_link_page($1, $2)")
+        .bind(tenant)
+        .bind(&fields)
+        .fetch_one(conn)
+        .await
+        .context("failed to read which page a link leads to")?;
+    Ok(leads)
+}
+
+/// Lead the menu link with these `fields`, of an earlier version, where its written
+/// address leads now.
+pub(crate) async fn lead_as_written(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    fields: &mut Value,
+) -> Result<()> {
+    if let Some(written) = fields.get(WRITTEN).and_then(Value::as_str) {
+        let leads = page_of(conn, tenant, target_in(fields), written.to_string()).await?;
+        leads.put(fields);
+    }
+    Ok(())
+}
+
 impl LeadsTo {
     /// Put it in `fields`.
     fn put(&self, fields: &mut Value) {
@@ -324,21 +367,21 @@ async fn path_is_taken(
     .context("failed to look for a link with this path")
 }
 
-/// Refuse the links `ids`, gone to another stage, when one of them is drawn with
-/// the path of another link of its menu there.
+/// Refuse the links `ids`, gone to another stage, when one of them is written with
+/// the path of another link of its menu there. Two written apart may come to be
+/// drawn alike, when their page changes its address: that keeps no page from being
+/// published.
 pub(crate) async fn refuse_taken_paths(conn: &mut PgConnection, ids: &[Uuid]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
     let taken: bool = sqlx::query_scalar(concat!(
-        "WITH gone AS MATERIALIZED (SELECT id, tenant_id, menu_name, stage_id, path FROM ",
+        "SELECT EXISTS (SELECT 1 FROM ",
         links!(),
-        " l WHERE id = ANY($1)), \
-         there AS MATERIALIZED (SELECT id, tenant_id, menu_name, stage_id, path FROM ",
-        links!(),
-        " l WHERE (tenant_id, menu_name) IN (SELECT tenant_id, menu_name FROM gone)) \
-         SELECT EXISTS (SELECT 1 FROM gone g JOIN there t USING (tenant_id, menu_name, stage_id, path) \
-                        WHERE t.id <> g.id)"
+        " g JOIN item t ON t.kind = 7 AND t.tenant_id = g.tenant_id \
+              AND t.menu_name = g.menu_name AND t.stage_id = g.stage_id AND t.id <> g.id \
+              AND md5(COALESCE(t.fields->>'_path', t.fields->'link'->>'uri')) = md5(g.written_path) \
+         WHERE g.id = ANY($1))"
     ))
     .bind(ids)
     .fetch_one(conn)
@@ -415,6 +458,11 @@ pub(crate) async fn insert(
         return Err(HeldElsewhere(link.id).into());
     }
     let leads = match leads {
+        // Its address may lead to another page by now.
+        Some(LeadsTo {
+            target,
+            written: Some(written),
+        }) => page_of(&mut *conn, tenant, target, written).await?,
         Some(leads) => leads,
         None => leads_to(&mut *conn, tenant, &link.path).await?,
     };
@@ -843,33 +891,124 @@ pub(crate) async fn delete(
     Ok((gone.rows_affected() > 0).then_some(tenant))
 }
 
-/// The links of `tenant`, or of any site, that lead to one of `items` or to one
-/// of `paths`, on every stage and in every menu, in the order of their menus:
-/// those that go when the items do.
+/// A link that leads to a page, as [`leading_to`] finds it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct LinkTo {
+    pub(crate) id: Uuid,
+    /// The path it is drawn with.
+    pub(crate) path: String,
+    pub(crate) tenant_id: Uuid,
+    /// The page it leads to (`menu_link_page`). `None` for one that only an
+    /// address of a stage leads there.
+    pub(crate) page: Option<Uuid>,
+}
+
+/// Which links [`leading_to`] looks among.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Among {
+    /// Those of this site, else of every site that has one of the items.
+    pub(crate) tenant: Option<Uuid>,
+    /// Those on this stage, else on every one.
+    pub(crate) stage: Option<Uuid>,
+    /// Hold their rows until the transaction ends.
+    pub(crate) lock: bool,
+}
+
+/// The links that lead to one of `items`, in the order of their menus: those that
+/// go when the items do. `paths` are the items' own paths and the addresses they
+/// have on any stage: a link written so goes too when its address leads nowhere on
+/// Live. One whose address leads to another page stays, whatever it was written
+/// for.
 pub(crate) async fn leading_to(
     conn: &mut PgConnection,
     items: &[Uuid],
     paths: &[String],
-    tenant: Option<Uuid>,
-) -> Result<Vec<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT l.id FROM item l WHERE l.kind = 7 AND ($3::uuid IS NULL OR l.tenant_id = $3) \
-         AND l.id IN (SELECT r.source_id FROM item_reference r \
-                      WHERE r.target_id = ANY($1) AND r.field = 'link' \
-                      UNION SELECT i.id FROM item i WHERE i.kind = 7 \
-                      AND ($3::uuid IS NULL OR i.tenant_id = $3) \
-                      AND md5(COALESCE(i.fields->'link'->>'target_item', i.fields->'link'->>'uri')) \
-                      = ANY(ARRAY(SELECT md5(p) FROM unnest($2::text[] || $1::text[]) p))) \
-         AND (l.fields->'link'->>'target_item' = ANY(ARRAY(SELECT t::text FROM unnest($1::uuid[]) t)) \
-              OR l.fields->'link'->>'uri' = ANY($2)) \
-         ORDER BY l.tenant_id, l.menu_name, l.id",
-    )
+    among: Among,
+) -> Result<Vec<LinkTo>> {
+    // By the references to the items, and by the addresses on their sites.
+    const FIND: &str = concat!(
+        "SELECT l.id, l.path, l.tenant_id, to_page.page FROM ",
+        links!(),
+        " l CROSS JOIN LATERAL (SELECT menu_link_page(l.tenant_id, l.fields) AS page) to_page \
+         WHERE l.id IN (SELECT r.source_id FROM item_reference r \
+                        WHERE r.target_id = ANY($1) AND r.field = 'link' \
+                        UNION \
+                        SELECT i.id FROM (SELECT DISTINCT tenant_id FROM item WHERE id = ANY($1)) site \
+                        JOIN item i ON i.tenant_id = site.tenant_id AND i.kind = 7 \
+                         AND md5(COALESCE(i.fields->>'_path', i.fields->'link'->>'uri')) \
+                             = ANY(ARRAY(SELECT md5(p) FROM unnest($2::text[]) p))) \
+         AND ($3::uuid IS NULL OR l.tenant_id = $3) AND ($4::uuid IS NULL OR l.stage_id = $4) \
+         AND (to_page.page = ANY($1) \
+              OR (to_page.page IS NULL AND l.written_path = ANY($2) \
+                  AND NOT EXISTS (SELECT 1 FROM url_alias a \
+                                  WHERE a.tenant_id = l.tenant_id AND a.alias = l.written_path \
+                                    AND a.stage_id = '0193a5a0-0000-7000-8000-000000000001' \
+                                    AND a.source <> ALL($2)))) \
+         ORDER BY l.tenant_id, l.menu_name, l.id"
+    );
+    const HOLD: &str = " FOR UPDATE OF l";
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{FIND}{}",
+        if among.lock { HOLD } else { "" }
+    )))
     .bind(items)
     .bind(paths)
-    .bind(tenant)
+    .bind(among.tenant)
+    .bind(among.stage)
     .fetch_all(conn)
     .await
     .context("failed to find the menu links to an item")
+}
+
+/// Lock the menus of the links that a write of `items` can change, before it locks
+/// any of them: those that lead to one of them, those written with an address one
+/// of them has or with one of `addresses`, which it is given, and the links among
+/// the `items`. A save of a link holds its menu when it takes a share of its page's
+/// row, so a writer that held the page and then asked for the menu would end one
+/// of the two.
+///
+/// # Errors
+///
+/// A statement's failure.
+pub(crate) async fn hold_menus_of_links_to(
+    conn: &mut PgConnection,
+    items: &[Uuid],
+    addresses: &[&str],
+) -> Result<()> {
+    let mut held: BTreeSet<(Uuid, String)> = BTreeSet::new();
+    loop {
+        let menus: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH written AS ( \
+                 SELECT i.tenant_id, p.path FROM item i CROSS JOIN LATERAL ( \
+                     SELECT unnest($2::text[] || ('/item/' || i.id)) AS path \
+                     UNION SELECT a.alias FROM url_alias a \
+                     WHERE a.item_id = i.id AND a.tenant_id = i.tenant_id) p \
+                 WHERE i.id = ANY($1)), \
+             links AS ( \
+                 SELECT source_id AS id FROM item_reference \
+                 WHERE target_id = ANY($1) AND field = 'link' \
+                 UNION SELECT id FROM item WHERE id = ANY($1) AND kind = 7 \
+                 UNION SELECT l.id FROM written w JOIN item l \
+                     ON l.kind = 7 AND l.tenant_id = w.tenant_id \
+                    AND md5(COALESCE(l.fields->>'_path', l.fields->'link'->>'uri')) = md5(w.path)) \
+             SELECT m.tenant_id, m.name::text FROM menu m \
+             WHERE (m.tenant_id, m.name) IN (SELECT l.tenant_id, l.menu_name FROM item l \
+                                             WHERE l.id IN (SELECT id FROM links) AND l.kind = 7) \
+             ORDER BY m.tenant_id, m.name{}",
+            menu_tree::menu_lock()
+        )))
+        .bind(items)
+        .bind(addresses)
+        .fetch_all(&mut *conn)
+        .await
+        .context("failed to lock the menus of the links to an item")?;
+        // A link that went to another menu while this waited for the one it was in.
+        let found = held.len();
+        held.extend(menus);
+        if held.len() == found {
+            return Ok(());
+        }
+    }
 }
 
 /// The `fields` a write of a stored menu link item leaves, with the keys only

@@ -176,6 +176,18 @@ impl MenuLink {
         crate::cache::generation::bump_tenant(crate::cache::generation::CacheKind::Items, tenant);
     }
 
+    /// What a write of an address clears on every server, once it has committed: the
+    /// menus drawn, and the items of the site, since the link items written with that
+    /// address may lead to another page now (`menu_links_lead`).
+    pub(crate) fn led() {
+        use crate::cache::generation::{CacheKind, bump, bump_tenant};
+        crate::menu::invalidate_config_menus();
+        match crate::tenant_scope::tenant() {
+            Some(tenant) => bump_tenant(CacheKind::Items, tenant),
+            None => bump(CacheKind::Items),
+        }
+    }
+
     /// Find a menu link by ID.
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> Result<Option<Self>> {
         let link = sqlx::query_as::<_, MenuLink>(AssertSqlSafe(scoped(concat!(
@@ -566,19 +578,24 @@ impl MenuLink {
         Ok(())
     }
 
-    /// Delete every menu link of `tenant`, or of any site, to one of `items`, or to
-    /// any of `paths`, on every stage and in every menu, inside the caller's transaction, each as
-    /// [`Self::delete_in`] does. Returns the number deleted.
+    /// Delete every menu link of `tenant`, or of any site, that leads to one of
+    /// `items`, whose paths and addresses `paths` are, on every stage and in every
+    /// menu, inside the caller's transaction, each as [`Self::delete_in`] does.
+    /// Returns the number deleted.
     pub(crate) async fn delete_to_in(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         items: &[Uuid],
         paths: &[String],
         tenant: Option<Uuid>,
     ) -> Result<u64> {
-        let ids = menu_link_store::leading_to(&mut *tx, items, paths, tenant).await?;
+        let among = menu_link_store::Among {
+            tenant,
+            ..Default::default()
+        };
+        let links = menu_link_store::leading_to(&mut *tx, items, paths, among).await?;
         let mut deleted = 0;
-        for id in ids {
-            if menu_link_store::delete(&mut *tx, id, tenant)
+        for link in links {
+            if menu_link_store::delete(&mut *tx, link.id, tenant)
                 .await?
                 .is_some()
             {

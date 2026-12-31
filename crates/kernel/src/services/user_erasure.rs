@@ -543,11 +543,30 @@ async fn release_translations(
     Ok(())
 }
 
+/// Lock the menus of the links an erasure of `account` changes, before it locks an
+/// item (`menu_link_store::hold_menus_of_links_to`): those that lead to one of its
+/// pages, those it wrote, and those that name a file of its. At once for the whole
+/// erasure, which takes the pages in batches and holds each batch to its end.
+pub(crate) async fn hold_menus(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let items: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM item WHERE author_id=$1 \
+         UNION SELECT media_id FROM file_managed WHERE owner_id=$1 AND media_id IS NOT NULL",
+    )
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?;
+    crate::models::menu_link_store::hold_menus_of_links_to(tx, &items, &[]).await
+}
+
 pub(crate) async fn erase(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: uuid::Uuid,
     service: Option<(&crate::content::ItemService, &crate::tap::UserContext)>,
 ) -> anyhow::Result<Impact> {
+    hold_menus(tx, id).await?;
     let impact = impact(tx, id).await?;
     super::data_export::queue_account_parts(tx, id).await?;
     let hosts = crate::content::comment_kind::hold_hosts_of_author(tx, id).await?;

@@ -112,6 +112,15 @@ pub(crate) fn parent_in(fields: &Value) -> std::result::Result<Option<Uuid>, NoP
     }
 }
 
+/// How a statement over `menu` alone locks the menus it finds.
+pub(crate) fn menu_lock() -> &'static str {
+    if super::item_checks::test_hooks::menu_lock_disabled() {
+        ""
+    } else {
+        " FOR NO KEY UPDATE"
+    }
+}
+
 /// Lock the menus `names` of the site written now until the transaction on
 /// `conn` ends, in name order: the first statement of a writer of menu links.
 ///
@@ -131,11 +140,7 @@ pub(crate) async fn locked_menus(
     let mut names = names.to_vec();
     names.sort_unstable();
     names.dedup();
-    let lock = if super::item_checks::test_hooks::menu_lock_disabled() {
-        ""
-    } else {
-        " FOR NO KEY UPDATE"
-    };
+    let lock = menu_lock();
     let found: Vec<(String, i32)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT name, max_depth FROM menu WHERE tenant_id = $1 AND name = ANY($2) \
          ORDER BY name{lock}"

@@ -115,7 +115,7 @@ impl UrlAlias {
         .fetch_one(pool)
         .await
         .context("failed to create url alias")?;
-        crate::menu::invalidate_config_menus();
+        crate::models::MenuLink::led();
 
         Ok(alias)
     }
@@ -887,7 +887,7 @@ impl UrlAlias {
         .fetch_optional(pool)
         .await
         .context("failed to update url alias")?;
-        crate::menu::invalidate_config_menus();
+        crate::models::MenuLink::led();
 
         Ok(updated)
     }
@@ -901,7 +901,7 @@ impl UrlAlias {
         .execute(pool)
         .await
         .context("failed to delete url alias")?;
-        crate::menu::invalidate_config_menus();
+        crate::models::MenuLink::led();
 
         Ok(result.rows_affected() > 0)
     }
@@ -931,7 +931,7 @@ impl UrlAlias {
         .execute(pool)
         .await
         .context("failed to delete url aliases by source")?;
-        crate::menu::invalidate_config_menus();
+        crate::models::MenuLink::led();
 
         Ok(result.rows_affected())
     }

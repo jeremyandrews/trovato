@@ -137,7 +137,7 @@ impl UrlAliasService {
         .context("failed to delete the stage's url aliases")?
         .rows_affected();
         if removed > 0 {
-            crate::menu::invalidate_config_menus();
+            crate::models::MenuLink::led();
             self.audit
                 .record(
                     "delete",
