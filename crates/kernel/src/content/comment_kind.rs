@@ -2138,8 +2138,7 @@ impl ItemService {
             let may = self
                 .field_access_decisions(user, item_type, &refused, operation)
                 .await;
-            // One nothing decides is open, as everywhere.
-            refused.retain(|name| may.get(name) == Some(&false));
+            refused.retain(|name| may.get(name) != Some(&true));
         }
         if refused.is_empty() {
             return Ok(());
@@ -2905,7 +2904,7 @@ impl ItemService {
             .await;
         let public: Map<String, Value> = names
             .into_iter()
-            .filter(|name| may.get(name) != Some(&false))
+            .filter(|name| may.get(name) == Some(&true))
             .map(|name| {
                 let value = comment.fields.get(&name).cloned().unwrap_or_default();
                 (name, value)
@@ -2918,7 +2917,7 @@ impl ItemService {
         };
         for field in &added {
             // One whose links are all left out is as one that holds nothing.
-            if may.get(&field.field_name) != Some(&false) {
+            if may.get(&field.field_name) == Some(&true) {
                 values
                     .entry(field.field_name.clone())
                     .or_insert(Value::Null);

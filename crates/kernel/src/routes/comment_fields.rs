@@ -161,8 +161,8 @@ impl FieldForm {
                 .into_iter()
                 .map(|name| {
                     let mode = FieldMode::from_decisions(
-                        may_view.get(&name).copied().unwrap_or(true),
-                        may_edit.get(&name).copied().unwrap_or(true),
+                        may_view.get(&name).copied().unwrap_or(false),
+                        may_edit.get(&name).copied().unwrap_or(false),
                         stored.is_none(),
                     );
                     (name, mode)
@@ -472,7 +472,7 @@ pub(crate) async fn values(
         let comment = &comments[at];
         let fields: Map<String, Value> = names
             .into_iter()
-            .filter(|name| may.get(name).copied().unwrap_or(true))
+            .filter(|name| may.get(name).copied().unwrap_or(false))
             .filter_map(|name| comment.fields.get(&name).cloned().map(|v| (name, v)))
             .collect();
         let fields = Value::Object(fields);

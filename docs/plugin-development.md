@@ -2266,7 +2266,12 @@ guards, so when it cannot be asked the kernel hides all of them:
   asked about elsewhere on the page included. The next request asks again.
 
 Saving an item meanwhile keeps the values its author cannot see and refuses a
-change to one. No cache keeps a page made without its fields. The static search
+change to one. The fields a site adds to its comments follow the same rule, on every
+page, form and answer that has a comment, and `public_fields` in a comment tap is
+then empty. The words of a comment stay on its pages: like a title, they are shown by
+the rules of the comment, and this tap is not asked about them there. Only listings
+made with Gather, the item tools and the version screens, which do ask about `body`,
+leave them out. No cache keeps a page made without its fields. The static search
 index leaves the fields out and gets them back with cron once the plugins answer.
 The log says which plugin and why, and **Plugins** (`/admin/plugins`) names it;
 `trovato plugin list` gives the reason of one that did not load. So return a result for every input you can parse, and

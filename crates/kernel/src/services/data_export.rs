@@ -6,6 +6,7 @@ use crate::{
     file::FileStorage,
     models::{Role, SiteConfig, User, tenant::DEFAULT_TENANT_ID},
     permissions::PermissionService,
+    plugin::field_guards,
     services::{
         email::{EmailService, NewMail},
         session_registry::SessionRegistry,
@@ -200,7 +201,8 @@ async fn linked_items(
 /// Asked right before the document is written, which reads the comments as they
 /// are then: what is decided earlier can be taken from the person before that.
 /// What cannot be decided is withheld and logged by name, and the document says
-/// that something was left out.
+/// that something was left out; so is everything while a plugin that guards fields
+/// is missing or does not answer ([`crate::plugin::field_guards`]).
 pub(crate) async fn viewable_fields(
     pool: &PgPool,
     items: Option<Arc<ItemService>>,
@@ -230,20 +232,26 @@ pub(crate) async fn viewable_fields(
                 .viewable_added_fields(&viewer, &item_type, &names)
                 .await?;
             let linked = linked_items(pool, items, &viewer, (site, &item_type), &fields).await?;
-            anyhow::Ok(Viewable { fields, linked })
+            anyhow::Ok((
+                Viewable { fields, linked },
+                items.hides_every_field(&viewer),
+            ))
         };
+        let decide = field_guards::noting_failures(decide);
         // A job over every site of a hosted install is in no site's scope.
-        let decided = if tenant_scope::current().is_none() && crate::background_fair::hosted() {
-            let scope = tenant_scope::Scope {
-                tenant: site,
-                network_host: site == DEFAULT_TENANT_ID,
+        let (decided, unanswered) =
+            if tenant_scope::current().is_none() && crate::background_fair::hosted() {
+                let scope = tenant_scope::Scope {
+                    tenant: site,
+                    network_host: site == DEFAULT_TENANT_ID,
+                };
+                tenant_scope::scope(scope, decide).await
+            } else {
+                decide.await
             };
-            tenant_scope::scope(scope, decide).await
-        } else {
-            decide.await
-        };
         match decided {
-            Ok(fields) => {
+            Ok((fields, hidden)) => {
+                viewable.undecided |= hidden || unanswered;
                 viewable.by_type.insert((site, item_type), fields);
             }
             Err(e) => {

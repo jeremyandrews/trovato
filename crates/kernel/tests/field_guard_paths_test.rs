@@ -8,6 +8,8 @@
 //! unguarded field is there and the guarded one is not: a path that shows
 //! neither would prove nothing. Requires Postgres and Redis.
 
+#[path = "common/comment_fields.rs"]
+mod comment_fields;
 mod common;
 #[path = "field_guard_site/mod.rs"]
 mod field_guard_site;
@@ -841,6 +843,687 @@ fn a_data_export_leaves_the_fields_out_and_says_so() {
                 let value = format!("\"value\":\"{OPEN}\"");
                 assert!(export.contains(&value), "the control: {export}");
             }
+        }
+    });
+}
+
+// =============================================================================
+// The fields of a comment (BG11 part 10)
+// =============================================================================
+
+/// The type of the comments, and of the content they are on.
+const SAID: &str = "guarded_comment";
+const TALKED: &str = "talked_note";
+/// The plugin that writes down what each comment tap is sent.
+const RECORDER: &str = "test_comment_taps";
+
+/// A comment with both fields on a page everybody reads, its author, and one who
+/// may edit every comment and is no administrator.
+struct Talk {
+    host: Uuid,
+    comment: Uuid,
+    author: (Uuid, String),
+    moderator: (Uuid, String),
+}
+
+/// What of `path` a check of all of them says, by the kind of the reader.
+type Read = Vec<(String, String)>;
+
+/// Give the site comments whose type has the guarded field and the other one, and
+/// the plugins comments need. Before the server starts.
+async fn with_comments(site: &Site) {
+    use trovato_kernel::models::item_type::{CreateItemType, ItemType};
+    let taps = common::project_root().join("plugins").join(RECORDER);
+    let read = |extension: &str| {
+        let file = taps.join(format!("{RECORDER}.{extension}"));
+        std::fs::read(&file)
+            .unwrap_or_else(|e| panic!("{e}: build it with ./scripts/ci-build-plugins.sh"))
+    };
+    let manifest = String::from_utf8(read("info.toml")).unwrap();
+    site.write(RECORDER, &manifest, "");
+    let module = site.plugins.join(RECORDER).join(format!("{RECORDER}.wasm"));
+    std::fs::write(module, read("wasm")).unwrap();
+    // It opens the comment screens by being enabled.
+    let idle = field_guard_site::manifest("trovato_comments", "", "");
+    let module = r#"(module (memory (export "memory") 1))"#;
+    site.write("trovato_comments", &idle, module);
+    for plugin in [RECORDER, "trovato_comments"] {
+        site.enable(plugin).await;
+    }
+    let added = [
+        comment_fields::text(PRIVATE, "Private note"),
+        comment_fields::text(PUBLIC, "Public note"),
+    ];
+    for (name, kind, settings) in [
+        (SAID, "comment", comment_fields::comment_settings(&added)),
+        (
+            TALKED,
+            "content",
+            json!({ "fields": [], "comment_mode": "open", "comment_type": SAID }),
+        ),
+    ] {
+        ItemType::upsert(
+            site.pool(),
+            CreateItemType {
+                type_name: name.to_string(),
+                label: name.to_string(),
+                description: None,
+                has_title: Some(true),
+                title_label: None,
+                plugin: "core".to_string(),
+                settings: Some(settings),
+                kind: kind.to_string(),
+            },
+        )
+        .await
+        .expect("make the type");
+    }
+}
+
+/// Write a comment of `author` holding both values, straight to the database.
+async fn commented(app: &TestApp, host: Uuid, author: Uuid) -> Uuid {
+    let id = common::comments::Seed::new(host, author, "Said aloud")
+        .store(&app.db)
+        .await;
+    sqlx::query("UPDATE item SET type = $2, fields = fields || $3 WHERE id = $1")
+        .bind(id)
+        .bind(SAID)
+        .bind(json!({ PRIVATE: SECRET, PUBLIC: OPEN }))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    app.state.items().invalidate(id);
+    id
+}
+
+/// What the open field holds in the older version of a [`Talk`]'s comment.
+const OPEN_OF_OLD: &str = "Quokkaopen of old";
+
+/// Make a [`Talk`]. The comment has an older version with other values, for the
+/// screens of versions.
+async fn talk(app: &TestApp) -> Talk {
+    use comment_fields::{COMMENTER, EVERY_COMMENT, host_of};
+    let host = host_of(app, TALKED, "Talked about").await;
+    let author = common::user_holding(app, "said", COMMENTER).await;
+    let held = [COMMENTER, EVERY_COMMENT].concat();
+    let moderator = common::user_holding(app, "moderates", &held).await;
+    let comment = commented(app, host, author.0).await;
+    for (word, open) in [("Said before", OPEN_OF_OLD), ("Said aloud", OPEN)] {
+        let whole = json!({ "body": { "value": word, "format": "plain_text" },
+                            PRIVATE: SECRET, PUBLIC: open });
+        let change = serde_json::from_value(json!({ "fields": whole })).unwrap();
+        app.state
+            .items()
+            .update(comment, change, &admin())
+            .await
+            .expect("make a version");
+    }
+    Talk {
+        host,
+        comment,
+        author,
+        moderator,
+    }
+}
+
+/// The gathers of comments: of the whole fields, of each, of every type, with an
+/// exposed filter that offers its values, and in the order of the field.
+async fn comment_gathers(app: &TestApp) -> Vec<&'static str> {
+    let field = format!("fields.{PUBLIC}");
+    let picked = json!([{ "field_name": "id" }, { "field_name": "fields" },
+                        { "field_name": field, "label": "Public" },
+                        { "field_name": format!("fields.{PRIVATE}"), "label": "Private" }]);
+    let of_type = json!({ "base_table": "item", "kinds": ["comment"], "item_type": SAID });
+    let exposed = json!({ "field": field, "operator": "equals", "value": null, "exposed": true });
+    let mut offered = exposed.clone();
+    offered["widget"] = json!({ "type": "dynamic_options", "source_field": field });
+    let up = json!([{ "field": field, "direction": "asc" }]);
+    let down = json!([{ "field": field, "direction": "desc" }]);
+    let made = [
+        ("said_whole", json!({})),
+        ("said_picked", json!({ "fields": picked })),
+        ("said_any_type", json!({ "item_type": null })),
+        ("said_filter", json!({ "filters": [exposed] })),
+        (
+            "said_filter_any",
+            json!({ "filters": [exposed], "item_type": null }),
+        ),
+        (
+            "said_offers",
+            json!({ "filters": [offered], "fields": [{ "field_name": "id" }] }),
+        ),
+        ("said_up", json!({ "sorts": up })),
+        ("said_down", json!({ "sorts": down })),
+    ];
+    let mut ids = Vec::new();
+    for (id, more) in made {
+        let mut definition = of_type.clone();
+        for (key, value) in more.as_object().unwrap() {
+            definition[key] = value.clone();
+        }
+        let query = serde_json::from_value(json!({
+            "query_id": id, "label": id, "definition": definition, "plugin": "core",
+            "display": { "format": "table", "items_per_page": 10 },
+        }))
+        .unwrap();
+        app.state.gather().register_query(query).await.unwrap();
+        ids.push(id);
+    }
+    ids
+}
+
+/// Everything that shows a comment: its item's page and its own, the forms and
+/// their previews, moderation, the JSON API, the versions and the other screens of
+/// an item, gathers, the tools, what another plugin is given, and the export.
+async fn everywhere_a_comment_is(app: &TestApp, talk: &Talk) -> Read {
+    let (host, id) = (talk.host, talk.comment);
+    let (author, moderator) = (&talk.author.1, &talk.moderator.1);
+    let mut read = Read::new();
+    let anywhere = [
+        format!("/item/{host}"),
+        format!("/api/v1/item/{host}/comments"),
+        format!("/api/v1/comment/{id}"),
+    ];
+    let gathers = [
+        "said_whole",
+        "said_picked",
+        "said_any_type",
+        "said_filter",
+        "said_offers",
+        "said_up",
+    ];
+    for cookies in ["", author, moderator] {
+        for path in &anywhere {
+            read.push((path.clone(), page(app, path, cookies).await));
+        }
+        for gather in gathers {
+            for path in [
+                format!("/api/v1/query/{gather}/execute"),
+                format!("/gather/{gather}"),
+            ] {
+                read.push((path.clone(), page(app, &path, cookies).await));
+            }
+        }
+    }
+    for (cookies, path) in [
+        (author, format!("/comment/reply/{host}/{id}")),
+        (author, format!("/comment/{id}/edit")),
+        (moderator, format!("/comment/{id}/edit")),
+        (moderator, "/admin/content/comments".to_string()),
+        (moderator, format!("/admin/content/comments/{id}/edit")),
+    ] {
+        read.push((path.clone(), page(app, &path, cookies).await));
+    }
+    // The form under a preview, with the comment it answers above it.
+    let from = format!("/comment/reply/{host}/{id}");
+    let to = format!("/api/v1/item/{host}/comments");
+    let parent = id.to_string();
+    let pairs = [
+        ("parent_id", parent.as_str()),
+        ("body", "Not sent yet"),
+        ("preview", "1"),
+    ];
+    let shown = comment_fields::submit(app, author, &from, "comment_form", &to, &pairs).await;
+    assert!(shown.html.contains("Not sent yet"), "{}", shown.html);
+    read.push(("the preview of an answer".to_string(), shown.html));
+    // The edit form shown again for an error.
+    let edit = format!("/comment/{id}/edit");
+    let again =
+        comment_fields::submit(app, author, &edit, "comment_edit", &edit, &[("body", "")]).await;
+    assert_eq!(again.status, 422, "{}", again.html);
+    read.push(("the edit form shown again".to_string(), again.html));
+    // Every screen of an item, those that lead elsewhere followed.
+    let all = comment_fields::versions(app, id).await;
+    for path in comment_fields::item_pages(id, [all[0], all[all.len() - 1]]) {
+        let answer = comment_fields::get(app, moderator, &path).await;
+        read.push((path, answer.html));
+    }
+    let token = common::tool_token(app, talk.moderator.0).await;
+    for (tool, input) in [
+        ("item_get", json!({ "id": id })),
+        ("item_list", json!({ "type": SAID })),
+        ("gather_run", json!({ "query_id": "said_whole" })),
+        ("search_query", json!({ "query": OPEN })),
+    ] {
+        let (_, body) = common::call_tool(app, &token, tool, input).await;
+        read.push((format!("the tool {tool}"), body.to_string()));
+    }
+    for (func, input) in [
+        ("get-item", id.to_string()),
+        ("query-items", json!({ "type": SAID }).to_string()),
+    ] {
+        for user in [visitor(), member()] {
+            let given = asked_by_a_plugin(app, user, func, &input).await;
+            read.push((format!("a plugin's {func}"), given));
+        }
+    }
+    let who = talk.author.0.to_string();
+    let limit = app.state.rate_limiter().reset("data_export", &who).await;
+    limit.expect("allow another export");
+    let export = page(app, "/user/data-export.json", author).await;
+    read.push(("the export".to_string(), export));
+    read
+}
+
+/// The paths that show the unguarded field of a comment with the guard whole.
+const SHOWN_WHOLE: &[&str] = &[
+    "/item/",
+    "/api/v1/item/",
+    "/api/v1/comment/",
+    "/api/v1/query/said_whole/",
+    "/api/v1/query/said_picked/",
+    "/api/v1/query/said_any_type/",
+    "/gather/said_picked",
+    "/comment/reply/",
+    "/comment/",
+    "/admin/content/comments",
+    "/admin/content/comments/",
+    "the preview of an answer",
+    "the edit form shown again",
+    "the tool gather_run",
+    "the export",
+];
+
+/// No page, form, preview, answer, list, tool, plugin or export gives a field of
+/// a comment while the plugin that guards fields fails or is missing, and the
+/// comment itself is read as before: its words are not a field the guard was ever
+/// asked about there.
+#[test]
+fn nothing_that_shows_a_comment_gives_a_field() {
+    run_test(async {
+        let site = Site::guarded("b663_said").await;
+        with_comments(&site).await;
+        let app = Box::pin(site.start()).await;
+        comment_gathers(&app).await;
+        let talk = talk(&app).await;
+        let mut shown = Vec::new();
+        for (what, text) in Box::pin(everywhere_a_comment_is(&app, &talk)).await {
+            assert!(!text.contains(SECRET), "{what}: {text}");
+            if text.contains(OPEN) {
+                shown.push(what);
+            }
+        }
+
+        for path in SHOWN_WHOLE {
+            assert!(
+                shown.iter().any(|what| what.starts_with(path)),
+                "the control: {path} shows the open field, among {shown:?}"
+            );
+        }
+
+        let closed = async |app: &TestApp, how: &str| {
+            for (what, text) in Box::pin(everywhere_a_comment_is(app, &talk)).await {
+                holds_no_field(&format!("while the guard {how}, {what}"), &text);
+
+                if what.starts_with("/item/") && !what.contains(&talk.comment.to_string()) {
+                    assert!(text.contains("Said aloud"), "the words stay: {text}");
+                }
+            }
+            let export = page(app, "/api/v1/query/said_whole/execute", "").await;
+            let found: Value = serde_json::from_str(&export).unwrap();
+            assert_eq!(found["total"], json!(1), "the comment is listed: {found}");
+        };
+        site.guard_mode("trap").await;
+        app.state.items().flush_field_access_cache();
+        closed(&app, "traps").await;
+        // What was hidden for a failure is shown again at once.
+        site.guard_mode("ok").await;
+        for path in [
+            format!("/item/{}", talk.host),
+            format!("/api/v1/comment/{}", talk.comment),
+            "/api/v1/query/said_picked/execute".to_string(),
+        ] {
+            let whole = page(&app, &path, "").await;
+            assert!(whole.contains(OPEN) && !whole.contains(SECRET), "{whole}");
+        }
+        drop(app);
+
+        break_guard(&site);
+        let app = Box::pin(site.start()).await;
+        comment_gathers(&app).await;
+        closed(&app, "is missing").await;
+        // An administrator is shown both.
+        let (_, boss) = common::owned_login(&app, "guards", true).await;
+        let path = format!("/api/v1/comment/{}", talk.comment);
+        let whole = page(&app, &path, &boss).await;
+        assert!(whole.contains(OPEN) && whole.contains(SECRET), "{whole}");
+    });
+}
+
+/// No cache keeps an item's page whose comments lack their fields because the guard
+/// failed, nor is one kept from before given while the guard is missing.
+#[test]
+fn no_cache_keeps_a_thread_without_its_fields() {
+    run_test(async {
+        let site = Site::guarded("b663_said_cache").await;
+        with_comments(&site).await;
+        let cached = |config: &mut trovato_kernel::config::Config| {
+            config.runtime.page_cache.ttl_secs = 300;
+            config.runtime.edge_cache.max_age = 60;
+            config.runtime.edge_cache.s_maxage = 600;
+        };
+        let app = Box::pin(site.start_with(cached)).await;
+        let talk = talk(&app).await;
+        // The language is in the address, or no answer is anyone else's.
+        let path = format!("/it/item/{}", talk.host);
+        let ask = async |app: &TestApp| {
+            let request = Request::get(&path)
+                .header(header::HOST, "guards.test")
+                .body(Body::empty())
+                .unwrap();
+            let answer = app.request(request).await;
+            let of = |name: &str| {
+                let value = answer.headers().get(name);
+                value.map_or(String::new(), |v| v.to_str().unwrap().to_lowercase())
+            };
+            let said = (of("cache-control"), of("x-trovato-page-cache"));
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            assert!(body.contains("Said aloud"), "{body}");
+            (said.0, said.1, body)
+        };
+        site.guard_mode("trap").await;
+        app.state.items().flush_field_access_cache();
+        let (control, _, body) = ask(&app).await;
+        holds_no_field("the thread", &body);
+        assert!(control.contains("no-store"), "{control}");
+        site.guard_mode("ok").await;
+        for hit in ["miss", "hit"] {
+            let (control, kept, body) = ask(&app).await;
+            assert!(body.contains(OPEN) && !body.contains(SECRET), "{body}");
+            assert!(control.contains("public"), "{control}");
+            assert_eq!(kept, hit, "the control: a whole thread is kept");
+        }
+        drop(app);
+        break_guard(&site);
+        let app = Box::pin(site.start_with(cached)).await;
+        for _ in 0..2 {
+            let (control, kept, body) = ask(&app).await;
+            holds_no_field("the thread", &body);
+            assert!(control.contains("no-store"), "{control}");
+            assert_ne!(kept, "hit");
+        }
+    });
+}
+
+/// A gather of comments neither filters nor sorts by a field that is hidden, and
+/// its total and the values its filter offers say nothing of it.
+#[test]
+fn a_gather_of_comments_is_not_steered_by_a_hidden_field() {
+    run_test(async {
+        let site = Site::guarded("b663_said_steer").await;
+        with_comments(&site).await;
+        let app = Box::pin(site.start()).await;
+        comment_gathers(&app).await;
+        let talk = talk(&app).await;
+        let other = commented(&app, talk.host, talk.author.0).await;
+        sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
+            .bind(other)
+            .bind(json!({ PUBLIC: "Aardvark" }))
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(other);
+        let answers = async |app: &TestApp| {
+            let mut said = Vec::new();
+            for gather in ["said_filter", "said_filter_any"] {
+                for word in ["Aardvark", "Nothing"] {
+                    let path = format!("{gather}/execute?fields.{PUBLIC}={word}");
+                    let answer = page(app, &format!("/api/v1/query/{path}"), "").await;
+                    let answer: Value = serde_json::from_str(&answer).unwrap();
+                    said.push(answer["total"].clone());
+                }
+            }
+            let mut orders = Vec::new();
+            for gather in ["said_up", "said_down"] {
+                let answer = page(app, &format!("/api/v1/query/{gather}/execute"), "").await;
+                let answer: Value = serde_json::from_str(&answer).unwrap();
+                let rows = answer["data"].as_array().unwrap().iter();
+                orders.push(rows.map(|row| row["id"].clone()).collect::<Vec<_>>());
+            }
+            (said, orders)
+        };
+        let (said, orders) = answers(&app).await;
+        assert_eq!(said, [1, 0, 1, 0].map(|n| json!(n)), "the control");
+        assert_ne!(orders[0], orders[1], "the control");
+
+        let nothing_told = async |app: &TestApp, how: &str| {
+            let (said, orders) = answers(app).await;
+            assert_eq!(said[0], said[1], "the guard {how}: {said:?}");
+            assert_eq!(said[2], said[3], "the guard {how}: {said:?}");
+            assert_eq!(orders[0], orders[1], "the guard {how}");
+        };
+        site.guard_mode("trap").await;
+        app.state.items().flush_field_access_cache();
+        nothing_told(&app, "traps").await;
+        drop(app);
+        break_guard(&site);
+        let app = Box::pin(site.start()).await;
+        comment_gathers(&app).await;
+        nothing_told(&app, "is missing").await;
+    });
+}
+
+/// What the comment `id` stores.
+async fn held(app: &TestApp, id: Uuid) -> Value {
+    sqlx::query_scalar("SELECT fields FROM item WHERE id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+/// Saving a comment while its fields are hidden, by any form or by the API, keeps
+/// every value its editor was not shown, and refuses a change to one and a guess of
+/// it alike. A new comment is taken without them.
+#[test]
+fn a_save_of_a_comment_loses_no_hidden_field() {
+    run_test(async {
+        let site = Site::guarded("b663_said_saves").await;
+        with_comments(&site).await;
+        let app = Box::pin(site.start()).await;
+        let talk = talk(&app).await;
+        let id = talk.comment;
+        let (author, moderator) = (&talk.author.1, &talk.moderator.1);
+        let saves = async |app: &TestApp, how: &str| {
+            let kept = async |word: &str| {
+                let now = held(app, id).await;
+                assert_eq!(now["body"]["value"], word, "the guard {how}: {now}");
+                assert_eq!(now[PRIVATE], SECRET, "the guard {how}, {word}: {now}");
+                assert_eq!(now[PUBLIC], OPEN, "the guard {how}, {word}: {now}");
+            };
+            let own = format!("/comment/{id}/edit");
+            let moderated = format!("/admin/content/comments/{id}/edit");
+            for (cookies, path, form, word) in [
+                (author, &own, "comment_edit", "By its author"),
+                (moderator, &moderated, "comment_edit_form", "By a moderator"),
+            ] {
+                let forged = [
+                    ("body", word),
+                    ("status", "1"),
+                    (PUBLIC, "forged"),
+                    (PRIVATE, "forged"),
+                ];
+                let answer = comment_fields::submit(app, cookies, path, form, path, &forged).await;
+                let status = answer.status;
+                assert!(status.is_redirection(), "{path}: {status}: {}", answer.html);
+                kept(word).await;
+            }
+            let one = format!("/api/v1/comment/{id}");
+            let sent = json!({ "body": "By the API" });
+            let answer = comment_fields::send_json(app, author, "PUT", &one, &sent).await;
+            assert_eq!(answer.status, 200, "{}", answer.html);
+            holds_no_field("the answer to a save", &answer.html);
+            kept("By the API").await;
+            let item = format!("/item/{id}/edit");
+            for (cookies, method, path) in [(author, "PUT", &one), (moderator, "POST", &item)] {
+                for (field, right) in [(PUBLIC, OPEN), (PRIVATE, SECRET)] {
+                    let mut told = Vec::new();
+                    for value in [json!(right), json!("wrong"), Value::Null] {
+                        let sent = json!({ "fields": { field: value } });
+                        let answer =
+                            comment_fields::send_json(app, cookies, method, path, &sent).await;
+                        assert_eq!(answer.status, 403, "{path} {sent}: {}", answer.html);
+                        told.push(answer.json()["message"].clone());
+                    }
+                    assert_eq!(told[0], told[1], "a guess is answered alike");
+                    assert_eq!(told[0], told[2], "a guess is answered alike");
+                }
+            }
+            kept("By the API").await;
+            // The service, as a plugin or a tool saves.
+            let mut may = UserContext::authenticated(talk.author.0, Vec::new());
+            may.permissions = comment_fields::COMMENTER
+                .iter()
+                .map(|p| p.to_string())
+                .collect();
+            let change = serde_json::from_value(json!({ "title": "Titled" })).unwrap();
+            let items = app.state.items();
+            items.update(id, change, &may).await.expect("a new subject");
+            kept("By the API").await;
+            // An old version is not a way to change one: it held another value.
+            let old: Uuid = sqlx::query_scalar(
+                "SELECT id FROM item_revision WHERE item_id = $1 AND fields->>$2 = $3",
+            )
+            .bind(id)
+            .bind(PUBLIC)
+            .bind(OPEN_OF_OLD)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+            let revert = format!("/item/{id}/revert/{old}");
+            let from = format!("/item/{id}/revisions");
+            let form = "revision_revert_form";
+            let answer = comment_fields::submit(app, moderator, &from, form, &revert, &[]).await;
+            holds_no_field("the answer to a revert", &answer.html);
+            let now = held(app, id).await;
+            assert_eq!(
+                (&now[PUBLIC], &now[PRIVATE]),
+                (&json!(OPEN), &json!(SECRET))
+            );
+            // A new comment.
+            let pairs = [("body", "Another one"), (PUBLIC, "forged")];
+            let answer = comment_fields::say(app, author, talk.host, &pairs).await;
+            assert_eq!(answer.status, 303, "{}", answer.html);
+            let last = comment_fields::stored(app, talk.host)
+                .await
+                .pop()
+                .unwrap()
+                .2;
+            assert_eq!(last["body"]["value"], "Another one");
+            assert!(last.get(PUBLIC).is_none_or(Value::is_null), "{last}");
+        };
+        // A form opened before the guard failed and sent while it does, and the
+        // other way round: neither writes nor empties the field.
+        let own = format!("/comment/{id}/edit");
+        for (opened, sent) in [("ok", "trap"), ("trap", "ok")] {
+            site.guard_mode(opened).await;
+            app.state.items().flush_field_access_cache();
+            let form = page(&app, &own, author).await;
+            assert_eq!(form.contains(OPEN), opened == "ok", "{form}");
+            site.guard_mode(sent).await;
+            app.state.items().flush_field_access_cache();
+            let pairs = [("body", "Meanwhile"), (PUBLIC, "")];
+            let start = common::form_fields(&form, "comment_edit");
+            let request = Request::post(&own)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(comment_fields::encoded(start, &pairs)))
+                .unwrap();
+            let answer = comment_fields::send(&app, author, request).await;
+            assert_eq!(answer.status, 303, "{opened}, {sent}: {}", answer.html);
+            let now = held(&app, id).await;
+            assert_eq!(now["body"]["value"], "Meanwhile");
+            assert_eq!(
+                (&now[PUBLIC], &now[PRIVATE]),
+                (&json!(OPEN), &json!(SECRET))
+            );
+        }
+        site.guard_mode("trap").await;
+        app.state.items().flush_field_access_cache();
+        saves(&app, "traps").await;
+        drop(app);
+        break_guard(&site);
+        let app = Box::pin(site.start()).await;
+        saves(&app, "is missing").await;
+    });
+}
+
+/// The export of one who wrote comments and nothing else says that their fields are
+/// left out, whether the guard is missing or fails while it is asked, and says
+/// nothing of the kind with the guard whole.
+#[test]
+fn an_export_says_that_fields_of_comments_are_left_out() {
+    run_test(async {
+        let site = Site::guarded("b663_said_export").await;
+        with_comments(&site).await;
+        let mut app = Box::pin(site.start()).await;
+        let talk = talk(&app).await;
+        for how in ["ok", "trap", "missing"] {
+            if how == "missing" {
+                drop(app);
+                break_guard(&site);
+                app = Box::pin(site.start()).await;
+            } else {
+                site.guard_mode(how).await;
+                app.state.items().flush_field_access_cache();
+            }
+            let who = talk.author.0.to_string();
+            let limit = app.state.rate_limiter().reset("data_export", &who).await;
+            limit.expect("allow another export");
+            let export = page(&app, "/user/data-export.json", &talk.author.1).await;
+            let export: Value = serde_json::from_str(&export).unwrap();
+            let left_out = export["not_included"].to_string();
+            assert!(export["comments"].to_string().contains("Said aloud"));
+            assert_eq!(
+                left_out.contains("fields of your comments"),
+                how != "ok",
+                "{how}: {left_out}"
+            );
+        }
+    });
+}
+
+/// What a plugin is told everybody is shown of a comment (`public_fields`, what the
+/// spam check judges and seals) holds no field while the guard fails.
+#[test]
+fn public_fields_hold_nothing_a_failing_guard_may_hide() {
+    run_test(async {
+        let site = Site::guarded("b663_said_public").await;
+        with_comments(&site).await;
+        let mut app = Box::pin(site.start()).await;
+        let talk = talk(&app).await;
+        for (how, shown) in [("ok", true), ("trap", false), ("missing", false)] {
+            if how == "missing" {
+                drop(app);
+                break_guard(&site);
+                app = Box::pin(site.start()).await;
+            } else {
+                site.guard_mode(how).await;
+                app.state.items().flush_field_access_cache();
+            }
+            let id = commented(&app, talk.host, talk.author.0).await;
+            let one = format!("/api/v1/comment/{id}");
+            let sent = json!({ "body": "Heard" });
+            let answer = comment_fields::send_json(&app, &talk.author.1, "PUT", &one, &sent).await;
+            assert_eq!(answer.status, 200, "{}", answer.html);
+            let key = format!("plugin.{RECORDER}.c.{}", id.simple());
+            let calls = trovato_kernel::models::SiteConfig::get(&app.db, &key)
+                .await
+                .unwrap()
+                .expect("the tap was recorded");
+            let calls = match calls {
+                Value::String(raw) => serde_json::from_str(&raw).unwrap(),
+                calls => calls,
+            };
+            let public = &calls[0]["payload"]["public_fields"];
+            let expected = if shown {
+                json!({ PUBLIC: OPEN })
+            } else {
+                json!({})
+            };
+            assert_eq!(public, &expected, "{how}: {calls}");
         }
     });
 }
