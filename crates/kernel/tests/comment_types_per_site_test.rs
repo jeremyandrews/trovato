@@ -890,6 +890,12 @@ fn an_upgrade_remembers_the_links_comment_types_have() {
         let pool = scratch.pool();
         before.run(pool).await.expect("the migrations before it");
         let field = |name: &str, kind: &str| json!({ "field_name": name, "field_type": kind });
+        // No name of a field, and nothing an index would hold.
+        let noise = |n: usize| -> String {
+            std::iter::repeat_with(|| Uuid::new_v4().simple().to_string())
+                .take(n / 32)
+                .collect()
+        };
         // A site's own link beside a text every site reads, and the other way round.
         for (name, settings, own) in [
             (
@@ -903,6 +909,11 @@ fn an_upgrade_remembers_the_links_comment_types_have() {
                 Some(json!([1])),
             ),
             ("b10none", json!({ "fields": "none" }), None),
+            (
+                "b10long",
+                json!({ "fields": [field(&noise(9000), "Link")] }),
+                None,
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO item_type (type, label, plugin, settings, kind) \
@@ -944,7 +955,10 @@ fn an_upgrade_remembers_the_links_comment_types_have() {
         let link = json!({ "target_item": host });
         sqlx::query("UPDATE item SET fields = fields || $2 WHERE id = $1")
             .bind(comment)
-            .bind(json!({ "loose": link, "many": [1, link], "plain": "target_item" }))
+            .bind(
+                json!({ "loose": link, "many": [1, link], "plain": "target_item",
+                          "none": { "target_item": null }, noise(9000): link }),
+            )
             .execute(pool)
             .await
             .unwrap();

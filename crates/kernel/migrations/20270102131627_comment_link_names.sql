@@ -56,7 +56,7 @@ BEGIN
         has := NEW.settings;
         INSERT INTO comment_link_name (tenant_id, type, field)
         SELECT site, type_name, f.name FROM comment_type_fields(has) f
-        WHERE f.is_link AND f.name IS NOT NULL
+        WHERE f.is_link AND length(f.name) <= 255
         ON CONFLICT DO NOTHING;
     END IF;
     -- A site is held to its own names and those of a type every site reads, and such
@@ -79,7 +79,8 @@ $$;
 -- Until now a plugin or a tool could leave any value in a comment, so the names under
 -- which a comment, or a past version of one, holds a link to an item are remembered
 -- too. This reads the fields of every comment and of its past versions once, and locks
--- none. A comment's own three fields hold no links.
+-- none. A comment's own three fields hold no links. A name of more than 255 characters,
+-- here and in the trigger, is left out: the index could not hold any length.
 INSERT INTO comment_link_name (tenant_id, type, field)
 SELECT DISTINCT c.tenant_id, c.type, k.key
 FROM (SELECT tenant_id, type, fields FROM item WHERE kind = 1
@@ -89,7 +90,8 @@ FROM (SELECT tenant_id, type, fields FROM item WHERE kind = 1
 CROSS JOIN LATERAL jsonb_each(
     CASE WHEN jsonb_typeof(c.fields) = 'object' THEN c.fields END) k
 WHERE k.key NOT IN ('body', 'parent', 'tombstone')
-  AND jsonb_path_exists(k.value, 'lax $.target_item');
+  AND length(k.key) <= 255
+  AND jsonb_path_exists(k.value, 'lax $.target_item ? (@ != null)');
 
 -- After the write, so that an upsert is judged by what it changed.
 CREATE TRIGGER comment_link_names AFTER INSERT OR UPDATE OR DELETE ON item_type
