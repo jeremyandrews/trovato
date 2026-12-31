@@ -1387,14 +1387,14 @@ mod tests {
         let mut decisions = HashMap::new();
         decisions.insert("ssn".to_string(), false); // deny
         decisions.insert("salary".to_string(), true); // allow
-        // "name" absent from decisions ⇒ fail-open keep.
+        // "name" absent from decisions ⇒ kept: it was not asked about.
         filter_row_fields(&mut row, true, &[], &[], &[], Some(&decisions));
         let fields = row.get("fields").unwrap().as_object().unwrap();
         assert!(!fields.contains_key("ssn"), "denied field must be dropped");
         assert!(fields.contains_key("salary"));
         assert!(
             fields.contains_key("name"),
-            "un-opinioned field kept (fail-open)"
+            "a field not asked about is kept"
         );
         // Non-field keys untouched.
         assert_eq!(row.get("type").unwrap(), "person");
