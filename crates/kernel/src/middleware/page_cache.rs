@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +37,12 @@ pub const PAGE_CACHE_HEADER: HeaderName = HeaderName::from_static("x-trovato-pag
 /// Response extension: this response came from the page cache.
 #[derive(Debug, Clone, Copy)]
 pub struct PageCacheHit;
+
+/// Response extension: a plugin that guards fields is missing, or did not
+/// answer while this response was made (B663). It may lack fields it will have
+/// again, so no cache may share it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FieldsWithheld;
 
 /// Response extension a miss carries to the `edge_cache` layer.
 #[derive(Debug, Clone)]
@@ -123,13 +130,27 @@ pub async fn page_cache_lookup(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let ttl = state.runtime().page_cache.ttl_secs;
-    if ttl == 0 {
-        return next.run(request).await;
+    // A page made while a guard of fields is missing lacks fields the repaired
+    // site shows, and an entry from before must not stand in for it (B663).
+    if state.plugin_runtime().guard_missing_here() {
+        let mut response = next.run(request).await;
+        response.extensions_mut().insert(FieldsWithheld);
+        return response;
     }
+    let ttl = state.runtime().page_cache.ttl_secs;
     // Boxed so the many locals of the enabled path do not enlarge the future
     // of every request, which the nested front page probe stacks twice.
-    Box::pin(lookup_enabled(state, request, next, ttl)).await
+    let answer: Pin<Box<dyn Future<Output = Response> + Send>> = if ttl == 0 {
+        Box::pin(next.run(request))
+    } else {
+        Box::pin(lookup_enabled(state, request, next, ttl))
+    };
+    let (mut response, unanswered) = crate::plugin::field_guards::in_a_request(answer).await;
+    if unanswered {
+        response.extensions_mut().remove::<PendingStore>();
+        response.extensions_mut().insert(FieldsWithheld);
+    }
+    response
 }
 
 async fn lookup_enabled(state: AppState, request: Request<Body>, next: Next, ttl: u64) -> Response {

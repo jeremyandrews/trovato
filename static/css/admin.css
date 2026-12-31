@@ -2936,6 +2936,11 @@
     }
 
     /* Plugins (admin/plugin-list.html). */
+    #plugin-missing-guards,
+    #plugin-silent-guards {
+        margin-block-end: var(--space-4);
+    }
+
     .plugin-restart-notice {
         font-weight: 600;
     }

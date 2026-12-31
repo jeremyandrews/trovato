@@ -2067,6 +2067,16 @@ impl GatherService {
         let mut resolved_definition = self
             .resolve_exposed_filters(definition.clone(), exposed_filters)
             .await?;
+        // While a plugin that guards fields is missing, a hidden field steers
+        // nothing either (B663).
+        let fields_closed = !scope.own_base
+            && self
+                .item_access
+                .get()
+                .is_some_and(|items| items.hides_every_field(&viewer));
+        if fields_closed && self.drop_field_steering(&mut resolved_definition, context) {
+            return Ok(GatherResult::empty(page, requested.min(max_page)));
+        }
         // A table with no stages is read whole, as a plugin's own table is
         // (`host::query`): its definition need not say `"stage_aware": false`.
         if entity.is_some_and(|entity| !entity.staged) {
@@ -3926,6 +3936,14 @@ impl GatherService {
             }
         }
 
+        // The search vector is the words of every field in one column, which no
+        // decision about one of them can take apart.
+        if items.fields_may_be_hidden(viewer) {
+            for row in page.rows.iter_mut().filter_map(|row| row.as_object_mut()) {
+                row.remove("search_vector");
+            }
+        }
+
         for (row, decisions) in page.rows.iter_mut().zip(&decisions) {
             access::filter_row_fields(
                 row,
@@ -4557,6 +4575,78 @@ impl GatherService {
             }
         }
         Ok(definition)
+    }
+
+    /// Take out of `definition` what would let its reader steer by a field of an
+    /// item or record: an exposed filter, a sort, and an include matched on one.
+    /// Rows would otherwise tell its values by which are listed and in what
+    /// order. Used while every field is hidden from the reader
+    /// ([`crate::plugin::field_guards`]); a field a plugin denies is judged by
+    /// its own decision later.
+    ///
+    /// `true` when a filter compares a field with an address argument the reader
+    /// gave, or with a field of the item on the page: nothing may be listed,
+    /// as when there is no such item.
+    fn drop_field_steering(
+        &self,
+        definition: &mut QueryDefinition,
+        context: &QueryContext,
+    ) -> bool {
+        let record = definition
+            .record_type
+            .as_deref()
+            .and_then(|name| self.record_types.get()?.get(name).cloned());
+        let of_field = |field: &str| {
+            field == "fields"
+                || field.starts_with("fields.")
+                || field == "search_vector"
+                || field == super::field_sql::COPY_COLUMN
+                || record
+                    .as_ref()
+                    .is_some_and(|record| record.logical_field(field).is_some())
+        };
+        let reads = |filter: &QueryFilter| {
+            of_field(&filter.field)
+                || matches!(
+                    filter.operator,
+                    FilterOperator::HasTag
+                        | FilterOperator::HasAnyTag
+                        | FilterOperator::HasAllTags
+                        | FilterOperator::HasTagOrDescendants
+                        | FilterOperator::FullTextSearch
+                        | FilterOperator::SemanticSimilarity
+                        | FilterOperator::Ranked(_)
+                        | FilterOperator::Custom(_)
+                )
+        };
+        let given = |filter: &QueryFilter| match &filter.value {
+            FilterValue::Contextual(ContextualValue::UrlArg(name)) => {
+                reads(filter)
+                    && context
+                        .url_args
+                        .get(name)
+                        .is_some_and(|value| !value.trim().is_empty())
+            }
+            FilterValue::Contextual(ContextualValue::CurrentItemField(_)) => true,
+            _ => false,
+        };
+        if definition
+            .filters_and_conditions_mut()
+            .into_iter()
+            .any(|filter| given(filter))
+        {
+            return true;
+        }
+        let steers = |filter: &QueryFilter| filter.exposed && reads(filter);
+        definition.filters.retain(|filter| !steers(filter));
+        for group in &mut definition.filter_groups {
+            group.retain(&|filter| !steers(filter));
+        }
+        definition.sorts.retain(|sort| !of_field(&sort.field));
+        definition.includes.retain(|_, include| {
+            !of_field(&include.parent_field) && !include.child_field.starts_with("fields.")
+        });
+        false
     }
 
     /// Resolve contextual values in filters, replacing `ContextualValue` variants

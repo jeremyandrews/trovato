@@ -12,7 +12,7 @@
 //! manifest) and implements `tap_field_access` over that type's **logical field
 //! names** (the field-map keys the kernel dispatches on): `secret_notes` requires
 //! the `"view secret_notes"` permission; a viewer without it is denied that
-//! field, while `location` and `capacity` stay `NoOpinion` (fail-open, visible).
+//! field, while `location` and `capacity` stay `NoOpinion` (visible).
 //! This is the Ritrovo role pattern from the FR-8 reference plugin, now applied
 //! to a lightweight record instead of an Item — identical mechanics.
 //!

@@ -280,6 +280,15 @@ impl FilterGroup {
             group.collect_mut(out);
         }
     }
+
+    /// Keep only the filters `keep` accepts, at every depth. A group left empty
+    /// constrains nothing.
+    pub(crate) fn retain(&mut self, keep: &impl Fn(&QueryFilter) -> bool) {
+        self.filters.retain(keep);
+        for group in &mut self.groups {
+            group.retain(keep);
+        }
+    }
 }
 
 impl FilterOperator {

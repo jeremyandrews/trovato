@@ -688,6 +688,9 @@ impl AppState {
         // A manifest is checked against the kinds this site knows, which only
         // the database can say.
         plugin_runtime.refuse_unknown_item_kinds(&db).await?;
+        plugin_runtime
+            .find_missing_guards(&discovery, &enabled_set, &db, writes)
+            .await?;
 
         // One line naming every plugin that runs SQL the kernel does not
         // compile, so an operator reading the boot log sees each grant (D-60).
@@ -2655,8 +2658,13 @@ impl AppState {
     /// Whether `plugin` is enabled and yet does not run on this server: it was
     /// refused or could not be loaded when the server started.
     pub fn plugin_did_not_load(&self, plugin: &str) -> bool {
-        let errors = self.inner.plugin_runtime.load_errors();
-        errors.iter().any(|failed| failed.plugin == plugin)
+        self.why_not_loaded(plugin).is_some()
+    }
+
+    /// Why `plugin`, enabled when this server started, does not run on it. It
+    /// may name a server path: for administrators only.
+    pub fn why_not_loaded(&self, plugin: &str) -> Option<&str> {
+        self.inner.plugin_runtime.why_not_loaded(plugin)
     }
 
     /// Whether `plugin` is enabled network wide, whatever the current scope:

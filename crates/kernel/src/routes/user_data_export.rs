@@ -70,6 +70,7 @@ pub async fn export_my_data(State(state): State<AppState>, session: Session) -> 
         &mut conn,
         state.session_registry(),
         &base_url,
+        state.items().field_guard_missing(),
         plugins,
         &viewable,
         &Default::default(),

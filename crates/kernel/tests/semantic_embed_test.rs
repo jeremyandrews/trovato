@@ -692,6 +692,76 @@ fn the_cron_sweep_fills_an_item_with_no_embedding() {
     });
 }
 
+/// The sweep embeds again an item whose embedding was made of less than it says:
+/// while a plugin that guards fields is missing every field is hidden, so an
+/// item embedded then is its title alone (B663). One that is a title and no
+/// more, which is what every item looks like meanwhile, is left as it is.
+#[test]
+fn the_cron_sweep_embeds_again_what_was_hidden() {
+    run_test(async {
+        let app = common::semantic::app();
+        if !common::semantic::pgvector_available(&app.db).await {
+            println!("pgvector unavailable: skipped");
+            return;
+        }
+        serial_turn(app).await;
+        let (base, _) = stub_provider(false).await;
+        use_provider(app, &base).await;
+        let whole = save_page(app, &format!("b663 whole {}", Uuid::now_v7().simple())).await;
+        let bare = save_page(app, &format!("b663 bare {}", Uuid::now_v7().simple())).await;
+        sqlx::query("UPDATE item SET fields = '{}' WHERE id = $1")
+            .bind(bare)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        app.state.items().invalidate(bare);
+        drain(app).await;
+        let hash = async |id: Uuid| -> Option<String> {
+            sqlx::query_scalar("SELECT content_hash FROM item_embed_state WHERE item_key = $1")
+                .bind(id.to_string())
+                .fetch_one(&app.db)
+                .await
+                .unwrap()
+        };
+        let sweep = async || {
+            reset_sweep(app).await;
+            app.state
+                .cron()
+                .dispatch_background_tap("tap_cron", PLUGIN, "{}")
+                .await
+                .expect("a dispatcher");
+        };
+        let made = hash(whole).await;
+        sweep().await;
+        assert!(jobs_for(app, whole).await.is_empty(), "it is up to date");
+
+        // Both were embedded from another text.
+        for id in [whole, bare] {
+            sqlx::query(
+                "UPDATE item_embed_state SET state = 'indexed', content_hash = 'other' \
+                 WHERE item_key = $1",
+            )
+            .bind(id.to_string())
+            .execute(&app.db)
+            .await
+            .unwrap();
+        }
+        sweep().await;
+        assert_eq!(jobs_for(app, whole).await.len(), 1, "its fields are back");
+        assert!(
+            jobs_for(app, bare).await.is_empty(),
+            "a title is no more text"
+        );
+        drain(app).await;
+        assert_eq!(state_of(app, whole).await.unwrap().0, "indexed");
+        assert_eq!(
+            hash(whole).await,
+            made,
+            "embedded from the whole text again"
+        );
+    });
+}
+
 /// The backfill queues the items that are not indexed under the model in use
 /// (the model change case), and leaves the ones that are.
 #[test]

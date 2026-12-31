@@ -283,7 +283,9 @@ pub struct LanguageSet {
 }
 
 impl LanguageSet {
-    /// Build the set and its negotiator chain.
+    /// Build the set and its negotiator chain. A negotiator that reads more
+    /// of the request than its path and `Accept-Language` is also kept in
+    /// [`LanguageQuestion::of`].
     pub fn new(known: Vec<String>, default: String, prefix_default: bool) -> Self {
         let mut negotiators: Vec<std::sync::Arc<dyn LanguageNegotiator>> = vec![
             std::sync::Arc::new(UrlPrefixNegotiator::new(known.clone())),
@@ -429,32 +431,12 @@ pub async fn negotiate_language(
     }
 
     let negotiators = languages.negotiators();
-    let known_languages = languages.known();
 
     // 1. Strip URL language prefix and capture the language in a single pass.
     //    Only negotiators that rewrite the URI (i.e., return Some(rewritten_path))
     //    set url_language. Non-rewriting negotiators (e.g., AcceptLanguage) are
     //    handled later in select_language via negotiate().
-    let mut url_language: Option<String> = None;
-    for negotiator in negotiators {
-        if let Some((lang, rewritten)) = negotiator.negotiate_with_rewrite(&request)
-            && let Some(rewritten) = rewritten
-        {
-            url_language = Some(lang);
-            if let Ok(new_uri) = rewrite_uri_path(request.uri(), &rewritten) {
-                // The URIs are not logged: a path can carry a secret, such as
-                // the key of `POST /cron/{key}`.
-                tracing::debug!(
-                    url_language = ?url_language,
-                    "stripped language prefix from URI"
-                );
-                *request.uri_mut() = new_uri;
-            }
-            break;
-        }
-        // Non-rewriting negotiator matched but doesn't set url_language;
-        // it will be consulted again via negotiate() in select_language.
-    }
+    let url_language = strip_url_language(negotiators, &mut request);
 
     // An old link with the default language's prefix (`/en/about`) on a site
     // that does not prefix it: one permanent redirect to the unprefixed
@@ -480,30 +462,15 @@ pub async fn negotiate_language(
         return axum::response::Redirect::permanent(&location).into_response();
     }
 
-    // 2. Read session language (async) then select language (sync, testable).
-    let session_lang: Option<String> = session
-        .get::<Option<String>>(SESSION_ACTIVE_LANGUAGE)
-        .await
-        .ok()
-        .flatten()
-        .flatten();
-
-    let (language, source) = select_language(
+    // 2. The session's language, the URL's, the negotiators': the request's.
+    let session_lang = session_language(&session).await;
+    let (language, source) = choose_language(
+        &state,
         session_lang.as_deref(),
         url_language.as_deref(),
-        &known_languages,
-        negotiators,
         &request,
-        default_language,
     );
-
-    // The language every render of this request translates its interface
-    // text into (`crate::i18n`), with its strings loaded: only the default
-    // language's are loaded at start.
-    if let Some(locale) = state.locale() {
-        locale.ensure_loaded(&language).await;
-    }
-    crate::i18n::set_request_language(&language, &languages.prefix(&language));
+    enter_language(&state, &language).await;
     request.extensions_mut().insert(ResolvedLanguage(language));
     request
         .extensions_mut()
@@ -514,6 +481,126 @@ pub async fn negotiate_language(
         .extensions_mut()
         .insert(ResolvedLanguageSource(source));
     response
+}
+
+/// The language a URL prefix names, with the prefix stripped from `request`'s
+/// path: the first negotiator that rewrites the path decides it. A
+/// negotiator that matches without rewriting (`Accept-Language`) is left to
+/// [`select_language`].
+fn strip_url_language(
+    negotiators: &[std::sync::Arc<dyn LanguageNegotiator>],
+    request: &mut Request<Body>,
+) -> Option<String> {
+    for negotiator in negotiators {
+        if let Some((lang, rewritten)) = negotiator.negotiate_with_rewrite(request)
+            && let Some(rewritten) = rewritten
+        {
+            if let Ok(new_uri) = rewrite_uri_path(request.uri(), &rewritten) {
+                // The URIs are not logged: a path can carry a secret, such as
+                // the key of `POST /cron/{key}`.
+                tracing::debug!(url_language = %lang, "stripped language prefix from URI");
+                *request.uri_mut() = new_uri;
+            }
+            return Some(lang);
+        }
+    }
+    None
+}
+
+/// The visitor's language override, kept in the session by the switcher.
+async fn session_language(session: &Session) -> Option<String> {
+    session
+        .get::<Option<String>>(SESSION_ACTIVE_LANGUAGE)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+/// The language of `request` (its URL prefix, `url_language`, already
+/// stripped) from the session's, the URL's and the negotiators' choice, and
+/// what decided it.
+fn choose_language(
+    state: &AppState,
+    session_lang: Option<&str>,
+    url_language: Option<&str>,
+    request: &Request<Body>,
+) -> (String, LanguageSource) {
+    let languages = state.languages();
+    select_language(
+        session_lang,
+        url_language,
+        &languages.known(),
+        languages.negotiators(),
+        request,
+        languages.default_language(),
+    )
+}
+
+/// Make `language` the one every render of the request translates its
+/// interface text into (`crate::i18n`), with its strings loaded: only the
+/// default language's are loaded at start.
+async fn enter_language(state: &AppState, language: &str) {
+    if let Some(locale) = state.locale() {
+        locale.ensure_loaded(language).await;
+    }
+    crate::i18n::set_request_language(language, &state.languages().prefix(language));
+}
+
+/// What choosing a request's language reads of it, kept by a layer outside
+/// [`negotiate_language`] in case an inner layer refuses the request before
+/// negotiation sees it: its method, its address and its `Accept-Language`,
+/// all the negotiators of [`LanguageSet::new`] read. Nothing is kept where
+/// the answer can only be the default language: on a site with one language,
+/// or for a path not served per language.
+pub struct LanguageQuestion(Request<Body>);
+
+impl LanguageQuestion {
+    /// What `request`'s language will be chosen from, or `None` when it can
+    /// only be the default language.
+    pub fn of<B>(state: &AppState, request: &Request<B>) -> Option<Self> {
+        if state.languages().known().len() < 2 || !is_served_per_language(request.uri().path()) {
+            return None;
+        }
+        let mut asked = Request::new(Body::empty());
+        *asked.method_mut() = request.method().clone();
+        *asked.uri_mut() = request.uri().clone();
+        if let Some(accept) = request.headers().get(axum::http::header::ACCEPT_LANGUAGE) {
+            asked
+                .headers_mut()
+                .insert(axum::http::header::ACCEPT_LANGUAGE, accept.clone());
+        }
+        Some(Self(asked))
+    }
+}
+
+/// Record the language of a request that was answered before
+/// [`negotiate_language`] saw it, such as one the rate limit refused: chosen
+/// from `question` the way `negotiate_language` chooses it, so the error page
+/// for `/it/user/login` refused by the rate limit is Italian like every other
+/// page under `/it/`. With no question it is the default language. Does
+/// nothing when the request's language is already recorded.
+pub async fn record_language_of_refused(
+    state: &AppState,
+    session: &Session,
+    question: Option<LanguageQuestion>,
+) {
+    if crate::i18n::request_language().is_some() {
+        return;
+    }
+    let Some(LanguageQuestion(mut request)) = question else {
+        crate::i18n::set_request_language(state.languages().default_language(), "");
+        return;
+    };
+    let url_language = strip_url_language(state.languages().negotiators(), &mut request);
+    let session_lang = session_language(session).await;
+    let (language, _) = choose_language(
+        state,
+        session_lang.as_deref(),
+        url_language.as_deref(),
+        &request,
+    );
+    enter_language(state, &language).await;
 }
 
 /// `path` without a leading `/{language}`: `/en/about` is `/about`, `/en` is

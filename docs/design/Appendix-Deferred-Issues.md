@@ -81,12 +81,6 @@ SELECT u.id, r.id FROM users u, roles r WHERE u.name = 'admin' AND r.name = 'adm
 
 **Phase:** The remaining case is deferred until a workflow needs a privilege change to sign the user out.
 
-### Full `tap_field_access` Integration
-
-**Issue:** The `tap_field_access` tap type and `FieldAccessResult` SDK type exist, and `check_field_access()` is implemented on `ItemService`, but the dispatch to WASM plugins and full integration into Gather field exclusion, form field removal, and template field hiding is not yet wired.
-
-**Phase:** Deferred until a plugin implements `tap_field_access`.
-
 ### Inline CSS Extraction from `base.html`
 
 **Issue:** The CSP policy allows `style-src 'unsafe-inline'` because `base.html` has a large inline `<style>` block. Extracting to a static CSS file would allow removing `'unsafe-inline'` from the CSP.

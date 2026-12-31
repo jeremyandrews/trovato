@@ -410,11 +410,15 @@ async fn add_rows_on_sites(
 
 /// Write the version two document, fetching authored content one row at a time.
 /// `viewable` is what [`viewable_fields`] decided for `user`.
-#[allow(clippy::too_many_arguments)] // Each is one thing the document holds.
+/// With `fields_withheld` an account that is no administrator's gets its items
+/// without their fields: a plugin that guards fields is missing, and only it
+/// knows which of them its author may not read ([`crate::plugin::field_guards`]).
+#[allow(clippy::too_many_arguments)] // One document's parts, each from another source.
 pub(crate) async fn write_document(
     conn: &mut sqlx::PgConnection,
     sessions: &SessionRegistry,
     base_url: &str,
+    fields_withheld: bool,
     plugins: PluginData,
     viewable: &ViewableFields,
     unavailable: &std::collections::HashSet<Uuid>,
@@ -425,6 +429,7 @@ pub(crate) async fn write_document(
     // The export format keeps `account.is_admin`: true when the account holds
     // a role with the every permission setting.
     let administrator = held.iter().any(|r| r.is_admin);
+    let fields_withheld = fields_withheld && !administrator;
     let roles: Vec<_> = held.into_iter().map(|r| r.name).collect();
     let sessions: Vec<_> = sessions
         .list(user.id)
@@ -459,6 +464,12 @@ pub(crate) async fn write_document(
     // Without the names of the fields, which nobody decided the person may know.
     if viewable.undecided {
         not_included.push("Some fields of your comments.");
+    }
+    if fields_withheld {
+        not_included.push(
+            "The text and other fields of your content and your profile: they are unavailable at the moment. \
+             Ask for another export later.",
+        );
     }
     let head = json!({
         "@context": ["https://www.w3.org/ns/activitystreams", {"trovato": "https://trovato.rs/ns#"}],
@@ -530,7 +541,13 @@ pub(crate) async fn write_document(
             if !first {
                 out.write_all(b",")?;
             }
-            let row = row?;
+            let mut row = row?;
+            if fields_withheld && matches!(field, "items" | "profile_fields") {
+                row["fields"] = json!({});
+                if field == "items" {
+                    row["file_ids"] = json!([]);
+                }
+            }
             let object = if field == "items" {
                 item_object(&row, base, &profile, &files, unavailable)
             } else if field == "comments" {
@@ -874,6 +891,7 @@ impl ArchiveWorker {
             &mut *conn,
             &self.sessions,
             &base,
+            self.dispatcher.runtime().guard_missing_here(),
             plugins,
             &viewable,
             &unavailable,
